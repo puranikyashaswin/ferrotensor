@@ -319,7 +319,58 @@ impl MuonKernels {
             &[(0, sums.buffer()), (1, inverse.buffer()), (2, &params)],
             (1, 1, 1),
         );
-        let params = uniform(ctx, bytemuck::cast_slice(&[count, first, 0, 0]));
+        self.record_scale(engine, ctx, x, &inverse, 0, out, [count, first]);
+        Ok(())
+    }
+
+    /// Records `out[at..] = x * inverse[matrix]`: the update `x` divided by the
+    /// norm whose inverse [`finish_norms`](Self::finish_norms) stored for it,
+    /// written into one slot of a stack. `at` counts elements of `out`.
+    ///
+    /// # Errors
+    ///
+    /// When `x`, `inverse` or `out` is not f32, `inverse` has no element
+    /// `matrix`, or the elements of `x` do not fit in `out` from `at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scale_into(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        x: &UnifiedTensor,
+        inverse: &UnifiedTensor,
+        matrix: usize,
+        out: &UnifiedTensor,
+        at: usize,
+    ) -> Result<(), String> {
+        let held = inverse.shape.iter().product::<usize>();
+        let place = u32::try_from(matrix).ok().filter(|_| matrix < held);
+        let (DType::FP32, Some(place)) = (inverse.dtype, place) else {
+            return Err(format!(
+                "no inverse norm {matrix} in a {:?} tensor of {held}",
+                inverse.dtype
+            ));
+        };
+        let Some(sizes) = slot(x, out, at)? else {
+            return Ok(());
+        };
+        self.record_scale(engine, ctx, x, inverse, place, out, sizes);
+        Ok(())
+    }
+
+    /// One `muon_scale_into` dispatch: the `count` elements of `x` times
+    /// `inverse[place]` into `out` from element `first`, the sizes checked.
+    #[allow(clippy::too_many_arguments)]
+    fn record_scale(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        x: &UnifiedTensor,
+        inverse: &UnifiedTensor,
+        place: u32,
+        out: &UnifiedTensor,
+        [count, first]: [u32; 2],
+    ) {
+        let params = uniform(ctx, bytemuck::cast_slice(&[count, first, place, 0]));
         engine.run(
             ctx,
             &self.scale_into,
@@ -329,9 +380,8 @@ impl MuonKernels {
                 (2, out.buffer()),
                 (3, &params),
             ],
-            groups64(elements),
+            groups64(count as usize),
         );
-        Ok(())
     }
 
     /// Records, for each of `matrices` matrices of one shape, the inverse

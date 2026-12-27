@@ -21,11 +21,13 @@
     clippy::needless_range_loop
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ferrotensor_autograd::{AdamW, Muon, Optimizer, OptimizerCheckpoint, Tensor, MUON_LR};
-use ferrotensor_backend::{ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    wgpu, ComputeEngine, KernelTiming, MemoryCategory, UnifiedTensor, WgpuContext,
+};
 
 /// The quintic of the author's implementation, written out again here.
 const A: f64 = 3.4445;
@@ -978,6 +980,69 @@ fn matrices_that_iterate_together_step_as_each_does_alone() {
         let alone = read(&rig, &params[0].data);
         assert!(alone.iter().all(|v| v.is_finite()), "{}", entry.0);
         assert!(bits(&alone) == bits(&together[at]), "{}", entry.0);
+    }
+}
+
+/// The norms of the updates of one shape are finished in one dispatch, however
+/// many matrices have that shape and however many batches they take. Five of
+/// 48 x 96 and three of 64 x 64 go two to a batch.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_norms_of_one_shape_are_finished_in_one_dispatch() {
+    let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
+        wgpu::PowerPreference::HighPerformance,
+        false,
+        KernelTiming::On,
+    ))
+    .expect("context");
+    if ctx.kernel_timing_mode().is_none() {
+        eprintln!("skipped: {} has no timestamp queries", ctx.adapter_info());
+        return;
+    }
+    let ctx = Arc::new(ctx);
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let rig = Rig { ctx, engine };
+    let layout: Vec<(String, Vec<usize>)> = (0..8)
+        .map(|i| {
+            let shape = if i < 5 { [48, 96] } else { [64, 64] };
+            (
+                format!("model.layers.{i}.mlp.up_proj.weight"),
+                shape.to_vec(),
+            )
+        })
+        .collect();
+    let values_from = |seed: u64| -> Vec<Vec<f32>> {
+        layout
+            .iter()
+            .enumerate()
+            .map(|(i, (_, shape))| rand_vec(numel(shape), seed + i as u64, 1.0))
+            .collect()
+    };
+    let (params, named) = make_params(&rig, &layout, &values_from(600));
+    let mut muon = new_muon(&rig, &named);
+    muon.set_batch_bytes(2 * 4 * (2 * 48 * 96 + 5 * 48 * 48));
+    assert_eq!(muon.matrix_count(), layout.len());
+    set_grads(&rig, &params, &values_from(700));
+
+    rig.ctx.synchronize();
+    let before = rig.ctx.kernel_times();
+    muon.try_step(&params).expect("step");
+    rig.ctx.synchronize();
+    let times = rig.ctx.kernel_times().since(&before);
+    let dispatches: BTreeMap<&str, u64> = times
+        .by_gpu_time()
+        .into_iter()
+        .map(|(name, time)| (name, time.dispatches))
+        .collect();
+
+    assert_eq!(
+        dispatches.get("muon_finish_norms"),
+        Some(&2),
+        "{dispatches:?}"
+    );
+    assert_eq!(dispatches.get("muon_inverse_norm"), None, "{dispatches:?}");
+    for once_a_matrix in ["muon_momentum", "sum_squares_partial", "muon_scale_into"] {
+        assert_eq!(dispatches.get(once_a_matrix), Some(&8), "{dispatches:?}");
     }
 }
 

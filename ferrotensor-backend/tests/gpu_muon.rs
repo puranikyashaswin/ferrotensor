@@ -400,6 +400,41 @@ fn a_product_of_the_wrong_shape_is_refused() {
         .is_err());
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn scale_into_takes_the_inverse_norm_it_is_told() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    // More than one workgroup, and not a multiple of its size.
+    let shape = [37, 29];
+    let count = 37 * 29;
+    let x = values(count, 12);
+    let before = values(3 * count, 13);
+    let x_gpu = UnifiedTensor::new(&ctx, &x, &shape);
+    let stack = UnifiedTensor::new(&ctx, &before, &[3, 37, 29]);
+    // Powers of two, so the products are exact in f32.
+    let inverses = UnifiedTensor::new(&ctx, &[2.0, 0.25, 0.5], &[3]);
+    kernels
+        .scale_into(&engine, &ctx, &x_gpu, &inverses, 2, &stack, count)
+        .unwrap();
+    let after = read(&ctx, &stack);
+    let want: Vec<f32> = x.iter().map(|&v| v * 0.5).collect();
+    assert_eq!(after[count..2 * count], want[..], "the second slot");
+    for slot in [0, 2] {
+        let range = slot * count..(slot + 1) * count;
+        assert_eq!(after[range.clone()], before[range], "slot {slot}");
+    }
+
+    // A norm that the tensor does not hold, and a slot past the stack.
+    assert!(kernels
+        .scale_into(&engine, &ctx, &x_gpu, &inverses, 3, &stack, 0)
+        .is_err());
+    assert!(kernels
+        .scale_into(&engine, &ctx, &x_gpu, &inverses, 0, &stack, 2 * count + 1)
+        .is_err());
+}
+
 fn positive_partials(count: usize, seed: u64) -> Vec<f32> {
     values(count, seed)
         .into_iter()

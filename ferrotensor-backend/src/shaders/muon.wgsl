@@ -3,11 +3,12 @@
 // ============================================================================
 // Muon divides each update by its Frobenius norm before the Newton-Schulz
 // iterations. Reading the norm back would make the CPU wait for the GPU in
-// every optimizer step, so the norm stays on the device: muon_inverse_norm
-// adds the chunk sums that sum_squares_partial of kernels.wgsl wrote and
-// stores 1 / (norm + eps), and muon_scale_into writes the update times it
-// into one slot of the stack of matrices the iteration runs on.
-// Both kernels take their sizes from the parameters, so they do not depend on
+// every optimizer step, so the norm stays on the device: muon_finish_norms
+// adds the chunk sums that sum_squares_partial of kernels.wgsl wrote for every
+// matrix of one shape and stores 1 / (norm + eps) of each (muon_inverse_norm
+// does so for one matrix), and muon_scale_into writes an update times its
+// factor into one slot of the stack of matrices the iteration runs on.
+// The kernels take their sizes from the parameters, so they do not depend on
 // the size of a pooled buffer.
 
 @group(0) @binding(0) var<storage, read> muon_sums: array<f32>;
@@ -60,13 +61,13 @@ fn muon_finish_norms(
 @group(0) @binding(0) var<storage, read> muon_factor: array<f32>;
 @group(0) @binding(1) var<storage, read> muon_x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> muon_stack: array<f32>;
-@group(0) @binding(3) var<uniform> muon_scale_params: vec4<u32>; // elements, first of the slot, 0, 0
+@group(0) @binding(3) var<uniform> muon_scale_params: vec4<u32>; // elements, first of the slot, place of the factor, 0
 
 @compute @workgroup_size(64)
 fn muon_scale_into(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
     if (i >= muon_scale_params.x) { return; }
-    muon_stack[muon_scale_params.y + i] = muon_x[i] * muon_factor[0];
+    muon_stack[muon_scale_params.y + i] = muon_x[i] * muon_factor[muon_scale_params.z];
 }
 
 // ============================================================================

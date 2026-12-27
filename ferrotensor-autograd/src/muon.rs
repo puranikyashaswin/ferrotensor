@@ -20,7 +20,7 @@ use crate::{
     Tensor,
 };
 use ferrotensor_backend::{
-    ComputeEngine, DType, Epilogue, MuonKernels, UnifiedTensor, WgpuContext,
+    ComputeEngine, DType, Epilogue, MuonKernels, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -339,8 +339,9 @@ impl Muon {
         self.muon_step(&mats)
     }
 
-    /// The Muon update of `mats`, each a matrix with its gradient. Matrices of
-    /// one shape go through the iteration together, up to [`batch_len`] at a
+    /// The Muon update of `mats`, each a matrix with its gradient. The norms of
+    /// the updates of one shape are finished in one dispatch, and their
+    /// matrices go through the iteration together, up to [`batch_len`] at a
     /// time.
     fn muon_step(&mut self, mats: &[(&Tensor, UnifiedTensor)]) -> Result<(), String> {
         let Some((first, _)) = mats.first() else {
@@ -373,24 +374,40 @@ impl Muon {
             }
         }
         let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
+        // The chunk sums of the updates of one shape, matrix after matrix, and
+        // their inverse norms, in two buffers that every shape uses again.
+        let partials_len = shapes.iter().map(|([rows, cols], members)| {
+            members.len() * (rows * cols).div_ceil(SUM_SQUARES_CHUNK)
+        });
+        let partials = UnifiedTensor::empty(&ctx, &[partials_len.max().unwrap_or(0)]);
+        let inverses_len = shapes.iter().map(|(_, members)| members.len());
+        let inverses = UnifiedTensor::empty(&ctx, &[inverses_len.max().unwrap_or(0)]);
         for ([rows, cols], members) in shapes {
             let elements = rows * cols;
+            let chunks = elements.div_ceil(SUM_SQUARES_CHUNK);
             let step = rate * muon_scale(rows, cols);
-            for batch in members.chunks(batch_len(rows, cols, self.batch_bytes)) {
+            for (matrix, &at) in members.iter().enumerate() {
+                let (param, grad) = &mats[at];
+                let buffer = self
+                    .buffers
+                    .entry(Arc::as_ptr(&param.data) as usize)
+                    .or_insert_with(|| UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape));
+                // m = mu * m + g, then u = g + mu * m (u = m without
+                // Nesterov), written over the gradient.
+                kernels.momentum(&engine, &ctx, buffer, grad, mu, nesterov)?;
+                engine.sum_squares_partial(&ctx, grad, &partials, matrix * chunks);
+            }
+            let count = members.len();
+            kernels.finish_norms(&engine, &ctx, &partials, &inverses, chunks, count, NS_EPS)?;
+            let together = batch_len(rows, cols, self.batch_bytes);
+            for (nth, batch) in members.chunks(together).enumerate() {
                 let scratch = Scratch::new(&ctx, batch.len(), rows, cols);
                 for (slot, &at) in batch.iter().enumerate() {
-                    let (param, grad) = &mats[at];
-                    let buffer = self
-                        .buffers
-                        .entry(Arc::as_ptr(&param.data) as usize)
-                        .or_insert_with(|| {
-                            UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape)
-                        });
-                    // m = mu * m + g, then u = g + mu * m (u = m without
-                    // Nesterov), written over the gradient.
-                    kernels.momentum(&engine, &ctx, buffer, grad, mu, nesterov)?;
+                    let (_, grad) = &mats[at];
+                    let matrix = nth * together + slot;
                     let first = slot * elements;
-                    kernels.normalize_into(&engine, &ctx, grad, &scratch.x, first, NS_EPS)?;
+                    kernels
+                        .scale_into(&engine, &ctx, grad, &inverses, matrix, &scratch.x, first)?;
                 }
                 let done = newton_schulz(kernels, &engine, &ctx, &scratch)?;
                 for (slot, &at) in batch.iter().enumerate() {
