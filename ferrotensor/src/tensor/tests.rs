@@ -14,7 +14,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::device::GroupSummary;
+use crate::device::{tests::device_on, GroupSummary};
 use crate::{no_grad, Device, Tensor};
 
 /// Input generator for one argument of a case.
@@ -604,10 +604,14 @@ impl Deref for SharedGpu {
 /// compile ends in a segmentation fault in that thread. Dropping the device
 /// waits for the thread.
 ///
+/// The adapter stays, and the Vulkan instance with it: on an NVIDIA L4, making
+/// an instance per test found no GPU any more part way through the tests.
+///
 /// On DX12 one device serves every test: on WARP, its software adapter,
 /// creating a device per test failed with `OutOfMemory` after about 20 devices
 /// in one process.
 pub(crate) fn shared_gpu() -> SharedGpu {
+    static ADAPTER: OnceLock<wgpu::Adapter> = OnceLock::new();
     static DX12: OnceLock<Device> = OnceLock::new();
     HELD.with(|held| {
         if let Some(lease) = held.borrow().upgrade() {
@@ -616,9 +620,13 @@ pub(crate) fn shared_gpu() -> SharedGpu {
         // A test that panicked while holding the lock does not stop the others.
         let guard = GPU_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let device = DX12.get().cloned().unwrap_or_else(|| {
-            let device =
-                Device::gpu().expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available");
-            if device.backend() == "Dx12" {
+            let adapter = ADAPTER.get_or_init(|| {
+                let device =
+                    Device::gpu().expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available");
+                device.gpu_ctx().expect("GPU device").adapter.clone()
+            });
+            let device = device_on(adapter, adapter.limits());
+            if adapter.get_info().backend == wgpu::Backend::Dx12 {
                 DX12.get_or_init(|| device.clone());
             }
             device

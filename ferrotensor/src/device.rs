@@ -1245,7 +1245,7 @@ impl std::fmt::Debug for Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::*;
@@ -1362,16 +1362,21 @@ mod tests {
     /// its limits changed by `limits`. The caller holds the shared device's
     /// lock, so GPU tests still run one at a time.
     fn another_device(shared: &Device, limits: impl FnOnce(&mut wgpu::Limits)) -> Device {
-        let adapter = shared.gpu_ctx().expect("GPU device").adapter.clone();
+        let adapter = &shared.gpu_ctx().expect("GPU device").adapter;
         let mut required_limits = adapter.limits();
         limits(&mut required_limits);
+        device_on(adapter, required_limits)
+    }
+
+    /// A new device on `adapter`.
+    pub(crate) fn device_on(adapter: &Adapter, required_limits: wgpu::Limits) -> Device {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits,
             ..Default::default()
         }))
-        .expect("a second device");
+        .expect("a device on this adapter");
         Device {
-            kind: Kind::Gpu(Arc::new(GpuContext::new(adapter, device, queue))),
+            kind: Kind::Gpu(Arc::new(GpuContext::new(adapter.clone(), device, queue))),
         }
     }
 
