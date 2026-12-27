@@ -1,0 +1,345 @@
+//! Muon's kernels on a real device, against the same arithmetic in f64 on the
+//! host.
+//!
+//! Needs a GPU, so `#[ignore]`d by default:
+//!
+//! ```text
+//! cargo test -p ferrotensor-backend --test gpu_muon -- --ignored --test-threads=1
+//! ```
+
+#![allow(clippy::unwrap_used)]
+
+use ferrotensor_backend::{ComputeEngine, Epilogue, MuonKernels, UnifiedTensor, WgpuContext};
+
+/// Rows and columns of the matrices: smaller than a tile, a multiple of it,
+/// past it on either side or on both, wide and tall.
+const SHAPES: [(usize, usize); 10] = [
+    (1, 1),
+    (5, 3),
+    (3, 5),
+    (64, 64),
+    (65, 130),
+    (130, 65),
+    (144, 384),
+    (384, 144),
+    (200, 70),
+    (7, 262),
+];
+
+fn values(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * 0.2
+        })
+        .collect()
+}
+
+fn read(ctx: &WgpuContext, tensor: &UnifiedTensor) -> Vec<f32> {
+    pollster::block_on(tensor.to_vec(ctx)).unwrap()
+}
+
+/// `a[m, k] @ b[k, n]` in f64.
+fn product(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for l in 0..k {
+            for j in 0..n {
+                out[i * n + j] += a[i * k + l] * b[l * n + j];
+            }
+        }
+    }
+    out
+}
+
+fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    (0..rows * cols)
+        .map(|at| a[(at % rows) * cols + at / rows])
+        .collect()
+}
+
+fn wide_values(x: &[f32]) -> Vec<f64> {
+    x.iter().map(|&v| f64::from(v)).collect()
+}
+
+/// Every element of `got` is finite and within `rel` of the largest magnitude
+/// of `want`.
+fn assert_near(got: &[f32], want: &[f64], rel: f64, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let scale = want.iter().fold(0.0f64, |top, v| top.max(v.abs()));
+    for (at, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(g.is_finite(), "{what}: element {at} is {g}");
+        let difference = (f64::from(g) - w).abs();
+        assert!(
+            difference <= rel * scale,
+            "{what}: element {at} is {g}, want {w} (largest magnitude {scale})"
+        );
+    }
+}
+
+fn assert_symmetric(got: &[f32], side: usize, what: &str) {
+    for i in 0..side {
+        for j in 0..i {
+            let (below, above) = (got[i * side + j], got[j * side + i]);
+            assert_eq!(below.to_bits(), above.to_bits(), "{what}: ({i}, {j})");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_newton_schulz_products_match_the_f64_products() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    for (case, &(rows, cols)) in SHAPES.iter().enumerate() {
+        let what = format!("{rows} x {cols}");
+        let side = rows.min(cols);
+        let x = values(rows * cols, 1 + case as u64);
+        let x_wide = wide_values(&x);
+        let x_t = transpose(&x_wide, rows, cols);
+        let x_gpu = UnifiedTensor::new(&ctx, &x, &[rows, cols]);
+
+        // The Gram matrix on the shorter side.
+        let gram = UnifiedTensor::empty(&ctx, &[side, side]);
+        kernels.gram(&engine, &ctx, &x_gpu, &gram).unwrap();
+        let got_gram = read(&ctx, &gram);
+        let want_gram = if rows <= cols {
+            product(&x_wide, &x_t, rows, cols, rows)
+        } else {
+            product(&x_t, &x_wide, cols, rows, cols)
+        };
+        assert_near(&got_gram, &want_gram, 2e-6, &format!("gram of {what}"));
+        assert_symmetric(&got_gram, side, &format!("gram of {what}"));
+
+        // alpha * g @ g + beta * g.
+        let ep = Epilogue {
+            alpha: 0.7,
+            beta: -1.3,
+        };
+        let square = UnifiedTensor::empty(&ctx, &[side, side]);
+        kernels.square(&engine, &ctx, &gram, &square, ep).unwrap();
+        let got_square = read(&ctx, &square);
+        let g = wide_values(&got_gram);
+        let want_square: Vec<f64> = product(&g, &g, side, side, side)
+            .iter()
+            .zip(&g)
+            .map(|(p, s)| f64::from(ep.alpha) * p + f64::from(ep.beta) * s)
+            .collect();
+        assert_near(
+            &got_square,
+            &want_square,
+            2e-6,
+            &format!("square of {what}"),
+        );
+        assert_symmetric(&got_square, side, &format!("square of {what}"));
+
+        // alpha * (p @ x or x @ p) + beta * x.
+        let ep = Epilogue {
+            alpha: 1.0,
+            beta: 3.4445,
+        };
+        let out = UnifiedTensor::empty(&ctx, &[rows, cols]);
+        kernels
+            .apply(&engine, &ctx, &square, &x_gpu, &out, ep)
+            .unwrap();
+        let p = wide_values(&got_square);
+        let p_x = if rows <= cols {
+            product(&p, &x_wide, rows, rows, cols)
+        } else {
+            product(&x_wide, &p, rows, cols, cols)
+        };
+        let want: Vec<f64> = p_x
+            .iter()
+            .zip(&x_wide)
+            .map(|(p, s)| f64::from(ep.alpha) * p + f64::from(ep.beta) * s)
+            .collect();
+        assert_near(&read(&ctx, &out), &want, 2e-6, &format!("apply of {what}"));
+    }
+}
+
+/// The bits of each element of `tensor`.
+fn bits(ctx: &WgpuContext, tensor: &UnifiedTensor) -> Vec<u32> {
+    read(ctx, tensor).iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_stack_of_matrices_multiplies_as_each_does_alone() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let ep = Epilogue {
+        alpha: 0.7,
+        beta: -1.3,
+    };
+    const COUNT: usize = 3;
+    // One tile, several on the shorter side, wide and tall.
+    for (case, (rows, cols)) in [(5, 3), (130, 200), (200, 70), (65, 130)]
+        .into_iter()
+        .enumerate()
+    {
+        let side = rows.min(cols);
+        let elements = rows * cols;
+        let all = values(COUNT * elements, 20 + case as u64);
+        // The Gram matrices, their polynomials and the new iterates of `x`,
+        // for one matrix or for a stack.
+        let run = |x: &UnifiedTensor, lead: &[usize]| {
+            let shape = |a: usize, b: usize| [lead, &[a, b]].concat();
+            let gram = UnifiedTensor::empty(&ctx, &shape(side, side));
+            kernels.gram(&engine, &ctx, x, &gram).unwrap();
+            let square = UnifiedTensor::empty(&ctx, &shape(side, side));
+            kernels.square(&engine, &ctx, &gram, &square, ep).unwrap();
+            let out = UnifiedTensor::empty(&ctx, &shape(rows, cols));
+            kernels.apply(&engine, &ctx, &square, x, &out, ep).unwrap();
+            [bits(&ctx, &gram), bits(&ctx, &square), bits(&ctx, &out)]
+        };
+        let stack = UnifiedTensor::new(&ctx, &all, &[COUNT, rows, cols]);
+        let together = run(&stack, &[COUNT]);
+        for (slot, one) in all.chunks(elements).enumerate() {
+            let alone = run(&UnifiedTensor::new(&ctx, one, &[rows, cols]), &[]);
+            for ((name, all), one) in ["gram", "square", "apply"]
+                .iter()
+                .zip(&together)
+                .zip(&alone)
+            {
+                let part = &all[slot * one.len()..][..one.len()];
+                assert!(
+                    part == one.as_slice(),
+                    "{name} of matrix {slot} of the stack, {rows} x {cols}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn normalize_into_and_update_touch_their_slot_only() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    // More than one workgroup, and not a multiple of its size.
+    let shape = [37, 29];
+    let count = 37 * 29;
+    let x = values(count, 9);
+    let before = values(3 * count, 10);
+    let x_gpu = UnifiedTensor::new(&ctx, &x, &shape);
+    let stack = UnifiedTensor::new(&ctx, &before, &[3, 37, 29]);
+    let eps = 1e-7f32;
+    kernels
+        .normalize_into(&engine, &ctx, &x_gpu, &stack, count, eps)
+        .unwrap();
+    let after = read(&ctx, &stack);
+    let norm = x
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let want: Vec<f64> = x
+        .iter()
+        .map(|&v| f64::from(v) / (norm + f64::from(eps)))
+        .collect();
+    assert_near(&after[count..2 * count], &want, 1e-6, "the second slot");
+    for slot in [0, 2] {
+        let range = slot * count..(slot + 1) * count;
+        assert_eq!(after[range.clone()], before[range], "slot {slot}");
+    }
+
+    // alpha * update + beta * weight, the update from the third slot.
+    let ep = Epilogue {
+        alpha: -0.5,
+        beta: 0.9,
+    };
+    let w = values(count, 11);
+    let weight = UnifiedTensor::new(&ctx, &w, &shape);
+    kernels
+        .update(&engine, &ctx, &weight, &stack, 2 * count, ep)
+        .unwrap();
+    let want: Vec<f64> = w
+        .iter()
+        .zip(&before[2 * count..])
+        .map(|(&w, &u)| f64::from(ep.alpha) * f64::from(u) + f64::from(ep.beta) * f64::from(w))
+        .collect();
+    assert_near(&read(&ctx, &weight), &want, 1e-6, "the updated weight");
+
+    assert!(kernels
+        .normalize_into(&engine, &ctx, &x_gpu, &stack, 2 * count + 1, eps)
+        .is_err());
+    assert!(kernels
+        .update(&engine, &ctx, &weight, &stack, 2 * count + 1, ep)
+        .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_momentum_pass_matches_the_two_formulas() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    // More than one workgroup, and not a multiple of its size.
+    let shape = [37, 29];
+    let count = 37 * 29;
+    let mu = 0.9f32;
+    for nesterov in [true, false] {
+        let before = values(count, 7);
+        let g = values(count, 8);
+        let buffer = UnifiedTensor::new(&ctx, &before, &shape);
+        let grad = UnifiedTensor::new(&ctx, &g, &shape);
+        kernels
+            .momentum(&engine, &ctx, &buffer, &grad, mu, nesterov)
+            .unwrap();
+        let want_buffer: Vec<f64> = before
+            .iter()
+            .zip(&g)
+            .map(|(&b, &g)| f64::from(mu) * f64::from(b) + f64::from(g))
+            .collect();
+        let want_update: Vec<f64> = want_buffer
+            .iter()
+            .zip(&g)
+            .map(|(&b, &g)| {
+                if nesterov {
+                    f64::from(g) + f64::from(mu) * b
+                } else {
+                    b
+                }
+            })
+            .collect();
+        let what = format!("nesterov {nesterov}");
+        assert_near(&read(&ctx, &buffer), &want_buffer, 1e-6, &what);
+        assert_near(&read(&ctx, &grad), &want_update, 1e-6, &what);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_product_of_the_wrong_shape_is_refused() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let kernels = MuonKernels::new(&engine, &ctx).unwrap();
+    let x = UnifiedTensor::new(&ctx, &values(12, 3), &[3, 4]);
+    let small = UnifiedTensor::empty(&ctx, &[3, 3]);
+    let large = UnifiedTensor::empty(&ctx, &[4, 4]);
+    let out = UnifiedTensor::empty(&ctx, &[3, 4]);
+    assert!(kernels.gram(&engine, &ctx, &x, &large).is_err());
+    // A stack of two needs two results.
+    let two = UnifiedTensor::empty(&ctx, &[2, 3, 4]);
+    let one = UnifiedTensor::empty(&ctx, &[1, 3, 3]);
+    assert!(kernels.gram(&engine, &ctx, &two, &one).is_err());
+    assert!(kernels
+        .square(&engine, &ctx, &x, &small, Epilogue::STORE)
+        .is_err());
+    assert!(kernels
+        .apply(&engine, &ctx, &large, &x, &out, Epilogue::STORE)
+        .is_err());
+    assert!(kernels
+        .apply(&engine, &ctx, &small, &x, &small, Epilogue::STORE)
+        .is_err());
+    assert!(kernels.momentum(&engine, &ctx, &x, &out, 0.9, true).is_ok());
+    assert!(kernels
+        .momentum(&engine, &ctx, &x, &small, 0.9, true)
+        .is_err());
+}

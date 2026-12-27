@@ -827,6 +827,64 @@ fn a_matrix_past_one_dispatch_row_steps_as_the_reference() {
     assert!(worst <= 1e-4, "element {at} is off by {worst:e}");
 }
 
+/// Matrices of one shape go through the iteration together, in batches that
+/// hold a fixed number of bytes of scratch. With room for three of shape
+/// 48 x 96, seven of them take three batches, the last with one; matrices of
+/// two other shapes sit between them. Each must come out of two steps, with
+/// momentum and decay, bit for bit as it does on its own.
+#[test]
+#[ignore = "needs a GPU"]
+fn matrices_that_iterate_together_step_as_each_does_alone() {
+    let rig = rig();
+    let named_shape = |i: usize, module: &str, shape: [usize; 2]| {
+        let name = format!("model.layers.{i}.{module}.weight");
+        (name, shape.to_vec())
+    };
+    let mut layout: Vec<(String, Vec<usize>)> = (0..7)
+        .map(|i| named_shape(i, "mlp.up_proj", [48, 96]))
+        .collect();
+    layout.insert(2, named_shape(10, "mlp.down_proj", [96, 48]));
+    layout.insert(4, named_shape(11, "self_attn.q_proj", [64, 64]));
+    layout.insert(6, named_shape(12, "mlp.down_proj", [96, 48]));
+    // Three matrices of 48 x 96: the iterate twice and two 48 x 48 products.
+    let batch_bytes = 3 * 4 * 2 * (48 * 96 + 48 * 48);
+    let values_from = |seed: u64, scale: f32| -> Vec<Vec<f32>> {
+        layout
+            .iter()
+            .enumerate()
+            .map(|(i, (_, shape))| rand_vec(numel(shape), seed + i as u64, scale))
+            .collect()
+    };
+    let init = values_from(300, 1.0);
+    let grads = [values_from(400, 0.5), values_from(500, 0.5)];
+
+    let (params, named) = make_params(&rig, &layout, &init);
+    let mut muon = new_muon(&rig, &named);
+    muon.set_batch_bytes(batch_bytes);
+    assert_eq!(muon.matrix_count(), layout.len());
+    for step in &grads {
+        set_grads(&rig, &params, step);
+        muon.try_step(&params).expect("step");
+    }
+    let together = weights_of(&rig, &params);
+
+    for (at, entry) in layout.iter().enumerate() {
+        let (params, named) = make_params(
+            &rig,
+            std::slice::from_ref(entry),
+            std::slice::from_ref(&init[at]),
+        );
+        let mut muon = new_muon(&rig, &named);
+        for step in &grads {
+            set_grads(&rig, &params, std::slice::from_ref(&step[at]));
+            muon.try_step(&params).expect("step");
+        }
+        let alone = read(&rig, &params[0].data);
+        assert!(alone.iter().all(|v| v.is_finite()), "{}", entry.0);
+        assert!(bits(&alone) == bits(&together[at]), "{}", entry.0);
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn state_of_the_other_optimizer_or_the_wrong_shape_is_refused() {

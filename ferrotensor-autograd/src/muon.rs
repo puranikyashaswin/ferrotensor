@@ -10,7 +10,8 @@
 //! decoupled weight decay, then the result times `sqrt(max(1, out / in))` at
 //! Muon's own learning rate, 0.02 by default. A step reads nothing back from
 //! the device: the norm is computed and applied on the GPU, and the iteration
-//! runs in f32 on the engine's matmul kernels.
+//! runs in f32 on [`MuonKernels`], which compute the symmetric products of the
+//! iteration as such and run the matrices of one shape together.
 
 use crate::{
     AdamW, AdamWCheckpoint, Optimizer, OptimizerCheckpoint, OptimizerLoad, OptimizerTensorState,
@@ -38,6 +39,19 @@ const NS_COEFFS: (f32, f32, f32) = (3.4445, -4.775, 2.0315);
 
 /// Added to the Frobenius norm before the update is divided by it.
 const NS_EPS: f32 = 1e-7;
+
+/// The bytes of scratch the matrices of one shape that iterate together may
+/// hold. Their products share a dispatch, so that a GPU has work for all its
+/// cores; a matrix that needs more than this on its own iterates alone.
+const NS_BATCH_BYTES: usize = 64 << 20;
+
+/// How many matrices of shape `[rows, cols]` iterate together in `bytes` of
+/// scratch: each needs its iterate twice and two products on its shorter side.
+fn batch_len(rows: usize, cols: usize, bytes: usize) -> usize {
+    let side = rows.min(cols);
+    let each = 4 * 2 * (rows * cols + side * side);
+    (bytes / each.max(1)).max(1)
+}
 
 /// Whether Muon updates the parameter `name` of shape `shape`: a 2-D weight
 /// with at least two rows and two columns that is a hidden projection, so not
@@ -92,13 +106,12 @@ pub struct MuonCheckpoint {
     pub base_lr: Option<f32>,
 }
 
-/// Buffers for the Newton-Schulz iteration on one matrix, drawn from the
-/// buffer pool and returned to it when dropped.
+/// Buffers for the Newton-Schulz iteration on a stack of `count` matrices of
+/// one shape, drawn from the buffer pool and returned to it when dropped.
 struct Scratch {
-    /// Whether the matrix has more rows than columns, so that the Gram matrix
-    /// is taken on the column side.
-    tall: bool,
-    /// The iterate after one step; the other copy is the input itself.
+    /// The matrices, each divided by its norm, `[count, rows, cols]`.
+    x: UnifiedTensor,
+    /// The iterate after one step; the other copy is `x`.
     next: UnifiedTensor,
     /// `X X^T` (or `X^T X`), on the shorter side.
     gram: UnifiedTensor,
@@ -107,18 +120,18 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(ctx: &WgpuContext, rows: usize, cols: usize) -> Self {
+    fn new(ctx: &WgpuContext, count: usize, rows: usize, cols: usize) -> Self {
         let side = rows.min(cols);
         Self {
-            tall: rows > cols,
-            next: UnifiedTensor::empty(ctx, &[rows, cols]),
-            gram: UnifiedTensor::empty(ctx, &[side, side]),
-            poly: UnifiedTensor::empty(ctx, &[side, side]),
+            x: UnifiedTensor::empty(ctx, &[count, rows, cols]),
+            next: UnifiedTensor::empty(ctx, &[count, rows, cols]),
+            gram: UnifiedTensor::empty(ctx, &[count, side, side]),
+            poly: UnifiedTensor::empty(ctx, &[count, side, side]),
         }
     }
 }
 
-/// The compiled norm kernels in `slot`, compiled now if it is empty.
+/// The compiled kernels in `slot`, compiled now if it is empty.
 fn compiled<'a>(
     slot: &'a mut Option<MuonKernels>,
     engine: &ComputeEngine,
@@ -146,6 +159,9 @@ pub struct Muon {
     /// Addresses of the data of the tensors Muon updates.
     matrices: HashSet<usize>,
     buffers: HashMap<usize, UnifiedTensor>,
+    /// The scratch that the matrices of one shape iterating together may
+    /// hold.
+    batch_bytes: usize,
     /// Compiled on the first step.
     kernels: Option<MuonKernels>,
 }
@@ -170,8 +186,17 @@ impl Muon {
             base_lr: lr,
             matrices,
             buffers: HashMap::new(),
+            batch_bytes: NS_BATCH_BYTES,
             kernels: None,
         }
+    }
+
+    /// The scratch in bytes that the matrices of one shape iterating together
+    /// may hold, 64 MiB by default. The result of a step does not depend on
+    /// it. For tests and measurements.
+    #[doc(hidden)]
+    pub fn set_batch_bytes(&mut self, bytes: usize) {
+        self.batch_bytes = bytes;
     }
 
     /// How many parameters Muon updates.
@@ -205,7 +230,7 @@ impl Muon {
     /// # Errors
     ///
     /// When `update` is not a non-empty 2-D f32 tensor, or the device refuses
-    /// the norm kernels.
+    /// Muon's kernels.
     pub fn orthogonalize(
         &mut self,
         ctx: &WgpuContext,
@@ -221,19 +246,18 @@ impl Muon {
             return Err("Muon orthogonalises a non-empty f32 matrix".to_string());
         }
         let engine = Arc::clone(&self.adamw.engine);
-        let work = UnifiedTensor::empty(ctx, &update.shape);
-        engine.copy_tensor(ctx, update, &work, 0);
-        compiled(&mut self.kernels, &engine, ctx)?.normalize(&engine, ctx, &work, NS_EPS)?;
-        let scratch = Scratch::new(ctx, rows, cols);
-        let done = newton_schulz(&engine, ctx, &work, &scratch);
+        let kernels = compiled(&mut self.kernels, &engine, ctx)?;
+        let scratch = Scratch::new(ctx, 1, rows, cols);
+        kernels.normalize_into(&engine, ctx, update, &scratch.x, 0, NS_EPS)?;
+        let done = newton_schulz(kernels, &engine, ctx, &scratch)?;
         let result = UnifiedTensor::empty(ctx, &update.shape);
-        engine.copy_tensor(ctx, done, &result, 0);
+        engine.copy_tensor(ctx, &done.reshaped(&update.shape), &result, 0);
         Ok(result)
     }
 
     /// One step: Muon on the matrices that hold a gradient and AdamW on the
     /// other parameters that do. The gradients of the matrices are
-    /// overwritten with the update that went into the iteration.
+    /// overwritten with `u`, the update before the division by its norm.
     fn apply_step(&mut self, params: &[Tensor]) -> Result<(), String> {
         let mut mats: Vec<(&Tensor, UnifiedTensor)> = Vec::new();
         let mut others: Vec<Tensor> = Vec::new();
@@ -246,6 +270,12 @@ impl Muon {
                     return Err(format!(
                         "Muon needs f32 weights, but a matrix of shape {:?} is {:?}",
                         param.data.shape, param.data.dtype
+                    ));
+                }
+                if grad.shape != param.data.shape {
+                    return Err(format!(
+                        "a gradient of shape {:?} is on a matrix of shape {:?}",
+                        grad.shape, param.data.shape
                     ));
                 }
                 mats.push((param, grad));
@@ -272,7 +302,9 @@ impl Muon {
         self.muon_step(&mats)
     }
 
-    /// The Muon update of `mats`, each a matrix with its gradient.
+    /// The Muon update of `mats`, each a matrix with its gradient. Matrices of
+    /// one shape go through the iteration together, up to [`batch_len`] at a
+    /// time.
     fn muon_step(&mut self, mats: &[(&Tensor, UnifiedTensor)]) -> Result<(), String> {
         let Some((first, _)) = mats.first() else {
             return Ok(());
@@ -284,79 +316,90 @@ impl Muon {
         // which `apply_step` has checked.
         let rate = self.muon_lr * (self.adamw.lr / self.base_lr);
         let weight_decay = self.adamw.weight_decay;
-        let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
-        for (param, grad) in mats {
+        let keep = if weight_decay > 0.0 {
+            1.0 - rate * weight_decay
+        } else {
+            1.0
+        };
+        // The matrices of each shape, in the order the shapes first appear.
+        let mut shapes: Vec<([usize; 2], Vec<usize>)> = Vec::new();
+        for (at, (param, _)) in mats.iter().enumerate() {
             let [rows, cols] = *param.data.shape.as_slice() else {
                 return Err(format!(
                     "Muon updates 2-D matrices, not shape {:?}",
                     param.data.shape
                 ));
             };
-            let buffer = self
-                .buffers
-                .entry(Arc::as_ptr(&param.data) as usize)
-                .or_insert_with(|| UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape));
-            // m = mu * m + g, then u = g + mu * m, written over the gradient:
-            // `sgd_update` is `x -= rate * y`.
-            engine.gradient_scale(&ctx, buffer, mu);
-            engine.sgd_update(&ctx, buffer, grad, -1.0);
-            engine.sgd_update(&ctx, grad, buffer, -mu);
-            kernels.normalize(&engine, &ctx, grad, NS_EPS)?;
-            let scratch = Scratch::new(&ctx, rows, cols);
-            let orthogonal = newton_schulz(&engine, &ctx, grad, &scratch);
-            if weight_decay > 0.0 {
-                engine.gradient_scale(&ctx, &param.data, 1.0 - rate * weight_decay);
+            match shapes.iter_mut().find(|(shape, _)| *shape == [rows, cols]) {
+                Some((_, members)) => members.push(at),
+                None => shapes.push(([rows, cols], vec![at])),
             }
-            engine.sgd_update(&ctx, &param.data, orthogonal, rate * muon_scale(rows, cols));
+        }
+        let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
+        for ([rows, cols], members) in shapes {
+            let elements = rows * cols;
+            let step = rate * muon_scale(rows, cols);
+            for batch in members.chunks(batch_len(rows, cols, self.batch_bytes)) {
+                let scratch = Scratch::new(&ctx, batch.len(), rows, cols);
+                for (slot, &at) in batch.iter().enumerate() {
+                    let (param, grad) = &mats[at];
+                    let buffer = self
+                        .buffers
+                        .entry(Arc::as_ptr(&param.data) as usize)
+                        .or_insert_with(|| {
+                            UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape)
+                        });
+                    // m = mu * m + g, then u = g + mu * m, written over the
+                    // gradient.
+                    kernels.momentum(&engine, &ctx, buffer, grad, mu, true)?;
+                    let first = slot * elements;
+                    kernels.normalize_into(&engine, &ctx, grad, &scratch.x, first, NS_EPS)?;
+                }
+                let done = newton_schulz(kernels, &engine, &ctx, &scratch)?;
+                for (slot, &at) in batch.iter().enumerate() {
+                    let (param, _) = &mats[at];
+                    let first = slot * elements;
+                    let ep = Epilogue {
+                        alpha: -step,
+                        beta: keep,
+                    };
+                    kernels.update(&engine, &ctx, &param.data, done, first, ep)?;
+                }
+            }
         }
         Ok(())
     }
 }
 
-/// Runs the Newton-Schulz iterations on `x`, which holds the matrix divided
-/// by its norm, and returns the buffer that holds the result: `x` or the
-/// scratch copy, depending on the parity of [`NS_STEPS`]. `x` is overwritten.
+/// Runs the Newton-Schulz iterations on the matrices of `scratch.x`, each
+/// divided by its norm, and returns the buffer that holds the results: `x` or
+/// the other copy, depending on the parity of [`NS_STEPS`]. `x` is
+/// overwritten.
 ///
 /// Per step, with `A = X X^T`: `B = b A + c A A` and `X = a X + B X`. A tall
 /// matrix takes `A = X^T X` and `X = a X + X B`, which is the same iteration
 /// on the transpose (`B` is symmetric), so no transpose is ever written.
-/// The two matmuls use the epilogue `out = alpha * product + beta * out`
-/// on an `out` that starts as a copy of `A` and of `X`.
+/// `A` and `A A` are symmetric and only their lower tiles are computed.
 fn newton_schulz<'a>(
+    kernels: &MuonKernels,
     engine: &ComputeEngine,
     ctx: &WgpuContext,
-    x: &'a UnifiedTensor,
     scratch: &'a Scratch,
-) -> &'a UnifiedTensor {
+) -> Result<&'a UnifiedTensor, String> {
     let (a, b, c) = NS_COEFFS;
-    let (mut cur, mut other) = (x, &scratch.next);
+    let (mut cur, mut other) = (&scratch.x, &scratch.next);
     for _ in 0..NS_STEPS {
-        if scratch.tall {
-            engine.matmul_at(ctx, cur, cur, &scratch.gram);
-        } else {
-            engine.matmul_bt(ctx, cur, cur, &scratch.gram);
-        }
-        engine.copy_tensor(ctx, &scratch.gram, &scratch.poly, 0);
-        engine.matmul_into(
-            ctx,
-            &scratch.gram,
-            &scratch.gram,
-            &scratch.poly,
-            Epilogue { alpha: c, beta: b },
-        );
-        engine.copy_tensor(ctx, cur, other, 0);
+        kernels.gram(engine, ctx, cur, &scratch.gram)?;
+        let poly = Epilogue { alpha: c, beta: b };
+        kernels.square(engine, ctx, &scratch.gram, &scratch.poly, poly)?;
         let ep = Epilogue {
             alpha: 1.0,
             beta: a,
         };
-        if scratch.tall {
-            engine.matmul_into(ctx, cur, &scratch.poly, other, ep);
-        } else {
-            engine.matmul_into(ctx, &scratch.poly, cur, other, ep);
-        }
+        kernels.apply(engine, ctx, &scratch.poly, cur, other, ep)?;
         std::mem::swap(&mut cur, &mut other);
     }
-    cur
+    Ok(cur)
 }
 
 impl Optimizer for Muon {
@@ -507,7 +550,20 @@ impl Optimizer for Muon {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_muon_param, muon_scale};
+    use super::{batch_len, is_muon_param, muon_scale, NS_BATCH_BYTES};
+
+    #[test]
+    fn a_batch_holds_at_most_its_bytes_and_at_least_one_matrix() {
+        for (rows, cols) in [(576, 576), (576, 192), (576, 1536), (8, 8192), (1, 1)] {
+            let side: usize = rows.min(cols);
+            let each = 4 * 2 * (rows * cols + side * side);
+            let len = batch_len(rows, cols, NS_BATCH_BYTES);
+            assert!(len * each <= NS_BATCH_BYTES, "{rows} x {cols}");
+            assert!((len + 1) * each > NS_BATCH_BYTES, "{rows} x {cols}");
+        }
+        assert_eq!(batch_len(8192, 8192, NS_BATCH_BYTES), 1);
+        assert_eq!(batch_len(4, 4, 0), 1);
+    }
 
     #[test]
     fn muon_takes_the_hidden_matrices_only() {

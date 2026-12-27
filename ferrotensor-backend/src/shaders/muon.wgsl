@@ -5,7 +5,8 @@
 // iterations. Reading the norm back would make the CPU wait for the GPU in
 // every optimizer step, so the norm stays on the device: muon_inverse_norm
 // adds the chunk sums that sum_squares_partial of kernels.wgsl wrote and
-// stores 1 / (norm + eps), and muon_scale_by multiplies the update by it.
+// stores 1 / (norm + eps), and muon_scale_into writes the update times it
+// into one slot of the stack of matrices the iteration runs on.
 // Both kernels take their sizes from the parameters, so they do not depend on
 // the size of a pooled buffer.
 
@@ -24,12 +25,201 @@ fn muon_inverse_norm() {
 }
 
 @group(0) @binding(0) var<storage, read> muon_factor: array<f32>;
-@group(0) @binding(1) var<storage, read_write> muon_x: array<f32>;
-@group(0) @binding(2) var<uniform> muon_scale_params: vec4<u32>; // elements, 0, 0, 0
+@group(0) @binding(1) var<storage, read> muon_x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> muon_stack: array<f32>;
+@group(0) @binding(3) var<uniform> muon_scale_params: vec4<u32>; // elements, first of the slot, 0, 0
 
 @compute @workgroup_size(64)
-fn muon_scale_by(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn muon_scale_into(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let i = gid.x + gid.y * nwg.x * 64u;
     if (i >= muon_scale_params.x) { return; }
-    muon_x[i] = muon_x[i] * muon_factor[0];
+    muon_stack[muon_scale_params.y + i] = muon_x[i] * muon_factor[0];
+}
+
+// ============================================================================
+// MUON: THE UPDATE OF ONE WEIGHT
+// ============================================================================
+// weight = beta * weight + alpha * update, the decoupled weight decay and the
+// step in one pass, with the update read from one slot of a stack.
+
+@group(0) @binding(0) var<storage, read> muon_results: array<f32>;
+@group(0) @binding(1) var<storage, read_write> muon_weight: array<f32>;
+@group(0) @binding(2) var<uniform> muon_update_params: vec4<u32>; // elements, first of the slot, bits of alpha, bits of beta
+
+@compute @workgroup_size(64)
+fn muon_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= muon_update_params.x) { return; }
+    let alpha = bitcast<f32>(muon_update_params.z);
+    let beta = bitcast<f32>(muon_update_params.w);
+    muon_weight[i] = beta * muon_weight[i] + alpha * muon_results[muon_update_params.y + i];
+}
+
+// ============================================================================
+// MUON: THE MOMENTUM PASS
+// ============================================================================
+// buffer = mu * buffer + grad, then grad = grad + mu * buffer (Nesterov) or
+// grad = buffer: one pass over both tensors.
+
+@group(0) @binding(0) var<storage, read_write> muon_buffer: array<f32>;
+@group(0) @binding(1) var<storage, read_write> muon_grad: array<f32>;
+@group(0) @binding(2) var<uniform> muon_momentum_params: vec4<u32>; // elements, bits of mu, nesterov, 0
+
+@compute @workgroup_size(64)
+fn muon_momentum(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= muon_momentum_params.x) { return; }
+    let mu = bitcast<f32>(muon_momentum_params.y);
+    let g = muon_grad[i];
+    let b = mu * muon_buffer[i] + g;
+    muon_buffer[i] = b;
+    if (muon_momentum_params.z != 0u) {
+        muon_grad[i] = g + mu * b;
+    } else {
+        muon_grad[i] = b;
+    }
+}
+
+// ============================================================================
+// MUON: THE PRODUCTS OF THE NEWTON-SCHULZ ITERATIONS
+// ============================================================================
+// out[M, N] = alpha * op(a) @ op(b) + beta * src for row-major f32 matrices,
+// where mp_params[0].w selects the operand layout:
+//   0: a is [M, K], b is [K, N]
+//   1: a is [M, K], b is [N, K]   (a @ b^T)
+//   2: a is [K, M], b is [K, N]   (a^T @ b)
+// The tile, the register blocking and the order of the additions are those of
+// matmul_blocked (matmul.wgsl). Two things differ.
+//   * Each operand is staged along its storage order, so that neighbouring
+//     threads read neighbouring elements in every layout.
+//   * With mp_params[1].z set the product is symmetric (x @ x^T, x^T @ x, or
+//     g @ g of a symmetric g). Only the tiles on and below the diagonal are
+//     computed, and each value is written to both of its places. The result is
+//     that of the full product.
+// With beta = 0 the kernel never reads src.
+// The z of the dispatch counts the matrices of a stack. Every operand holds
+// them one after another, and each z computes one of them.
+
+const MP_BM: u32 = 64u;
+const MP_BN: u32 = 64u;
+const MP_BK: u32 = 16u;
+const MP_BS_ROW: u32 = 17u;
+
+@group(0) @binding(0) var<storage, read> mp_a: array<f32>;
+@group(0) @binding(1) var<storage, read> mp_b: array<f32>;
+@group(0) @binding(2) var<storage, read> mp_src: array<f32>;
+@group(0) @binding(3) var<storage, read_write> mp_out: array<f32>;
+@group(0) @binding(4) var<uniform> mp_params: array<vec4<u32>, 2>; // [M, K, N, mode], [alpha, beta, symmetric, 0]
+
+var<workgroup> mp_as4: array<vec4<f32>, 256>; // [MP_BK][MP_BM / 4]
+var<workgroup> mp_bs4: array<vec4<f32>, 272>; // [MP_BK][MP_BS_ROW], last vec4 unused
+
+fn mp_store(i: u32, v: f32) {
+    let beta = bitcast<f32>(mp_params[1].y);
+    var o = bitcast<f32>(mp_params[1].x) * v;
+    if (beta != 0.0) { o = o + beta * mp_src[i]; }
+    mp_out[i] = o;
+}
+
+// `base` is where the operand's matrix of this z starts.
+fn mp_load_a(base: u32, gm: u32, gk: u32, m: u32, k: u32, mode: u32) -> f32 {
+    if (gm >= m || gk >= k) { return 0.0; }
+    if (mode == 2u) { return mp_a[base + gk * m + gm]; }
+    return mp_a[base + gm * k + gk];
+}
+
+fn mp_load_b(base: u32, gk: u32, gn: u32, k: u32, n: u32, mode: u32) -> f32 {
+    if (gn >= n || gk >= k) { return 0.0; }
+    if (mode == 1u) { return mp_b[base + gn * k + gk]; }
+    return mp_b[base + gk * n + gn];
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn muon_product(
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let m = mp_params[0].x;
+    let k = mp_params[0].y;
+    let n = mp_params[0].z;
+    let mode = mp_params[0].w;
+    let symmetric = mp_params[1].z != 0u;
+    // The tiles above the diagonal of a symmetric product are written by the
+    // tiles below it.
+    if (symmetric && wg.x > wg.y) { return; }
+    let mirror = symmetric && wg.x < wg.y;
+    // Whether consecutive k of one row are adjacent in the operand's storage.
+    let a_k_inner = mode != 2u;
+    let b_k_inner = mode == 1u;
+    let row0 = wg.y * MP_BM;
+    let col0 = wg.x * MP_BN;
+    let base_a = wg.z * m * k;
+    let base_b = wg.z * k * n;
+    let base_out = wg.z * m * n;
+
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+
+    for (var k0 = 0u; k0 < k; k0 += MP_BK) {
+        for (var idx = lidx; idx < MP_BK * MP_BM / 4u; idx += 256u) {
+            var kk = idx / (MP_BM / 4u);
+            var m4 = (idx % (MP_BM / 4u)) * 4u;
+            if (a_k_inner) {
+                kk = idx % MP_BK;
+                m4 = (idx / MP_BK) * 4u;
+            }
+            let gk = k0 + kk;
+            let gm = row0 + m4;
+            mp_as4[kk * (MP_BM / 4u) + m4 / 4u] = vec4<f32>(
+                mp_load_a(base_a, gm, gk, m, k, mode),
+                mp_load_a(base_a, gm + 1u, gk, m, k, mode),
+                mp_load_a(base_a, gm + 2u, gk, m, k, mode),
+                mp_load_a(base_a, gm + 3u, gk, m, k, mode),
+            );
+        }
+        for (var idx = lidx; idx < MP_BK * MP_BN / 4u; idx += 256u) {
+            var kk = idx / (MP_BN / 4u);
+            var n4 = (idx % (MP_BN / 4u)) * 4u;
+            if (b_k_inner) {
+                kk = idx % MP_BK;
+                n4 = (idx / MP_BK) * 4u;
+            }
+            let gk = k0 + kk;
+            let gn = col0 + n4;
+            mp_bs4[kk * MP_BS_ROW + n4 / 4u] = vec4<f32>(
+                mp_load_b(base_b, gk, gn, k, n, mode),
+                mp_load_b(base_b, gk, gn + 1u, k, n, mode),
+                mp_load_b(base_b, gk, gn + 2u, k, n, mode),
+                mp_load_b(base_b, gk, gn + 3u, k, n, mode),
+            );
+        }
+        workgroupBarrier();
+
+        for (var kk = 0u; kk < MP_BK; kk++) {
+            let a0 = mp_as4[kk * (MP_BM / 4u) + lid.y];
+            let b0 = mp_bs4[kk * MP_BS_ROW + lid.x];
+            acc0 = fma(vec4<f32>(a0.x), b0, acc0);
+            acc1 = fma(vec4<f32>(a0.y), b0, acc1);
+            acc2 = fma(vec4<f32>(a0.z), b0, acc2);
+            acc3 = fma(vec4<f32>(a0.w), b0, acc3);
+        }
+        workgroupBarrier();
+    }
+
+    var acc = array<vec4<f32>, 4>(acc0, acc1, acc2, acc3);
+    let col = col0 + lid.x * 4u;
+    for (var i = 0u; i < 4u; i++) {
+        let r = row0 + lid.y * 4u + i;
+        if (r >= m) { break; }
+        for (var j = 0u; j < 4u; j++) {
+            let c = col + j;
+            if (c >= n) { break; }
+            let v = acc[i][j];
+            mp_store(base_out + r * n + c, v);
+            if (mirror) { mp_store(base_out + c * n + r, v); }
+        }
+    }
 }
