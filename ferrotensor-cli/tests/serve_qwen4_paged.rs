@@ -159,9 +159,10 @@ fn parse_sse(body: &str) -> (String, usize, usize, bool) {
 
 fn check_four_concurrent_requests(label: &str, model_dir: &Path, extra: &[&str]) {
     let server = ServerGuard::start(model_dir, extra);
-    // Keep the shared system prompt over one full cache page (PAGE = 128 tokens)
-    // while staying inside --context 256 so page-boundary prefix reuse fires.
-    let shared_system = "You are a concise calculator that answers directly. ".repeat(3);
+    // Keep the shared system prompt at or above MIN_BRANCH (256 tokens on the
+    // byte-level fixture tokenizer) while staying inside --context 512 so Floor
+    // saves a shared branch state that survives four-way state eviction.
+    let shared_system = "You are a concise calculator that answers directly. ".repeat(6);
     let users = [
         "Compute 1+1 and reply.",
         "Compute 2+2 and reply.",
@@ -191,9 +192,15 @@ fn check_four_concurrent_requests(label: &str, model_dir: &Path, extra: &[&str])
         let (status, resp) = http_request(&server.addr, "POST", "/v1/chat/completions", Some(body))
             .expect("single request");
         assert_eq!(status, 200, "{label} single {i}: {resp}");
-        let (text, _cached, completion, done) = parse_sse(&resp);
+        let (text, cached, completion, done) = parse_sse(&resp);
         assert!(done, "{label} single {i} missing [DONE]");
         assert!(completion > 0, "{label} single {i} empty completion");
+        if i >= 2 {
+            assert!(
+                cached >= 256,
+                "{label} single {i} expected shared branch prefix hit (>= 256), got cached={cached}"
+            );
+        }
         expected.push(text);
     }
 
@@ -221,8 +228,8 @@ fn check_four_concurrent_requests(label: &str, model_dir: &Path, extra: &[&str])
         assert!(done, "{label} concurrent {i} missing [DONE]");
         assert!(completion > 0, "{label} concurrent {i} empty completion");
         assert!(
-            cached > 0,
-            "{label} concurrent {i} expected shared prefix cache hit, got cached={cached}"
+            cached >= 256,
+            "{label} concurrent {i} expected shared prefix cache hit (>= 256), got cached={cached}"
         );
         assert_eq!(&got, want, "{label} concurrent {i} text mismatch");
     }
