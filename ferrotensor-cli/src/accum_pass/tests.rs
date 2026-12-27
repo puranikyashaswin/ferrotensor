@@ -284,6 +284,7 @@ fn smollm2_estimator<'a>(args: &'a TrainArgs, config: &'a Lfm2Config) -> Estimat
             context: 8192,
             vocab: 49_152,
         },
+        tied: false,
         lora: true,
         precision: plan::Precision::F16,
         adapter_mib: 48,
@@ -468,14 +469,14 @@ fn free_memory_is_read_from_meminfo_and_vm_stat() {
 /// sequence at a time through the trainer's unpacked path.
 mod gpu {
     use super::*;
-    use crate::{build_model, load_base, select_train_params, Device, ModelArgs, Q4Args};
+    use crate::{build_model_sharing, load_base, select_train_params, Device, ModelArgs, Q4Args};
     use ferrotensor_autograd::{AdamW, Optimizer};
     use ferrotensor_backend::KernelTiming;
     use ferrotensor_graph::lfm::Lfm2Model;
     use ferrotensor_loader::tokenizer::{byte_level_tokenizer_json, BYTE_LEVEL_VOCAB_SIZE};
     use ferrotensor_loader::WeightsContext;
     use ferrotensor_trainer::checkpoint::{LoraMetadata, TrainingState};
-    use ferrotensor_trainer::pretrain::write_random_llama;
+    use ferrotensor_trainer::pretrain::{write_random_llama, write_random_tied_llama};
     use ferrotensor_trainer::TrainingExample;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -546,6 +547,11 @@ mod gpu {
 
     /// [`model_dir`] at hidden width `hidden`.
     fn model_dir_of(tag: &str, hidden: usize) -> PathBuf {
+        written_model(tag, hidden, false)
+    }
+
+    /// [`model_dir_of`], with tied embeddings when `tied`.
+    fn written_model(tag: &str, hidden: usize, tied: bool) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ferrotensor-pack-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("model directory");
@@ -557,7 +563,12 @@ mod gpu {
             context: 128,
             vocab: BYTE_LEVEL_VOCAB_SIZE,
         };
-        write_random_llama(&dir, &size, 3).expect("model");
+        let write = if tied {
+            write_random_tied_llama
+        } else {
+            write_random_llama
+        };
+        write(&dir, &size, 3).expect("model");
         let tokenizer = byte_level_tokenizer_json().to_string();
         std::fs::write(dir.join("tokenizer.json"), tokenizer).expect("tokenizer");
         dir
@@ -589,6 +600,8 @@ mod gpu {
         clip: Option<f32>,
         checkpoint: bool,
         step: Step,
+        /// The model on disk has tied embeddings, as `pretrain` writes it.
+        tied: bool,
     }
 
     const LORA: Setup = Setup {
@@ -601,12 +614,16 @@ mod gpu {
         clip: None,
         checkpoint: false,
         step: PROPORTIONAL,
+        tied: false,
     };
 
     const FULL: Setup = Setup {
         modules: "full",
         ..LORA
     };
+
+    /// Full training of a model whose embedding table is also its head.
+    const TIED: Setup = Setup { tied: true, ..FULL };
 
     /// The model of `dir` as `train` builds it, and the tensors it trains in
     /// name order.
@@ -624,7 +641,9 @@ mod gpu {
             trained_modules: None,
             pissa_base: None,
         };
-        let model = build_model(base, lora.then_some(&meta), !lora).expect("model");
+        // As `pretrain` builds it: a head with no tensor of its own trains as
+        // one with the embedding table.
+        let model = build_model_sharing(base, lora.then_some(&meta), !lora, !lora).expect("model");
         let named = select_train_params(&model, setup.modules).expect("parameters");
         let model = if lora {
             model
@@ -902,7 +921,7 @@ mod gpu {
     /// Runs `setup` with one batch per pass and with each of `per_pass`, and
     /// asserts they did the same in the given count of passes.
     fn assert_parity(name: &str, f32_weights: bool, setup: Setup, per_pass: &[(usize, usize)]) {
-        let dir = model_dir(name);
+        let dir = written_model(name, 32, setup.tied);
         let base = base(&dir, f32_weights);
         let one = run(&base, &dir, setup, 1, true);
         assert_eq!(one.recorded.len(), one.steps.len(), "every step recorded");
@@ -925,6 +944,65 @@ mod gpu {
     #[ignore = "needs a GPU"]
     fn full_parameter_training_is_the_same_with_2_4_and_8_batches_per_pass() {
         assert_parity("full", true, FULL, &[(2, 12), (4, 6), (8, 3)]);
+    }
+
+    /// The one gradient of a tied table takes what the lookup and the head
+    /// add, whether the batches run in one pass or in one pass each.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_tied_model_trains_the_same_with_2_4_and_8_batches_per_pass() {
+        assert_parity("tied", true, TIED, &[(2, 12), (4, 6), (8, 3)]);
+    }
+
+    /// The estimate holds the table of a tied model once: an untied model of
+    /// the same size also holds its head, with a gradient and two moments.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_estimate_of_a_tied_model_counts_its_table_once() {
+        let args = train_args(&[
+            "--model",
+            "m",
+            "--data",
+            "d",
+            "--train-modules",
+            "full",
+            "--grad-accum",
+            "8",
+        ]);
+        let dataset = corpus();
+        let [tied, untied] = [true, false].map(|is_tied| {
+            let dir = written_model(&format!("table-{is_tied}"), 512, is_tied);
+            let base = base(&dir, true);
+            let setup = Setup {
+                tied: is_tied,
+                ..FULL
+            };
+            let (model, names, params) = trainable(&base, &dir, setup);
+            let (trainer, _) = trainer(&base, model, &names, setup, false);
+            let params: HashMap<String, Tensor> = names.into_iter().zip(params).collect();
+            let run = Run {
+                resumed: None,
+                args: &args,
+                base: &base,
+                trainer: &trainer,
+                params: &params,
+                dataset: &dataset,
+                pairs: &[],
+                total_steps: 3,
+            };
+            let estimator = Estimator::new(&run, adapter_report(&base.ctx).as_ref());
+            assert_eq!(estimator.tied, is_tied);
+            let need = estimator.need(&[pass(1, 33, 33)], 1).expect("a need");
+            std::fs::remove_dir_all(&dir).expect("remove the model");
+            need
+        });
+        // Value, gradient and two moments of f32: 16 bytes a value.
+        let table = (16 * BYTE_LEVEL_VOCAB_SIZE * 512) as u64 / MIB;
+        let saved = untied.peak - tied.peak;
+        assert!(
+            saved == table || saved == table + 1,
+            "{saved} MiB saved, the table is {table}"
+        );
     }
 
     #[test]

@@ -385,6 +385,8 @@ struct Estimator<'a> {
     args: &'a TrainArgs,
     config: &'a Lfm2Config,
     size: LlamaSize,
+    /// The embedding table is also the output head.
+    tied: bool,
     lora: bool,
     precision: plan::Precision,
     /// The trained tensors with their gradients and AdamW moments.
@@ -424,6 +426,7 @@ impl<'a> Estimator<'a> {
             .map(|(_, t)| 3 * t.data.shape.last().copied().unwrap_or(0))
             .sum();
         let limits = base.ctx.device.limits();
+        let model = &run.trainer.model;
         Self {
             args,
             config,
@@ -435,6 +438,7 @@ impl<'a> Estimator<'a> {
                 context: config.max_position_embeddings.unwrap_or(0),
                 vocab: config.vocab_size,
             },
+            tied: Arc::ptr_eq(&model.lm_head.weight.data, &model.embed_tokens.data),
             lora: args.train_modules.eq_ignore_ascii_case("lora"),
             precision,
             // f32 value, gradient and the two moments.
@@ -504,6 +508,7 @@ impl<'a> Estimator<'a> {
         } else {
             estimate_pretrain(
                 &self.size,
+                self.tied,
                 1,
                 pass.active,
                 args.precision,
@@ -590,7 +595,7 @@ impl<'a> Estimator<'a> {
         let budget = if self.lora {
             (peak as f64 / (1.0 - self.margin)).ceil() as u64
         } else {
-            needed_budget_mib(peak, &self.size, self.margin)
+            needed_budget_mib(peak, &self.size, self.tied, self.margin)
         };
         Ok(Need { peak, budget })
     }
