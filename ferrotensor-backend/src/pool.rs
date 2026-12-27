@@ -117,6 +117,8 @@ pub struct BufferPool {
     time_creates: AtomicBool,
     /// Wall time spent in `create_buffer` for requests no idle buffer served.
     create_nanos: AtomicU64,
+    /// Set by [`set_exact_sizes`](Self::set_exact_sizes).
+    exact_sizes: AtomicBool,
     /// Buffers in use that are larger than the tensor they hold, with the
     /// tensor's bytes after wgpu's rounding.
     bound: Mutex<HashMap<Buffer, u64>>,
@@ -253,6 +255,7 @@ impl BufferPool {
             reused: AtomicU64::new(0),
             time_creates: AtomicBool::new(false),
             create_nanos: AtomicU64::new(0),
+            exact_sizes: AtomicBool::new(false),
             bound: Mutex::new(HashMap::new()),
             bound_count: AtomicUsize::new(0),
         }
@@ -313,6 +316,14 @@ impl BufferPool {
     )]
     pub fn max_pooled_bytes(&self) -> u64 {
         self.buffers.lock().unwrap().max_pooled_bytes
+    }
+
+    /// Creates new buffers at the size asked for, not at its [`size_class`],
+    /// and reuses an idle one only when it is of that size (`true`). For work
+    /// whose buffers are not kept for reuse, where rounding up only holds
+    /// memory.
+    pub(crate) fn set_exact_sizes(&self, on: bool) {
+        self.exact_sizes.store(on, Relaxed);
     }
 
     /// Keep buffers returned beyond the cap for reuse until the GPU has
@@ -377,7 +388,8 @@ impl BufferPool {
     )]
     pub fn get(&self, device: &Device, size: u64) -> Arc<Buffer> {
         let exact = wgpu_buffer_size(size);
-        let class = size_class(size);
+        let only_exact = self.exact_sizes.load(Relaxed);
+        let class = if only_exact { exact } else { size_class(size) };
         let mut state = self.buffers.lock().unwrap();
         // The exact size is the second try: a class the device cannot
         // allocate (see below) is created, and returned, at the exact size.
@@ -389,7 +401,7 @@ impl BufferPool {
         // the cap holds idle, so each class would be trimmed before its
         // length came back. A larger idle buffer, up to `MAX_REUSE_RATIO`
         // times the class, serves the request instead of a new one.
-        if idle.is_none() {
+        if idle.is_none() && !only_exact {
             idle = state.lists.take_up_to(class, max_reuse_size(class));
         }
         if let Some((taken, buffer)) = idle {

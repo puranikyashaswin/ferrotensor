@@ -3,7 +3,7 @@
 //! and stays right when a step is longer than the plan, holds a tensor past
 //! its end, or binds two tensors of one slab. Slabs released between two
 //! steps are freed and made again, and a pass larger than any before at its
-//! place frees them before it runs.
+//! place frees them before it runs. A traced step rounds no buffer up.
 //!
 //! Needs a GPU, so `#[ignore]`d by default:
 //!
@@ -102,6 +102,29 @@ fn steps_from_the_arena_give_the_pool_values() {
     drop(arena);
     assert!(ctx.arena_slab_bytes().is_empty());
     assert_eq!(bits(&work(&ctx, &engine, &inputs[0])), expected[0]);
+}
+
+/// A traced step rounds no buffer up to a size class, so it holds what a
+/// planned step holds. Outside it the pool rounds as before.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_traced_step_rounds_no_buffer_up() {
+    let (ctx, _) = gpu();
+    // 400,000 bytes lie between two size classes.
+    let make = || UnifiedTensor::empty(&ctx, &[100_000]);
+    let slack = || ctx.memory().current().pool_slack_bytes;
+    let before = make();
+    assert!(slack() > 0);
+    drop(before);
+    let mut arena = StaticArena::new(Arc::clone(&ctx));
+    arena.resume();
+    let traced = make();
+    assert_eq!(slack(), 0);
+    drop(traced);
+    arena.finish_step().unwrap();
+    drop(arena);
+    let _after = make();
+    assert!(slack() > 0);
 }
 
 #[test]

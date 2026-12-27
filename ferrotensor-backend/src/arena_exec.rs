@@ -782,12 +782,14 @@ impl WgpuContext {
         }
     }
 
-    /// Has the pool keep nothing while a step is traced, so that the step
-    /// leaves no idle buffers behind.
+    /// Has the pool keep nothing and round nothing up while a step is traced,
+    /// so that the step leaves no idle buffers behind and holds no more than
+    /// a planned step does.
     fn keep_no_idle_buffers(&self, inner: &mut Inner) {
         inner.pool_settings = Some((self.pool.max_pooled_bytes(), self.pool.overflow()));
         self.pool.set_overflow(false);
         self.pool.set_max_pooled_bytes(0);
+        self.pool.set_exact_sizes(true);
     }
 
     /// Moves served tensors that are still held out of the slabs: each gets a
@@ -844,6 +846,7 @@ impl WgpuContext {
         if let Some((max, overflow)) = settings {
             self.pool.set_max_pooled_bytes(max);
             self.pool.set_overflow(overflow);
+            self.pool.set_exact_sizes(false);
         }
         self.move_out(held);
         self.arena.settle(&self.arena.lock());
