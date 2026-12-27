@@ -120,6 +120,8 @@ impl Staging {
                 usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: true,
             });
+            ctx.memory()
+                .log_line(|| format!("untracked\t{}\tupload-staging", buffer.size()));
             self.buffers.push(Buffer {
                 buffer,
                 phase: Phase::Mapped,

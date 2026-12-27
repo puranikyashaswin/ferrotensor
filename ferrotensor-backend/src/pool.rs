@@ -2,6 +2,7 @@ use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, MemoryTracker};
 use crate::metal::Pins;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
@@ -386,7 +387,9 @@ impl BufferPool {
         clippy::unwrap_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
+    #[track_caller]
     pub fn get(&self, device: &Device, size: u64) -> Arc<Buffer> {
+        let site = Location::caller();
         let exact = wgpu_buffer_size(size);
         let only_exact = self.exact_sizes.load(Relaxed);
         let class = if only_exact { exact } else { size_class(size) };
@@ -441,6 +444,13 @@ impl BufferPool {
             self.create_nanos.fetch_add(nanos, Relaxed);
         }
         self.note_bound(&buffer, exact);
+        self.tracker.log_line(|| {
+            format!(
+                "buffer\t{}\t{}\tpool\t{site}",
+                buffer.size(),
+                self.tracker.category().name()
+            )
+        });
         buffer
     }
 

@@ -26,12 +26,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::{discriminant, Discriminant};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoder, ComputePipeline};
 
 use crate::bind_cache::BindGroupCache;
-use crate::memory::{wgpu_buffer_size, Allocation};
+use crate::memory::{wgpu_buffer_size, Allocation, MemoryTracker};
 use crate::{DType, MemoryCategory, WgpuContext};
 
 /// The first step, traced while the pool keeps nothing, waits for the GPU once
@@ -68,6 +69,11 @@ impl AllocSite {
             dtype: discriminant(&dtype),
             rank,
         }
+    }
+
+    /// `file:line:column` and the rank, as fields of a memory log line.
+    fn logged(&self) -> String {
+        format!("{}:{}:{}\t{}", self.file, self.line, self.column, self.rank)
     }
 }
 
@@ -275,6 +281,8 @@ pub(crate) struct Arena {
     /// Set while a step is open or any stand-in has a target.
     engaged: AtomicBool,
     inner: Mutex<Inner>,
+    /// The context's tracker, when it writes a memory log.
+    log: OnceLock<Arc<MemoryTracker>>,
 }
 
 /// Held by a traced or served tensor; its drop ends the lifetime.
@@ -357,6 +365,17 @@ impl Arena {
         self.engaged.load(Ordering::Acquire)
     }
 
+    /// Has the arena write what it does to the memory log of `tracker`.
+    pub(crate) fn log_into(&self, tracker: Arc<MemoryTracker>) {
+        self.log.get_or_init(|| tracker);
+    }
+
+    fn log_line(&self, line: impl FnOnce() -> String) {
+        if let Some(tracker) = self.log.get() {
+            tracker.log_line(line);
+        }
+    }
+
     /// A stand-in for the planned place of the next temporary of `site`, or
     /// `None` when the caller is to make the buffer itself.
     pub(crate) fn serve(
@@ -383,6 +402,7 @@ impl Arena {
             .and_then(|&index| inner.slots.get(index))
         else {
             window.misfits += 1;
+            self.log_line(|| format!("misfit\t{}\t{bytes}\tno-slot", site.logged()));
             return None;
         };
         let (place, stand_in) = (slot.place?, Arc::clone(slot.stand_in.as_ref()?));
@@ -390,6 +410,14 @@ impl Arena {
         let slab = inner.slabs.get(place.slab)?;
         if size > place.bytes || in_use(&window.taken, place) {
             window.misfits += 1;
+            self.log_line(|| {
+                let why = if size > place.bytes {
+                    "too-small"
+                } else {
+                    "in-use"
+                };
+                format!("misfit\t{}\t{size}\t{why}", site.logged())
+            });
             return None;
         }
         window
@@ -431,6 +459,14 @@ impl Arena {
         let window = inner.window.as_mut()?;
         if !inner.slots.is_empty() || window.retraced {
             inner.counters.allocated += 1;
+            let retraced = u8::from(window.retraced);
+            self.log_line(|| {
+                format!(
+                    "outside\t{}\t{}\t{retraced}",
+                    site.logged(),
+                    wgpu_buffer_size(bytes)
+                )
+            });
         }
         let node = window.push(buffer, site, wgpu_buffer_size(bytes), false);
         Some(ArenaTicket {
@@ -489,6 +525,7 @@ impl Arena {
         let capturing = self.capturing();
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let probes_before = self.log.get().map(|_| inner.probes.bytes());
         let seen: Vec<(Option<usize>, Option<Buffer>)> = bound
             .iter()
             .map(|&(_, buffer, _)| {
@@ -523,6 +560,12 @@ impl Arena {
                 }
             }
         }
+        if let Some(before) = probes_before {
+            let made = inner.probes.bytes() - before;
+            if made > 0 {
+                self.log_line(|| format!("untracked\t{made}\tarena-probe"));
+            }
+        }
         inner.counters.moved += moved.len() as u64;
         inner.counters.allocated += moved.len() as u64;
         if let Some(window) = inner.window.as_mut().filter(|_| capturing) {
@@ -543,6 +586,12 @@ struct Probes {
 }
 
 impl Probes {
+    /// Bytes of the buffers the probes made.
+    fn bytes(&self) -> u64 {
+        let made = self.shared.iter().chain(self.spare.values());
+        made.map(Buffer::size).sum()
+    }
+
     /// Records, without submitting, a dispatch that binds two ranges of one
     /// buffer at the bindings `bound[pair.0]` and `bound[pair.1]`, and reports
     /// whether wgpu refused it.
@@ -648,6 +697,38 @@ fn keep_fitting<T>(old: Vec<T>, size: impl Fn(&T) -> u64, need: &[u64]) -> Vec<O
     kept
 }
 
+/// The memory log's line for a new layout: its slabs, those made and their
+/// bytes, those kept, those of the last layout that were dropped and their
+/// bytes, the stand-ins, and the microseconds spent waiting for the GPU.
+fn install_line(
+    layout: &ArenaLayout,
+    (old, old_bytes): (usize, u64),
+    kept: &[Option<Slab>],
+    waited: u128,
+) -> String {
+    let slabs = layout.slab_bytes.len();
+    let kept_slabs = kept.iter().flatten().count();
+    let kept_bytes: u64 = kept.iter().flatten().map(|slab| slab.bytes).sum();
+    let made_bytes: u64 = layout
+        .slab_bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| kept.get(i).is_none_or(Option::is_none))
+        .map(|(_, &bytes)| wgpu_buffer_size(bytes))
+        .sum();
+    format!(
+        "install\t{slabs}\t{}\t{made_bytes}\t{kept_slabs}\t{}\t{}\t{}\t{waited}",
+        slabs - kept_slabs,
+        old - kept_slabs,
+        old_bytes - kept_bytes,
+        layout
+            .slots
+            .iter()
+            .filter(|slot| slot.place.is_some())
+            .count()
+    )
+}
+
 /// A 4-byte buffer that stands for a place. Its usage lets it be neither bound
 /// nor copied.
 fn stand_in(device: &wgpu::Device) -> Arc<Buffer> {
@@ -703,6 +784,8 @@ impl WgpuContext {
                 continue;
             };
             let own = storage(&self.device, "Arena Moved", target.capacity);
+            self.memory()
+                .log_line(|| format!("moved\t{}\t{}\trebound", target.capacity, target.bytes));
             self.record(|encoder| {
                 encoder.copy_buffer_to_buffer(&target.buffer, target.offset, &own, 0, target.bytes);
             });
@@ -775,6 +858,8 @@ impl WgpuContext {
                 None => Vec::new(),
             }
         };
+        self.memory()
+            .log_line(|| format!("retrace\t{}", held.len()));
         self.move_out(held);
         // Frees the slabs and the pool's idle buffers.
         self.arena_install(&ArenaLayout::default());
@@ -804,6 +889,8 @@ impl WgpuContext {
     fn move_out(&self, held: Vec<(Buffer, Target)>) {
         for (stand, target) in held {
             let own = storage(&self.device, "Arena Outlived", target.capacity);
+            self.memory()
+                .log_line(|| format!("moved\t{}\t{}\toutlived", target.capacity, target.bytes));
             self.record(|encoder| {
                 encoder.copy_buffer_to_buffer(&target.buffer, target.offset, &own, 0, target.bytes);
             });
@@ -872,8 +959,9 @@ impl WgpuContext {
     /// them. A slab of the last layout is kept when a new one needs as much or
     /// nearly as much. Call it between steps.
     pub fn arena_install(&self, layout: &ArenaLayout) {
+        let started = self.memory().log().map(|_| Instant::now());
         self.synchronize();
-        let (kept, again) = {
+        let (kept, again, old_slabs) = {
             let mut inner = self.arena.lock();
             let inner = &mut *inner;
             let again = !inner.slabs.is_empty() || std::mem::take(&mut inner.regrow);
@@ -885,15 +973,22 @@ impl WgpuContext {
             }
             inner.queues.clear();
             let old = std::mem::take(&mut inner.slabs);
+            let old_slabs = (old.len(), old.iter().map(|slab| slab.bytes).sum::<u64>());
             (
                 keep_fitting(old, |slab| slab.bytes, &layout.slab_bytes),
                 again,
+                old_slabs,
             )
         };
         // The slabs not kept and the idle pool buffers are freed before the new
         // slabs are made, so that both are not held at once.
         self.pool.clear();
         self.synchronize();
+        if let Some(started) = started {
+            let waited = started.elapsed().as_micros();
+            self.memory()
+                .log_line(|| install_line(layout, old_slabs, &kept, waited));
+        }
         {
             let mut inner = self.arena.lock();
             let inner = &mut *inner;

@@ -414,22 +414,25 @@ impl Trainer {
             }
         }
         let done = work(self);
-        let Some(state) = &mut self.static_arena else {
-            return done;
-        };
-        if done.is_err() || self.step_in_accum != 0 {
-            if served {
-                state.arena.pause();
+        let stepped = done.is_ok() && self.step_in_accum == 0;
+        if let Some(state) = &mut self.static_arena {
+            if !stepped {
+                if served {
+                    state.arena.pause();
+                }
+                return done;
             }
-            return done;
+            state.strayed = if state.used { 0 } else { state.strayed + 1 };
+            state.used = false;
+            if let Err(e) = state.arena.finish_step() {
+                log::warn!("static arena off, temporaries come from the pool: {e}");
+                self.static_arena = None;
+            } else if state.strayed >= ARENA_STRAY_STEPS {
+                self.static_arena = Some(TrainerArena::new(&self.ctx));
+            }
         }
-        state.strayed = if state.used { 0 } else { state.strayed + 1 };
-        state.used = false;
-        if let Err(e) = state.arena.finish_step() {
-            log::warn!("static arena off, temporaries come from the pool: {e}");
-            self.static_arena = None;
-        } else if state.strayed >= ARENA_STRAY_STEPS {
-            self.static_arena = Some(TrainerArena::new(&self.ctx));
+        if stepped {
+            self.ctx.log_step(self.optimizer_step_count as u64);
         }
         done
     }

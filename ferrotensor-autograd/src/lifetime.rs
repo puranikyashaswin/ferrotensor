@@ -313,6 +313,9 @@ impl StaticArena {
                 true
             }
         };
+        self.ctx
+            .memory()
+            .log_line(|| format!("pass\t{pass}\t{size:?}\t{}", u8::from(grew)));
         if grew && self.plan.is_some() && !self.retracing {
             self.ctx.arena_retrace();
             self.released = false;
@@ -341,6 +344,7 @@ impl StaticArena {
     /// at the end of that step.
     pub fn release_slabs(&mut self) {
         if self.plan.is_some() && !self.released {
+            self.ctx.memory().log_line(|| "release".to_string());
             self.cut |= !self.ctx.arena_close().nodes.is_empty();
             self.ctx.arena_release();
             self.released = true;
@@ -381,6 +385,19 @@ impl StaticArena {
         }
         let limits = ArenaLimits::new(self.ctx.device.limits().max_buffer_size);
         let plan = StepPlan::new(&trace, self.plan.as_ref(), &limits)?;
+        self.ctx.memory().log_line(|| {
+            let why = if self.plan.is_none() {
+                "first"
+            } else if trace.retraced {
+                "retraced"
+            } else {
+                "misfit-or-moved"
+            };
+            format!(
+                "plan\t{why}\t{}\t{}\t{:?}",
+                trace.misfits, trace.moved, plan.layout.slab_bytes
+            )
+        });
         self.ctx.arena_install(&plan.layout);
         if self.plan.is_some() {
             self.replans += 1;

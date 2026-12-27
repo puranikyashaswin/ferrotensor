@@ -25,7 +25,10 @@
 //!
 //! The counters are relaxed atomics and always on. The breakdown at the
 //! peak and the list of the largest buffers need a lock per allocation, so
-//! they are only kept after [`MemoryTracker::set_detailed`]`(true)`.
+//! they are only kept after [`MemoryTracker::set_detailed`]`(true)`. To see
+//! where each buffer was asked for, set
+//! [`MEMORY_LOG_ENV`](crate::MEMORY_LOG_ENV) to a file path: every event is
+//! then written there, one line each.
 //!
 //! Sizes are what Ferrotensor asked wgpu for, after wgpu rounds every buffer
 //! up to a multiple of 4 bytes (see [`memory::wgpu_buffer_size`](crate::memory::wgpu_buffer_size)).
@@ -39,10 +42,13 @@
 //! counted, so the totals are lower than what `nvidia-smi` or Activity
 //! Monitor show.
 
+use crate::memory_log::MemoryLog;
 use crate::DType;
 use std::collections::{HashMap, VecDeque};
+use std::panic::Location;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What a GPU buffer is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -243,6 +249,9 @@ pub struct MemoryTracker {
     completed: AtomicU64,
     detailed: AtomicBool,
     registry: Mutex<Registry>,
+    /// The memory log of [`MEMORY_LOG_ENV`](crate::MEMORY_LOG_ENV), when this
+    /// tracker writes one.
+    log: OnceLock<MemoryLog>,
 }
 
 impl Default for MemoryTracker {
@@ -263,6 +272,7 @@ impl Default for MemoryTracker {
             completed: AtomicU64::new(0),
             detailed: AtomicBool::new(false),
             registry: Mutex::new(Registry::default()),
+            log: OnceLock::new(),
         }
     }
 }
@@ -309,6 +319,8 @@ pub(crate) struct Allocation {
     /// Count the bytes as awaiting GPU once released (the buffer is
     /// dropped rather than kept by the pool).
     awaits_gpu: bool,
+    /// Its number in the memory log; 0 when there is none.
+    logged: u64,
 }
 
 impl std::fmt::Debug for Allocation {
@@ -340,6 +352,41 @@ impl MemoryTracker {
     /// A tracker with all counters at zero.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Writes this tracker's events to the end of the file at `path`, as
+    /// [`MEMORY_LOG_ENV`](crate::MEMORY_LOG_ENV) has a context do. The first
+    /// file of a tracker stays.
+    ///
+    /// # Errors
+    /// The file cannot be opened.
+    pub fn log_to(&self, path: &Path) -> std::io::Result<()> {
+        let log = MemoryLog::append(path)?;
+        self.log.get_or_init(|| log);
+        Ok(())
+    }
+
+    /// The memory log, when there is one.
+    pub(crate) fn log(&self) -> Option<&MemoryLog> {
+        self.log.get()
+    }
+
+    /// Writes a line to the memory log, when there is one.
+    #[doc(hidden)]
+    pub fn log_line(&self, line: impl FnOnce() -> String) {
+        if let Some(log) = self.log() {
+            log.line(format_args!("{}", line()));
+        }
+    }
+
+    /// The last fields of a log line: bytes live, idle and awaiting the GPU.
+    fn log_held(&self) -> String {
+        format!(
+            "{}\t{}\t{}",
+            self.live_bytes(),
+            self.pool_idle_bytes(),
+            self.awaiting_gpu_bytes()
+        )
     }
 
     /// Tag tensors created until the guard drops with `category`.
@@ -438,6 +485,7 @@ impl MemoryTracker {
         self.peak_held.store(held, Relaxed);
         self.peak_awaiting_gpu.store(awaiting, Relaxed);
         self.peak_total.store(held + awaiting, Relaxed);
+        self.log_line(|| "reset".to_string());
         if self.is_detailed() {
             let mut reg = self.registry.lock().unwrap();
             let snap = self.snapshot(&reg);
@@ -538,6 +586,7 @@ impl MemoryTracker {
     /// `requested` bytes (before wgpu's rounding). What the buffer has
     /// beyond the request is counted as pool slack. If `awaits_gpu`, its
     /// bytes move to awaiting GPU when it is released.
+    #[track_caller]
     pub(crate) fn allocate(
         self: &Arc<Self>,
         dtype: DType,
@@ -556,6 +605,7 @@ impl MemoryTracker {
             requested,
             buffer_bytes,
             awaits_gpu,
+            false,
         )
     }
 
@@ -567,6 +617,7 @@ impl MemoryTracker {
         clippy::too_many_arguments,
         reason = "one call site per way to count a buffer; a struct would only rename the arguments"
     )]
+    #[track_caller]
     fn allocate_in(
         self: &Arc<Self>,
         category: u8,
@@ -576,7 +627,9 @@ impl MemoryTracker {
         requested: u64,
         buffer_bytes: u64,
         awaits_gpu: bool,
+        raw: bool,
     ) -> Allocation {
+        let site = Location::caller();
         let allocated = wgpu_buffer_size(requested);
         let slack = buffer_bytes.saturating_sub(allocated);
         self.adjust(category, dtype, logical, allocated, true);
@@ -607,6 +660,16 @@ impl MemoryTracker {
                 reg.peak = Some((id, snap));
             }
         }
+        let logged = self.log().map_or(0, |log| {
+            let logged = log.next_id();
+            log.line(format_args!(
+                "alloc\t{logged}\t{physical}\t{}\t{dtype:?}\t{}\t{site}\t{}",
+                MemoryCategory::from_index(category).name(),
+                u8::from(raw),
+                self.log_held()
+            ));
+            logged
+        });
         Allocation {
             tracker: self.clone(),
             id,
@@ -616,12 +679,14 @@ impl MemoryTracker {
             allocated,
             slack,
             awaits_gpu,
+            logged,
         }
     }
 
     /// Count a buffer of `requested` bytes that is not a tensor (e.g. a
     /// readback copy) under `category` until the returned value drops, and
     /// then as awaiting GPU until the context next waits for the GPU.
+    #[track_caller]
     pub(crate) fn allocate_raw(
         self: &Arc<Self>,
         category: MemoryCategory,
@@ -635,6 +700,7 @@ impl MemoryTracker {
             requested,
             requested,
             true,
+            true,
         )
     }
 
@@ -643,8 +709,18 @@ impl MemoryTracker {
     /// an upload read by one dispatch. wgpu can destroy it only after that
     /// work has run, so it is counted as awaiting GPU from now until the
     /// context next waits for the GPU.
+    #[track_caller]
     pub fn count_dispatch_buffer(&self, requested: u64) {
+        let site = Location::caller();
         self.gpu_dropped(requested);
+        self.log_line(|| {
+            format!(
+                "dispatch\t{}\t{site}\t{}\t{}",
+                wgpu_buffer_size(requested),
+                self.recording_serial(),
+                self.log_held()
+            )
+        });
     }
 
     /// A buffer of `requested` bytes was dropped; wgpu destroys it once the
@@ -707,6 +783,8 @@ impl MemoryTracker {
             by_submission.pop_front();
             self.awaiting_gpu.fetch_sub(bytes, Relaxed);
         }
+        drop(by_submission);
+        self.log_line(|| format!("done\t{serial}\t{}", self.log_held()));
     }
 
     /// The context submitted all recorded work, waited for it and polled
@@ -724,6 +802,8 @@ impl MemoryTracker {
         // free, and buffers dropped from now on count against the next.
         let finished = self.recording.fetch_add(1, Relaxed);
         self.completed.fetch_max(finished, Relaxed);
+        drop(by_submission);
+        self.log_line(|| format!("done\t{finished}\t{}", self.log_held()));
     }
 
     #[expect(
@@ -746,6 +826,18 @@ impl MemoryTracker {
         if a.awaits_gpu {
             self.gpu_dropped(a.allocated + a.slack);
         }
+        if a.logged != 0 {
+            self.log_line(|| {
+                format!(
+                    "drop\t{}\t{}\t{}\t{}\t{}",
+                    a.logged,
+                    a.allocated + a.slack,
+                    u8::from(a.awaits_gpu),
+                    self.recording_serial(),
+                    self.log_held()
+                )
+            });
+        }
     }
 
     #[expect(
@@ -756,6 +848,9 @@ impl MemoryTracker {
         let old = a.category.swap(category as u8, Relaxed);
         if old == category as u8 {
             return;
+        }
+        if a.logged != 0 {
+            self.log_line(|| format!("retag\t{}\t{}", a.logged, category.name()));
         }
         self.adjust(old, a.dtype, a.logical, a.allocated, false);
         self.adjust(category as u8, a.dtype, a.logical, a.allocated, true);
@@ -1164,5 +1259,34 @@ mod tests {
         let inner = t.scope(MemoryCategory::Loss);
         drop(outer);
         drop(inner);
+    }
+
+    #[test]
+    fn the_memory_log_names_who_asked() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-memory-log-test-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, "").unwrap();
+        let t = tracker();
+        assert!(t.log().is_none());
+        t.log_to(&path).unwrap();
+        let line = line!() + 1;
+        let staged = t.allocate_raw(MemoryCategory::Staging, 10);
+        drop(staged);
+        t.count_dispatch_buffer(16);
+        t.reset_peak();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        let events: Vec<&str> = lines.iter().map(|l| l[0]).collect();
+        assert_eq!(events, ["alloc", "drop", "dispatch", "reset"], "{text}");
+        assert_eq!(lines[0][1..6], ["1", "12", "staging", "FP32", "1"]);
+        let here = format!("{}:{line}:", file!());
+        assert!(lines[0][6].starts_with(&here), "{text}");
+        assert_eq!(lines[1][1..4], ["1", "12", "1"]);
+        assert_eq!(lines[2][1], "16");
+        assert!(lines[2][2].starts_with(file!()), "{text}");
     }
 }

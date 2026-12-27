@@ -6,6 +6,7 @@ use crate::device_profile::DeviceProfile;
 use crate::kernel_timing::{
     KernelLabel, KernelTimer, KernelTimes, KernelTiming, KernelTimingMode, PendingTimes,
 };
+use crate::memory_log::MEMORY_LOG_ENV;
 use crate::metal::{HostMemory, Pins};
 use crate::pin::{pin_from_env_value, PinHold, PinOptions, PinnedBytes, PIN_ENV};
 use crate::pool::BufferPool;
@@ -14,6 +15,9 @@ use crate::shader_checks::ShaderChecks;
 use crate::slot_memory::Lent;
 use crate::tensor::ReadbackError;
 use std::fmt;
+use std::fmt::Write as _;
+use std::panic::Location;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -571,6 +575,9 @@ impl WgpuContext {
         if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
             context.pin_buffers(PinOptions::default());
         }
+        if let Some(path) = env(MEMORY_LOG_ENV) {
+            context.log_memory_to(Path::new(&path));
+        }
         Ok(context)
     }
 
@@ -629,9 +636,11 @@ impl WgpuContext {
     }
 
     /// A storage buffer with `contents` and zeros up to a whole word.
+    #[track_caller]
     pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
+        let buffer = pins
+            .and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
             .unwrap_or_else(|| {
                 self.device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -639,11 +648,14 @@ impl WgpuContext {
                         contents,
                         usage: TENSOR_USAGE,
                     })
-            })
+            });
+        self.log_buffer("data", buffer.size());
+        buffer
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
     /// memory; `None` where the GPU has memory of its own.
+    #[track_caller]
     pub(crate) fn shared_buffer(
         &self,
         label: &str,
@@ -654,14 +666,17 @@ impl WgpuContext {
         if let Some(pins) = self.pool.pins().get() {
             pins.adopt(&buffer, &memory);
         }
+        self.log_buffer("shared", size);
         Some((buffer, memory))
     }
 
     /// A storage buffer of zeros for a tensor of `bytes` bytes.
+    #[track_caller]
     pub(crate) fn zeroed_buffer(&self, label: &str, bytes: u64) -> wgpu::Buffer {
         let size = crate::memory::wgpu_buffer_size(bytes);
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.zeroed(label, size, TENSOR_USAGE))
+        let buffer = pins
+            .and_then(|pins| pins.zeroed(label, size, TENSOR_USAGE))
             .unwrap_or_else(|| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -669,7 +684,66 @@ impl WgpuContext {
                     usage: TENSOR_USAGE,
                     mapped_at_creation: false,
                 })
-            })
+            });
+        self.log_buffer("zeros", size);
+        buffer
+    }
+
+    /// Notes in the memory log a new buffer that holds a tensor.
+    #[track_caller]
+    fn log_buffer(&self, kind: &str, size: u64) {
+        let site = Location::caller();
+        self.memory().log_line(|| {
+            format!(
+                "buffer\t{size}\t{}\t{kind}\t{site}",
+                self.memory().category().name()
+            )
+        });
+    }
+
+    /// Writes the memory log of [`MEMORY_LOG_ENV`] to `path` from now on, and
+    /// times the host's share of the GPU work for its step lines.
+    fn log_memory_to(&self, path: &Path) {
+        if let Err(e) = self.memory().log_to(path) {
+            log::warn!("{MEMORY_LOG_ENV}: cannot open {}: {e}", path.display());
+            return;
+        }
+        self.arena.log_into(Arc::clone(self.memory()));
+        self.enable_host_timing();
+    }
+
+    /// Writes the GPU work counters to the memory log, when there is one, as
+    /// those of optimizer step `step`.
+    #[doc(hidden)]
+    pub fn log_step(&self, step: u64) {
+        let Some(log) = self.memory().log() else {
+            return;
+        };
+        let counters = self.gpu_counters();
+        let mut line = format!(
+            "step\t{step}\telapsed_us={}\tpool_created={}\tpool_reused={}\tpeak_total={}",
+            log.elapsed().as_micros(),
+            self.pool.buffers_created(),
+            self.pool.buffers_reused(),
+            self.memory().peak_total_bytes()
+        );
+        let times = [
+            ("gpu_wait", counters.gpu_wait),
+            ("readback", counters.readback_time),
+            ("record", counters.record_time),
+            ("encode", counters.encode_time),
+            ("submit", counters.submit_time),
+            ("poll", counters.poll_time),
+            ("pool_alloc", counters.pool_alloc_time),
+        ];
+        for (name, count) in counters.counts() {
+            // Writing to a String cannot fail.
+            let _ = write!(line, "\t{name}={count}");
+        }
+        for (name, time) in times {
+            let _ = write!(line, "\t{name}_us={}", time.as_micros());
+        }
+        log.line(format_args!("{line}"));
     }
 
     /// Hardware capability and dispatch-policy profile of the active GPU.

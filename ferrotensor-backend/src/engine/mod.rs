@@ -469,14 +469,21 @@ struct Params {
 
 impl Params {
     /// The uniform buffer holding the parameters, made on first use.
+    #[track_caller]
     fn buffer(&self, ctx: &WgpuContext) -> &Buffer {
-        let bytes = self.data.as_slice();
-        self.buffer.get_or_init(|| uniform_buffer(ctx, bytes))
+        if let Some(buffer) = self.buffer.get() {
+            return buffer;
+        }
+        // Made outside the closure, which would hide who asked from the
+        // memory log.
+        let buffer = uniform_buffer(ctx, self.data.as_slice());
+        self.buffer.get_or_init(|| buffer)
     }
 }
 
 /// The parameters `bytes` for one or more dispatches on `ctx`. Without
 /// immediates they are put in a uniform buffer at once.
+#[track_caller]
 fn uniform(ctx: &WgpuContext, bytes: &[u8]) -> Params {
     let params = Params {
         data: ImmediateData::from_slice(bytes),
@@ -557,6 +564,7 @@ impl Arg for Params {
 
 /// Creates a uniform buffer holding `bytes`. Callers drop it once the
 /// dispatch is recorded, so it is counted as awaiting GPU from the start.
+#[track_caller]
 fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
     ctx.memory().count_dispatch_buffer(bytes.len() as u64);
     ctx.counters.uniform_buffers.fetch_add(1, Relaxed);

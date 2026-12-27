@@ -39,6 +39,7 @@ pub mod device_profile;
 mod engine;
 mod kernel_timing;
 pub mod memory;
+mod memory_log;
 #[cfg(target_vendor = "apple")]
 mod metal;
 #[cfg(not(target_vendor = "apple"))]
@@ -90,6 +91,7 @@ pub use engine::{
 };
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
+pub use memory_log::MEMORY_LOG_ENV;
 pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};
 pub use profile::GpuCounterSnapshot;
 pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
