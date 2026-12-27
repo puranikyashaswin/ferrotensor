@@ -29,6 +29,7 @@
 pub use wgpu; // Re-export wgpu for downstream crates
 
 pub mod adapters;
+mod allocator_view;
 mod bind_cache;
 pub mod calibrate;
 mod clock_hold;
@@ -56,6 +57,9 @@ mod slot_memory;
 mod staging;
 mod tensor;
 
+pub use allocator_view::{
+    AllocatorBlock, AllocatorLabel, AllocatorView, LISTED_BLOCKS, LISTED_LABELS, MEMORY_HINT_ENV,
+};
 pub use calibrate::{
     calibrate_hardware, default_calibration_cache_path, detect_spoilt_buckets,
     load_calibration_cache, load_default_calibration_cache, probe_attention_and_fusion,

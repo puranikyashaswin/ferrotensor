@@ -6,8 +6,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
-/// Default cap on the bytes a pool keeps for reuse (512 MiB).
-pub const DEFAULT_MAX_POOLED_BYTES: u64 = 512 * 1024 * 1024;
+/// Default cap on the bytes a pool keeps for reuse (128 MiB), for every
+/// model and GPU. [`BufferPool::set_max_pooled_bytes`] gives a pool another
+/// cap; no environment variable or command-line flag does.
+///
+/// Measured on one NVIDIA L4 (Vulkan) with the small-block memory hint: LoRA
+/// training of SmolLM2-1.7B and Qwen2.5-0.5B held less GPU memory at this cap
+/// than at 512 MiB, with no difference in step time beyond the spread between
+/// runs. Training that updates every weight (15 and 100 million parameters)
+/// peaked at the same level at either cap: its saving comes from the hint.
+/// Generation was not run with the hint at 512 MiB, so the share of this cap
+/// there is not known.
+pub const DEFAULT_MAX_POOLED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Environment variable read when a [`WgpuContext`](crate::WgpuContext) is
 /// created: `0`, `false`, `off` or `no` turn pool overflow off (see
@@ -674,6 +684,16 @@ mod tests {
             l.take_up_to(big, max_reuse_size(big)),
             Some((big + big / 4, "quarter big"))
         );
+    }
+
+    #[test]
+    fn a_pool_keeps_at_most_128_mib_until_told_otherwise() {
+        let pool = BufferPool::new(BufferUsages::STORAGE);
+        assert_eq!(pool.max_pooled_bytes(), 134_217_728);
+        pool.set_max_pooled_bytes(536_870_912);
+        assert_eq!(pool.max_pooled_bytes(), 536_870_912);
+        pool.set_max_pooled_bytes(0);
+        assert_eq!(pool.max_pooled_bytes(), 0);
     }
 
     #[test]
