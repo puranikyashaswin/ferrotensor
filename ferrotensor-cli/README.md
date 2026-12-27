@@ -149,6 +149,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   read back to the host for every forward pass while it trains. With tied
   embeddings `lm_head` is a separate copy, so training the embedding does
   not change `lm_head` and training `head` does not change the embedding.
+- When base weights train, `--optimizer muon` updates the hidden matrices
+  with Muon and every other trained tensor with AdamW; see
+  [Muon](#muon---optimizer-muon).
 - `classify-train` fine-tunes the model with LoRA as a text classifier from
   JSONL `{"text", "label"}` lines and `classify-predict` writes per-line
   class probabilities; see
@@ -726,7 +729,7 @@ sequences) and at the highest point seen so far in the run. The rows:
 |---|---|
 | base weights (frozen) | Model weights uploaded when the model is built, split into f16 (linear layers and the frozen embedding table with the default f16 weights), 4-bit (the weights `--q4-weights` selects, by default the decoder-block projections) and f32 (norms, or every weight with `--f32-weights`; the embedding too when it trains) |
 | trainable parameters | The LoRA adapters, or the base weights `--train-modules` selects |
-| optimizer state | The AdamW moments, two f32 tensors per trainable tensor |
+| optimizer state | The AdamW moments, two f32 tensors per trainable tensor; with `--optimizer muon`, one momentum buffer for each hidden matrix in place of its two moments |
 | activations | Forward outputs and intermediates, kept by the autograd graph until the step's backward is done |
 | parameter gradients | Gradients of the trainable parameters |
 | backward scratch | Everything else created during backward: gradients of activations and kernel temporaries |
@@ -1560,37 +1563,61 @@ memory or the loss curve against `f32` on a real GPU.
 
 ### Muon: `--optimizer muon`
 
-`--optimizer adamw` (the default) updates every weight with AdamW.
-`--optimizer muon` updates the 2-D projection weights of the decoder blocks
-(`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
-`down_proj`) with Muon, and the embedding table, the output head (the same
-tensor when tied) and the norm
-scales with AdamW (which does not decay the norm scales). The rule is the one in Keller Jordan's post
-["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
-(2024), with the step size of Moonshot AI's
-["Muon is Scalable for LLM Training"](https://arxiv.org/abs/2502.16982):
+`--optimizer adamw` (the default) updates every trained tensor with AdamW.
+`--optimizer muon` (also written `--optim muon`) updates the 2-D hidden weight
+matrices with Muon and every other trained tensor with AdamW: the embedding
+table, the output head (the same tensor when tied), the norm scales and every
+other tensor of one dimension (AdamW does not decay those). In a Llama-style
+model the matrices are `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
+`up_proj` and `down_proj` of each block. The split reads the shape and the parts
+of the parameter's name (embedding, norm, router, gate, head, classifier,
+convolution or LoRA factor stay with AdamW), never the model's name. `pretrain`
+takes it, and so do `train` and `finetune` when they train base weights
+(`--train-modules` other than `lora`). A run that trains no hidden matrix, as a
+LoRA run does, exits with code 2.
 
-1. the momentum is `m = 0.95 * m + g`, and the update is the Nesterov one,
-   `u = g + 0.95 * m`;
+The step is that of Keller Jordan's implementation,
+[`muon.py`](https://github.com/KellerJordan/Muon/blob/f98f1cacc0263b04290753e32be8d498c1efc806/muon.py)
+(commit `f98f1ca`), for each matrix:
+
+1. the momentum is `m = 0.95 * m + g` (his is 1 - 0.95 times this one, which
+   the norm below removes), and the update is the Nesterov one,
+   `u = g + 0.95 * m`. 0.95 is `--muon-momentum` (at least 0, below 1), and
+   with `--no-muon-nesterov` the update is `m` itself;
 2. `u` is divided by its Frobenius norm plus 1e-7 and passed through five
    Newton-Schulz iterations, `X = a X + (b A + c A A) X` with `A = X X^T`
-   (`A = X^T X` and the product on the other side for a matrix with more
-   rows than columns) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. This runs on
-   the GPU in f32 with the same matmul kernels as the model, and no
-   transpose is written;
-3. the weight is multiplied by `1 - lr * weight_decay` when `--weight-decay`
-   is above 0, then changes by `-lr * 0.2 * sqrt(max(rows, cols)) * O`, where
-   `O` is the orthogonalised update.
+   (or `A = X^T X` and the product on the other side, whichever `A` is
+   smaller) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. It runs on the GPU in
+   f32 with kernels of its own: matrices of one shape go through it together,
+   up to 64 MiB of scratch at a time, no transpose is written, and Muon reads
+   nothing back from the GPU. A matrix at least twice as long as it is wide
+   goes through the same iterations on the Gram matrix `A` of its shorter side
+   and is multiplied by the collected factor after the third and the fifth;
+3. the weight is multiplied by `1 - rate * weight_decay` when the decay of the
+   matrices (`--muon-weight-decay`, else `--weight-decay`) is above 0, then
+   changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`
+   is the orthogonalised update and `in` and `out` are the two sides of the
+   matrix.
 
-The factor `0.2 * sqrt(max(rows, cols))` gives the update the root-mean-square
-size an AdamW update has, whatever the shape of the matrix, so `--lr` and
-`--weight-decay` mean the same for both optimizers and there is no separate
-Muon learning rate. The momentum, the five iterations and the coefficients are
-fixed. The run prints how many matrices Muon took and how many tensors stayed
-with AdamW. The matrices keep one momentum buffer each instead of two AdamW
-moments, plus scratch buffers for the iteration. Muon has no flat step, so
-the gradient is clipped one tensor at a time. `--resume` needs the optimizer
-of the first run: the state of the other one exits with 2.
+`rate` is `--muon-lr`, 0.02 by default as in the reference. With `--optimizer
+muon`, `--lr` is the rate of the AdamW side and defaults to 3e-4; the schedule
+scales both rates by the same factor, which is read against `--lr`, so `--lr`
+must be above 0 (else exit code 2). 0.02 is the reference's rate for training
+from random weights. Both rates matter: compare a few values of `--muon-lr` and
+`--lr` on a held-out set, above all when fine-tuning trained weights. The
+iteration count and the coefficients are fixed. The run prints how many matrices
+Muon took and how many tensors stayed with AdamW.
+
+A matrix keeps one momentum buffer (4 bytes per weight) where AdamW keeps two
+moments (8 bytes). The iteration's scratch buffers are released after the step.
+All of Muon is f32 (WGSL has no bf16); with `--precision f16-mixed` it updates
+the f32 weights and the f16 copies follow. Muon has no flat step, so the
+global-norm clip is applied to one tensor at a time. `--resume` needs the optimizer of the
+first run (the state of the other one exits with 2) and continues the momentum
+buffers and the AdamW moments bit for bit, with the saved value of
+`--muon-momentum`. The rates, the Nesterov form and the decay come from the
+flags, so pass the same `--lr`, `--muon-lr`, `--no-muon-nesterov` and
+`--muon-weight-decay` again.
 
 The samples hold 4.0 bytes of host memory per token of the corpus: the token
 ids once, shared by every copy of the data set, plus one byte per token of
@@ -1599,7 +1626,8 @@ structures by a unit test on an NVIDIA A10G machine, not timed; the model, the
 tokenizer and the batches come on top). GPU memory is the f32 weights, their gradients
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
-momentum buffer and Newton-Schulz scratch instead. `plan` does
+momentum buffer instead (12 bytes per parameter of those matrices), and the
+Newton-Schulz scratch during the step. `plan` does
 not cover `pretrain`. Not included: document boundaries (the corpus is one
 stream).
 
