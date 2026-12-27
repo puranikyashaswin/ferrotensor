@@ -514,6 +514,7 @@ impl WgpuContext {
                 // bindings), which are too small for model weights.
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
+                memory_hints: crate::allocator_view::memory_hint_from_env(),
                 ..Default::default()
             })
             .await
