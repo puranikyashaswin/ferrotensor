@@ -16,7 +16,7 @@
 mod common;
 
 use common::*;
-use ferrotensor_backend::MemorySnapshot;
+use ferrotensor_backend::{MemoryCategory, MemorySnapshot};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
@@ -261,6 +261,48 @@ fn dpo_evaluation_holds_one_chunk_of_logits() {
 #[ignore = "needs a GPU"]
 fn the_evaluation_loss_holds_one_chunk_of_logits() {
     holds_one_chunk_of_logits(Command::EvalLoss);
+}
+
+/// Backward of a preference step releases the graph of the model on the way,
+/// as that of a supervised step does: saved activations are gone before the
+/// last adapter gradient is there.
+#[test]
+#[ignore = "needs a GPU"]
+fn dpo_releases_the_graph_during_backward() {
+    let dir = TempDir::new("head-memory-release");
+    let size = LlamaSize {
+        layers: 2,
+        hidden: NARROW,
+        heads: 2,
+        mlp_hidden: 16,
+        context: 256,
+        vocab: WIDE,
+    };
+    write_random_llama(dir.path(), &size, 7).expect("model");
+    let gpu = gpu();
+    let memory = gpu.ctx.memory();
+    memory.set_detailed(true);
+    let model = load(&gpu, dir.path(), Command::Dpo);
+    let params = model.lora_params();
+    // One pair of a window of two: no optimizer step, and one group of pairs.
+    let mut trainer = trainer(&gpu, model, 1e-3).with_grad_accum_steps(2);
+    memory.record_lifetimes();
+    trainer.train_dpo(&pairs()[..1], 0.1, &params).expect("dpo");
+    let log = memory.take_lifetimes().expect("a recording");
+    let of = |category| log.buffers.iter().filter(move |b| b.category == category);
+    let births: Vec<u64> = of(MemoryCategory::Gradients)
+        .filter_map(|b| b.birth.map(|at| at.event))
+        .collect();
+    let first = *births.iter().min().expect("adapter gradients");
+    let last = *births.iter().max().expect("adapter gradients");
+    let released = of(MemoryCategory::Activations)
+        .filter_map(|b| b.death.map(|at| at.event))
+        .filter(|&at| first < at && at < last)
+        .count();
+    assert!(
+        released > 0,
+        "no activation was released while the gradients were made (events {first} to {last})"
+    );
 }
 
 /// The most rows of a buffer over `vocab` classes at the peak, the head's
