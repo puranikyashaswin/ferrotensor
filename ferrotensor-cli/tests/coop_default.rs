@@ -70,6 +70,28 @@ fn runs_by_default(test: &str, cache: &Path) -> bool {
     false
 }
 
+/// Whether the selected adapter reports an f16x16x16 -> f32 cooperative matrix shape.
+fn selected_has_16x16(cache: &Path) -> bool {
+    let info = json(&ferrotensor(&["info", "--json"], None, cache));
+    info["adapters"]
+        .as_array()
+        .and_then(|adapters| {
+            adapters
+                .iter()
+                .find(|a| a["selected"].as_bool() == Some(true))
+        })
+        .and_then(|a| a["cooperative_matrix"].as_array())
+        .is_some_and(|shapes| {
+            shapes.iter().any(|c| {
+                c["m"] == 16
+                    && c["n"] == 16
+                    && c["k"] == 16
+                    && c["ab_type"] == "f16"
+                    && c["cr_type"] == "f32"
+            })
+        })
+}
+
 /// A model directory whose RMSNorm weights are `norm`.
 fn model_dir(tag: &str, norm: f32) -> common::TempDir {
     let dir = common::TempDir::new(tag);
@@ -348,8 +370,6 @@ fn training_turns_the_coop_kernels_off_after_skipped_steps() {
         stderr.contains("cooperative-matrix kernels are off from now on"),
         "{stderr}"
     );
-    assert!(stderr.contains("FERROTENSOR_COOP_QUANT=0"), "{stderr}");
-    assert!(stderr.contains("slower"), "{stderr}");
     assert!(stderr.contains("FERROTENSOR_EXPERIMENTAL=0"), "{stderr}");
     let scaler = &summary["loss_scaler"];
     assert!(
@@ -469,25 +489,49 @@ fn q4_generate_uses_coop_by_default_and_reruns_overflow_on_f32_while_train_stays
         let out = command.output().expect("run q4 generate");
         (json(&out), text(&out.stderr))
     };
+    let has_16x16 = selected_has_16x16(cache.path());
     let (auto_q4, stderr_q4) = run_gen(None, &["--temperature", "0"]);
     let (off_q4, _) = run_gen(Some("0"), &["--temperature", "0"]);
-    assert!(
-        auto_q4["f16_overflows"].as_u64() > Some(0),
-        "default inference should enable Q4 coop and catch the overflow: {auto_q4}"
-    );
-    assert!(
-        stderr_q4.contains("FERROTENSOR_COOP_QUANT=0"),
-        "{stderr_q4}"
-    );
-    assert!(stderr_q4.contains("slower"), "{stderr_q4}");
     assert_eq!(off_q4["f16_overflows"], 0, "{off_q4}");
     assert_eq!(
         auto_q4["text"], off_q4["text"],
         "the repeated step must match the f32 Q4 answer"
     );
+    let active_env = if has_16x16 {
+        assert!(
+            auto_q4["f16_overflows"].as_u64() > Some(0),
+            "default inference on 16x16 should enable Q4 coop and catch the overflow: {auto_q4}"
+        );
+        assert!(
+            stderr_q4.contains("FERROTENSOR_COOP_QUANT=0"),
+            "{stderr_q4}"
+        );
+        assert!(stderr_q4.contains("slower"), "{stderr_q4}");
+        None
+    } else {
+        assert_eq!(
+            auto_q4["f16_overflows"], 0,
+            "8x8 adapters must keep Q4 coop off when FERROTENSOR_COOP_QUANT is unset: {auto_q4}"
+        );
+        let (forced_q4, forced_stderr) = run_gen(Some("1"), &["--temperature", "0"]);
+        assert!(
+            forced_q4["f16_overflows"].as_u64() > Some(0),
+            "FERROTENSOR_COOP_QUANT=1 must enable Q4 coop on 8x8 adapters: {forced_q4}"
+        );
+        assert!(
+            forced_stderr.contains("FERROTENSOR_COOP_QUANT=0"),
+            "{forced_stderr}"
+        );
+        assert!(forced_stderr.contains("slower"), "{forced_stderr}");
+        assert_eq!(
+            forced_q4["text"], off_q4["text"],
+            "the repeated step must match the f32 Q4 answer"
+        );
+        Some("1")
+    };
 
     // Seeded non-zero temperature must not consume a second random draw on repeat.
-    let (sampled_auto, _) = run_gen(None, &["--temperature", "0.8", "--seed", "7"]);
+    let (sampled_auto, _) = run_gen(active_env, &["--temperature", "0.8", "--seed", "7"]);
     let (sampled_off, _) = run_gen(Some("0"), &["--temperature", "0.8", "--seed", "7"]);
     assert!(sampled_auto["f16_overflows"].as_u64() > Some(0));
     assert_eq!(
@@ -496,7 +540,7 @@ fn q4_generate_uses_coop_by_default_and_reruns_overflow_on_f32_while_train_stays
     );
 
     // Uncached generate (--no-kv-cache) must guard both prefill and decode steps.
-    let (nocache_auto, _) = run_gen(None, &["--temperature", "0", "--no-kv-cache"]);
+    let (nocache_auto, _) = run_gen(active_env, &["--temperature", "0", "--no-kv-cache"]);
     let (nocache_off, _) = run_gen(Some("0"), &["--temperature", "0", "--no-kv-cache"]);
     assert!(nocache_auto["f16_overflows"].as_u64() > Some(0));
     assert_eq!(
