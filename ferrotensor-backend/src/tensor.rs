@@ -226,7 +226,12 @@ impl TensorData {
             padded.resize(words, 0);
             Cow::Owned(padded)
         };
-        context.upload_staged(&data.buffer, 0, &padded).ok()?;
+        if let Err(e) = context.upload_staged(&data.buffer, 0, &padded) {
+            log::warn!(
+                "an upload into the static arena failed, so a buffer of its own takes it: {e}"
+            );
+            return None;
+        }
         Some(data)
     }
 }
@@ -1593,5 +1598,75 @@ mod tests {
         let empty =
             pollster::block_on(super::UnifiedTensor::read_many_prefixes(&ctx, &[])).unwrap();
         assert!(empty.is_empty());
+    }
+
+    /// Keeps every warning with the thread that logged it.
+    struct Warnings(std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>);
+
+    static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                if let Ok(mut all) = self.0.lock() {
+                    all.push((std::thread::current().id(), record.args().to_string()));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// An upload that the arena serves goes through the staging pool. When that
+    /// fails, a buffer of its own takes the values and the failure is logged.
+    #[test]
+    #[ignore = "needs a GPU"]
+    #[allow(clippy::unwrap_used)]
+    fn a_failed_upload_into_a_slab_is_logged() {
+        if log::set_logger(&WARNINGS).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let values = [1.5f32; 64];
+        let upload = || super::UnifiedTensor::new(&ctx, &values, &[64]);
+        ctx.arena_resume();
+        drop(upload());
+        let step = ctx.arena_close();
+        ctx.arena_install(&crate::ArenaLayout {
+            slab_bytes: vec![256],
+            slots: vec![crate::LayoutSlot {
+                site: step.nodes[0].site,
+                place: Some(crate::SlabRange {
+                    slab: 0,
+                    offset: 0,
+                    bytes: 256,
+                }),
+            }],
+        });
+        // A panic with the staging pool locked poisons it: every upload through
+        // it fails from here on.
+        std::thread::scope(|scope| {
+            let poisoner = scope.spawn(|| {
+                let _held = ctx.staging.lock().unwrap();
+                panic!("poisoning the staging pool");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        ctx.arena_resume();
+        let served = ctx.arena_counters().served;
+        let tensor = upload();
+        ctx.arena_close();
+        assert_eq!(ctx.arena_counters().served, served + 1, "no slab was tried");
+        assert_eq!(pollster::block_on(tensor.to_vec(&ctx)).unwrap(), values);
+        let me = std::thread::current().id();
+        let logged =
+            WARNINGS.0.lock().unwrap().iter().any(|(thread, text)| {
+                *thread == me && text.contains("the staging pool is poisoned")
+            });
+        assert!(logged, "the failed upload was not logged");
     }
 }
