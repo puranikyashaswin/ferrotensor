@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -219,21 +219,39 @@ fn check_four_concurrent_requests(label: &str, model_dir: &Path, extra: &[&str])
     eprintln!("{label}: 4 concurrent SSE requests matched single-request outputs");
 }
 
+fn require_fixture(var: &str) -> Option<PathBuf> {
+    let required = std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref() == Ok("fast");
+    match std::env::var(var) {
+        Ok(val) => {
+            let trimmed = val.trim();
+            assert!(!trimmed.is_empty(), "{var} is set but empty");
+            let path = PathBuf::from(trimmed);
+            assert!(
+                path.exists(),
+                "{var} points to missing path {}",
+                path.display()
+            );
+            Some(path)
+        }
+        Err(_) if required => panic!("CI requires {var} to be set, but it is missing"),
+        Err(_) => {
+            eprintln!("skipping: {var} is not set");
+            None
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs GPU and fixture env vars"]
 fn serve_four_concurrent_sse_requests_on_tiny_and_draft() {
-    let Ok(tiny_var) = std::env::var("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
-        eprintln!("skipping: FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
+    let Some(tiny) = require_fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
-    let Ok(draft_var) = std::env::var("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
-        eprintln!("skipping: FERROTENSOR_QWEN4_DRAFT_FIXTURE is not set");
+    let Some(draft) = require_fixture("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
         return;
     };
-    let tiny = Path::new(&tiny_var).to_path_buf();
     check_four_concurrent_requests("tiny", &tiny, &[]);
 
-    let draft = Path::new(&draft_var).to_path_buf();
     check_four_concurrent_requests("draft", &draft, &[]);
     check_four_concurrent_requests("draft_no_draft", &draft, &["--no-draft"]);
 }

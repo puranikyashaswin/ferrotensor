@@ -83,6 +83,48 @@ fn mc_swiglu(g: f32, u: f32) -> f32 {
     return mc_silu(g) * u;
 }
 
+// Explicit zeroing of the 16x16 zero template (64 vec4<f32>) and overflow flag (nozeroinit safe).
+fn mc_zero_tile(li: u32) {
+    if (li < 64u) {
+        mc_sc[li] = vec4<f32>(0.0);
+    }
+    if (li < 4u) {
+        atomicStore(&mc_ov[li], 0u);
+    }
+}
+
+fn mc_stage_q4_pair(
+    sec: u32,
+    codes: u32,
+    row_words: u32,
+    group_shift: u32,
+    col: u32,
+    col_lim: u32,
+    gk: u32,
+    k_lim: u32,
+    sb_off: u32,
+    bad: ptr<function, u32>,
+) {
+    var h0 = vec4<f16>(0.0h);
+    var h1 = vec4<f16>(0.0h);
+    if (col < col_lim && gk < k_lim) {
+        let word = col * row_words + gk / 8u;
+        let qw = mo_qw[sec + word];
+        let sc = unpack2x16float(mo_qw[sec + codes + ((word * 8u) >> group_shift)]);
+        let q0 = vec4<f32>(
+            f32(qw & 15u), f32((qw >> 4u) & 15u), f32((qw >> 8u) & 15u), f32((qw >> 12u) & 15u));
+        let q1 = vec4<f32>(
+            f32((qw >> 16u) & 15u), f32((qw >> 20u) & 15u), f32((qw >> 24u) & 15u), f32(qw >> 28u));
+        let v0 = q0 * sc.x + vec4<f32>(sc.y);
+        let v1 = q1 * sc.x + vec4<f32>(sc.y);
+        if (mc_bad4(v0) || mc_bad4(v1)) { *bad = 1u; }
+        h0 = mc_clamp4(v0);
+        h1 = mc_clamp4(v1);
+    }
+    mc_sb[sb_off] = h0;
+    mc_sb[sb_off + 1u] = h1;
+}
+
 @compute @workgroup_size(128, 1, 1)
 fn moe_gate_up_q4_coop_rows(
     @builtin(local_invocation_index) li: u32,
@@ -101,15 +143,8 @@ fn moe_gate_up_q4_coop_rows(
     let group_shift = countTrailingZeros(p.group);
     let col0 = wg.x * 32u;
     let warp = li / 32u;
-    let lane = li % 32u;
 
-    // Explicit zeroing of the 16x16 zero template (64 vec4<f32>) and overflow flag (nozeroinit safe).
-    if (li < 64u) {
-        mc_sc[li] = vec4<f32>(0.0);
-    }
-    if (li < 4u) {
-        atomicStore(&mc_ov[li], 0u);
-    }
+    mc_zero_tile(li);
     workgroupBarrier();
 
     let zero = coopLoad<coop_mat16x16<f32, C>>(&mc_sc[0], 4u);
@@ -119,7 +154,6 @@ fn moe_gate_up_q4_coop_rows(
     let steps = (p.hidden + MC_BK - 1u) / MC_BK;
     for (var step = 0u; step < steps; step++) {
         let k0 = step * MC_BK;
-        // Stage mc_sa[16, 16 vec4<f16>]: 256 vec4s across 128 threads (2 per thread).
         for (var s = 0u; s < 2u; s++) {
             let idx = li + s * 128u;
             let r = idx / 16u;
@@ -134,66 +168,35 @@ fn moe_gate_up_q4_coop_rows(
             }
             mc_sa[r * MC_AP4 + c4] = h;
         }
-        // Stage mc_sb[64, 16 vec4<f16>] (0..32 gate, 32..64 up): 512 u32 words across 128 threads.
         for (var s = 0u; s < 4u; s++) {
             let widx = li + s * 128u;
             let row_sb = widx / 8u;
             let c8 = widx % 8u;
-            let gk = k0 + c8 * 8u;
             let is_up = row_sb >= 32u;
             let col = col0 + select(row_sb, row_sb - 32u, is_up);
             let sec = base + select(0u, p.up_words, is_up);
-            var h0 = vec4<f16>(0.0h);
-            var h1 = vec4<f16>(0.0h);
-            if (col < p.inter && gk < p.hidden) {
-                let word = col * row_words + gk / 8u;
-                let qw = mo_qw[sec + word];
-                let sc = unpack2x16float(mo_qw[sec + codes + ((word * 8u) >> group_shift)]);
-                let q0 = vec4<f32>(
-                    f32(qw & 15u), f32((qw >> 4u) & 15u), f32((qw >> 8u) & 15u), f32((qw >> 12u) & 15u));
-                let q1 = vec4<f32>(
-                    f32((qw >> 16u) & 15u), f32((qw >> 20u) & 15u), f32((qw >> 24u) & 15u), f32(qw >> 28u));
-                let v0 = q0 * sc.x + vec4<f32>(sc.y);
-                let v1 = q1 * sc.x + vec4<f32>(sc.y);
-                if (mc_bad4(v0) || mc_bad4(v1)) { bad = 1u; }
-                h0 = mc_clamp4(v0);
-                h1 = mc_clamp4(v1);
-            }
-            let sb_off = row_sb * MC_AP4 + c8 * 2u;
-            mc_sb[sb_off] = h0;
-            mc_sb[sb_off + 1u] = h1;
+            mc_stage_q4_pair(sec, codes, row_words, group_shift, col, p.inter, k0 + c8 * 8u, p.hidden, row_sb * MC_AP4 + c8 * 2u, &bad);
         }
         workgroupBarrier();
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 0u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[4u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 4u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[8u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 8u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[12u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 12u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
+        let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
+        let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 0u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa0, fb0, acc0);
+        let fa1 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[4u], MC_AP4);
+        let fb1 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 4u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa1, fb1, acc0);
+        let fa2 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[8u], MC_AP4);
+        let fb2 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 8u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa2, fb2, acc0);
+        let fa3 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[12u], MC_AP4);
+        let fb3 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 12u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa3, fb3, acc0);
         workgroupBarrier();
     }
 
-    if (bad != 0u) {
-        atomicStore(&mc_ov[0], 1u);
-    }
+    if (bad != 0u) { atomicStore(&mc_ov[0], 1u); }
     coopStoreT(acc0, &mc_sc[warp * 4u], MC_CP4);
     workgroupBarrier();
 
-    // 16 * 32 = 512 output elements across 128 threads (4 per thread).
     for (var e = 0u; e < 4u; e++) {
         let idx = li + e * 128u;
         let r = idx / 32u;
@@ -207,9 +210,7 @@ fn moe_gate_up_q4_coop_rows(
     }
     if (li == 0u && atomicLoad(&mc_ov[0]) != 0u) {
         atomicAdd(&mo_ov[0], 1u);
-        if (col0 < p.inter) {
-            mo_act_w[start * p.inter + col0] = bitcast<f32>(MC_NAN_BITS);
-        }
+        if (col0 < p.inter) { mo_act_w[start * p.inter + col0] = bitcast<f32>(MC_NAN_BITS); }
     }
 }
 
@@ -231,14 +232,8 @@ fn moe_down_q4_coop_rows(
     let group_shift = countTrailingZeros(p.group);
     let col0 = wg.x * 64u;
     let warp = li / 32u;
-    let lane = li % 32u;
 
-    if (li < 64u) {
-        mc_sc[li] = vec4<f32>(0.0);
-    }
-    if (li < 4u) {
-        atomicStore(&mc_ov[li], 0u);
-    }
+    mc_zero_tile(li);
     workgroupBarrier();
 
     let zero = coopLoad<coop_mat16x16<f32, C>>(&mc_sc[0], 4u);
@@ -248,7 +243,6 @@ fn moe_down_q4_coop_rows(
     let steps = (p.inter + MC_BK - 1u) / MC_BK;
     for (var step = 0u; step < steps; step++) {
         let k0 = step * MC_BK;
-        // Stage mc_sa[16, 16 vec4<f16>] from mo_act_r: 256 vec4s across 128 threads.
         for (var s = 0u; s < 2u; s++) {
             let idx = li + s * 128u;
             let r = idx / 16u;
@@ -262,64 +256,32 @@ fn moe_down_q4_coop_rows(
             }
             mc_sa[r * MC_AP4 + c4] = h;
         }
-        // Stage mc_sb[64, 16 vec4<f16>] from down Q4 weights: 512 u32 words across 128 threads.
         for (var s = 0u; s < 4u; s++) {
             let widx = li + s * 128u;
             let row_sb = widx / 8u;
             let c8 = widx % 8u;
-            let gk = k0 + c8 * 8u;
-            let col = col0 + row_sb;
-            var h0 = vec4<f16>(0.0h);
-            var h1 = vec4<f16>(0.0h);
-            if (col < p.hidden && gk < p.inter) {
-                let word = col * row_words + gk / 8u;
-                let qw = mo_qw[base + word];
-                let sc = unpack2x16float(mo_qw[base + codes + ((word * 8u) >> group_shift)]);
-                let q0 = vec4<f32>(
-                    f32(qw & 15u), f32((qw >> 4u) & 15u), f32((qw >> 8u) & 15u), f32((qw >> 12u) & 15u));
-                let q1 = vec4<f32>(
-                    f32((qw >> 16u) & 15u), f32((qw >> 20u) & 15u), f32((qw >> 24u) & 15u), f32(qw >> 28u));
-                let v0 = q0 * sc.x + vec4<f32>(sc.y);
-                let v1 = q1 * sc.x + vec4<f32>(sc.y);
-                if (mc_bad4(v0) || mc_bad4(v1)) { bad = 1u; }
-                h0 = mc_clamp4(v0);
-                h1 = mc_clamp4(v1);
-            }
-            let sb_off = row_sb * MC_AP4 + c8 * 2u;
-            mc_sb[sb_off] = h0;
-            mc_sb[sb_off + 1u] = h1;
+            mc_stage_q4_pair(base, codes, row_words, group_shift, col0 + row_sb, p.hidden, k0 + c8 * 8u, p.inter, row_sb * MC_AP4 + c8 * 2u, &bad);
         }
         workgroupBarrier();
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 0u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[4u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 4u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[8u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 8u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
-        {
-            let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[12u], MC_AP4);
-            let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 12u], MC_AP4);
-            acc0 = coopMultiplyAdd(fa0, fb0, acc0);
-        }
+        let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
+        let fb0 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 0u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa0, fb0, acc0);
+        let fa1 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[4u], MC_AP4);
+        let fb1 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 4u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa1, fb1, acc0);
+        let fa2 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[8u], MC_AP4);
+        let fb2 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 8u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa2, fb2, acc0);
+        let fa3 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[12u], MC_AP4);
+        let fb3 = coopLoad<coop_mat16x16<f16, B>>(&mc_sb[(warp * 16u) * MC_AP4 + 12u], MC_AP4);
+        acc0 = coopMultiplyAdd(fa3, fb3, acc0);
         workgroupBarrier();
     }
 
-    if (bad != 0u) {
-        atomicStore(&mc_ov[0], 1u);
-    }
+    if (bad != 0u) { atomicStore(&mc_ov[0], 1u); }
     coopStoreT(acc0, &mc_sc[warp * 4u], MC_CP4);
     workgroupBarrier();
 
-    // 16 * 64 = 1,024 output elements across 128 threads (8 per thread).
     for (var e = 0u; e < 8u; e++) {
         let idx = li + e * 128u;
         let r = idx / 64u;
@@ -331,8 +293,6 @@ fn moe_down_q4_coop_rows(
     }
     if (li == 0u && atomicLoad(&mc_ov[0]) != 0u) {
         atomicAdd(&mo_ov[0], 1u);
-        if (col0 < p.hidden) {
-            mo_part[start * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS);
-        }
+        if (col0 < p.hidden) { mo_part[start * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS); }
     }
 }

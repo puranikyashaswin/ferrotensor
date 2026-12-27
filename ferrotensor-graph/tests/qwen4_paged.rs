@@ -21,9 +21,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn env_path(var: &str) -> Option<PathBuf> {
+    let required = match std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref() {
+        Ok("parity") => matches!(
+            var,
+            "FERROTENSOR_QWEN4_TINY_FIXTURE"
+                | "FERROTENSOR_QWEN4_TINY_PACK"
+                | "FERROTENSOR_QWEN4_ASYM_FIXTURE"
+        ),
+        Ok("fast") => matches!(
+            var,
+            "FERROTENSOR_QWEN4_TINY_FIXTURE"
+                | "FERROTENSOR_QWEN4_TINY_PACK"
+                | "FERROTENSOR_QWEN4_DRAFT_FIXTURE"
+        ),
+        _ => false,
+    };
     match std::env::var(var) {
-        Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
-        _ => {
+        Ok(val) => {
+            let trimmed = val.trim();
+            assert!(!trimmed.is_empty(), "{var} is set but empty");
+            let path = PathBuf::from(trimmed);
+            assert!(
+                path.exists(),
+                "{var} points to missing path {}",
+                path.display()
+            );
+            Some(path)
+        }
+        Err(_) if required => panic!("CI requires {var} to be set, but it is missing"),
+        Err(_) => {
             eprintln!("skipping: {var} is not set");
             None
         }
@@ -252,15 +278,14 @@ fn single_sequence_parity_vs_qwen4_model() {
         Arc::new(DirSource::open(&tiny).expect("tiny dir")),
         &tokens,
     );
-    let Some(asym) = env_path("FERROTENSOR_QWEN4_ASYM_FIXTURE") else {
-        return;
-    };
-    check_single_parity(
-        "tiny_asym",
-        &load_config(&asym),
-        Arc::new(DirSource::open(&asym).expect("asym dir")),
-        &tokens,
-    );
+    if let Some(asym) = env_path("FERROTENSOR_QWEN4_ASYM_FIXTURE") {
+        check_single_parity(
+            "tiny_asym",
+            &load_config(&asym),
+            Arc::new(DirSource::open(&asym).expect("asym dir")),
+            &tokens,
+        );
+    }
     let Some(pack) = env_path("FERROTENSOR_QWEN4_TINY_PACK") else {
         return;
     };

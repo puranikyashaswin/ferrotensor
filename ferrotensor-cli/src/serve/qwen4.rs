@@ -261,6 +261,9 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         false,
     )
     .await?;
+    if args.qwen4.prefill_chunk() > 1 {
+        engine.enable_inference_coop_quant();
+    }
     let cache = match &args.prompt_cache {
         Some(dir) => Some(PromptCache::new(
             dir.clone(),
@@ -576,8 +579,6 @@ async fn run_paged(
         vocab: config.vocab,
         overflows: 0,
         drafting: None,
-        #[cfg(test)]
-        test_overflow: None,
     };
     floor.warm_up()?;
     let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
@@ -899,6 +900,10 @@ impl Backend {
             } else {
                 self.model
                     .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+            }
+            let grown = self.model.take_coop_overflows();
+            if grown > 0 {
+                crate::coop_overflowed(&self.engine, grown);
             }
             self.history.extend_from_slice(chunk);
             at += chunk.len();

@@ -391,14 +391,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = run_prefill_once(&ctx, &engine, &paged, &mut cache, &pieces[0])?;
         ctx.synchronize();
 
-        let ov0 = pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap_or(0);
+        let ov0 = pollster::block_on(engine.coop_f16_overflows(&ctx))
+            .map_err(|e| format!("cannot read coop_f16_overflows: {e}"))?;
         let kt0 = ctx.kernel_times();
         for _ in 0..args.runs {
             let ms = run_prefill_once(&ctx, &engine, &paged, &mut cache, &pieces[0])?;
             run_times_ms.push(ms);
         }
         let kt_diff = ctx.kernel_times().since(&kt0);
-        let ov1 = pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap_or(0);
+        let ov1 = pollster::block_on(engine.coop_f16_overflows(&ctx))
+            .map_err(|e| format!("cannot read coop_f16_overflows: {e}"))?;
         speed_overflows = ov1.saturating_sub(ov0);
         timed_gpu_ms = kt_diff.total().as_secs_f64() * 1e3;
 
@@ -423,12 +425,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if !args.speed_only {
-            let nov0 = pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap_or(0);
+            let nov0 = pollster::block_on(engine.coop_f16_overflows(&ctx))
+                .map_err(|e| format!("cannot read coop_f16_overflows: {e}"))?;
             for piece in &pieces {
                 let scores = paged.prefill_nll(&engine, &mut cache, piece, piece.len())?;
                 paged_nll.push(scores);
             }
-            let nov1 = pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap_or(0);
+            let nov1 = pollster::block_on(engine.coop_f16_overflows(&ctx))
+                .map_err(|e| format!("cannot read coop_f16_overflows: {e}"))?;
             nll_overflows = nov1.saturating_sub(nov0);
         }
     }

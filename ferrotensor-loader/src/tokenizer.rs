@@ -899,6 +899,7 @@ fn declared_bos_from(text: &str) -> Result<Option<String>, serde_json::Error> {
 ///
 /// `temperature <= 0` means greedy decoding. `top_k == 0` and
 /// `top_p >= 1` disable the respective filters.
+#[derive(Clone)]
 pub struct Sampler {
     /// Softmax temperature.
     pub temperature: f32,

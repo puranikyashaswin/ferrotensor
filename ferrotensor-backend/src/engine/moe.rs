@@ -63,7 +63,7 @@ const COOP_ROWS_WORKGROUP_BYTES: u32 = 15_888;
 const COOP_ROWS_SOURCE: &str = include_str!("../shaders/moe_experts_coop.wgsl");
 
 /// The cooperative-matrix kernels that run Q4 experts on 16-row entry tiles.
-struct CoopRowsKernels {
+pub(super) struct CoopRowsKernels {
     gate_up_q4: Kernel,
     down_q4: Kernel,
 }
@@ -142,7 +142,8 @@ pub(super) struct MoeKernels {
     /// decoding does not pay for them.
     rows: OnceLock<Option<RowsKernels>>,
     /// The cooperative-matrix Q4 rows kernels, compiled on first use when
-    /// `FERROTENSOR_COOP_QUANT=1` on a 16x16 cooperative-matrix adapter.
+    /// `coop_quant_active()` is on (guarded 16x16 inference default or
+    /// `FERROTENSOR_COOP_QUANT=1`) on a 16x16 cooperative-matrix adapter.
     coop_rows: OnceLock<Option<CoopRowsKernels>>,
     /// The fast 4-bit down kernel, in a module of its own because it uses
     /// subgroup operations, compiled the first time a one-token down call
@@ -1800,14 +1801,18 @@ impl ComputeEngine {
             .ok_or_else(|| "this device cannot build the MoE rows kernels".to_string())
     }
 
+    /// Whether this engine's device supports the 16x16 cooperative-matrix Q4
+    /// MoE rows kernels (ignoring whether `coop_quant_active()` is currently on).
+    pub(super) fn moe_coop_rows_supported(&self) -> bool {
+        self.coop_sixteen()
+            && COOP_ROWS_THREADS <= self.small_m_max_threads
+            && COOP_ROWS_WORKGROUP_BYTES <= self.small_m_max_bytes
+    }
+
     /// The cooperative-matrix Q4 rows kernels, or `None` when quantized cooperative
     /// matrices are off or this adapter lacks 16x16 fragments or 15,888 B of shared memory.
-    fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
-        if !self.coop_quant_active()
-            || !self.coop_sixteen()
-            || COOP_ROWS_THREADS > self.small_m_max_threads
-            || COOP_ROWS_WORKGROUP_BYTES > self.small_m_max_bytes
-        {
+    pub(super) fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
+        if !self.coop_quant_active() || !self.moe_coop_rows_supported() {
             return None;
         }
         self.moe_kernels(ctx)?

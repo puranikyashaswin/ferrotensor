@@ -1004,6 +1004,9 @@ pub struct Qwen4Model {
     /// rows they were made for. Made at the first chunk, reused by every
     /// layer and chunk, made again only for a larger chunk.
     row_buffers: Option<(usize, RowBuffers)>,
+    /// Staging overflows observed and recovered on `f32` in chunked prefill
+    /// since the last [`take_coop_overflows`](Self::take_coop_overflows).
+    last_coop_overflows: u64,
 }
 
 /// What the expert slots did over a run.
@@ -1267,6 +1270,7 @@ impl Qwen4Model {
             wide_streams: None,
             wide_span: None,
             row_buffers: None,
+            last_coop_overflows: 0,
         })
     }
 
@@ -1523,6 +1527,13 @@ impl Qwen4Model {
         Ok(rows)
     }
 
+    /// Returns and clears the count of cooperative-matrix `f16` overflows
+    /// recovered during chunked prefill or advance.
+    #[must_use]
+    pub fn take_coop_overflows(&mut self) -> u64 {
+        std::mem::take(&mut self.last_coop_overflows)
+    }
+
     /// Starts a new sequence: clears the recurrent states, the n-gram history
     /// and the position. The KV caches need no clearing, since a position is
     /// read only after it is written.
@@ -1545,6 +1556,7 @@ impl Qwen4Model {
             head.forget();
         }
         self.pos = 0;
+        self.last_coop_overflows = 0;
     }
 
     /// Runs one token and returns the logits of the next.

@@ -66,7 +66,21 @@ impl Stage {
             let read = pollster::block_on(UnifiedTensor::read_many(ctx, &read));
             let mut read = read.map_err(|e| e.to_string())?.into_iter();
             let rows = read.next().unwrap_or_default();
-            let count = read.next().and_then(|c| c.first().map(|v| v.to_bits()));
+            let count = if counter.is_some() {
+                let words = read.next().ok_or_else(|| {
+                    "missing cooperative-matrix overflow counter readback".to_string()
+                })?;
+                Some(
+                    words
+                        .first()
+                        .ok_or_else(|| {
+                            "empty cooperative-matrix overflow counter readback".to_string()
+                        })?
+                        .to_bits(),
+                )
+            } else {
+                None
+            };
             if let Some(count) = count {
                 if count != self.overflows.swap(count, Ordering::Relaxed) {
                     log::warn!("values went past the f16 range; the cooperative-matrix kernels of this device are off from now on");

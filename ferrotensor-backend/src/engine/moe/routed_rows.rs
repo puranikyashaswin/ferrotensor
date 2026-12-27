@@ -4,7 +4,8 @@
 
 use super::{
     check_layout, check_shared_gate, kernel_params, kernel_without_zeroing, rows_params,
-    ComputeEngine, ExpertEncoding, ExpertSlots, Kernel, MoeBlock, NO_FP4_ROWS, ROWS, ROW_TILE,
+    ComputeEngine, CoopRowsKernels, ExpertEncoding, ExpertSlots, Kernel, MoeBlock, Params,
+    RowsKernels, NO_FP4_ROWS, ROWS, ROW_TILE,
 };
 use crate::engine::muse_layer::{holds, to_u32};
 use crate::engine::{immediate_params, uniform};
@@ -500,66 +501,14 @@ impl ComputeEngine {
         let act = UnifiedTensor::empty(ctx, &[rows, shared.inter]);
         let part = UnifiedTensor::empty(ctx, &[rows, h]);
         let params = rows_params(ctx, shared, entry_rows, 0, false)?;
-        let held = shared.weights.buffer();
-        let tiles_u32 = to_u32(tiles)?;
-        if let Some((coop_rows, ov)) = coop_q4 {
-            self.run(
-                ctx,
-                &coop_rows.gate_up_q4,
-                &[
-                    (0, &params),
-                    (1, x.buffer()),
-                    (4, act.buffer()),
-                    (10, held),
-                    (11, table.buffer()),
-                    (13, ov.buffer()),
-                ],
-                (to_u32(shared.inter.div_ceil(32))?, tiles_u32, 1),
-            );
-            self.run(
-                ctx,
-                &coop_rows.down_q4,
-                &[
-                    (0, &params),
-                    (5, act.buffer()),
-                    (10, held),
-                    (11, table.buffer()),
-                    (12, part.buffer()),
-                    (13, ov.buffer()),
-                ],
-                (to_u32(h.div_ceil(64))?, tiles_u32, 1),
-            );
-        } else {
-            let (gate_up, down, binding) = match shared.encoding {
-                ExpertEncoding::F16 => (&by_expert.gate_up, &by_expert.down, 2),
-                ExpertEncoding::Q4 { .. } => (&by_expert.gate_up_q4, &by_expert.down_q4, 10),
-                ExpertEncoding::Fp4 => return Err(NO_FP4_ROWS.to_string()),
-            };
-            self.run(
-                ctx,
-                gate_up,
-                &[
-                    (0, &params),
-                    (1, x.buffer()),
-                    (binding, held),
-                    (4, act.buffer()),
-                    (11, table.buffer()),
-                ],
-                (to_u32(shared.inter.div_ceil(ROWS))?, tiles_u32, 1),
-            );
-            self.run(
-                ctx,
-                down,
-                &[
-                    (0, &params),
-                    (binding, held),
-                    (5, act.buffer()),
-                    (11, table.buffer()),
-                    (12, part.buffer()),
-                ],
-                (to_u32(h.div_ceil(ROWS))?, tiles_u32, 1),
-            );
-        }
+        self.run_expert_rows_pair(
+            ctx,
+            shared,
+            by_expert,
+            coop_q4,
+            (&params, x, &act, &part, &table),
+            to_u32(tiles)?,
+        )?;
         let combine_params = rows_params(ctx, shared, row_offsets, first, false)?;
         self.run(
             ctx,
@@ -655,14 +604,54 @@ impl ComputeEngine {
         let act = empty(&[entries, slots.inter]);
         let part = empty(&[entries, slots.hidden]);
         let params = rows_params(ctx, slots, entry_rows, 0, false)?;
+        self.run_expert_rows_pair(
+            ctx,
+            slots,
+            by_expert,
+            coop_q4,
+            (&params, x, &act, &part, &table),
+            to_u32(tiles)?,
+        )?;
+        let params = rows_params(ctx, slots, row_offsets, first, accumulate)?;
+        self.run(
+            ctx,
+            &by_expert.combine,
+            &[
+                (0, &params),
+                (6, weights.buffer()),
+                (9, out.buffer()),
+                (11, table.buffer()),
+                (12, part.buffer()),
+            ],
+            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
+        );
+        Ok(())
+    }
+
+    /// Dispatches the gate-up and down rows kernels for `slots`, routing Q4 to
+    /// the 16x16 cooperative-matrix rows pair when `coop_q4` is present.
+    fn run_expert_rows_pair(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        by_expert: &RowsKernels,
+        coop_q4: Option<(&CoopRowsKernels, &UnifiedTensor)>,
+        (params, x, act, part, table): (
+            &Params,
+            &UnifiedTensor,
+            &UnifiedTensor,
+            &UnifiedTensor,
+            &UnifiedTensor,
+        ),
+        tiles: u32,
+    ) -> Result<(), String> {
         let held = slots.weights.buffer();
-        let tiles = to_u32(tiles)?;
         if let Some((coop_rows, ov)) = coop_q4 {
             self.run(
                 ctx,
                 &coop_rows.gate_up_q4,
                 &[
-                    (0, &params),
+                    (0, params),
                     (1, x.buffer()),
                     (4, act.buffer()),
                     (10, held),
@@ -675,7 +664,7 @@ impl ComputeEngine {
                 ctx,
                 &coop_rows.down_q4,
                 &[
-                    (0, &params),
+                    (0, params),
                     (5, act.buffer()),
                     (10, held),
                     (11, table.buffer()),
@@ -694,7 +683,7 @@ impl ComputeEngine {
                 ctx,
                 gate_up,
                 &[
-                    (0, &params),
+                    (0, params),
                     (1, x.buffer()),
                     (binding, held),
                     (4, act.buffer()),
@@ -706,7 +695,7 @@ impl ComputeEngine {
                 ctx,
                 down,
                 &[
-                    (0, &params),
+                    (0, params),
                     (binding, held),
                     (5, act.buffer()),
                     (11, table.buffer()),
@@ -715,19 +704,6 @@ impl ComputeEngine {
                 (to_u32(slots.hidden.div_ceil(ROWS))?, tiles, 1),
             );
         }
-        let params = rows_params(ctx, slots, row_offsets, first, accumulate)?;
-        self.run(
-            ctx,
-            &by_expert.combine,
-            &[
-                (0, &params),
-                (6, weights.buffer()),
-                (9, out.buffer()),
-                (11, table.buffer()),
-                (12, part.buffer()),
-            ],
-            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
-        );
         Ok(())
     }
 }
@@ -959,11 +935,20 @@ mod tests {
         frag: crate::engine::coop::Frag,
         quant_env: Option<bool>,
     ) -> Option<ComputeEngine> {
-        let mut engine = ComputeEngine::new(ctx);
-        engine.coop = Some(crate::engine::coop::Coop::emulating_with(
-            ctx, frag, quant_env,
-        )?);
-        Some(engine)
+        let mut engine = ComputeEngine::build(ctx);
+        if let Some(coop) = crate::engine::coop::Coop::emulating_with(ctx, frag, quant_env) {
+            engine.coop = Some(coop);
+            return Some(engine);
+        }
+        // On a hardware 16x16 adapter (where emulation is unused), run against
+        // the real cooperative-matrix hardware instead of returning early.
+        if frag == crate::engine::coop::Frag::Sixteen && engine.coop_sixteen() {
+            if let Some(coop) = engine.coop.as_mut() {
+                coop.set_quant_policy_for_test(quant_env);
+            }
+            return Some(engine);
+        }
+        None
     }
 
     /// Dispatches `moe_pick_rows` -> `moe_sort_rows_16` -> `moe_gate_up_q4_coop_rows` ->
@@ -1482,11 +1467,23 @@ mod tests {
             (true, 0.0, false),
         );
 
-        let mut cases: Vec<(&str, ComputeEngine)> = vec![("no_coop", ComputeEngine::new(&ctx))];
+        let no_coop = ComputeEngine::new(&ctx);
+        no_coop.disable_coop();
+        let mut cases: Vec<(&str, ComputeEngine)> = vec![("no_coop", no_coop)];
         if let Some(metal8) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Eight, Some(true))
         {
             cases.push(("frag_8x8_apple_metal", metal8));
+        }
+        if let Some(metal8_default) =
+            emulated_engine_with(&ctx, crate::engine::coop::Frag::Eight, None)
+        {
+            metal8_default.enable_inference_coop_quant();
+            assert!(
+                !metal8_default.coop_quant_active(),
+                "8x8 adapters must keep coop_quant off when FERROTENSOR_COOP_QUANT is unset"
+            );
+            cases.push(("frag_8x8_inference_default_off", metal8_default));
         }
         if let Some(mut low_smem) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, Some(true))

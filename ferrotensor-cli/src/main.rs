@@ -1652,7 +1652,7 @@ async fn evaluate(
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
 /// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
-/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
+/// 8-bit ones when quantized cooperative routing is active.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -1664,7 +1664,8 @@ const FLASH_COOP_MIN_ROWS: usize = 32;
 /// the f32 kernels and needs no check or counter readback.
 fn coop_may_run(base: &Loaded, rows: usize) -> bool {
     rows >= FLASH_COOP_MIN_ROWS
-        || (rows >= COOP_MIN_ROWS && (base.f16_weights || base.engine.coop_quant_active()))
+        || (rows >= COOP_MIN_ROWS
+            && ((base.f16_weights && !base.q8) || base.engine.coop_quant_active()))
 }
 
 /// Whether a coop-fallback warning has been printed in this process.
@@ -1712,9 +1713,10 @@ fn coop_overflowed(engine: &ComputeEngine, grown: u64) {
     if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
             "warning: {grown} values went past the f16 range in the cooperative-matrix \
-             kernels; they are off for the rest of this run and the forward pass is \
-             run again on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
-             without them)"
+             kernels; they are off for the rest of this process, which runs slower from \
+             here on, and the forward pass is run again on the f32 kernels (set \
+             FERROTENSOR_COOP_QUANT=0 to keep 4-bit and 8-bit products on f32, or \
+             FERROTENSOR_EXPERIMENTAL=0 to start without cooperative-matrix kernels)"
         );
     }
 }
@@ -2289,8 +2291,10 @@ async fn generate_tokens(
     let mut f16_overflows = 0u64;
     // The prompt's pass is the one that can run on the cooperative-matrix
     // kernels (one-token passes are too short for them). When their f16
-    // staging overflowed, the pass runs again on the f32 kernels.
+    // staging overflowed, the pass runs again on the f32 kernels with the
+    // sampler generator restored to its state before the step.
     let (mut next, first_picks) = loop {
+        let saved_sampler = sampler.clone();
         let logits = no_grad(|| match cache.as_deref_mut() {
             Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
             None => last_row_logits(base, model, &tokens),
@@ -2305,6 +2309,7 @@ async fn generate_tokens(
         match coop_overflow_fallback(base, coop_before).await? {
             Some(grown) => {
                 f16_overflows += grown;
+                *sampler = saved_sampler;
                 if let Some(c) = cache.as_deref_mut() {
                     // The keys and values of the rerun overwrite the same positions.
                     c.ids.truncate(cached_tokens);
@@ -2380,11 +2385,26 @@ async fn generate_tokens(
         if generated.len() == max_new || prompt.halted(&printed) {
             break;
         }
-        let logits = no_grad(|| match cache.as_deref_mut() {
-            Some(c) => c.feed(base, model, &[next]),
-            None => last_row_logits(base, model, &tokens),
-        });
-        next = sample_last_row(base, sampler, &logits.data).await?;
+        let step_before = if cache.is_none() && coop_may_run(base, tokens.len()) {
+            coop_overflows_before(base).await?
+        } else {
+            None
+        };
+        next = loop {
+            let saved_sampler = sampler.clone();
+            let logits = no_grad(|| match cache.as_deref_mut() {
+                Some(c) => c.feed(base, model, &[next]),
+                None => last_row_logits(base, model, &tokens),
+            });
+            let picked = sample_last_row(base, sampler, &logits.data).await?;
+            match coop_overflow_fallback(base, step_before).await? {
+                Some(grown) => {
+                    f16_overflows += grown;
+                    *sampler = saved_sampler;
+                }
+                None => break picked,
+            }
+        };
         decode_steps += 1;
     }
     Ok(Decoded {

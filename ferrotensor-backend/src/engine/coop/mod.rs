@@ -49,7 +49,7 @@ mod autotune_cache;
 ))]
 mod bytes;
 mod codes;
-#[cfg(test)]
+#[cfg(any(test, feature = "coop-emulate"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod emulate;
 mod epilogue;
@@ -93,9 +93,11 @@ pub const MIN_ROWS: u32 = 2;
 /// 8-bit weights:
 ///
 /// - Unset or empty: off on a bare engine (training, eval, tests), and turned
-///   on automatically by `serve`, `generate`, and `chat` via
+///   on automatically on measured `16x16` adapters (`Frag::Sixteen`) by
+///   overflow-guarded inference paths (`serve`, `generate`, and `chat`) via
 ///   [`ComputeEngine::enable_inference_coop_quant`] with automatic `f32` step
-///   retry when an `f16` staging overflow is seen.
+///   retry when an `f16` staging overflow is seen. Off by default on `8x8`
+///   adapters (Apple Metal), `--fast`, and `--speculate mtp`.
 /// - `1`: forced on everywhere (training included).
 /// - Any other non-empty value (such as `0`): forced off everywhere, even in
 ///   `serve`, `generate`, and `chat`.
@@ -128,6 +130,12 @@ fn coop_quant_policy_from_env(value: Option<&str>) -> Option<bool> {
         Some("1") => Some(true),
         Some(_) => Some(false),
     }
+}
+
+/// Whether `enable_inference_coop_quant` turns quantized cooperative routing on:
+/// requires `FERROTENSOR_COOP_QUANT` to be unset and measured `16x16` fragments.
+fn inference_coop_quant_allows(frag: Frag, quant_env: Option<bool>) -> bool {
+    quant_env.is_none() && frag == Frag::Sixteen
 }
 
 /// Whether the router takes a product to the kernel on a device that runs it:
@@ -280,7 +288,7 @@ pub(super) struct Coop {
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
     /// Whether loops stand in for the cooperative matrices (see `emulate`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "coop-emulate"))]
     emulated: bool,
 }
 
@@ -420,7 +428,7 @@ impl Coop {
             f16_sums: profile.coop_f16_sums,
             bytes: profile.coop_bytes,
             tuner: tuner.map(Mutex::new),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "coop-emulate"))]
             emulated: false,
         }
     }
@@ -566,10 +574,16 @@ impl Coop {
         target_os = "netbsd",
     ))]
     fn emulated(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "coop-emulate"))]
         return self.emulated;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "coop-emulate")))]
         false
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn set_quant_policy_for_test(&mut self, quant_env: Option<bool>) {
+        self.quant_env = quant_env;
+        self.quant.store(quant_env.unwrap_or(false), Relaxed);
     }
 
     /// The compiled kernel for `key`, for a product of `rows` output rows.
@@ -603,7 +617,7 @@ impl Coop {
             if self.immediates {
                 src = immediate_source(&src);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "coop-emulate"))]
             if self.emulated {
                 src = emulate::emulated(&src);
             }
@@ -689,15 +703,31 @@ impl ComputeEngine {
     }
 
     /// Enables cooperative-matrix routing for 4-bit and 8-bit weights when
-    /// `FERROTENSOR_COOP_QUANT` is unset (`serve`, `generate`, and `chat` call
-    /// this alongside their `f32` overflow-retry guards; an explicit
-    /// `FERROTENSOR_COOP_QUANT=0` keeps them off, and training never calls it).
+    /// `FERROTENSOR_COOP_QUANT` is unset and the device uses measured `16x16`
+    /// fragments (`Frag::Sixteen`). Callers must pair this with an `f32`
+    /// overflow-retry guard; an explicit `FERROTENSOR_COOP_QUANT=0` keeps them
+    /// off, `8x8` Metal adapters stay off when unset, and training never calls it.
     pub fn enable_inference_coop_quant(&self) {
         if let Some(coop) = self.coop.as_ref() {
-            if coop.quant_env.is_none() {
+            if inference_coop_quant_allows(coop.frag, coop.quant_env) {
                 coop.quant.store(true, Relaxed);
             }
         }
+    }
+
+    /// Creates an engine with real `16x16` cooperative matrices when the adapter
+    /// provides them, or emulated `16x16` cooperative matrices on an `f16`
+    /// adapter without hardware support (for cross-crate overflow-rollback tests).
+    #[cfg(any(test, feature = "coop-emulate"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
+        let mut engine = Self::build(ctx);
+        if engine.coop_sixteen() {
+            return Some(engine);
+        }
+        engine.coop = Coop::emulating_with(ctx, Frag::Sixteen, None);
+        engine.coop.is_some().then_some(engine)
     }
 
     /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
@@ -797,7 +827,7 @@ impl ComputeEngine {
         if self.immediates {
             src = immediate_source(&src);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "coop-emulate"))]
         if self.coop.as_ref().is_some_and(|c| c.emulated) {
             src = emulate::emulated(&src);
         }
@@ -2126,6 +2156,16 @@ mod tests {
                 "{value:?}"
             );
         }
+        assert!(super::inference_coop_quant_allows(Frag::Sixteen, None));
+        assert!(!super::inference_coop_quant_allows(Frag::Eight, None));
+        assert!(!super::inference_coop_quant_allows(
+            Frag::Sixteen,
+            Some(false)
+        ));
+        assert!(!super::inference_coop_quant_allows(
+            Frag::Eight,
+            Some(false)
+        ));
     }
 
     #[test]

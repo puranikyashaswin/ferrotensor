@@ -355,8 +355,6 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         vocab: served.config.vocab_size,
         overflows: 0,
         drafting: None,
-        #[cfg(test)]
-        test_overflow: None,
     };
     floor.warm_up()?;
     let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;

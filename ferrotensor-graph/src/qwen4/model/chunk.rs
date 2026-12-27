@@ -23,6 +23,8 @@ enum RecurrentBackup {
     Empty,
     Saved {
         pos: usize,
+        layer_tokens: u64,
+        table_stats: Vec<(u64, u64, u64)>,
         ple_histories: Vec<Vec<u32>>,
         gdn_waiting: Vec<Option<usize>>,
         tensors: Vec<UnifiedTensor>,
@@ -496,56 +498,34 @@ impl Qwen4Model {
         tokens: &[u32],
         chunk: usize,
     ) -> Result<Vec<f32>, Qwen4Error> {
+        self.prefill_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(()))
+    }
+
+    /// As [`prefill_chunked`](Self::prefill_chunked), calling `on_chunk` after
+    /// each chunk of tokens so callers (such as memory watchers) can inspect
+    /// the machine between chunks while keeping one overflow guard over the
+    /// whole prompt.
+    ///
+    /// # Errors
+    /// As [`prefill_chunked`](Self::prefill_chunked) or when `on_chunk` fails.
+    pub fn prefill_chunked_with<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        on_chunk: F,
+    ) -> Result<Vec<f32>, Qwen4Error>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), Qwen4Error>,
+    {
         if chunk <= 1 {
             return self.prefill(ctx, engine, tokens);
         }
         if tokens.is_empty() {
             return Err(Qwen4Error("no tokens to run".to_string()));
         }
-        let guard = engine.coop_matmul_active() && tokens.len() > 1;
-        let ov_before = if guard {
-            pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0)
-        } else {
-            0
-        };
-        let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
-        let mut retried = false;
-        loop {
-            let mut logits = Vec::new();
-            let last = tokens.len().div_ceil(chunk) - 1;
-            let mut run_res: Result<(), Qwen4Error> = Ok(());
-            for (i, part) in tokens.chunks(chunk).enumerate() {
-                let mode = if i == last {
-                    ChunkHead::Last
-                } else {
-                    ChunkHead::None
-                };
-                match self.run_chunk(ctx, engine, part, mode) {
-                    Ok(v) => logits = v,
-                    Err(e) => {
-                        run_res = Err(e);
-                        break;
-                    }
-                }
-            }
-            if guard && !retried && engine.coop_matmul_active() {
-                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0);
-                if ov_after > ov_before {
-                    log::warn!(
-                        "qwen4 chunked prefill hit {} f16 overflows; disabling cooperative matrices and repeating on f32",
-                        ov_after - ov_before
-                    );
-                    engine.disable_coop();
-                    if let Some(ref snap) = backup {
-                        self.restore_recurrent_backup(ctx, engine, snap)?;
-                    }
-                    retried = true;
-                    continue;
-                }
-            }
-            run_res?;
-            return Ok(logits);
-        }
+        self.run_chunked(ctx, engine, tokens, chunk, true, on_chunk)
     }
 
     /// Runs `tokens` in order, `chunk` of them at a time, for the state only,
@@ -569,29 +549,67 @@ impl Qwen4Model {
         if tokens.is_empty() {
             return Ok(());
         }
-        let guard = engine.coop_matmul_active() && tokens.len() > 1;
+        self.run_chunked(ctx, engine, tokens, chunk, false, |_, _| Ok(()))?;
+        Ok(())
+    }
+
+    fn run_chunked<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        want_last_logits: bool,
+        mut on_chunk: F,
+    ) -> Result<Vec<f32>, Qwen4Error>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), Qwen4Error>,
+    {
+        let guard = engine.coop_quant_active() && tokens.len() > 1;
         let ov_before = if guard {
-            pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0)
+            pollster::block_on(engine.coop_f16_overflows(ctx)).map_err(|e| {
+                Qwen4Error(format!(
+                    "cannot read cooperative-matrix overflow counter: {e}"
+                ))
+            })?
         } else {
             0
         };
         let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
         let mut retried = false;
+        let last = tokens.len().div_ceil(chunk) - 1;
         loop {
+            let mut logits = Vec::new();
             let mut run_res: Result<(), Qwen4Error> = Ok(());
-            for part in tokens.chunks(chunk) {
-                if let Err(e) = self.run_chunk(ctx, engine, part, ChunkHead::None) {
-                    run_res = Err(e);
-                    break;
+            for (i, part) in tokens.chunks(chunk).enumerate() {
+                let mode = if want_last_logits && i == last {
+                    ChunkHead::Last
+                } else {
+                    ChunkHead::None
+                };
+                match self.run_chunk(ctx, engine, part, mode) {
+                    Ok(v) => {
+                        logits = v;
+                        if let Err(e) = on_chunk(self, part.len()) {
+                            run_res = Err(e);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        run_res = Err(e);
+                        break;
+                    }
                 }
             }
             if guard && !retried && engine.coop_matmul_active() {
-                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0);
+                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).map_err(|e| {
+                    Qwen4Error(format!(
+                        "cannot read cooperative-matrix overflow counter: {e}"
+                    ))
+                })?;
                 if ov_after > ov_before {
-                    log::warn!(
-                        "qwen4 chunked advance hit {} f16 overflows; disabling cooperative matrices and repeating on f32",
-                        ov_after - ov_before
-                    );
+                    let grown = ov_after - ov_before;
+                    self.last_coop_overflows += grown;
                     engine.disable_coop();
                     if let Some(ref snap) = backup {
                         self.restore_recurrent_backup(ctx, engine, snap)?;
@@ -601,7 +619,7 @@ impl Qwen4Model {
                 }
             }
             run_res?;
-            return Ok(());
+            return Ok(logits);
         }
     }
 
@@ -616,7 +634,13 @@ impl Qwen4Model {
         let mut ple_histories = Vec::new();
         let mut tensors = Vec::new();
         let mut gdn_waiting = Vec::new();
+        let mut table_stats = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
+            table_stats.push((
+                layer.moe.table.hits,
+                layer.moe.table.misses,
+                layer.moe.table.tick,
+            ));
             if let Some(ple) = &layer.ple {
                 ple_histories.push(ple.hasher().history().to_vec());
                 let src = ple.conv_state();
@@ -656,6 +680,8 @@ impl Qwen4Model {
         }
         RecurrentBackup::Saved {
             pos: self.pos,
+            layer_tokens: self.layer_tokens,
+            table_stats,
             ple_histories,
             gdn_waiting,
             tensors,
@@ -670,11 +696,21 @@ impl Qwen4Model {
     ) -> Result<(), Qwen4Error> {
         match backup {
             RecurrentBackup::Empty => {
+                let saved_ov = self.last_coop_overflows;
                 self.reset(ctx);
+                self.last_coop_overflows = saved_ov;
+                self.layer_tokens = 0;
+                for layer in &mut self.layers {
+                    layer.moe.table.hits = 0;
+                    layer.moe.table.misses = 0;
+                    layer.moe.table.tick = 0;
+                }
                 Ok(())
             }
             RecurrentBackup::Saved {
                 pos,
+                layer_tokens,
+                table_stats,
                 ple_histories,
                 gdn_waiting,
                 tensors,
@@ -682,7 +718,10 @@ impl Qwen4Model {
                 let mut h_idx = 0usize;
                 let mut t_idx = 0usize;
                 let mut g_idx = 0usize;
-                for layer in &mut self.layers {
+                for (layer, &(hits, misses, tick)) in self.layers.iter_mut().zip(table_stats) {
+                    layer.moe.table.hits = hits;
+                    layer.moe.table.misses = misses;
+                    layer.moe.table.tick = tick;
                     if let Some(ple) = &mut layer.ple {
                         ple.hasher_mut().set_history(&ple_histories[h_idx])?;
                         h_idx += 1;
@@ -717,6 +756,7 @@ impl Qwen4Model {
                     mtp.waiting = None;
                 }
                 self.pos = *pos;
+                self.layer_tokens = *layer_tokens;
                 Ok(())
             }
         }

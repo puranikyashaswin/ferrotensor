@@ -660,9 +660,10 @@ impl ComputeEngine {
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
-        // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
-        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
-        // Q4 products, such as chunked prefill (see `q4_rows_routes`).
+        // A 4-bit or 8-bit weight routes here when `coop_quant_active()` is on
+        // (`coop_routes`: default in guarded 16x16 inference or `FERROTENSOR_COOP_QUANT=1`).
+        // Then the few-row Q4 matvec still takes small plain Q4 products, such
+        // as chunked prefill (see `q4_rows_routes`).
         let keep_q4_rows = || {
             b.dtype == DType::Q4
                 && matches!(layout, Layout::Plain)

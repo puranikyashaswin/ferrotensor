@@ -789,6 +789,18 @@ fn chunked_prompt(
     tokens: &[u32],
     (chunk, draft_head): (usize, bool),
 ) -> Result<Vec<f32>> {
+    if !draft_head {
+        let logits = model.prefill_chunked_with(ctx, engine, tokens, chunk, |m, n| {
+            watcher
+                .after_tokens(ctx, m, n, false)
+                .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))
+        })?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
+        }
+        return Ok(logits);
+    }
     let mut logits = Vec::new();
     let mut rest = tokens;
     while !rest.is_empty() {
@@ -798,12 +810,14 @@ fn chunked_prompt(
         } else {
             model.advance_chunked(ctx, engine, part, chunk)?;
         }
-        if draft_head {
-            // The token after each of the part; the last of the prompt has
-            // none yet.
-            let known = rest.len().min(part.len() + 1);
-            model.mtp_fill(ctx, engine, &rest[1..known])?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
         }
+        // The token after each of the part; the last of the prompt has
+        // none yet.
+        let known = rest.len().min(part.len() + 1);
+        model.mtp_fill(ctx, engine, &rest[1..known])?;
         watcher.after_tokens(ctx, model, part.len(), false)?;
         rest = after;
     }
@@ -1286,7 +1300,6 @@ pub(crate) async fn build_run(
     // while the last ones are read.
     let _loading = ctx.hold_pins();
     let engine = ComputeEngine::new(&ctx);
-    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     let kv = kv_cost(config, positions);
     let mib = |bytes: u64| bytes as f64 / MIB as f64;
@@ -1471,6 +1484,9 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     } else {
         args.qwen4.prefill_chunk()
     };
+    if !fast && !mtp && prefill_chunk > 1 {
+        engine.enable_inference_coop_quant();
+    }
     let mut logits = Vec::new();
     if fast || prefill_chunk > 1 {
         logits = chunked_prompt(
@@ -1730,6 +1746,8 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     .await?;
     if fast {
         qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
+    } else if args.qwen4.prefill_chunk() > 1 {
+        engine.enable_inference_coop_quant();
     }
     if std::io::stdin().is_terminal() {
         eprintln!("/reset clears the conversation, /exit ends it");

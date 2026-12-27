@@ -562,6 +562,30 @@ impl PageBook {
         }
     }
 
+    /// Positions already committed in `group` for a sequence of `len` tokens.
+    pub(super) fn group_filled_len(&self, group: usize, len: usize) -> usize {
+        self.groups[group].filled_len(len)
+    }
+
+    /// Physical page at logical index `page` of `group` for `sequence`, if held.
+    pub(super) fn page_at(&self, sequence: &Sequence, group: usize, page: usize) -> Option<u32> {
+        sequence.places.get(group)?.get(page).copied().flatten()
+    }
+
+    /// Releases every page of `sequence` past its committed length (`sequence.len()`),
+    /// discarding pages allocated by an aborted draft pass.
+    pub fn discard_uncommitted(&mut self, sequence: &mut Sequence) {
+        let len = sequence.len();
+        for (g, places) in sequence.places.iter_mut().enumerate() {
+            let keep = self.groups[g].filled_len(len).div_ceil(PAGE);
+            while places.len() > keep {
+                if let Some(Some(place)) = places.pop() {
+                    self.pools[self.groups[g].pool].release(place);
+                }
+            }
+        }
+    }
+
     /// [`rows`](Self::rows) starting at an explicit logical `position` in `group`.
     pub fn rows_at(
         &self,

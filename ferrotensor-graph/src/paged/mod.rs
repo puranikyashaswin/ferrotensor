@@ -1107,6 +1107,71 @@ impl Conversations {
         no_grad(|| drafter.draft_step(engine, &last, step))
     }
 
+    /// Discards pages extended for an aborted draft pass and clears any uncommitted
+    /// tail slots written on the current partial draft page of each sequence in `blocks`.
+    pub fn discard_draft(&mut self, drafter: &dyn Drafter, blocks: &mut [(&mut Sequence, u32)]) {
+        let of = &self.cache.layout.layers[drafter.layers()];
+        let elem_bytes = match self.cache.dtype {
+            DType::FP16 => 2usize,
+            _ => 4usize,
+        };
+        let mut encoders: Vec<Option<ferrotensor_backend::wgpu::CommandEncoder>> =
+            (0..self.cache.homes.len()).map(|_| None).collect();
+        for (sequence, _) in blocks.iter_mut() {
+            self.book.discard_uncommitted(sequence);
+            for &(group, column) in of {
+                let filled = self.book.group_filled_len(group, sequence.len());
+                let in_page = filled % PAGE;
+                if in_page == 0 {
+                    continue;
+                }
+                let Some(place) = self.book.page_at(sequence, group, filled / PAGE) else {
+                    continue;
+                };
+                let pool = self.cache.layout.groups[group].pool;
+                let shape = &self.cache.layout.pools[pool].0;
+                let ctx = &self.cache.homes[shape.device].ctx;
+                let enc = encoders[shape.device].get_or_insert_with(|| {
+                    ctx.flush();
+                    ctx.device.create_command_encoder(
+                        &ferrotensor_backend::wgpu::CommandEncoderDescriptor {
+                            label: Some("discard_draft"),
+                        },
+                    )
+                });
+                let row_bytes = shape.head_dim * elem_bytes;
+                let head_page_bytes = PAGE * row_bytes;
+                let page_bytes = shape.kv_heads * head_page_bytes;
+                let tail_bytes = ((PAGE - in_page) * row_bytes) as u64;
+                if let Some(layer) = self.cache.pools[pool].get(column) {
+                    for h in 0..shape.kv_heads {
+                        let off = (place as usize * page_bytes
+                            + h * head_page_bytes
+                            + in_page * row_bytes) as u64;
+                        enc.clear_buffer(layer.key.buffer(), off, Some(tail_bytes));
+                        enc.clear_buffer(layer.value.buffer(), off, Some(tail_bytes));
+                    }
+                }
+                if let Some(Some(aux)) = self.cache.aux_pools[pool].get(column) {
+                    let qsa_groups = PAGE / 4;
+                    if shape.page_aux_f32 > 0 && shape.page_aux_f32.is_multiple_of(qsa_groups) {
+                        let group_bytes = (shape.page_aux_f32 / qsa_groups) * 4;
+                        let start_group = in_page / 4;
+                        let off = (place as usize * shape.page_aux_f32 * 4
+                            + start_group * group_bytes) as u64;
+                        let len = ((qsa_groups - start_group) * group_bytes) as u64;
+                        enc.clear_buffer(aux.buffer(), off, Some(len));
+                    }
+                }
+            }
+        }
+        for (home, enc) in self.cache.homes.iter().zip(encoders) {
+            if let Some(enc) = enc {
+                home.ctx.queue.submit([enc.finish()]);
+            }
+        }
+    }
+
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their
     /// sequence. What the step wrote for the others is written over by the next.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {

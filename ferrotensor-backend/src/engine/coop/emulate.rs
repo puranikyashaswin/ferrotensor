@@ -108,7 +108,7 @@ pub(super) fn emulated(src: &str) -> String {
             let mut next = || &fragments[names.next().unwrap_or_default()];
             let (a, b) = (next(), next());
             out.push_str(&format!(
-                "      if (lane == 0u) {{
+                "      if (li % 32u == 0u) {{
         for (var er = 0u; er < 16u; er++) {{
           for (var ec = 0u; ec < 16u; ec++) {{
             var sum = {acc}[er * 16u + ec];
@@ -132,7 +132,7 @@ pub(super) fn emulated(src: &str) -> String {
                 sum
             };
             out.push_str(&format!(
-                "    if (lane == 0u) {{
+                "    if (li % 32u == 0u) {{
       for (var er = 0u; er < 16u; er++) {{
         for (var ec = 0u; ec < 16u; ec++) {{ {} = {sum}; }}
       }}
@@ -159,6 +159,7 @@ pub(super) fn emulated(src: &str) -> String {
 impl Coop {
     /// The kernels for `ctx` with emulated fragments, when it has f16 in
     /// shaders and no cooperative matrices of its own.
+    #[cfg(test)]
     pub(in crate::engine) fn emulating(ctx: &WgpuContext) -> Option<Self> {
         Self::emulating_with(ctx, Frag::Sixteen, Some(true))
     }
@@ -187,6 +188,7 @@ impl Coop {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{ComputeEngine, CoopConfig, CoopTile, Epilogue};

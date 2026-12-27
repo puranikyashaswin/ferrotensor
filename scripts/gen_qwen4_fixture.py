@@ -38,7 +38,9 @@ cfg.head_dim = 256
 cfg.num_experts = 8
 cfg.num_experts_per_tok = 2
 cfg.moe_intermediate_size = 16
-cfg.shared_expert_intermediate_size = 16
+cfg.shared_expert_intermediate_size = 32 if "--asym" in sys.argv[2:] else 16
+if "--asym" in sys.argv[2:]:
+    cfg.norm_topk_prob = False
 cfg.hc_lowrank = 16
 cfg.linear_num_key_heads = 2
 cfg.linear_num_value_heads = 2
