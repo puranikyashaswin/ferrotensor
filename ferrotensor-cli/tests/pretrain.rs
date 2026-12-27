@@ -430,6 +430,55 @@ fn a_muon_lr_without_muon_or_not_above_zero_exits_with_2() {
     assert!(!out.exists(), "nothing is written for invalid input");
 }
 
+/// Muon's momentum, its Nesterov form and the decay of the matrices need
+/// `--optimizer muon` and values in their ranges: anything else exits with 2
+/// before anything is written.
+#[test]
+fn other_muon_settings_without_muon_or_out_of_range_exit_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-settings");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let cases: [(&[&str], &str); 7] = [
+        (
+            &["--muon-momentum", "0.9"],
+            "--muon-momentum needs --optimizer muon",
+        ),
+        (
+            &["--no-muon-nesterov"],
+            "--no-muon-nesterov needs --optimizer muon",
+        ),
+        (
+            &["--muon-weight-decay", "0.1"],
+            "--muon-weight-decay needs --optimizer muon",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-momentum", "1"],
+            "--muon-momentum must be at least 0 and below 1",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-momentum=-0.5"],
+            "--muon-momentum must be at least 0 and below 1",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-weight-decay=-0.1"],
+            "--muon-weight-decay must be 0 or more",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-weight-decay", "NaN"],
+            "--muon-weight-decay must be 0 or more",
+        ),
+    ];
+    for (flags, message) in cases {
+        let extra = [&["--max-steps", "1"], flags].concat();
+        let run = pretrain(&corpus, &out, &extra);
+        assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(error.contains(message), "{flags:?}: {error}");
+    }
+    assert!(!out.exists(), "a usage error writes nothing");
+}
+
 /// With `--optimizer muon`, `--lr` is the AdamW rate and the rate against which
 /// the schedule of `--muon-lr` is read, so it must be above 0: anything else
 /// exits with 2 before anything is read or written.
@@ -1367,12 +1416,33 @@ const HOST_ADAMW_LR: f64 = 3e-4;
 const HOST_MUON_LR: f64 = 0.02;
 const HOST_DECAY: f64 = 1.0;
 
+/// The Muon settings of one comparison: the flags the run takes on top of the
+/// defaults, and the momentum, its form and the decay of the matrices that the
+/// host takes for them.
+#[derive(Clone, Copy)]
+struct HostSettings {
+    flags: &'static [&'static str],
+    beta: f64,
+    nesterov: bool,
+    decay: f64,
+}
+
+/// The reference's momentum of 0.95 with Nesterov, and the matrices decayed
+/// as everything else is.
+const DEFAULT_SETTINGS: HostSettings = HostSettings {
+    flags: &[],
+    beta: 0.95,
+    nesterov: true,
+    decay: HOST_DECAY,
+};
+
 /// Muon and AdamW in f64 on the host, as their references write them, for a
 /// trainer that hands over clipped gradients and the scheduled rate. The test
 /// names the matrices, so neither the rule nor the split comes from the code
 /// under test.
 struct HostMuon {
     ctx: Arc<WgpuContext>,
+    settings: HostSettings,
     /// The weights that take Muon, by the address of their data.
     matrices: HashSet<usize>,
     /// The AdamW rate in force.
@@ -1455,18 +1525,30 @@ impl Optimizer for HostMuon {
                     .momentum
                     .entry(key)
                     .or_insert_with(|| vec![0.0; g.len()]);
+                let HostSettings {
+                    beta,
+                    nesterov,
+                    decay,
+                    ..
+                } = self.settings;
                 for (m, g) in m.iter_mut().zip(&g) {
-                    *m = 0.95 * *m + 0.05 * g;
+                    *m = beta * *m + (1.0 - beta) * g;
                 }
-                let nesterov: Vec<f64> = g
+                let update: Vec<f64> = g
                     .iter()
                     .zip(m.iter())
-                    .map(|(g, m)| 0.05 * g + 0.95 * m)
+                    .map(|(g, m)| {
+                        if nesterov {
+                            (1.0 - beta) * g + beta * m
+                        } else {
+                            *m
+                        }
+                    })
                     .collect();
                 let rate = HOST_MUON_LR * lr / HOST_ADAMW_LR;
                 let scaled = rate * (cols as f64 / rows as f64).max(1.0).sqrt();
-                for (w, o) in w.iter_mut().zip(host_newton_schulz(&nesterov, rows, cols)) {
-                    *w = *w * (1.0 - rate * HOST_DECAY) - scaled * o;
+                for (w, o) in w.iter_mut().zip(host_newton_schulz(&update, rows, cols)) {
+                    *w = *w * (1.0 - rate * decay) - scaled * o;
                 }
             } else {
                 let decay = if param.data.shape.len() >= 2 {
@@ -1525,17 +1607,37 @@ fn full_model(ctx: &Arc<WgpuContext>, engine: &Arc<ComputeEngine>, dir: &Path) -
 #[test]
 #[ignore = "needs a GPU"]
 fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
-    assert_muon_steps_match_the_host("pretrain-muon-reference", true);
+    assert_muon_steps_match_the_host("pretrain-muon-reference", true, DEFAULT_SETTINGS);
+}
+
+/// The same with another momentum, without Nesterov and with a decay of the
+/// matrices of its own, which the three flags hand to the run.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_settings_takes_the_steps_of_the_host_reference() {
+    let settings = HostSettings {
+        flags: &[
+            "--muon-momentum",
+            "0.8",
+            "--no-muon-nesterov",
+            "--muon-weight-decay",
+            "0.5",
+        ],
+        beta: 0.8,
+        nesterov: false,
+        decay: 0.5,
+    };
+    assert_muon_steps_match_the_host("pretrain-muon-reference-settings", true, settings);
 }
 
 /// The same with `--no-tie-embeddings`, where the head is a tensor of its own.
 #[test]
 #[ignore = "needs a GPU"]
 fn untied_pretrain_with_muon_takes_the_steps_of_the_host_reference() {
-    assert_muon_steps_match_the_host("pretrain-muon-reference-untied", false);
+    assert_muon_steps_match_the_host("pretrain-muon-reference-untied", false, DEFAULT_SETTINGS);
 }
 
-fn assert_muon_steps_match_the_host(run_name: &str, tied: bool) {
+fn assert_muon_steps_match_the_host(run_name: &str, tied: bool, settings: HostSettings) {
     let dir = common::TempDir::new(run_name);
     // 46 bytes with a period of 15: three windows of 16 tokens, all alike, so
     // the order in which the run takes them does not matter.
@@ -1561,6 +1663,7 @@ fn assert_muon_steps_match_the_host(run_name: &str, tied: bool) {
     if !tied {
         flags.push("--no-tie-embeddings");
     }
+    flags.extend_from_slice(settings.flags);
     let run = pretrain(&corpus, &model, &flags);
     assert_eq!(json_of(&run)["steps"], 3);
     // AdamW keeps the table, the five norm scales and, untied, the head.
@@ -1603,6 +1706,7 @@ fn assert_muon_steps_match_the_host(run_name: &str, tied: bool) {
         .collect();
     let optimizer = HostMuon {
         ctx: ctx.clone(),
+        settings,
         matrices,
         lr: HOST_ADAMW_LR as f32,
         steps: 0,

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `ferrotensor train` and `finetune` take `--optimizer muon` when base weights train (`--train-modules` other than `lora`), `--optim` is another spelling of `--optimizer` on them and on `pretrain`, and `--muon-lr` (default 0.02) sets the rate of the hidden matrices. `ferrotensor_autograd` gains `MUON_LR` and `Muon::set_muon_lr`, and `ferrotensor_backend` gains `MuonKernels`.
+- `ferrotensor train` and `finetune` take `--optimizer muon` when base weights train (`--train-modules` other than `lora`), `--optim` is another spelling of `--optimizer` on them and on `pretrain`, and `--muon-lr` (default 0.02) sets the rate of the hidden matrices. `--muon-momentum` (default 0.95), `--no-muon-nesterov` and `--muon-weight-decay` (default: that of `--weight-decay`) on all three set the momentum of those matrices, its form and their decay. `ferrotensor_autograd` gains `MUON_LR`, `Muon::set_muon_lr`, `Muon::set_muon_weight_decay` and the `Muon::nesterov` field, and `ferrotensor_backend` gains `MuonKernels`.
 - `ferrotensor pretrain --no-tie-embeddings` gives the output head weights of its own, and `plan --task pretrain --no-tie-embeddings` plans that model.
 - `ferrotensor-graph`: `Linear::shared` makes a head that reads a trainable embedding table as its transpose, and `Lfm2ModelBuilder::with_shared_head` builds a model without `lm_head.weight` that way.
 - `ferrotensor-trainer` (`pretrain`): `write_random_tied_llama` and `LlamaSize::tied_parameters`.

@@ -137,26 +137,39 @@ fn newton_schulz_ref(x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
     }
 }
 
+/// The settings of one reference step: the momentum's decay, whether the
+/// update looks ahead along it (Nesterov) and the decay of the weight.
+#[derive(Clone, Copy)]
+struct RefMuon {
+    beta: f64,
+    nesterov: bool,
+    wd: f64,
+}
+
 /// One step of `muon.py` on the host for a weight stored as `[inputs,
 /// outputs]`. The reference holds it as `[outputs, inputs]`, so the gradient,
 /// the momentum and the update are transposed into that layout and back:
-/// `m.lerp_(g, 1 - beta)`, `u = g.lerp(m, beta)`, the iteration on `u`,
-/// `u *= sqrt(max(1, outputs / inputs))`, then `p *= 1 - lr * wd` and
-/// `p -= lr * u`.
+/// `m.lerp_(g, 1 - beta)`, `u = g.lerp(m, beta)` (without Nesterov `u = m`),
+/// the iteration on `u`, `u *= sqrt(max(1, outputs / inputs))`, then
+/// `p *= 1 - lr * wd` and `p -= lr * u`.
 fn muon_ref_step(
     w: &mut [f64],
     m: &mut [f64],
     g: &[f64],
     (inputs, outputs): (usize, usize),
     lr: f64,
-    wd: f64,
+    RefMuon { beta, nesterov, wd }: RefMuon,
 ) {
     let g = tr(g, inputs, outputs);
     let mut mt = tr(m, inputs, outputs);
     for (m, g) in mt.iter_mut().zip(&g) {
-        *m += (g - *m) * (1.0 - BETA);
+        *m += (g - *m) * (1.0 - beta);
     }
-    let u: Vec<f64> = g.iter().zip(&mt).map(|(g, m)| g + (m - g) * BETA).collect();
+    let u: Vec<f64> = if nesterov {
+        g.iter().zip(&mt).map(|(g, m)| g + (m - g) * beta).collect()
+    } else {
+        mt.clone()
+    };
     let o = newton_schulz_ref(&u, outputs, inputs);
     let o = tr(&o, outputs, inputs);
     let scale = (outputs as f64 / inputs as f64).max(1.0).sqrt();
@@ -431,7 +444,11 @@ fn one_step_matches_the_reference_on_tall_wide_and_square_matrices() {
             &to_f64(&grads[i]),
             (inputs, outputs),
             0.02,
-            0.0,
+            RefMuon {
+                beta: BETA,
+                nesterov: true,
+                wd: 0.0,
+            },
         );
         let got = read(&rig, &params[i].data);
         let err = rel_fro(&got, &want);
@@ -468,10 +485,11 @@ fn ref_params(weights: &[Vec<f32>]) -> Vec<RefParam> {
         .collect()
 }
 
-/// Step `t` on the host: the reference's Muon on the hidden matrices, AdamW
-/// (the optimizer's defaults, decay on tensors of two or more dimensions) on
-/// the others. `factor` is the schedule's share of both rates.
-fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32, factor: f64) {
+/// Step `t` on the host: the reference's Muon on the hidden matrices with the
+/// settings `muon`, AdamW (the optimizer's defaults, decay on tensors of two
+/// or more dimensions) on the others. `factor` is the schedule's share of both
+/// rates.
+fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32, factor: f64, muon: RefMuon) {
     let (lr, hidden_lr) = (f64::from(ADAM_LR) * factor, f64::from(HIDDEN_LR) * factor);
     let wd = f64::from(WD);
     for (p, g) in params.iter_mut().zip(grads) {
@@ -483,7 +501,7 @@ fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32, factor: f64) {
                 &g,
                 (p.shape[0], p.shape[1]),
                 hidden_lr,
-                wd,
+                muon,
             );
         } else {
             let (b1, b2, eps) = (0.9f64, 0.999f64, 1e-8f64);
@@ -506,17 +524,56 @@ fn ref_step(params: &mut [RefParam], grads: &[Vec<f32>], t: i32, factor: f64) {
 #[test]
 #[ignore = "needs a GPU"]
 fn three_steps_with_decay_and_a_schedule_match_the_reference() {
+    let reference = RefMuon {
+        beta: BETA,
+        nesterov: true,
+        wd: f64::from(WD),
+    };
+    three_steps_match_the_reference(|_| (), reference);
+}
+
+/// The same with another momentum, without Nesterov and with a decay of the
+/// matrices that is not the one of the AdamW side, which the embedding keeps.
+#[test]
+#[ignore = "needs a GPU"]
+fn three_steps_with_muon_settings_match_the_reference() {
+    let (beta, decay) = (0.8f32, 0.4f32);
+    let reference = RefMuon {
+        beta: f64::from(beta),
+        nesterov: false,
+        wd: f64::from(decay),
+    };
+    three_steps_match_the_reference(
+        |muon| {
+            muon.momentum = beta;
+            muon.nesterov = false;
+            muon.set_muon_weight_decay(decay);
+        },
+        reference,
+    );
+}
+
+/// Three steps of [`new_muon`] changed by `set_up` against the host's
+/// reference with the settings `settings`.
+fn three_steps_match_the_reference(set_up: impl Fn(&mut Muon), settings: RefMuon) {
     let rig = rig();
     let init = initial_weights();
     let (params, named) = make_params(&rig, &layout(), &init);
     let mut muon = new_muon(&rig, &named);
+    set_up(&mut muon);
     assert_eq!(muon.matrix_count(), 3, "three hidden matrices");
     let mut reference = ref_params(&init);
     for n in 1..=3u64 {
         let factor = if n == 3 { 0.5 } else { 1.0 };
         muon.set_lr(ADAM_LR * factor);
         step(&rig, &mut muon, &params, n);
-        ref_step(&mut reference, &gradients(n), n as i32, f64::from(factor));
+        ref_step(
+            &mut reference,
+            &gradients(n),
+            n as i32,
+            f64::from(factor),
+            settings,
+        );
         let got = weights_of(&rig, &params);
         for (i, (name, _)) in layout().iter().enumerate() {
             if reference[i].hidden {
@@ -808,7 +865,11 @@ fn a_matrix_past_one_dispatch_row_steps_as_the_reference() {
             &to_f64(&grad),
             SHAPE,
             f64::from(HIDDEN_LR),
-            f64::from(WD),
+            RefMuon {
+                beta: BETA,
+                nesterov: true,
+                wd: f64::from(WD),
+            },
         );
     }
 

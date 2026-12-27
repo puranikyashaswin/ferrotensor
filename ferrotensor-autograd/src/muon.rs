@@ -148,8 +148,13 @@ pub struct Muon {
     adamw: AdamW,
     /// Decay of the momentum buffers.
     pub momentum: f32,
+    /// Whether the update looks ahead along the momentum (Nesterov), as the
+    /// reference does.
+    pub nesterov: bool,
     /// Learning rate of the hidden matrices before the schedule.
     muon_lr: f32,
+    /// Weight decay of the matrices when it is not that of the AdamW.
+    muon_weight_decay: Option<f32>,
     /// The AdamW rate given to [`new`](Self::new), on which the schedule of
     /// [`set_lr`](Optimizer::set_lr) is built.
     own_base_lr: f32,
@@ -181,7 +186,9 @@ impl Muon {
         Self {
             adamw: AdamW::new(engine, lr),
             momentum: MUON_MOMENTUM,
+            nesterov: true,
             muon_lr: MUON_LR,
+            muon_weight_decay: None,
             own_base_lr: lr,
             base_lr: lr,
             matrices,
@@ -211,11 +218,17 @@ impl Muon {
         self.muon_lr = lr;
     }
 
-    /// Sets the decoupled weight decay of both optimizers.
+    /// Sets the decoupled weight decay of both optimizers; the matrices keep
+    /// the one given to [`set_muon_weight_decay`](Self::set_muon_weight_decay).
     // The matrices that Muon updates decay; AdamW decays only the other parameters of two or more
     // dimensions (the embedding, the output head), not norm gains.
     pub fn set_weight_decay(&mut self, weight_decay: f32) {
         self.adamw.weight_decay = weight_decay;
+    }
+
+    /// Sets the decoupled weight decay of the hidden matrices alone.
+    pub fn set_muon_weight_decay(&mut self, weight_decay: f32) {
+        self.muon_weight_decay = Some(weight_decay);
     }
 
     /// Sets beta2 of the AdamW that updates the parameters Muon does not.
@@ -311,11 +324,11 @@ impl Muon {
         };
         let ctx = Arc::clone(&first.ctx);
         let engine = Arc::clone(&self.adamw.engine);
-        let mu = self.momentum;
+        let (mu, nesterov) = (self.momentum, self.nesterov);
         // The schedule's factor is the AdamW rate over the rate it started at,
         // which `apply_step` has checked.
         let rate = self.muon_lr * (self.adamw.lr / self.base_lr);
-        let weight_decay = self.adamw.weight_decay;
+        let weight_decay = self.muon_weight_decay.unwrap_or(self.adamw.weight_decay);
         let keep = if weight_decay > 0.0 {
             1.0 - rate * weight_decay
         } else {
@@ -349,9 +362,9 @@ impl Muon {
                         .or_insert_with(|| {
                             UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape)
                         });
-                    // m = mu * m + g, then u = g + mu * m, written over the
-                    // gradient.
-                    kernels.momentum(&engine, &ctx, buffer, grad, mu, true)?;
+                    // m = mu * m + g, then u = g + mu * m (u = m without
+                    // Nesterov), written over the gradient.
+                    kernels.momentum(&engine, &ctx, buffer, grad, mu, nesterov)?;
                     let first = slot * elements;
                     kernels.normalize_into(&engine, &ctx, grad, &scratch.x, first, NS_EPS)?;
                 }

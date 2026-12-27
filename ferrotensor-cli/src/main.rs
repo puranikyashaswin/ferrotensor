@@ -557,11 +557,8 @@ struct TrainArgs {
         visible_alias = "optim"
     )]
     optimizer: pretrain::OptimizerKind,
-    /// Learning rate of the hidden matrices with --optimizer muon [default:
-    /// 0.02, that of Muon's reference]. It follows the schedule of --lr. It is
-    /// not saved: pass it again with --resume.
-    #[arg(long, allow_negative_numbers = true)]
-    muon_lr: Option<f32>,
+    #[command(flatten)]
+    muon: pretrain::MuonArgs,
     /// The number format of the matmuls; `pretrain` sets it, every other
     /// command trains in f32.
     #[arg(skip)]
@@ -2784,7 +2781,7 @@ async fn train_with_flag(
         ));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
-    pretrain::check_muon_lr(args.optimizer, args.muon_lr, args.lr)?;
+    pretrain::check_muon(args.optimizer, &args.muon, args.lr)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,
@@ -3104,7 +3101,7 @@ async fn train_with_flag(
                 args.optimizer,
                 base.engine.clone(),
                 args.lr,
-                args.muon_lr,
+                &args.muon,
                 args.weight_decay,
                 args.adam_beta2,
                 &named_params,

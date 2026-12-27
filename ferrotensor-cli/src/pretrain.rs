@@ -100,6 +100,33 @@ impl OptimizerKind {
     }
 }
 
+/// The settings of `--optimizer muon`, for `train`, `finetune` and
+/// `pretrain`. The optimizer state saves the momentum; the others come from
+/// the flags of each run.
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct MuonArgs {
+    /// Learning rate of the hidden matrices with --optimizer muon [default:
+    /// 0.02, that of Muon's reference]. It follows the schedule of --lr. It is
+    /// not saved: pass it again with --resume.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_lr: Option<f32>,
+    /// Decay of the momentum of the hidden matrices with --optimizer muon, at
+    /// least 0 and below 1 [default: 0.95]. --resume takes the value saved
+    /// with the optimizer state.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_momentum: Option<f32>,
+    /// Update the hidden matrices with --optimizer muon along the momentum
+    /// itself, without Nesterov's look ahead, which is the default. It is not
+    /// saved: pass it again with --resume.
+    #[arg(long)]
+    pub(crate) no_muon_nesterov: bool,
+    /// Weight decay of the hidden matrices with --optimizer muon [default:
+    /// that of --weight-decay, which the other parameters keep]. It is not
+    /// saved: pass it again with --resume.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_weight_decay: Option<f32>,
+}
+
 /// The number format of the forward and backward matmuls.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
 pub(crate) enum Precision {
@@ -152,27 +179,48 @@ pub(crate) const DEFAULT_ADAM_BETA2: f32 = 0.999;
 /// Muon leaves to AdamW in Muon's reference implementation.
 pub(crate) const MUON_ADAMW_LR: &str = "3e-4";
 
-/// Refuses a `--muon-lr` that is not a positive number or comes without
+/// Refuses a Muon setting that is outside its range or comes without
 /// `--optimizer muon`, and with it an `--lr` that is not a positive number:
 /// the matrices follow the schedule of `--lr` as a share of it.
 ///
 /// # Errors
 ///
 /// An exit-code-2 error.
-pub(crate) fn check_muon_lr(kind: OptimizerKind, muon_lr: Option<f32>, lr: f32) -> Result<()> {
+pub(crate) fn check_muon(kind: OptimizerKind, muon: &MuonArgs, lr: f32) -> Result<()> {
+    if kind != OptimizerKind::Muon {
+        let flags = [
+            ("--muon-lr", muon.muon_lr.is_some()),
+            ("--muon-momentum", muon.muon_momentum.is_some()),
+            ("--no-muon-nesterov", muon.no_muon_nesterov),
+            ("--muon-weight-decay", muon.muon_weight_decay.is_some()),
+        ];
+        return match flags.iter().find(|(_, given)| *given) {
+            Some((flag, _)) => Err(unmet(format!("{flag} needs --optimizer muon"))),
+            None => Ok(()),
+        };
+    }
     let positive = |rate: f32| rate > 0.0 && rate.is_finite();
-    match (kind == OptimizerKind::Muon, muon_lr) {
-        (false, None) => Ok(()),
-        (false, Some(_)) => Err(unmet("--muon-lr needs --optimizer muon")),
-        (true, Some(rate)) if !positive(rate) => {
-            Err(unmet(format!("--muon-lr must be above 0, got {rate}")))
-        }
-        (true, _) if !positive(lr) => Err(unmet(format!(
+    if let Some(rate) = muon.muon_lr.filter(|&rate| !positive(rate)) {
+        return Err(unmet(format!("--muon-lr must be above 0, got {rate}")));
+    }
+    if let Some(momentum) = muon.muon_momentum.filter(|m| !(0.0..1.0).contains(m)) {
+        return Err(unmet(format!(
+            "--muon-momentum must be at least 0 and below 1, got {momentum}"
+        )));
+    }
+    let not_a_decay = |decay: &f32| *decay < 0.0 || !decay.is_finite();
+    if let Some(decay) = muon.muon_weight_decay.filter(not_a_decay) {
+        return Err(unmet(format!(
+            "--muon-weight-decay must be 0 or more, got {decay}"
+        )));
+    }
+    if !positive(lr) {
+        return Err(unmet(format!(
             "--optimizer muon needs --lr above 0, got {lr}: it is the AdamW rate, and \
              the matrices follow its schedule at --muon-lr"
-        ))),
-        (true, _) => Ok(()),
+        )));
     }
+    Ok(())
 }
 
 /// Refuses an `--adam-beta2` outside the open interval from 0 to 1.
@@ -191,7 +239,7 @@ pub(crate) fn check_adam_beta2(beta2: f32) -> Result<()> {
 }
 
 /// The optimizer `kind` for the trainable `params`, at learning rate `lr` (for
-/// Muon, the rate of the AdamW side; `muon_lr` is that of the matrices),
+/// Muon, the rate of the AdamW side; `muon` holds the settings of the matrices),
 /// decoupled weight decay `weight_decay` (AdamW applies it to the tensors of
 /// two or more dimensions only) and AdamW's second-moment decay `adam_beta2`.
 ///
@@ -202,7 +250,7 @@ pub(crate) fn build_optimizer(
     kind: OptimizerKind,
     engine: Arc<ComputeEngine>,
     lr: f32,
-    muon_lr: Option<f32>,
+    muon: &MuonArgs,
     weight_decay: f32,
     adam_beta2: f32,
     params: &HashMap<String, Tensor>,
@@ -222,9 +270,16 @@ pub(crate) fn build_optimizer(
                      (LoRA factors stay with AdamW; pass --train-modules all to train the weights)",
                 ));
             }
-            let muon_lr = muon_lr.unwrap_or(MUON_LR);
+            let muon_lr = muon.muon_lr.unwrap_or(MUON_LR);
             optimizer.set_muon_lr(muon_lr);
+            if let Some(momentum) = muon.muon_momentum {
+                optimizer.momentum = momentum;
+            }
+            optimizer.nesterov = !muon.no_muon_nesterov;
             optimizer.set_weight_decay(weight_decay);
+            if let Some(decay) = muon.muon_weight_decay {
+                optimizer.set_muon_weight_decay(decay);
+            }
             optimizer.set_adam_beta2(adam_beta2);
             let matrices = optimizer.matrix_count();
             eprintln!(
@@ -374,11 +429,8 @@ pub struct PretrainArgs {
         visible_alias = "optim"
     )]
     optimizer: OptimizerKind,
-    /// Learning rate of the hidden matrices with --optimizer muon [default:
-    /// 0.02, that of Muon's reference]. It follows the schedule of --lr. It is
-    /// not saved: pass it again with --resume.
-    #[arg(long, allow_negative_numbers = true)]
-    muon_lr: Option<f32>,
+    #[command(flatten)]
+    muon: MuonArgs,
     /// Number format of the matmuls. `f16-mixed` keeps f32 master weights,
     /// optimizer state and gradients, runs the forward and backward matmuls
     /// on an f16 copy of each projection weight (the copy is refreshed after
@@ -1099,7 +1151,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         weight_decay: args.weight_decay,
         adam_beta2: args.adam_beta2,
         optimizer: args.optimizer,
-        muon_lr: args.muon_lr,
+        muon: args.muon,
         precision: args.precision,
         lora_rank: 8,
         lora_alpha: 16.0,
@@ -1173,7 +1225,7 @@ fn saved_tie(init_dir: &Path) -> Result<Option<bool>> {
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
-    check_muon_lr(args.optimizer, args.muon_lr, args.lr)?;
+    check_muon(args.optimizer, &args.muon, args.lr)?;
     // A resume keeps the tie of the run it continues, which also decides what
     // `--params` builds.
     if args.resume {
@@ -1713,12 +1765,53 @@ mod tests {
 
     #[test]
     fn a_learning_rate_of_zero_is_refused_with_muon_only() {
-        assert!(check_muon_lr(OptimizerKind::Adamw, None, 0.0).is_ok());
-        assert!(check_muon_lr(OptimizerKind::Muon, None, 3e-4).is_ok());
-        assert!(check_muon_lr(OptimizerKind::Muon, Some(0.02), 3e-4).is_ok());
+        let none = MuonArgs::default();
+        let rate = MuonArgs {
+            muon_lr: Some(0.02),
+            ..none
+        };
+        assert!(check_muon(OptimizerKind::Adamw, &none, 0.0).is_ok());
+        assert!(check_muon(OptimizerKind::Muon, &none, 3e-4).is_ok());
+        assert!(check_muon(OptimizerKind::Muon, &rate, 3e-4).is_ok());
         for bad in [0.0, -3e-4, f32::NAN, f32::INFINITY] {
             assert!(
-                check_muon_lr(OptimizerKind::Muon, None, bad).is_err(),
+                check_muon(OptimizerKind::Muon, &none, bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_muon_setting_needs_muon_and_stays_in_its_range() {
+        let none = MuonArgs::default();
+        let momentum = |m| MuonArgs {
+            muon_momentum: Some(m),
+            ..none
+        };
+        let decay = |d| MuonArgs {
+            muon_weight_decay: Some(d),
+            ..none
+        };
+        let plain = MuonArgs {
+            no_muon_nesterov: true,
+            ..none
+        };
+        for args in [momentum(0.5), decay(0.1), plain] {
+            assert!(check_muon(OptimizerKind::Muon, &args, 3e-4).is_ok());
+            assert!(check_muon(OptimizerKind::Adamw, &args, 3e-4).is_err());
+        }
+        for good in [momentum(0.0), decay(0.0)] {
+            assert!(check_muon(OptimizerKind::Muon, &good, 3e-4).is_ok());
+        }
+        for bad in [1.0, -0.1, 1.5, f32::NAN] {
+            assert!(
+                check_muon(OptimizerKind::Muon, &momentum(bad), 3e-4).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [-0.1, f32::NAN, f32::INFINITY] {
+            assert!(
+                check_muon(OptimizerKind::Muon, &decay(bad), 3e-4).is_err(),
                 "{bad}"
             );
         }

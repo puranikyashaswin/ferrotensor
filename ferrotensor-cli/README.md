@@ -1493,8 +1493,10 @@ The step is that of Keller Jordan's implementation,
 [`muon.py`](https://github.com/KellerJordan/Muon/blob/f98f1cacc0263b04290753e32be8d498c1efc806/muon.py)
 (commit `f98f1ca`), for each matrix:
 
-1. the momentum is `m = 0.95 * m + g` (his is 0.05 times this one, which the
-   norm below removes), and the update is the Nesterov one, `u = g + 0.95 * m`;
+1. the momentum is `m = 0.95 * m + g` (his is 1 - 0.95 times this one, which
+   the norm below removes), and the update is the Nesterov one,
+   `u = g + 0.95 * m`. 0.95 is `--muon-momentum` (at least 0, below 1), and
+   with `--no-muon-nesterov` the update is `m` itself;
 2. `u` is divided by its Frobenius norm plus 1e-7 and passed through five
    Newton-Schulz iterations, `X = a X + (b A + c A A) X` with `A = X X^T`
    (or `A = X^T X` and the product on the other side, whichever `A` is
@@ -1502,8 +1504,9 @@ The step is that of Keller Jordan's implementation,
    f32 with kernels of its own: matrices of one shape go through it together,
    up to 64 MiB of scratch at a time, no transpose is written, and Muon reads
    nothing back from the GPU;
-3. the weight is multiplied by `1 - rate * weight_decay` when `--weight-decay`
-   is above 0, then changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`
+3. the weight is multiplied by `1 - rate * weight_decay` when the decay of the
+   matrices (`--muon-weight-decay`, else `--weight-decay`) is above 0, then
+   changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`
    is the orthogonalised update and `in` and `out` are the two sides of the
    matrix.
 
@@ -1513,8 +1516,8 @@ scales both rates by the same factor, which is read against `--lr`, so `--lr`
 must be above 0 (else exit code 2). 0.02 is the reference's rate for training
 from random weights. Both rates matter: compare a few values of `--muon-lr` and
 `--lr` on a held-out set, above all when fine-tuning trained weights. The
-momentum, the iteration count and the coefficients are fixed. The run prints how
-many matrices Muon took and how many tensors stayed with AdamW.
+iteration count and the coefficients are fixed. The run prints how many matrices
+Muon took and how many tensors stayed with AdamW.
 
 A matrix keeps one momentum buffer (4 bytes per weight) where AdamW keeps two
 moments (8 bytes). The iteration's scratch buffers are released after the step.
@@ -1522,8 +1525,10 @@ All of Muon is f32 (WGSL has no bf16); with `--precision f16-mixed` it updates
 the f32 weights and the f16 copies follow. Muon has no flat step, so the
 global-norm clip is applied to one tensor at a time. `--resume` needs the optimizer of the
 first run (the state of the other one exits with 2) and continues the momentum
-and the AdamW moments bit for bit; the rates come from the flags, so pass the
-same `--lr` and `--muon-lr` again.
+buffers and the AdamW moments bit for bit, with the saved value of
+`--muon-momentum`. The rates, the Nesterov form and the decay come from the
+flags, so pass the same `--lr`, `--muon-lr`, `--no-muon-nesterov` and
+`--muon-weight-decay` again.
 
 The samples hold 4.0 bytes of host memory per token of the corpus: the token
 ids once, shared by every copy of the data set, plus one byte per token of

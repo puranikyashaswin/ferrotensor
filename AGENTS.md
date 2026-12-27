@@ -271,7 +271,9 @@ saved with another `--lora-plus-ratio`; `train` or `finetune` with
 than `lora`, `--task dpo`, `--world-size` above 1, a GPT-2 model, a target that
 reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
 or a `--resume` whose file was made with the other `--lora-init`;
-`--muon-lr` without `--optimizer muon` or not above 0, and `--optimizer muon`
+`--muon-lr`, `--muon-momentum`, `--no-muon-nesterov` or `--muon-weight-decay`
+without `--optimizer muon`, a `--muon-lr` not above 0, a `--muon-momentum`
+outside 0 to below 1, a negative `--muon-weight-decay`, and `--optimizer muon`
 on a run that trains no 2-D hidden matrix (a LoRA run); `export-adapter` of a
 PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
