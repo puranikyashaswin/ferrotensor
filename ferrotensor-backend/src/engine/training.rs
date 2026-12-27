@@ -130,7 +130,7 @@ struct AdamKernelParams {
 }
 
 /// Host-precomputed AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64.
-fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
+pub(super) fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
     let step = f64::from(t);
     let inv_bc1 = (1.0 / (1.0 - f64::from(beta1).powf(step))) as f32;
     let inv_bc2 = (1.0 / (1.0 - f64::from(beta2).powf(step))) as f32;

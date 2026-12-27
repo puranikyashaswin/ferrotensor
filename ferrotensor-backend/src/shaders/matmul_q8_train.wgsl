@@ -12,7 +12,7 @@
 // here.
 //
 // Each 16x16 workgroup computes a 64x64 tile of `out`, each thread 4x4 of it,
-// summed in f32. The codes are staged packed and unpacked in registers. The
+// summed in f32. Forward stages codes; dX stages decoded weights. The
 // scales are decoded with integer code, so no 16-bit float feature is needed
 // and a subnormal scale is not flushed. With beta = 0, out is never read.
 // M, K and N need not be multiples of anything: what is past them reads as 0
@@ -26,9 +26,10 @@
 
 // Forward: [64 rows][8 vec4 of k]. Input gradient: [32 n][16 vec4 of rows].
 var<workgroup> mqt_xs: array<vec4<f32>, 512>;
-// Forward: [64 columns][8 words]. Input gradient: [32 n][2 blocks][8 words].
-var<workgroup> mqt_ws: array<u32, 512>;
-// Forward: [64 columns]. Input gradient: [32 n][2 blocks].
+// Forward: pad each column by one word to break the 32-word lane stride.
+var<workgroup> mqt_ws: array<u32, 576>;
+// Input gradient: [32 n][16 vec4 of inputs], 16 KiB with mqt_xs.
+var<workgroup> mqt_dx_w: array<vec4<f32>, 512>;
 var<workgroup> mqt_ss: array<f32, 64>;
 
 // The scale of block `b`, counted over the whole weight; the scale words
@@ -103,7 +104,7 @@ fn mqt_forward(
             let col = col0 + idx / 8u;
             var word = 0u;
             if (col < n) { word = mqt_codes[(col * blocks + kb) * 8u + idx % 8u]; }
-            mqt_ws[idx] = word;
+            mqt_ws[idx + idx / 8u] = word;
         }
         if (lidx < 64u) {
             var s = 0.0;
@@ -120,10 +121,10 @@ fn mqt_forward(
         for (var kk = 0u; kk < 8u; kk++) {
             // Column j of q: the codes of output column c4 + j for 4 inputs.
             let q = mat4x4<f32>(
-                mqt_codes4(mqt_ws[c4 * 8u + kk]),
-                mqt_codes4(mqt_ws[(c4 + 1u) * 8u + kk]),
-                mqt_codes4(mqt_ws[(c4 + 2u) * 8u + kk]),
-                mqt_codes4(mqt_ws[(c4 + 3u) * 8u + kk]),
+                mqt_codes4(mqt_ws[c4 * 9u + kk]),
+                mqt_codes4(mqt_ws[(c4 + 1u) * 9u + kk]),
+                mqt_codes4(mqt_ws[(c4 + 2u) * 9u + kk]),
+                mqt_codes4(mqt_ws[(c4 + 3u) * 9u + kk]),
             );
             sum0 += mqt_xs[(lid.y * 4u) * 8u + kk] * q;
             sum1 += mqt_xs[(lid.y * 4u + 1u) * 8u + kk] * q;
@@ -179,23 +180,20 @@ fn mqt_input_grad(
             );
             let gn = n0 + idx / 16u;
             let gb = kb0 + (idx % 16u) / 8u;
-            var word = 0u;
-            if (gn < n && gb < blocks) { word = mqt_codes[(gn * blocks + gb) * 8u + idx % 8u]; }
-            mqt_ws[idx] = word;
-        }
-        if (lidx < 64u) {
-            let gn = n0 + lidx / 2u;
-            let gb = kb0 + lidx % 2u;
-            var s = 0.0;
-            if (gn < n && gb < blocks) { s = mqt_scale(scale_base, gn * blocks + gb); }
-            mqt_ss[lidx] = s;
+            // Decode and scale once, shared by all 16 row lanes.
+            var decoded = vec4<f32>(0.0);
+            if (gn < n && gb < blocks) {
+                let b = gn * blocks + gb;
+                decoded = mqt_codes4(mqt_codes[b * 8u + idx % 8u]) * mqt_scale(scale_base, b);
+            }
+            mqt_dx_w[idx] = decoded;
         }
         workgroupBarrier();
 
         for (var nn = 0u; nn < 32u; nn++) {
             let x = mqt_xs[nn * 16u + lid.y];
             // Inputs 4 * lid.x .. + 4 of the tile, of weight column n0 + nn.
-            let w = mqt_codes4(mqt_ws[nn * 16u + lid.x]) * mqt_ss[nn * 2u + lid.x / 8u];
+            let w = mqt_dx_w[nn * 16u + lid.x];
             acc0 = fma(vec4<f32>(x.x), w, acc0);
             acc1 = fma(vec4<f32>(x.y), w, acc1);
             acc2 = fma(vec4<f32>(x.z), w, acc2);

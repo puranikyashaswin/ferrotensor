@@ -1,12 +1,20 @@
 //! The 8-bit training copy of a weight: [`Q8Train`] redraws it from the f32
 //! master by stochastic rounding (q8_train.wgsl) and multiplies with it
-//! (matmul_q8_train.wgsl). The copy is a [`DType::Q8`] tensor in the format
-//! of [`crate::q8`], so the kernels that read frozen 8-bit weights read it
-//! too.
+//! (matmul_q8_train.wgsl). A fused AdamW update (adamw_q8_train.wgsl) draws
+//! the next copy as it writes the master. The copy is a [`DType::Q8`] tensor
+//! in the format of [`crate::q8`], so the kernels that read frozen 8-bit
+//! weights read it too.
 
-use super::{immediate_params, uniform, ComputeEngine, Epilogue, Kernel};
+use super::coop::LoaderKind;
+use super::training::bias_correction_reciprocals;
+use super::{immediate_params, uniform, AdamParams, ComputeEngine, Epilogue, Kernel};
 use crate::q8::{self, Q8Error};
 use crate::{DType, UnifiedTensor, WgpuContext};
+
+const ADAM: &str = concat!(
+    include_str!("../shaders/q8_train.wgsl"),
+    include_str!("../shaders/adamw_q8_train.wgsl")
+);
 
 /// Which way round the f32 master of a weight of logical shape `[k, n]`
 /// (`k` inputs, `n` outputs) is stored.
@@ -46,21 +54,27 @@ pub struct Q8Noise {
 /// after each update ([`quantize`](Self::quantize)), computes the forward and
 /// the input gradient from the copy ([`matmul`](Self::matmul),
 /// [`input_grad`](Self::input_grad)) and passes the weight gradient straight
-/// through to the master ([`weight_grad`](Self::weight_grad)).
+/// through to the master ([`weight_grad`](Self::weight_grad)). A training
+/// scope asks for these through [`train_product`](Self::train_product) and
+/// [`train_weight_grad`](Self::train_weight_grad), which may run on the
+/// cooperative matrices of the run's mixed precision, and
+/// [`try_adamw`](Self::try_adamw) folds the redraw into the update.
 pub struct Q8Train {
     quantize: Kernel,
     dequantize: Kernel,
     forward: Kernel,
     input_grad: Kernel,
+    adam: Option<Kernel>,
 }
 
 impl Q8Train {
-    /// Compiles the kernels for `ctx`'s device. They need no 16-bit float,
-    /// packed 8-bit or cooperative-matrix feature.
+    /// Compiles the portable kernels, which need neither f16 nor cooperative
+    /// matrices. The fused update is left out, with a warning, on a device
+    /// that refuses it or has fewer than five storage buffers per stage.
     ///
     /// # Errors
     ///
-    /// The device's message when it refuses a shader or a pipeline.
+    /// The device's message when it refuses a required shader or pipeline.
     pub fn new(ctx: &WgpuContext, engine: &ComputeEngine) -> Result<Self, String> {
         let immediates = engine.uses_immediates();
         let [quantize, dequantize] = compile(
@@ -77,12 +91,149 @@ impl Q8Train {
             include_str!("../shaders/matmul_q8_train.wgsl"),
             ["mqt_forward", "mqt_input_grad"],
         )?;
+        let adam = (ctx.device.limits().max_storage_buffers_per_shader_stage >= 5)
+            .then(|| optional(ctx, immediates, ADAM, ["q8t_adamw"]))
+            .flatten()
+            .map(|[kernel]| kernel);
         Ok(Self {
+            adam,
             quantize,
             dequantize,
             forward,
             input_grad,
         })
+    }
+
+    /// Update `[master, gradient (read only), first moment, second moment, copy]`
+    /// in one dispatch, folding the gradient multiplier into the read.
+    /// False means no writes: the caller must use ordinary AdamW and redraw.
+    pub fn try_adamw(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        [master, grad, m, v, copy]: [&UnifiedTensor; 5],
+        order: Q8Order,
+        noise: Q8Noise,
+        (p, factor): (&AdamParams, f32),
+    ) -> bool {
+        let (Some(kernel), Ok((k, n))) = (&self.adam, copy_shape(copy)) else {
+            return false;
+        };
+        let (Ok(cols), Ok(blocks)) = (workgroups(n, 32), workgroups(k, 32)) else {
+            return false;
+        };
+        if [master, grad, m, v]
+            .iter()
+            .any(|t| t.dtype != DType::FP32 || t.shape != order.master_shape(k, n))
+        {
+            return false;
+        }
+        let (bc1, bc2) = bias_correction_reciprocals(p.beta1, p.beta2, p.t);
+        let words = [
+            k as u32,
+            n as u32,
+            u32::from(order == Q8Order::OutputsFirst),
+            0,
+            noise.seed as u32,
+            (noise.seed >> 32) as u32,
+            noise.step,
+            noise.stream,
+            p.lr.to_bits(),
+            p.beta1.to_bits(),
+            p.beta2.to_bits(),
+            p.eps.to_bits(),
+            p.weight_decay.to_bits(),
+            bc1.to_bits(),
+            bc2.to_bits(),
+            factor.to_bits(),
+        ];
+        let params = uniform(ctx, bytemuck::cast_slice(&words));
+        engine.run(
+            ctx,
+            kernel,
+            &[
+                (0, master.buffer()),
+                (1, grad.buffer()),
+                (2, m.buffer()),
+                (3, v.buffer()),
+                (4, copy.buffer()),
+                (5, &params),
+            ],
+            (cols, blocks, 1),
+        );
+        true
+    }
+
+    /// Training forward or input gradient (transposed weight). Only callers
+    /// with loss scaling may opt into f16 cooperative staging.
+    ///
+    /// # Errors
+    /// As for the corresponding exact product.
+    pub fn train_product(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        [a, copy, out]: [&UnifiedTensor; 3],
+        transpose: bool,
+        scaled: bool,
+        ep: Epilogue,
+    ) -> Result<(), String> {
+        let (k, n) = copy_shape(copy)?;
+        let (k, n) = if transpose { (n, k) } else { (k, n) };
+        let m = rows("input", a, k)?;
+        expect_f32("out", out, [m, n])?;
+        let dims = (m as u32, k as u32, n as u32);
+        // Use the mixed training shape policy independently of the frozen
+        // quantized weight opt-in. matmul_coop picks its loader from copy.dtype.
+        if scaled
+            && engine.coop_routes(DType::FP16, dims)
+            && engine.matmul_coop(
+                ctx,
+                (transpose, LoaderKind::Plain),
+                dims,
+                [a, copy, out],
+                ep,
+            )
+        {
+            return Ok(());
+        }
+        if transpose {
+            // Each reduction term has a different weight scale.
+            return self.input_grad(ctx, engine, a, copy, out, ep);
+        }
+        self.matmul(ctx, engine, a, copy, out, ep)
+    }
+
+    /// Straight-through training gradient. Inputs are the original f32
+    /// operands; no gradient is propagated through the rounding function.
+    ///
+    /// # Errors
+    /// As for the exact weight gradient.
+    pub fn train_weight_grad(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        [a, grad, out]: [&UnifiedTensor; 3],
+        order: Q8Order,
+        scaled: bool,
+        ep: Epilogue,
+    ) -> Result<(), String> {
+        let (x, dy) = match order {
+            Q8Order::InputsFirst => (a, grad),
+            Q8Order::OutputsFirst => (grad, a),
+        };
+        let (&[k, m], &[_, n]) = (x.shape.as_slice(), dy.shape.as_slice()) else {
+            return Err("weight gradient needs two matrices".into());
+        };
+        expect_f32("left", x, [k, m])?;
+        expect_f32("right", dy, [k, n])?;
+        expect_f32("out", out, [m, n])?;
+        if scaled && engine.coop_weight_gradient_active() {
+            engine.matmul_at_mixed_into(ctx, x, dy, out, ep);
+        } else {
+            engine.matmul_at_into(ctx, x, dy, out, ep);
+        }
+        Ok(())
     }
 
     /// A zeroed [`DType::Q8`] tensor of logical shape `[k, n]`: the copy that
@@ -304,14 +455,25 @@ impl Q8Train {
     }
 }
 
-/// The two entry points `entries` of `src`, or why the device refused them.
-fn compile(
+fn optional<const N: usize>(
+    ctx: &WgpuContext,
+    immediates: bool,
+    src: &str,
+    entries: [&'static str; N],
+) -> Option<[Kernel; N]> {
+    compile(ctx, immediates, entries[0], src, entries)
+        .inspect_err(|e| log::warn!("{} unavailable: {e}", entries[0]))
+        .ok()
+}
+
+/// The entry points of `src`, or why the device refused them.
+fn compile<const N: usize>(
     ctx: &WgpuContext,
     immediates: bool,
     label: &str,
     src: &str,
-    entries: [&'static str; 2],
-) -> Result<[Kernel; 2], String> {
+    entries: [&'static str; N],
+) -> Result<[Kernel; N], String> {
     let src = if immediates {
         immediate_params(src)
     } else {
@@ -396,6 +558,7 @@ mod tests {
     fn the_shaders_validate_without_a_16_bit_float_feature() {
         for (what, src) in [
             ("q8_train", include_str!("../shaders/q8_train.wgsl")),
+            ("q8t_adamw", super::ADAM),
             (
                 "matmul_q8_train",
                 include_str!("../shaders/matmul_q8_train.wgsl"),
