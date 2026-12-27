@@ -280,9 +280,9 @@ fn where_select(@builtin(global_invocation_id) gid: vec3<u32>,
 
 // --- Fused element-wise chains ---------------------------------------------
 // A chain of same-size unary and non-broadcasting binary ops in one dispatch
-// (FERROTENSOR_FUSION=1, see docs/design/op-fusion.md). The program works on
-// seven registers per element. Each instruction is 8 words:
-// [kind, op, src0, src1, dst, a bits, b bits, store]. Kind 0 applies unary op
+// (on unless FERROTENSOR_FUSION turns it off, see docs/design/op-fusion.md).
+// The program works on seven registers per element. Each instruction is 8
+// words: [kind, op, src0, src1, dst, a bits, b bits, store]. Kind 0 applies unary op
 // `op` to register src0, kind 1 binary op `op` to registers src0 and src1,
 // kind 2 loads binding slot src0. The result goes to register dst, and to
 // binding slot `store` when that is below 7: the host stores only the results
@@ -291,8 +291,8 @@ fn where_select(@builtin(global_invocation_id) gid: vec3<u32>,
 struct FusedParams {
     n: u32,
     steps: u32,
-    _pad0: u32,
-    _pad1: u32,
+    zero: u32, // Always 0; the chain kernels add it (chain.rs).
+    _pad: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> fb0: array<f32>;

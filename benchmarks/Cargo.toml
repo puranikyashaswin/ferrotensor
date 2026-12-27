@@ -39,6 +39,11 @@ name = "bench_sram_loop"
 path = "src/bin/bench_sram_loop.rs"
 bench = false
 
+[[bin]]
+name = "fusion-chain"
+path = "src/bin/fusion_chain.rs"
+bench = false
+
 [[bench]]
 name = "gpu"
 path = "benches/gpu.rs"
