@@ -186,23 +186,53 @@ fn catch_interrupt(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> std:
     Ok(())
 }
 
+/// Writes `text` and flushes `out`, skipping empty chunks.
+fn write_stream_text(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Writes `value` as one pretty JSON object followed by a newline and flushes.
+fn write_json_pretty(out: &mut impl std::io::Write, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Writes `value` as one compact JSON line followed by a newline and flushes.
+fn write_json_line(out: &mut impl std::io::Write, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string(value)?;
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Prints `value` as the one JSON object a `--json` run writes to stdout.
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    write_json_pretty(&mut out, value)
+}
+
+/// Prints `value` as one JSON line on stdout (`chat --json`).
+pub(crate) fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_json_line(&mut out, value)
 }
 
 /// Writes generated text as it arrives: to stdout, or to stderr when stdout
 /// carries `--json` output.
-fn stream_text(text: &str, json: bool) {
+fn stream_text(text: &str, json: bool) -> std::io::Result<()> {
     if json {
-        eprint!("{text}");
-        return;
+        let mut err = std::io::stderr().lock();
+        let _ = write_stream_text(&mut err, text);
+        return Ok(());
     }
-    let mut stdout = std::io::stdout();
-    if let Err(e) = write!(stdout, "{text}").and_then(|()| stdout.flush()) {
-        log::warn!("cannot write generated text: {e}");
-    }
+    let mut out = std::io::stdout().lock();
+    write_stream_text(&mut out, text)
 }
 
 /// Fine-tune, evaluate and sample from small language models on the GPU
@@ -931,13 +961,20 @@ fn main() {
                     error["saved"] = serde_json::json!(i.saved);
                     error["resume"] = serde_json::json!(i.resume);
                 }
-                if one_line {
-                    println!("{error}");
-                } else {
-                    println!("{error:#}");
+                let wrote = {
+                    let mut out = std::io::stdout().lock();
+                    let res = if one_line {
+                        writeln!(out, "{error}")
+                    } else {
+                        writeln!(out, "{error:#}")
+                    };
+                    res.and_then(|()| out.flush())
+                };
+                if wrote.is_err() && interrupted.is_none() {
+                    let _ = writeln!(std::io::stderr(), "error: {e}");
                 }
             } else if interrupted.is_none() {
-                eprintln!("error: {e}");
+                let _ = writeln!(std::io::stderr(), "error: {e}");
             }
             Exit::for_error(e.as_ref())
         }
@@ -1926,7 +1963,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         fuse_for_decode(&base, &mut model)?;
     }
     let mut sampler = args.sampling.sampler()?;
-    let prompt = if args.raw {
+    let mut prompt = if args.raw {
         let ids = base.tokenizer.encode(&args.prompt)?;
         Prompt::raw(&base.tokenizer, &base.config, ids)
     } else {
@@ -1971,6 +2008,9 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         base.ctx.try_synchronize()?;
     }
     let start = profile_report::GpuMark::now(&base.ctx);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    prompt.cancel = Some(Arc::clone(&cancel));
+    let mut write_err: Option<std::io::Error> = None;
     let decoded = generate_tokens(
         &base,
         &model,
@@ -1981,11 +2021,19 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         args.speculate.max_draft(),
         |delta| {
             text.push_str(delta);
-            stream_text(delta, args.json);
+            if write_err.is_none() {
+                if let Err(err) = stream_text(delta, args.json) {
+                    write_err = Some(err);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         },
     )
     .await?;
-    stream_text("\n", args.json);
+    if let Some(err) = write_err {
+        return Err(err.into());
+    }
+    stream_text("\n", args.json)?;
     let mut summary = GenerateSummary::new(text, prompt.ids.len(), &decoded, kv_cache);
     eprintln!("{}", summary.stats_line());
     if args.profile {
@@ -3715,7 +3763,9 @@ async fn train_with_flag(
         let ids = base
             .tokenizer
             .encode_conversation_with(template, None, &[prompt])?;
-        let sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+        let mut sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         eprintln!("sample ({prompt:?}):");
         let mut cache = DecodeCache::new(
@@ -3724,6 +3774,7 @@ async fn train_with_flag(
             sample_prompt.ids.len() + 96,
             args.kv_cache.dtype(),
         );
+        let mut write_err: Option<std::io::Error> = None;
         generate_tokens(
             &base,
             &trainer.model,
@@ -3732,10 +3783,20 @@ async fn train_with_flag(
             &mut sampler,
             cache.as_mut(),
             0,
-            |t| stream_text(t, args.json),
+            |t| {
+                if write_err.is_none() {
+                    if let Err(err) = stream_text(t, args.json) {
+                        write_err = Some(err);
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            },
         )
         .await?;
-        stream_text("\n", args.json);
+        if let Some(err) = write_err {
+            return Err(err.into());
+        }
+        stream_text("\n", args.json)?;
     }
     if is_root && lora_on && !args.json {
         let model = args.model.model.display();
@@ -6314,5 +6375,50 @@ mod tests {
         let (_, off) = run_with_drafts(&base, &model, &prompt, 12, cache.as_mut(), 0);
         assert_eq!((off.draft_proposed, off.draft_accepted), (0, 0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_stream_and_json_propagate_storage_full_as_runtime_error() {
+        struct FailWriter {
+            fail_on_flush: bool,
+        }
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "no space left on device",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "no space left on device",
+                ))
+            }
+        }
+
+        let mut on_write = FailWriter {
+            fail_on_flush: false,
+        };
+        assert!(write_stream_text(&mut on_write, "").is_ok());
+        let err = write_stream_text(&mut on_write, "hi").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(Exit::for_error(&err), Exit::RuntimeError);
+
+        let mut on_flush = FailWriter {
+            fail_on_flush: true,
+        };
+        let flush_err = write_stream_text(&mut on_flush, "hi").unwrap_err();
+        assert_eq!(flush_err.kind(), std::io::ErrorKind::StorageFull);
+
+        let payload = serde_json::json!({ "ok": true });
+        let pretty_err = write_json_pretty(&mut on_write, &payload).unwrap_err();
+        assert_eq!(Exit::for_error(pretty_err.as_ref()), Exit::RuntimeError);
+        let line_err = write_json_line(&mut on_flush, &payload).unwrap_err();
+        assert_eq!(Exit::for_error(line_err.as_ref()), Exit::RuntimeError);
     }
 }

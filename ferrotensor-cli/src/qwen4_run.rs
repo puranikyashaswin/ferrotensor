@@ -1524,7 +1524,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         watcher.after_token(&ctx, &mut model, true)?;
     }
     let text = reply.finish()?;
-    crate::stream_text("\n", args.json);
+    crate::stream_text("\n", args.json)?;
     let stats = model.expert_stats();
     model.set_trace(None);
     let trace_summary = trace
@@ -1788,6 +1788,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         let reply = ReplyThread::start(tokenizer.clone(), args.json)?;
         let mut steps = 0usize;
         let mut fast_report = None;
+        let mut fast_written = None;
         if fast {
             let writer = FastReply {
                 ctx: &ctx,
@@ -1798,10 +1799,9 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             };
             let (written, done) =
                 writer.write(&mut model, &mut watcher, &mut sampler, &logits, &reply)?;
-            written.settle((&ctx, &engine), &mut model, ids.im_end)?;
-            reply_ids = written.ids;
             steps = done.tokens();
             fast_report = Some(done);
+            fast_written = Some(written);
         }
         while !fast && reply_ids.len() < limit {
             let next = sampler.sample(&logits);
@@ -1820,7 +1820,11 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         }
         let decode = decode_start.elapsed();
         let reply = reply.finish()?;
-        crate::stream_text("\n", args.json);
+        crate::stream_text("\n", args.json)?;
+        if let Some(written) = fast_written {
+            written.settle((&ctx, &engine), &mut model, ids.im_end)?;
+            reply_ids = written.ids;
+        }
         if fast {
             // The end of the turn and the next message run every expert.
             model.stop_resident_routing();
@@ -1866,7 +1870,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             if let Some(fast) = &fast_report {
                 line["fast"] = serde_json::to_value(fast)?;
             }
-            println!("{line}");
+            crate::print_json_line(&line)?;
         }
     }
     model.set_trace(None);

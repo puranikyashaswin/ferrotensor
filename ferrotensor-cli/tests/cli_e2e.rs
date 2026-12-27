@@ -3829,3 +3829,102 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
         "nothing trained or was created"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn ferrotensor_to_full_disk(args: &[&str], stdin_text: Option<&str>) -> Output {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    cmd.args(args)
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped());
+    if stdin_text.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("run the ferrotensor binary");
+    if let Some(input) = stdin_text {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child
+        .wait_with_output()
+        .expect("wait for the ferrotensor binary")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_output_to_full_disk_exits_with_1_without_panicking() {
+    let model = model_dir("plan-full-disk");
+    let out = ferrotensor_to_full_disk(
+        &[
+            "plan",
+            "--model",
+            s(model.path()),
+            "--memory-mib",
+            "4096",
+            "--json",
+        ],
+        None,
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert!(stderr.contains("error:"), "stderr: {stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a GPU"]
+fn generate_and_chat_to_full_disk_exit_with_1_without_panicking() {
+    let model = chatml_model_dir("generate-full-disk");
+    let dir = s(model.path());
+    for (args, input) in [
+        (
+            &[
+                "generate",
+                "--model",
+                dir,
+                "--raw",
+                "--prompt",
+                "w5",
+                "--max-new-tokens",
+                "2",
+            ][..],
+            None,
+        ),
+        (
+            &[
+                "generate",
+                "--model",
+                dir,
+                "--raw",
+                "--prompt",
+                "w5",
+                "--max-new-tokens",
+                "2",
+                "--json",
+            ][..],
+            None,
+        ),
+        (
+            &["chat", "--model", dir, "--plain", "--max-new-tokens", "2"][..],
+            Some("w5\n"),
+        ),
+        (
+            &["chat", "--model", dir, "--json", "--max-new-tokens", "2"][..],
+            Some("w5\n"),
+        ),
+    ] {
+        let out = ferrotensor_to_full_disk(args, input);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: stderr: {stderr}");
+        assert!(stderr.contains("error:"), "{args:?}: stderr: {stderr}");
+    }
+}
