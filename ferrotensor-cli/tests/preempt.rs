@@ -459,11 +459,15 @@ fn preempted_pretrain_runs_end_like_one_run() {
         assert!(saved.contains_key("model.embed_tokens.weight"), "{run}");
         assert!(!saved.contains_key("lm_head.weight"), "{run}");
         assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file), "{run}");
-        assert_eq!(
-            tensors(&parts.join("model.safetensors")),
-            tensors(&whole.join("model.safetensors")),
-            "{run}"
-        );
+        // Two runs that end alike write the same bytes, so a checksum can
+        // tell whether they did.
+        for file in [file, "model.safetensors"] {
+            let read = |out: &Path| std::fs::read(out.join(file)).expect("an output file");
+            assert!(
+                read(&parts) == read(&whole),
+                "{run}: {file} differs in its bytes"
+            );
+        }
     }
 }
 
