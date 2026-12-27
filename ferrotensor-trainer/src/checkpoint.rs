@@ -15,8 +15,10 @@ use ferrotensor_autograd::{
 use ferrotensor_backend::{DType, WgpuContext};
 use ferrotensor_graph::lfm::legacy_llama_name;
 use ferrotensor_loader::{LoaderError, WeightsContext};
+use safetensors::tensor::TensorInfo;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -316,24 +318,56 @@ pub(crate) fn write_adapter(
 }
 
 /// Writes F32 tensors and `metadata` as safetensors to `path`, atomically.
+///
+/// Equal tensors and metadata give equal bytes. The library's writer is not
+/// used because it lists the header metadata in `HashMap` order, which changes
+/// from one process to the next.
 pub(crate) fn write_safetensors(
     path: &Path,
     entries: Vec<(String, &[usize], &[f32])>,
     metadata: Option<HashMap<String, String>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes: Vec<_> = entries
-        .iter()
-        .map(|(name, shape, values)| (name.as_str(), *shape, f32_as_le_bytes(values)))
-        .collect();
-    let mut views = HashMap::with_capacity(bytes.len());
-    for (name, shape, bytes) in &bytes {
-        views.insert(
-            *name,
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
-        );
+    #[derive(serde::Serialize)]
+    struct Head<'a> {
+        #[serde(rename = "__metadata__", skip_serializing_if = "Option::is_none")]
+        metadata: Option<BTreeMap<&'a String, &'a String>>,
+        #[serde(flatten)]
+        tensors: BTreeMap<&'a str, TensorInfo>,
     }
+
+    // By name, which is also the order of the data.
+    let sorted: BTreeMap<&str, (&[usize], &[f32])> = entries
+        .iter()
+        .map(|(name, shape, values)| (name.as_str(), (*shape, *values)))
+        .collect();
+    let mut tensors = BTreeMap::new();
+    let mut end = 0;
+    for (&name, &(shape, values)) in &sorted {
+        if shape.iter().product::<usize>() != values.len() {
+            let count = values.len();
+            return Err(format!("tensor {name} has {count} values for shape {shape:?}").into());
+        }
+        let start = end;
+        end += size_of_val(values);
+        let info = TensorInfo {
+            dtype: safetensors::Dtype::F32,
+            shape: shape.to_vec(),
+            data_offsets: (start, end),
+        };
+        tensors.insert(name, info);
+    }
+    let metadata = metadata.as_ref().map(|map| map.iter().collect());
+    let mut header = serde_json::to_vec(&Head { metadata, tensors })?;
+    // The data starts on a multiple of 8, as the format asks.
+    header.resize(header.len().next_multiple_of(8), b' ');
     write_atomically(path, &path.with_extension("safetensors.tmp"), |tmp| {
-        safetensors::tensor::serialize_to_file(views, &metadata, tmp)?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(tmp)?);
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(&header)?;
+        for (_, values) in sorted.values() {
+            file.write_all(&f32_as_le_bytes(values))?;
+        }
+        file.flush()?;
         Ok(())
     })
 }
@@ -1023,9 +1057,9 @@ fn read_moments(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        load_lora_checkpoint, moments_path, read_kept_best, write_atomically, KeepBestState,
-        KeptBest, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState, KEPT_LOSS_KEY,
-        KEPT_STEP_KEY,
+        load_lora_checkpoint, moments_path, read_kept_best, write_atomically, write_safetensors,
+        KeepBestState, KeptBest, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+        KEPT_LOSS_KEY, KEPT_STEP_KEY,
     };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
@@ -1033,6 +1067,48 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn equal_tensors_and_metadata_give_equal_file_bytes() {
+        let path = temp_path("header_order");
+        let keys = ["rank", "alpha", "format", "epoch", "base", "task"];
+        let metadata: HashMap<String, String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.to_string(), i.to_string()))
+            .collect();
+        let (one, two) = ([1.0_f32], [2.0_f32, 3.0]);
+        let (shape_one, shape_two) = ([1], [2]);
+        let entries = vec![
+            ("b".to_string(), shape_two.as_slice(), two.as_slice()),
+            ("a".to_string(), shape_one.as_slice(), one.as_slice()),
+        ];
+        write_safetensors(&path, entries, Some(metadata)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut header = concat!(
+            r#"{"__metadata__":{"alpha":"1","base":"4","epoch":"3","#,
+            r#""format":"2","rank":"0","task":"5"},"#,
+            r#""a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"#,
+            r#""b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#,
+        )
+        .to_string();
+        while !header.len().is_multiple_of(8) {
+            header.push(' ');
+        }
+        let mut expected = (header.len() as u64).to_le_bytes().to_vec();
+        expected.extend_from_slice(header.as_bytes());
+        for value in [1.0_f32, 2.0, 3.0] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(bytes, expected);
+        // And the library reads it.
+        let read = safetensors::tensor::SafeTensors::deserialize(&bytes).unwrap();
+        let b = read.tensor("b").unwrap();
+        assert_eq!(b.shape(), [2]);
+        assert_eq!(b.data(), &expected[expected.len() - 8..]);
+    }
 
     #[test]
     fn resume_validation_rejects_task_mismatch() {

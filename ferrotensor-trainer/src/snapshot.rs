@@ -23,8 +23,8 @@ use ferrotensor_backend::{DType, MemoryCategory, PendingReadback, UnifiedTensor}
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    le_bytes_to_f32, light_state, moment_entries, moment_metadata, moments_path, not_f32,
-    write_adapter, write_json, write_safetensors, HostTensors, KeepBestState, KeptBest,
+    f32_as_le_bytes, le_bytes_to_f32, light_state, moment_entries, moment_metadata, moments_path,
+    not_f32, write_adapter, write_json, write_safetensors, HostTensors, KeepBestState, KeptBest,
     LoraMetadata, TrainingCheckpoint, TrainingState,
 };
 use crate::digest::Digest;
@@ -36,15 +36,16 @@ use crate::{mean_loss, DeferredStats, StepStats, TrainError, Trainer};
 const HEADER_KEY: &str = "ferrotensor_snapshot";
 /// The version of [`Header`] this build writes and reads.
 const VERSION: u32 = 1;
-/// The metadata key of the adapter file that names the save which wrote it.
-const SAVE_ID_KEY: &str = "ferrotensor_save_id";
+/// The metadata key of the adapter file that holds the [`content_digest`] of
+/// what it was saved with.
+const DIGEST_KEY: &str = "ferrotensor_digest";
 
 /// What the state file records besides its tensors.
 #[derive(Serialize, Deserialize)]
 struct Header {
     version: u32,
-    /// Also written into `.state.json` and the adapter, so a resume can tell
-    /// whether the files are of one save.
+    /// Also written into `.state.json`, so a resume can tell whether the two
+    /// are of one save.
     save_id: String,
     /// What this save found at the adapter and `.state.json` paths (see
     /// [`adapter_identity`] and [`record_identity`]). A resume completes the
@@ -325,7 +326,8 @@ fn write_files(snapshot: &Snapshot, target: &CheckpointTarget) -> Result<(), Box
     let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let save_id = format!("{}-{}", since_1970.as_nanos(), std::process::id());
     let mut adapter = target.metadata.to_map();
-    adapter.insert(SAVE_ID_KEY.to_string(), save_id.clone());
+    let digest = content_digest(&snapshot.weights, &adapter, target.kept);
+    adapter.insert(DIGEST_KEY.to_string(), digest);
     let header = Header {
         version: VERSION,
         save_id,
@@ -449,22 +451,59 @@ fn read_state_file(path: &Path) -> Result<Option<StateFile>, Box<dyn Error>> {
     }))
 }
 
+/// The digest of what an adapter file is saved with: its header and tensors.
+/// Unlike a save id it is the same for equal runs, so those write equal files.
+fn content_digest(
+    tensors: &HostTensors,
+    metadata: &HashMap<String, String>,
+    kept: Option<KeptBest>,
+) -> String {
+    let mut digest = Digest::default();
+    let mut metadata: Vec<_> = metadata.iter().collect();
+    metadata.sort_unstable();
+    for (key, value) in metadata {
+        digest.write_long(key.as_bytes());
+        digest.write_long(value.as_bytes());
+    }
+    if let Some(kept) = kept {
+        digest.write_u64(kept.step as u64);
+        digest.write_u64(kept.eval_loss.to_bits().into());
+    }
+    let mut tensors: Vec<_> = tensors.iter().collect();
+    tensors.sort_unstable_by_key(|(name, _)| *name);
+    for (name, (shape, values)) in tensors {
+        digest.write_long(name.as_bytes());
+        digest.write_u64(shape.len() as u64);
+        for &side in shape {
+            digest.write_u64(side as u64);
+        }
+        digest.write_long(&f32_as_le_bytes(values));
+    }
+    format!("{:016x}", digest.finish())
+}
+
+/// How an adapter file that states its digest is recorded.
+fn content_identity(digest: &str) -> String {
+    format!("content:{digest}")
+}
+
 /// How a save that wrote `save_id` is recorded.
 fn save_identity(save_id: &str) -> String {
     format!("save:{save_id}")
 }
 
-/// How a file without a save id is recorded: an older release wrote it, or the
-/// start of a PiSSA run.
+/// How a file that states neither is recorded: an older release wrote it, or
+/// the start of a PiSSA run.
 fn bytes_identity(bytes: &[u8]) -> String {
     let mut digest = Digest::default();
     digest.write(bytes);
     format!("bytes:{:016x}", digest.finish())
 }
 
-/// What the adapter file at `path` is: the save that wrote it, else its bytes,
-/// and `None` when there is no file. A save id is read from the header alone,
-/// so that a save does not read the tensors it is about to replace.
+/// What the adapter file at `path` is: the digest its header states, else its
+/// bytes, and `None` when there is no file. A stated digest is read from the
+/// header alone, so that a save does not read the tensors it is about to
+/// replace.
 fn adapter_identity(path: &Path) -> std::io::Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
@@ -479,8 +518,8 @@ fn adapter_identity(path: &Path) -> std::io::Result<Option<String>> {
             let mut header = Vec::new();
             file.take(size).read_to_end(&mut header)?;
             if let Ok(header) = serde_json::from_slice::<serde_json::Value>(&header) {
-                if let Some(id) = header["__metadata__"][SAVE_ID_KEY].as_str() {
-                    return Ok(Some(save_identity(id)));
+                if let Some(digest) = header["__metadata__"][DIGEST_KEY].as_str() {
+                    return Ok(Some(content_identity(digest)));
                 }
             }
         }
@@ -535,13 +574,13 @@ pub fn finish_interrupted_save(adapter: &Path, state: &Path) -> Result<SaveState
         else {
             return Ok(SaveState::Whole);
         };
-        let written = Some(save_identity(&header.save_id));
         let record = record_identity(state)?;
-        if record == written {
+        if record == Some(save_identity(&header.save_id)) {
             return Ok(SaveState::Whole);
         }
         // A kill leaves each file as the save found it or as it wrote it.
         let found = adapter_identity(adapter)?;
+        let written = header.adapter.get(DIGEST_KEY).map(|d| content_identity(d));
         let adapter_other = found != header.replaced_adapter && found != written;
         let state_other = record != header.replaced_state;
         let other: Vec<String> = [
@@ -935,6 +974,22 @@ mod tests {
         two_saves();
         std::fs::remove_file(&ours.state).unwrap();
         left_alone(&format!("{state} (missing)"));
+    }
+
+    /// Two runs that end alike can be told so by a checksum of their adapter.
+    #[test]
+    fn equal_saves_write_equal_adapters() {
+        let dir = Dir::new("equal");
+        let other = Dir::new("equal-other");
+        let kept = KeptBest {
+            step: 4,
+            eval_loss: 0.5,
+        };
+        let one = target(&dir.0, 4, Some(kept));
+        let two = target(&other.0, 4, Some(kept));
+        write_checkpoint(&snapshot(1.5, 4), &one).unwrap();
+        write_checkpoint(&snapshot(1.5, 4), &two).unwrap();
+        assert_eq!(read(&one.adapter), read(&two.adapter));
     }
 
     /// A kill during a write leaves a partial `.tmp` file beside the last
