@@ -816,9 +816,10 @@ fn a_run_that_fits_keeps_its_flags_and_the_summary_holds_the_plan() {
     assert_eq!(summary["fits"], true);
     let estimate = summary["estimated_peak_mib"].as_u64().expect("number");
     let measured = summary["measured_peak_mib"].as_u64().expect("number");
-    // The pool adds 512 MiB that a model this small never fills, so only the
-    // upper side of the documented band holds here: the estimate is not below
-    // the measured peak. The band itself is held by the next test.
+    // The estimate adds 512 MiB for the pool, which a model this small never
+    // fills, so only the upper side of the documented band holds here: the
+    // estimate is not below the measured peak. The band itself is held by the
+    // next test.
     assert!(
         estimate > 500 && estimate >= measured,
         "{estimate} {measured}"

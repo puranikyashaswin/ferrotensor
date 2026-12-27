@@ -17,8 +17,8 @@ use crate::pretrain_plan::{margin_for, Decision, PlanSummary, PretrainPlan, Requ
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// Fixed GPU memory every run holds: the driver context, the buffer pool's
-/// idle buffers (cap 512 MiB) and allocator slack. Fitted to the measured
-/// peaks.
+/// idle buffers and allocator slack. Fitted to peaks measured with a pool cap
+/// of 512 MiB; the default is now 128 MiB and this was not fitted again.
 const OVERHEAD_MIB: u64 = 1600;
 /// Measured activation bytes over 4 bytes per value that
 /// [`estimate_peak_mib`] counts. Fitted to the measured peaks.
