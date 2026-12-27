@@ -24,6 +24,39 @@ fn muon_inverse_norm() {
     muon_inverse[0] = 1.0 / (sqrt(sum) + bitcast<f32>(muon_norm_params.y));
 }
 
+// One workgroup per matrix of a batch of equal-shaped matrices; lane 0
+// writes inverse[matrix] = 1 / (sqrt(sum of the matrix's partials) + eps).
+@group(0) @binding(0) var<storage, read> mfn_partials: array<f32>;
+@group(0) @binding(1) var<storage, read_write> mfn_inverse: array<f32>;
+@group(0) @binding(2) var<uniform> mfn_params: vec4<u32>; // chunks per matrix, matrices, bits of eps, 0
+
+var<workgroup> mfn_red: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn muon_finish_norms(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let matrix = wg.x + wg.y * nwg.x;
+    if (matrix >= mfn_params.y) { return; } // uniform: whole workgroup exits
+    let chunks = mfn_params.x;
+    let off = matrix * chunks;
+    var acc = 0.0;
+    for (var i = lid; i < chunks; i += 256u) {
+        acc += mfn_partials[off + i];
+    }
+    mfn_red[lid] = acc;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (lid < s) { mfn_red[lid] += mfn_red[lid + s]; }
+        workgroupBarrier();
+    }
+    if (lid == 0u) {
+        mfn_inverse[matrix] = 1.0 / (sqrt(mfn_red[0]) + bitcast<f32>(mfn_params.z));
+    }
+}
+
 @group(0) @binding(0) var<storage, read> muon_factor: array<f32>;
 @group(0) @binding(1) var<storage, read> muon_x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> muon_stack: array<f32>;

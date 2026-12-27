@@ -8,7 +8,7 @@
 //! of one.
 
 use super::{
-    groups64, immediate_params, uniform, ComputeEngine, Epilogue, Kernel, SUM_SQUARES_CHUNK,
+    grid, groups64, immediate_params, uniform, ComputeEngine, Epilogue, Kernel, SUM_SQUARES_CHUNK,
 };
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -29,6 +29,7 @@ fn source() -> String {
 pub struct MuonKernels {
     momentum: Kernel,
     inverse_norm: Kernel,
+    finish_norms: Kernel,
     scale_into: Kernel,
     update: Kernel,
     product: Kernel,
@@ -49,6 +50,7 @@ impl MuonKernels {
         ctx.catch_errors(|| Self {
             momentum: Kernel::new(ctx, &module, "muon_momentum"),
             inverse_norm: Kernel::new(ctx, &module, "muon_inverse_norm"),
+            finish_norms: Kernel::new(ctx, &module, "muon_finish_norms"),
             scale_into: Kernel::new(ctx, &module, "muon_scale_into"),
             update: Kernel::new(ctx, &module, "muon_update"),
             product: Kernel::new(ctx, &module, "muon_product"),
@@ -328,6 +330,80 @@ impl MuonKernels {
                 (3, &params),
             ],
             groups64(elements),
+        );
+        Ok(())
+    }
+
+    /// Records, for each of `matrices` matrices of one shape, the inverse
+    /// Frobenius norm from its partial square-sums in `partials`, matrix after
+    /// matrix, into `inverse[0..matrices]`.
+    ///
+    /// # Errors
+    ///
+    /// When `partials` or `inverse` is not f32, `chunks_per_matrix` is zero
+    /// with matrices to finish, or the required range does not fit in either
+    /// tensor or in a `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_norms(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        partials: &UnifiedTensor,
+        inverse: &UnifiedTensor,
+        chunks_per_matrix: usize,
+        matrices: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        if partials.dtype != DType::FP32 || inverse.dtype != DType::FP32 {
+            return Err(format!(
+                "Muon norms take f32 partials and inverse, not {:?} and {:?}",
+                partials.dtype, inverse.dtype
+            ));
+        }
+        if matrices == 0 {
+            return Ok(());
+        }
+        if chunks_per_matrix == 0 {
+            return Err("a Muon matrix has no partial square-sums".to_string());
+        }
+        let required = matrices.checked_mul(chunks_per_matrix).ok_or_else(|| {
+            format!("{matrices} matrices of {chunks_per_matrix} partials overflow")
+        })?;
+        let held_partials = partials
+            .shape
+            .iter()
+            .try_fold(1usize, |all, &d| all.checked_mul(d));
+        let held_inverse = inverse
+            .shape
+            .iter()
+            .try_fold(1usize, |all, &d| all.checked_mul(d));
+        let (Some(held_partials), Some(held_inverse)) = (held_partials, held_inverse) else {
+            return Err("Muon tensor size overflows usize".to_string());
+        };
+        if required > held_partials {
+            return Err(format!(
+                "{matrices} matrices of {chunks_per_matrix} partials need {required} elements, not {held_partials}"
+            ));
+        }
+        if matrices > held_inverse {
+            return Err(format!(
+                "{matrices} inverse norms do not fit in {held_inverse} elements"
+            ));
+        }
+        u32::try_from(required).map_err(|_| format!("{required} partials do not fit in a u32"))?;
+        let chunks = u32::try_from(chunks_per_matrix)
+            .map_err(|_| format!("{chunks_per_matrix} partials do not fit in a u32"))?;
+        let count = u32::try_from(matrices)
+            .map_err(|_| format!("{matrices} matrices do not fit in a u32"))?;
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[chunks, count, eps.to_bits(), 0]),
+        );
+        engine.run(
+            ctx,
+            &self.finish_norms,
+            &[(0, partials.buffer()), (1, inverse.buffer()), (2, &params)],
+            grid(count),
         );
         Ok(())
     }
