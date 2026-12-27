@@ -3829,3 +3829,119 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
         "nothing trained or was created"
     );
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn train_with_save_lora_creates_missing_parent_directory() {
+    let model = model_dir("save-lora-mkdir");
+    let out = common::TempDir::new("save-lora-mkdir-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 256);
+
+    let nested_out = out.path().join("nested/out_dir");
+    let save_path = out.path().join("nested/missing/dir/adapter.safetensors");
+    assert!(!nested_out.exists());
+    assert!(!save_path.parent().expect("parent").exists());
+    let run = train(
+        model.path(),
+        &data,
+        &nested_out,
+        1,
+        &["--save-lora", s(&save_path)],
+    );
+    assert_success(&run);
+    assert!(
+        std::fs::metadata(&save_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false),
+        "adapter must be written to newly created directory"
+    );
+    assert!(nested_out.join("metrics.jsonl").is_file());
+
+    // A non-directory parent path must fail early before training starts.
+    let out2 = common::TempDir::new("save-lora-bad-parent");
+    let blocker = out2.path().join("not_a_dir");
+    std::fs::write(&blocker, b"file").expect("write blocker");
+    let bad_save = blocker.join("adapter.safetensors");
+    let bad = train(
+        model.path(),
+        &data,
+        out2.path(),
+        1,
+        &["--save-lora", s(&bad_save)],
+    );
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        text(&bad.stdout),
+        text(&bad.stderr)
+    );
+    assert!(
+        text(&bad.stderr).contains(&blocker.display().to_string()),
+        "stderr should name the blocker path: {}",
+        text(&bad.stderr)
+    );
+    assert!(
+        !out2.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl or training"
+    );
+
+    // An existing directory, trailing slash, or dot target passed to --save-lora
+    // must fail early before training starts or creating directories.
+    let out3 = common::TempDir::new("save-lora-is-dir");
+    let existing_dir = out3.path().join("dir_target");
+    std::fs::create_dir_all(&existing_dir).expect("create dir target");
+    let trailing_slash = format!("{}/", out3.path().join("slash_new/a.safetensors").display());
+    let dot_target = format!("{}/.", out3.path().join("dot_new").display());
+    for target in [
+        existing_dir.display().to_string(),
+        trailing_slash,
+        dot_target,
+    ] {
+        let bad_dir = train(
+            model.path(),
+            &data,
+            out3.path(),
+            1,
+            &["--save-lora", &target],
+        );
+        assert_eq!(
+            bad_dir.status.code(),
+            Some(2),
+            "target={target}\nstdout: {}\nstderr: {}",
+            text(&bad_dir.stdout),
+            text(&bad_dir.stderr)
+        );
+    }
+    assert!(!out3.path().join("slash_new").exists());
+    assert!(!out3.path().join("dot_new").exists());
+    assert!(
+        !out3.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl or training"
+    );
+
+    // A failing --out must not leave a freshly created --save-lora directory behind.
+    let out4 = common::TempDir::new("save-lora-bad-out");
+    let bad_out = out4.path().join("out_is_file");
+    std::fs::write(&bad_out, b"file").expect("write out blocker");
+    let uncreated_lora = out4.path().join("should_not_exist/adapter.safetensors");
+    let bad_both = train(
+        model.path(),
+        &data,
+        &bad_out,
+        1,
+        &["--save-lora", s(&uncreated_lora)],
+    );
+    assert_eq!(
+        bad_both.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        text(&bad_both.stdout),
+        text(&bad_both.stderr)
+    );
+    assert!(
+        !out4.path().join("should_not_exist").exists(),
+        "failing --out must not leave --save-lora parent directory behind"
+    );
+}
