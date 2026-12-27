@@ -472,3 +472,50 @@ fn a_model_cut_after_the_deepest_tap_gives_the_same_logits() {
         "cutting unused blocks moved the probabilities by {diff}"
     );
 }
+
+/// Trains with and without the static arena: batches of differing lengths,
+/// windows of two batches that run over the ends of the epochs, predictions
+/// between epochs with the arena's slabs released (also inside an open
+/// window), and a last window that only `flush` closes.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_static_arena_changes_no_bit_of_a_classifier_run() {
+    let dir = TempDir::new("classify-arena");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let (rows, labels) = labelled_rows(3);
+    let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
+    let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
+
+    let run = |arena: bool| {
+        let mut trainer = classifier(&gpu, dir.path(), 1e-2, 1e-2, 5).with_grad_accum(2);
+        if arena {
+            trainer = trainer.with_static_arena();
+        }
+        let mut seen = Vec::new();
+        for epoch in 0..3 {
+            for batch in plan_epoch(&lengths, 2, 5, epoch) {
+                let r: Vec<&[u32]> = batch.iter().map(|&i| rows[i].as_slice()).collect();
+                let l: Vec<u32> = batch.iter().map(|&i| labels[i]).collect();
+                let stats = trainer.train_batch(&r, &l).expect("train");
+                seen.push(stats.loss);
+                seen.extend(stats.update.map(|u| u.grad_norm));
+            }
+            trainer.release_arena_slabs();
+            seen.extend(trainer.predict(&refs(&rows)).expect("predict").concat());
+        }
+        assert!(trainer.pending_batches() > 0, "no window was left to flush");
+        seen.extend(trainer.flush().map(|u| u.grad_norm));
+        let params = [trainer.lora_params(), trainer.head_params()].concat();
+        let weights: Vec<Vec<u32>> = values(&gpu, &params).iter().map(|w| bits(w)).collect();
+        (bits(&seen), weights, trainer.arena_stats())
+    };
+
+    let (seen, weights, none) = run(false);
+    let (arena_seen, arena_weights, stats) = run(true);
+    assert!(none.is_none());
+    assert_eq!(seen, arena_seen, "losses, norms and probabilities");
+    assert_eq!(weights, arena_weights, "LoRA and head weights");
+    let stats = stats.expect("the arena is on");
+    assert!(stats.served > 0, "no tensor came from the arena: {stats:?}");
+}

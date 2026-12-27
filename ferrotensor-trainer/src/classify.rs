@@ -17,7 +17,7 @@
 
 use crate::checkpoint::{load_lora_checkpoint, save_lora_checkpoint};
 use crate::{classification_loss, global_grad_norm, TrainError};
-use ferrotensor_autograd::{no_grad, AdamW, LRScheduler, Tensor};
+use ferrotensor_autograd::{no_grad, AdamW, ArenaStats, LRScheduler, StaticArena, Tensor};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::ClassifierHead;
@@ -101,6 +101,9 @@ pub struct ClassifierTrainer {
     batches_in_window: usize,
     optimizer_steps: usize,
     skipped_steps: usize,
+    /// The static arena the steps run from, when
+    /// [`with_static_arena`](Self::with_static_arena) asked for one.
+    static_arena: Option<StaticArena>,
 }
 
 impl ClassifierTrainer {
@@ -145,6 +148,7 @@ impl ClassifierTrainer {
             batches_in_window: 0,
             optimizer_steps: 0,
             skipped_steps: 0,
+            static_arena: None,
         }
     }
 
@@ -199,6 +203,30 @@ impl ClassifierTrainer {
         self.batches_in_window
     }
 
+    /// Run the temporaries of every optimizer step from a static arena, as
+    /// [`Trainer::with_static_arena`](crate::Trainer::with_static_arena)
+    /// does. Results are the same bit for bit. Call
+    /// [`release_arena_slabs`](Self::release_arena_slabs) before other work,
+    /// such as an evaluation.
+    pub fn with_static_arena(mut self) -> Self {
+        self.static_arena = Some(StaticArena::new(Arc::clone(&self.ctx)));
+        self
+    }
+
+    /// What the static arena came to, when
+    /// [`with_static_arena`](Self::with_static_arena) asked for one.
+    pub fn arena_stats(&self) -> Option<ArenaStats> {
+        self.static_arena.as_ref().map(StaticArena::stats)
+    }
+
+    /// Frees the static arena's slabs until the next batch. Does nothing
+    /// without an arena.
+    pub fn release_arena_slabs(&mut self) {
+        if let Some(arena) = &mut self.static_arena {
+            arena.release_slabs();
+        }
+    }
+
     /// Forward, loss and backward on one batch of rows (any lengths; they
     /// are padded on the right to the longest), with one label per row.
     /// Every [`grad_accum`](Self::grad_accum) batches the accumulated
@@ -229,9 +257,40 @@ impl ClassifierTrainer {
         }
         let (padded, lengths) = pad_right(rows, self.pad_token)?;
         let refs: Vec<&[u32]> = padded.iter().map(Vec::as_slice).collect();
-        let logits = self
-            .head
-            .forward(&self.engine, &self.model, &refs, &lengths);
+        if let Some(arena) = &mut self.static_arena {
+            let longest = refs.first().map_or(0, |row| row.len());
+            arena.resume_sized(&[refs.len() as u64, longest as u64]);
+        }
+        let loss = match self.forward_backward(&refs, &lengths, labels) {
+            Ok(loss) => loss,
+            Err(e) => {
+                if let Some(arena) = &self.static_arena {
+                    arena.pause();
+                }
+                return Err(e);
+            }
+        };
+
+        self.batches_in_window += 1;
+        let update = (self.batches_in_window >= self.grad_accum).then(|| self.finish_window());
+        self.end_arena_step();
+        Ok(ClassifierStepStats {
+            loss,
+            rows: rows.len(),
+            update,
+        })
+    }
+
+    /// The loss of one padded batch, with its gradients added to the
+    /// parameters. Every other tensor of the pass is dropped on return, so
+    /// that the arena's step holds none past its end.
+    fn forward_backward(
+        &self,
+        rows: &[&[u32]],
+        lengths: &[usize],
+        labels: &[u32],
+    ) -> Result<f32, TrainError> {
+        let logits = self.head.forward(&self.engine, &self.model, rows, lengths);
         let loss = classification_loss(&logits, labels, &self.engine)
             .ok_or_else(|| TrainError("labels do not match the logits".into()))?;
         // Seeding backward with 1 / grad_accum makes a window's gradient the
@@ -242,14 +301,21 @@ impl ClassifierTrainer {
             &[1],
         ));
         loss.tensor.backward(&self.engine);
+        Ok(loss.value)
+    }
 
-        self.batches_in_window += 1;
-        let update = (self.batches_in_window >= self.grad_accum).then(|| self.finish_window());
-        Ok(ClassifierStepStats {
-            loss: loss.value,
-            rows: rows.len(),
-            update,
-        })
+    /// Ends the arena's step when the window is closed, and sets it aside
+    /// until the next batch while the window is open.
+    fn end_arena_step(&mut self) {
+        let Some(arena) = &mut self.static_arena else {
+            return;
+        };
+        if self.batches_in_window > 0 {
+            arena.pause();
+        } else if let Err(e) = arena.finish_step() {
+            log::warn!("static arena off, temporaries come from the pool: {e}");
+            self.static_arena = None;
+        }
     }
 
     /// Apply the gradients of an unfinished window (e.g. the last batches of
@@ -267,7 +333,9 @@ impl ClassifierTrainer {
                 }
             }
         }
-        Some(self.finish_window())
+        let update = self.finish_window();
+        self.end_arena_step();
+        Some(update)
     }
 
     /// Clip and apply (or drop) the accumulated gradients, then clear them.

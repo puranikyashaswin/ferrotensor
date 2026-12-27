@@ -100,6 +100,15 @@ pub(crate) struct ClassifyTrainArgs {
     /// Print every N optimizer steps.
     #[arg(long, default_value_t = 10)]
     pub(crate) log_every: usize,
+    /// Take each optimizer step's temporary tensors from one arena planned
+    /// from the first step, not from the buffer pool (the default). Results
+    /// are the same bit for bit. A step that needs more than the plan holds
+    /// (a longer batch) takes the rest from the pool and is planned again.
+    #[arg(long, overrides_with = "no_static_arena")]
+    pub(crate) static_arena: bool,
+    /// Take every temporary tensor from the buffer pool.
+    #[arg(long, overrides_with = "static_arena")]
+    pub(crate) no_static_arena: bool,
 }
 
 impl ClassifyTrainArgs {
@@ -420,6 +429,9 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         warmup,
         total_steps,
     )));
+    if !args.no_static_arena {
+        trainer = trainer.with_static_arena();
+    }
     let lora_params: usize = trainer
         .lora_params()
         .iter()
@@ -513,6 +525,7 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         }
         log.file.flush()?;
         if let Some((eval_rows, eval_labels)) = &eval {
+            trainer.release_arena_slabs();
             let probs = predict_rows(
                 &trainer.engine,
                 &trainer.model,
@@ -538,6 +551,9 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
             .map_or("n/a".to_string(), |l| format!("{l:.4}")),
         log.last_loss
     );
+    if let Some(stats) = trainer.arena_stats().filter(|s| s.arena_bytes > 0) {
+        eprintln!("{}", crate::memory_report::arena_line(&stats));
+    }
     eprintln!(
         "saved:  {} ({ADAPTER_FILE}, {HEAD_FILE}, {METADATA_FILE}, train_log.jsonl)",
         args.output.display()

@@ -3968,3 +3968,87 @@ fn the_static_arena_changes_no_result() {
         }
     }
 }
+
+/// `classify-train` runs its steps from the static arena unless told not to,
+/// with the same losses, adapters and head either way. Three epochs of five
+/// batches in windows of two, with an evaluation after each, so a window is
+/// open when the slabs are released and the last one is closed by the end of
+/// the run.
+#[test]
+#[ignore = "needs a GPU"]
+fn classify_train_gives_the_same_bits_from_the_static_arena() {
+    let model = model_dir("classify-arena-model");
+    let work = common::TempDir::new("classify-arena");
+    let data = work.path().join("rows.jsonl");
+    let rows: String = (0..9)
+        .map(|i| {
+            let words: Vec<String> = (0..4 + i % 5 * 2)
+                .map(|w| format!("w{}", 4 + (i * 7 + w * 3) % 60))
+                .collect();
+            let text = words.join(" ");
+            format!("{{\"text\": \"{text}\", \"label\": \"c{}\"}}\n", i % 3)
+        })
+        .collect();
+    std::fs::write(&data, rows).expect("write data");
+
+    let run = |name: &str, extra: &[&str]| {
+        let out = work.path().join(name);
+        let mut args = vec![
+            "classify-train",
+            "--model",
+            s(model.path()),
+            "--data",
+            s(&data),
+            "--eval",
+            s(&data),
+            "--output",
+            s(&out),
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "2",
+            "--epochs",
+            "3",
+            "--rank",
+            "4",
+            "--alpha",
+            "8",
+            "--lr",
+            "1e-2",
+            "--head-lr",
+            "1e-2",
+            "--log-every",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        let done = ferrotensor(&args);
+        assert_success(&done);
+        // Every logged value but the time taken.
+        let log = std::fs::read_to_string(out.join("train_log.jsonl")).expect("train log");
+        let log: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| {
+                let mut record: serde_json::Value = serde_json::from_str(line).expect("JSON");
+                record.as_object_mut().expect("an object").remove("seconds");
+                record
+            })
+            .collect();
+        let tensors = ["adapter.safetensors", "head.safetensors"].map(|file| {
+            let bytes = std::fs::read(out.join(file)).expect("saved tensors");
+            safetensors::SafeTensors::deserialize(&bytes)
+                .expect("safetensors")
+                .tensors()
+                .into_iter()
+                .map(|(name, view)| (name, view.data().to_vec()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        (log, tensors, text(&done.stderr))
+    };
+
+    let (log, tensors, stderr) = run("arena", &[]);
+    let (pool_log, pool_tensors, pool_stderr) = run("pool", &["--no-static-arena"]);
+    assert_eq!(log, pool_log);
+    assert_eq!(tensors, pool_tensors);
+    assert!(stderr.contains("static arena: "), "{stderr}");
+    assert!(!pool_stderr.contains("static arena: "), "{pool_stderr}");
+}

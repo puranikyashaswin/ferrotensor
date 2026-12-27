@@ -623,12 +623,12 @@ without checkpointing.
 
 ## Reused buffers for a step: `--static-arena`
 
-`train`, `finetune` and `pretrain` record when each temporary tensor of the
-first optimizer step is made and dropped, and from the second step on serve
-the temporaries from a few buffers planned for them (the slabs of one arena),
-so while the shapes stay the same a step takes no new buffers for them. This
-is on by default; `--no-static-arena` takes every temporary from the buffer
-pool.
+`train`, `finetune`, `pretrain` and `classify-train` record when each
+temporary tensor of the first optimizer step is made and dropped, and from the
+second step on serve the temporaries from a few buffers planned for them (the
+slabs of one arena), so while the shapes stay the same a step takes no new
+buffers for them. This is on by default; `--no-static-arena` takes every
+temporary from the buffer pool.
 
 The loss and the trained weights are the same bit for bit with it on and off.
 
@@ -644,7 +644,9 @@ The loss and the trained weights are the same bit for bit with it on and off.
   therefore takes buffers after the first step.
 - The slabs are freed for an evaluation between steps, for the evaluation
   after the last step and for the sample, so that these have their memory. The
-  next step makes them again.
+  next step makes them again. `classify-train` evaluates at the end of an
+  epoch, which can be inside an accumulation window; the plan is then left as
+  it is at the end of that step.
 - Work that takes another path through the trainer than the first
   micro-batch did, such as one sequence left over from a batch at the end of
   an epoch, uses the pool. After four optimizer steps in a row without the
@@ -656,7 +658,8 @@ The loss and the trained weights are the same bit for bit with it on and off.
   report counts the slabs in its `activations` row, gradients and scratch
   tensors held in them included.
 - Model weights, optimizer state, uniforms and staging buffers are not in the
-  arena. `classify-train` does not use it.
+  arena. `classify-train` has no `--memory-report`; it prints the line at its
+  end.
 
 Its effect on peak GPU memory and on speed has not been measured on a
 graphics card. The estimates of `plan` and `pretrain` were fitted to runs
