@@ -649,6 +649,22 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   so does a run of several processes (`--world-size` above 1).
 - `eval` scores one example at a time and has no padding to save.
 
+## One dispatch per tensor: `--fused-optim`
+
+With `--grad-accum 1`, `train`, `finetune` and `pretrain` run the AdamW step
+fused: one dispatch per trained tensor reads the gradient, applies the
+`--grad-clip` factor and updates the weight and both moments in place. It makes
+no packed copy of the gradients and no copy of the weights. The weights are
+those of the standard step, up to rounding. The scaled gradient is rounded in
+memory before the moments use it, as the standard step rounds it; on a device
+where a probe at the start still finds other bits, the fused step keeps two
+dispatches per tensor.
+
+`--no-fused-optim` takes the standard step, and `--fused-optim` asks for the
+fused one at a larger `--grad-accum` too. `train` defaults to `--grad-accum 4`
+and `pretrain` to 1, which its memory plan can raise; `finetune` takes it from
+its memory plan. `--optimizer muon` keeps its own step.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder
@@ -697,7 +713,7 @@ can bind is lowered to it, the default included.
 model loads and after each of the first 3 optimizer steps
 (`--memory-report=N` for N steps), and writes the same numbers in bytes to
 `OUT/memory_report.json`. Without the flag nothing is printed and training
-is unchanged.
+is unchanged. `pretrain` takes this flag and `--profile` too.
 
 ```bash
 cargo run -p ferrotensor-cli --release -- train \
@@ -729,7 +745,10 @@ sequences) and at the highest point seen so far in the run. The rows:
 
 The rows down to pool idle are taken at the moment the live tensors peaked.
 The last three are the highest each value reached, so they can come from
-other moments and need not add up with the rows above.
+other moments and need not add up with the rows above. A second block below
+the table splits the moment the total incl. awaiting GPU was highest (its
+rows add up), which shows what fills that peak when it is not the moment the
+live tensors peaked (`at_total_peak` in the JSON).
 
 A buffer Ferrotensor drops stays on the GPU until wgpu destroys it, which
 it does only after the work using it has run and the device is maintained
