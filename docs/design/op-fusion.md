@@ -150,7 +150,7 @@ negation is itself an XOR of the sign bit: in `a * b`, negate, add `c` the two
 XORs around the negation cancel, and LLVM 18 compiles the chain to one fused
 multiply-subtract. A test reads the SPIR-V, MSL and HLSL of a chain kernel for
 the guard after every step, and others assert the bits of chain kernels against
-unfused ones. Those have run on software Vulkan (llvmpipe) only so far.
+unfused ones. They pass on software Vulkan (llvmpipe) and on an NVIDIA L4.
 
 ## Plan as steps
 
@@ -161,7 +161,7 @@ unfused ones. Those have run on software Vulkan (llvmpipe) only so far.
 | 3 | Measure the MLP step and `char_transformer` | The MLP step went from 0.855 to 0.673 ms (A10G) and from 0.929 to 0.752 ms (T4). `char_transformer` is not timed |
 | 4 | Hardware report on an NVIDIA GPU through Vulkan | Done in the same runs: 229 GPU tests passed with fusion on and off |
 | 5 | Turn fusion on by default | Done |
-| 6 | A kernel per chain shape | Done. Timed on llvmpipe only |
+| 6 | A kernel per chain shape | Done. Timed on llvmpipe and on an NVIDIA L4 |
 
 The runs in steps 2 to 4 are from before the chain kernels. Not in
 `benchmarks/RESULTS.md` yet: Metal and DX12 on real hardware,
