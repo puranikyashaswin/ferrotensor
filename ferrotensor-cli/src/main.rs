@@ -3489,7 +3489,7 @@ async fn train_with_flag(
         .unwrap_or(usize::MAX)
         .saturating_mul(micro_per_step);
     // Steps of the packed order begun so far, those a resume passes included.
-    let mut packed_steps = 0usize;
+    let mut packed_steps = 0u64;
     let (mut win_loss, mut win_tok, mut win_seq) = (0.0f64, 0usize, 0usize);
     let mut win_steps = 0usize;
     let mut win_start = Instant::now();
@@ -3565,9 +3565,10 @@ async fn train_with_flag(
         for (step_examples, mut micro) in micro_batches {
             any = true;
             if packing.is_some() {
-                // A resume passes over whole packed steps.
-                packed_steps += usize::from(step_examples.is_some());
-                if packed_steps <= start_step {
+                // Each packed step is one window, and a resume passes over the
+                // windows the run had read.
+                packed_steps += u64::from(step_examples.is_some());
+                if packed_steps <= data_start {
                     continue;
                 }
                 // Every example of the step weighs the same, and the last one

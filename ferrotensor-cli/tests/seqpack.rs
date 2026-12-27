@@ -73,20 +73,51 @@ fn assert_success(out: &Output) {
     );
 }
 
-/// The supervised tokens of every step in `metrics.jsonl`, by step number.
-fn tokens_by_step(out: &Path) -> Vec<(u64, u64)> {
+/// The supervised tokens of every step in `metrics.jsonl`, by step number. A
+/// step whose window had a NaN loss logs a null loss.
+fn step_rows(out: &Path) -> Vec<(u64, u64)> {
     let metrics = std::fs::read_to_string(out.join("metrics.jsonl")).expect("metrics");
     metrics
         .lines()
         .map(|line| {
             let row: serde_json::Value = serde_json::from_str(line).expect("metrics line");
-            assert!(row["loss"].as_f64().is_some_and(f64::is_finite), "{line}");
             (
                 row["step"].as_u64().expect("step"),
                 row["tokens"].as_u64().expect("tokens"),
             )
         })
         .collect()
+}
+
+/// [`step_rows`], with every logged loss finite.
+fn tokens_by_step(out: &Path) -> Vec<(u64, u64)> {
+    let metrics = std::fs::read_to_string(out.join("metrics.jsonl")).expect("metrics");
+    for line in metrics.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).expect("metrics line");
+        assert!(row["loss"].as_f64().is_some_and(f64::is_finite), "{line}");
+    }
+    step_rows(out)
+}
+
+/// The tokens each logged step must have when the windows come in the order of
+/// `stream`, again from the start for each epoch: a skipped step has read its
+/// window all the same, so the next row holds it too.
+fn tokens_in_order(stderr: &str, stream: &[u64]) -> Vec<u64> {
+    let mut windows = stream.iter().copied().cycle();
+    let mut skipped = 0;
+    let mut rows = Vec::new();
+    for line in stderr.lines() {
+        if line.contains("skipping optimizer step") {
+            skipped += 1;
+        } else if line
+            .split_once('|')
+            .is_some_and(|(step, _)| step.trim().parse::<u64>().is_ok())
+        {
+            rows.push(windows.by_ref().take(1 + skipped).sum());
+            skipped = 0;
+        }
+    }
+    rows
 }
 
 /// SFT rows, two of each difficulty, in mixed order. The response of an easy
@@ -254,7 +285,8 @@ fn curriculum_trains_easy_rows_before_hard_ones() {
         "{stderr}"
     );
     let steps: Vec<u64> = tokens_by_step(&out).iter().map(|&(_, t)| t).collect();
-    assert_eq!(steps, [6, 6, 4, 4, 2, 2]);
+    assert_eq!(steps.len(), 6);
+    assert_eq!(steps, tokens_in_order(&stderr, &[6, 6, 4, 4, 2, 2]));
 }
 
 /// With `--pack` a window holds rows of one class only: the two easy rows fill
@@ -288,7 +320,45 @@ fn packed_curriculum_windows_hold_one_class() {
         "{stderr}"
     );
     let steps: Vec<u64> = tokens_by_step(&out).iter().map(|&(_, t)| t).collect();
-    assert_eq!(steps, [12, 8, 4]);
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps, tokens_in_order(&stderr, &[12, 8, 4]));
+}
+
+/// A skipped step leaves the curriculum order as it is: its window is read,
+/// and the next row holds it too. The unknown word in the first easy row makes
+/// the first window of every epoch or its second skip.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_skipped_step_keeps_the_curriculum_order() {
+    let model = common::TempDir::new("seqpack-skip-order");
+    common::write_tiny_llama_with_nan_unk(model.path());
+    common::write_tiny_tokenizer(model.path());
+    let tmp = common::TempDir::new("seqpack-skip-order-data");
+    let data = tmp.path().join("rows.jsonl");
+    write_tagged_rows(&data);
+    let rows = std::fs::read_to_string(&data).expect("rows");
+    std::fs::write(&data, rows.replace("w8 w9", "w8 zzz")).expect("write rows");
+    for (tag, extra, stream) in [
+        ("plain", &[][..], &[6, 6, 4, 4, 2, 2][..]),
+        ("packed", &["--pack"], &[12, 8, 4]),
+    ] {
+        let out = tmp.path().join(tag);
+        let flags = [
+            "--task",
+            "sft",
+            "--no-chat-template",
+            "--curriculum",
+            "--max-steps",
+            "6",
+        ];
+        let run = train(model.path(), &data, &out, &[&flags[..], extra].concat());
+        assert_success(&run);
+        let stderr = text(&run.stderr);
+        assert!(stderr.contains("skipping optimizer step"), "{stderr}");
+        let steps: Vec<u64> = step_rows(&out).iter().map(|&(_, t)| t).collect();
+        assert_eq!(steps.len(), 6, "{tag}");
+        assert_eq!(steps, tokens_in_order(&stderr, stream), "{tag}: {stderr}");
+    }
 }
 
 /// The loss of a packed step is the loss of its examples run alone: in the
@@ -496,6 +566,54 @@ fn a_resumed_packed_run_trains_the_same_windows() {
     );
     assert_success(&run);
     assert_eq!(tokens_by_step(&resumed), straight);
+}
+
+/// A window whose gradient is not finite is skipped and still read: a resumed
+/// `--pack` run goes on after the windows the first run read, not after its
+/// steps.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resumed_packed_run_passes_over_the_window_of_a_skipped_step() {
+    let model = common::TempDir::new("seqpack-skip");
+    common::write_tiny_llama_with_nan_unk(model.path());
+    common::write_tiny_tokenizer(model.path());
+    let tmp = common::TempDir::new("seqpack-skip-data");
+    let data = tmp.path().join("documents.txt");
+    write_documents(&data);
+    // An unknown word in the first document.
+    let documents = std::fs::read_to_string(&data).expect("documents");
+    std::fs::write(&data, documents.replacen(" w5", " zzz", 1)).expect("write documents");
+
+    let flags = ["--task", "pretrain", "--pack", "--seed", "5", "--max-steps"];
+    let straight = tmp.path().join("straight");
+    assert_success(&train(
+        model.path(),
+        &data,
+        &straight,
+        &[&flags[..], &["11"]].concat(),
+    ));
+    // The first epoch is 7 windows, so 8 steps read the unknown word and one
+    // window more than their count.
+    let resumed = tmp.path().join("resumed");
+    let first = train(
+        model.path(),
+        &data,
+        &resumed,
+        &[&flags[..], &["8"]].concat(),
+    );
+    assert_success(&first);
+    let stderr = text(&first.stderr);
+    assert!(stderr.contains("skipping optimizer step"), "{stderr}");
+    let adapter = resumed.join("lora_adapters.safetensors");
+    let run = train(
+        model.path(),
+        &data,
+        &resumed,
+        &[&flags[..], &["11", "--resume", s(&adapter)]].concat(),
+    );
+    assert_success(&run);
+    assert_eq!(step_rows(&resumed).len(), 11);
+    assert_eq!(step_rows(&resumed), step_rows(&straight));
 }
 
 /// `pretrain` keeps where its rows end and what their difficulty is, and
