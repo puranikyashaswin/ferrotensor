@@ -35,6 +35,11 @@ path = "src/bin/matmul_tune.rs"
 bench = false
 
 [[bin]]
+name = "bench_sram_loop"
+path = "src/bin/bench_sram_loop.rs"
+bench = false
+
+[[bin]]
 name = "fusion-chain"
 path = "src/bin/fusion_chain.rs"
 bench = false
@@ -46,6 +51,7 @@ harness = false
 
 [dependencies]
 ferrotensor = { path = "../ferrotensor", version = "0.7.6" }
+ferrotensor-autograd = { path = "../ferrotensor-autograd", version = "0.7.6" }
 ferrotensor-backend = { path = "../ferrotensor-backend", version = "0.7.6" }
 pollster = "0.3"
 wgpu = "=30.0.2"

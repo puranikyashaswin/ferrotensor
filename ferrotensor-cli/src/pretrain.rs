@@ -5,6 +5,7 @@
 //! tokenizer also holds the ChatML tokens, the rows are rendered as `finetune`
 //! renders them, and the directory works with `chat`, `finetune` and `eval`.
 
+use crate::checkpointing::{self, Preempted};
 use crate::plan::{Budget, BudgetArgs};
 use crate::pretrain_plan::{margin_for, settings_line, Decision, PlanSummary, Request, Setup};
 use crate::{
@@ -1251,6 +1252,9 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
     let weights_path = args.out.join(MERGED_WEIGHTS_FILE);
     let trained_path = args.out.join("trained_weights.safetensors");
     let init_dir = args.out.join(INIT_DIR);
+    if args.resume {
+        checkpointing::finish_save(&trained_path)?;
+    }
     if args.resume && !trained_path.is_file() {
         return Err(unmet(format!(
             "{} does not exist; --resume continues a run that saved it",
@@ -1297,11 +1301,19 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
 
     let summary = train(train_args(&args, seq_len, &settings)).await.map_err(
         |e| -> Box<dyn std::error::Error> {
-            match e.downcast::<Interrupted>() {
-                // `pretrain` resumes by its own flag, not by the file.
+            // `pretrain` resumes by its own flag, not by the file.
+            let resume = || "pretrain --resume with the same flags".to_string();
+            let e = match e.downcast::<Interrupted>() {
                 Ok(mut interrupted) => {
-                    interrupted.resume = "pretrain --resume with the same flags".to_string();
-                    interrupted as Box<dyn std::error::Error>
+                    interrupted.resume = resume();
+                    return interrupted;
+                }
+                Err(other) => other,
+            };
+            match e.downcast::<Preempted>() {
+                Ok(mut preempted) => {
+                    preempted.resume = resume();
+                    preempted
                 }
                 Err(other) => other,
             }
