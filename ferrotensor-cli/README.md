@@ -632,19 +632,28 @@ memory near that of one batch per pass.
   on where `auto` would.
 - If the first optimizer step in merged passes runs out of GPU memory or loses
   the device, the run starts again with one batch per pass.
-- The loss can differ from one batch per pass in the fourth significant digit:
-  the kernels round in another order, and cooperative matrices round
-  activations to f16.
+- A step's loss differs a little from one batch per pass, by about 0.1% over
+  250 steps of SmolLM2-1.7B on an L4: the kernels round in another order, and
+  cooperative matrices round activations to f16. A run whose gradients
+  overflow f16 can skip other steps and then drifts further apart.
 - A `batches per pass:` line on stderr says what was chosen and why, and the
   `--json` summary has `batches_per_pass` when a pass took more than one.
   `finetune` and `pretrain` then report the `estimated_peak_mib` and `fits`
   of the passes they took.
 
-On an NVIDIA L4 (Vulkan, cooperative matrices), a LoRA run of SmolLM2-1.7B
-with batch 1 × accum 8, sequence length 256, no length buckets and 60 steps
-took 0.173 to 0.174 s a step with 8 batches per pass against 0.441 to 0.447 s
-with one, at a peak of 10,024 to 10,280 MiB (`nvidia-smi`) against 5,693 to
-5,811 MiB.
+Measured on an NVIDIA L4 (Vulkan, cooperative matrices): LoRA, batch 1 ×
+accum 8, sequence length 256, 250 optimizer steps. Seconds per step are the
+median from step 11; the peak is from `nvidia-smi`. The default ran twice,
+the others once.
+
+| Model | One batch per pass | `auto` (8 batches) | `auto` with the `performance` hint (8 batches) |
+|---|---:|---:|---:|
+| SmolLM2-1.7B | 0.454 s, 5,245 MiB | 0.238 to 0.252 s, 5,472 to 5,515 MiB | 0.175 s, 9,618 MiB |
+| Llama-3.2-1B | 0.296 s, 3,749 MiB | 0.165 to 0.166 s, 4,121 to 4,337 MiB | 0.119 s, 6,386 MiB |
+
+The 1.1 bound is on the estimate. The driver's peak also counts memory the
+GPU allocator holds beside the tensors, and was up to 1.16 times that of one
+batch per pass here.
 
 ## Less GPU memory: `--checkpoint-blocks`
 
