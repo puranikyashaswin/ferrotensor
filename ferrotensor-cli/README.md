@@ -707,7 +707,7 @@ sequences) and at the highest point seen so far in the run. The rows:
 | other | Buffers created outside these phases (e.g. gradient-norm partial sums) |
 | pool slack (larger buffers) | Bytes a pooled buffer has beyond what its tensor asked for: the rounding up to a size class, or an idle buffer of a larger class (up to four times) that served the request. The rows above count what the tensors asked for |
 | total (live tensors) | The sum of the rows above, which is the bytes of the live buffers |
-| pool idle (cap 512 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
+| pool idle (cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
 | total held (live + pool idle) | The highest live plus pool-idle bytes of the phase, and of the run so far |
 | freed, awaiting GPU | Buffers Ferrotensor has dropped but wgpu may not have destroyed yet (see below); the highest of the phase and of the run |
 | total incl. awaiting GPU | The highest live plus pool-idle plus awaiting-GPU bytes of the phase and of the run: the closest figure to what the GPU holds |

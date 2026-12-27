@@ -886,7 +886,7 @@ impl Tensor {
             stats,
             rows,
         });
-        Tensor::with_creator(ctx.clone(), result, node)
+        Tensor::from_op(ctx.clone(), result, node)
     }
 
     /// `silu(x Wg) * (x Wu)` for `x` of shape `[.., in]` and the two
@@ -946,6 +946,6 @@ impl Tensor {
             up,
             u,
         });
-        Tensor::with_creator(ctx.clone(), out, node)
+        Tensor::from_op(ctx.clone(), out, node)
     }
 }

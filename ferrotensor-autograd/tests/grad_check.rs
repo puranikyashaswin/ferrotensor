@@ -218,12 +218,14 @@ fn read(ctx: &WgpuContext, t: &UnifiedTensor) -> Vec<f32> {
     pollster::block_on(t.to_vec(ctx)).expect("GPU readback")
 }
 
-/// Analytic gradients of `sum(w * f(inputs))`, and the forward output.
+/// Analytic gradients of `sum(w * f(inputs))`, by `backward_release` when
+/// `release` is set and by `backward` when not.
 fn analytic(
     ctx: &Arc<WgpuContext>,
     engine: &ComputeEngine,
     case: &Case,
     w: &[f32],
+    release: bool,
 ) -> Vec<Vec<f32>> {
     let leaves: Vec<Tensor> = case
         .inputs
@@ -233,7 +235,11 @@ fn analytic(
     let out = (case.f)(&leaves, engine);
     let seed = UnifiedTensor::new(ctx, w, &out.data.shape);
     out.accumulate_grad(engine, &seed);
-    out.backward(engine);
+    if release {
+        out.backward_release(engine).expect("a graph of one pass");
+    } else {
+        out.backward(engine);
+    }
     leaves
         .iter()
         .map(|leaf| match leaf.grad.borrow().as_ref() {
@@ -272,7 +278,7 @@ fn gpu_gradients_match_finite_differences() {
     for case in cases() {
         let (_, n_out) = loss(&ctx, &engine, &case, &case.inputs);
         let w = values(n_out, 99, false);
-        let grads = analytic(&ctx, &engine, &case, &w);
+        let grads = analytic(&ctx, &engine, &case, &w, false);
         for (i, (data, shape)) in case.inputs.iter().enumerate() {
             for (j, &got) in grads[i].iter().enumerate().take(data.len()) {
                 let eval = |delta: f32| {
@@ -297,6 +303,31 @@ fn gpu_gradients_match_finite_differences() {
         "gradient mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn releasing_the_graph_gives_the_same_bits_for_every_op() {
+    if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping GPU grad checks; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
+        return;
+    }
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = ComputeEngine::new(&ctx);
+    for case in cases() {
+        let (_, n_out) = loss(&ctx, &engine, &case, &case.inputs);
+        let w = values(n_out, 99, false);
+        let [kept, released] = [false, true].map(|release| {
+            let grads = analytic(&ctx, &engine, &case, &w, release);
+            let bits = |g: &Vec<f32>| g.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            grads.iter().map(bits).collect::<Vec<_>>()
+        });
+        assert!(
+            kept.iter().flatten().any(|&b| f32::from_bits(b) != 0.0),
+            "{}: no gradient at all",
+            case.name
+        );
+        assert_eq!(kept, released, "{}", case.name);
+    }
 }
 
 #[test]
