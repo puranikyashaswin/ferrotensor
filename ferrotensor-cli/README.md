@@ -1487,10 +1487,12 @@ under LoRA, and `--q4-weights` and `--q8-weights` when the base weights train.
 `--resume` needs the precision of the first run. Without LoRA, `--json` adds
 `int8_copies` (`tensors`, `copy_bytes` and `master_bytes`).
 
-Activations are not quantized, so the activation memory does not shrink. The
-matmuls of `q8-train` run on plain compute shaders, not on cooperative
-matrices, so on an NVIDIA GPU that runs `f16-mixed` on those it is likely
-slower. No run has measured its step time, memory or loss on a real GPU.
+Activations are not quantized, so the activation memory does not shrink. On a
+GPU whose matmuls run on cooperative matrices, the products of `q8-train` run
+on them too, with the int8 copy decoded to f16 as the other operands are
+rounded; elsewhere they run on plain compute shaders. The AdamW step draws the
+next copy in the same dispatch that writes the master. No run has measured
+its step time, memory or loss on a real GPU.
 
 ### Muon: `--optimizer muon`
 

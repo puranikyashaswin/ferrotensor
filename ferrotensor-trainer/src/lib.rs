@@ -374,6 +374,10 @@ impl Trainer {
             }
         }
         self.optimizer_step_count = steps;
+        if let Some(weights) = &self.int8 {
+            // The masters may have been reloaded with the counter.
+            weights.invalidate_copies();
+        }
     }
 
     /// Train with int8 weights. Every optimizer step redraws an int8 copy of
@@ -403,7 +407,15 @@ impl Trainer {
         let step = self.optimizer_step_count as u64;
         self.int8
             .as_ref()
-            .map(|weights| weights.enter(&self.ctx, &self.engine, train_params, step))
+            .map(|weights| {
+                weights.enter_training(
+                    &self.ctx,
+                    &self.engine,
+                    train_params,
+                    step,
+                    self.scaler.is_some(),
+                )
+            })
             .transpose()
             .map_err(|e| TrainError(format!("q8-train: {e}")))
     }
@@ -843,7 +855,13 @@ impl Trainer {
 
         // One readback serves the scaler and the clip: the scaled norm tells
         // whether anything overflowed, and the norm over S is the true norm.
-        let packed = self.pack_flat_grads(&grads);
+        // The fused update needs the matrix layout and writes each master
+        // directly; packing and scattering it would add two full copies.
+        let packed = if self.int8.is_some() {
+            None
+        } else {
+            self.pack_flat_grads(&grads)
+        };
         let scaled_norm = match &packed {
             Some(packed) => flat_grad_norm(packed, &self.ctx, &self.engine),
             None => global_grad_norm(&grads, &self.ctx, &self.engine),
@@ -869,7 +887,7 @@ impl Trainer {
             _ => 1.0,
         };
         let factor = unscale * clip;
-        if factor != 1.0 {
+        if factor != 1.0 && self.int8.is_none() {
             match &packed {
                 Some(packed) => {
                     self.engine
@@ -893,9 +911,13 @@ impl Trainer {
         }
         {
             let _tag = self.ctx.memory().scope(MemoryCategory::OptimizerState);
-            let stepped = match &packed {
-                Some(packed) => self.optimizer.step_flat(train_params, packed),
-                None => self.optimizer.try_step(train_params),
+            let stepped = match (&self.int8, &packed) {
+                (Some(weights), _) => {
+                    self.optimizer
+                        .try_step_int8(train_params, weights, factor, &self.engine)
+                }
+                (_, Some(packed)) => self.optimizer.step_flat(train_params, packed),
+                _ => self.optimizer.try_step(train_params),
             };
             stepped.map_err(TrainError)?;
         }
