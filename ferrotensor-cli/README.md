@@ -605,7 +605,10 @@ With `--grad-accum 1`, `train`, `finetune` and `pretrain` run the AdamW step
 fused: one dispatch per trained tensor reads the gradient, applies the
 `--grad-clip` factor and updates the weight and both moments in place. It makes
 no packed copy of the gradients and no copy of the weights. The weights are
-those of the standard step, up to rounding.
+those of the standard step, up to rounding. The scaled gradient is rounded in
+memory before the moments use it, as the standard step rounds it; on a device
+where a probe at the start still finds other bits, the fused step keeps two
+dispatches per tensor.
 
 `--no-fused-optim` takes the standard step, and `--fused-optim` asks for the
 fused one at a larger `--grad-accum` too. `train` defaults to `--grad-accum 4`
