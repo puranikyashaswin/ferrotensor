@@ -343,8 +343,9 @@ fn noise(len: usize, seed: u32) -> Vec<f32> {
 /// The fused kernel gives the weights and moments of scaling the gradient and
 /// then `adamw_update` bit for bit, with factors whose products round, on
 /// random values: whole tensors whose last workgroup is partly filled, and a
-/// range that starts inside a workgroup. Bits that differ fail the test on
-/// Vulkan; elsewhere the line written below says how many do.
+/// range that starts inside a workgroup. The engine's probe says the same.
+/// Bits that differ fail the test on Vulkan; on another backend the engine
+/// keeps two dispatches where the probe sees a difference.
 #[test]
 #[ignore = "needs a GPU"]
 fn the_fused_kernel_has_the_bits_of_the_two_dispatches() {
@@ -400,14 +401,20 @@ fn the_fused_kernel_has_the_bits_of_the_two_dispatches() {
             }
         }
     }
+    let exact = gpu.engine.fused_adamw_is_exact(&gpu.ctx);
     // A passing run shows this line too: libtest holds back `eprintln!`, not a
     // direct write.
     writeln!(
         std::io::stderr(),
-        "fused AdamW on {}: {differ} values differ from the two dispatches",
+        "fused AdamW on {}: {differ} values differ from the two dispatches, probe exact: {exact}",
         gpu.ctx.adapter_info()
     )
     .unwrap();
+    assert_eq!(
+        exact,
+        differ == 0,
+        "the probe and this comparison disagree: {differ} values differ"
+    );
     assert!(
         differ == 0 || !gpu.ctx.adapter_info().contains("Vulkan"),
         "{differ} values differ from the two dispatches"

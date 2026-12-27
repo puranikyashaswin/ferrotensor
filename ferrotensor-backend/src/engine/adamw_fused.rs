@@ -37,6 +37,27 @@ thread_local! {
     static SCOPE: Cell<Option<Scope>> = const { Cell::new(None) };
 }
 
+/// Elements of each tensor of the exactness probe: many rounding cases, with
+/// the last workgroup partly filled.
+const PROBE_LEN: usize = 1000;
+
+/// A factor whose products round, so where it is multiplied shows in the bits.
+const PROBE_SCALE: f32 = 0.37;
+
+/// Values in [-1, 1) that use the whole mantissa, the same on every run.
+fn noise(len: usize, seed: u32) -> Vec<f32> {
+    // xorshift32 from an odd state, which never reaches zero.
+    let mut x = seed.wrapping_mul(0x9E37_79B9) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as f32 / 8_388_608.0 - 1.0
+        })
+        .collect()
+}
+
 /// Puts the outer scope back when dropped, also when the closure panics.
 struct Restore(Option<Scope>);
 
@@ -48,10 +69,14 @@ impl Drop for Restore {
 
 /// Runs `f` with every AdamW update this thread issues inside it
 /// ([`ComputeEngine::adamw_update`] and
-/// [`ComputeEngine::adamw_update_range`]) done by the fused kernel, which
-/// multiplies the gradient by `grad_scale` as it reads it.
+/// [`ComputeEngine::adamw_update_range`]) taking its gradient multiplied by
+/// `grad_scale`, in one dispatch of the fused kernel, which multiplies as it
+/// reads. Where that does not give the bits of scaling first
+/// ([`ComputeEngine::fused_adamw_is_exact`]), each update scales a copy of
+/// the gradient in its own dispatch and runs the standard kernel on the copy.
+/// The gradient itself is not written either way.
 ///
-/// Returns what `f` returned and the number of updates the kernel took, so a
+/// Returns what `f` returned and the number of updates the scope took, so a
 /// caller can tell whether an optimizer sends all of them through it.
 pub fn with_fused_adamw<R>(grad_scale: f32, f: impl FnOnce() -> R) -> (R, usize) {
     let _restore = Restore(SCOPE.replace(Some(Scope {
@@ -117,6 +142,99 @@ impl ComputeEngine {
         })?;
         self.dispatch_adamw_fused(ctx, [weight, grad, m, v], params, grad_scale, (0, end), len);
         Ok(())
+    }
+
+    /// Whether [`adamw_fused_step`](Self::adamw_fused_step) gives, bit for
+    /// bit, the weights and moments of
+    /// [`gradient_scale`](Self::gradient_scale) then
+    /// [`adamw_update`](Self::adamw_update) on this device. The kernel passes
+    /// the scaled gradient through workgroup memory for that, and a shader
+    /// compiler could still treat the two differently, so the first call
+    /// measures it on random tensors and the engine keeps the answer. `false`
+    /// also when the measurement cannot be read back, which is logged.
+    /// [`with_fused_adamw`] asks before its first update.
+    pub fn fused_adamw_is_exact(&self, ctx: &WgpuContext) -> bool {
+        *self
+            .fused_adamw_exact
+            .get_or_init(|| match self.probe_fused_adamw(ctx) {
+                Ok(true) => true,
+                Ok(false) => {
+                    log::warn!(
+                        "one fused AdamW dispatch does not give the bits of the standard step \
+                         on this device; keeping two dispatches"
+                    );
+                    false
+                }
+                Err(e) => {
+                    log::warn!("{e}; keeping two dispatches for AdamW with a gradient scale");
+                    false
+                }
+            })
+    }
+
+    /// Makes [`fused_adamw_is_exact`](Self::fused_adamw_is_exact) answer
+    /// `false` without measuring, so that the tests run the two-dispatch route
+    /// on a device that does not need it. No effect once it has answered.
+    #[doc(hidden)]
+    pub fn keep_two_adamw_dispatches(&self) {
+        self.fused_adamw_exact.get_or_init(|| false);
+    }
+
+    /// One step of random tensors, fused and as two dispatches, compared.
+    fn probe_fused_adamw(&self, ctx: &WgpuContext) -> Result<bool, String> {
+        // An open scope would send the two-dispatch side to the fused kernel.
+        let _outside = Restore(SCOPE.replace(None));
+        let params = AdamParams {
+            lr: 1e-2,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.1,
+            t: 3.0,
+            _pad: [0.0; 2],
+        };
+        let tensor = |values: &[f32]| UnifiedTensor::new(ctx, values, &[PROBE_LEN]);
+        let [weight, grad, m, v] = [1, 2, 3, 4].map(|seed| noise(PROBE_LEN, seed));
+        // The second moment is a mean of squares.
+        let v: Vec<f32> = v.iter().map(|x| x * x).collect();
+        let one = [tensor(&weight), tensor(&m), tensor(&v)];
+        let two = [tensor(&weight), tensor(&m), tensor(&v)];
+        self.adamw_fused_step(
+            ctx,
+            &one[0],
+            &tensor(&grad),
+            &one[1],
+            &one[2],
+            &params,
+            PROBE_SCALE,
+        )?;
+        let scaled = tensor(&grad);
+        self.gradient_scale(ctx, &scaled, PROBE_SCALE);
+        self.adamw_update(ctx, &two[0], &scaled, &two[1], &two[2], &params);
+        let bits = |tensor: &UnifiedTensor| -> Result<Vec<u32>, String> {
+            let values = pollster::block_on(tensor.to_vec(ctx))
+                .map_err(|e| format!("reading the fused AdamW probe back: {e}"))?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        for (one, two) in one.iter().zip(&two) {
+            if bits(one)? != bits(two)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A copy of `grad` multiplied by `scale`, for the two-dispatch route.
+    pub(super) fn scaled_gradient(
+        &self,
+        ctx: &WgpuContext,
+        grad: &UnifiedTensor,
+        scale: f32,
+    ) -> UnifiedTensor {
+        let copy = UnifiedTensor::empty(ctx, &grad.shape);
+        self.copy_into_flat(ctx, grad, &copy, 0);
+        self.gradient_scale(ctx, &copy, scale);
+        copy
     }
 
     /// Runs the fused kernel on the elements from `bounds.0` up to `bounds.1`

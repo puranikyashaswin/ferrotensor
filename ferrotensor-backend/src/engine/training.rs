@@ -212,7 +212,8 @@ impl ComputeEngine {
     /// Runs the AdamW kernel on the elements from `bounds.0` up to `bounds.1`
     /// (the kernel also stops at the end of the weight buffer) with a grid
     /// for `elements` threads. Inside [`with_fused_adamw`](crate::with_fused_adamw)
-    /// the fused kernel does it.
+    /// the fused kernel does it, or, where that does not give the standard
+    /// bits, this kernel on a scaled copy of the gradient.
     fn adamw_dispatch(
         &self,
         ctx: &WgpuContext,
@@ -221,10 +222,19 @@ impl ComputeEngine {
         bounds: (u32, u32),
         elements: usize,
     ) {
+        let scaled;
+        let mut grad = grad;
         if let Some(grad_scale) = claim_update() {
-            let buffers = [weight, grad, m, v];
-            self.dispatch_adamw_fused(ctx, buffers, params, grad_scale, bounds, elements);
-            return;
+            if self.fused_adamw_is_exact(ctx) {
+                let buffers = [weight, grad, m, v];
+                self.dispatch_adamw_fused(ctx, buffers, params, grad_scale, bounds, elements);
+                return;
+            }
+            // A factor of 1 is not applied, as in the standard step.
+            if grad_scale != 1.0 {
+                scaled = self.scaled_gradient(ctx, grad, grad_scale);
+                grad = &scaled;
+            }
         }
         let (inv_bc1, inv_bc2) = bias_correction_reciprocals(params.beta1, params.beta2, params.t);
         let kernel_params = AdamKernelParams {

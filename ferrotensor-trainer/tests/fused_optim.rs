@@ -247,9 +247,13 @@ fn the_default_follows_the_accumulation_window() {
 }
 
 /// Dispatches and buffers made by each of the second and third step of the 16
-/// adapters with clipping on, with no buffer kept for reuse.
-fn counts(dir: &Path, fused: bool) -> Vec<(u64, u64)> {
+/// adapters with clipping on, with no buffer kept for reuse. With `split` the
+/// fused step keeps two dispatches a tensor.
+fn counts(dir: &Path, fused: bool, split: bool) -> Vec<(u64, u64)> {
     let gpu = gpu();
+    if split {
+        gpu.engine.keep_two_adamw_dispatches();
+    }
     let model = build_model(&gpu, dir);
     let (_, params) = sorted_lora_params(&model);
     assert_eq!(params.len(), 16);
@@ -279,21 +283,56 @@ fn counts(dir: &Path, fused: bool) -> Vec<(u64, u64)> {
 
 /// The standard step is one norm, one clip and one AdamW dispatch over packed
 /// buffers, and makes the packed gradients and a copy of the weights. The
-/// fused step is a norm and an update per adapter and makes neither buffer.
+/// fused step is a norm and an update per adapter and makes neither buffer;
+/// where it keeps two dispatches, each adapter adds one for the scaled copy of
+/// its gradient.
 /// Forward and backward are the same in both.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_fused_step_makes_no_temporary_buffers() {
     let dir = TempDir::new("fused-counts");
     write_tiny_llama(dir.path());
-    let standard = counts(dir.path(), false);
-    let fused = counts(dir.path(), true);
-    for (&(standard_dispatches, standard_buffers), &(dispatches, buffers)) in
-        standard.iter().zip(&fused)
-    {
-        assert_eq!(dispatches - standard_dispatches, 2 * 16 - 3, "dispatches");
-        assert_eq!(standard_buffers - buffers, 2, "buffers");
+    let exact = {
+        let gpu = gpu();
+        gpu.engine.fused_adamw_is_exact(&gpu.ctx)
+    };
+    let standard = counts(dir.path(), false, false);
+    let fused = counts(dir.path(), true, false);
+    let split = counts(dir.path(), true, true);
+    for step in 0..2 {
+        let (standard_dispatches, standard_buffers) = standard[step];
+        let (dispatches, buffers) = fused[step];
+        assert_eq!(split[step].0 - standard_dispatches, 3 * 16 - 3, "split");
+        if exact {
+            assert_eq!(dispatches - standard_dispatches, 2 * 16 - 3, "dispatches");
+            assert_eq!(standard_buffers - buffers, 2, "buffers");
+        } else {
+            assert_eq!(dispatches, split[step].0, "dispatches");
+        }
     }
+}
+
+/// Where one dispatch does not give the bits of the two, the fused step scales
+/// a copy of each gradient in its own dispatch and ends with the bits of the
+/// standard step.
+#[test]
+#[ignore = "needs a GPU"]
+fn two_dispatches_a_tensor_give_the_standard_bits() {
+    let dir = TempDir::new("fused-split");
+    write_tiny_llama(dir.path());
+    let train = |fused| {
+        let gpu = gpu();
+        gpu.engine.keep_two_adamw_dispatches();
+        let (model, named) = build(&gpu, dir.path(), Weights::All);
+        let adamw = optimizer(&gpu, Kind::AdamW, &named);
+        let (names, params): (Vec<String>, Vec<Tensor>) = named.into_iter().unzip();
+        let mut trainer = scaled_trainer(&gpu, model, adamw, fused).with_clip_grad_norm(CLIP);
+        let losses = (0..STEPS)
+            .map(|_| train_one(&gpu, &mut trainer, &params))
+            .collect();
+        finish(&gpu, names, &params, losses)
+    };
+    assert_close(&train(true), &train(false), 0.0, "two dispatches a tensor");
 }
 
 /// A trainer whose loss scale doubles after every step.

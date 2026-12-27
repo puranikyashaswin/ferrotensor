@@ -378,7 +378,7 @@ impl ComputeEngine {
                 decode_mode decode_metal multirow multirow_mode decode_nk decode_split
                 decode_split_half kv_half embedding_half linear_attn qwen4_step q4_lanes q8
                 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
-                lora_group immediates stub_read stub_rw_a stub_rw_b
+                lora_group immediates stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
     }
 
@@ -585,6 +585,9 @@ pub struct ComputeEngine {
     sgd: LazyKernel,
     adamw: LazyKernel,
     adamw_fused: LazyKernel,
+    /// Whether that kernel gives the bits of the two dispatches it replaces,
+    /// measured on the first call that asks.
+    fused_adamw_exact: OnceLock<bool>,
     mse_loss: LazyKernel,
     mse_loss_bw: LazyKernel,
     relu: LazyKernel,
@@ -811,6 +814,7 @@ impl ComputeEngine {
             sgd: LazyKernel::new("sgd_update"),
             adamw: LazyKernel::new("adamw_update"),
             adamw_fused: LazyKernel::new("adamw_fused_step"),
+            fused_adamw_exact: OnceLock::new(),
             mse_loss: LazyKernel::new("mse_loss"),
             mse_loss_bw: LazyKernel::new("mse_loss_backward"),
             relu: LazyKernel::new("relu"),
