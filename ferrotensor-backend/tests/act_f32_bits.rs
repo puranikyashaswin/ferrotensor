@@ -5,15 +5,17 @@
 //! kernels that take 16-bit activations, with the forms derived from them
 //! (f16, 4-bit and 8-bit weights). The bits each writes are hashed. The hashes in
 //! `data/act_f32_bits.txt` were captured before the shaders took a storage
-//! type, on the adapter named in the first line of that file. The bits of
-//! `exp`, `tanh` and the like differ by driver, so the hashes are compared on
-//! that adapter only; anywhere else the test still runs every kernel twice and
-//! checks that the two runs agree. The CI step that is meant to compare them sets
-//! `FERROTENSOR_REQUIRE_F32_BITS=1`, and there a run that compares nothing
-//! fails.
+//! type. The bits of `exp`, `tanh` and the like differ by driver and by CPU, so
+//! the file holds one table per adapter: a line naming it, then a line per
+//! case. A run compares the table of its own adapter. On an adapter without
+//! one the test still runs every kernel twice and checks that the two runs
+//! agree, warns that no bits were compared, and passes, or fails with
+//! `FERROTENSOR_REQUIRE_F32_BITS=1`.
 //!
-//! To capture again, when an f32 result is meant to change, run with
-//! `--nocapture` and copy the printed lines into the file.
+//! `FERROTENSOR_CAPTURE_F32_BITS=<path>` writes this adapter's table to `path`
+//! instead of comparing. The `capture-f32-bits` job of CI does so on the code
+//! before the change under test; to add an adapter, append its table to the
+//! file.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -28,6 +30,7 @@ use ferrotensor_backend::{
 
 const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/act_f32_bits.txt");
 const REQUIRE: &str = "FERROTENSOR_REQUIRE_F32_BITS";
+const CAPTURE_TO: &str = "FERROTENSOR_CAPTURE_F32_BITS";
 
 /// The cases this file runs: one per kernel, or per route through it.
 const CASES: usize = 80;
@@ -669,6 +672,27 @@ fn run_all(ctx: &WgpuContext, engine: &ComputeEngine) -> Vec<(&'static str, u64)
     run.hashes
 }
 
+/// The lines of the table in `tables` whose first line is `adapter`, up to the
+/// next table.
+fn table_for<'a>(tables: &'a str, adapter: &str) -> Option<Vec<&'a str>> {
+    let mut lines = tables.lines();
+    lines.find(|&line| line == adapter)?;
+    Some(
+        lines
+            .take_while(|line| !line.starts_with("adapter "))
+            .filter(|line| !line.is_empty())
+            .collect(),
+    )
+}
+
+#[test]
+fn a_table_ends_where_the_next_adapter_begins() {
+    let tables = "adapter a\nadd 1\nmul 2\n\nadapter b\nadd 3\n";
+    assert_eq!(table_for(tables, "adapter a"), Some(vec!["add 1", "mul 2"]));
+    assert_eq!(table_for(tables, "adapter b"), Some(vec!["add 3"]));
+    assert_eq!(table_for(tables, "adapter c"), None);
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn f32_output_bits_match_the_capture() {
@@ -685,31 +709,40 @@ fn f32_output_bits_match_the_capture() {
     assert_eq!(hashes, run_all(&ctx, &engine), "two runs disagree");
 
     let info = ctx.adapter.get_info();
+    // A software adapter's arithmetic follows the CPU it compiles for, which
+    // its name does not say.
     let adapter = format!(
-        "adapter {} | {} | {} | {:?}",
-        info.name, info.driver, info.driver_info, info.backend
+        "adapter {} | {} | {} | {:?} | {}",
+        info.name,
+        info.driver,
+        info.driver_info,
+        info.backend,
+        std::env::consts::ARCH
     );
     let now: Vec<String> = hashes
         .iter()
         .map(|(name, hash)| format!("{name} {hash:016x}"))
         .collect();
-    println!("{adapter}\n{}", now.join("\n"));
+    let table = format!("{adapter}\n{}\n", now.join("\n"));
+    // On a line of its own: the harness leaves the test's name unfinished.
+    println!("\n{table}");
+    if let Ok(path) = std::env::var(CAPTURE_TO) {
+        std::fs::write(&path, &table).unwrap();
+        println!("table written to {path}");
+        return;
+    }
 
-    let captured = std::fs::read_to_string(CAPTURE).unwrap_or_default();
-    let mut lines = captured.lines();
-    let Some(captured_adapter) = lines.next() else {
-        panic!("no capture at {CAPTURE}; copy the lines above into it");
-    };
-    if captured_adapter != adapter {
-        let why = format!("captured on `{captured_adapter}`, running on `{adapter}`");
+    let captured = std::fs::read_to_string(CAPTURE).unwrap();
+    let Some(before) = table_for(&captured, &adapter) else {
+        let why = format!("no table for `{adapter}` in {CAPTURE}");
         assert!(
             std::env::var(REQUIRE).as_deref() != Ok("1"),
             "{REQUIRE}=1 and no bits were compared: {why}"
         );
-        println!("{why}: bits not compared");
+        // A GitHub Actions warning, shown on the run; a plain line elsewhere.
+        println!("::warning title=f32 output bits not compared::{why}");
         return;
-    }
-    let before: Vec<&str> = lines.collect();
+    };
     assert_eq!(before.len(), now.len(), "cases in the capture");
     let changed: Vec<String> = before
         .iter()

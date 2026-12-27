@@ -1,4 +1,4 @@
-adapter llvmpipe (LLVM 20.1.2, 128 bits) | llvmpipe | Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2) | Vulkan
+adapter llvmpipe (LLVM 20.1.2, 128 bits) | llvmpipe | Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2) | Vulkan | aarch64
 add 67a149c0a07e2097
 mul 27aeeb2fc4979d12
 sub 3787f7bf85f5a171
