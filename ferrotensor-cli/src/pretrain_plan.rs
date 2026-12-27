@@ -169,7 +169,7 @@ pub(crate) struct PretrainPlan {
     pub(crate) batch_size: usize,
     pub(crate) grad_accum: usize,
     pub(crate) checkpoint_blocks: bool,
-    /// [`estimate_pretrain`] of it.
+    /// What [`estimate_pretrain_within`] gives for it.
     pub(crate) estimate_mib: u64,
     /// [`needed_budget_mib`] of it.
     pub(crate) needed_budget_mib: u64,
