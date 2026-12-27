@@ -360,6 +360,21 @@ pub struct PretrainArgs {
     /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Print GPU memory by category after the model loads and after each of
+    /// the first STEPS optimizer steps, and write OUT/memory_report.json.
+    #[arg(
+        long,
+        value_name = "STEPS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "3"
+    )]
+    memory_report: Option<usize>,
+    /// Count GPU work per optimizer step, and time each kernel on the GPU
+    /// when the adapter has timestamp queries; after the run, print the step
+    /// with the median wall time and write OUT/profile.json.
+    #[arg(long)]
+    profile: bool,
     #[command(flatten)]
     budget: BudgetArgs,
     /// Train although the weights, gradients and optimizer state of the model
@@ -1078,8 +1093,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         world_size: 1,
         rank: 0,
         sync_dir: None,
-        memory_report: None,
-        profile: false,
+        memory_report: args.memory_report,
+        profile: args.profile,
         json: args.json,
         // The builder shares the head only when `init/` holds none.
         shared_head: true,
@@ -2291,6 +2306,22 @@ mod tests {
             source: crate::plan::BudgetSource::User,
             reason: "set with --memory-mib".to_string(),
         }
+    }
+
+    #[test]
+    fn memory_report_and_profile_reach_the_train_run() {
+        let diagnostics = |extra: &[&str]| {
+            let flags = params_flags("100m", extra);
+            let settings = settings_for(&flags, &user_budget(24_000)).expect("fits");
+            let run = train_args(&parse(&flags), 512, &settings);
+            (run.memory_report, run.profile)
+        };
+        assert_eq!(diagnostics(&[]), (None, false));
+        assert_eq!(diagnostics(&["--memory-report"]), (Some(3), false));
+        assert_eq!(
+            diagnostics(&["--memory-report=2", "--profile"]),
+            (Some(2), true)
+        );
     }
 
     /// Flags for a `--params` model with a BPE vocabulary of 8,192 tokens.

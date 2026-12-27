@@ -640,7 +640,7 @@ without checkpointing.
 model loads and after each of the first 3 optimizer steps
 (`--memory-report=N` for N steps), and writes the same numbers in bytes to
 `OUT/memory_report.json`. Without the flag nothing is printed and training
-is unchanged.
+is unchanged. `pretrain` takes this flag and `--profile` too.
 
 ```bash
 cargo run -p ferrotensor-cli --release -- train \
