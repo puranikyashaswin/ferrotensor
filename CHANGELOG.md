@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `ferrotensor-backend`: `copy_tensor` and `copy_tensor_slice` no longer fail when a copy of an odd number of `f16` values that starts at a multiple of 4 bytes ends the destination.
-- `ferrotensor-backend`: `copy_tensor` of `f16` values no longer writes the unused half of an odd source over the destination value that follows. A copy that a GPU cannot make (a destination offset that is not a multiple of 4 bytes, or an odd number of values that stops before the end of the destination) panics with that reason.
+- `ferrotensor-backend`: `copy_tensor` of `f16` values no longer writes the unused half of an odd source over the destination value that follows. A copy that does not start and end on a 32-bit word of the destination (an offset that is 2 bytes past a multiple of 4, or an odd number of values that stops before its end) runs in a small compute kernel that keeps the values beside it.
 - `ferrotensor-backend`: reading back an `f16` tensor with an odd number of values no longer fails.
 
 ## [0.7.6] - 2026-12-26

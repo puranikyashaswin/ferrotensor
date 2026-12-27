@@ -100,7 +100,8 @@ fn shader_source() -> String {
     let family_src = family_source();
     let matmul_q4_src = q4_b_matmul(&matmul_wgsl());
     let matvec_q4_src = include_str!("../shaders/matvec_q4.wgsl");
-    format!("{act_src}\n{kernels_src}\n{family_src}\n{matmul_q4_src}\n{matvec_q4_src}")
+    let copy_src = include_str!("../shaders/copy_halves.wgsl");
+    format!("{act_src}\n{kernels_src}\n{family_src}\n{matmul_q4_src}\n{matvec_q4_src}\n{copy_src}")
 }
 
 /// matmul.wgsl with LF line ends.
@@ -400,7 +401,7 @@ impl ComputeEngine {
                 relu_bw softmax_bw dequant top_k argmax_rows affine_dequant conv1d conv1d_bw
                 ce_loss ce_loss_bw grad_norm silu_gate silu_gate_bw rms_residual grad_accum
                 grad_scale masked_ce sum_squares flash_attn_v2 flash_attn_decode
-                flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce;
+                flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce copy_halves;
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
@@ -652,6 +653,7 @@ pub struct ComputeEngine {
     flash_attn_v2_bw_dkdv: LazyKernel,
     flash_group_sum: LazyKernel,
     split_reduce: LazyKernel,
+    copy_halves: LazyKernel,
     /// Small-M matmul kernels, compiled the first time a tile and layout run.
     small_m: Mutex<HashMap<small_m::SmallMKey, Arc<Kernel>>>,
     /// The device's workgroup memory in bytes, which bounds the small-M tiles.
@@ -882,6 +884,7 @@ impl ComputeEngine {
             flash_attn_v2_bw_dkdv: LazyKernel::new("flash_bwd_dk_dv"),
             flash_group_sum: LazyKernel::new("flash_group_sum"),
             split_reduce: LazyKernel::new("matmul_split_reduce"),
+            copy_halves: LazyKernel::new("copy_halves"),
             small_m: Mutex::new(HashMap::new()),
             small_m_max_bytes: profile.max_workgroup_storage_bytes,
             small_m_max_threads: profile.max_workgroup_threads,
@@ -1096,12 +1099,13 @@ impl ComputeEngine {
 
     /// Copies all of `src` into `dst`, starting at byte offset `dst_offset`.
     ///
+    /// For f16, `dst_offset` is a multiple of 2. A buffer copy moves whole
+    /// 32-bit words, so a copy that does not start and end on a word of `dst`
+    /// (other than at its end) runs in a kernel instead.
+    ///
     /// # Panics
     ///
-    /// When one of `src` and `dst` is f16 and the other is not. A GPU copy
-    /// moves whole 32-bit words, so for f16 also when `dst_offset` is not a
-    /// multiple of 4, and when an odd number of values would end before the
-    /// last value of `dst`.
+    /// When one of `src` and `dst` is f16 and the other is not.
     pub fn copy_tensor(
         &self,
         ctx: &WgpuContext,
@@ -1116,25 +1120,51 @@ impl ComputeEngine {
             dst.dtype == crate::DType::FP16,
             "copy_tensor: src and dst must both be f16 or neither"
         );
-        let bytes = if src.dtype == crate::DType::FP16 {
-            // Two bytes a value. `size_in_bytes` of an uploaded tensor of an
-            // odd count includes the unused half of its last word, which
-            // would land on a value of `dst`.
-            let values: usize = src.shape.iter().product();
-            let bytes = 2 * values;
-            let room: usize = dst.shape.iter().product();
-            let ends_dst = dst_offset + bytes >= 2 * room;
-            let words = dst_offset.is_multiple_of(4) && (bytes.is_multiple_of(4) || ends_dst);
-            assert!(
-                values == 0 || words,
-                "copy_tensor: a GPU copy moves whole 32-bit words, so {values} f16 values \
-                 cannot be copied to byte offset {dst_offset} of a dst of {room} values"
-            );
-            bytes
+        if src.dtype != crate::DType::FP16 {
+            let bytes = src.size_in_bytes() as usize;
+            self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, bytes);
+            return;
+        }
+        // Two bytes a value. `size_in_bytes` of an uploaded tensor of an odd
+        // count includes the unused half of its last word, which would land on
+        // a value of `dst`.
+        let values: usize = src.shape.iter().product();
+        let room: usize = dst.shape.iter().product();
+        // Past the last value of `dst` there is only padding, which
+        // `copy_tensor_slice` may take along.
+        let ends_dst = dst_offset + 2 * values >= 2 * room;
+        let whole_words = dst_offset.is_multiple_of(4) && (values.is_multiple_of(2) || ends_dst);
+        // The kernel is only for a copy inside `dst`; wgpu rejects the copy
+        // that is not, and an offset that splits a value.
+        let inside = dst_offset.is_multiple_of(2) && dst_offset / 2 + values <= room;
+        if values > 0 && !whole_words && inside {
+            self.copy_halves(ctx, src, dst, dst_offset / 2, values);
         } else {
-            src.size_in_bytes() as usize
-        };
-        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, bytes);
+            self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, 2 * values);
+        }
+    }
+
+    /// Copies `count` f16 values from the start of `src` into `dst` from its
+    /// value `first` on (see `copy_halves.wgsl`).
+    fn copy_halves(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        dst: &UnifiedTensor,
+        first: usize,
+        count: usize,
+    ) {
+        let words = (first + count).div_ceil(2) - first / 2;
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[first as u32, count as u32, (first / 2) as u32, words as u32]),
+        );
+        self.run(
+            ctx,
+            &self.copy_halves,
+            &[(0, src.buffer()), (1, dst.buffer()), (2, &params)],
+            groups64(words),
+        );
     }
 
     /// Copies `bytes` from `src` starting at byte offset `src_offset` into

@@ -1641,24 +1641,31 @@ fn readbacks_never_return_padding() {
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn copy_tensor_of_f16_writes_only_the_copied_values() {
     let _lock = gpu_lock::lock();
-    // The values of src, whether it is sized to them alone, the values of dst,
-    // the byte offset, and whether a GPU can make the copy.
+    // The values of src, whether it is sized to them alone, the values of dst
+    // and the byte offset, offsets and counts that split a 32-bit word of dst
+    // among them.
     let cases = [
-        (3, false, 8, 0, false),
-        (3, true, 8, 0, false),
-        (3, false, 7, 8, true),
-        (3, true, 7, 8, true),
-        (3, false, 3, 0, true),
-        (2, false, 8, 4, true),
-        (2, false, 8, 6, false),
-        (3, false, 8, 10, false),
+        (3, false, 8, 0),
+        (3, true, 8, 0),
+        (3, false, 7, 8),
+        (3, true, 7, 8),
+        (3, false, 3, 0),
+        (2, false, 8, 4),
+        (2, false, 8, 6),
+        (3, false, 8, 10),
+        (1, false, 8, 2),
+        (4, false, 8, 2),
+        (5, false, 9, 6),
+        (301, false, 512, 2),
+        // More words than one row of the widest workgroup grid holds.
+        (65535 * 128 + 3, false, 65535 * 128 + 6, 2),
     ];
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
     let mut wrong = Vec::new();
-    for case @ (n, bare, room, at, fits) in cases {
-        // A device each, since a copy that wgpu rejects ends in a panic.
-        let ctx = pollster::block_on(WgpuContext::new());
-        let engine = ComputeEngine::new(&ctx);
-        let values: Vec<f32> = (0..n).map(|i| 100.0 + i as f32).collect();
+    for case @ (n, bare, room, at) in cases {
+        // Small whole numbers, which f16 holds exactly.
+        let values: Vec<f32> = (0..n).map(|i| (100 + i % 1000) as f32).collect();
         let src = if bare {
             UnifiedTensor::empty_with_dtype(&ctx, &[n], DType::FP16)
         } else {
@@ -1670,25 +1677,17 @@ fn copy_tensor_of_f16_writes_only_the_copied_values() {
             let data = bytemuck::cast_slice(&halves);
             fill_with_poison(&ctx, &src, data, &0x7c00u16.to_le_bytes());
         }
-        let old: Vec<f32> = (1..=room).map(|i| i as f32).collect();
+        let old: Vec<f32> = (0..room).map(|i| (1 + i % 1000) as f32).collect();
         let dst = UnifiedTensor::from_f32_as_f16(&ctx, &old, &[room]);
-        let said = refusal_of(|| engine.copy_tensor(&ctx, &src, &dst, at));
-        // The readback submits the recorded copy.
-        let mut got = Vec::new();
-        let rejected = refusal_of(|| {
-            got = pollster::block_on(dst.to_vec_widened(&ctx)).unwrap();
-        });
+        engine.copy_tensor(&ctx, &src, &dst, at);
+        let got = pollster::block_on(dst.to_vec_widened(&ctx)).unwrap();
         let mut want = old;
-        if fits {
-            want[at / 2..at / 2 + n].copy_from_slice(&values);
-        }
-        let answered = match &said {
-            None => fits,
-            Some(why) => !fits && why.contains("32-bit word"),
-        };
-        if !answered || got != want {
-            let rejected = rejected.map_or(String::new(), |why| format!(", wgpu: {why}"));
-            wrong.push(format!("{case:?}: refused {said:?}, dst {got:?}{rejected}"));
+        want[at / 2..at / 2 + n].copy_from_slice(&values);
+        if let Some(i) = (0..room).find(|&i| got[i] != want[i]) {
+            wrong.push(format!(
+                "{case:?}: dst[{i}] is {} and not {}",
+                got[i], want[i]
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
