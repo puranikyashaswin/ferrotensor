@@ -14,7 +14,7 @@
 mod gpu_lock;
 
 use ferrotensor_backend::{
-    q8, ComputeEngine, Epilogue, Q8Noise, Q8Order, Q8Train, UnifiedTensor, WgpuContext,
+    q8, AdamParams, ComputeEngine, Epilogue, Q8Noise, Q8Order, Q8Train, UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -774,6 +774,198 @@ fn zero_tiny_huge_and_non_finite_weights() {
         .collect();
     let marked: Vec<usize> = (0..2 * n).filter(|&b| scales[b] == 0x7e00).collect();
     assert_eq!(marked, [2, 5], "{scales:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn fused_adamw_matches_f64_and_draws_the_updated_master() {
+    let (_lock, g) = gpu();
+    if g.ctx.device.limits().max_storage_buffers_per_shader_stage < 5 {
+        return;
+    }
+    let (k, n) = (65, 35);
+    let w = graded_weight(k, n, 81);
+    let grad = values(k * n, 82);
+    let m = values(k * n, 83);
+    let v: Vec<_> = values(k * n, 84)
+        .into_iter()
+        .map(|x| x.abs() + 0.01)
+        .collect();
+    let p = AdamParams {
+        lr: 0.03,
+        beta1: 0.9,
+        beta2: 0.95,
+        eps: 1e-6,
+        weight_decay: 0.07,
+        t: 41.0,
+        _pad: [0.0; 2],
+    };
+    let factor = 0.125;
+    let (b1, b2) = (f64::from(p.beta1), f64::from(p.beta2));
+    for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+        let upload = |data: &[f32]| master(g, data, k, n, order);
+        let [wg, dg, mg, vg] = [upload(&w), upload(&grad), upload(&m), upload(&v)];
+        let copy = quantized(g, &w, k, n, NOISE);
+        assert!(g.q8.try_adamw(
+            &g.ctx,
+            &g.engine,
+            [&wg, &dg, &mg, &vg, &copy],
+            order,
+            NOISE,
+            (&p, factor)
+        ));
+        let logical = |tensor| {
+            let data = read(g, tensor);
+            match order {
+                Q8Order::InputsFirst => data,
+                Q8Order::OutputsFirst => transpose(&data, n, k),
+            }
+        };
+        let (updated, first, second) = (logical(&wg), logical(&mg), logical(&vg));
+        for i in 0..k * n {
+            let d = f64::from(grad[i]) * f64::from(factor);
+            let a = b1 * f64::from(m[i]) + (1.0 - b1) * d;
+            let b = b2 * f64::from(v[i]) + (1.0 - b2) * d * d;
+            let update =
+                (a / (1.0 - b1.powi(41))) / ((b / (1.0 - b2.powi(41))).sqrt() + f64::from(p.eps));
+            let old = f64::from(w[i]);
+            let next = old - f64::from(p.lr) * (update + f64::from(p.weight_decay) * old);
+            for (got, want) in [(updated[i], next), (first[i], a), (second[i], b)] {
+                assert!(
+                    (f64::from(got) - want).abs() <= 2e-6 * (1.0 + want.abs()),
+                    "{order:?} {i}: {got} vs {want}"
+                );
+            }
+        }
+        assert_eq!(logical(&dg), grad);
+        // Check discrete codes against the actual f32 master, so a one-ulp
+        // difference from the f64 AdamW oracle cannot move a draw across a tie.
+        assert_eq!(read_words(g, &copy), host_words(&updated, k, n, NOISE));
+    }
+}
+
+/// Independent pack oracle: dequantize each row in f64. The fixtures have
+/// power-of-two scales in either orientation, with no halfway values.
+/// Integers times a power of two that changes from block to block, with a
+/// 127 in every block, so both the int8 and the f16 copy hold them exactly.
+/// The first block is all zero.
+fn grid_fixture(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+    let mut data = values(rows * cols, seed);
+    for (i, x) in data.iter_mut().enumerate() {
+        let (r, c) = (i / cols, i % cols);
+        let scale = f32::from(1u8 << ((r / 32 + 2 * (c / 32)) % 4)) / 128.0;
+        *x = if r < 32 && c < 32 {
+            0.0
+        } else if r.is_multiple_of(32) || c.is_multiple_of(32) {
+            127.0_f32.copysign(*x) * scale
+        } else {
+            (*x * 120.0).floor() * scale
+        };
+    }
+    data
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn unscaled_training_products_match_f64() {
+    let (_lock, g) = gpu();
+    let [m, k, n] = [129, 131, 133];
+    let w = graded_weight(k, n, 71);
+    let copy = quantized(g, &w, k, n, NOISE);
+    let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
+    let a = values(m * k, 72);
+    let dy = values(m * n, 73);
+    let x = tensor(g, &a, m, k);
+    let grad = tensor(g, &dy, m, n);
+    let at = transpose64(&wide(&a), m, k);
+    let gt = transpose64(&wide(&dy), m, n);
+    for ep in [
+        Epilogue::STORE,
+        Epilogue {
+            alpha: -1.5,
+            beta: 0.25,
+        },
+    ] {
+        let fill = |len| {
+            if ep.beta == 0.0 {
+                vec![f32::NAN; len]
+            } else {
+                values(len, 74)
+            }
+        };
+        let old = fill(m * n);
+        let out = tensor(g, &old, m, n);
+        g.q8.train_product(&g.ctx, &g.engine, [&x, &copy, &out], false, false, ep)
+            .unwrap();
+        let want = product(&wide(&a), &wq, [m, k, n], ep, &old);
+        assert_close(&read(g, &out), &want, k, "training forward");
+        for order in [Q8Order::InputsFirst, Q8Order::OutputsFirst] {
+            let (l, r, rows, cols) = match order {
+                Q8Order::InputsFirst => (&at, &gt, k, n),
+                Q8Order::OutputsFirst => (&gt, &at, n, k),
+            };
+            let old = fill(rows * cols);
+            let out = tensor(g, &old, rows, cols);
+            g.q8.train_weight_grad(&g.ctx, &g.engine, [&x, &grad, &out], order, false, ep)
+                .unwrap();
+            let want = product(l, &transpose64(r, cols, m), [rows, m, cols], ep, &old);
+            assert_close(&read(g, &out), &want, m, "training weight gradient");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --include-ignored --test-threads=1"]
+fn scaled_training_products_match_f64_on_the_common_grid() {
+    let (_lock, g) = gpu();
+    // Exact in both staging formats, including the ends of the blocks.
+    let [m, k, n] = [128, 160, 192];
+    let a = grid_fixture(m, k, 101);
+    let dy = grid_fixture(m, n, 102);
+    let x = tensor(g, &a, m, k);
+    let grad = tensor(g, &dy, m, n);
+    let ep = Epilogue {
+        alpha: 0.5,
+        beta: -0.25,
+    };
+    // At 2^-12 every f16 scale is subnormal: a path that flushes it reads a
+    // block of zeros, which `STORE` keeps from hiding under `beta * old`.
+    for (shrink, ep) in [(1.0, ep), (1.0 / 4096.0, Epilogue::STORE)] {
+        let w: Vec<f32> = grid_fixture(k, n, 103).iter().map(|v| v * shrink).collect();
+        let copy = quantized(g, &w, k, n, NOISE);
+        let wq = host_decode(&host_words(&w, k, n, NOISE), k, n);
+        assert_eq!(wq, wide(&w), "the copy holds the grid exactly");
+        for (lhs, data, rhs, trans, inner, cols) in [
+            (&x, wide(&a), wq.clone(), false, k, n),
+            (&grad, wide(&dy), transpose64(&wq, k, n), true, n, k),
+        ] {
+            let old = values(m * cols, 104);
+            let out = tensor(g, &old, m, cols);
+            g.q8.train_product(&g.ctx, &g.engine, [lhs, &copy, &out], trans, true, ep)
+                .unwrap();
+            let want = product(&data, &rhs, [m, inner, cols], ep, &old);
+            assert_close(&read(g, &out), &want, inner, "scaled product");
+        }
+    }
+    let old = values(k * n, 105);
+    let dw = tensor(g, &old, k, n);
+    g.q8.train_weight_grad(
+        &g.ctx,
+        &g.engine,
+        [&x, &grad, &dw],
+        Q8Order::InputsFirst,
+        true,
+        ep,
+    )
+    .unwrap();
+    let want = product(
+        &transpose64(&wide(&a), m, k),
+        &wide(&dy),
+        [k, m, n],
+        ep,
+        &old,
+    );
+    assert_close(&read(g, &dw), &want, m, "scaled weight gradient");
 }
 
 #[test]

@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use ferrotensor_autograd::{Int8Weights, Tensor};
+use ferrotensor_autograd::{AdamW, Int8Weights, Optimizer, Tensor};
 use ferrotensor_backend::{ComputeEngine, Q8Train, UnifiedTensor, WgpuContext};
 
 /// Rows of the input, its width, the two hidden widths, the rows of the table
@@ -357,4 +357,72 @@ fn other_weights_and_products_outside_the_scope_read_f32() {
     }
     assert_eq!(product(&net.w1, &net.x), first, "the scope is gone");
     assert_eq!(int8.report().tensors, 1);
+}
+
+/// A fused AdamW step writes the next step's copy from the updated master in
+/// the same dispatch, and the next step reads it without drawing again. A
+/// master written after a step is drawn again once the copies are
+/// invalidated.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_fused_step_prepares_the_copy_the_next_step_reads() {
+    let (ctx, engine) = gpu();
+    let net = Net::new();
+    let trained = [net.w1.clone(), net.w2.clone(), net.e.clone()];
+    let seed = UnifiedTensor::new(ctx, &values(M * F, 9), &[M, F]);
+    let run = Int8Weights::new(ctx, engine, 11).expect("kernels");
+    let mut adam = AdamW::new(Arc::new(ComputeEngine::new(ctx)), 0.05);
+    let read = |int8: &Int8Weights| -> Vec<f32> {
+        trained.iter().flat_map(|w| dequantized(int8, w)).collect()
+    };
+    let drawn_fresh = |step: u64| -> Vec<f32> {
+        let fresh = Int8Weights::new(ctx, engine, 11).expect("kernels");
+        let _scope = fresh
+            .enter_training(ctx, engine, &net.weights(), step, false)
+            .expect("enter");
+        let _ = net.forward();
+        read(&fresh)
+    };
+    let mut step_of = |step: u64| {
+        for w in &trained {
+            w.zero_grad();
+        }
+        let _scope = run
+            .enter_training(ctx, engine, &net.weights(), step, false)
+            .expect("enter");
+        let y = net.forward();
+        y.accumulate_grad(engine, &seed);
+        y.backward(engine);
+        adam.try_step_int8(&trained, &run, 1.0, engine)
+            .expect("step");
+    };
+
+    step_of(0);
+    {
+        let _scope = run
+            .enter_training(ctx, engine, &net.weights(), 1, false)
+            .expect("enter");
+        assert_eq!(
+            read(&run),
+            drawn_fresh(1),
+            "step 1 reads the updated masters"
+        );
+    }
+
+    step_of(1);
+    let halved: Vec<u8> = host(&net.w1.data)
+        .iter()
+        .flat_map(|v| (v * 0.5).to_le_bytes())
+        .collect();
+    net.w1.data.write_data(ctx, &halved);
+    run.invalidate_copies();
+    let _scope = run
+        .enter_training(ctx, engine, &net.weights(), 2, false)
+        .expect("enter");
+    assert_eq!(
+        read(&run),
+        drawn_fresh(2),
+        "a written master is drawn again"
+    );
+    assert_eq!(run.take_error(), None);
 }
