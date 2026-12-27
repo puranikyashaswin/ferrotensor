@@ -29,7 +29,7 @@ thiserror = "2.0"
 rand = "0.8"
 
 [dev-dependencies]
-naga = { version = "=30.0.2", features = ["wgsl-in"] }
+naga = { version = "=30.0.2", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
 
 [lints]
 workspace = true

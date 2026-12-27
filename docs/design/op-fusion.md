@@ -1,9 +1,11 @@
 # Design: fusing chains of element-wise ops (issue #19)
 
-Status: step 1 and the skipping of dead intermediates implemented, off by
-default (`FERROTENSOR_FUSION=1` turns it on).
-The remaining steps are measured against the `tensor-api` benchmark and its
-checksums.
+Status: implemented and on by default. `FERROTENSOR_FUSION=0` (or `false`,
+`off`, `no`, in any case), read when a GPU device is made, turns it off. A value
+that is neither one of these nor `1`, `true`, `on`, `yes` or empty is reported
+once on stderr and ignored. This is the `ferrotensor` tensor API; the
+`ferrotensor-graph` training path has its own fused block kernels and does not
+go through it.
 
 ## Problem
 
@@ -14,13 +16,15 @@ per-dispatch GPU time (about 9-13 µs each on an Apple M2) and the host work
 to build one bind group per op. For small tensors the arithmetic is
 negligible: the cost is the number of dispatches.
 
-## How element-wise ops run today
+## How element-wise ops run
 
 - `Tensor::unary_raw` and `Tensor::binary_raw` (`ferrotensor/src/tensor/raw.rs`)
-  allocate an output buffer and call `GpuContext::dispatch("unary" | "binary", …)`.
-- `GpuContext` (`ferrotensor/src/device.rs`) appends the dispatch to a pending
-  list; `ComputeEngine::encode` records all pending dispatches into one compute
-  pass at each sync point (`to_vec`, `item`, `synchronize`, or every
+  allocate an output buffer. With fusion on they call
+  `GpuContext::elementwise` (a binary op only when both sides have the same
+  shape); otherwise `GpuContext::dispatch("unary" | "binary", …)`.
+- `GpuContext` (`ferrotensor/src/device.rs`) appends each dispatch to a
+  pending list; `ComputeEngine::encode` records all pending dispatches into one
+  compute pass at each sync point (`to_vec`, `item`, `synchronize`, or every
   `MAX_PENDING_OPS`).
 - The `unary` kernel switches on an op code with two scalars `a`, `b`; the
   `binary` kernel handles broadcasting through a stride table.
@@ -46,35 +50,40 @@ negligible: the cost is the number of dispatches.
 4. **No change to the public API** and no lazy evaluation visible to users:
    ops still return ordinary tensors.
 
-## Proposal: peephole fusion in the dispatch queue
+## Peephole fusion in the dispatch queue
 
-Fuse at the point where dispatches are queued, not in the tensor graph.
+Ops are fused where dispatches are queued, not in the tensor graph.
 
-1. `unary_raw`, and `binary_raw` when neither side broadcasts, call a new
-   `GpuContext::elementwise(step)` instead of `dispatch`. A step is
-   `{ op_kind: unary | binary, op, a, b, inputs: [buffer; 1 or 2], output: buffer, n }`.
-2. `GpuContext` keeps an open fusion group: a list of steps over the same
-   element count `n`. A new step joins the open group when it has the same
-   `n` and the group stays within the binding budget; otherwise the group is
-   closed into one dispatch of a new `fused` kernel and a new group starts.
-   Any non-element-wise dispatch, sync point or copy closes the group first,
-   so ordering with other kernels is unchanged.
-3. The `fused` kernel interprets a small program from a storage buffer: for
-   each element, it runs the steps in order on registers, reading inputs from
-   bound buffers and writing every step's output to its own bound buffer
-   (constraint 1). One dispatch replaces up to `G` dispatches.
-4. Group size `G` comes from the device's binding limit:
-   `G = min(16, limit - external_inputs - 1)`, so it adapts to the adapter.
+1. A step is `{ kind: unary | binary, op, a, b, inputs, output, n }`.
+2. `GpuContext` keeps an open fusion group: a program over the same element
+   count `n`. A new step joins it when it has the same `n` and the group stays
+   within seven buffer slots and seven registers; otherwise the group is closed
+   and a new group starts. Any other dispatch, sync point, copy or host write
+   closes the group first, so the order against other kernels is unchanged. A
+   group is also closed every `MAX_PENDING_OPS` ops. A closed group is one
+   dispatch, or one per step for a chain that gets no kernel (see below). A
+   step that fast math could write a constant for is never one value in a group
+   (see "A kernel per chain shape").
+3. The `fused` kernel interprets the program from a storage buffer: for each
+   element it runs the instructions in order on registers. No shader is
+   generated for it, so one pipeline serves every chain.
+4. A chain over 65,536 elements or more, or one that runs a second time, gets a
+   kernel of its shape (see "A kernel per chain shape").
+5. Both bind the seven slots and the program: eight storage buffers, wgpu's
+   default limit, and a uniform. On a device that allows fewer, fusion stays
+   off and every op is dispatched on its own.
+6. A group of one op has nothing to share, so it is dispatched to `unary` or
+   `binary` as with fusion off.
 
-What this saves: `G - 1` dispatches and bind groups per group, and the
-reads of intermediates (each value stays in a register for the next step).
-What it does not save: the writes of intermediates, which constraint 1
-requires while they are referenced.
+This saves the dispatches and bind groups of all but one op of a group, and
+the reads of intermediates (each value stays in a register for the next step).
+It does not save the writes of intermediates, which constraint 1 requires
+while they are referenced.
 
 ### Skipping dead intermediates
 
-Implemented after step 1 (#218). An intermediate that no tensor holds any
-more, as in code without autograd, is neither written nor bound:
+An intermediate that no tensor holds any more, as in code without autograd,
+is neither written nor bound:
 
 - The `fused` kernel keeps each element's values in seven registers. An
   instruction loads a group input into a register or applies a step to
@@ -88,50 +97,101 @@ more, as in code without autograd, is neither written nor bound:
 - Slots go to the inputs, which keep theirs after their tensors are dropped
   because an earlier instruction loads them, and to the results a tensor
   still holds. A dead result takes no slot, so the `tensor-api` 100-op chain
-  is one group that loads `x` and stores only its result. Step 1 ran it as
-  20 dispatches that wrote all 100 results.
+  is one group that loads `x` and stores only its result.
 - A group whose results are all dropped records no dispatch.
+
+### A kernel per chain shape
+
+Interpreting costs work for every element and instruction. On a software GPU
+(llvmpipe) the `fused` kernel ran chains of 2 to 6 ops on a million elements
+or more 1.3 to 2.4 times as long as one dispatch per op. There the `switch` on
+an op code read at run time is the larger part of every element-wise kernel.
+
+A chain kernel (`ferrotensor/src/backend/chain.rs`) is the program written out
+as straight-line WGSL over the same bindings, calling the same `unary_apply`
+and `binary_apply` with literal op codes, so that the compiler keeps only the
+cases in use. The scalars stay in the program buffer: chains that differ only
+in their scalars share a kernel.
+
+Fast math could write a constant for `x - x`, `x / x`, `x == x`, `x >= x` or
+`x <= x` although `x` is infinite or NaN: written into a chain kernel, such a
+step is `op(v, v)`, and llvmpipe's compiler gave 0 for `x - x` over
+infinities, where one dispatch per op gives NaN. So such a step on one tensor
+takes no group: it is the plain dispatch of its op, and the ops around it
+still fuse. In `x.relu() - x.relu()` two steps compute the same thing, so the
+subtraction starts a new group, which reads the two results from their
+buffers. The other ops on one value fuse: `x + x` and `x * x` have no constant
+to fold to, `max` and `min` give `x`, and `x > x` and `x < x` are false for
+every `x`.
+
+A compile costs more than a small chain saves once. So a chain over fewer than
+65,536 elements runs on `fused` the first time and is compiled when its shape
+comes back.
+
+A chain that cannot get a kernel runs one dispatch per op, because `fused` can
+take longer than the dispatches it saves. That is one whose kernel does not
+compile, and a new shape once the device keeps 256 kernels.
 
 ## Bit-exactness
 
-WGSL has no way to forbid FMA contraction. Two options, to be decided by
-measurement on Metal and Vulkan:
+WGSL has no way to forbid FMA contraction. Values pass from step to step in
+registers, but the steps are picked at run time by op codes read from a
+storage buffer, so a compiler cannot contract two steps into one FMA. Each
+step calls the same `unary_apply` / `binary_apply` as the `unary` and `binary`
+kernels. A compiler could still treat one of those formulas (`gelu`, say)
+differently in the two kernels; the tests assert fused and unfused bits for
+every op, so such a backend fails them.
 
-- **A.** Write each step's result to its output buffer and read it back as
-  the next step's input inside the shader (the same invocation reads its own
-  write, so no barrier is needed). The intent is to force rounding to f32 at
-  each step, at the cost of the saved reads. A compiler may still forward the
-  value through a register, so this must be verified per backend by the
-  checksums, not assumed.
-- **B.** Keep values in registers and accept that a fused chain may differ
-  from the unfused one in the last bit. Then fusion is opt-in
-  (`FERROTENSOR_FUSION=1`) until a tolerance-based test suite replaces the
-  exact checksums for these ops.
-
-Default plan: implement A first. If its speed-up is close to B's, keep A
-and fusion on by default; otherwise ship B as opt-in.
-
-Since dead intermediates are skipped, values pass from step to step in
-registers, as in B. The steps are still picked at run time by op codes read
-from a storage buffer, so a compiler cannot contract two steps into one FMA,
-and the tests and checksums still find fused results bit-identical to
-unfused ones.
+A chain kernel does have the steps as straight-line code. Each result there
+has a uniform that is always 0 added to its bits, as an integer: the bits do
+not change, and a compiler that cannot know the uniform's value has to keep
+each step's rounded result. An XOR with the uniform is not enough, because a
+negation is itself an XOR of the sign bit: in `a * b`, negate, add `c` the two
+XORs around the negation cancel, and LLVM 18 compiles the chain to one fused
+multiply-subtract. A test reads the SPIR-V, MSL and HLSL of a chain kernel for
+the guard after every step, and others assert the bits of chain kernels against
+unfused ones. They pass on software Vulkan (llvmpipe) and on an NVIDIA L4.
 
 ## Plan as steps
 
-| # | Step | Expected result | If yes | If no |
-|---|---|---|---|---|
-| 1 | Add the `fused` kernel and `GpuContext::elementwise`, behind `FERROTENSOR_FUSION` (off) | All tests pass with fusion on and off, on Metal and on lavapipe Vulkan in CI | → 2 | Fix; nothing is on by default |
-| 2 | Measure `tensor-api` with fusion on (A) | The 100-op `[64]` chain drops several-fold, checksums unchanged | → 3 | If checksums change, try B; if no speed-up, stop and record why |
-| 3 | Measure the MLP step and `char_transformer` | No slowdown; small speed-up where element-wise chains are long | → 4 | Restrict fusion to unary-only chains or shorter groups |
-| 4 | Run the hardware report on an NVIDIA GPU through Vulkan | Same correctness and a speed-up there too | → 5 | Per-backend group size, or off on that backend |
-| 5 | Turn fusion on by default; dead-intermediate skipping as a follow-up | 100-op chain closer to the CPU time | Done | Keep opt-in, document the gap |
+| # | Step | Outcome |
+|---|---|---|
+| 1 | The `fused` kernel and `GpuContext::elementwise`, behind `FERROTENSOR_FUSION` | Done. The GPU tests of the tensor API passed with fusion on and off on lavapipe Vulkan, Metal and DX12 (WARP) in CI |
+| 2 | Measure `tensor-api` with fusion on | Done on an A10G and a T4 (Vulkan): the 100-op `[64]` chain went from 0.676 to 0.322 ms and from 0.668 to 0.305 ms, with the same checksums (`benchmarks/RESULTS.md`) |
+| 3 | Measure the MLP step and `char_transformer` | The MLP step went from 0.855 to 0.673 ms (A10G) and from 0.929 to 0.752 ms (T4). `char_transformer` is not timed |
+| 4 | Hardware report on an NVIDIA GPU through Vulkan | Done in the same runs: 229 GPU tests passed with fusion on and off |
+| 5 | Turn fusion on by default | Done |
+| 6 | A kernel per chain shape | Done. Timed on llvmpipe and on an NVIDIA L4 |
+
+The runs in steps 2 to 4 are from before the chain kernels. Not in
+`benchmarks/RESULTS.md` yet: Metal and DX12 on real hardware,
+`char_transformer`, and chain kernels on a real GPU. The `fusion-chain`
+benchmark measures chains of 2, 4 and 6 ops with fusion off and on:
+
+```sh
+cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
+```
 
 ## Tests
 
-- Every existing GPU test runs with fusion on and off (CI matrix over
-  `FERROTENSOR_FUSION`), including the lavapipe job.
-- New tests: groups that hit the binding limit, groups interrupted by a
-  sync, a matmul or a broadcasting binary, chains whose intermediates are
-  dropped, and autograd through a fused chain (gradients equal unfused).
-- The `tensor-api` checksums must match fusion off for option A.
+- `ferrotensor/src/tensor/fusion_tests.rs`: every unary and binary op at every
+  position of chains of 2 to 6, fused bits against unfused and against plain
+  Rust `f32` arithmetic; every op through a chain kernel; a multiply and an add
+  that must round one at a time; special values; sizes from one element to more
+  than one row of workgroups, and empty shapes; broadcasts, views, in-place
+  writes, reads and drops inside a chain; random chains; gradients against the
+  unfused path and against finite differences; `no_grad`; several threads. The
+  special values and the random chains also run large enough for chain
+  kernels. Steps fast math could fold are checked to stay out of a group or
+  to start a new one, and the other chains that read a value twice to get
+  kernels with the bits of the unfused path.
+- `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
+  that fill the binding budget, dead intermediates and pool reuse.
+- `ferrotensor/src/device.rs`: the switch and its warning, when a chain is
+  compiled, one compile for 1,000 runs of it, a chain kernel that does not
+  compile, the cap on chain shapes, and a GPU with too few storage buffers.
+- `ferrotensor/src/backend/compute.rs`: every kernel entry point, and a chain
+  kernel of every op, translates to SPIR-V, MSL and HLSL, and the guard of a
+  chain kernel is checked in all three.
+- The existing GPU tests run with the default, fusion on. Run them with
+  `FERROTENSOR_FUSION=0` as well to cover the `unary` and `binary` kernels.
