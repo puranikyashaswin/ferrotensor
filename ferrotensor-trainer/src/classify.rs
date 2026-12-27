@@ -241,7 +241,9 @@ impl ClassifierTrainer {
             &[1.0 / self.grad_accum as f32],
             &[1],
         ));
-        loss.tensor.backward(&self.engine);
+        drop(logits);
+        let weights = [self.model.params(), self.head.params()].concat();
+        crate::backward_pass(&loss.tensor, &weights, &self.engine)?;
 
         self.batches_in_window += 1;
         let update = (self.batches_in_window >= self.grad_accum).then(|| self.finish_window());
