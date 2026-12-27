@@ -9,9 +9,15 @@
 //
 // Generated in front of this file (engine/sram_loop.rs): H (row width, a
 // multiple of 4), H4 = H / 4, R (rows per workgroup), WG (lanes), RESIDUAL,
-// and the activation `loop_act` with its backward `loop_back`. Lines from a
-// `//#gated`, `//#plain` or `//#slots` marker to `//#end` are kept only for
-// the matching kernel.
+// SAVED (the steps a training forward saves), KINDS (what it saves of each: h,
+// a and, gated, g), and the activation `loop_act` with its backward
+// `loop_back`. Lines from a `//#gated`, `//#plain`, `//#slots`, `//#saved`,
+// `//#unsaved`, `//#once`, `//#stepwise`, `//#spread` or `//#perrow` marker to
+// its `//#end` are kept only for the matching kernel; the blocks nest.
+//
+// The saved steps are one buffer of SAVED x KINDS places, each a state-sized
+// block of every row of the call: h, a and g of step k are the places
+// k * KINDS, k * KINDS + 1 and k * KINDS + 2.
 
 @group(0) @binding(1) var<storage, read> sl_h: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> sl_s: array<vec4<f32>>;
