@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The memory check and `plan --task pretrain` count a tied table once. At vocabulary 8192 `--params 1b --precision f16-mixed` is now estimated to need 23,375 MiB, so on a 23,028 MiB budget it is refused; with `--no-tie-embeddings` it needs 22,868 MiB as before. The refusal of a new tied `--params` run that fits with `--no-tie-embeddings` says so.
 - A checkpoint of a tied full training run holds no `lm_head.weight`. `train --resume`, `--lora` and the other commands that read it apply the table to the head.
 
+### Fixed
+- `--resume` of `train`, `finetune` and `pretrain` goes on with the data the run had not read. After a skipped optimizer step (a gradient that is not finite) a resume read the window of that step again, and a resume from a point inside a micro batch could pass over rows the run had not read. The state file of a checkpoint now also counts the windows read (`data_windows`).
+
 ## [0.7.6] - 2026-12-26
 
 ### Added

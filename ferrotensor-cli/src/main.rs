@@ -21,6 +21,7 @@
 mod chat;
 mod chat_tui;
 mod classify;
+mod data_cursor;
 mod dpo;
 mod export_gguf;
 mod finetune;
@@ -3225,6 +3226,9 @@ async fn train_with_flag(
 
     // Resume: adapter or trained base weights, optimizer moments, step counter.
     let mut start_step = 0usize;
+    // The windows of data the resumed run had read: the steps it took and the
+    // ones it skipped.
+    let mut data_start = 0u64;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
     if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
@@ -3300,6 +3304,15 @@ async fn train_with_flag(
             }
             resumed_keep = ckpt.keep_best;
             start_step = ckpt.training_state.step;
+            data_start = data_cursor::load(&resume_state)?.unwrap_or_else(|| {
+                // A state file without the windows read: the steps taken and
+                // the skips the loss scaler counted.
+                let skipped = ckpt
+                    .grad_scaler_state
+                    .as_ref()
+                    .map_or(0, |s| s.skipped_steps);
+                start_step as u64 + skipped
+            });
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
         } else if trainer.model.layers.iter().any(|l| {
@@ -3446,6 +3459,10 @@ async fn train_with_flag(
             keep_best: keep,
         }
         .save(state_path_for(adapter))?;
+        data_cursor::save(
+            &state_path_for(adapter),
+            data_start + trainer.stall_guard.windows(),
+        )?;
         Ok(())
     };
 
@@ -3467,8 +3484,10 @@ async fn train_with_flag(
         loader = loader.with_length_buckets();
     }
     let mut step = start_step;
-    let skip_micro = start_step * micro_per_step;
-    let mut micro_seen = 0usize;
+    // Rows the resumed run had read and this one passes over.
+    let mut rows_to_pass = usize::try_from(data_start)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(micro_per_step);
     // Steps of the packed order begun so far, those a resume passes included.
     let mut packed_steps = 0usize;
     let (mut win_loss, mut win_tok, mut win_seq) = (0.0f64, 0usize, 0usize);
@@ -3543,7 +3562,7 @@ async fn train_with_flag(
         } else {
             Box::new((&mut loader).map(|b| (None, dpo::Micro::Text(Box::new(b)))))
         };
-        for (step_examples, micro) in micro_batches {
+        for (step_examples, mut micro) in micro_batches {
             any = true;
             if packing.is_some() {
                 // A resume passes over whole packed steps.
@@ -3557,15 +3576,12 @@ async fn train_with_flag(
                     trainer.grad_accum_steps = examples;
                 }
             } else {
-                let size = match &micro {
-                    dpo::Micro::Text(batch) => batch.batch_size,
-                    dpo::Micro::Pairs(chunk) => chunk.len(),
-                };
-                if micro_seen < skip_micro {
-                    micro_seen += size;
+                // A resume passes over the rows the run had read, which can
+                // end inside a micro batch.
+                let Some(rest) = data_cursor::pass(micro, &mut rows_to_pass) else {
                     continue;
-                }
-                micro_seen += size;
+                };
+                micro = rest;
             }
             let stats = match micro {
                 dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,

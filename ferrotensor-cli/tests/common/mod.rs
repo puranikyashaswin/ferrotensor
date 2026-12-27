@@ -70,17 +70,24 @@ pub fn write_tiny_llama(dir: &Path) {
 /// 65,504 sends the activations that feed the projections out of the f16
 /// range, which the cooperative-matrix kernels cannot hold.
 pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
-    write_llama(dir, norm, VOCAB);
+    write_llama(dir, norm, VOCAB, false);
 }
 
 /// [`write_tiny_llama`] with `vocab` rows in the tied embedding table, so that
 /// the logits of its head are large. The ids the tiny tokenizer gives stay
 /// below `VOCAB`.
 pub fn write_tiny_llama_with_vocab(dir: &Path, vocab: usize) {
-    write_llama(dir, 1.0, vocab);
+    write_llama(dir, 1.0, vocab, false);
 }
 
-fn write_llama(dir: &Path, norm: f32, vocab: usize) {
+/// [`write_tiny_llama`] with an untied head and a NaN embedding row for
+/// `<unk>` (id 3): an input with an unknown word has a NaN loss and gradient,
+/// so the optimizer step of its window is skipped.
+pub fn write_tiny_llama_with_nan_unk(dir: &Path) {
+    write_llama(dir, 1.0, VOCAB, true);
+}
+
+fn write_llama(dir: &Path, norm: f32, vocab: usize, nan_unk: bool) {
     let config = serde_json::json!({
         "model_type": "llama",
         "hidden_size": HIDDEN,
@@ -91,7 +98,7 @@ fn write_llama(dir: &Path, norm: f32, vocab: usize) {
         "vocab_size": vocab,
         "rms_norm_eps": 1e-5,
         "rope_theta": 10000.0,
-        "tie_word_embeddings": true,
+        "tie_word_embeddings": !nan_unk,
     });
     std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
 
@@ -143,6 +150,12 @@ fn write_llama(dir: &Path, norm: f32, vocab: usize) {
         );
     }
     add("model.norm.weight", vec![HIDDEN], 0.0);
+    if nan_unk {
+        // The head keeps the finite table: only an input reads the NaN row.
+        let head = tensors[0].2.clone();
+        tensors.push(("lm_head.weight".to_string(), vec![vocab, HIDDEN], head));
+        tensors[0].2[3 * HIDDEN..4 * HIDDEN].fill(f32::NAN);
+    }
 
     let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
         .into_iter()
