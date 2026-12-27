@@ -2,7 +2,7 @@
 //! model thread go in; the state changes and a list of effects comes out. No
 //! drawing and no terminal here, so every rule is a plain unit test.
 
-use super::clean::clean;
+use super::clean::{clean, clean_keep_tabs};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 
@@ -876,7 +876,7 @@ impl App {
                 state: ReplyState::Streaming,
             }),
             Event::Delta(who, delta) => {
-                let delta = clean(&delta);
+                let delta = clean_keep_tabs(&delta);
                 if let Some(text) = self.streaming_text(who) {
                     text.push_str(&delta);
                 } else {
@@ -1730,5 +1730,15 @@ mod tests {
             markdown(&header, &entries),
             "# Ferrotensor chat\n\n- model: SmolLM2-135M-Instruct\n- adapter: pirate\n- device: NVIDIA A10G (Vulkan)\n\n## You\n\nhi\n\n## Base model\n\nHello.\n\n## With the adapter (stopped)\n\nAhoy\n"
         );
+    }
+
+    #[test]
+    fn markdown_preserves_tabs_in_replies_while_scrubbing_controls() {
+        let mut app = app();
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "col1\tcol2\x1b[31m\n".to_string()));
+        app.on_event(Event::TurnEnd);
+        let md = markdown(&app.header, &app.entries);
+        assert!(md.contains("col1\tcol2\u{fffd}[31m"), "{md:?}");
     }
 }

@@ -341,6 +341,31 @@ fn event_loop(
     }
 }
 
+/// Writes `text` to a new file `path`, refusing to overwrite an existing file.
+fn save_markdown(path: &Path, text: &str) -> std::result::Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} already exists; choose another file name",
+                    path.display()
+                )
+            } else {
+                format!("{}: {e}", path.display())
+            }
+        })?;
+    if let Err(e) = io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// Carries out one effect.
 // Returns whether the screen ends.
 fn apply(
@@ -364,9 +389,7 @@ fn apply(
                 .filter(|e| matches!(e, Entry::User(_) | Entry::Reply { .. }))
                 .count();
             let text = markdown(&app.header, &app.entries);
-            let saved = std::fs::write(&path, text)
-                .map(|()| (path.clone(), messages))
-                .map_err(|e| format!("{}: {e}", path.display()));
+            let saved = save_markdown(&path, &text).map(|()| (path.clone(), messages));
             app.on_saved(saved);
         }
         Effect::Redraw => terminal.clear()?,
@@ -483,5 +506,26 @@ mod tests {
         let adapter = PathBuf::from("/work/outputs/run/lora_adapters.safetensors");
         assert_eq!(path_tail(&adapter, 2), "run/lora_adapters.safetensors");
         assert_eq!(path_tail(&PathBuf::from("/"), 1), "/");
+    }
+
+    #[test]
+    fn save_markdown_writes_a_new_file_and_refuses_an_existing_one() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_chat_tui_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("chat.md");
+
+        assert_eq!(save_markdown(&path, "first\tcol\n"), Ok(()));
+        assert_eq!(std::fs::read_to_string(&path)?, "first\tcol\n");
+
+        let refused = save_markdown(&path, "second\n");
+        assert!(
+            matches!(&refused, Err(err) if err.contains("already exists")),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, "first\tcol\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

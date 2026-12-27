@@ -382,20 +382,39 @@ pub(crate) fn safetensors_header<'a>(
     Ok(header)
 }
 
-/// Writes `path` through `<path>.tmp`: `write` fills the temporary file,
-/// which is synced and renamed to `path`. On an error the temporary file is
-/// removed, `path` is left as it was, and the error keeps its kind and names
-/// the temporary file.
+/// Writes `path` through an exclusive temporary file `<path>.tmp.<pid>.<seq>`:
+/// `write` fills the temporary file, which is synced and renamed to `path`.
+/// On an error the temporary file is removed, `path` is left as it was, and
+/// the error keeps its kind and names the path.
 pub(crate) fn write_through_temp_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = BufWriter::new(File::create(&tmp)?);
-    let finished = write(&mut file)
-        .and_then(|()| file.into_inner().map_err(|e| e.into_error()))
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, file) = loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut raw = path.as_os_str().to_owned();
+        raw.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(raw);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("cannot write {}: {err}", path.display()),
+                ));
+            }
+        }
+    };
+    let mut writer = BufWriter::new(file);
+    let finished = write(&mut writer)
+        .and_then(|()| writer.into_inner().map_err(|e| e.into_error()))
         .and_then(|file| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(err) = finished {
@@ -751,5 +770,43 @@ mod tests {
             };
             assert_eq!(decoded, want_vals, "decode {float:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_write_through_temp_file_calls_do_not_share_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_tmp_overlap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("model.gguf");
+
+        // Start a second write inside the first write's callback and abort it mid-way.
+        write_through_temp_file(&out, |outer| {
+            outer.write_all(b"FIRST-HALF-")?;
+            outer.flush()?;
+            let inner_err = write_through_temp_file(&out, |inner| {
+                inner.write_all(b"CORRUPT")?;
+                inner.flush()?;
+                Err(std::io::Error::other("simulated interrupt"))
+            });
+            assert!(inner_err.is_err());
+            outer.write_all(b"SECOND-HALF")?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"FIRST-HALF-SECOND-HALF",
+            "aborted overlapping writer must not truncate or remove the first writer's temp file"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("model.gguf")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
