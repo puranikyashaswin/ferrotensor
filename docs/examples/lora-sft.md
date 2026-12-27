@@ -496,8 +496,10 @@ training normally (losses 1.4960 and 1.6540).
   with `--checkpoint-blocks` and 1,511 MiB with `--q4-weights` as well.
   Training 1.7B on an 8 GB Mac has not been measured. Models above 1.7B are
   untested.
-- The logits and their gradient are still materialised: 1,008 MiB at the
-  peak for SmolLM2-135M at batch 8 with `--checkpoint-blocks`.
+- In 0.7 the logits and their gradient were formed whole: 1,008 MiB at the
+  peak for SmolLM2-135M at batch 8 with `--checkpoint-blocks`. `main` keeps
+  them within `--head-memory-mib` (128 MiB by default at this vocabulary),
+  which has not been measured on a GPU card.
 - 4-bit base weights (`--q4-weights`) are experimental and give a worse
   held-out loss than f16 after 250 steps: 1.8000 vs 1.6521 (135M), 1.4087
   vs 1.3228 (360M), 1.1198 vs 1.0640 (1.7B)
@@ -508,8 +510,9 @@ training normally (losses 1.4960 and 1.6540).
 - `--batch-size 1` is the default. `--batch-size N` runs N sequences through
   a Llama-style model in one pass, padded to the longest (SFT batches are cut
   from examples sorted by length, so that is little padding; `--no-length-buckets`
-  turns it off), with the same result as one at a time; the logits and their gradient grow with N (about
-  50 MB each per SmolLM2 sequence of 256 tokens), so GPU memory grows with N.
+  turns it off), with the same result as one at a time. The activations grow
+  with N, so GPU memory grows with N; the head's logits and their gradient
+  stay within `--head-memory-mib`.
 - The tested architecture is Llama-style. Qwen2 checkpoints, whose query,
   key and value projections have a bias, load; a tiny random
   `Qwen2ForCausalLM` matches the logits and LoRA gradients of Hugging Face

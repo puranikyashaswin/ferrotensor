@@ -541,8 +541,9 @@ passes, which have not reached their peak. The trainer keeps the logits of
 `lm_head` and their gradient within a bound (see
 [`--head-memory-mib`](#the-head-and-the-loss---head-memory-mib)) and the
 estimate counts one chunk of them at most. The peaks above were measured
-before the bound was lowered from 1 GiB to 128 MiB, so they do not check that
-term. Other GPUs, f32 and 4-bit weights and LFM2 models are not calibrated.
+before the bound was lowered from 1 GiB to its present default, so they do not
+check that term. Other GPUs, f32 and 4-bit weights and LFM2 models are not
+calibrated.
 
 ### Planning a pretraining run: `plan --task pretrain`
 
@@ -624,17 +625,20 @@ without checkpointing.
 `lm_head` turns each position into one value for every token of the
 vocabulary. For 8 sequences of 256 tokens over 49,152 classes those logits
 take 384 MiB, and their gradient takes as much again. `train`, `finetune` and
-`pretrain` keep the two within `--head-memory-mib` (128 by default, or one row
-if that is more): when the positions that carry a loss need more, the head and
-the loss run over chunks of rows, and only one chunk's logits are alive at a
-time. A chunk has at most 512 rows. Where at least 128 fit, the number is
-rounded down to a multiple of 64, because a matmul computes 64 rows of output
-at a time: 320 rows at 49,152 classes, and 110 at 151,936. Positions without
-a loss, the prompt of an example and the padding, do not reach the head at
-all. The loss and the gradients are those of the whole computation.
+`pretrain` keep the two within a bound: `--head-memory-mib` when you give it,
+and else 128 MiB, or what 256 rows take where that is more (297 MiB at 151,936
+classes), because narrower chunks made steps slower. The bound is never less
+than one row. When the positions that carry a loss need more, the head and the
+loss run over chunks of rows, and only one chunk's logits are alive at a time.
+A chunk has at most 512 rows. Where at least 128 fit, the number is rounded
+down to a multiple of 64, because a matmul computes 64 rows of output at a
+time: by default 320 rows at 49,152 classes and 256 at 151,936, and 110 there
+with `--head-memory-mib 128`. Positions without a loss, the prompt of an
+example and the padding, do not reach the head at all. The loss and the
+gradients are those of the whole computation.
 The flag also bounds the `--eval-data` loss, and `eval` takes it too. A larger
-value means fewer, larger chunks and more memory. A value above what the GPU
-can bind is lowered to it.
+value means fewer, larger chunks and more memory. A bound above what the GPU
+can bind is lowered to it, the default included.
 
 ## Where GPU memory goes: `--memory-report`
 

@@ -175,7 +175,8 @@ sequences per optimizer step.
   `train --memory-report` prints where the memory goes
   ([CLI docs](ferrotensor-cli/README.md#where-gpu-memory-goes---memory-report)).
   On `main`, training also keeps the logits of the output head and their
-  gradient within 128 MiB, in chunks with the same loss and gradients
+  gradient within 128 MiB, or 256 rows of logits where those take more, in
+  chunks with the same loss and gradients
   ([`--head-memory-mib`](ferrotensor-cli/README.md#the-head-and-the-loss---head-memory-mib));
   the table above is older than that and was not measured with it.
 - **Adapters for PyTorch.** `ferrotensor export-adapter` writes a standard
