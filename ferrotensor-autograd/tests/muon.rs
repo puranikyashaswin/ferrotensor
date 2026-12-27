@@ -1041,7 +1041,13 @@ fn the_norms_of_one_shape_are_finished_in_one_dispatch() {
         "{dispatches:?}"
     );
     assert_eq!(dispatches.get("muon_inverse_norm"), None, "{dispatches:?}");
-    for once_a_matrix in ["muon_momentum", "sum_squares_partial", "muon_scale_into"] {
+    // The momentum pass sums the squares itself.
+    assert_eq!(
+        dispatches.get("sum_squares_partial"),
+        None,
+        "{dispatches:?}"
+    );
+    for once_a_matrix in ["muon_momentum", "muon_scale_into"] {
         assert_eq!(dispatches.get(once_a_matrix), Some(&8), "{dispatches:?}");
     }
 }

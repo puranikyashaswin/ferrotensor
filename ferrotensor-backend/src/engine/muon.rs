@@ -58,12 +58,17 @@ impl MuonKernels {
     }
 
     /// Records `buffer = mu * buffer + grad`, then `grad = grad + mu * buffer`
-    /// when `nesterov` is set and `grad = buffer` when it is not.
+    /// when `nesterov` is set and `grad = buffer` when it is not, and in the
+    /// same dispatch the sums of the squares of the new `grad` in chunks of
+    /// [`SUM_SQUARES_CHUNK`] elements into `partials` from element `first`, as
+    /// [`ComputeEngine::sum_squares_partial`] would write them.
     ///
     /// # Errors
     ///
-    /// When the two are not f32 tensors of one shape with at most `u32::MAX`
-    /// elements.
+    /// When `buffer` and `grad` are not f32 tensors of one shape with at most
+    /// `u32::MAX` elements, or `partials` is not f32 or has no room from
+    /// `first` for every chunk.
+    #[allow(clippy::too_many_arguments)]
     pub fn momentum(
         &self,
         engine: &ComputeEngine,
@@ -72,6 +77,8 @@ impl MuonKernels {
         grad: &UnifiedTensor,
         mu: f32,
         nesterov: bool,
+        partials: &UnifiedTensor,
+        first: usize,
     ) -> Result<(), String> {
         if buffer.dtype != DType::FP32 || grad.dtype != DType::FP32 || buffer.shape != grad.shape {
             return Err(format!(
@@ -82,18 +89,33 @@ impl MuonKernels {
         let elements = grad.shape.iter().product::<usize>();
         let count = u32::try_from(elements)
             .map_err(|_| format!("{elements} elements do not fit in a u32"))?;
+        let chunks = elements.div_ceil(SUM_SQUARES_CHUNK);
+        let held = partials.shape.iter().product::<usize>();
+        let end = first.checked_add(chunks).filter(|&end| end <= held);
+        let start = u32::try_from(first).ok();
+        let (DType::FP32, Some(_), Some(start)) = (partials.dtype, end, start) else {
+            return Err(format!(
+                "no room for {chunks} sums from {first} in a {:?} tensor of {held}",
+                partials.dtype
+            ));
+        };
         if elements == 0 {
             return Ok(());
         }
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[count, mu.to_bits(), u32::from(nesterov), 0]),
+            bytemuck::cast_slice(&[count, mu.to_bits(), u32::from(nesterov), start]),
         );
         engine.run(
             ctx,
             &self.momentum,
-            &[(0, buffer.buffer()), (1, grad.buffer()), (2, &params)],
-            groups64(elements),
+            &[
+                (0, buffer.buffer()),
+                (1, grad.buffer()),
+                (2, partials.buffer()),
+                (3, &params),
+            ],
+            grid(chunks as u32),
         );
         Ok(())
     }

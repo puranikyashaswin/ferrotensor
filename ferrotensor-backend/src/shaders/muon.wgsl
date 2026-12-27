@@ -4,10 +4,11 @@
 // Muon divides each update by its Frobenius norm before the Newton-Schulz
 // iterations. Reading the norm back would make the CPU wait for the GPU in
 // every optimizer step, so the norm stays on the device: muon_finish_norms
-// adds the chunk sums that sum_squares_partial of kernels.wgsl wrote for every
-// matrix of one shape and stores 1 / (norm + eps) of each (muon_inverse_norm
-// does so for one matrix), and muon_scale_into writes an update times its
-// factor into one slot of the stack of matrices the iteration runs on.
+// adds the chunk sums of every matrix of one shape, which the momentum pass or
+// sum_squares_partial of kernels.wgsl wrote, and stores 1 / (norm + eps) of
+// each (muon_inverse_norm does so for one matrix), and muon_scale_into writes
+// an update times its factor into one slot of the stack of matrices the
+// iteration runs on.
 // The kernels take their sizes from the parameters, so they do not depend on
 // the size of a pooled buffer.
 
@@ -31,7 +32,18 @@ fn muon_inverse_norm() {
 @group(0) @binding(1) var<storage, read_write> mfn_inverse: array<f32>;
 @group(0) @binding(2) var<uniform> mfn_params: vec4<u32>; // chunks per matrix, matrices, bits of eps, 0
 
-var<workgroup> mfn_red: array<f32, 256>;
+var<workgroup> muon_lanes: array<f32, 256>;
+
+// The sum over a workgroup of 256 of one value per lane, in eight levels.
+fn muon_lane_sum(lid: u32, v: f32) -> f32 {
+    muon_lanes[lid] = v;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (lid < s) { muon_lanes[lid] += muon_lanes[lid + s]; }
+        workgroupBarrier();
+    }
+    return muon_lanes[0];
+}
 
 @compute @workgroup_size(256)
 fn muon_finish_norms(
@@ -47,14 +59,9 @@ fn muon_finish_norms(
     for (var i = lid; i < chunks; i += 256u) {
         acc += mfn_partials[off + i];
     }
-    mfn_red[lid] = acc;
-    workgroupBarrier();
-    for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (lid < s) { mfn_red[lid] += mfn_red[lid + s]; }
-        workgroupBarrier();
-    }
+    let sum = muon_lane_sum(lid, acc);
     if (lid == 0u) {
-        mfn_inverse[matrix] = 1.0 / (sqrt(mfn_red[0]) + bitcast<f32>(mfn_params.z));
+        mfn_inverse[matrix] = 1.0 / (sqrt(sum) + bitcast<f32>(mfn_params.z));
     }
 }
 
@@ -93,24 +100,45 @@ fn muon_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
 // MUON: THE MOMENTUM PASS
 // ============================================================================
 // buffer = mu * buffer + grad, then grad = grad + mu * buffer (Nesterov) or
-// grad = buffer: one pass over both tensors.
+// grad = buffer, and the sum of the squares of the new grad: one pass over
+// both tensors. One workgroup per chunk of MUON_CHUNK elements; chunk c's sum
+// goes to muon_partials[first + c], as sum_squares_partial of kernels.wgsl
+// would write it.
+
+const MUON_CHUNK: u32 = 4096u; // SUM_SQUARES_CHUNK
 
 @group(0) @binding(0) var<storage, read_write> muon_buffer: array<f32>;
 @group(0) @binding(1) var<storage, read_write> muon_grad: array<f32>;
-@group(0) @binding(2) var<uniform> muon_momentum_params: vec4<u32>; // elements, bits of mu, nesterov, 0
+@group(0) @binding(2) var<storage, read_write> muon_partials: array<f32>;
+@group(0) @binding(3) var<uniform> muon_momentum_params: vec4<u32>; // elements, bits of mu, nesterov, first
 
-@compute @workgroup_size(64)
-fn muon_momentum(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let i = gid.x + gid.y * nwg.x * 64u;
-    if (i >= muon_momentum_params.x) { return; }
+@compute @workgroup_size(256)
+fn muon_momentum(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let chunk = wg.x + wg.y * nwg.x;
+    let n = muon_momentum_params.x;
+    let start = chunk * MUON_CHUNK;
+    if (start >= n) { return; } // uniform: whole workgroup exits
+    let end = min(start + MUON_CHUNK, n);
     let mu = bitcast<f32>(muon_momentum_params.y);
-    let g = muon_grad[i];
-    let b = mu * muon_buffer[i] + g;
-    muon_buffer[i] = b;
-    if (muon_momentum_params.z != 0u) {
-        muon_grad[i] = g + mu * b;
-    } else {
-        muon_grad[i] = b;
+    var acc = 0.0;
+    for (var i = start + lid; i < end; i += 256u) {
+        let g = muon_grad[i];
+        let b = mu * muon_buffer[i] + g;
+        muon_buffer[i] = b;
+        var u = b;
+        if (muon_momentum_params.z != 0u) {
+            u = g + mu * b;
+        }
+        muon_grad[i] = u;
+        acc += u * u;
+    }
+    let sum = muon_lane_sum(lid, acc);
+    if (lid == 0u) {
+        muon_partials[muon_momentum_params.w + chunk] = sum;
     }
 }
 

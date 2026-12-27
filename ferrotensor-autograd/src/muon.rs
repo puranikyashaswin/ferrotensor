@@ -393,9 +393,10 @@ impl Muon {
                     .entry(Arc::as_ptr(&param.data) as usize)
                     .or_insert_with(|| UnifiedTensor::zeros_on_gpu(&param.ctx, &param.data.shape));
                 // m = mu * m + g, then u = g + mu * m (u = m without
-                // Nesterov), written over the gradient.
-                kernels.momentum(&engine, &ctx, buffer, grad, mu, nesterov)?;
-                engine.sum_squares_partial(&ctx, grad, &partials, matrix * chunks);
+                // Nesterov), written over the gradient, and the chunk sums
+                // of u * u into the matrix's row of `partials`.
+                let row = matrix * chunks;
+                kernels.momentum(&engine, &ctx, buffer, grad, mu, nesterov, &partials, row)?;
             }
             let count = members.len();
             kernels.finish_norms(&engine, &ctx, &partials, &inverses, chunks, count, NS_EPS)?;

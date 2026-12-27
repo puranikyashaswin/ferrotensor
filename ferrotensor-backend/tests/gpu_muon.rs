@@ -9,7 +9,9 @@
 
 #![allow(clippy::unwrap_used)]
 
-use ferrotensor_backend::{ComputeEngine, Epilogue, MuonKernels, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, Epilogue, MuonKernels, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
+};
 
 /// Rows and columns of the matrices: smaller than a tile, a multiple of it,
 /// past it on either side or on both, wide and tall.
@@ -333,17 +335,22 @@ fn the_momentum_pass_matches_the_two_formulas() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
     let kernels = MuonKernels::new(&engine, &ctx).unwrap();
-    // More than one workgroup, and not a multiple of its size.
-    let shape = [37, 29];
-    let count = 37 * 29;
     let mu = 0.9f32;
-    for nesterov in [true, false] {
+    // Fewer elements than a workgroup has lanes; several lanes' turns in one
+    // chunk; three chunks, the last of them short.
+    let shapes: [[usize; 2]; 3] = [[1, 7], [37, 29], [97, 89]];
+    for (shape, nesterov) in shapes.into_iter().flat_map(|s| [(s, true), (s, false)]) {
+        let count = shape[0] * shape[1];
+        let chunks = count.div_ceil(SUM_SQUARES_CHUNK);
         let before = values(count, 7);
         let g = values(count, 8);
         let buffer = UnifiedTensor::new(&ctx, &before, &shape);
         let grad = UnifiedTensor::new(&ctx, &g, &shape);
+        // Two places before the sums and one after them.
+        let held = values(chunks + 3, 14);
+        let partials = UnifiedTensor::new(&ctx, &held, &[chunks + 3]);
         kernels
-            .momentum(&engine, &ctx, &buffer, &grad, mu, nesterov)
+            .momentum(&engine, &ctx, &buffer, &grad, mu, nesterov, &partials, 2)
             .unwrap();
         let want_buffer: Vec<f64> = before
             .iter()
@@ -361,9 +368,29 @@ fn the_momentum_pass_matches_the_two_formulas() {
                 }
             })
             .collect();
-        let what = format!("nesterov {nesterov}");
+        let what = format!("{shape:?} nesterov {nesterov}");
         assert_near(&read(&ctx, &buffer), &want_buffer, 1e-6, &what);
-        assert_near(&read(&ctx, &grad), &want_update, 1e-6, &what);
+        let update = read(&ctx, &grad);
+        assert_near(&update, &want_update, 1e-6, &what);
+
+        // The sums of the squares of what the kernel stored: a lane adds at
+        // most 16 of them, then come eight levels of a tree, so fewer than 30
+        // roundings of 2^-24 each.
+        let sums = read(&ctx, &partials);
+        assert_eq!(sums[..2], held[..2], "{what}: before the sums");
+        assert_eq!(sums[2 + chunks], held[2 + chunks], "{what}: after them");
+        for (chunk, part) in update.chunks(SUM_SQUARES_CHUNK).enumerate() {
+            let want = part
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>();
+            let got = f64::from(sums[2 + chunk]);
+            let error = (got - want).abs() / want;
+            assert!(
+                error <= 30.0 / 16_777_216.0,
+                "{what}: chunk {chunk} sums to {got}, want {want}"
+            );
+        }
     }
 }
 
@@ -394,10 +421,14 @@ fn a_product_of_the_wrong_shape_is_refused() {
     assert!(kernels
         .apply(&engine, &ctx, &small, &x, &small, Epilogue::STORE)
         .is_err());
-    assert!(kernels.momentum(&engine, &ctx, &x, &out, 0.9, true).is_ok());
-    assert!(kernels
-        .momentum(&engine, &ctx, &x, &small, 0.9, true)
-        .is_err());
+    let sum = UnifiedTensor::empty(&ctx, &[1]);
+    let momentum = |grad: &UnifiedTensor, first: usize| {
+        kernels.momentum(&engine, &ctx, &x, grad, 0.9, true, &sum, first)
+    };
+    assert!(momentum(&out, 0).is_ok());
+    assert!(momentum(&small, 0).is_err());
+    // No room for the sum.
+    assert!(momentum(&out, 1).is_err());
 }
 
 #[test]
