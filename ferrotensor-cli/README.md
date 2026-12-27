@@ -431,7 +431,7 @@ took the held-out loss from 2.6474 to 1.0612. The full table is in
 save asks the GPU for one copy of the values and training goes on at once: the
 second thread waits for the copy and writes the files, one write at a time. The
 copy shares the GPU's one queue with training, so the step after a save takes
-longer: about 0.27 s for the 1.2 GB of a 100 million parameter model on one
+longer: about 0.29 s for the 1.2 GB of a 100 million parameter model on one
 NVIDIA L4. A save that comes due while one is still being written waits for it.
 A save holds the values in host memory until it has written them: up to 16 bytes
 for each trained value (the weight, its two optimizer moments and the gradient
