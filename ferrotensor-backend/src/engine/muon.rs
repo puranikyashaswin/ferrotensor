@@ -128,14 +128,16 @@ impl MuonKernels {
             count,
             dims,
             Epilogue::STORE,
+            0.0,
             true,
             [x, x, x, out],
         )
     }
 
-    /// Records `out = alpha * g @ g + beta * g` (`ep`) for each matrix of the
-    /// stack `g` of symmetric f32 matrices. Only the lower tiles are computed,
-    /// so a matrix that is not symmetric gives a wrong `out`.
+    /// Records `out = alpha * g @ g + beta * g` (`ep`), plus `diagonal` on the
+    /// diagonal, for each matrix of the stack `g` of symmetric f32 matrices.
+    /// Only the lower tiles are computed, so a matrix that is not symmetric
+    /// gives a wrong `out`.
     ///
     /// # Errors
     ///
@@ -148,12 +150,53 @@ impl MuonKernels {
         g: &UnifiedTensor,
         out: &UnifiedTensor,
         ep: Epilogue,
+        diagonal: f32,
     ) -> Result<(), String> {
         let [count, side, _] = stack(g)?;
         expect_stack(g, [count, side, side])?;
         expect_stack(out, [count, side, side])?;
         let dims = [side, side, side, PLAIN];
-        self.record_product(engine, ctx, "square", count, dims, ep, true, [g, g, g, out])
+        let tensors = [g, g, g, out];
+        self.record_product(
+            engine, ctx, "square", count, dims, ep, diagonal, true, tensors,
+        )
+    }
+
+    /// Records `out = alpha * p @ x + beta * x` (`ep`) for each matrix of the
+    /// stacks `p` and `x` of symmetric f32 matrices that commute, such as two
+    /// polynomials of one matrix. Their product is symmetric, so only its lower
+    /// tiles are computed; matrices that do not commute give a wrong `out`.
+    ///
+    /// # Errors
+    ///
+    /// When `p`, `x` and `out` are not stacks of square f32 matrices of one
+    /// shape.
+    pub fn apply_commuting(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &WgpuContext,
+        p: &UnifiedTensor,
+        x: &UnifiedTensor,
+        out: &UnifiedTensor,
+        ep: Epilogue,
+    ) -> Result<(), String> {
+        let [count, side, _] = stack(p)?;
+        expect_stack(p, [count, side, side])?;
+        expect_stack(x, [count, side, side])?;
+        expect_stack(out, [count, side, side])?;
+        let dims = [side, side, side, PLAIN];
+        let tensors = [p, x, x, out];
+        self.record_product(
+            engine,
+            ctx,
+            "commuting",
+            count,
+            dims,
+            ep,
+            0.0,
+            true,
+            tensors,
+        )
     }
 
     /// Records `out = alpha * product + beta * x` (`ep`) for each matrix of
@@ -184,7 +227,7 @@ impl MuonKernels {
         } else {
             ([rows, cols, cols, PLAIN], "apply, x@p", [x, p, x, out])
         };
-        self.record_product(engine, ctx, layout, count, dims, ep, false, tensors)
+        self.record_product(engine, ctx, layout, count, dims, ep, 0.0, false, tensors)
     }
 
     /// One `muon_product` dispatch of `count` products with the dimensions
@@ -198,6 +241,7 @@ impl MuonKernels {
         count: u32,
         [m, k, n, mode]: [u32; 4],
         ep: Epilogue,
+        diagonal: f32,
         symmetric: bool,
         [a, b, src, out]: [&UnifiedTensor; 4],
     ) -> Result<(), String> {
@@ -216,7 +260,7 @@ impl MuonKernels {
                 ep.alpha.to_bits(),
                 ep.beta.to_bits(),
                 u32::from(symmetric),
-                0,
+                diagonal.to_bits(),
             ]),
         );
         engine.run_labeled(

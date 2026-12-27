@@ -1503,7 +1503,9 @@ The step is that of Keller Jordan's implementation,
    smaller) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. It runs on the GPU in
    f32 with kernels of its own: matrices of one shape go through it together,
    up to 64 MiB of scratch at a time, no transpose is written, and Muon reads
-   nothing back from the GPU;
+   nothing back from the GPU. A matrix at least twice as long as it is wide
+   goes through the same iterations on the Gram matrix `A` of its shorter side
+   and is multiplied by the collected factor after the third and the fifth;
 3. the weight is multiplied by `1 - rate * weight_decay` when the decay of the
    matrices (`--muon-weight-decay`, else `--weight-decay`) is above 0, then
    changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`

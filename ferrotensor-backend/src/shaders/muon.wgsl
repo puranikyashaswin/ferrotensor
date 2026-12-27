@@ -84,7 +84,8 @@ fn muon_momentum(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
 // MUON: THE PRODUCTS OF THE NEWTON-SCHULZ ITERATIONS
 // ============================================================================
 // out[M, N] = alpha * op(a) @ op(b) + beta * src for row-major f32 matrices,
-// where mp_params[0].w selects the operand layout:
+// plus mp_params[1].w on the diagonal, where mp_params[0].w selects the operand
+// layout:
 //   0: a is [M, K], b is [K, N]
 //   1: a is [M, K], b is [N, K]   (a @ b^T)
 //   2: a is [K, M], b is [K, N]   (a^T @ b)
@@ -93,9 +94,10 @@ fn muon_momentum(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
 //   * Each operand is staged along its storage order, so that neighbouring
 //     threads read neighbouring elements in every layout.
 //   * With mp_params[1].z set the product is symmetric (x @ x^T, x^T @ x, or
-//     g @ g of a symmetric g). Only the tiles on and below the diagonal are
-//     computed, and each value is written to both of its places. The result is
-//     that of the full product.
+//     the product of two symmetric matrices that commute). Only the tiles on
+//     and below the diagonal are computed, and those below it are written to
+//     their mirrored places too. The result is that of the full product, to
+//     rounding when the two matrices differ.
 // With beta = 0 the kernel never reads src.
 // The z of the dispatch counts the matrices of a stack. Every operand holds
 // them one after another, and each z computes one of them.
@@ -109,16 +111,16 @@ const MP_BS_ROW: u32 = 17u;
 @group(0) @binding(1) var<storage, read> mp_b: array<f32>;
 @group(0) @binding(2) var<storage, read> mp_src: array<f32>;
 @group(0) @binding(3) var<storage, read_write> mp_out: array<f32>;
-@group(0) @binding(4) var<uniform> mp_params: array<vec4<u32>, 2>; // [M, K, N, mode], [alpha, beta, symmetric, 0]
+@group(0) @binding(4) var<uniform> mp_params: array<vec4<u32>, 2>; // [M, K, N, mode], [alpha, beta, symmetric, diagonal]
 
 var<workgroup> mp_as4: array<vec4<f32>, 256>; // [MP_BK][MP_BM / 4]
 var<workgroup> mp_bs4: array<vec4<f32>, 272>; // [MP_BK][MP_BS_ROW], last vec4 unused
 
-fn mp_store(i: u32, v: f32) {
+fn mp_store(i: u32, v: f32, add: f32) {
     let beta = bitcast<f32>(mp_params[1].y);
     var o = bitcast<f32>(mp_params[1].x) * v;
     if (beta != 0.0) { o = o + beta * mp_src[i]; }
-    mp_out[i] = o;
+    mp_out[i] = o + add;
 }
 
 // `base` is where the operand's matrix of this z starts.
@@ -218,8 +220,11 @@ fn muon_product(
             let c = col + j;
             if (c >= n) { break; }
             let v = acc[i][j];
-            mp_store(base_out + r * n + c, v);
-            if (mirror) { mp_store(base_out + c * n + r, v); }
+            // A mirrored value is off the diagonal, so it takes no addition.
+            var add = 0.0;
+            if (r == c) { add = bitcast<f32>(mp_params[1].w); }
+            mp_store(base_out + r * n + c, v, add);
+            if (mirror) { mp_store(base_out + c * n + r, v, add); }
         }
     }
 }

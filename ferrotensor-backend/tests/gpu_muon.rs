@@ -121,7 +121,9 @@ fn the_newton_schulz_products_match_the_f64_products() {
             beta: -1.3,
         };
         let square = UnifiedTensor::empty(&ctx, &[side, side]);
-        kernels.square(&engine, &ctx, &gram, &square, ep).unwrap();
+        kernels
+            .square(&engine, &ctx, &gram, &square, ep, 0.0)
+            .unwrap();
         let got_square = read(&ctx, &square);
         let g = wide_values(&got_gram);
         let want_square: Vec<f64> = product(&g, &g, side, side, side)
@@ -136,6 +138,51 @@ fn the_newton_schulz_products_match_the_f64_products() {
             &format!("square of {what}"),
         );
         assert_symmetric(&got_square, side, &format!("square of {what}"));
+
+        // The same with 2.5 added on the diagonal, then the product of the
+        // two, which are polynomials of one matrix and so commute.
+        let shifted = UnifiedTensor::empty(&ctx, &[side, side]);
+        kernels
+            .square(&engine, &ctx, &gram, &shifted, ep, 2.5)
+            .unwrap();
+        let got_shifted = read(&ctx, &shifted);
+        let want_shifted: Vec<f64> = want_square
+            .iter()
+            .enumerate()
+            .map(|(at, &v)| if at % (side + 1) == 0 { v + 2.5 } else { v })
+            .collect();
+        assert_near(
+            &got_shifted,
+            &want_shifted,
+            2e-6,
+            &format!("shifted square of {what}"),
+        );
+        let both = UnifiedTensor::empty(&ctx, &[side, side]);
+        kernels
+            .apply_commuting(&engine, &ctx, &shifted, &square, &both, ep)
+            .unwrap();
+        let (p, x) = (wide_values(&got_shifted), wide_values(&got_square));
+        let want_both: Vec<f64> = product(&p, &x, side, side, side)
+            .iter()
+            .zip(&x)
+            .map(|(p, s)| f64::from(ep.alpha) * p + f64::from(ep.beta) * s)
+            .collect();
+        let got_both = read(&ctx, &both);
+        assert_near(
+            &got_both,
+            &want_both,
+            5e-6,
+            &format!("commuting product of {what}"),
+        );
+        // Inside a tile on the diagonal the two halves add different terms, so
+        // they agree to rounding and not bit for bit.
+        let turned = transpose(&wide_values(&got_both), side, side);
+        assert_near(
+            &got_both,
+            &turned,
+            5e-6,
+            &format!("symmetry of the commuting product of {what}"),
+        );
 
         // alpha * (p @ x or x @ p) + beta * x.
         let ep = Epilogue {
@@ -192,16 +239,22 @@ fn a_stack_of_matrices_multiplies_as_each_does_alone() {
             let gram = UnifiedTensor::empty(&ctx, &shape(side, side));
             kernels.gram(&engine, &ctx, x, &gram).unwrap();
             let square = UnifiedTensor::empty(&ctx, &shape(side, side));
-            kernels.square(&engine, &ctx, &gram, &square, ep).unwrap();
+            kernels
+                .square(&engine, &ctx, &gram, &square, ep, 2.5)
+                .unwrap();
             let out = UnifiedTensor::empty(&ctx, &shape(rows, cols));
             kernels.apply(&engine, &ctx, &square, x, &out, ep).unwrap();
-            [bits(&ctx, &gram), bits(&ctx, &square), bits(&ctx, &out)]
+            let both = UnifiedTensor::empty(&ctx, &shape(side, side));
+            kernels
+                .apply_commuting(&engine, &ctx, &square, &gram, &both, ep)
+                .unwrap();
+            [&gram, &square, &out, &both].map(|t| bits(&ctx, t))
         };
         let stack = UnifiedTensor::new(&ctx, &all, &[COUNT, rows, cols]);
         let together = run(&stack, &[COUNT]);
         for (slot, one) in all.chunks(elements).enumerate() {
             let alone = run(&UnifiedTensor::new(&ctx, one, &[rows, cols]), &[]);
-            for ((name, all), one) in ["gram", "square", "apply"]
+            for ((name, all), one) in ["gram", "square", "apply", "commuting"]
                 .iter()
                 .zip(&together)
                 .zip(&alone)
@@ -330,7 +383,10 @@ fn a_product_of_the_wrong_shape_is_refused() {
     let one = UnifiedTensor::empty(&ctx, &[1, 3, 3]);
     assert!(kernels.gram(&engine, &ctx, &two, &one).is_err());
     assert!(kernels
-        .square(&engine, &ctx, &x, &small, Epilogue::STORE)
+        .square(&engine, &ctx, &x, &small, Epilogue::STORE, 0.0)
+        .is_err());
+    assert!(kernels
+        .apply_commuting(&engine, &ctx, &small, &large, &small, Epilogue::STORE)
         .is_err());
     assert!(kernels
         .apply(&engine, &ctx, &large, &x, &out, Epilogue::STORE)

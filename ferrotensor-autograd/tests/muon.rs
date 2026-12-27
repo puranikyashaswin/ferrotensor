@@ -347,6 +347,37 @@ fn newton_schulz_matches_the_f64_iteration() {
     }
 }
 
+/// A matrix at least twice as long as it is wide goes through the Gram matrix of
+/// its shorter side, where rounding counts with the square of the condition
+/// number. Run in one part instead of two, these are off by more than 1e-4.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_gram_iteration_holds_on_ill_conditioned_matrices() {
+    let rig = rig();
+    let mut muon = Muon::new(Arc::clone(&rig.engine), ADAM_LR, &HashMap::new());
+    for (n, (rows, cols)) in [(96, 256), (256, 96), (192, 576)].into_iter().enumerate() {
+        let k = usize::min(rows, cols);
+        // Singular values from 1 down to 0.001.
+        let sigma: Vec<f64> = (0..k)
+            .map(|i| 0.001f64.powf(i as f64 / (k - 1) as f64))
+            .collect();
+        let u = orthonormal(rows, k, 2000 + 10 * n as u64);
+        let v = orthonormal(cols, k, 6000 + 10 * n as u64);
+        let x: Vec<f32> = from_svd(&u, &sigma, &v, rows, cols)
+            .iter()
+            .map(|&a| a as f32)
+            .collect();
+        let input = UnifiedTensor::new(&rig.ctx, &x, &[rows, cols]);
+        let out = muon.orthogonalize(&rig.ctx, &input).expect("orthogonalize");
+        let err = rel_fro(
+            &read(&rig, &out),
+            &newton_schulz_ref(&to_f64(&x), rows, cols),
+        );
+        eprintln!("ill-conditioned {rows}x{cols}: relative error {err:.2e}");
+        assert!(err < 1e-5, "{rows}x{cols}: relative error {err}");
+    }
+}
+
 /// The author's implementation states that the singular values of the
 /// orthogonalised update are spread about like a uniform draw from 0.5 to
 /// 1.5, for singular values that go in large enough (the quintic raises 0.003
@@ -891,8 +922,10 @@ fn a_matrix_past_one_dispatch_row_steps_as_the_reference() {
 /// Matrices of one shape go through the iteration together, in batches that
 /// hold a fixed number of bytes of scratch. With room for three of shape
 /// 48 x 96, seven of them take three batches, the last with one; matrices of
-/// two other shapes sit between them. Each must come out of two steps, with
-/// momentum and decay, bit for bit as it does on its own.
+/// two other shapes sit between them. The 48 x 96 ones go through their Gram
+/// matrix and the four of 64 x 64 iterate themselves, three to a batch. Each
+/// must come out of two steps, with momentum and decay, bit for bit as it does
+/// on its own.
 #[test]
 #[ignore = "needs a GPU"]
 fn matrices_that_iterate_together_step_as_each_does_alone() {
@@ -907,8 +940,10 @@ fn matrices_that_iterate_together_step_as_each_does_alone() {
     layout.insert(2, named_shape(10, "mlp.down_proj", [96, 48]));
     layout.insert(4, named_shape(11, "self_attn.q_proj", [64, 64]));
     layout.insert(6, named_shape(12, "mlp.down_proj", [96, 48]));
-    // Three matrices of 48 x 96: the iterate twice and two 48 x 48 products.
-    let batch_bytes = 3 * 4 * 2 * (48 * 96 + 48 * 48);
+    layout.extend((13..16).map(|i| named_shape(i, "self_attn.o_proj", [64, 64])));
+    // Three matrices of 48 x 96: the iterate twice and five 48 x 48 products.
+    // A matrix of 64 x 64 takes 4 * 4 * 64 * 64 bytes, so three of those fit too.
+    let batch_bytes = 3 * 4 * (2 * 48 * 96 + 5 * 48 * 48);
     let values_from = |seed: u64, scale: f32| -> Vec<Vec<f32>> {
         layout
             .iter()

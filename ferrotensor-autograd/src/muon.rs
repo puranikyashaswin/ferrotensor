@@ -11,7 +11,9 @@
 //! Muon's own learning rate, 0.02 by default. A step reads nothing back from
 //! the device: the norm is computed and applied on the GPU, and the iteration
 //! runs in f32 on [`MuonKernels`], which compute the symmetric products of the
-//! iteration as such and run the matrices of one shape together.
+//! iteration as such and run the matrices of one shape together. A matrix at
+//! least twice as long as it is wide is iterated through the Gram matrix of its
+//! shorter side.
 
 use crate::{
     AdamW, AdamWCheckpoint, Optimizer, OptimizerCheckpoint, OptimizerLoad, OptimizerTensorState,
@@ -45,11 +47,28 @@ const NS_EPS: f32 = 1e-7;
 /// cores; a matrix that needs more than this on its own iterates alone.
 const NS_BATCH_BYTES: usize = 64 << 20;
 
+/// The iterations of each part of a run on the Gram matrix (see
+/// [`on_gram`]). The factor a part collects is applied to the matrix, and the
+/// next part starts from the result, so the rounding of the first iterations
+/// does not grow through all of them.
+const GRAM_PARTS: [usize; 2] = [3, NS_STEPS - 3];
+
+/// Whether a matrix of this shape is orthogonalised through the Gram matrix of
+/// its shorter side: when its longer side is at least twice the shorter one.
+/// There every iteration stays on the shorter side and the matrix itself is
+/// multiplied only once per part, which takes fewer multiply-adds; a squarer
+/// matrix is cheaper to iterate itself.
+fn on_gram(rows: usize, cols: usize) -> bool {
+    rows.max(cols) >= 2 * rows.min(cols)
+}
+
 /// How many matrices of shape `[rows, cols]` iterate together in `bytes` of
-/// scratch: each needs its iterate twice and two products on its shorter side.
+/// scratch: each needs its iterate twice and two products on its shorter side,
+/// or five of them when it goes through the Gram matrix.
 fn batch_len(rows: usize, cols: usize, bytes: usize) -> usize {
     let side = rows.min(cols);
-    let each = 4 * 2 * (rows * cols + side * side);
+    let products = if on_gram(rows, cols) { 5 } else { 2 };
+    let each = 4 * (2 * rows * cols + products * side * side);
     (bytes / each.max(1)).max(1)
 }
 
@@ -117,6 +136,9 @@ struct Scratch {
     gram: UnifiedTensor,
     /// `b * A + c * A A`.
     poly: UnifiedTensor,
+    /// For a shape that goes through the Gram matrix: the product `P A`, the
+    /// factor the iterations collect and its next value.
+    factor: Option<[UnifiedTensor; 3]>,
 }
 
 impl Scratch {
@@ -127,6 +149,8 @@ impl Scratch {
             next: UnifiedTensor::empty(ctx, &[count, rows, cols]),
             gram: UnifiedTensor::empty(ctx, &[count, side, side]),
             poly: UnifiedTensor::empty(ctx, &[count, side, side]),
+            factor: on_gram(rows, cols)
+                .then(|| [(); 3].map(|()| UnifiedTensor::empty(ctx, &[count, side, side]))),
         }
     }
 }
@@ -386,30 +410,82 @@ impl Muon {
 
 /// Runs the Newton-Schulz iterations on the matrices of `scratch.x`, each
 /// divided by its norm, and returns the buffer that holds the results: `x` or
-/// the other copy, depending on the parity of [`NS_STEPS`]. `x` is
-/// overwritten.
+/// the other copy. `x` is overwritten.
 ///
 /// Per step, with `A = X X^T`: `B = b A + c A A` and `X = a X + B X`. A tall
 /// matrix takes `A = X^T X` and `X = a X + X B`, which is the same iteration
 /// on the transpose (`B` is symmetric), so no transpose is ever written.
 /// `A` and `A A` are symmetric and only their lower tiles are computed.
+/// Matrices of a shape [`on_gram`] picks go through
+/// [`newton_schulz_on_gram`] instead.
 fn newton_schulz<'a>(
     kernels: &MuonKernels,
     engine: &ComputeEngine,
     ctx: &WgpuContext,
     scratch: &'a Scratch,
 ) -> Result<&'a UnifiedTensor, String> {
+    if let Some(factor) = &scratch.factor {
+        return newton_schulz_on_gram(kernels, engine, ctx, scratch, factor);
+    }
     let (a, b, c) = NS_COEFFS;
     let (mut cur, mut other) = (&scratch.x, &scratch.next);
     for _ in 0..NS_STEPS {
         kernels.gram(engine, ctx, cur, &scratch.gram)?;
         let poly = Epilogue { alpha: c, beta: b };
-        kernels.square(engine, ctx, &scratch.gram, &scratch.poly, poly)?;
+        kernels.square(engine, ctx, &scratch.gram, &scratch.poly, poly, 0.0)?;
         let ep = Epilogue {
             alpha: 1.0,
             beta: a,
         };
         kernels.apply(engine, ctx, &scratch.poly, cur, other, ep)?;
+        std::mem::swap(&mut cur, &mut other);
+    }
+    Ok(cur)
+}
+
+/// The same iterations without the matrix in them. Each step multiplies `X`
+/// by `P = a I + B` from the left, so `A = X X^T` becomes `P A P` and the
+/// product `Q` of the factors becomes `P Q`. All of them are polynomials of
+/// the first `A`: they are symmetric and commute, so every product here has
+/// the shorter side of the matrix and only its lower tiles are computed. After
+/// the steps of a part of [`GRAM_PARTS`], `X = Q X`. A tall matrix takes
+/// `A = X^T X` and `X = X Q`.
+fn newton_schulz_on_gram<'a>(
+    kernels: &MuonKernels,
+    engine: &ComputeEngine,
+    ctx: &WgpuContext,
+    scratch: &'a Scratch,
+    factor: &[UnifiedTensor; 3],
+) -> Result<&'a UnifiedTensor, String> {
+    let (a, b, c) = NS_COEFFS;
+    let [product, first_q, first_next_q] = factor;
+    let (gram, poly) = (&scratch.gram, &scratch.poly);
+    let (mut cur, mut other) = (&scratch.x, &scratch.next);
+    // `a * right + poly @ right`, which is `P @ right`.
+    let by_p = Epilogue {
+        alpha: 1.0,
+        beta: a,
+    };
+    for steps in GRAM_PARTS {
+        let (mut q, mut next_q) = (first_q, first_next_q);
+        kernels.gram(engine, ctx, cur, gram)?;
+        // The first factor is the whole of `P = a I + b A + c A A`.
+        let in_full = Epilogue { alpha: c, beta: b };
+        kernels.square(engine, ctx, gram, q, in_full, a)?;
+        for step in 1..steps {
+            // `A = P A P` with the `P` of the step before.
+            if step == 1 {
+                kernels.apply_commuting(engine, ctx, q, gram, product, Epilogue::STORE)?;
+                kernels.apply_commuting(engine, ctx, q, product, gram, Epilogue::STORE)?;
+            } else {
+                kernels.apply_commuting(engine, ctx, poly, gram, product, by_p)?;
+                kernels.apply_commuting(engine, ctx, poly, product, gram, by_p)?;
+            }
+            kernels.square(engine, ctx, gram, poly, in_full, 0.0)?;
+            kernels.apply_commuting(engine, ctx, poly, q, next_q, by_p)?;
+            std::mem::swap(&mut q, &mut next_q);
+        }
+        kernels.apply(engine, ctx, q, cur, other, Epilogue::STORE)?;
         std::mem::swap(&mut cur, &mut other);
     }
     Ok(cur)
@@ -563,13 +639,34 @@ impl Optimizer for Muon {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_len, is_muon_param, muon_scale, NS_BATCH_BYTES};
+    use super::{batch_len, is_muon_param, muon_scale, on_gram, GRAM_PARTS};
+    use super::{NS_BATCH_BYTES, NS_STEPS};
+
+    #[test]
+    fn only_a_matrix_twice_as_long_as_it_is_wide_goes_through_the_gram_matrix() {
+        for (rows, cols, through) in [
+            (576, 576, false),
+            (576, 1151, false),
+            (576, 1152, true),
+            (1152, 576, true),
+            (576, 192, true),
+            (576, 1536, true),
+            (1536, 576, true),
+            (1, 1, false),
+            (1, 2, true),
+        ] {
+            assert_eq!(on_gram(rows, cols), through, "{rows} x {cols}");
+        }
+        assert_eq!(GRAM_PARTS.iter().sum::<usize>(), NS_STEPS);
+        assert!(GRAM_PARTS.iter().all(|&steps| steps > 0));
+    }
 
     #[test]
     fn a_batch_holds_at_most_its_bytes_and_at_least_one_matrix() {
         for (rows, cols) in [(576, 576), (576, 192), (576, 1536), (8, 8192), (1, 1)] {
             let side: usize = rows.min(cols);
-            let each = 4 * 2 * (rows * cols + side * side);
+            let products = if rows.max(cols) >= 2 * side { 5 } else { 2 };
+            let each = 4 * (2 * rows * cols + products * side * side);
             let len = batch_len(rows, cols, NS_BATCH_BYTES);
             assert!(len * each <= NS_BATCH_BYTES, "{rows} x {cols}");
             assert!((len + 1) * each > NS_BATCH_BYTES, "{rows} x {cols}");
