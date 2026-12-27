@@ -675,9 +675,95 @@ fn stop_strings(value: Option<&Value>) -> ApiResult<Vec<String>> {
     Ok(stops.into_iter().filter(|stop| !stop.is_empty()).collect())
 }
 
+/// Checks settings the server cannot honor across all models, returning any
+/// validated `response_format.type` for the template-specific check.
+fn check_common_unsupported_fields(obj: &Map<String, Value>) -> ApiResult<Option<&str>> {
+    for name in ["frequency_penalty", "presence_penalty"] {
+        if let Some(value) = field(obj, name) {
+            match value.as_f64() {
+                Some(0.0) => {}
+                Some(_) => {
+                    return Err(ApiError::invalid(format!(
+                        "{name} is not supported; omit it or set it to 0"
+                    )));
+                }
+                None => {
+                    return Err(ApiError::invalid(format!("{name} must be a number")));
+                }
+            }
+        }
+    }
+    if let Some(value) = field(obj, "logit_bias") {
+        match value.as_object() {
+            Some(map) if map.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("logit_bias is not supported")),
+            None => return Err(ApiError::invalid("logit_bias must be an object")),
+        }
+    }
+    if let Some(value) = field(obj, "logprobs") {
+        match value.as_bool() {
+            Some(false) => {}
+            Some(true) => return Err(ApiError::invalid("logprobs is not supported")),
+            None => return Err(ApiError::invalid("logprobs must be true or false")),
+        }
+    }
+    if field(obj, "top_logprobs").is_some() {
+        return Err(ApiError::invalid("top_logprobs is not supported"));
+    }
+    if let Some(value) = field(obj, "functions") {
+        match value.as_array() {
+            Some(items) if items.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("functions is not supported")),
+            None => return Err(ApiError::invalid("functions must be an array")),
+        }
+    }
+    if field(obj, "function_call").is_some_and(|v| v.as_str() != Some("none")) {
+        return Err(ApiError::invalid("function_call is not supported"));
+    }
+    match field(obj, "response_format") {
+        None => Ok(None),
+        Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
+            Some("text") if map.len() > 1 => Err(ApiError::invalid(
+                "response_format with type \"text\" does not accept extra fields",
+            )),
+            Some(kind) => Ok(Some(kind)),
+            None => Err(ApiError::invalid("response_format.type must be a string")),
+        },
+        Some(_) => Err(ApiError::invalid("response_format must be an object")),
+    }
+}
+
+/// Rejects `tools` and `tool_choice` on models whose prompt template cannot
+/// carry tool definitions.
+fn check_chat_without_tools(obj: &Map<String, Value>) -> ApiResult<()> {
+    if let Some(tools) = field(obj, "tools") {
+        match tools.as_array() {
+            Some(items) if items.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("tools is not supported by this model")),
+            None => return Err(ApiError::invalid("tools must be an array")),
+        }
+    }
+    if field(obj, "tool_choice").is_some_and(|choice| choice.as_str() != Some("none")) {
+        return Err(ApiError::invalid(
+            "tool_choice is not supported by this model",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_non_text_response_format(kind: Option<&str>) -> ApiResult<()> {
+    if let Some(kind) = kind.filter(|k| *k != "text") {
+        return Err(ApiError::invalid(format!(
+            "response_format {kind:?} is not supported by this model"
+        )));
+    }
+    Ok(())
+}
+
 impl ChatRequest {
     /// Reads a request body. Unknown fields and the `model` field are
-    /// ignored; a `null` field counts as absent.
+    /// ignored; a `null` field counts as absent; known unsupported request
+    /// settings are rejected with 400 naming the field.
     fn parse(body: &[u8], defaults: &Defaults) -> ApiResult<Self> {
         let value: Value = serde_json::from_slice(body)
             .map_err(|e| ApiError::invalid(format!("the body is not valid JSON: {e}")))?;
@@ -688,9 +774,15 @@ impl ChatRequest {
             .and_then(Value::as_array)
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
+        let response_format_type = check_common_unsupported_fields(obj)?;
         let (prompt, schemas) = match defaults.template {
-            Template::Chat(t) => (format_chat_prompt(t, messages)?, None),
+            Template::Chat(t) => {
+                check_chat_without_tools(obj)?;
+                reject_non_text_response_format(response_format_type)?;
+                (format_chat_prompt(t, messages)?, None)
+            }
             Template::Qwen4 => {
+                reject_non_text_response_format(response_format_type)?;
                 let (prompt, schemas) = qwen4::prompt(body)?;
                 (prompt, Some(schemas))
             }
@@ -1831,6 +1923,109 @@ mod tests {
         assert_eq!(request.max_tokens, 1);
         let hot = rejected(r#"{"messages":[{"role":"user","content":"x"}],"temperature":3}"#);
         assert_eq!(hot.status, 400);
+    }
+
+    #[test]
+    fn unsupported_request_settings_are_rejected_with_400_naming_the_field() {
+        let user = r#""messages":[{"role":"user","content":"x"}]"#;
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let rejected_cases = [
+            (
+                format!(r#"{{{user},"response_format":{{"type":"json_object"}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{"type":"json_schema"}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":"json_object"}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{"type":"text","json_schema":{{}}}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":0.5}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":-0.5}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":"high"}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":0.5}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":-0.5}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":"high"}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"logit_bias":{{"10":5}}}}"#),
+                "logit_bias",
+            ),
+            (format!(r#"{{{user},"logit_bias":[1]}}"#), "logit_bias"),
+            (format!(r#"{{{user},"logprobs":true}}"#), "logprobs"),
+            (format!(r#"{{{user},"logprobs":1}}"#), "logprobs"),
+            (format!(r#"{{{user},"top_logprobs":0}}"#), "top_logprobs"),
+            (format!(r#"{{{user},"top_logprobs":3}}"#), "top_logprobs"),
+            (format!(r#"{{{user},"tools":[{tool}]}}"#), "tools"),
+            (format!(r#"{{{user},"tools":"bad"}}"#), "tools"),
+            (format!(r#"{{{user},"tool_choice":"auto"}}"#), "tool_choice"),
+            (
+                format!(r#"{{{user},"tool_choice":"required"}}"#),
+                "tool_choice",
+            ),
+            (
+                format!(
+                    r#"{{{user},"tool_choice":{{"type":"function","function":{{"name":"f"}}}}}}"#
+                ),
+                "tool_choice",
+            ),
+            (format!(r#"{{{user},"tool_choice":123}}"#), "tool_choice"),
+            (
+                format!(r#"{{{user},"functions":[{{"name":"f"}}]}}"#),
+                "functions",
+            ),
+            (format!(r#"{{{user},"functions":"bad"}}"#), "functions"),
+            (
+                format!(r#"{{{user},"function_call":"auto"}}"#),
+                "function_call",
+            ),
+            (
+                format!(r#"{{{user},"function_call":{{"name":"f"}}}}"#),
+                "function_call",
+            ),
+        ];
+        for (body, field_name) in rejected_cases {
+            let error = parse(&body).expect_err(&body);
+            assert_eq!(error.status, 400, "{body}");
+            assert!(
+                error.message.contains(field_name),
+                "{body}: {}",
+                error.message
+            );
+        }
+
+        // Harmless no-op defaults stay accepted so standard clients work unchanged.
+        let allowed = format!(
+            r#"{{{user},"response_format":{{"type":"text"}},"frequency_penalty":0,"presence_penalty":0.0,"logit_bias":{{}},"logprobs":false,"top_logprobs":null,"tools":[],"tool_choice":"none","functions":[],"function_call":"none"}}"#
+        );
+        assert!(parse(&allowed).is_ok(), "{allowed}");
     }
 
     // --- response shapes ---------------------------------------------------
