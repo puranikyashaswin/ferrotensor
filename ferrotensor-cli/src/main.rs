@@ -195,6 +195,9 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 /// Writes generated text as it arrives: to stdout, or to stderr when stdout
 /// carries `--json` output.
 fn stream_text(text: &str, json: bool) {
+    if text.is_empty() {
+        return;
+    }
     if json {
         eprint!("{text}");
         return;
@@ -2210,14 +2213,18 @@ impl Prompt {
         prompt
     }
 
+    /// Whether the caller set the cancel flag.
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Whether the reply ends after the text `emitted` so far: it holds a
     /// stop string, or the caller set the cancel flag.
+    #[cfg(test)]
     fn halted(&self, emitted: &str) -> bool {
-        earliest_stop_text(emitted, &self.stop_text).is_some()
-            || self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        earliest_stop_text(emitted, &self.stop_text).is_some() || self.cancelled()
     }
 }
 
@@ -2290,7 +2297,6 @@ async fn generate_tokens(
     }
     let mut tokens = prompt.ids.clone();
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
     let start = Instant::now();
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
@@ -2388,6 +2394,7 @@ async fn generate_tokens(
             f16_overflows,
         });
     }
+    let mut chars = reply_text::ReplyChars::default();
     let mut decode_steps = 0;
     while generated.len() < max_new {
         if prompt.stop.contains(&next) {
@@ -2396,14 +2403,11 @@ async fn generate_tokens(
         generated.push(next);
         tokens.push(next);
         let text = base.tokenizer.decode(&generated)?;
-        if let Some(delta) = text.strip_prefix(printed.as_str()) {
-            emit(delta);
-            printed = text;
-        }
+        let halted = chars.step(&text, prompt, &mut emit);
         // Nothing would sample from the logits after the last token, or
         // after a stop string or a cancel: the token is not fed, as at
         // `max_new`.
-        if generated.len() == max_new || prompt.halted(&printed) {
+        if generated.len() == max_new || halted {
             break;
         }
         let logits = no_grad(|| match cache.as_deref_mut() {
@@ -2413,6 +2417,7 @@ async fn generate_tokens(
         next = sample_last_row(base, sampler, &logits.data).await?;
         decode_steps += 1;
     }
+    chars.finish(&mut emit);
     Ok(Decoded {
         new_tokens: generated.len(),
         cached_tokens,
@@ -2481,7 +2486,7 @@ fn decode_ahead(
     // Steps recorded so far; the next one writes position `held + issued`.
     let mut issued = 0;
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
+    let mut chars = reply_text::ReplyChars::default();
     let mut decode_steps = 0;
     let mut recorded: Option<AheadStep> = None;
     let mut stopped = false;
@@ -2492,15 +2497,12 @@ fn decode_ahead(
         }
         generated.push(next);
         let text = base.tokenizer.decode(&generated)?;
-        if let Some(delta) = text.strip_prefix(printed.as_str()) {
-            emit(delta);
-            printed = text;
-        }
+        let halted = chars.step(&text, prompt, emit);
         // Nothing would pick a token after the last one, or after a stop
         // string or a cancel. The loop ends as at `max_new`: the step that
         // fed this token wrote a slot past the cache ids, which the next
         // step writes again.
-        if generated.len() == max_new || prompt.halted(&printed) {
+        if generated.len() == max_new || halted {
             break;
         }
         // The step that picks the token after `next`: recorded by the last
@@ -2524,6 +2526,7 @@ fn decode_ahead(
         token = step.picks;
         decode_steps += 1;
     }
+    chars.finish(emit);
     // The tokens a step fed: all of them after a stop token, which the loop
     // that reads first feeds before it samples the stop, and all but the last
     // at `max_new`.

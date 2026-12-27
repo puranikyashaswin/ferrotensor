@@ -1430,10 +1430,10 @@ impl Engine<'_> {
             request.seed,
         );
         // The deadline of this reply; no deadline when the sum overflows.
-        let deadline = Instant::now().checked_add(self.timeout);
-        let mut timed_out = false;
-        let mut client_gone = false;
-        let mut until_check = CLIENT_CHECK_TOKENS;
+        let mut guard = ReplyTokenGuard::new(
+            Arc::clone(&cancel),
+            Instant::now().checked_add(self.timeout),
+        );
         let result = generate_tokens(
             self.base,
             self.model,
@@ -1442,26 +1442,7 @@ impl Engine<'_> {
             &mut sampler,
             self.cache.as_mut(),
             0,
-            |delta| {
-                // The model loop looks at `cancel` after every token, so the
-                // reasons to stop are decided here, once per token.
-                if !cancel.load(Ordering::Relaxed) {
-                    until_check = until_check.saturating_sub(1);
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        timed_out = true;
-                        cancel.store(true, Ordering::Relaxed);
-                    } else if until_check == 0 && transport.client_gone() {
-                        client_gone = true;
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-                if until_check == 0 {
-                    until_check = CLIENT_CHECK_TOKENS;
-                }
-                if transport.push_text(delta) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
+            |delta| guard.on_delta(delta, &mut transport),
         )
         .await;
         let decoded = match result {
@@ -1469,17 +1450,70 @@ impl Engine<'_> {
             Err(e) => {
                 // The cache may hold a half-run request: start a new one.
                 self.cache = None;
-                return transport.fail(e.as_ref(), client_gone, false);
+                return transport.fail(e.as_ref(), guard.client_gone, false);
             }
         };
-        if client_gone {
+        if guard.client_gone {
             if let Some(io_error) = transport.write_error.take() {
                 return Err(io_error);
             }
             log::debug!("the client left during a reply");
             return Ok(());
         }
-        transport.finish(timed_out, prompt.ids.len(), decoded.new_tokens, max_new)
+        transport.finish(
+            guard.timed_out,
+            prompt.ids.len(),
+            decoded.new_tokens,
+            max_new,
+        )
+    }
+}
+
+/// Per-token timeout, disconnect, and text-forwarding guard shared by
+/// [`Engine::answer`] and unit tests.
+struct ReplyTokenGuard {
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    timed_out: bool,
+    client_gone: bool,
+    until_check: usize,
+}
+
+impl ReplyTokenGuard {
+    fn new(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
+        Self {
+            cancel,
+            deadline,
+            timed_out: false,
+            client_gone: false,
+            until_check: CLIENT_CHECK_TOKENS,
+        }
+    }
+
+    /// Runs once per generated token (including when `delta` is empty while
+    /// holding back an incomplete UTF-8 character) so timeout and disconnect
+    /// checks stay active.
+    fn on_delta(&mut self, delta: &str, transport: &mut ReplyTransport<'_>) {
+        if !self.cancel.load(Ordering::Relaxed) {
+            self.until_check = self.until_check.saturating_sub(1);
+            if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                self.timed_out = true;
+                self.cancel.store(true, Ordering::Relaxed);
+            } else if self.until_check == 0 && transport.client_gone() {
+                self.client_gone = true;
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.until_check == 0 {
+            self.until_check = CLIENT_CHECK_TOKENS;
+        }
+        if !self.client_gone
+            && !transport.has_write_error()
+            && !delta.is_empty()
+            && transport.push_text(delta)
+        {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2546,5 +2580,77 @@ mod tests {
 
         let with_text = completion_json_with_tools(&ids(), "checking", &calls, "tool_calls", 10, 4);
         assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
+    }
+
+    #[test]
+    fn empty_deltas_still_check_deadline_and_client_disconnect() {
+        // Deadline expiry cancels both buffered and streamed requests even when
+        // every token holds back an incomplete UTF-8 character.
+        for stream in [false, true] {
+            let (mut server_stream, _client) = connected_pair();
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":3,"stream":{stream}}}"#
+            );
+            let req = ChatRequest::parse(body.as_bytes(), &defaults()).unwrap();
+            let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let prompt = Prompt {
+                ids: vec![1],
+                stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: Some(Arc::clone(&cancel)),
+            };
+            let mut guard = ReplyTokenGuard::new(
+                Arc::clone(&cancel),
+                Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap()),
+            );
+            let mut chars = crate::reply_text::ReplyChars::default();
+            let halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
+                assert!(delta.is_empty());
+                guard.on_delta(delta, &mut transport);
+            });
+            assert!(halted, "stream={stream}");
+            assert!(guard.timed_out, "stream={stream}");
+            assert!(!guard.client_gone, "stream={stream}");
+        }
+
+        // Dropping a buffered client cancels after CLIENT_CHECK_TOKENS empty-delta tokens.
+        let (mut server_stream, client) = connected_pair();
+        let req = ChatRequest::parse(
+            br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"stream":false}"#,
+            &defaults(),
+        )
+        .unwrap();
+        let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
+        drop(client);
+        let start = Instant::now();
+        while !transport.client_gone() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the close was not seen"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prompt = Prompt {
+            ids: vec![1],
+            stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: Some(Arc::clone(&cancel)),
+        };
+        let mut guard = ReplyTokenGuard::new(Arc::clone(&cancel), None);
+        let mut chars = crate::reply_text::ReplyChars::default();
+        let mut halted = false;
+        for _ in 0..CLIENT_CHECK_TOKENS {
+            halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
+                assert!(delta.is_empty());
+                guard.on_delta(delta, &mut transport);
+            });
+            if halted {
+                break;
+            }
+        }
+        assert!(halted);
+        assert!(guard.client_gone);
     }
 }

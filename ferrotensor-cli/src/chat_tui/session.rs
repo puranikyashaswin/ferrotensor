@@ -121,8 +121,10 @@ impl Lane {
             self.cache.as_mut(),
             args.speculate.max_draft(),
             |delta| {
-                reply.push_str(delta);
-                emit(delta);
+                if !delta.is_empty() {
+                    reply.push_str(delta);
+                    emit(delta);
+                }
             },
         )
         .await?;
