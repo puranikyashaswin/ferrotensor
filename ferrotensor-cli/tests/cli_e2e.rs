@@ -3830,10 +3830,35 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
     );
 }
 
+/// Asserts that after the line of each step in `steps` the memory log `log`
+/// frees the arena's slabs before it counts another buffer that is not a
+/// readback's.
+fn assert_slabs_freed_after(log: &str, steps: &[u64], name: &str) {
+    for step in steps {
+        let step = step.to_string();
+        let next = log
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .skip_while(|fields| fields.first() != Some(&"step") || fields.get(1) != Some(&&*step))
+            .skip(1)
+            .find(|fields| match fields[0] {
+                "release" => true,
+                "alloc" => fields.get(3) != Some(&"staging"),
+                _ => false,
+            });
+        assert_eq!(
+            next.map(|fields| fields[0]),
+            Some("release"),
+            "{name}: after step {step}"
+        );
+    }
+}
+
 /// The static arena changes no result: the same losses and the same saved
 /// weights with `--static-arena` and `--no-static-arena`, for pretraining with
 /// evaluations and block checkpointing, for SFT on examples of uneven length
-/// and for DPO.
+/// and for DPO. It frees its slabs before each evaluation and after the last
+/// step.
 #[test]
 #[ignore = "needs a GPU"]
 fn the_static_arena_changes_no_result() {
@@ -3913,10 +3938,15 @@ fn the_static_arena_changes_no_result() {
         "3",
     ];
     for (name, extra) in [("pretrain", pretrain), ("sft", sft), ("dpo", dpo)] {
-        let run = |switch: &[&str]| {
+        let run = |switch: &[&str], log: Option<&Path>| {
             let out = common::TempDir::new(&format!("arena-{name}"));
             let args = [&common_args[..], extra, &["--out", s(out.path())], switch].concat();
-            let output = ferrotensor(&args);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+            command.args(&args);
+            if let Some(log) = log {
+                command.env("FERROTENSOR_MEMORY_LOG", log);
+            }
+            let output = command.output().expect("run the ferrotensor binary");
             assert_success(&output);
             // The losses, without the times.
             let rows: Vec<serde_json::Value> =
@@ -3945,8 +3975,9 @@ fn the_static_arena_changes_no_result() {
             weights.sort();
             (rows, weights, text(&output.stderr))
         };
-        let (rows, weights, stderr) = run(&["--static-arena"]);
-        let (pool_rows, pool_weights, pool_stderr) = run(&["--no-static-arena"]);
+        let log = tmp.path().join(format!("{name}-memory.log"));
+        let (rows, weights, stderr) = run(&["--static-arena"], Some(&log));
+        let (pool_rows, pool_weights, pool_stderr) = run(&["--no-static-arena"], None);
         assert!(!rows.is_empty() && !weights.is_empty(), "{name}");
         assert_eq!(rows, pool_rows, "{name}");
         assert!(weights == pool_weights, "{name}: the saved weights differ");
@@ -3959,6 +3990,11 @@ fn the_static_arena_changes_no_result() {
             !pool_stderr.contains("static arena"),
             "{name}: {pool_stderr}"
         );
+        // Pretraining and DPO evaluate after steps 3 and 6 and at the end;
+        // SFT has no held-out data.
+        let steps: &[u64] = if name == "sft" { &[8] } else { &[3, 6, 8] };
+        let log = std::fs::read_to_string(&log).expect("memory log");
+        assert_slabs_freed_after(&log, steps, name);
         // Every step of the pretraining run has the same shapes.
         if name == "pretrain" {
             assert!(
