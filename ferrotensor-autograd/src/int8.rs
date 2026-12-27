@@ -6,15 +6,15 @@
 //! ([`Q8Train`]); for evaluation it rounds to nearest instead
 //! ([`Int8Weights::enter_nearest`]). While an [`Int8Scope`] lives,
 //! [`Tensor::matmul`] and [`Tensor::matmul_bt`] read that copy in the forward
-//! pass and in the input gradient. The weight gradient is the f32 product of
-//! the input and the output gradient, passed straight through to the master.
-//! Activations, gradients, looked-up tables (embeddings), norms, biases and
-//! adapters stay f32.
+//! pass and in the input gradient. Products accumulate in f32. The trainer
+//! may stage operands in f16 with loss scaling, or pack temporary int8
+//! operands for forward and weight gradients. Saved activations, gradients,
+//! embeddings, norms, biases and adapters stay f32.
 
 use crate::{AutogradNode, Tensor};
 use ferrotensor_backend::{
-    q8::packed_words, ComputeEngine, DType, Epilogue, MemoryCategory, Q8Noise, Q8Order, Q8Train,
-    UnifiedTensor, WgpuContext,
+    q8::packed_words, AdamParams, ComputeEngine, DType, Epilogue, MemoryCategory, Q8Noise, Q8Order,
+    Q8Train, UnifiedTensor, WgpuContext,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -47,6 +47,8 @@ enum Rounding {
 struct State {
     /// How the copies are rounded now.
     rounding: Rounding,
+    /// Some(scaled) only in the trainer, never during nearest evaluation.
+    training: Option<bool>,
     /// The trained matrices: buffer address to position among the trained
     /// parameters, which names the weight's rounding noise.
     trained: HashMap<usize, u32>,
@@ -62,6 +64,8 @@ struct Int8Copy {
     master: Arc<UnifiedTensor>,
     codes: Arc<UnifiedTensor>,
     order: Q8Order,
+    /// The fused update has already drawn this optimizer step.
+    prepared: Option<u64>,
 }
 
 /// What the int8 copies take, next to their f32 masters.
@@ -125,7 +129,7 @@ impl Int8Weights {
         trained: &[Tensor],
         step: u64,
     ) -> Result<Int8Scope, String> {
-        self.activate(ctx, engine, trained, Rounding::Step(step))
+        self.activate(ctx, engine, trained, Rounding::Step(step), None)
     }
 
     /// [`enter`](Self::enter) for evaluation: the copies are redrawn from the
@@ -142,7 +146,23 @@ impl Int8Weights {
         engine: &ComputeEngine,
         trained: &[Tensor],
     ) -> Result<Int8Scope, String> {
-        self.activate(ctx, engine, trained, Rounding::Nearest)
+        self.activate(ctx, engine, trained, Rounding::Nearest, None)
+    }
+
+    /// Like [`enter`](Self::enter), and with a loss scaler (`scaled`) the
+    /// products may run on the cooperative matrices its precision uses.
+    ///
+    /// # Errors
+    /// As for [`enter`](Self::enter).
+    pub fn enter_training(
+        self: &Arc<Self>,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        trained: &[Tensor],
+        step: u64,
+        scaled: bool,
+    ) -> Result<Int8Scope, String> {
+        self.activate(ctx, engine, trained, Rounding::Step(step), Some(scaled))
     }
 
     fn activate(
@@ -151,9 +171,11 @@ impl Int8Weights {
         engine: &ComputeEngine,
         trained: &[Tensor],
         rounding: Rounding,
+        training: Option<bool>,
     ) -> Result<Int8Scope, String> {
         {
             let mut state = self.state();
+            state.training = training;
             state.trained = trained
                 .iter()
                 .enumerate()
@@ -165,8 +187,10 @@ impl Int8Weights {
             if rounding == Rounding::Nearest || state.rounding != rounding {
                 // A draw that fails half way leaves no step to be current.
                 state.rounding = Rounding::Nearest;
-                for (&stream, copy) in &state.copies {
-                    self.draw(ctx, engine, copy, rounding, stream)?;
+                for (&stream, copy) in &mut state.copies {
+                    if copy.prepared.take().map(Rounding::Step) != Some(rounding) {
+                        self.draw(ctx, engine, copy, rounding, stream)?;
+                    }
                 }
                 state.rounding = rounding;
             }
@@ -175,6 +199,63 @@ impl Int8Weights {
             previous: ACTIVE.with(|active| active.replace(Some(Arc::clone(self)))),
             _thread: PhantomData,
         })
+    }
+
+    /// Only one orientation owns the master update. If both are used, the
+    /// second orientation follows the ordinary redraw path on next entry.
+    pub(crate) fn update(
+        &self,
+        engine: &ComputeEngine,
+        param: &Tensor,
+        [grad, m, v]: [&UnifiedTensor; 3],
+        adam: &AdamParams,
+        factor: f32,
+    ) -> bool {
+        let mut state = self.state();
+        let Rounding::Step(step) = state.rounding else {
+            return false;
+        };
+        let Some(&position) = state.trained.get(&address(&param.data)) else {
+            return false;
+        };
+        let next = step.wrapping_add(1);
+        for stream in [position * 2, position * 2 + 1] {
+            let Some(copy) = state.copies.get_mut(&stream) else {
+                continue;
+            };
+            if !Arc::ptr_eq(&copy.master, &param.data) {
+                continue;
+            }
+            let noise = Q8Noise {
+                seed: self.seed,
+                step: next as u32,
+                stream,
+            };
+            if self.kernels.try_adamw(
+                &param.ctx,
+                engine,
+                [&param.data, grad, m, v, &copy.codes],
+                copy.order,
+                noise,
+                (adam, factor),
+            ) {
+                copy.prepared = Some(next);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Makes the next scope draw every copy again, also the ones a fused
+    /// optimizer step prepared for it. For a caller that wrote masters or
+    /// moved the step counter between steps, as a reloaded checkpoint does.
+    #[doc(hidden)]
+    pub fn invalidate_copies(&self) {
+        let mut state = self.state();
+        state.rounding = Rounding::Nearest;
+        for copy in state.copies.values_mut() {
+            copy.prepared = None;
+        }
     }
 
     /// The first kernel failure since the last call. A product that failed
@@ -275,6 +356,7 @@ impl Int8Weights {
             master: Arc::clone(weight),
             codes: Arc::clone(&codes),
             order,
+            prepared: None,
         };
         self.draw(ctx, engine, &copy, state.rounding, stream)?;
         state.copies.insert(stream, copy);
@@ -296,14 +378,27 @@ impl Int8Weights {
             return Err(format!("the input is {:?}, not [m, k]", a.data.shape));
         };
         let out = UnifiedTensor::empty(&a.ctx, &[rows, n]);
-        self.kernels
-            .matmul(&a.ctx, engine, &a.data, &codes, &out, Epilogue::STORE)?;
+        let training = self.state().training;
+        if let Some(scaled) = training {
+            self.kernels.train_product(
+                &a.ctx,
+                engine,
+                [&a.data, &codes, &out],
+                false,
+                scaled,
+                Epilogue::STORE,
+            )?;
+        } else {
+            self.kernels
+                .matmul(&a.ctx, engine, &a.data, &codes, &out, Epilogue::STORE)?;
+        }
         let node = Arc::new(Int8MatMulNode {
             x: a.clone(),
             w: b.clone(),
             codes,
             order,
             weights: Arc::clone(self),
+            training,
         });
         Ok(Some(Tensor::with_creator(a.ctx.clone(), out, node)))
     }
@@ -346,6 +441,7 @@ struct Int8MatMulNode {
     codes: Arc<UnifiedTensor>,
     order: Q8Order,
     weights: Arc<Int8Weights>,
+    training: Option<bool>,
 }
 
 impl Int8MatMulNode {
@@ -357,7 +453,18 @@ impl Int8MatMulNode {
         ep: Epilogue,
     ) {
         let kernels = &self.weights.kernels;
-        if let Err(e) = kernels.input_grad(&self.x.ctx, engine, grad, &self.codes, out, ep) {
+        let result = match self.training {
+            Some(scaled) => kernels.train_product(
+                &self.x.ctx,
+                engine,
+                [grad, &self.codes, out],
+                true,
+                scaled,
+                ep,
+            ),
+            None => kernels.input_grad(&self.x.ctx, engine, grad, &self.codes, out, ep),
+        };
+        if let Err(e) = result {
             self.weights.fail(e);
         }
     }
@@ -370,9 +477,20 @@ impl Int8MatMulNode {
         ep: Epilogue,
     ) {
         let kernels = &self.weights.kernels;
-        if let Err(e) =
-            kernels.weight_grad(&self.x.ctx, engine, &self.x.data, grad, out, self.order, ep)
-        {
+        let result = match self.training {
+            Some(scaled) => kernels.train_weight_grad(
+                &self.x.ctx,
+                engine,
+                [&self.x.data, grad, out],
+                self.order,
+                scaled,
+                ep,
+            ),
+            None => {
+                kernels.weight_grad(&self.x.ctx, engine, &self.x.data, grad, out, self.order, ep)
+            }
+        };
+        if let Err(e) = result {
             self.weights.fail(e);
         }
     }

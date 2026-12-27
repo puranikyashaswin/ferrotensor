@@ -2398,6 +2398,24 @@ pub trait Optimizer: Send + Sync {
         self.step(params);
         Ok(())
     }
+    /// As for [`try_step`](Self::try_step), with the trainer's gradient
+    /// multiplier and copies available for fusion. Gradients are consumed.
+    fn try_step_int8(
+        &mut self,
+        params: &[Tensor],
+        _weights: &Int8Weights,
+        factor: f32,
+        engine: &ComputeEngine,
+    ) -> Result<(), String> {
+        if factor != 1.0 {
+            for param in params {
+                if let Some(grad) = param.grad.borrow().as_ref() {
+                    engine.clip_grad_by_norm(&param.ctx, grad, factor);
+                }
+            }
+        }
+        self.try_step(params)
+    }
     /// Clear the gradients of `params`.
     fn zero_grad(&mut self, params: &[Tensor]);
     /// Whether [`step_flat`](Optimizer::step_flat) works for this optimizer.
@@ -2645,7 +2663,7 @@ impl AdamW {
     /// must be [`DType::FP32`]; this call does not check it, so a caller that
     /// cannot rule out an f16 parameter uses [`try_step`](Self::try_step).
     pub fn step(&mut self, params: &[Tensor]) {
-        self.apply_step(params);
+        self.apply_step(params, None);
     }
 
     /// Take one optimization step, after checking once that every parameter
@@ -2656,6 +2674,12 @@ impl AdamW {
     /// parameter, such as a frozen table that a caller made trainable by hand,
     /// would be corrupted. Nothing is updated then.
     pub fn try_step(&mut self, params: &[Tensor]) -> Result<(), String> {
+        Self::check_step(params)?;
+        self.apply_step(params, None);
+        Ok(())
+    }
+
+    fn check_step(params: &[Tensor]) -> Result<(), String> {
         if let Some(bad) = params
             .iter()
             .find(|p| p.data.dtype != DType::FP32 && p.grad.borrow().is_some())
@@ -2665,11 +2689,10 @@ impl AdamW {
                 bad.data.shape, bad.data.dtype
             ));
         }
-        self.apply_step(params);
         Ok(())
     }
 
-    fn apply_step(&mut self, params: &[Tensor]) {
+    fn apply_step(&mut self, params: &[Tensor], int8: Option<(&Int8Weights, f32)>) {
         self.spill_flat();
         self.t += 1.0;
         let p = AdamParams {
@@ -2702,6 +2725,14 @@ impl AdamW {
                 }
                 if let Some(&scale) = self.lr_scales.get(&key) {
                     own.lr = p.lr * scale;
+                }
+                if let Some((weights, factor)) = int8 {
+                    if weights.update(&self.engine, param, [grad, m, v], &own, factor) {
+                        continue;
+                    }
+                    if factor != 1.0 {
+                        self.engine.clip_grad_by_norm(&param.ctx, grad, factor);
+                    }
                 }
                 self.engine
                     .adamw_update(&param.ctx, &param.data, grad, m, v, &own);
@@ -2859,7 +2890,18 @@ impl AdamW {
 
 impl Optimizer for AdamW {
     fn step(&mut self, params: &[Tensor]) {
-        self.apply_step(params);
+        self.apply_step(params, None);
+    }
+    fn try_step_int8(
+        &mut self,
+        params: &[Tensor],
+        weights: &Int8Weights,
+        factor: f32,
+        _engine: &ComputeEngine,
+    ) -> Result<(), String> {
+        Self::check_step(params)?;
+        self.apply_step(params, Some((weights, factor)));
+        Ok(())
     }
     fn try_step(&mut self, params: &[Tensor]) -> Result<(), String> {
         AdamW::try_step(self, params)
