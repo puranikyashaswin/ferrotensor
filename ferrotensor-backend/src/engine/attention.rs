@@ -488,6 +488,46 @@ impl ComputeEngine {
         self.attention_forward(ctx, q, k, v, out, stats, opts, None, rope);
     }
 
+    /// [`flash_attention_v2_rope_with_stats`](Self::flash_attention_v2_rope_with_stats)
+    /// for sequences packed end to end: `segments` is the `[batch, seq, 2]`
+    /// table of [`segment_mask`] over the rows of `q` and `k`, a query sees
+    /// only the keys of its own sequence, and each row is rotated by its place
+    /// inside it, so every sequence starts at position 0. The result is that
+    /// of [`rope_segments_to`](Self::rope_segments_to) on `q` and `k` and then
+    /// [`flash_attention_v2_with_stats`](Self::flash_attention_v2_with_stats)
+    /// with `segments` as its mask.
+    /// [`flash_attention_v2_rope_segments_backward_with_stats`](Self::flash_attention_v2_rope_segments_backward_with_stats)
+    /// gives the gradients with respect to the un-rotated `q` and `k`.
+    ///
+    /// # Panics
+    /// When `opts.causal_offset` is not 0, `q` and `k` have other row counts,
+    /// or `segments` is not a table over them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flash_attention_v2_rope_with_stats plus the table"
+    )]
+    pub fn flash_attention_v2_rope_segments_with_stats(
+        &self,
+        ctx: &WgpuContext,
+        q: &UnifiedTensor,
+        k: &UnifiedTensor,
+        v: &UnifiedTensor,
+        out: &UnifiedTensor,
+        stats: Option<&UnifiedTensor>,
+        opts: &AttentionOptions,
+        segments: &UnifiedTensor,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+    ) {
+        check_rope_segments(q, k, segments, opts);
+        let rope = Some(Rope {
+            theta,
+            pos: 0,
+            inv_freq,
+        });
+        let mask = Some(segments);
+        self.attention_forward(ctx, q, k, v, out, stats, opts, mask, rope);
+    }
+
     /// Attention over a key-value cache kept in f16 (see
     /// [`kv_store_f16`](Self::kv_store_f16)); `q` and `out` are f32.
     // The split decode kernel reads the f16 cache as it is. Every other call
@@ -597,7 +637,8 @@ impl ComputeEngine {
             if !self.flash_coop_routes(dims.shape(), opts, mask) {
                 // Only the cooperative kernels rotate in place of the load:
                 // the others get rotated copies.
-                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
+                let segments = mask.filter(|m| is_segment_table(m));
+                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r, segments);
                 self.attention_forward(ctx, &q_rot, &k_rot, v, out, stats, opts, mask, None);
                 return;
             }
@@ -837,6 +878,52 @@ impl ComputeEngine {
         );
     }
 
+    /// Backward pass of
+    /// [`flash_attention_v2_rope_segments_with_stats`](Self::flash_attention_v2_rope_segments_with_stats):
+    /// [`flash_attention_v2_rope_backward_with_stats`](Self::flash_attention_v2_rope_backward_with_stats)
+    /// over the same segment table.
+    ///
+    /// # Panics
+    /// As the forward pass.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flash_attention_v2_rope_backward_with_stats plus the table"
+    )]
+    pub fn flash_attention_v2_rope_segments_backward_with_stats(
+        &self,
+        ctx: &WgpuContext,
+        q: &UnifiedTensor,
+        k: &UnifiedTensor,
+        v: &UnifiedTensor,
+        out: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        grads: [&UnifiedTensor; 3],
+        stats: &UnifiedTensor,
+        opts: &AttentionOptions,
+        segments: &UnifiedTensor,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+    ) {
+        check_rope_segments(q, k, segments, opts);
+        let rope = Some(Rope {
+            theta,
+            pos: 0,
+            inv_freq,
+        });
+        self.attention_backward(
+            ctx,
+            q,
+            k,
+            v,
+            out,
+            grad_out,
+            grads,
+            Some(stats),
+            opts,
+            Some(segments),
+            rope,
+        );
+    }
+
     /// `q` and `k` rotated by `rope` into new tensors, for the kernels that
     /// do not rotate as they load.
     fn rotated_copies(
@@ -845,15 +932,45 @@ impl ComputeEngine {
         q: &UnifiedTensor,
         k: &UnifiedTensor,
         rope: Rope<'_>,
+        segments: Option<&UnifiedTensor>,
     ) -> (UnifiedTensor, UnifiedTensor) {
-        let head_dim = q.shape.last().copied().unwrap_or(1);
         let q_rot = UnifiedTensor::empty_with_dtype(ctx, &q.shape, q.dtype);
         let k_rot = UnifiedTensor::empty_with_dtype(ctx, &k.shape, k.dtype);
-        let pos = rope.pos as usize;
-        let theta = (rope.theta, rope.inv_freq);
-        self.rope_freqs_to(ctx, (q, &q_rot), head_dim, pos, theta);
-        self.rope_freqs_to(ctx, (k, &k_rot), head_dim, pos, theta);
+        self.rotate_heads(ctx, (q, &q_rot), rope, segments, false);
+        self.rotate_heads(ctx, (k, &k_rot), rope, segments, false);
         (q_rot, k_rot)
+    }
+
+    /// Rotates `[batch, seq, heads, head_dim]` rows of q or k into `out` as
+    /// `rope` says, or back with `inverse` (the backward pass). With
+    /// `segments` each row is rotated at its place in its own sequence.
+    fn rotate_heads(
+        &self,
+        ctx: &WgpuContext,
+        (input, out): (&UnifiedTensor, &UnifiedTensor),
+        rope: Rope<'_>,
+        segments: Option<&UnifiedTensor>,
+        inverse: bool,
+    ) {
+        let head_dim = input.shape.last().copied().unwrap_or(1);
+        let theta = (rope.theta, rope.inv_freq);
+        let pos = rope.pos as usize;
+        match segments {
+            Some(table) => {
+                // One table entry per row, with all its heads side by side.
+                let by_row = |t: &UnifiedTensor| {
+                    let rows = t.shape.iter().take(2).product::<usize>();
+                    let width = t.shape.iter().skip(2).product::<usize>();
+                    t.reshaped(&[rows, width])
+                };
+                let (input, out) = (by_row(input), by_row(out));
+                self.rope_segments_to(ctx, (&input, &out), head_dim, table, theta, inverse);
+            }
+            None if inverse => {
+                self.rope_freqs_inverse_to(ctx, (input, out), head_dim, pos, theta);
+            }
+            None => self.rope_freqs_to(ctx, (input, out), head_dim, pos, theta),
+        }
     }
 
     /// Shared body of the backward entry points; without `saved` stats the
@@ -898,18 +1015,16 @@ impl ComputeEngine {
                 // for Q and K is the gradient of the rotated tensors: the
                 // transposed rotation turns it into the gradient of the
                 // un-rotated ones.
-                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
+                let segments = mask.filter(|m| is_segment_table(m));
+                let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r, segments);
                 let gq = UnifiedTensor::empty_with_dtype(ctx, &grad_q.shape, grad_q.dtype);
                 let gk = UnifiedTensor::empty_with_dtype(ctx, &grad_k.shape, grad_k.dtype);
                 let grads = [&gq, &gk, grad_v];
                 self.attention_backward(
                     ctx, &q_rot, &k_rot, v, out, grad_out, grads, saved, opts, mask, None,
                 );
-                let head_dim = q.shape.last().copied().unwrap_or(1);
-                let pos = r.pos as usize;
-                let theta = (r.theta, r.inv_freq);
-                self.rope_freqs_inverse_to(ctx, (&gq, grad_q), head_dim, pos, theta);
-                self.rope_freqs_inverse_to(ctx, (&gk, grad_k), head_dim, pos, theta);
+                self.rotate_heads(ctx, (&gq, grad_q), r, segments, true);
+                self.rotate_heads(ctx, (&gk, grad_k), r, segments, true);
                 return;
             }
         }
@@ -1036,6 +1151,26 @@ impl ComputeEngine {
             grid(elements.div_ceil(256)),
         );
     }
+}
+
+/// Panics unless a rotation over a segment table has `segments` as one, with
+/// the queries at offset 0 on the rows of the keys: the rotating kernels read
+/// the table at each row of q and k.
+fn check_rope_segments(
+    q: &UnifiedTensor,
+    k: &UnifiedTensor,
+    segments: &UnifiedTensor,
+    opts: &AttentionOptions,
+) {
+    assert!(
+        is_segment_table(segments) && opts.causal_offset == 0 && q.shape.get(1) == k.shape.get(1),
+        "RoPE over a segment table takes queries and keys on the same rows at offset 0, \
+         got {:?}, {:?} and a table {:?} at {}",
+        q.shape,
+        k.shape,
+        segments.shape,
+        opts.causal_offset
+    );
 }
 
 /// `[seq, dim]` tensor viewed as `[1, seq, 1, dim]`.

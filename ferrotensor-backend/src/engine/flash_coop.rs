@@ -109,6 +109,8 @@ fn rows_for(forced: u32, shape: Shape) -> u32 {
 /// RoPE inside the kernels: base frequency, the position of row 0 of Q
 /// and of K (row `j` of either sits at position `pos + j`), and the table of
 /// inverse frequencies of a scaled RoPE, which replaces `theta` when given.
+/// With a segment table, row `j` sits at its place inside its own segment
+/// instead, and `pos` is 0.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rope<'a> {
     pub theta: f32,

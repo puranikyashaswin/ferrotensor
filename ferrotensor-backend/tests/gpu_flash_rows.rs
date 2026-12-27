@@ -458,6 +458,198 @@ fn flash_with_a_segment_table_matches_each_segment_alone() {
     assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
 }
 
+/// [`rope_host`] over one batch row of sequences packed end to end, each
+/// from position 0.
+fn rope_segments_host(
+    x: &[f32],
+    heads: usize,
+    lengths: &[usize],
+    rope: (f32, u32, Option<&[f32]>),
+    inverse: bool,
+) -> Vec<f32> {
+    let mut start = 0;
+    lengths
+        .iter()
+        .flat_map(|&len| {
+            let rows = &x[start * heads * HEAD..(start + len) * heads * HEAD];
+            start += len;
+            rope_host(rows, (1, len, heads), rope, inverse)
+        })
+        .collect()
+}
+
+/// The RoPE entry points over a segment table, on the scalar kernels (over
+/// rotated copies) and the cooperative ones (rotating as they load): every
+/// sequence sees its own keys only, and the results match a CPU reference
+/// that rotates each sequence from position 0. Attention reads positions only
+/// as differences, so this holds the rotations of q and k, and of their
+/// gradients, to each other and not to a starting position.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_rope_with_a_segment_table_matches_cpu() {
+    let (_lock, g) = gpu();
+    let active = g.engine.flash_coop_active();
+    let mut kernels = vec![None];
+    if g.engine.flash_coop_available() {
+        kernels.extend([Some(32), Some(64)]);
+    } else {
+        eprintln!(
+            "flash_rope_with_a_segment_table_matches_cpu: {} has no \
+             cooperative matrices, the scalar kernels only",
+            g.ctx.adapter_info()
+        );
+    }
+    // Rotation takes the queries on the rows of the keys.
+    let packed = PACKED
+        .iter()
+        .filter(|(rows_of, sq, ..)| rows_of[0].iter().sum::<usize>() == *sq);
+    for (n, &(rows_of, sq, (h, hkv), causal)) in packed.enumerate() {
+        let c = case(rows_of.len(), (sq, sq), (h, hkv), causal);
+        let theta = 10_000.0_f32;
+        // Every other case takes a table that no theta reproduces.
+        let table = (n % 2 == 1).then(|| llama3_freqs(f64::from(theta)));
+        let device_table = table
+            .as_deref()
+            .map(|t| RopeFreqs::new(&g.ctx, t, HEAD).unwrap());
+        let rope = (theta, 0, table.as_deref());
+        let name = format!(
+            "{} segments {rows_of:?} scaled={}",
+            c.name(),
+            table.is_some()
+        );
+        let inputs = c.inputs(1300 + 4 * n as u64);
+        let [q, k, v, dout] = &inputs;
+        let segments: Vec<f32> = rows_of
+            .iter()
+            .flat_map(|lengths| read(g, &segment_mask(&g.ctx, lengths)))
+            .collect();
+        let segments = upload(g, &segments, &[rows_of.len(), sq, 2]);
+        let opts = AttentionOptions {
+            causal,
+            ..AttentionOptions::default()
+        };
+        let (tq, tk, tv, tdo) = (
+            upload(g, q, &[c.b, sq, h, HEAD]),
+            upload(g, k, &[c.b, sq, hkv, HEAD]),
+            upload(g, v, &[c.b, sq, hkv, HEAD]),
+            upload(g, dout, &[c.b, sq, h, HEAD]),
+        );
+        for &rows in &kernels {
+            // The cooperative kernels stage the rotated values as f16.
+            let round = |x: Vec<f32>| if rows.is_some() { f16_round(&x) } else { x };
+            let mut want = Outputs {
+                out: Vec::new(),
+                lse: Vec::new(),
+                grads: [Vec::new(), Vec::new(), Vec::new()],
+            };
+            for (row, lengths) in rows_of.iter().enumerate() {
+                let bounds: Vec<(usize, usize)> = lengths
+                    .iter()
+                    .scan(0, |start, &len| {
+                        let segment = (*start, *start + len);
+                        *start += len;
+                        Some(std::iter::repeat_n(segment, len))
+                    })
+                    .flatten()
+                    .collect();
+                let visible = |i: usize, j: usize| {
+                    let (start, end) = bounds[i];
+                    j >= start && j < end && (!causal || j <= i)
+                };
+                let q_rows = row * sq * h * HEAD..(row + 1) * sq * h * HEAD;
+                let kv_rows = row * sq * hkv * HEAD..(row + 1) * sq * hkv * HEAD;
+                let dims = (1, sq, sq, h, hkv, HEAD);
+                let q = round(rope_segments_host(
+                    &q[q_rows.clone()],
+                    h,
+                    lengths,
+                    rope,
+                    false,
+                ));
+                let k = round(rope_segments_host(
+                    &k[kv_rows.clone()],
+                    hkv,
+                    lengths,
+                    rope,
+                    false,
+                ));
+                let (v, dout) = (&v[kv_rows], &dout[q_rows]);
+                let (out, probs) = cpu_attention(&q, &k, v, None, dims, visible);
+                let (dq, dk, dv) = cpu_attention_backward(&q, &k, v, dout, &probs, dims);
+                want.out.extend(out);
+                want.lse
+                    .extend(cpu_attention_lse(&q, &k, None, dims, visible));
+                want.grads[0].extend(rope_segments_host(&dq, h, lengths, rope, true));
+                want.grads[1].extend(rope_segments_host(&dk, hkv, lengths, rope, true));
+                want.grads[2].extend(dv);
+            }
+
+            g.engine.set_flash_coop(rows.is_some());
+            g.engine.set_flash_rows(rows.unwrap_or(0));
+            let runs = g.engine.flash_coop_runs();
+            let out = zeros(g, &[c.b, sq, h, HEAD]);
+            let stats = zeros(g, &[c.b, h, sq, 2]);
+            g.engine.flash_attention_v2_rope_segments_with_stats(
+                &g.ctx,
+                &tq,
+                &tk,
+                &tv,
+                &out,
+                Some(&stats),
+                &opts,
+                &segments,
+                (theta, device_table.as_ref()),
+            );
+            let (gq, gk, gv) = (
+                zeros(g, &[c.b, sq, h, HEAD]),
+                zeros(g, &[c.b, sq, hkv, HEAD]),
+                zeros(g, &[c.b, sq, hkv, HEAD]),
+            );
+            g.engine
+                .flash_attention_v2_rope_segments_backward_with_stats(
+                    &g.ctx,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &out,
+                    &tdo,
+                    [&gq, &gk, &gv],
+                    &stats,
+                    &opts,
+                    &segments,
+                    (theta, device_table.as_ref()),
+                );
+            let routed = u64::from(rows.is_some());
+            assert_eq!(
+                g.engine.flash_coop_runs(),
+                (runs.0 + routed, runs.1 + routed),
+                "{name}: routed"
+            );
+            let with = rows.map_or_else(|| "scalar".to_string(), |r| format!("{r} rows"));
+            assert_near(
+                &format!("fwd {name} {with}"),
+                &read(g, &out),
+                &want.out,
+                (2e-3, 1e-2),
+            );
+            let lse: Vec<f32> = read(g, &stats).iter().skip(1).step_by(2).copied().collect();
+            assert_near(&format!("lse {name} {with}"), &lse, &want.lse, (1e-3, 1e-3));
+            for ((label, got), want) in ["dq", "dk", "dv"].iter().zip([gq, gk, gv]).zip(&want.grads)
+            {
+                let atol = 0.01 * max_abs(want);
+                assert_near(
+                    &format!("{label} {name} {with}"),
+                    &read(g, &got),
+                    want,
+                    (atol, 2e-2),
+                );
+            }
+        }
+    }
+    g.engine.set_flash_coop(active);
+    g.engine.set_flash_rows(0);
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn flash_picks_32_rows_only_when_64_would_leave_sms_idle() {

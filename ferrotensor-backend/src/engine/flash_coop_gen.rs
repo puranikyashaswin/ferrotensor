@@ -93,6 +93,18 @@ impl Config {
         }
     }
 
+    /// The RoPE position of row `row` of Q or K: the row itself, or with a
+    /// segment table its place inside its own segment, so that every packed
+    /// sequence starts at position 0. A rotating call with a table has its
+    /// queries and keys at the same rows.
+    fn rope_pos(self, row: &str) -> String {
+        if self.segments {
+            format!("{row} - fc_segment(b, {row}, p.seq_k).x")
+        } else {
+            row.to_owned()
+        }
+    }
+
     /// 16-row blocks covered by the 4 subgroups of 32 threads.
     fn rb(self) -> u32 {
         self.br / 16
@@ -460,6 +472,7 @@ fn emit_store_accs(w: &mut String, c: Config, acc_prefix: &str) {
 #[allow(clippy::too_many_arguments)]
 fn emit_stage_pair(
     w: &mut String,
+    c: Config,
     indent: &str,
     count_const: &str,
     row0: &str,
@@ -490,7 +503,7 @@ fn emit_stage_pair(
 {indent}        b_lo = {src2}[base];
 {indent}        b_hi = {src2}[base + 8u];
 {indent}        if (rope) {{
-{indent}            let rp = fc_rot(row, c4, a_lo, a_hi);
+{indent}            let rp = fc_rot({pos}, c4, a_lo, a_hi);
 {indent}            a_lo = rp.a;
 {indent}            a_hi = rp.b;
 {indent}        }}
@@ -506,7 +519,8 @@ fn emit_stage_pair(
 {indent}    {dst2}[o] = bl.x; {dst2}[o + 1u] = bl.y; {dst2}[o + 2u] = bl.z; {dst2}[o + 3u] = bl.w;
 {indent}    {dst2}[o + 32u] = bh.x; {dst2}[o + 33u] = bh.y; {dst2}[o + 34u] = bh.z; {dst2}[o + 35u] = bh.w;
 {indent}}}
-"
+",
+        pos = c.rope_pos("row"),
     );
 }
 
@@ -583,7 +597,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             lo = fc_q[base];
             hi = fc_q[base + 8u];
             if (rope) {{
-                let rp = fc_rot(row, c4, lo, hi);
+                let rp = fc_rot({pos}, c4, lo, hi);
                 lo = rp.a;
                 hi = rp.b;
             }}
@@ -596,7 +610,8 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         fc_ta[o + 32u] = hh.x; fc_ta[o + 33u] = hh.y; fc_ta[o + 34u] = hh.z; fc_ta[o + 35u] = hh.w;
     }}
     workgroupBarrier();
-"
+",
+        pos = c.rope_pos("row"),
     );
     emit_load_a(w, c, "    ", "fq", "fc_ta", 64);
     let _ = write!(
@@ -614,6 +629,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     emit_key_loop(w, c);
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "k0",
@@ -753,6 +769,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     );
     emit_stage_pair(
         w,
+        c,
         "    ",
         "FC_QE",
         "qb * FC_BR",
@@ -780,6 +797,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     emit_key_loop(w, c);
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "k0",
@@ -843,7 +861,7 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         if (rope) {{
             for (var e = 0u; e < FC_NC / 2u; e++) {{
                 let c = FC_LPR * e + q;
-                let g = fc_inv_rot(i, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
+                let g = fc_inv_rot({pos}, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
                 fc_dq[ob + c] = g.x;
                 fc_dq[ob + c + 32u] = g.y;
             }}
@@ -859,7 +877,8 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         fc_dq[((b * p.seq_q + qb * FC_BR) * p.num_heads + h) * 64u] = bitcast<f32>(0x7fc00000u);
     }}
 }}
-"
+",
+        pos = c.rope_pos("i"),
     );
 }
 
@@ -891,6 +910,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let _ = writeln!(w, "    var overflow = false;");
     emit_stage_pair(
         w,
+        c,
         "    ",
         "FC_QE",
         "k0",
@@ -911,6 +931,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     emit_query_loop(w, c);
     emit_stage_pair(
         w,
+        c,
         "        ",
         "FC_TE",
         "q0",
@@ -995,7 +1016,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         if (rope) {{
             for (var e = 0u; e < FC_NC / 2u; e++) {{
                 let c = FC_LPR * e + q;
-                let g = fc_inv_rot(kr, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
+                let g = fc_inv_rot({pos}, c, fc_ss[rl * FC_SF + c], fc_ss[rl * FC_SF + c + 32u]);
                 fc_dk[out_off + c] = g.x;
                 fc_dk[out_off + c + 32u] = g.y;
             }}
@@ -1006,7 +1027,8 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
         }}
     }}
     workgroupBarrier();
-"
+",
+        pos = c.rope_pos("kr"),
     );
     emit_store_accs(w, c, "dv");
     let _ = write!(
