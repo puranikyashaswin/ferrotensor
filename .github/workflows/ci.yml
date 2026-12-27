@@ -176,6 +176,13 @@ jobs:
         with:
           name: hardware-report-lavapipe
           path: reports/
+      # The capture in tests/data is meant for this job's adapter, so a run that
+      # compares nothing fails. The last step, so that it keeps no other from
+      # running.
+      - name: f32 output bits against the capture
+        env:
+          FERROTENSOR_REQUIRE_F32_BITS: "1"
+        run: cargo test --release -p ferrotensor-backend --test act_f32_bits -- --ignored --test-threads=1
 
   gpu-qwen4:
     name: Qwen4 parity tests (software Vulkan)

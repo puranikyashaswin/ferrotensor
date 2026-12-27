@@ -8,7 +8,9 @@
 //! type, on the adapter named in the first line of that file. The bits of
 //! `exp`, `tanh` and the like differ by driver, so the hashes are compared on
 //! that adapter only; anywhere else the test still runs every kernel twice and
-//! checks that the two runs agree.
+//! checks that the two runs agree. The CI step that is meant to compare them sets
+//! `FERROTENSOR_REQUIRE_F32_BITS=1`, and there a run that compares nothing
+//! fails.
 //!
 //! To capture again, when an f32 result is meant to change, run with
 //! `--nocapture` and copy the printed lines into the file.
@@ -25,6 +27,7 @@ use ferrotensor_backend::{
 };
 
 const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/act_f32_bits.txt");
+const REQUIRE: &str = "FERROTENSOR_REQUIRE_F32_BITS";
 
 /// The cases this file runs: one per kernel, or per route through it.
 const CASES: usize = 80;
@@ -698,7 +701,12 @@ fn f32_output_bits_match_the_capture() {
         panic!("no capture at {CAPTURE}; copy the lines above into it");
     };
     if captured_adapter != adapter {
-        println!("captured on `{captured_adapter}`, running on `{adapter}`: bits not compared");
+        let why = format!("captured on `{captured_adapter}`, running on `{adapter}`");
+        assert!(
+            std::env::var(REQUIRE).as_deref() != Ok("1"),
+            "{REQUIRE}=1 and no bits were compared: {why}"
+        );
+        println!("{why}: bits not compared");
         return;
     }
     let before: Vec<&str> = lines.collect();
