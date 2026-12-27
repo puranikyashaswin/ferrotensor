@@ -25,14 +25,27 @@ struct Run {
     stderr: String,
 }
 
-/// Runs the binary with `args`, which must succeed, writing into `out`.
+/// The variable that lets passes take memory for speed.
+const HINT: &str = "FERROTENSOR_MEMORY_HINT";
+
+/// Runs the binary with `args`, which must succeed, writing into `out`, with
+/// the memory hint unset.
 fn run(args: &[&str], out: &Path, extra: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+    run_hinted(None, args, out, extra)
+}
+
+/// [`run`] with the memory hint `hint`.
+fn run_hinted(hint: Option<&str>, args: &[&str], out: &Path, extra: &[&str]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    command
         .args(args)
         .args(["--out", s(out), "--json", "--log-every", "1"])
         .args(extra)
-        .output()
-        .expect("run the ferrotensor binary");
+        .env_remove(HINT);
+    if let Some(hint) = hint {
+        command.env(HINT, hint);
+    }
+    let output = command.output().expect("run the ferrotensor binary");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
@@ -184,9 +197,11 @@ fn train_logs_the_same_losses_with_merged_passes() {
 
     let four = run(&args, &out("four"), &["--batches-per-pass", "4"]);
     assert_eq!(four.summary["batches_per_pass"], 4);
+    // A merged pass runs the head over one batch's rows at a time.
     assert!(
-        four.stderr
-            .contains("batches per pass: 4 (set with --batches-per-pass)"),
+        four.stderr.contains(
+            "batches per pass: 4 (set with --batches-per-pass; the head in chunks of 32 rows)"
+        ),
         "{}",
         four.stderr
     );
@@ -297,16 +312,17 @@ fn pretrain_takes_a_hand_set_number_down_to_what_the_gpu_can_bind() {
         .lines()
         .find(|line| line.starts_with("batches per pass: "))
         .expect("the line of the choice");
+    let whole = "(set with --batches-per-pass; the head in chunks of 512 rows)";
     assert!(
-        (k == 8 && line.ends_with("(set with --batches-per-pass)"))
-            || (k < 8 && line.contains("binds at most")),
+        (k == 8 && line.ends_with(whole)) || (k < 8 && line.contains("binds at most")),
         "{line}"
     );
 }
 
 /// 64 batches of 64 windows with 16 heads: all of them in one pass would put
 /// 4096 sequences, 65536 attention dispatch groups, over the 65535 a dimension
-/// may have. So a pass takes 32 batches, chosen or asked for.
+/// may have. So a pass takes 32 batches, asked for or chosen for speed. Chosen
+/// within the memory hint it takes fewer.
 #[test]
 #[ignore = "needs a GPU"]
 fn pretrain_keeps_an_attention_dispatch_within_the_group_limit() {
@@ -341,11 +357,16 @@ fn pretrain_keeps_an_attention_dispatch_within_the_group_limit() {
     ];
     let out = |name: &str| dir.path().join(name);
     let one = run(&args, &out("one"), &["--batches-per-pass", "1"]);
-    for (tag, extra) in [("auto", &[][..]), ("asked", &["--batches-per-pass", "64"])] {
-        let got = run(&args, &out(tag), extra);
+    let speed = run_hinted(Some("performance"), &args, &out("auto"), &[]);
+    let asked = run(&args, &out("asked"), &["--batches-per-pass", "64"]);
+    for (tag, got) in [("auto for speed", &speed), ("asked", &asked)] {
         assert_eq!(got.summary["batches_per_pass"], 32, "{tag}: {}", got.stderr);
-        assert_same(&one, &got, tag);
+        assert_same(&one, got, tag);
     }
+    let held = run(&args, &out("held"), &[]);
+    let k = held.summary["batches_per_pass"].as_u64().unwrap_or(1);
+    assert!(k > 1 && k < 32, "{}", held.stderr);
+    assert_same(&one, &held, "auto within the memory hint");
 }
 
 /// `pretrain` of a model from a small text, with and without merged passes.
