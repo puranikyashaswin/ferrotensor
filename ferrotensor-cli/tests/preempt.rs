@@ -13,7 +13,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{write_tiny_llama, write_tiny_tokenizer, write_token_bin, TempDir};
 use ferrotensor_trainer::checkpoint::TrainingCheckpoint;
@@ -179,8 +179,9 @@ struct HeldSave {
 }
 
 impl HeldSave {
-    /// Returns once a writer has opened the pipe at `path` and written into it.
-    fn at(path: &Path) -> Self {
+    /// Returns once `running` has opened the pipe at `path` and written into
+    /// it. Fails when the run ends without having done so.
+    fn at(path: &Path, running: &mut Running) -> Self {
         let (send, started) = channel();
         let reader = path.to_path_buf();
         std::thread::spawn(move || {
@@ -189,7 +190,24 @@ impl HeldSave {
             file.read_exact(&mut byte).expect("the first byte");
             send.send((file, byte[0])).expect("hand over the pipe");
         });
-        let (read_end, first) = started.recv_timeout(SILENCE).expect("a save starts");
+        let asked = Instant::now();
+        let (read_end, first) = loop {
+            // Asked before the wait: what the run wrote before it ended
+            // arrives within that wait.
+            let ended = running.child.try_wait().expect("the child");
+            if let Ok(held) = started.recv_timeout(Duration::from_secs(1)) {
+                break held;
+            }
+            if let Some(status) = ended {
+                while running.line().is_some() {}
+                panic!(
+                    "the run ended ({status}) before a save was written to {}:\n{}",
+                    path.display(),
+                    running.stderr
+                );
+            }
+            assert!(asked.elapsed() < SILENCE, "no save within {SILENCE:?}");
+        };
         Self {
             path: path.to_path_buf(),
             read_end,
@@ -586,7 +604,7 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
 
     let resumed = run(&parts, "60", &["--resume"]);
     let mut running = Running::start(&refs(&resumed));
-    let held = HeldSave::at(&pipe);
+    let held = HeldSave::at(&pipe, &mut running);
     running.child.kill().expect("SIGKILL");
     let done = running.finish();
     assert_eq!(done.status.signal(), Some(9), "{}", done.stderr);
@@ -636,13 +654,13 @@ fn a_signal_during_a_save_ends_with_a_checkpoint_that_resumes() {
         // A state file is larger than a pipe holds, so the save stays in
         // flight until it is released.
         let held = if periodic {
-            let held = HeldSave::at(&pipe);
+            let held = HeldSave::at(&pipe, &mut running);
             assert!(running.signal("TERM"));
             held
         } else {
             running.wait_for_step(2);
             assert!(running.signal("TERM"));
-            let held = HeldSave::at(&pipe);
+            let held = HeldSave::at(&pipe, &mut running);
             assert!(running.signal("TERM"));
             held
         };
