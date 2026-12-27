@@ -1,7 +1,9 @@
 //! The static arena on a GPU: kernel work served from planned slabs gives the
 //! values the buffer pool gives, without buffers made after the first step,
 //! and stays right when a step is longer than the plan, holds a tensor past
-//! its end, or binds two tensors of one slab.
+//! its end, or binds two tensors of one slab. Slabs released between two
+//! steps are freed and made again, and a pass larger than any before at its
+//! place frees them before it runs.
 //!
 //! Needs a GPU, so `#[ignore]`d by default:
 //!
@@ -125,6 +127,33 @@ fn one_tensor_too_many_is_counted() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn released_slabs_are_freed_and_made_again() {
+    let (ctx, engine) = gpu();
+    let x = input(300, 3);
+    let expected = bits(&work(&ctx, &engine, &x));
+    let mut arena = StaticArena::new(Arc::clone(&ctx));
+    for step in 0..4 {
+        arena.resume();
+        assert_eq!(bits(&work(&ctx, &engine, &x)), expected, "step {step}");
+        arena.finish_step().unwrap();
+        let held: u64 = ctx.arena_slab_bytes().iter().sum();
+        assert!(held > 0, "step {step}");
+        let live = ctx.memory().live_bytes();
+        arena.release_slabs();
+        assert!(ctx.arena_slab_bytes().is_empty(), "step {step}");
+        assert!(ctx.memory().live_bytes() + held <= live, "step {step}");
+        assert_eq!(arena.stats().arena_bytes, held, "step {step}");
+        // Work between two steps, as an evaluation is.
+        assert_eq!(bits(&work(&ctx, &engine, &x)), expected, "step {step}");
+    }
+    let stats = arena.stats();
+    assert_eq!((stats.steps, stats.replans), (4, 0), "{stats:?}");
+    assert_eq!(stats.allocations_after_first_step, 0, "{stats:?}");
+    assert_eq!(stats.served, 3 * 8, "{stats:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn a_longer_step_takes_from_the_pool_and_is_planned_again() {
     let (ctx, engine) = gpu();
     let lengths = [64, 64, 640, 640, 64, 640];
@@ -161,6 +190,42 @@ fn a_longer_step_takes_from_the_pool_and_is_planned_again() {
         &[allocations[2]; 4],
         "planned again: {allocations:?}"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_larger_pass_frees_the_slabs_before_it_runs() {
+    let (ctx, engine) = gpu();
+    // Two passes a step. The second one grows in the third step, though not
+    // past what the first one had before.
+    let steps = [[640, 64], [640, 64], [64, 640], [64, 640]];
+    let kept = input(64, 9);
+    let mut arena = StaticArena::new(Arc::clone(&ctx));
+    let mut allocations = Vec::new();
+    for (step, lengths) in steps.iter().enumerate() {
+        let inputs = [input(lengths[0], step), input(lengths[1], step + 1)];
+        let expected = inputs.each_ref().map(|x| bits(&work(&ctx, &engine, x)));
+        ctx.arena_fill(0xFF);
+        arena.resume_sized(&[lengths[0] as u64]);
+        // Held into the second pass, as gradients are.
+        let held = UnifiedTensor::new(&ctx, &kept, &[64]);
+        assert_eq!(bits(&work(&ctx, &engine, &inputs[0])), expected[0]);
+        arena.pause();
+        arena.resume_sized(&[lengths[1] as u64]);
+        let slabs: u64 = ctx.arena_slab_bytes().iter().sum();
+        assert_eq!(slabs == 0, step == 0 || step == 2, "step {step}");
+        assert_eq!(bits(&work(&ctx, &engine, &inputs[1])), expected[1]);
+        assert_eq!(bits(&read(&ctx, &held)), bits(&kept), "step {step}");
+        drop(held);
+        arena.finish_step().unwrap();
+        allocations.push(arena.stats().allocations_after_first_step);
+    }
+    let stats = arena.stats();
+    println!("{stats:?}, allocations after each step {allocations:?}");
+    assert_eq!((stats.steps, stats.replans), (4, 1), "{stats:?}");
+    assert_eq!(allocations[1], 0, "{allocations:?}");
+    assert!(allocations[2] > 0, "{allocations:?}");
+    assert_eq!(allocations[3], allocations[2], "planned again");
 }
 
 #[test]

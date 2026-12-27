@@ -353,6 +353,10 @@ impl Trainer {
     /// The plan is of the code the first micro-batch runs. A micro-batch that
     /// runs other code, such as the one sequence left over at the end of an
     /// epoch of batches, takes its tensors from the pool.
+    ///
+    /// The slabs stay between micro-batches. Call
+    /// [`release_arena_slabs`](Self::release_arena_slabs) before other work
+    /// that needs their memory.
     pub fn with_static_arena(mut self) -> Self {
         self.static_arena = Some(TrainerArena::new(&self.ctx));
         self
@@ -364,11 +368,35 @@ impl Trainer {
         self.static_arena.as_ref().map(|state| state.arena.stats())
     }
 
-    /// Runs one micro-batch of `path` inside the arena's open step, and ends
-    /// the step when the micro-batch closed the accumulation window.
+    /// Frees the static arena's slabs until the next micro-batch, so that
+    /// other work, such as an evaluation, has their memory. The plan is kept.
+    /// Inside an accumulation window, what the window still holds (its
+    /// gradients, for one) moves to buffers of its own. Does nothing without
+    /// an arena.
+    pub fn release_arena_slabs(&mut self) {
+        if let Some(state) = &mut self.static_arena {
+            state.arena.release_slabs();
+        }
+    }
+
+    /// The size of a micro-batch of `rows` rows of `len` tokens, as the arena
+    /// compares it: with the rows its loss is taken at, `supervised`, when
+    /// the head runs over those alone.
+    fn micro_size(&self, rows: usize, len: usize, supervised: usize) -> [u64; 3] {
+        let head = if self.head_on_supervised_rows {
+            supervised
+        } else {
+            0
+        };
+        [rows as u64, len as u64, head as u64]
+    }
+
+    /// Runs one micro-batch of `path` and `size` inside the arena's open step,
+    /// and ends the step when the micro-batch closed the accumulation window.
     fn in_arena<T>(
         &mut self,
         path: ArenaPath,
+        size: [u64; 3],
         work: impl FnOnce(&mut Self) -> Result<T, TrainError>,
     ) -> Result<T, TrainError> {
         let mut served = false;
@@ -376,7 +404,7 @@ impl Trainer {
             served = *state.path.get_or_insert(path) == path;
             if served {
                 state.used = true;
-                state.arena.resume();
+                state.arena.resume_sized(&size);
             } else {
                 state.arena.leave_to_pool();
             }
@@ -499,7 +527,10 @@ impl Trainer {
         loss_mask: Option<&[u8]>,
         train_params: &[Tensor],
     ) -> Result<StepStats, TrainError> {
-        self.in_arena(ArenaPath::Sequence, |t| {
+        let len = input_ids.len().min(target_ids.len());
+        let supervised = loss_mask.map_or(len, |m| supervised_positions(&m[..m.len().min(len)]));
+        let size = self.micro_size(1, len, supervised);
+        self.in_arena(ArenaPath::Sequence, size, |t| {
             t.train_sequence(input_ids, target_ids, loss_mask, train_params)
         })?;
         // The stats of earlier sequences still deferred stay for
@@ -984,7 +1015,9 @@ impl Trainer {
 
         if !self.model.supports_batching() || seqs.len() < 2 {
             for (input_ids, target_ids, loss_mask) in seqs {
-                self.in_arena(ArenaPath::Sequence, |t| {
+                let len = input_ids.len().min(target_ids.len());
+                let size = self.micro_size(1, len, supervised_positions(loss_mask));
+                self.in_arena(ArenaPath::Sequence, size, |t| {
                     t.train_sequence(input_ids, target_ids, Some(loss_mask), train_params)
                 })?;
             }
@@ -999,7 +1032,19 @@ impl Trainer {
                 .saturating_sub(self.step_in_accum)
                 .max(1);
             let (chunk, tail) = rest.split_at(room.min(rest.len()));
-            self.in_arena(ArenaPath::Chunk, |t| t.train_chunk(chunk, train_params))?;
+            let longest = chunk
+                .iter()
+                .map(|s| s.0.len().min(s.1.len()))
+                .max()
+                .unwrap_or(0);
+            let size = self.micro_size(
+                chunk.len(),
+                padded_length(longest, chunk.len(), self.length_bucket),
+                chunk.iter().map(|s| supervised_positions(s.2)).sum(),
+            );
+            self.in_arena(ArenaPath::Chunk, size, |t| {
+                t.train_chunk(chunk, train_params)
+            })?;
             rest = tail;
         }
         Ok(self.take_read_stats())
@@ -1053,6 +1098,11 @@ impl Trainer {
         };
         self.loss_and_step(&out, labels, chunk.len(), false, train_params)
     }
+}
+
+/// The positions of `mask` the loss is taken at.
+fn supervised_positions(mask: &[u8]) -> usize {
+    mask.iter().filter(|&&m| m != 0).count()
 }
 
 /// L2 norm over all gradient tensors: partial sums of squares on the GPU,

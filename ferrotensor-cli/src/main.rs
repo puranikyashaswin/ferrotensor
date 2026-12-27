@@ -3451,6 +3451,7 @@ async fn train_with_flag(
                         && step.is_multiple_of(args.eval_every)
                         && step < total_steps
                     {
+                        trainer.release_arena_slabs();
                         let (loss, _) =
                             evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
                         eprintln!("eval @ {step}: loss {loss:.4} ppl {:.3}", loss.exp());
@@ -3467,6 +3468,7 @@ async fn train_with_flag(
                         && step.is_multiple_of(args.eval_every)
                         && step < total_steps
                     {
+                        trainer.release_arena_slabs();
                         eval_now = Some(dpo_eval_line(
                             &base,
                             &trainer.model,
@@ -3551,6 +3553,11 @@ async fn train_with_flag(
         let json = is_root.then(|| args.out.join(profile_report::FILE_NAME));
         p.finish(json.as_deref())?;
     }
+    // No step follows: the last evaluation and the sample get the memory. The
+    // arena's numbers are those of the steps, so they are taken first.
+    let arena_stats = trainer.arena_stats();
+    trainer.release_arena_slabs();
+
     // --keep-best: the last step is the last candidate. The adapter path keeps
     // the best step; the last step is saved there only when it is the best, or
     // when no evaluation gave a finite loss.
@@ -3606,7 +3613,7 @@ async fn train_with_flag(
     } else {
         save(&trainer, step, best, &adapter_path, None, None)?;
     }
-    if let Some(stats) = trainer.arena_stats().filter(|s| s.arena_bytes > 0) {
+    if let Some(stats) = arena_stats.filter(|s| s.arena_bytes > 0) {
         eprintln!("{}", memory_report::arena_line(&stats));
     }
     eprintln!(

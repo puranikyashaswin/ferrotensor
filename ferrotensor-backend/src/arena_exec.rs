@@ -18,7 +18,9 @@
 //! type and the rank, the `n`th of a kind in this step to the `n`th planned.
 //! One that does not fit its place, or whose place is still in use, comes from
 //! the buffer pool instead, so a step that differs from the planned one stays
-//! correct.
+//! correct. A caller that knows beforehand that work is larger than planned
+//! opens the step with [`WgpuContext::arena_retrace`], which frees the slabs
+//! and traces the rest of the step for a new layout.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::{discriminant, Discriminant};
@@ -95,6 +97,9 @@ pub struct StepTrace {
     pub apart: Vec<(usize, usize)>,
     /// Temporaries the installed layout had no free place for.
     pub misfits: u64,
+    /// Whether the step gave the installed layout up, see
+    /// [`WgpuContext::arena_retrace`].
+    pub retraced: bool,
 }
 
 /// A range of one slab.
@@ -194,6 +199,7 @@ struct Window {
     taken: BTreeMap<(usize, u64), u64>,
     apart: HashSet<(usize, usize)>,
     misfits: u64,
+    retraced: bool,
     /// Bytes of pool buffers dropped since the last wait, in a traced step.
     dropped: u64,
 }
@@ -223,6 +229,16 @@ impl Window {
             self.apart.insert((a.min(b), a.max(b)));
         }
     }
+
+    /// The served temporaries that are still held, each with what `target`
+    /// says its stand-in stands for.
+    fn still_held(&self, target: impl Fn(&Buffer) -> Option<Target>) -> Vec<(Buffer, Target)> {
+        self.by_buffer
+            .iter()
+            .filter(|&(_, &node)| self.nodes.get(node).is_some_and(|n| n.in_arena))
+            .filter_map(|(buffer, _)| Some((buffer.clone(), target(buffer)?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -238,6 +254,9 @@ struct Inner {
     window: Option<Window>,
     windows: u64,
     counters: ArenaCounters,
+    /// Whether slabs given up for a traced step are still to be made again,
+    /// which counts them.
+    regrow: bool,
     /// The pool's cap and overflow setting, to put back after a traced step.
     pool_settings: Option<(u64, bool)>,
     bind_groups: Option<Arc<BindGroupCache>>,
@@ -406,7 +425,7 @@ impl Arena {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let window = inner.window.as_mut()?;
-        if !inner.slots.is_empty() {
+        if !inner.slots.is_empty() || window.retraced {
             inner.counters.allocated += 1;
         }
         let node = window.push(buffer, site, wgpu_buffer_size(bytes), false);
@@ -715,48 +734,66 @@ impl WgpuContext {
             });
             inner.bind_groups = Some(Arc::clone(self.pool.bind_groups()));
             if inner.slots.is_empty() {
-                inner.pool_settings = Some((self.pool.max_pooled_bytes(), self.pool.overflow()));
-                self.pool.set_overflow(false);
-                self.pool.set_max_pooled_bytes(0);
+                self.keep_no_idle_buffers(&mut inner);
             }
         }
         self.arena.capturing.store(true, Ordering::Release);
         self.arena.settle(&inner);
     }
 
-    /// Sets the open step aside: tensors made from now on are not its
-    /// temporaries. Drops of its temporaries still count.
-    pub fn arena_pause(&self) {
-        self.arena.capturing.store(false, Ordering::Release);
-    }
-
-    /// Ends the open step and returns what it did; an empty trace when none is
-    /// open. A served tensor that is still held is moved to a buffer of its
-    /// own, so that the next step cannot write over it.
-    pub fn arena_close(&self) -> StepTrace {
+    /// Opens a step, or takes up the paused one, that the installed layout is
+    /// too small for. The slabs are freed first, so that they are not held
+    /// next to buffers for the same work, and served tensors still held move
+    /// to buffers of their own. The rest of the step comes from the pool and
+    /// is traced as a first step is, for a new layout. Call it between two
+    /// pieces of work, not between binding a tensor and dispatching.
+    pub fn arena_retrace(&self) {
         self.arena_pause();
-        let (window, outlived, settings) = {
+        let held = {
             let mut inner = self.arena.lock();
             let inner = &mut *inner;
-            let settings = inner.pool_settings.take();
-            let Some(window) = inner.window.take() else {
-                return StepTrace::default();
-            };
-            let outlived: Vec<(Buffer, Target)> = window
-                .by_buffer
-                .iter()
-                .filter(|&(_, &node)| window.nodes.get(node).is_some_and(|n| n.in_arena))
-                .filter_map(|(buffer, _)| {
-                    Some((buffer.clone(), inner.targets.get(buffer)?.clone()))
-                })
-                .collect();
-            (window, outlived, settings)
+            match inner.window.as_mut() {
+                Some(window) => {
+                    let held = window.still_held(|stand| inner.targets.get(stand).cloned());
+                    for (stand, _) in &held {
+                        if let Some(&node) = window.by_buffer.get(stand) {
+                            if let Some(node) = window.nodes.get_mut(node) {
+                                node.in_arena = false;
+                            }
+                        }
+                    }
+                    window.taken.clear();
+                    held
+                }
+                None => Vec::new(),
+            }
         };
-        if let Some((max, overflow)) = settings {
-            self.pool.set_max_pooled_bytes(max);
-            self.pool.set_overflow(overflow);
+        self.move_out(held);
+        // Frees the slabs and the pool's idle buffers.
+        self.arena_install(&ArenaLayout::default());
+        self.arena_resume();
+        let mut inner = self.arena.lock();
+        inner.regrow = true;
+        if let Some(window) = &mut inner.window {
+            window.retraced = true;
         }
-        for (stand, target) in outlived {
+        if inner.pool_settings.is_none() {
+            self.keep_no_idle_buffers(&mut inner);
+        }
+    }
+
+    /// Has the pool keep nothing while a step is traced, so that the step
+    /// leaves no idle buffers behind.
+    fn keep_no_idle_buffers(&self, inner: &mut Inner) {
+        inner.pool_settings = Some((self.pool.max_pooled_bytes(), self.pool.overflow()));
+        self.pool.set_overflow(false);
+        self.pool.set_max_pooled_bytes(0);
+    }
+
+    /// Moves served tensors that are still held out of the slabs: each gets a
+    /// buffer of its own with its value, and its place a new stand-in.
+    fn move_out(&self, held: Vec<(Buffer, Target)>) {
+        for (stand, target) in held {
             let own = storage(&self.device, "Arena Outlived", target.capacity);
             self.record(|encoder| {
                 encoder.copy_buffer_to_buffer(&target.buffer, target.offset, &own, 0, target.bytes);
@@ -781,6 +818,34 @@ impl WgpuContext {
             inner.moved_out.insert(stand);
             inner.counters.allocated += 1;
         }
+    }
+
+    /// Sets the open step aside: tensors made from now on are not its
+    /// temporaries. Drops of its temporaries still count.
+    pub fn arena_pause(&self) {
+        self.arena.capturing.store(false, Ordering::Release);
+    }
+
+    /// Ends the open step and returns what it did; an empty trace when none is
+    /// open. A served tensor that is still held is moved to a buffer of its
+    /// own, so that the next step cannot write over it.
+    pub fn arena_close(&self) -> StepTrace {
+        self.arena_pause();
+        let (window, held, settings) = {
+            let mut inner = self.arena.lock();
+            let inner = &mut *inner;
+            let settings = inner.pool_settings.take();
+            let Some(window) = inner.window.take() else {
+                return StepTrace::default();
+            };
+            let held = window.still_held(|stand| inner.targets.get(stand).cloned());
+            (window, held, settings)
+        };
+        if let Some((max, overflow)) = settings {
+            self.pool.set_max_pooled_bytes(max);
+            self.pool.set_overflow(overflow);
+        }
+        self.move_out(held);
         self.arena.settle(&self.arena.lock());
         let mut apart: Vec<(usize, usize)> = window.apart.into_iter().collect();
         apart.sort_unstable();
@@ -788,6 +853,7 @@ impl WgpuContext {
             nodes: window.nodes,
             apart,
             misfits: window.misfits,
+            retraced: window.retraced,
         }
     }
 
@@ -799,7 +865,7 @@ impl WgpuContext {
         let (kept, again) = {
             let mut inner = self.arena.lock();
             let inner = &mut *inner;
-            let again = !inner.slabs.is_empty();
+            let again = !inner.slabs.is_empty() || std::mem::take(&mut inner.regrow);
             for slot in inner.slots.drain(..) {
                 if let Some(stand) = slot.stand_in {
                     inner.targets.remove(&*stand);

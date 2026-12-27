@@ -9,13 +9,15 @@
 //! An operation here is one birth or death of a tensor, counted through the
 //! step.
 //!
-//! A step that needs more than the plan holds (a longer batch, say) takes the
-//! rest from the buffer pool and is planned again when it ends, with every place
-//! as large as the larger of the two, at most [`MAX_REPLANS`] times. A shorter
-//! one fits the plan as it is. Work that runs other code than the plan was
-//! traced from, such as the one sequence left over at the end of an epoch, is
-//! left to the pool ([`StaticArena::leave_to_pool`]) so that it does not undo
-//! the plan.
+//! A step with a tensor the plan has no free place for takes it from the buffer
+//! pool and is planned again when it ends, with every place as large as the
+//! larger of the two, at most [`MAX_REPLANS`] times. A shorter step mostly fits
+//! as it is, but one small enough to run other kernels may not. Before a pass
+//! larger than any before at its place, [`StaticArena::resume_sized`] frees the
+//! slabs, traces the rest of the step and plans again. Work that runs other code
+//! than the plan was traced from, such as the one sequence left over at the end
+//! of an epoch, is left to the pool ([`StaticArena::leave_to_pool`]) so that it
+//! does not undo the plan.
 
 use ferrotensor_backend::{
     plan_arena_apart, AllocSite, ArenaCounters, ArenaError, ArenaItem, ArenaLayout, ArenaLimits,
@@ -199,16 +201,28 @@ impl ArenaStats {
 
 /// Runs the steps of a training run from a static arena.
 ///
-/// Call [`resume`](Self::resume) before the work of a step,
+/// Call [`resume`](Self::resume) before the work of a step, or
+/// [`resume_sized`](Self::resume_sized) where its size is known and varies,
 /// [`pause`](Self::pause) around work that is not part of it, such as an
 /// evaluation between two accumulation passes, and
 /// [`finish_step`](Self::finish_step) once the optimizer has stepped and the
-/// gradients are dropped. Dropping it frees the slabs. A context runs one at a
-/// time.
+/// gradients are dropped. [`release_slabs`](Self::release_slabs) gives the
+/// slabs' memory to other work. Dropping it frees the slabs. A context runs
+/// one at a time.
 #[derive(Debug)]
 pub struct StaticArena {
     ctx: Arc<WgpuContext>,
     plan: Option<StepPlan>,
+    /// Whether [`release_slabs`](Self::release_slabs) freed the slabs of the
+    /// plan, so that the next step has to make them again.
+    released: bool,
+    /// The largest size of each pass of a step, by its place in the step, as
+    /// [`resume_sized`](Self::resume_sized) was told.
+    largest: Vec<Vec<u64>>,
+    /// Passes of the open step so far.
+    passes: usize,
+    /// Whether the open step outgrew the plan and is traced again.
+    retracing: bool,
     steps: u64,
     replans: u32,
     left_to_pool: u64,
@@ -223,6 +237,10 @@ impl StaticArena {
         Self {
             ctx,
             plan: None,
+            released: false,
+            largest: Vec::new(),
+            passes: 0,
+            retracing: false,
             steps: 0,
             replans: 0,
             left_to_pool: 0,
@@ -231,8 +249,46 @@ impl StaticArena {
     }
 
     /// Opens a step, or takes up the one [`pause`](Self::pause) set aside.
-    pub fn resume(&self) {
+    /// Slabs that [`release_slabs`](Self::release_slabs) freed are made again
+    /// first.
+    pub fn resume(&mut self) {
+        if std::mem::take(&mut self.released) {
+            if let Some(plan) = &self.plan {
+                self.ctx.arena_install(&plan.layout);
+            }
+        }
         self.ctx.arena_resume();
+    }
+
+    /// [`resume`](Self::resume) for a pass whose work has the size `size`,
+    /// such as its rows, their length and the rows its loss is taken at. A
+    /// pass larger in any of these than every pass before it at the same place
+    /// of a step is not served from the plan: the slabs are freed first, so
+    /// that they are not held next to buffers for the same work, and the rest
+    /// of the step is traced for a new plan.
+    pub fn resume_sized(&mut self, size: &[u64]) {
+        let pass = self.passes;
+        self.passes += 1;
+        let grew = match self.largest.get_mut(pass) {
+            Some(most) => {
+                let grew = size.iter().zip(most.iter()).any(|(now, most)| now > most);
+                for (most, &now) in most.iter_mut().zip(size) {
+                    *most = (*most).max(now);
+                }
+                grew
+            }
+            None => {
+                self.largest.push(size.to_vec());
+                true
+            }
+        };
+        if grew && self.plan.is_some() && !self.retracing {
+            self.ctx.arena_retrace();
+            self.released = false;
+            self.retracing = true;
+        } else {
+            self.resume();
+        }
     }
 
     /// Sets the open step aside.
@@ -247,6 +303,18 @@ impl StaticArena {
         self.left_to_pool += 1;
     }
 
+    /// Frees the slabs and the pool's idle buffers and keeps the plan, so that
+    /// other work, such as an evaluation, has their memory. The next
+    /// [`resume`](Self::resume) makes the slabs again. Inside a step, a tensor
+    /// still held moves to a buffer of its own.
+    pub fn release_slabs(&mut self) {
+        if self.plan.is_some() && !self.released {
+            self.ctx.arena_release();
+            self.released = true;
+            self.retracing = false;
+        }
+    }
+
     /// The plan the steps run from, once the first has ended.
     #[must_use]
     pub fn plan(&self) -> Option<&StepPlan> {
@@ -254,19 +322,26 @@ impl StaticArena {
     }
 
     /// Ends the open step. The first step is planned and the slabs are made; a
-    /// later one that had a tensor with no free place is planned again. Nothing
-    /// happens when no step is open.
+    /// later one that had a tensor with no free place, or that outgrew the
+    /// plan, is planned again. Nothing happens when no step is open.
     ///
     /// # Errors
     ///
     /// As [`plan_arena_apart`]; the steps then go on without a new plan.
     pub fn finish_step(&mut self) -> Result<(), ArenaError> {
         let trace = self.ctx.arena_close();
+        let passes = std::mem::take(&mut self.passes);
+        self.retracing = false;
         if trace.nodes.is_empty() {
             return Ok(());
         }
         self.steps += 1;
-        if self.plan.is_some() && (trace.misfits == 0 || self.replans >= MAX_REPLANS) {
+        // A step that outgrew the plan freed its slabs, so it needs a new one
+        // however often the plan was made before.
+        if self.plan.is_some()
+            && !trace.retraced
+            && (trace.misfits == 0 || self.replans >= MAX_REPLANS)
+        {
             return Ok(());
         }
         let limits = ArenaLimits::new(self.ctx.device.limits().max_buffer_size);
@@ -278,6 +353,8 @@ impl StaticArena {
             self.base = self.ctx.arena_counters();
         }
         self.plan = Some(plan);
+        // The new plan has places for this step's passes and no others.
+        self.largest.truncate(passes);
         Ok(())
     }
 
@@ -293,7 +370,12 @@ impl StaticArena {
         };
         let now = self.ctx.arena_counters();
         ArenaStats {
-            arena_bytes: self.ctx.arena_slab_bytes().iter().sum(),
+            // The plan's sizes while the slabs are freed.
+            arena_bytes: if self.released || self.retracing {
+                plan.layout.slab_bytes.iter().sum()
+            } else {
+                self.ctx.arena_slab_bytes().iter().sum()
+            },
             peak_live_bytes: plan.peak_live_bytes,
             slabs: plan.layout.slab_bytes.len(),
             planned_tensors: plan.planned,
@@ -353,6 +435,7 @@ mod tests {
             ],
             apart: vec![(0, 1), (1, 3), (1, 2)],
             misfits: 0,
+            retraced: false,
         };
         let plan = StepPlan::new(&trace, None, &ArenaLimits::new(1 << 30)).unwrap();
         // The third tensor takes the place of the first once that is dropped,
@@ -386,6 +469,7 @@ mod tests {
             ],
             apart: Vec::new(),
             misfits: 1,
+            retraced: false,
         };
         let old = StepPlan::new(&trace(4096, 256, false), None, &limits).unwrap();
         let new = StepPlan::new(&trace(512, 1024, true), Some(&old), &limits).unwrap();
@@ -397,6 +481,7 @@ mod tests {
             nodes: vec![node(a, 64, 1, None), node(a, 64, 2, Some(3))],
             apart: Vec::new(),
             misfits: 1,
+            retraced: false,
         };
         let after = StepPlan::new(&kept, Some(&new), &limits).unwrap();
         assert_eq!(places(&after), [None, Some((0, 0, 1024))]);

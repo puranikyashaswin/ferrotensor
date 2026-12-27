@@ -12,7 +12,8 @@
 
 use crate::data::PreferencePair;
 use crate::{
-    memory, padded_length, refuse_q8_trainable, ArenaPath, StepStats, TrainError, Trainer,
+    memory, padded_length, refuse_q8_trainable, supervised_positions, ArenaPath, StepStats,
+    TrainError, Trainer,
 };
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
@@ -700,7 +701,18 @@ impl Trainer {
                 .saturating_sub(self.step_in_accum)
                 .clamp(1, MAX_PAIRS_PER_PASS);
             let (chunk, tail) = rest.split_at(room.min(rest.len()));
-            let stats = self.in_arena(ArenaPath::Pairs, |t| {
+            let sides = chunk.iter().flat_map(|p| [&p.chosen, &p.rejected]);
+            let longest = sides
+                .clone()
+                .map(|s| s.input_ids.len().min(s.target_ids.len()))
+                .max()
+                .unwrap_or(0);
+            let size = self.micro_size(
+                2 * chunk.len(),
+                padded_length(longest, 2 * chunk.len(), self.length_bucket),
+                sides.map(|s| supervised_positions(&s.loss_mask)).sum(),
+            );
+            let stats = self.in_arena(ArenaPath::Pairs, size, |t| {
                 t.train_dpo_chunk(chunk, beta, train_params)
             })?;
             out.extend(stats);

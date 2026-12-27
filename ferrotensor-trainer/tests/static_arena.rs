@@ -19,7 +19,7 @@ use ferrotensor_autograd::{ArenaStats, Tensor};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
-use ferrotensor_trainer::{Batch, GradScaler};
+use ferrotensor_trainer::{Batch, GradScaler, Trainer};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -127,6 +127,16 @@ fn batch(seed: usize, sequences: usize, tokens: usize, vocab: usize) -> Batch {
 
 /// Trains a fresh model through `calls`, with or without the arena.
 fn run(setup: &Setup<'_>, arena: bool, calls: &[Call]) -> Run {
+    run_with(setup, arena, calls, &mut |_, _| {})
+}
+
+/// [`run`], doing `after` after each call.
+fn run_with(
+    setup: &Setup<'_>,
+    arena: bool,
+    calls: &[Call],
+    after: &mut dyn FnMut(&mut Trainer, &Gpu),
+) -> Run {
     let gpu = gpu();
     let (model, params) = model(&gpu, setup.dir, setup.weights);
     let mut trainer = trainer(&gpu, model, 1e-2)
@@ -162,6 +172,7 @@ fn run(setup: &Setup<'_>, arena: bool, calls: &[Call]) -> Run {
         }
         buffers.push(gpu.ctx.pool.buffers_created());
         peaks.push(gpu.ctx.memory().peak_total_bytes());
+        after(&mut trainer, &gpu);
     }
     losses.extend(
         trainer
@@ -270,6 +281,60 @@ fn twenty_steps_from_the_arena_are_the_pools_bit_for_bit() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn slabs_released_between_steps_are_made_again() {
+    let dir = TempDir::new("arena-release");
+    write_tiny_llama(dir.path());
+    let setup = Setup {
+        dir: dir.path(),
+        vocab: VOCAB,
+        weights: Weights::Lora,
+        accum: 4,
+    };
+    // Four steps of two calls each.
+    let calls: Vec<Call> = vec![(2, 24); 8];
+    let pool = run(&setup, false, &calls);
+    let release = |trainer: &mut Trainer, gpu: &Gpu| {
+        trainer.release_arena_slabs();
+        assert!(gpu.ctx.arena_slab_bytes().is_empty());
+    };
+    // Released after the calls that close a step.
+    let mut call = 0;
+    let between = run_with(&setup, true, &calls, &mut |trainer, gpu| {
+        call += 1;
+        if call % 2 == 0 {
+            release(trainer, gpu);
+        }
+    });
+    // Released after every call, so also inside a window, whose gradients
+    // then move out of the slabs.
+    let inside = run_with(&setup, true, &calls, &mut |trainer, gpu| {
+        release(trainer, gpu);
+    });
+    for released in [&between, &inside] {
+        assert_eq!(released.losses, pool.losses);
+        assert_eq!(released.weights, pool.weights);
+        let stats = released.arena;
+        assert_eq!(stats.steps, 4, "{stats:?}");
+        assert!(stats.served > 0 && stats.arena_bytes > 0, "{stats:?}");
+    }
+    let stats = between.arena;
+    assert_eq!(
+        (
+            stats.replans,
+            stats.moved,
+            stats.allocations_after_first_step
+        ),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    // The rest of a window does not line up with the places of a whole one,
+    // so it may be planned again; what moved out of the slabs is counted.
+    let stats = inside.arena;
+    assert!(stats.allocations_after_first_step > 0, "{stats:?}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn steps_of_other_shapes_still_train_right() {
     let dir = TempDir::new("arena-shapes");
     write_tiny_llama(dir.path());
@@ -337,6 +402,60 @@ fn a_run_that_changes_its_path_gets_a_new_plan() {
         (0, 0, 0),
         "{:?}",
         arena.arena
+    );
+}
+
+/// A micro-batch longer than any that came at its place of a step is not run
+/// next to the slabs: they are freed first, and the step is planned again.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_longer_micro_batch_is_not_held_next_to_the_slabs() {
+    let dims = Dims {
+        vocab: 512,
+        hidden: 256,
+        heads: 8,
+        kv_heads: 4,
+        layers: 4,
+        ffn: 1024,
+    };
+    let dir = TempDir::new("arena-grow");
+    write_llama(dir.path(), &dims);
+    let setup = Setup {
+        dir: dir.path(),
+        vocab: dims.vocab,
+        weights: Weights::Lora,
+        accum: 4,
+    };
+    let (short, long) = ((2, 64), (2, 192));
+    // Two steps with the long micro-batch first, then two with it second:
+    // longer than any second one before, though the slabs would hold it.
+    let calls = [long, short, long, short, short, long, short, long];
+    // The long micro-batch from the pool, with no slabs beside it.
+    let alone = run(&setup, true, &[short, long]);
+    let pool = run(&setup, false, &calls);
+    let mut slabs = Vec::new();
+    let arena = run_with(&setup, true, &calls, &mut |trainer, _| {
+        slabs.push(trainer.arena_stats().map_or(0, |s| s.arena_bytes));
+    });
+    assert_eq!(arena.losses, pool.losses);
+    assert_eq!(arena.weights, pool.weights);
+    println!(
+        "longer second micro-batch: peak {} B, alone {} B, slabs {} B; {} B from the pool; \
+         allocations after each call {:?}",
+        arena.peaks[5], alone.peaks[1], slabs[4], pool.peaks[5], arena.allocations
+    );
+    assert!(slabs[4] > 0);
+    assert!(
+        arena.peaks[5] < alone.peaks[1] + slabs[4] / 2,
+        "the slabs were held next to the longer micro-batch"
+    );
+    assert_eq!(arena.arena.replans, 1, "{:?}", arena.arena);
+    assert_eq!(arena.allocations[3], 0, "{:?}", arena.allocations);
+    // Planned again: the same step once more takes nothing from the pool.
+    assert_eq!(
+        arena.allocations[7], arena.allocations[5],
+        "{:?}",
+        arena.allocations
     );
 }
 

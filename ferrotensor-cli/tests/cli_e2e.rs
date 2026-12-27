@@ -3907,6 +3907,10 @@ fn the_static_arena_changes_no_result() {
         "--no-chat-template",
         "--batch-size",
         "2",
+        "--eval-data",
+        s(&pairs),
+        "--eval-every",
+        "3",
     ];
     for (name, extra) in [("pretrain", pretrain), ("sft", sft), ("dpo", dpo)] {
         let run = |switch: &[&str]| {

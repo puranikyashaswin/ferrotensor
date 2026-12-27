@@ -632,10 +632,19 @@ pool.
 
 The loss and the trained weights are the same bit for bit with it on and off.
 
-- A step that needs more than the plan holds (a longer sequence, a larger
-  batch) takes the rest from the buffer pool, and the arena is planned again
-  with the larger sizes. Shorter steps fit as they are. A run plans again at
-  most 64 times.
+- A micro-batch with more rows, a longer sequence or more rows with a loss
+  than any micro-batch before at its place in a step frees the slabs first, so
+  that they are not held next to buffers for the same work. The rest of that
+  step comes from the buffer pool, and the arena is planned again with the
+  larger sizes.
+- A tensor the plan has no free place for also comes from the pool, and the
+  arena is planned again after that step. A shorter micro-batch mostly fits,
+  but one small enough to run other kernels can have such tensors. Past 64
+  replans in a run they just come from the pool. Data whose lengths vary
+  therefore takes buffers after the first step.
+- The slabs are freed for an evaluation between steps, for the evaluation
+  after the last step and for the sample, so that these have their memory. The
+  next step makes them again.
 - Work that takes another path through the trainer than the first
   micro-batch did, such as one sequence left over from a batch at the end of
   an epoch, uses the pool. After four optimizer steps in a row without the
