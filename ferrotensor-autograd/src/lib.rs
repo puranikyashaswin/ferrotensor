@@ -21,6 +21,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod graph;
+pub use graph::BackwardError;
+use graph::{Edge, RecordedNode};
 mod fused;
 pub use fused::{
     AttentionGeometry, FusedAttentionNode, FusedGateUpNode, FusedLora, FusedProjections,
@@ -95,10 +98,43 @@ pub fn no_grad<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// A recorded op: maps the output gradient to one gradient per input.
+///
+/// # Every tensor the op trains is an input
+///
+/// [`inputs`](AutogradNode::inputs) is all the graph knows about an op. The
+/// output requires a gradient, and the op runs backward, only when a tensor
+/// listed there requires one. A trainable tensor the op reads but does not
+/// list gets no gradient from [`Tensor::backward`], hands none on to the op
+/// that made it, and is not cleared by [`Tensor::zero_grad_graph`].
+///
+/// An op that cannot list a tensor it trains has to add that gradient itself,
+/// with [`Tensor::accumulate_grad`], and `requires_grad` of its output has to
+/// be set by hand for the op to run whatever its inputs require.
+/// [`checkpoint_with_params`] does both for the weights a computation
+/// captured.
 pub trait AutogradNode {
-    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    /// Gradients for each of [`inputs`](AutogradNode::inputs), in order. The
+    /// one of an input that requires no gradient is never read, so a
+    /// placeholder of any size will do.
+    ///
+    /// [`Tensor::backward_release`] returns an error when there are more
+    /// gradients than inputs, or none for an input that requires one.
+    /// [`Tensor::backward`] drops a gradient that has no input, and panics
+    /// when an input that requires a gradient is left without any.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor>;
-    /// The tensors this op consumed.
+    /// The tensors this op consumed, with every tensor it trains among them.
+    ///
+    /// Called on a [`Tensor::creator`], it returns each input with its shape,
+    /// `requires_grad`, gradient slot and creator, but with its values only
+    /// while the op's backward has a use for them. Otherwise `data` is one
+    /// uninitialised `f32` under the full shape, which no op may read. That is
+    /// so for:
+    ///
+    /// - every input of an op of this crate when none of them requires a
+    ///   gradient, from the start;
+    /// - every input but the trainable leaves once
+    ///   [`Tensor::backward_release`] has released the op;
+    /// - the output of another op that this op's backward does not read.
     fn inputs(&self) -> Vec<Tensor>;
     /// Adds this op's input gradients straight into the inputs' gradient
     /// slots and returns `true`, or returns `false` (the default) so that
@@ -110,6 +146,24 @@ pub trait AutogradNode {
     /// writing a new buffer that a second kernel then adds.
     fn backward_accumulate(&self, _grad: &UnifiedTensor, _engine: &ComputeEngine) -> bool {
         false
+    }
+    /// [`backward`](AutogradNode::backward) for a node that replays a
+    /// computation, whose pass can end in an error. With `strict` it is the
+    /// pass of [`Tensor::backward_release`].
+    #[doc(hidden)]
+    fn try_backward(
+        &self,
+        grad: &UnifiedTensor,
+        _strict: bool,
+        engine: &ComputeEngine,
+    ) -> Result<Vec<UnifiedTensor>, BackwardError> {
+        Ok(self.backward(grad, engine))
+    }
+    /// The graph's record of this op. [`Tensor::with_creator`] makes it; no
+    /// other node has one.
+    #[doc(hidden)]
+    fn recorded(&self) -> Option<&RecordedNode> {
+        None
     }
 }
 
@@ -126,7 +180,10 @@ pub struct Tensor {
     pub grad: Arc<RefCell<Option<UnifiedTensor>>>,
     /// GPU context the data lives in.
     pub ctx: Arc<WgpuContext>,
-    /// The op that produced this tensor (`None` for leaves).
+    /// The op that produced this tensor (`None` for leaves). It stays set
+    /// after [`Tensor::backward_release`] has released what the op saved, but
+    /// calling its [`backward`](AutogradNode::backward) by hand panics then,
+    /// and for an op of this crate also when no input requires a gradient.
     pub creator: Option<Arc<dyn AutogradNode>>,
     /// Whether backward computes a gradient for this tensor. Leaves made
     /// with [`Tensor::new`] require one; [`Tensor::frozen`] leaves (e.g.
@@ -166,6 +223,11 @@ impl Tensor {
 
     /// A tensor produced by the op `creator`; inside [`no_grad`] the node is
     /// dropped and the tensor is a leaf that requires no gradient.
+    ///
+    /// The graph owns the node from here on:
+    /// [`backward_release`](Self::backward_release) drops it as soon as it has
+    /// run, and with it every tensor that only the node still held. What an op
+    /// of your own owes the graph is described at [`AutogradNode`].
     pub fn with_creator(
         ctx: Arc<WgpuContext>,
         data: UnifiedTensor,
@@ -175,6 +237,11 @@ impl Tensor {
             return Self::frozen(ctx, data);
         }
         let requires_grad = creator.inputs().iter().any(|t| t.requires_grad);
+        let creator = if creator.recorded().is_some() {
+            creator
+        } else {
+            Arc::new(RecordedNode::new(creator))
+        };
         Tensor {
             data: Arc::new(data),
             grad: Arc::new(RefCell::new(None)),
@@ -182,6 +249,26 @@ impl Tensor {
             creator: Some(creator),
             requires_grad,
         }
+    }
+
+    /// [`with_creator`](Self::with_creator) for the ops of this crate, which
+    /// list every tensor they train. When no input requires a gradient, the
+    /// op never runs backward and what its node saved is dropped here.
+    pub(crate) fn from_op(
+        ctx: Arc<WgpuContext>,
+        data: UnifiedTensor,
+        node: Arc<dyn AutogradNode>,
+    ) -> Tensor {
+        let output = Self::with_creator(ctx, data, node);
+        if let (false, Some(op)) = (output.requires_grad, output.op()) {
+            op.set_unneeded();
+        }
+        output
+    }
+
+    /// The graph's record of the op that produced this tensor.
+    fn op(&self) -> Option<&RecordedNode> {
+        self.creator.as_ref().and_then(|node| node.recorded())
     }
 
     /// This tensor as a graph edge that holds no values.
@@ -198,15 +285,7 @@ impl Tensor {
         if self.creator.is_none() {
             return self.clone();
         }
-        let mut stub = UnifiedTensor::empty(&self.ctx, &[1]);
-        stub.shape.clone_from(&self.data.shape);
-        Tensor {
-            data: Arc::new(stub),
-            grad: self.grad.clone(),
-            ctx: self.ctx.clone(),
-            creator: self.creator.clone(),
-            requires_grad: self.requires_grad,
-        }
+        Edge::of(self).tensor()
     }
 
     /// The input of a matmul against `weight`, as the node should store it:
@@ -226,65 +305,65 @@ impl Tensor {
     /// a gradient), are released as
     /// they are used, so calling `backward` again adds one more copy of the
     /// gradient to each leaf.
+    ///
+    /// The activations the graph saved stay allocated until the graph is
+    /// dropped; [`backward_release`](Self::backward_release) frees them on
+    /// the way.
+    ///
+    /// # Panics
+    ///
+    /// Panics in two cases, where a gradient would otherwise be missing without
+    /// a word:
+    ///
+    /// - The pass needs an op that an earlier
+    ///   [`backward_release`](Self::backward_release) released.
+    /// - An op returns no gradient for an input that requires one, and nothing
+    ///   else gave that input one either.
+    #[track_caller]
+    #[expect(
+        clippy::panic,
+        reason = "documented panic; backward_release returns the error"
+    )]
     pub fn backward(&self, engine: &ComputeEngine) {
-        let mut sorted_tensors = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-
-        fn build_topo(
-            tensor: &Tensor,
-            sorted: &mut Vec<Tensor>,
-            visited: &mut std::collections::HashSet<*const ()>,
-        ) {
-            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
-            if visited.contains(&ptr) {
-                return;
-            }
-            visited.insert(ptr);
-
-            if let Some(creator) = &tensor.creator {
-                for input in creator.inputs() {
-                    build_topo(&input, sorted, visited);
-                }
-            }
-            sorted.push(tensor.clone());
+        if let Err(error) = graph::backward(&Edge::of(self), None, false, engine) {
+            panic!("{error}");
         }
+    }
 
-        build_topo(self, &mut sorted_tensors, &mut visited);
-
-        // Initial gradient = 1.0 if not already set
-        if self.grad.borrow().is_none() {
-            let shape = &self.data.shape;
-            let size = shape.iter().product::<usize>();
-            let ones = vec![1.0f32; size];
-            *self.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &ones, shape));
-        }
-
-        // Iterate backwards. A non-leaf's gradient is complete when it is
-        // reached (every consumer came earlier), and is needed only here, so
-        // it is taken out of its slot: its buffer returns to the pool as soon
-        // as this iteration ends instead of living until the graph is dropped.
-        // Leaves keep their gradients for the optimizer.
-        for tensor in sorted_tensors.into_iter().rev() {
-            if !tensor.requires_grad {
-                continue;
-            }
-            let Some(creator) = &tensor.creator else {
-                continue;
-            };
-            let Some(grad) = tensor.grad.borrow_mut().take() else {
-                continue;
-            };
-            if creator.backward_accumulate(&grad, engine) {
-                continue;
-            }
-            let input_grads = creator.backward(&grad, engine);
-            let inputs = creator.inputs();
-            for (input, input_grad) in inputs.iter().zip(input_grads) {
-                if input.requires_grad {
-                    input.accumulate_grad(engine, &input_grad);
-                }
-            }
-        }
+    /// [`backward`](Self::backward) for the last pass over a graph: every op
+    /// releases the tensors it saved once its backward has run, so an
+    /// activation that nothing else holds makes room for the gradients still
+    /// to come. The gradients have the same bits.
+    ///
+    /// An op that gets no gradient in this pass is released too, such as every
+    /// op behind a tensor that had `requires_grad` turned off. A pass that
+    /// needs one of them has to run before this one.
+    ///
+    /// A tensor held outside the graph (this one, or logits kept for a
+    /// metric) keeps its values. The graph can still be walked, by
+    /// [`zero_grad_graph`](Self::zero_grad_graph) for one, but not
+    /// backpropagated through again. To train on two losses that share ops,
+    /// call [`backward`](Self::backward) on the first.
+    ///
+    /// A [`checkpoint`]ed op also releases its computation, and with it the
+    /// tensors the computation captured. The ops that made those tensors are
+    /// the exception: a replay may need them at any time, so they keep what
+    /// they saved until the graph is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackwardError::GraphReleased`] when this pass needs an op that
+    /// an earlier call released, in this graph or behind a tensor that a
+    /// checkpointed computation captured. No gradient has changed then. Two
+    /// cases show only during the pass and leave the gradients incomplete: a
+    /// computation that reads other tensors on a replay than it read at first,
+    /// and an op that adds a gradient to a released tensor itself.
+    ///
+    /// Returns [`BackwardError::GradientCount`] when an op returns more
+    /// gradients than it has inputs, or none for an input that requires one.
+    /// The pass ends at that op, so the gradients are incomplete.
+    pub fn backward_release(&self, engine: &ComputeEngine) -> Result<(), BackwardError> {
+        graph::backward(&Edge::of(self), Some(0), true, engine)
     }
 
     /// Add `new_grad` to this tensor's gradient.
@@ -293,17 +372,7 @@ impl Tensor {
     /// its GPU buffer with `new_grad`, so the caller must not write into
     /// `new_grad` afterwards. A later gradient is summed into a new buffer.
     pub fn accumulate_grad(&self, engine: &ComputeEngine, new_grad: &UnifiedTensor) {
-        let mut grad_ref = self.grad.borrow_mut();
-        if let Some(existing) = grad_ref.as_ref() {
-            let res = UnifiedTensor::empty(&self.ctx, &self.data.shape);
-            engine.add(&self.ctx, existing, new_grad, &res);
-            *grad_ref = Some(res);
-        } else if new_grad.shape == self.data.shape {
-            *grad_ref = Some(new_grad.clone());
-        } else {
-            // Defensive: every node returns its input's shape today.
-            *grad_ref = Some(new_grad.reshaped(&self.data.shape));
-        }
+        graph::accumulate_grad(&self.grad, &self.ctx, &self.data.shape, engine, new_grad);
     }
 
     /// Add a matmul product to this tensor's gradient: `run(out, ep)` records
@@ -347,32 +416,10 @@ impl Tensor {
         *self.grad.borrow_mut() = None;
     }
 
-    // Recursive zero_grad for the whole graph
     /// Clear the gradients of every tensor in this tensor's graph.
     pub fn zero_grad_graph(&self) {
-        let mut sorted_tensors = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-
-        fn build_topo(
-            tensor: &Tensor,
-            sorted: &mut Vec<Tensor>,
-            visited: &mut std::collections::HashSet<*const ()>,
-        ) {
-            let ptr = Arc::as_ptr(&tensor.grad) as *const ();
-            if visited.contains(&ptr) {
-                return;
-            }
-            visited.insert(ptr);
-            if let Some(creator) = &tensor.creator {
-                for input in creator.inputs() {
-                    build_topo(&input, sorted, visited);
-                }
-            }
-            sorted.push(tensor.clone());
-        }
-        build_topo(self, &mut sorted_tensors, &mut visited);
-        for t in sorted_tensors {
-            t.zero_grad();
+        for edge in graph::topological_order(Edge::of(self)) {
+            edge.zero_grad();
         }
     }
 }
@@ -1427,7 +1474,27 @@ impl AutogradNode for CheckpointedNode {
     }
 
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the replay does; see [`Tensor::backward`].
+    #[expect(
+        clippy::panic,
+        reason = "documented panic; a pass over the graph calls try_backward"
+    )]
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
+        match self.try_backward(grad, false, engine) {
+            Ok(grads) => grads,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn try_backward(
+        &self,
+        grad: &UnifiedTensor,
+        strict: bool,
+        engine: &ComputeEngine,
+    ) -> Result<Vec<UnifiedTensor>, BackwardError> {
         // Replay the forward pass from fresh leaves that share the input
         // data, backpropagate through the recomputed graph, and read the
         // gradients that reach the leaves.
@@ -1435,8 +1502,10 @@ impl AutogradNode for CheckpointedNode {
         // `grad` may share its buffer with another gradient, so it is only
         // read. The nested backward adds the gradients of captured
         // parameters straight into their own slots, releases the replay's
-        // intermediate gradients as it goes, and everything else the replay
-        // created is dropped when this function returns.
+        // intermediate gradients and activations as it goes, and everything
+        // else the replay created is dropped when this function returns. It
+        // releases no op recorded before the replay: that is up to the walk
+        // this node is part of.
         let leaves: Vec<Tensor> = self
             .inputs
             .iter()
@@ -1449,11 +1518,15 @@ impl AutogradNode for CheckpointedNode {
                 }
             })
             .collect();
-        let outputs = self.checkpoint_fn.forward(&leaves, engine);
-        let output = &outputs[self.output_index];
+        let first = graph::next_serial();
+        let output = {
+            let outputs = self.checkpoint_fn.forward(&leaves, engine);
+            // Without its values, which only an op that saved them reads.
+            Edge::of(&outputs[self.output_index])
+        };
         output.accumulate_grad(engine, grad);
-        output.backward(engine);
-        leaves
+        graph::backward(&output, Some(first), strict, engine)?;
+        let grads = leaves
             .iter()
             .map(|leaf| {
                 if !leaf.requires_grad {
@@ -1465,30 +1538,41 @@ impl AutogradNode for CheckpointedNode {
                     .clone()
                     .unwrap_or_else(|| UnifiedTensor::zeros(&leaf.ctx, &leaf.data.shape))
             })
-            .collect()
+            .collect();
+        Ok(grads)
     }
 }
 
 /// Gradient checkpointing: run `forward_fn` now but keep only its outputs;
 /// the intermediate activations are recomputed during backward, trading
 /// compute for memory.
+///
+/// `forward_fn` has to read the same tensors on every run.
 pub fn checkpoint<F>(inputs: Vec<Tensor>, forward_fn: F, engine: &ComputeEngine) -> Vec<Tensor>
 where
     F: Fn(&[Tensor], &ComputeEngine) -> Vec<Tensor> + 'static,
 {
+    let first = graph::next_serial();
     let outputs = forward_fn(&inputs, engine);
     let checkpoint_fn: Arc<dyn CheckpointFn> = Arc::new(forward_fn);
     outputs
         .into_iter()
         .enumerate()
         .map(|(output_index, output)| {
+            let can_replay = graph::keep_captured(&output, &inputs, first);
             let node = Arc::new(CheckpointedNode {
                 inputs: inputs.clone(),
                 checkpoint_fn: checkpoint_fn.clone(),
                 output_index,
             });
             // The output's own graph is dropped here; only its data is kept.
-            Tensor::with_creator(output.ctx.clone(), output.data.as_ref().clone(), node)
+            let data = output.data.as_ref().clone();
+            let output = Tensor::with_creator(output.ctx.clone(), data, node);
+            if let (false, Some(op)) = (can_replay, output.op()) {
+                // So that a pass over it is an error before it adds a gradient.
+                op.release();
+            }
+            output
         })
         .collect()
 }
@@ -1561,7 +1645,7 @@ impl Tensor {
             input: input.without_values(),
             original_shape: input.data.shape.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// Flatten `[batch, seq, hidden]` to `[batch * seq, hidden]` (2-D inputs pass through).
@@ -1636,7 +1720,7 @@ impl Tensor {
             a: a.saved_for(b),
             b: b.clone(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// Matrix product of `[M, K]` and the transpose of `[N, K]`: `[M, N]`,
     /// with `b` read in the order it is stored.
@@ -1675,7 +1759,7 @@ impl Tensor {
             a: a.saved_for(b),
             b: b.clone(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// Matrix product of `[M, K]` and `[K, N]` that reads the f16 copy `half`
     /// of the f32 master weight `w`, and sends the weight gradient to `w`.
@@ -1706,7 +1790,7 @@ impl Tensor {
             w: w.clone(),
             half: half.clone(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// `x @ w + scale * (x @ a) @ b`: a linear layer with a low-rank adapter,
     /// in three matmuls. `x` is `[M, K]`, `w` `[K, N]` (f32, f16, 4-bit or 8-bit),
@@ -1742,7 +1826,7 @@ impl Tensor {
             xa,
             scale,
         });
-        Tensor::with_creator(ctx.clone(), out, node)
+        Tensor::from_op(ctx.clone(), out, node)
     }
     /// Element-wise sum of equally shaped tensors.
     pub fn add(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
@@ -1752,7 +1836,7 @@ impl Tensor {
             a: a.without_values(),
             b: b.without_values(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// Element-wise product of equally shaped tensors.
     pub fn mul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
@@ -1762,7 +1846,7 @@ impl Tensor {
             a: a.clone(),
             b: b.clone(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// Element-wise product with a constant that gets no gradient.
     pub fn scale(input: &Tensor, factor: f32, engine: &ComputeEngine) -> Tensor {
@@ -1773,7 +1857,7 @@ impl Tensor {
             input: input.without_values(),
             factor,
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
     /// Element-wise difference of equally shaped tensors.
     pub fn sub(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
@@ -1783,7 +1867,7 @@ impl Tensor {
             a: a.without_values(),
             b: b.without_values(),
         });
-        Tensor::with_creator(a.ctx.clone(), out_data, node)
+        Tensor::from_op(a.ctx.clone(), out_data, node)
     }
     /// SiLU activation `x * sigmoid(x)`.
     pub fn silu(input: &Tensor, engine: &ComputeEngine) -> Tensor {
@@ -1792,7 +1876,7 @@ impl Tensor {
         let node = Arc::new(SiLUNode {
             input: input.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
     /// Squared-error loss `0.5 * sum((pred - target)^2)`, shape `[1]`.
     ///
@@ -1814,7 +1898,7 @@ impl Tensor {
             pred: pred.clone(),
             target: target.clone(),
         });
-        Tensor::with_creator(pred.ctx.clone(), out_data, node)
+        Tensor::from_op(pred.ctx.clone(), out_data, node)
     }
 
     /// ReLU activation `max(0, x)`.
@@ -1824,7 +1908,7 @@ impl Tensor {
         let node = Arc::new(ReluNode {
             input: input.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// GELU in the tanh form, `0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`
@@ -1835,7 +1919,7 @@ impl Tensor {
         let node = Arc::new(GeluTanhNode {
             input: input.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// GELU in the exact form, `x * Phi(x)` with `Phi` the standard normal
@@ -1846,7 +1930,7 @@ impl Tensor {
         let node = Arc::new(GeluErfNode {
             input: input.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// Softmax over the last dimension.
@@ -1858,7 +1942,7 @@ impl Tensor {
             input: input.clone(),
             output: out_tensor.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_tensor.data.as_ref().clone(), node)
+        Tensor::from_op(input.ctx.clone(), out_tensor.data.as_ref().clone(), node)
     }
 
     /// Rotary position embedding for tokens at positions `pos..pos + seq`
@@ -1898,7 +1982,7 @@ impl Tensor {
             theta,
             inv_freq: inv_freq.cloned(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// RMS normalization over the last dimension, scaled by `weight`.
@@ -1910,7 +1994,7 @@ impl Tensor {
             weight: weight.clone(),
             eps,
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// A residual add followed by an RMS normalization, in one kernel:
@@ -1948,7 +2032,7 @@ impl Tensor {
         let sum = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         let out = UnifiedTensor::empty(&a.ctx, &a.data.shape);
         engine.add_rms_norm(&a.ctx, &a.data, &b.data, &weight.data, &sum, &out, eps);
-        let h = Tensor::with_creator(
+        let h = Tensor::from_op(
             a.ctx.clone(),
             sum,
             Arc::new(AddNode {
@@ -1956,7 +2040,7 @@ impl Tensor {
                 b: b.without_values(),
             }),
         );
-        let normed = Tensor::with_creator(
+        let normed = Tensor::from_op(
             a.ctx.clone(),
             out,
             Arc::new(RMSNormNode {
@@ -2004,7 +2088,7 @@ impl Tensor {
             bias: bias.clone(),
             stats,
         });
-        Ok(Tensor::with_creator(input.ctx.clone(), out_data, node))
+        Ok(Tensor::from_op(input.ctx.clone(), out_data, node))
     }
 
     /// Rows of `table` `[vocab, hidden]` for equally long `rows` of ids, as
@@ -2032,7 +2116,7 @@ impl Tensor {
             table: table.clone(),
             ids: rows.iter().flat_map(|r| r.iter().copied()).collect(),
         });
-        Tensor::with_creator(table.ctx.clone(), out_data, node)
+        Tensor::from_op(table.ctx.clone(), out_data, node)
     }
 
     /// [`embedding`](Self::embedding) gathered on the GPU from `table`
@@ -2065,7 +2149,7 @@ impl Tensor {
             table: table.clone(),
             ids,
         });
-        Tensor::with_creator(ctx.clone(), out_data, node)
+        Tensor::from_op(ctx.clone(), out_data, node)
     }
 
     /// The rows `rows` of `input` (`[.., hidden]`, its leading dimensions
@@ -2090,7 +2174,7 @@ impl Tensor {
             table: table.clone(),
             ids: rows.to_vec(),
         });
-        Some(Tensor::with_creator(ctx.clone(), out_data, node))
+        Some(Tensor::from_op(ctx.clone(), out_data, node))
     }
 
     /// `input` (`[rows.len(), hidden]`) written to the rows `rows` of a
@@ -2121,7 +2205,7 @@ impl Tensor {
             input: input.clone(),
             rows: rows.to_vec(),
         });
-        Some(Tensor::with_creator(ctx.clone(), out_data, node))
+        Some(Tensor::from_op(ctx.clone(), out_data, node))
     }
 
     /// Row `token_index` of `[seq, vocab]` logits, copied directly on the GPU.
@@ -2157,7 +2241,7 @@ impl Tensor {
             token_index,
             vocab_size,
         });
-        Tensor::with_creator(ctx.clone(), out_data, node)
+        Tensor::from_op(ctx.clone(), out_data, node)
     }
 
     /// Cross-entropy loss for language model training
@@ -2169,7 +2253,7 @@ impl Tensor {
             logits: logits.clone(),
             target_idx: target,
         });
-        Tensor::with_creator(logits.ctx.clone(), out_data, node)
+        Tensor::from_op(logits.ctx.clone(), out_data, node)
     }
 
     /// Fused SiLU-Gate: out = SiLU(up) * gate
@@ -2181,7 +2265,7 @@ impl Tensor {
             up: up.clone(),
             gate: gate.clone(),
         });
-        Tensor::with_creator(up.ctx.clone(), out_data, node)
+        Tensor::from_op(up.ctx.clone(), out_data, node)
     }
 
     /// Depthwise 1-D convolution with kernel size 3 and padding 1 (see
@@ -2200,7 +2284,7 @@ impl Tensor {
             weight: weight.clone(),
             bias: bias.clone(),
         });
-        Tensor::with_creator(input.ctx.clone(), out_data, node)
+        Tensor::from_op(input.ctx.clone(), out_data, node)
     }
 
     /// Flash Attention V2 (fused) over `[batch, seq, heads, head_dim]`.
@@ -2278,7 +2362,7 @@ impl Tensor {
             stats,
         });
 
-        Tensor::with_creator(q.ctx.clone(), out_data, node)
+        Tensor::from_op(q.ctx.clone(), out_data, node)
     }
 }
 
