@@ -444,7 +444,9 @@ fn matmul_bt_half(
     half: &UnifiedTensor,
     engine: &ComputeEngine,
 ) -> Tensor {
-    let out = UnifiedTensor::empty(&x.ctx, &[x.data.shape[0], half.shape[0]]);
+    // Logits and the gradient of `x` are stored as `x` is.
+    let shape = [x.data.shape[0], half.shape[0]];
+    let out = UnifiedTensor::empty_with_dtype(&x.ctx, &shape, x.data.dtype);
     engine.matmul_bt_f16b(&x.ctx, &x.data, half, &out);
     let node = Arc::new(MatMulBtHalfNode {
         x: x.clone(),
@@ -471,7 +473,7 @@ impl AutogradNode for MatMulBtHalfNode {
         // never reads.
         let ctx = &self.x.ctx;
         let grad_x = if self.x.requires_grad {
-            let g = UnifiedTensor::empty(ctx, &self.x.data.shape);
+            let g = UnifiedTensor::empty_with_dtype(ctx, &self.x.data.shape, self.x.data.dtype);
             engine.matmul_f16b(ctx, grad, &self.half, &g);
             g
         } else {

@@ -284,7 +284,7 @@ impl Lfm2Block {
     /// rows but RoPE and flash attention, which run on the padded `[batch,
     /// seq]` layout with zeros at the pads (attention is causal, so no real
     /// row attends to a pad; see [`Attention::forward_rows`]). `None` for a
-    /// conv block, or for rows that are not `f32`.
+    /// conv block, or when `x` does not fit `packed`.
     fn forward_packed(
         &self,
         engine: &ComputeEngine,
@@ -545,6 +545,9 @@ pub struct Lfm2Model {
     /// Recompute each block in backward instead of keeping its activations
     /// (see [`with_block_checkpointing`](Self::with_block_checkpointing)).
     checkpoint_blocks: bool,
+    /// What a training pass stores its activations as, f32 or f16 (see
+    /// [`set_activation_dtype`](Self::set_activation_dtype)).
+    activation: DType,
 }
 
 impl Lfm2Model {
@@ -572,6 +575,7 @@ impl Lfm2Model {
             embed_host: RefCell::new(None),
             architecture: Architecture::Lfm2,
             checkpoint_blocks: false,
+            activation: DType::FP32,
         }
     }
 
@@ -617,6 +621,71 @@ impl Lfm2Model {
     /// Whether [`with_block_checkpointing`](Self::with_block_checkpointing) is on.
     pub fn block_checkpointing(&self) -> bool {
         self.checkpoint_blocks
+    }
+
+    /// Store the activations of a training pass, and their gradients, as
+    /// `dtype`: [`DType::FP32`] (the default) or [`DType::FP16`]. With f16 the
+    /// embedding output is rounded to f16 once and every block reads and
+    /// writes f16, while parameters, their gradients and every reduction stay
+    /// f32. A value outside the f16 range is stored as infinity, which a loss
+    /// scaler turns into a skipped step.
+    ///
+    /// A training pass is one that records gradients and has no KV cache.
+    /// Passes inside [`no_grad`](ferrotensor_autograd::no_grad) and passes
+    /// with a cache (evaluation and decoding) stay f32. The hidden states
+    /// that [`hidden_states_batch`](Self::hidden_states_batch) and
+    /// [`forward_head_input`](Self::forward_head_input) return are f32 either
+    /// way.
+    ///
+    /// # Errors
+    /// When `dtype` is neither f32 nor f16, or is f16 and the device lacks
+    /// `SHADER_F16`.
+    pub fn set_activation_dtype(
+        &mut self,
+        engine: &ComputeEngine,
+        dtype: DType,
+    ) -> Result<(), String> {
+        match dtype {
+            DType::FP32 => {}
+            DType::FP16 if engine.has_act16() => {}
+            DType::FP16 => {
+                return Err(
+                    "f16 activations need shader-f16 (SHADER_F16), which this device lacks"
+                        .to_string(),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "activations are stored as f32 or f16, not {other:?}"
+                ))
+            }
+        }
+        self.activation = dtype;
+        Ok(())
+    }
+
+    /// The dtype set by [`set_activation_dtype`](Self::set_activation_dtype).
+    pub fn activation_dtype(&self) -> DType {
+        self.activation
+    }
+
+    /// The final norm of `x`, in f32. The head computes in f32 whatever the
+    /// activation dtype: the logits and the loss are what f16 storage would
+    /// round hardest, and a chunked head reads its rows in f32 anyway.
+    fn final_norm(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
+        self.norm_f
+            .forward(engine, &Tensor::cast(x, DType::FP32, engine))
+    }
+
+    /// The embedding output `x` as the blocks of this pass read it: f16 when
+    /// the model stores f16 activations and the pass records gradients. Call
+    /// it only for a pass without a KV cache.
+    fn block_input(&self, engine: &ComputeEngine, x: Tensor) -> Tensor {
+        if self.activation == DType::FP16 && ferrotensor_autograd::grad_enabled() {
+            Tensor::cast(&x, DType::FP16, engine)
+        } else {
+            x
+        }
     }
 
     /// Let `embed_tokens` receive a gradient (it is frozen otherwise, even
@@ -950,7 +1019,7 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.blocks_output(engine, input_ids, pos, cache, mask, dropout_seed);
         // Final norm and head.
-        let x = self.norm_f.forward(engine, &x);
+        let x = self.final_norm(engine, &x);
         self.lm_head.forward(engine, &x)
     }
 
@@ -988,9 +1057,7 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.blocks_output(engine, input_ids, pos, cache, None, None);
         match input_ids.len() {
-            0 | 1 => self
-                .lm_head
-                .forward(engine, &self.norm_f.forward(engine, &x)),
+            0 | 1 => self.lm_head.forward(engine, &self.final_norm(engine, &x)),
             n => self.head_on_rows(engine, x, &[(n - 1) as u32]),
         }
     }
@@ -1009,7 +1076,10 @@ impl Lfm2Model {
 
         // 1. Embedding
         // Note: Generic Embedding.forward usually handles this, manual here for LFM specific
-        let x = self.embed(engine, &ctx, &[input_ids], pos);
+        let mut x = self.embed(engine, &ctx, &[input_ids], pos);
+        if cache.is_none() {
+            x = self.block_input(engine, x);
+        }
 
         // 2. Layers
         self.run_blocks(engine, x, pos, cache, mask, dropout_seed)
@@ -1111,34 +1181,34 @@ impl Lfm2Model {
         if let Some(norm) = &self.embedding_norm {
             x = norm.forward(engine, &x);
         }
+        // The same dtype rule as `blocks_output`, so both give the same values.
+        if cache.is_none() {
+            x = self.block_input(engine, x);
+        }
         let x = self.run_blocks(engine, x, pos, cache, None, None);
-        Ok(self
-            .lm_head
-            .forward(engine, &self.norm_f.forward(engine, &x)))
+        Ok(self.lm_head.forward(engine, &self.final_norm(engine, &x)))
     }
 
     /// Logits `[head_rows.len(), vocab]` of the positions `head_rows` of the
     /// flattened hidden states `x`. Positions are gathered before the final
     /// norm, which works on each row alone, so the values are those of the
-    /// full computation. An `x` that is not `f32` is normed and projected
-    /// whole and its logits, which are `f32`, are gathered instead.
+    /// full computation. When the rows cannot be gathered from `x`, it is
+    /// normed and projected whole and the rows are gathered from the logits.
     fn head_on_rows(&self, engine: &ComputeEngine, x: Tensor, head_rows: &[u32]) -> Tensor {
         if let Some(rows) = Tensor::gather_rows(&x, head_rows, engine) {
-            let rows = self.norm_f.forward(engine, &rows);
+            let rows = self.final_norm(engine, &rows);
             return self.lm_head.forward(engine, &rows);
         }
-        let logits = self
-            .lm_head
-            .forward(engine, &self.norm_f.forward(engine, &x));
+        let logits = self.lm_head.forward(engine, &self.final_norm(engine, &x));
         Tensor::gather_rows(&logits, head_rows, engine).unwrap_or(logits)
     }
 
     /// Whether [`forward_head_input`](Self::forward_head_input) can give the
-    /// hidden states of a non-empty pass: they are always `f32` (an `f16`
-    /// table or weight is only a storage format, see
-    /// [`DType`](ferrotensor_backend::DType)), so this is true unless the
-    /// model has no hidden size. A caller that picks the chunked head asks
-    /// this before it runs the blocks, so the blocks run once.
+    /// hidden states of a non-empty pass: they are returned in `f32` whatever
+    /// the activation dtype of the blocks (see
+    /// [`set_activation_dtype`](Self::set_activation_dtype)), so this is true
+    /// unless the model has no hidden size. A caller that picks the chunked
+    /// head asks this before it runs the blocks, so the blocks run once.
     pub fn supports_head_input(&self) -> bool {
         self.embed_tokens
             .data
@@ -1153,8 +1223,7 @@ impl Lfm2Model {
     /// the vocab-sized matmul. A loss that runs the head over chunks of rows
     /// projects them itself and never forms all the logits at once.
     ///
-    /// `None` when the rows cannot be gathered: an empty `head_rows`, or
-    /// hidden states that are not `f32` (see
+    /// `None` when the rows cannot be gathered: an empty `head_rows` (see
     /// [`supports_head_input`](Self::supports_head_input)).
     pub fn forward_head_input(
         &self,
@@ -1193,10 +1262,9 @@ impl Lfm2Model {
     ) -> Option<Tensor> {
         let rows = match head_rows {
             Some(rows) => Tensor::gather_rows(&x, rows, engine)?,
-            None if x.data.dtype == ferrotensor_backend::DType::FP32 => Tensor::reshape_2d(&x),
-            None => return None,
+            None => Tensor::reshape_2d(&x),
         };
-        Some(self.norm_f.forward(engine, &rows))
+        Some(self.final_norm(engine, &rows))
     }
 
     /// Whether [`forward_batch`](Self::forward_batch) can run: every block is
@@ -1226,7 +1294,7 @@ impl Lfm2Model {
         dropout_seed: Option<u64>,
     ) -> Tensor {
         let x = self.batch_blocks_output(engine, rows, dropout_seed);
-        let x = self.norm_f.forward(engine, &x);
+        let x = self.final_norm(engine, &x);
         self.lm_head.forward(engine, &x)
     }
 
@@ -1305,7 +1373,8 @@ impl Lfm2Model {
         let head = packed.head_rows(head_rows)?;
         let ctx = self.embed_tokens.ctx.clone();
         let x = self.embed(engine, &ctx, rows, 0);
-        let mut x = Tensor::gather_rows(&x, &packed.rows, engine)?;
+        let x = Tensor::gather_rows(&x, &packed.rows, engine)?;
+        let mut x = self.block_input(engine, x);
         let mut normed = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
@@ -1325,7 +1394,7 @@ impl Lfm2Model {
     /// boundary and returns no norm.
     #[expect(
         clippy::expect_used,
-        reason = "the replay runs the attention block of the first pass on the same f32 rows"
+        reason = "the replay runs the attention block of the first pass on the same rows"
     )]
     fn run_block_packed(
         &self,
@@ -1348,7 +1417,7 @@ impl Lfm2Model {
             move |inputs, eng| {
                 vec![block
                     .forward_packed(eng, &inputs[0], &packed, dropout_seed)
-                    .expect("an attention block on f32 rows")]
+                    .expect("an attention block on the first pass's rows")]
             },
             engine,
         )
@@ -1373,7 +1442,8 @@ impl Lfm2Model {
             "forward_batch: rows must have the same length"
         );
         let ctx = self.embed_tokens.ctx.clone();
-        let mut x = self.embed(engine, &ctx, rows, 0);
+        let x = self.embed(engine, &ctx, rows, 0);
+        let mut x = self.block_input(engine, x);
         let mut normed = None;
         for i in 0..self.layers.len() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
@@ -1419,14 +1489,18 @@ impl Lfm2Model {
             self.layers.len()
         );
         let ctx = self.embed_tokens.ctx.clone();
-        let mut x = self.embed(engine, &ctx, rows, 0);
+        let x = self.embed(engine, &ctx, rows, 0);
+        let mut x = self.block_input(engine, x);
         let mut states = Vec::with_capacity(deepest + 1);
         states.push(x.clone());
         for layer in &self.layers[..deepest] {
             x = layer.forward(engine, &x, 0, None, None);
             states.push(x.clone());
         }
-        taps.iter().map(|&tap| states[tap].clone()).collect()
+        // The states are read as f32 by their callers (a classifier head).
+        taps.iter()
+            .map(|&tap| Tensor::cast(&states[tap], DType::FP32, engine))
+            .collect()
     }
 
     /// The input of the first block for equally long rows of ids that start
