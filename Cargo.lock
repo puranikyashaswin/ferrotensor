@@ -578,6 +578,7 @@ name = "ferrotensor-benchmarks"
 version = "0.7.6"
 dependencies = [
  "ferrotensor",
+ "ferrotensor-autograd",
  "ferrotensor-backend",
  "pollster",
  "rand 0.8.6",
