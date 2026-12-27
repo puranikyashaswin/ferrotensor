@@ -66,6 +66,24 @@ fn rig() -> Rig {
     Rig { ctx, engine }
 }
 
+/// A rig whose context times every kernel, or `None`, with the reason
+/// printed, on an adapter without timestamp queries.
+fn timed_rig() -> Option<Rig> {
+    let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
+        wgpu::PowerPreference::HighPerformance,
+        false,
+        KernelTiming::On,
+    ))
+    .expect("context");
+    if ctx.kernel_timing_mode().is_none() {
+        eprintln!("skipped: {} has no timestamp queries", ctx.adapter_info());
+        return None;
+    }
+    let ctx = Arc::new(ctx);
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    Some(Rig { ctx, engine })
+}
+
 /// Deterministic pseudo-random values in [-scale, scale).
 fn rand_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -989,19 +1007,9 @@ fn matrices_that_iterate_together_step_as_each_does_alone() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_norms_of_one_shape_are_finished_in_one_dispatch() {
-    let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
-        wgpu::PowerPreference::HighPerformance,
-        false,
-        KernelTiming::On,
-    ))
-    .expect("context");
-    if ctx.kernel_timing_mode().is_none() {
-        eprintln!("skipped: {} has no timestamp queries", ctx.adapter_info());
+    let Some(rig) = timed_rig() else {
         return;
-    }
-    let ctx = Arc::new(ctx);
-    let engine = Arc::new(ComputeEngine::new(&ctx));
-    let rig = Rig { ctx, engine };
+    };
     let layout: Vec<(String, Vec<usize>)> = (0..8)
         .map(|i| {
             let shape = if i < 5 { [48, 96] } else { [64, 64] };
@@ -1050,6 +1058,64 @@ fn the_norms_of_one_shape_are_finished_in_one_dispatch() {
     for once_a_matrix in ["muon_momentum", "muon_scale_into"] {
         assert_eq!(dispatches.get(once_a_matrix), Some(&8), "{dispatches:?}");
     }
+}
+
+/// A step records all its work into one submission, however long, and gives
+/// it to the device when it ends; under a hold of the caller's it submits
+/// nothing. With kernel timing, whose slots one submission of this length
+/// would run out of, it submits as the recording fills and still runs.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_step_goes_to_the_device_in_one_submission() {
+    let layout: Vec<(String, Vec<usize>)> = (0..16)
+        .map(|i| (format!("model.layers.{i}.mlp.up_proj.weight"), vec![48, 96]))
+        .collect();
+    let values_from = |seed: u64| -> Vec<Vec<f32>> {
+        layout
+            .iter()
+            .enumerate()
+            .map(|(i, (_, shape))| rand_vec(numel(shape), seed + i as u64, 1.0))
+            .collect()
+    };
+    let prepare = |rig: &Rig| {
+        let (params, named) = make_params(rig, &layout, &values_from(800));
+        let mut muon = new_muon(rig, &named);
+        // A batch to each matrix: more dispatches than one submission of the
+        // context's own takes.
+        muon.set_batch_bytes(1);
+        set_grads(rig, &params, &values_from(900));
+        muon.try_step(&params).expect("the first step");
+        set_grads(rig, &params, &values_from(1000));
+        rig.ctx.flush();
+        (params, muon)
+    };
+
+    let rig = rig();
+    let (params, mut muon) = prepare(&rig);
+    let before = rig.ctx.gpu_counters();
+    muon.try_step(&params).expect("step");
+    let step = rig.ctx.gpu_counters().since(&before);
+    assert!(step.dispatches > 256, "{}", step.dispatches);
+    assert_eq!(step.submits, 1);
+
+    set_grads(&rig, &params, &values_from(1100));
+    let held = rig.ctx.hold().expect("hold");
+    let before = rig.ctx.gpu_counters();
+    muon.try_step(&params).expect("step under a hold");
+    assert_eq!(rig.ctx.gpu_counters().since(&before).submits, 0);
+    drop(held);
+    for param in &params {
+        assert!(read(&rig, &param.data).iter().all(|v| v.is_finite()));
+    }
+
+    let Some(timed) = timed_rig() else {
+        return;
+    };
+    let (params, mut muon) = prepare(&timed);
+    let before = timed.ctx.gpu_counters();
+    muon.try_step(&params).expect("step with kernel timing");
+    let submits = timed.ctx.gpu_counters().since(&before).submits;
+    assert!(submits > 1, "{submits}");
 }
 
 #[test]

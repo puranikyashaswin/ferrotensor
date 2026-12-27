@@ -333,10 +333,24 @@ impl Muon {
             }
             compiled(&mut self.kernels, &self.adamw.engine, &first.ctx)?;
         }
+        // Nothing in a step is read back, so no pass of it has to wait for
+        // another: the whole step goes to the device in one submission, or
+        // with the caller's hold if there is one. Kernel timing has too few
+        // timestamp slots for that and submits as the recording fills.
+        let ctx = mats.first().map(|(param, _)| Arc::clone(&param.ctx));
+        let held = ctx
+            .as_ref()
+            .filter(|ctx| ctx.kernel_timing_mode().is_none())
+            .and_then(|ctx| ctx.hold().ok());
         if !others.is_empty() {
             self.adamw.try_step(&others)?;
         }
-        self.muon_step(&mats)
+        self.muon_step(&mats)?;
+        if let (Some(held), Some(ctx)) = (held, &ctx) {
+            drop(held);
+            ctx.flush();
+        }
+        Ok(())
     }
 
     /// The Muon update of `mats`, each a matrix with its gradient. The norms of
