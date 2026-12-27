@@ -29,13 +29,17 @@ pub(super) enum Store {
 /// The store of a kernel whose activation operands are stored as `act` and
 /// whose other float operands as `f32s`, on a device that has `SHADER_F16` or
 /// not. The error says why the operands fit neither module. Without an f16
-/// activation operand the kernel is the 32-bit one, whatever the rest are.
+/// activation operand the kernel is the 32-bit one, which would read the
+/// halves of an f16 operand as floats, so the rest must not be f16 either.
 fn choose(
     mut act: impl Iterator<Item = DType> + Clone,
     mut f32s: impl Iterator<Item = DType>,
     has_f16: bool,
 ) -> Result<Store, &'static str> {
     if !act.clone().any(|d| d == DType::FP16) {
+        if f32s.any(|d| d == DType::FP16) {
+            return Err("only the activation operands of a kernel may be f16");
+        }
         return Ok(Store::F32);
     }
     if !has_f16 {
@@ -384,8 +388,9 @@ mod tests {
     fn without_an_f16_activation_the_kernel_is_the_32_bit_one() {
         for has_f16 in [false, true] {
             assert_eq!(pick(&[FP32, FP32], &[], has_f16), Ok(Store::F32));
-            // As before this module existed, nothing else is looked at.
-            assert_eq!(pick(&[FP32, FP32], &[FP16, Q4], has_f16), Ok(Store::F32));
+            // Of the other operands only an f16 one is looked at.
+            assert_eq!(pick(&[FP32, FP32], &[FP32, Q4], has_f16), Ok(Store::F32));
+            assert!(pick(&[FP32, FP32], &[FP32, FP16], has_f16).is_err());
         }
     }
 

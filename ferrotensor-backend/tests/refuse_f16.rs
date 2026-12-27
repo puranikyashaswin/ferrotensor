@@ -1,5 +1,6 @@
 //! Every entry without a 16-bit form refuses an f16 activation instead of
-//! reading its bytes as f32.
+//! reading its bytes as f32, and every entry with one refuses an f16 operand
+//! that is not an activation.
 //!
 //! An entry that returns a `Result` returns the refusal. An entry that returns
 //! nothing has no way to report one, so it panics with the same text. Each case
@@ -353,6 +354,128 @@ fn training_entries_refuse() {
         |_| "src and dst must both be f16 or neither".to_string(),
         |t| engine.copy_tensor(ctx, &t[0], &t[1], 0),
     );
+}
+
+/// What an entry with a 16-bit form says when a parameter, statistic or loss is
+/// f16 and every activation is f32: its 32-bit kernel would read the halves as
+/// floats.
+fn not_an_activation(_: &str) -> String {
+    "only the activation operands of a kernel may be f16".to_string()
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn rms_norms_refuse_an_f16_weight() {
+    let (_lock, gpu) = gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    let (x, out) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    let (b, sum) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    let weight: &[(&str, &[usize])] = &[("weight", &[4])];
+    each_operand_of_unit(ctx, weight, not_an_activation, |t| {
+        engine.rms_norm(ctx, &x, &t[0], &out);
+    });
+    each_operand_of_unit(ctx, weight, not_an_activation, |t| {
+        engine.rms_norm_eps(ctx, &x, &t[0], &out, 1e-6);
+    });
+    each_operand_of_unit(ctx, weight, not_an_activation, |t| {
+        engine.add_rms_norm(ctx, &x, &b, &t[0], &sum, &out, 1e-6);
+    });
+    // This one takes the whole of `x` as one row.
+    let row = f32s(ctx, &[4]);
+    each_operand_of_unit(ctx, weight, not_an_activation, |t| {
+        engine.rms_norm_residual(ctx, &row, &row, &t[0], &f32s(ctx, &[4]));
+    });
+    let pair: &[(&str, &[usize])] = &[("weight", &[4]), ("grad_weight", &[4])];
+    let (grad_out, grad_input) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    each_operand_of_unit(ctx, pair, not_an_activation, |t| {
+        engine.rms_norm_backward(ctx, &x, &t[0], &grad_out, &grad_input, Some(&t[1]), 1e-6);
+    });
+    each_operand_of_unit(ctx, pair, not_an_activation, |t| {
+        let into = (&grad_input, 1.0);
+        engine.rms_norm_backward_beta(ctx, &x, &t[0], &grad_out, into, Some(&t[1]), 1e-6);
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn layer_norms_refuse_f16_parameters_and_statistics() {
+    let (_lock, gpu) = gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    let (x, out) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    let forward: &[(&str, &[usize])] = &[("weight", &[4]), ("bias", &[4]), ("stats", &[2, 2])];
+    each_operand(ctx, forward, not_an_activation, |t| {
+        engine.layer_norm(ctx, &x, &t[0], &t[1], &out, &t[2], 1e-5)
+    });
+    let (grad_out, grad_input) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    let backward: &[(&str, &[usize])] = &[
+        ("weight", &[4]),
+        ("stats", &[2, 2]),
+        ("grad_weight", &[4]),
+        ("grad_bias", &[4]),
+    ];
+    each_operand_of_unit(ctx, backward, not_an_activation, |t| {
+        let (gw, gb) = (Some(&t[2]), Some(&t[3]));
+        engine.layer_norm_backward(ctx, &x, &t[0], &grad_out, &t[1], &grad_input, gw, gb);
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn convolutions_refuse_f16_parameters() {
+    let (_lock, gpu) = gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    let (x, out) = (f32s(ctx, &[4, 8]), f32s(ctx, &[4, 8]));
+    let forward: &[(&str, &[usize])] = &[("weight", &[4, 3]), ("bias", &[4])];
+    each_operand_of_unit(ctx, forward, not_an_activation, |t| {
+        engine.conv1d(ctx, &x, &t[0], &t[1], &out);
+    });
+    let (grad_out, grad_input) = (f32s(ctx, &[4, 8]), f32s(ctx, &[4, 8]));
+    let backward: &[(&str, &[usize])] = &[
+        ("weight", &[4, 3]),
+        ("grad_weight", &[4, 3]),
+        ("grad_bias", &[4]),
+    ];
+    each_operand_of_unit(ctx, backward, not_an_activation, |t| {
+        engine.conv1d_backward(ctx, &x, &t[0], &grad_out, &grad_input, &t[1], &t[2]);
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn exp_gate_refuses_f16_parameters() {
+    let (_lock, gpu) = gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    let (a, out) = (f32s(ctx, &[2, 4]), f32s(ctx, &[2, 4]));
+    let parameters: &[(&str, &[usize])] = &[("a_log", &[4]), ("dt_bias", &[4])];
+    each_operand(ctx, parameters, not_an_activation, |t| {
+        engine.exp_gate(ctx, &a, &t[0], &t[1], &out)
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn losses_refuse_f16_losses_and_weights() {
+    let (_lock, gpu) = gpu();
+    let (ctx, engine) = (&gpu.ctx, &gpu.engine);
+    let (pred, target) = (f32s(ctx, &[8]), f32s(ctx, &[8]));
+    let loss: &[(&str, &[usize])] = &[("loss_out", &[1])];
+    each_operand_of_unit(ctx, loss, not_an_activation, |t| {
+        engine.mse_loss(ctx, &pred, &target, &t[0]);
+    });
+    each_operand_of_unit(ctx, loss, not_an_activation, |t| {
+        engine.cross_entropy_loss(ctx, &pred, 1, &t[0]);
+    });
+    // Two rows of eight logits, each against the id 0.
+    let (logits, grad) = (f32s(ctx, &[2, 8]), f32s(ctx, &[2, 8]));
+    let targets = f32s(ctx, &[2]);
+    let row_loss: &[(&str, &[usize])] = &[("row_loss", &[2])];
+    each_operand_of_unit(ctx, row_loss, not_an_activation, |t| {
+        engine.masked_cross_entropy(ctx, &logits, &targets, 0.5, &grad, &t[0]);
+    });
+    let weighted: &[(&str, &[usize])] = &[("weights", &[2]), ("row_loss", &[2])];
+    each_operand_of_unit(ctx, weighted, not_an_activation, |t| {
+        engine.masked_cross_entropy_weighted(ctx, &logits, &targets, &t[0], &grad, &t[1]);
+    });
 }
 
 #[test]
