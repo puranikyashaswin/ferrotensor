@@ -170,8 +170,8 @@ Things to know when writing an op:
   id tensor, which reads the ids.
 - Each dispatch in a pass still costs the GPU roughly 9-13 µs on an M2, so a
   chain of 100 tiny element-wise ops is about 18x slower than on the CPU even
-  though it is 13x faster than before batching. Op fusion, opt-in with
-  `FERROTENSOR_FUSION=1`, runs such chains as one dispatch
+  though it is 13x faster than before batching. Op fusion, on by default
+  (`FERROTENSOR_FUSION=0` turns it off), runs such chains as one dispatch
   ([design](design/op-fusion.md)).
 
 Before/after numbers and the method are in
