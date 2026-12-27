@@ -491,46 +491,49 @@ fn a_checkpoint_that_cannot_be_written_fails_the_run() {
 /// SIGKILL while the writer thread is inside a write: the checkpoint before
 /// stays whole and resumes. A named pipe stands where the writer puts its
 /// temporary file, so the write stops after the pipe's buffer and stays there.
+/// The pipe is made before the run starts, and the checkpoint before is the
+/// one a shorter run ended with, so the test never races the run.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_kill_during_a_write_leaves_the_checkpoint_before() {
     let dir = TempDir::new("preempt-kill");
     let data = corpus(dir.path());
-    let extra = [
-        "--layers",
-        "1",
-        "--hidden",
-        "64",
-        "--max-steps",
-        "60",
-        "--save-every",
-        "1",
-    ];
-    let whole = dir.path().join("whole");
-    run_to_the_end(&refs(&pretrain_args(&data, &whole, &extra)));
-
-    let parts = dir.path().join("parts");
-    let args = pretrain_args(&data, &parts, &extra);
-    let state_json = parts.join("trained_weights.safetensors.state.json");
-    let pipe = parts.join("trained_weights.safetensors.state.safetensors.tmp");
-    let mut running = Running::start(&refs(&args));
-    // The pipe cannot be made while a write holds the name, so it is tried
-    // after every line. From the line of step 5 on, the checkpoint before is one
-    // of step 4 or later, where a resume that skipped data would not be exact.
-    loop {
-        let line = running.line().expect("the run goes on");
-        if logged_step(&line).is_some_and(|step| step >= 5)
-            && state_json.exists()
-            && Command::new("mkfifo")
-                .arg(&pipe)
-                .stderr(Stdio::null())
-                .status()
-                .expect("run mkfifo")
-                .success()
-        {
-            break;
-        }
+    let run = |out: &Path, steps: &str, resume: &[&str]| {
+        let model = ["--layers", "1", "--hidden", "64", "--save-every", "1"];
+        let extra = [&model[..], &["--max-steps", steps], resume].concat();
+        pretrain_args(&data, out, &extra)
+    };
+    // Two runs of 30 steps make the same checkpoint. From its own, `whole` goes
+    // on to step 60 with nothing in its way.
+    let (whole, parts) = (dir.path().join("whole"), dir.path().join("parts"));
+    for out in [&whole, &parts] {
+        run_to_the_end(&refs(&run(out, "30", &[])));
     }
+    assert_position_taken_up(&run_to_the_end(&refs(&run(&whole, "60", &["--resume"]))));
+
+    let files = [
+        "trained_weights.safetensors",
+        "trained_weights.safetensors.state.safetensors",
+        "trained_weights.safetensors.state.json",
+    ]
+    .map(|name| parts.join(name));
+    let read = || {
+        files
+            .each_ref()
+            .map(|file| std::fs::read(file).expect("a file of the checkpoint"))
+    };
+    let before = read();
+    let size = before[1].len();
+    assert!(
+        size > 1 << 16,
+        "a write of {size} bytes does not fill a pipe"
+    );
+    let pipe = parts.join("trained_weights.safetensors.state.safetensors.tmp");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("run mkfifo").success());
+
+    let resumed = run(&parts, "60", &["--resume"]);
+    let mut running = Running::start(&refs(&resumed));
     // Opening the read end returns once the writer has opened the other one.
     let (send, started) = channel();
     let reader = pipe.clone();
@@ -541,30 +544,26 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
         // The read end stays open, so the writer is not told of an error.
         send.send(file).expect("hand over the pipe");
     });
-    let read_end = started.recv_timeout(SILENCE).expect("the next save starts");
+    let read_end = started
+        .recv_timeout(SILENCE)
+        .expect("the first save starts");
     running.child.kill().expect("SIGKILL");
     let done = running.finish();
     assert_eq!(done.status.signal(), Some(9), "{}", done.stderr);
     drop(read_end);
 
-    let saved = TrainingCheckpoint::load(&state_json).expect("the checkpoint before");
-    let step = saved.training_state.step;
-    assert!((4..55).contains(&step), "step {step}");
-    let state = parts.join("trained_weights.safetensors.state.safetensors");
-    let size = std::fs::metadata(&state).expect("state file").len();
-    assert!(
-        size > 1 << 16,
-        "a write of {size} bytes does not fill a pipe"
-    );
+    assert!(read() == before, "the kill changed the checkpoint");
+    let saved = TrainingCheckpoint::load(&files[2]).expect("the checkpoint before");
+    assert_eq!(saved.training_state.step, 30);
 
     std::fs::remove_file(&pipe).expect("remove the pipe");
-    // The log of the killed run holds lines past its checkpoint.
+    // The log holds lines of the killed run past step 30; only the next run's
+    // are compared.
     std::fs::remove_file(parts.join("metrics.jsonl")).expect("remove the log");
-    let mut resumed = args.clone();
-    resumed.push("--resume".to_string());
     assert_position_taken_up(&run_to_the_end(&refs(&resumed)));
 
-    assert_eq!(rows(&parts), rows(&whole)[step..]);
+    assert_eq!(rows(&whole).len(), 60);
+    assert_eq!(rows(&parts), rows(&whole)[30..]);
     let file = "trained_weights.safetensors";
     assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
 }
