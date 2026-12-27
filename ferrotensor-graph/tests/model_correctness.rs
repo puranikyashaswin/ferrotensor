@@ -21,13 +21,21 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{DType, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
-use ferrotensor_graph::{Embedding, KvCacheDtype, Linear};
+use ferrotensor_graph::{Embedding, FuseChoice, FuseSwitch, FusedMode, KvCacheDtype, Linear};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Tokens of the test prompt (every id is in the vocabulary).
 const IDS: [u32; 8] = [3, 17, 5, 29, 0, 11, 23, 8];
+
+/// Heads 64 wide, which the cooperative-matrix attention takes.
+const WIDE: Sizes = Sizes {
+    hidden: 128,
+    heads: 2,
+    kv_heads: 1,
+    ffn: 128,
+};
 
 /// Logits agree with the CPU reference within this absolute error.
 ///
@@ -427,16 +435,20 @@ fn mean_cross_entropy(logits: &[f32], ids: &[u32]) -> f32 {
     total / rows as f32
 }
 
+/// An adapter starts with a zero B, which leaves A without a gradient.
+fn set_lora_b(gpu: &Gpu, model: &Lfm2Model) {
+    for (i, b) in model.lora_params().iter().enumerate().skip(1).step_by(2) {
+        let values = pseudo_random(b.data.shape.iter().product(), 500 + i as u64, 0.05);
+        b.data.write_data(&gpu.ctx, bytemuck::cast_slice(&values));
+    }
+}
+
 /// The tiny model with an adapter on every linear layer. With `learned` it is
 /// shaped like GPT-2 instead of Llama: positions come from a table and q and
 /// k are not rotated.
 fn adapter_model(gpu: &Gpu, dir: &TempDir, learned: bool) -> Lfm2Model {
     let mut model = build_model(gpu, dir.path(), Some(lora_everywhere()), false);
-    // An adapter starts with a zero B, which leaves A without a gradient.
-    for (i, b) in model.lora_params().iter().enumerate().skip(1).step_by(2) {
-        let values = pseudo_random(b.data.shape.iter().product(), 500 + i as u64, 0.05);
-        b.data.write_data(&gpu.ctx, bytemuck::cast_slice(&values));
-    }
+    set_lora_b(gpu, &model);
     if !learned {
         return model;
     }
@@ -522,6 +534,74 @@ fn segment_attention_matches_each_sequence_alone() {
             let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
             assert_close(got, want, 1e-5 * scale, &format!("gradient {i}, {case}"));
             assert!(want.iter().any(|v| *v != 0.0), "gradient {i} is zero");
+        }
+    }
+}
+
+/// The fused q, k and v groups and no other.
+const QKV_ONLY: FuseChoice = FuseChoice {
+    qkv: FuseSwitch::On,
+    gate_up: FuseSwitch::Off,
+};
+
+/// A packed step runs the fused q, k and v group as a padded one does: in
+/// fewer dispatches than with the separate projections, with the same logits
+/// and adapter gradients. The wide model's heads fit the cooperative-matrix
+/// attention, which then rotates q and k inside its kernels.
+#[test]
+#[ignore = "needs a GPU"]
+fn segment_attention_takes_the_fused_qkv_group() {
+    let sequences = random_sequences(&[17, 40, 1, 9, 33, 12], 7);
+    let tokens: usize = sequences.iter().map(Vec::len).sum();
+    // The gradient of the logits, the same numbers for every pass.
+    let seed = pseudo_random(tokens * VOCAB, 3, 0.1);
+    let gpu = gpu();
+    for (sizes, checkpoint) in [(TINY, false), (TINY, true), (WIDE, false)] {
+        let head_dim = sizes.hidden / sizes.heads;
+        let case = format!("heads of {head_dim}, checkpointing {checkpoint}");
+        let dir = TempDir::new("segments-fused");
+        write_llama(dir.path(), &llama_weights(sizes), sizes);
+        let model = || {
+            let model = build_model(&gpu, dir.path(), Some(lora_everywhere()), true)
+                .with_segment_attention(true)
+                .with_block_checkpointing(checkpoint);
+            set_lora_b(&gpu, &model);
+            model
+        };
+        let off = model();
+        let mut on = model();
+        let groups = on
+            .enable_fused_projections_with(&gpu.engine, FusedMode::Force, QKV_ONLY, tokens)
+            .expect("enable");
+        assert_eq!(groups, (LAYERS, 0), "{case}: a q, k and v group per block");
+
+        // The dispatches of one packed forward pass, its logits and the
+        // adapter gradients.
+        let pass = |model: &Lfm2Model| {
+            let before = gpu.ctx.gpu_counters();
+            let out = packed_pass(&gpu, model, &sequences);
+            let dispatches = gpu.ctx.gpu_counters().since(&before).dispatches;
+            let logits = host(&gpu, &out);
+            out.accumulate_grad(
+                &gpu.engine,
+                &UnifiedTensor::new(&gpu.ctx, &seed, &out.data.shape),
+            );
+            out.backward(&gpu.engine);
+            (dispatches, logits, adapter_gradients(&gpu, model))
+        };
+        let (dispatches_off, logits_off, grads_off) = pass(&off);
+        let (dispatches_on, logits_on, grads_on) = pass(&on);
+        assert!(
+            dispatches_on < dispatches_off,
+            "{case}: {dispatches_on} dispatches with the group and {dispatches_off} without, \
+             so the packed step did not take it"
+        );
+        assert_close(&logits_on, &logits_off, 1e-2, &format!("logits, {case}"));
+        assert_eq!(grads_on.len(), grads_off.len());
+        for (i, (got, want)) in grads_on.iter().zip(&grads_off).enumerate() {
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(scale > 0.0, "{case}: gradient {i} is zero");
+            assert_close(got, want, 0.05 * scale, &format!("gradient {i}, {case}"));
         }
     }
 }

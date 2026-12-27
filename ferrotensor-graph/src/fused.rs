@@ -473,6 +473,23 @@ impl Attention {
         let out = Tensor::fused_attention_rows(x, group, &geom, layout, engine)?;
         Some(self.o_proj.forward(engine, &out))
     }
+
+    /// The attention of packed sequences through the fused group: the real
+    /// rows `x` (`[rows, in]`) end to end with their segment table, as
+    /// [`Attention::forward_rows`] describes it, giving `[rows, hidden]`.
+    /// `None` when `x` and `segments` do not fit.
+    pub(crate) fn forward_fused_segments(
+        &self,
+        engine: &ComputeEngine,
+        group: &Arc<FusedProjections>,
+        x: &Tensor,
+        segments: &Tensor,
+        dropout_seed: Option<u64>,
+    ) -> Option<Tensor> {
+        let geom = self.geometry(0, dropout_seed);
+        let out = Tensor::fused_attention_segments(x, group, &geom, segments, engine)?;
+        Some(self.o_proj.forward(engine, &out))
+    }
 }
 
 impl MLP {

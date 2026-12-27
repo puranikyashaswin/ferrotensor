@@ -539,6 +539,9 @@ pub struct FusedAttentionNode {
     /// For [`Tensor::fused_attention_rows`]: the padded rows of q, k, v and
     /// `out` that hold the real rows of `x`.
     rows: Option<RowMap>,
+    /// For [`Tensor::fused_attention_segments`]: the segment table that cuts
+    /// the rows into sequences.
+    segments: Option<Arc<UnifiedTensor>>,
 }
 
 /// Index buffers that move rows between the real rows of a batch padded on
@@ -636,18 +639,42 @@ impl FusedAttentionNode {
             self.view4(&dk, kv),
             self.view4(&dv, kv),
         ];
-        engine.flash_attention_v2_rope_backward_with_stats(
-            ctx,
-            &self.view4(&self.q, heads),
-            &self.view4(&self.k, kv),
-            &self.view4(&self.v, kv),
-            &self.view4(&self.out, heads),
-            &self.view4(grad, heads),
-            [&views[0], &views[1], &views[2]],
-            &self.stats,
-            &self.geom.options(),
-            (self.geom.theta, self.geom.pos, self.geom.inv_freq.as_ref()),
-        );
+        let q = self.view4(&self.q, heads);
+        let k = self.view4(&self.k, kv);
+        let v = self.view4(&self.v, kv);
+        let out = self.view4(&self.out, heads);
+        let grad = self.view4(grad, heads);
+        let grads = [&views[0], &views[1], &views[2]];
+        let (stats, opts) = (&self.stats, self.geom.options());
+        let (theta, pos) = (self.geom.theta, self.geom.pos);
+        let freqs = self.geom.inv_freq.as_ref();
+        match &self.segments {
+            None => engine.flash_attention_v2_rope_backward_with_stats(
+                ctx,
+                &q,
+                &k,
+                &v,
+                &out,
+                &grad,
+                grads,
+                stats,
+                &opts,
+                (theta, pos, freqs),
+            ),
+            Some(table) => engine.flash_attention_v2_rope_segments_backward_with_stats(
+                ctx,
+                &q,
+                &k,
+                &v,
+                &out,
+                &grad,
+                grads,
+                stats,
+                &opts,
+                table,
+                (theta, freqs),
+            ),
+        }
         [dq, dk, dv]
     }
 }
@@ -764,7 +791,8 @@ impl Tensor {
                 x.data.shape
             );
         };
-        Self::fused_attention_on(x, proj, geom, [batch, seq, hidden], None, engine)
+        let shape = [batch, seq, hidden];
+        Self::fused_attention_on(x, proj, geom, shape, (None, None), engine)
     }
 
     /// [`fused_attention`](Self::fused_attention) of a batch padded on the
@@ -804,14 +832,55 @@ impl Tensor {
             proj,
             geom,
             [batch, seq, hidden],
-            Some(map),
+            (Some(map), None),
+            engine,
+        ))
+    }
+
+    /// [`fused_attention`](Self::fused_attention) of packed sequences: `x`
+    /// (`[rows, in]`) holds them end to end, and `segments` is their
+    /// `[batch, seq, 2]` table (see
+    /// [`segment_mask`](ferrotensor_backend::segment_mask)) with
+    /// `batch * seq` equal to `rows`. Each row attends only inside its own
+    /// sequence, and RoPE rotates it by its place in it, so every sequence
+    /// starts at position 0. Returns `[rows, n_heads * head_dim]`. `None` when
+    /// `x` and `segments` do not fit each other, or `geom.pos` is not 0.
+    ///
+    /// # Panics
+    ///
+    /// As [`fused_attention`](Self::fused_attention), when `proj` does not
+    /// fit `geom` or the input size.
+    pub fn fused_attention_segments(
+        x: &Tensor,
+        proj: &Arc<FusedProjections>,
+        geom: &AttentionGeometry,
+        segments: &Tensor,
+        engine: &ComputeEngine,
+    ) -> Option<Tensor> {
+        let [rows, hidden] = x.data.shape[..] else {
+            return None;
+        };
+        let [batch, seq, 2] = segments.data.shape[..] else {
+            return None;
+        };
+        if batch * seq != rows || segments.data.dtype != DType::FP32 || geom.pos != 0 {
+            return None;
+        }
+        let table = segments.data.clone();
+        Some(Self::fused_attention_on(
+            x,
+            proj,
+            geom,
+            [batch, seq, hidden],
+            (None, Some(table)),
             engine,
         ))
     }
 
     /// The pass of [`fused_attention`](Self::fused_attention) over a
     /// `[batch, seq]` layout, with the projections on the rows of `x`: every
-    /// padded row, or with `rows` the real rows only.
+    /// padded row, or with a row map the real rows only. With a segment table
+    /// the layout's rows are sequences packed end to end.
     #[expect(
         clippy::panic,
         reason = "shape precondition of an op that returns Tensor"
@@ -821,7 +890,7 @@ impl Tensor {
         proj: &Arc<FusedProjections>,
         geom: &AttentionGeometry,
         [batch, seq, hidden]: [usize; 3],
-        rows: Option<RowMap>,
+        (rows, segments): (Option<RowMap>, Option<Arc<UnifiedTensor>>),
         engine: &ComputeEngine,
     ) -> Tensor {
         let ctx = &x.ctx;
@@ -856,18 +925,39 @@ impl Tensor {
         let view =
             |t: &UnifiedTensor, heads: usize| t.reshaped(&[batch, seq, heads, geom.head_dim]);
         let record = recording();
-        engine.flash_attention_v2_rope_with_stats(
-            ctx,
-            &view(&q, geom.n_heads),
-            &view(&k, geom.n_kv_heads),
-            &view(&v, geom.n_kv_heads),
-            &view(&out, geom.n_heads),
-            record.then_some(&stats),
-            &geom.options(),
-            (geom.theta, geom.pos, geom.inv_freq.as_ref()),
-        );
+        let saved = record.then_some(&stats);
+        let q4 = view(&q, geom.n_heads);
+        let k4 = view(&k, geom.n_kv_heads);
+        let v4 = view(&v, geom.n_kv_heads);
+        let out4 = view(&out, geom.n_heads);
+        let (opts, freqs) = (geom.options(), geom.inv_freq.as_ref());
+        match &segments {
+            None => engine.flash_attention_v2_rope_with_stats(
+                ctx,
+                &q4,
+                &k4,
+                &v4,
+                &out4,
+                saved,
+                &opts,
+                (geom.theta, geom.pos, freqs),
+            ),
+            Some(table) => engine.flash_attention_v2_rope_segments_with_stats(
+                ctx,
+                &q4,
+                &k4,
+                &v4,
+                &out4,
+                saved,
+                &opts,
+                table,
+                (geom.theta, freqs),
+            ),
+        }
         let result = match &rows {
             Some(map) => map.gather(engine, ctx, &out),
+            // The rows of packed sequences are the rows of `x`.
+            None if segments.is_some() => out.reshaped(&[m, qw]),
             None => out.clone(),
         };
         if !record {
@@ -885,6 +975,7 @@ impl Tensor {
             out,
             stats,
             rows,
+            segments,
         });
         Tensor::from_op(ctx.clone(), result, node)
     }

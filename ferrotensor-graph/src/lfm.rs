@@ -636,9 +636,9 @@ impl Lfm2Model {
     /// one row and a segment table keeps each inside itself, so no pad token
     /// enters the blocks. Positions still start at 0 in every sequence.
     ///
-    /// A call with a segment table takes the scalar attention kernels and the
-    /// separate q, k and v projections: the cooperative-matrix attention and
-    /// the fused q, k and v group have no segment input. Off by default.
+    /// The cooperative-matrix attention and the fused q, k and v group take
+    /// the segment table, so a packed call gets them on the same conditions as
+    /// a padded one. Off by default.
     pub fn with_segment_attention(mut self, on: bool) -> Self {
         self.segment_attention = on;
         self

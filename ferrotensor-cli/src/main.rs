@@ -56,7 +56,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::family::family_spec;
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
-use ferrotensor_graph::{FuseChoice, FuseSwitch, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
+use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
@@ -3118,11 +3118,7 @@ async fn train_with_flag(
     if lora_on {
         // The switches are read here, once, for the whole run.
         let rows = args.batch_size * args.data.seq_len;
-        let mut fuse = FuseChoice::from_env();
-        // The fused q, k and v group takes no segment table.
-        if packing.is_some() {
-            fuse.qkv = FuseSwitch::Off;
-        }
+        let fuse = FuseChoice::from_env();
         let (qkv, gate_up) =
             model.enable_fused_projections_with(&base.engine, FusedMode::Auto, fuse, rows)?;
         if qkv + gate_up > 0 {

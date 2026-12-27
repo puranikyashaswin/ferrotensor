@@ -773,9 +773,10 @@ impl Attention {
     /// of those rows), flash attention runs on the real rows too, as one
     /// sequence `[1, rows.len()]` in which a row attends only inside its own
     /// sequence, so no pad is computed there. RoPE rotates each row by its
-    /// place in its own sequence, so every sequence starts at position 0. The
-    /// fused q, k and v group takes no segment table, so this runs the
-    /// separate projections.
+    /// place in its own sequence, so every sequence starts at position 0.
+    ///
+    /// A layer with a fused q, k and v group runs it either way; the others
+    /// run the separate projections.
     pub(crate) fn forward_rows(
         &self,
         engine: &ComputeEngine,
@@ -784,16 +785,12 @@ impl Attention {
         segments: Option<&Tensor>,
         dropout_seed: Option<u64>,
     ) -> Option<Tensor> {
-        if segments.is_none() {
-            if let Some(group) = self.fused_for_rank(x, 2) {
-                return self.forward_fused_rows(
-                    engine,
-                    &group,
-                    x,
-                    (batch, seq, rows),
-                    dropout_seed,
-                );
-            }
+        if let Some(group) = self.fused_for_rank(x, 2) {
+            let layout = (batch, seq, rows);
+            return match segments {
+                None => self.forward_fused_rows(engine, &group, x, layout, dropout_seed),
+                Some(table) => self.forward_fused_segments(engine, &group, x, table, dropout_seed),
+            };
         }
         let restored = self
             .unfused_qkv(&x.ctx)

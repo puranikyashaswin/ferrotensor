@@ -628,9 +628,9 @@ the tokenizer's end token where no template closes it
 - A `pack:` line on stderr says how many windows the first epoch has and how
   full they are. A window that no further example fits is left short, not
   padded.
-- A packed window runs on the scalar attention kernels and on separate q, k
-  and v projections: the cooperative-matrix attention and the fused q, k and
-  v group take no segment table.
+- A packed window takes the same attention path as a padded batch: the
+  cooperative-matrix kernels and the fused q, k and v group take its segment
+  table where the GPU and the model allow them.
 - A packed micro-batch holds more supervised rows than a padded one. Where
   their logits would not fit one storage binding of the device, the LM head
   runs over chunks of rows, with the same loss and gradients.

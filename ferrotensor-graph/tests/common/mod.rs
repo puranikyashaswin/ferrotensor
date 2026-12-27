@@ -25,6 +25,23 @@ pub const EPS: f32 = 1e-6;
 /// Not the 10000 default, so a builder that ignores `rope_theta` is caught.
 pub const THETA: f32 = 500.0;
 
+/// Sizes of a random Llama checkpoint; a head is `hidden / heads` wide.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub ffn: usize,
+}
+
+/// The sizes of the constants above.
+pub const TINY: Sizes = Sizes {
+    hidden: HIDDEN,
+    heads: HEADS,
+    kv_heads: KV_HEADS,
+    ffn: FFN,
+};
+
 /// Weights in Hugging Face layout (`[out, in]` for linear layers), by name:
 /// `(shape, values)`.
 pub type Weights = HashMap<String, (Vec<usize>, Vec<f32>)>;
@@ -79,7 +96,19 @@ pub fn pseudo_random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 /// Random weights of the tiny model in Hugging Face layout. Norm scales are
 /// near 1 but not exactly 1, so a norm that drops its weight is caught.
 pub fn tiny_llama_weights() -> Weights {
-    let kv = KV_HEADS * HEAD_DIM;
+    llama_weights(TINY)
+}
+
+/// [`tiny_llama_weights`] of other sizes.
+pub fn llama_weights(sizes: Sizes) -> Weights {
+    let Sizes {
+        hidden,
+        heads,
+        kv_heads,
+        ffn,
+    } = sizes;
+    let head_dim = hidden / heads;
+    let kv = kv_heads * head_dim;
     let mut weights = Weights::new();
     let mut seed = 1;
     let mut add = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
@@ -93,81 +122,86 @@ pub fn tiny_llama_weights() -> Weights {
     };
     add(
         "model.embed_tokens.weight".into(),
-        vec![VOCAB, HIDDEN],
+        vec![VOCAB, hidden],
         0.5,
         0.0,
     );
     for l in 0..LAYERS {
         let p = format!("model.layers.{l}");
-        let q = HEADS * HEAD_DIM;
+        let q = heads * head_dim;
         add(
             format!("{p}.self_attn.q_proj.weight"),
-            vec![q, HIDDEN],
+            vec![q, hidden],
             0.2,
             0.0,
         );
         add(
             format!("{p}.self_attn.k_proj.weight"),
-            vec![kv, HIDDEN],
+            vec![kv, hidden],
             0.2,
             0.0,
         );
         add(
             format!("{p}.self_attn.v_proj.weight"),
-            vec![kv, HIDDEN],
+            vec![kv, hidden],
             0.2,
             0.0,
         );
         add(
             format!("{p}.self_attn.o_proj.weight"),
-            vec![HIDDEN, q],
+            vec![hidden, q],
             0.2,
             0.0,
         );
         add(
             format!("{p}.mlp.gate_proj.weight"),
-            vec![FFN, HIDDEN],
+            vec![ffn, hidden],
             0.2,
             0.0,
         );
         add(
             format!("{p}.mlp.up_proj.weight"),
-            vec![FFN, HIDDEN],
+            vec![ffn, hidden],
             0.2,
             0.0,
         );
         add(
             format!("{p}.mlp.down_proj.weight"),
-            vec![HIDDEN, FFN],
+            vec![hidden, ffn],
             0.2,
             0.0,
         );
         add(
             format!("{p}.input_layernorm.weight"),
-            vec![HIDDEN],
+            vec![hidden],
             0.25,
             1.0,
         );
         add(
             format!("{p}.post_attention_layernorm.weight"),
-            vec![HIDDEN],
+            vec![hidden],
             0.25,
             1.0,
         );
     }
-    add("model.norm.weight".into(), vec![HIDDEN], 0.25, 1.0);
-    add("lm_head.weight".into(), vec![VOCAB, HIDDEN], 0.2, 0.0);
+    add("model.norm.weight".into(), vec![hidden], 0.25, 1.0);
+    add("lm_head.weight".into(), vec![VOCAB, hidden], 0.2, 0.0);
     weights
 }
 
 /// Write `config.json` and `model.safetensors` for `weights` into `dir`.
 pub fn write_tiny_llama(dir: &Path, weights: &Weights) {
+    write_llama(dir, weights, TINY);
+}
+
+/// [`write_tiny_llama`] for weights of other sizes.
+pub fn write_llama(dir: &Path, weights: &Weights, sizes: Sizes) {
     let config = serde_json::json!({
         "model_type": "llama",
-        "hidden_size": HIDDEN,
-        "intermediate_size": FFN,
-        "num_attention_heads": HEADS,
-        "num_key_value_heads": KV_HEADS,
+        "hidden_size": sizes.hidden,
+        "intermediate_size": sizes.ffn,
+        "num_attention_heads": sizes.heads,
+        "num_key_value_heads": sizes.kv_heads,
         "num_hidden_layers": LAYERS,
         "vocab_size": VOCAB,
         "rms_norm_eps": EPS,
