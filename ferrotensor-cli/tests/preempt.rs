@@ -8,9 +8,9 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -145,7 +145,12 @@ fn preempt(args: &[&str], step: usize, signals: &[&str]) -> serde_json::Value {
         // The process may be gone by now, which is as good.
         running.signal(signal);
     }
-    let done = running.finish();
+    stopped(&running.finish(), signals)
+}
+
+/// Checks the exit status 0 and the object of a run preempted by one of
+/// `signals`, and returns the object.
+fn stopped(done: &Finished, signals: &[&str]) -> serde_json::Value {
     assert_eq!(done.status.code(), Some(0), "{}", done.stderr);
     let stopped: serde_json::Value = serde_json::from_str(&done.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}\n{}", done.stdout, done.stderr));
@@ -160,8 +165,52 @@ fn preempt(args: &[&str], step: usize, signals: &[&str]) -> serde_json::Value {
         "{}",
         done.stderr
     );
-    assert_position_taken_up(&done);
+    assert_position_taken_up(done);
     stopped
+}
+
+/// A save held in flight by a named pipe at the path its state file is written
+/// to: the first byte of that file, and the pipe's read end. While the read end
+/// is open and not read from, the writer is blocked and is told of no error.
+struct HeldSave {
+    path: PathBuf,
+    read_end: std::fs::File,
+    first: u8,
+}
+
+impl HeldSave {
+    /// Returns once a writer has opened the pipe at `path` and written into it.
+    fn at(path: &Path) -> Self {
+        let (send, started) = channel();
+        let reader = path.to_path_buf();
+        std::thread::spawn(move || {
+            let mut file = std::fs::File::open(reader).expect("open the pipe");
+            let mut byte = [0u8];
+            file.read_exact(&mut byte).expect("the first byte");
+            send.send((file, byte[0])).expect("hand over the pipe");
+        });
+        let (read_end, first) = started.recv_timeout(SILENCE).expect("a save starts");
+        Self {
+            path: path.to_path_buf(),
+            read_end,
+            first,
+        }
+    }
+
+    /// Lets the save go on. Once it has written everything, the writer syncs
+    /// and renames what is at its path, which a pipe does not allow: a file
+    /// takes the pipe's place, and what comes out of the pipe goes into it.
+    fn release(mut self) {
+        std::fs::remove_file(&self.path).expect("remove the pipe");
+        let mut file = std::fs::File::create(&self.path).expect("a file in its place");
+        file.write_all(&[self.first]).expect("the first byte");
+        std::io::copy(&mut self.read_end, &mut file).expect("the rest of the save");
+    }
+}
+
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status();
+    assert!(made.expect("run mkfifo").success());
 }
 
 fn text(path: &Path) -> &str {
@@ -533,28 +582,15 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
         "a write of {size} bytes does not fill a pipe"
     );
     let pipe = parts.join("trained_weights.safetensors.state.safetensors.tmp");
-    let made = Command::new("mkfifo").arg(&pipe).status();
-    assert!(made.expect("run mkfifo").success());
+    mkfifo(&pipe);
 
     let resumed = run(&parts, "60", &["--resume"]);
     let mut running = Running::start(&refs(&resumed));
-    // Opening the read end returns once the writer has opened the other one.
-    let (send, started) = channel();
-    let reader = pipe.clone();
-    std::thread::spawn(move || {
-        let mut file = std::fs::File::open(reader).expect("open the pipe");
-        let mut byte = [0u8];
-        file.read_exact(&mut byte).expect("the first byte");
-        // The read end stays open, so the writer is not told of an error.
-        send.send(file).expect("hand over the pipe");
-    });
-    let read_end = started
-        .recv_timeout(SILENCE)
-        .expect("the first save starts");
+    let held = HeldSave::at(&pipe);
     running.child.kill().expect("SIGKILL");
     let done = running.finish();
     assert_eq!(done.status.signal(), Some(9), "{}", done.stderr);
-    drop(read_end);
+    drop(held);
 
     assert!(read() == before, "the kill changed the checkpoint");
     let saved = TrainingCheckpoint::load(&files[2]).expect("the checkpoint before");
@@ -570,6 +606,70 @@ fn a_kill_during_a_write_leaves_the_checkpoint_before() {
     assert_eq!(rows(&parts), rows(&whole)[30..]);
     let file = "trained_weights.safetensors";
     assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
+}
+
+/// SIGTERM while a save is in flight: a periodic one, then the one that an
+/// earlier SIGTERM asked for. The run stays until the save is done, ends with
+/// exit status 0 and a checkpoint of the step it reports, and a resume from it
+/// ends like a run that was never stopped.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_signal_during_a_save_ends_with_a_checkpoint_that_resumes() {
+    let dir = TempDir::new("preempt-in-flight");
+    let data = corpus(dir.path());
+    let run = |out: &Path, every: &str, resume: &[&str]| {
+        let model = ["--layers", "1", "--hidden", "64", "--save-every", every];
+        let extra = [&model[..], &["--max-steps", "200"], resume].concat();
+        pretrain_args(&data, out, &extra)
+    };
+    let whole = dir.path().join("whole");
+    run_to_the_end(&refs(&run(&whole, "1000", &[])));
+    let file = "trained_weights.safetensors";
+
+    for periodic in [true, false] {
+        let parts = dir.path().join(format!("parts-{periodic}"));
+        std::fs::create_dir(&parts).expect("create the run's folder");
+        let pipe = parts.join(format!("{file}.state.safetensors.tmp"));
+        mkfifo(&pipe);
+        let every = if periodic { "2" } else { "1000" };
+        let mut running = Running::start(&refs(&run(&parts, every, &[])));
+        // A state file is larger than a pipe holds, so the save stays in
+        // flight until it is released.
+        let held = if periodic {
+            let held = HeldSave::at(&pipe);
+            assert!(running.signal("TERM"));
+            held
+        } else {
+            running.wait_for_step(2);
+            assert!(running.signal("TERM"));
+            let held = HeldSave::at(&pipe);
+            assert!(running.signal("TERM"));
+            held
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            running.child.try_wait().expect("the child").is_none(),
+            "the run ended with a save in flight, periodic: {periodic}"
+        );
+        held.release();
+        let step = stopped(&running.finish(), &["TERM"])["step"]
+            .as_u64()
+            .expect("the step");
+
+        let saved = TrainingCheckpoint::load(parts.join(format!("{file}.state.json")))
+            .expect("the checkpoint of the signal");
+        assert_eq!(saved.training_state.step as u64, step);
+        let moments = parts.join(format!("{file}.state.safetensors"));
+        let size = std::fs::metadata(moments).expect("the state file").len();
+        assert!(
+            size > 1 << 16,
+            "a write of {size} bytes does not fill a pipe"
+        );
+        let resumed = run_to_the_end(&refs(&run(&parts, every, &["--resume"])));
+        assert_position_taken_up(&resumed);
+        assert_eq!(rows(&parts), rows(&whole));
+        assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
+    }
 }
 
 /// The layout of 0.7.6, moments and `.state.json` without the position,

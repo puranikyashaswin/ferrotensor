@@ -1,7 +1,8 @@
-//! Checkpoints taken while training runs. [`Trainer::capture`] copies what the
-//! next micro-batch depends on to host memory, [`write_checkpoint`] writes it,
-//! normally on a [`CheckpointWriter`] thread, and [`read_state`] with
-//! [`Trainer::restore`] brings it back.
+//! Checkpoints taken while training runs. [`Trainer::start_capture`] asks the
+//! GPU for a copy of what the next micro-batch depends on,
+//! [`PendingSnapshot::finish`] brings it to host memory and
+//! [`write_checkpoint`] writes it, both normally on a [`CheckpointWriter`]
+//! thread, and [`read_state`] with [`Trainer::restore`] brings it back.
 //!
 //! The state file `<adapter>.state.safetensors` holds all of it: the weights
 //! (`w/`), the optimizer moments (`m/`, `v/`, `b/`, as
@@ -15,11 +16,15 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use ferrotensor_autograd::{OptimizerCheckpoint, Tensor};
-use ferrotensor_backend::{DType, MemoryCategory, PendingReadback, UnifiedTensor};
+use ferrotensor_autograd::{OptimizerCheckpoint, PendingOptimizerState, Tensor};
+use ferrotensor_backend::{
+    DType, MemoryCategory, PendingReadbacks, ReadbackError, UnifiedTensor, WgpuContext,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
@@ -177,69 +182,128 @@ pub struct SavedRun {
     pub position: serde_json::Value,
 }
 
-impl Trainer {
-    /// Copies the weights and gradients of `params`, the optimizer state and
-    /// the trainer's own state to host memory. The GPU is waited for once
-    /// (twice with [`Muon`](ferrotensor_autograd::Muon), whose state is read
-    /// in two parts).
+/// A [`Snapshot`] that [`Trainer::start_capture`] has asked the GPU for.
+#[must_use]
+pub struct PendingSnapshot {
+    ctx: Arc<WgpuContext>,
+    /// Name and shape of each tensor of `copies`: the weights, then from
+    /// `weights` on the gradients. The loss rows follow them.
+    tensors: Vec<(String, Vec<usize>)>,
+    weights: usize,
+    copies: PendingReadbacks,
+    optimizer: Option<PendingOptimizerState>,
+    grad_scaler: Option<GradScalerCheckpoint>,
+    /// Without the deferred sequences, whose losses are in the loss rows.
+    trainer: TrainerState,
+    deferred: Vec<DeferredStats>,
+}
+
+impl PendingSnapshot {
+    /// Waits for the copies and returns the state of the moment
+    /// [`Trainer::start_capture`] was called, whatever was trained since. It
+    /// can run on another thread while training goes on.
     ///
     /// # Errors
-    /// A parameter that is not f32, or a failed readback.
-    pub fn capture(&self, params: &HashMap<String, Tensor>) -> Result<Snapshot, TrainError> {
-        let start = |name: &str, tensor: &UnifiedTensor| {
-            if tensor.dtype != DType::FP32 {
-                return Err(TrainError(not_f32(name, tensor.dtype)));
-            }
-            Ok((tensor.shape.clone(), tensor.start_readback(&self.ctx)))
+    /// A failed readback.
+    pub fn finish(self) -> Result<Snapshot, TrainError> {
+        let failed = |e: ReadbackError| {
+            TrainError(format!("cannot read a checkpoint back from the GPU: {e}"))
         };
-        let mut weights = Vec::with_capacity(params.len());
-        let mut gradients = Vec::new();
-        for (name, p) in params {
-            weights.push((name.clone(), start(name, &p.data)?));
-            if let Some(grad) = p.grad.borrow().as_ref() {
-                gradients.push((name.clone(), start(name, grad)?));
-            }
-        }
-        let losses: Vec<PendingReadback> = self
-            .pending_rows
-            .iter()
-            .map(|rows| rows.start_readback(&self.ctx))
-            .collect();
-        // The wait of a snapshot: every copy above is queued before this
-        // read, so they are done when it returns.
-        let optimizer = self.optimizer.save_state(&self.ctx, params);
-
-        let finish = |readback: PendingReadback| {
-            readback
-                .finish(&self.ctx)
-                .map_err(|e| TrainError(format!("cannot read a checkpoint back from the GPU: {e}")))
-        };
-        let host = |started: Vec<(String, (Vec<usize>, PendingReadback))>| {
-            started
+        // In the order `start_capture` asked for them: weights, gradients, losses.
+        let mut values = self.copies.finish(&self.ctx).map_err(failed)?;
+        let losses = values.split_off(self.tensors.len());
+        let gradients = values.split_off(self.weights);
+        let weights = values;
+        let mut names = self.tensors;
+        let gradient_names = names.split_off(self.weights);
+        let host = |names: Vec<(String, Vec<usize>)>, values: Vec<Vec<f32>>| {
+            names
                 .into_iter()
-                .map(|(name, (shape, readback))| Ok((name, (shape, finish(readback)?))))
-                .collect::<Result<HostTensors, TrainError>>()
+                .zip(values)
+                .map(|((name, shape), data)| (name, (shape, data)))
+                .collect::<HostTensors>()
         };
-        let weights = host(weights)?;
-        let gradients = host(gradients)?;
-        let losses = losses
-            .into_iter()
-            .map(finish)
-            .collect::<Result<Vec<_>, _>>()?;
-        let deferred = self
+        let optimizer = self
+            .optimizer
+            .map(|pending| pending.finish(&self.ctx))
+            .transpose()
+            .map_err(failed)?;
+        let mut trainer = self.trainer;
+        trainer.deferred = self
             .deferred
-            .iter()
-            .map(|d| {
-                let mut stats = d.stats;
-                if let Some((index, rows)) = &d.rows {
-                    stats.loss = mean_loss(&losses[*index][rows.clone()], stats.tokens);
+            .into_iter()
+            .map(|DeferredStats { mut stats, rows }| {
+                if let Some((index, rows)) = rows {
+                    stats.loss = mean_loss(&losses[index][rows], stats.tokens);
                 }
                 SavedStats::from(stats)
             })
             .collect();
         Ok(Snapshot {
+            weights: host(names, weights),
+            gradients: host(gradient_names, gradients),
+            optimizer,
+            grad_scaler: self.grad_scaler,
+            trainer,
+        })
+    }
+}
+
+impl Trainer {
+    /// Copies the weights and gradients of `params`, the optimizer state and
+    /// the trainer's own state to host memory, and waits until they are
+    /// there: [`start_capture`](Self::start_capture) and
+    /// [`PendingSnapshot::finish`] in one.
+    ///
+    /// # Errors
+    /// A parameter that is not f32, or a failed readback.
+    pub fn capture(&self, params: &HashMap<String, Tensor>) -> Result<Snapshot, TrainError> {
+        self.start_capture(params)?.finish()
+    }
+
+    /// Asks the GPU to copy the weights and gradients of `params` and the
+    /// optimizer state, and returns without waiting for it. Training can go
+    /// on: what it changes afterwards is not in the snapshot.
+    ///
+    /// # Errors
+    /// A parameter that is not f32.
+    pub fn start_capture(
+        &self,
+        params: &HashMap<String, Tensor>,
+    ) -> Result<PendingSnapshot, TrainError> {
+        let f32_only = |name: &str, tensor: &UnifiedTensor| {
+            if tensor.dtype != DType::FP32 {
+                return Err(TrainError(not_f32(name, tensor.dtype)));
+            }
+            Ok(tensor.clone())
+        };
+        let mut tensors = Vec::with_capacity(params.len());
+        let mut buffers = Vec::with_capacity(params.len());
+        let mut gradients = Vec::new();
+        for (name, p) in params {
+            buffers.push(f32_only(name, &p.data)?);
+            tensors.push((name.clone(), p.data.shape.clone()));
+            if let Some(grad) = p.grad.borrow().as_ref() {
+                gradients.push((name.clone(), f32_only(name, grad)?));
+            }
+        }
+        let weights = tensors.len();
+        for (name, grad) in gradients {
+            tensors.push((name, grad.shape.clone()));
+            buffers.push(grad);
+        }
+        let parts: Vec<(&UnifiedTensor, Range<usize>)> = buffers
+            .iter()
+            .chain(&self.pending_rows)
+            .map(|t| (t, 0..(t.size_in_bytes() / 4) as usize))
+            .collect();
+        let copies = UnifiedTensor::start_readback_parts(&self.ctx, &parts);
+        let optimizer = self.optimizer.start_save_state(&self.ctx, params);
+        Ok(PendingSnapshot {
+            ctx: self.ctx.clone(),
+            tensors,
             weights,
-            gradients,
+            copies,
             optimizer,
             grad_scaler: self.scaler.as_ref().map(crate::GradScaler::checkpoint),
             trainer: TrainerState {
@@ -248,8 +312,9 @@ impl Trainer {
                 skipped_in_a_row: self.skipped_in_a_row,
                 stall: self.stall_guard.counts(),
                 coop_off: self.coop_disabled,
-                deferred,
+                deferred: Vec::new(),
             },
+            deferred: self.deferred.clone(),
         })
     }
 

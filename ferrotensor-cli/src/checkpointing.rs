@@ -298,12 +298,14 @@ impl Saver {
         }
     }
 
-    /// Copies the state of `trainer` once and writes it to every target, in
-    /// order. A write still running ends first, so the host holds at most one
-    /// copy.
+    /// Asks the GPU for one copy of the state of `trainer` and writes it to
+    /// every target, in order. Training does not wait for the copy: the writer
+    /// thread does. A write still running ends first, so the host holds at
+    /// most one copy.
     ///
     /// # Errors
-    /// The error of the write before, or a failed readback.
+    /// The error of the write before (its readback included), or a parameter
+    /// that is not f32.
     pub(crate) fn save(
         &mut self,
         trainer: &Trainer,
@@ -320,12 +322,13 @@ impl Saver {
         if asked.elapsed() >= std::time::Duration::from_millis(100) {
             self.waited.fetch_add(1, Ordering::SeqCst);
         }
-        let snapshot = trainer.capture(params)?;
+        let pending = trainer.start_capture(params)?;
         #[cfg(test)]
         let delay = self.delay;
         self.writer.submit(move || {
             #[cfg(test)]
             std::thread::sleep(delay);
+            let snapshot = pending.finish().map_err(|e| e.to_string())?;
             targets
                 .iter()
                 .try_for_each(|target| write_checkpoint(&snapshot, target))

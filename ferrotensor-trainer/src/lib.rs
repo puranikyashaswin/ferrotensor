@@ -168,6 +168,7 @@ pub struct Trainer {
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
 /// is read.
+#[derive(Clone)]
 struct DeferredStats {
     stats: StepStats,
     /// The index of the sequence's per-row losses in

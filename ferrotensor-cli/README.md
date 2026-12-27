@@ -427,16 +427,18 @@ took the held-out loss from 2.6474 to 1.0612. The full table is in
 
 ## Stopping a run and resuming it
 
-`train`, `finetune` and `pretrain` write checkpoints on a second thread: the
-values are read from the GPU once and training goes on while the files are
-written, one write at a time. A save holds them in host memory until it has
-written them: up to 16 bytes for each trained value (the weight, its two
-optimizer moments and the gradient of an open accumulation window, in f32), and
-up to 24 for a moment while they are read back. Each file is written under a
-temporary name, synced and renamed. `<adapter>.state.safetensors` is renamed
-first and holds the whole checkpoint (weights, optimizer moments, the gradients
-of an open accumulation window and the position in the data), so a kill during
-a write leaves the checkpoint before it, and `--resume` rewrites the adapter
+`train`, `finetune` and `pretrain` write checkpoints on a second thread. A
+save asks the GPU for one copy of the values and training goes on at once: the
+second thread waits for the copy and writes the files, one write at a time. A
+save that comes due while one is still being written waits for it. A save holds
+the values in host memory until it has written them: up to 16 bytes for each
+trained value (the weight, its two optimizer moments and the gradient of an open
+accumulation window, in f32), and up to 24 for a moment while they are read
+back. Each file is written under a temporary name, synced and renamed.
+`<adapter>.state.safetensors` is renamed first and holds the whole checkpoint
+(weights, optimizer moments, the gradients of an open accumulation window and
+the position in the data), so a kill during a write leaves the checkpoint
+before it, and `--resume` rewrites the adapter
 from the state file when a kill came between the renames. It rewrites only the
 files that save was replacing. When it finds others beside the state file
 (another run's, or an older adapter copied back), it changes nothing and names
@@ -445,9 +447,10 @@ goes on from the weights in the adapter alone. The weights are therefore on
 disk twice.
 
 - SIGTERM or SIGUSR1 (Unix: what a preempted SLURM job or cloud spot instance
-  gets) finishes the micro-batch that is running, saves, prints one line with
-  the `--resume` to pass and exits with 0. A second SIGTERM or SIGUSR1 changes
-  nothing. A signal during an evaluation is honoured once it has finished.
+  gets) finishes the micro-batch that is running and any save in flight, saves,
+  prints one line with the `--resume` to pass and exits with 0. A second SIGTERM
+  or SIGUSR1 changes nothing. A signal during an evaluation is honoured once it
+  has finished.
   A signal that arrives before training starts (while `pretrain` tokenizes
   its data or `finetune` plans) ends the process as before, and so do the
   signals with `--world-size` above 1.
