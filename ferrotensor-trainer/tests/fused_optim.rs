@@ -14,14 +14,17 @@
 mod common;
 
 use common::*;
-use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
+use ferrotensor_autograd::{
+    is_muon_param, muon_scale, AdamW, FlatGrads, Muon, Optimizer, Tensor, MUON_MOMENTUM,
+};
 use ferrotensor_backend::{UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::{GradScaler, Trainer};
+use std::fmt::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const LR: f32 = 1e-2;
 const STEPS: usize = 5;
@@ -31,6 +34,9 @@ const CLIP: f32 = 1e-3;
 
 /// The first loss scale of [`scaled_trainer`].
 const SCALE: f32 = 1024.0;
+
+/// How far one optimizer step may be from the same step in f64.
+const STEP_ERROR: f64 = 1e-6;
 
 /// What trains.
 #[derive(Clone, Copy)]
@@ -372,8 +378,309 @@ fn a_changing_loss_scale_trains_the_same() {
     }
 }
 
+/// Weights in f64: per step, per parameter.
+type Exact = Vec<Vec<Vec<f64>>>;
+
+/// What one optimizer step read and wrote, one vector per parameter.
+struct Seen {
+    before: Vec<Vec<f32>>,
+    /// `param.grad` at the call.
+    grads: Vec<Vec<f32>>,
+    /// The packed gradients of a flat step, which it reads instead.
+    packed: Option<Vec<Vec<f32>>>,
+    after: Vec<Vec<f32>>,
+}
+
+/// Hands every call to `inner` and keeps what each step read and wrote.
+struct Recorder {
+    ctx: Arc<WgpuContext>,
+    inner: Box<dyn Optimizer>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Recorder {
+    fn read(&self, tensor: &UnifiedTensor) -> Vec<f32> {
+        pollster::block_on(tensor.to_vec(&self.ctx)).expect("GPU readback")
+    }
+
+    /// The weights and the gradients of `params`.
+    fn at_call(&self, params: &[Tensor]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        params
+            .iter()
+            .map(|p| {
+                let grad = p.grad.borrow().clone().expect("a gradient");
+                (self.read(&p.data), self.read(&grad))
+            })
+            .unzip()
+    }
+
+    fn keep(&self, params: &[Tensor], mut seen: Seen) {
+        seen.after = params.iter().map(|p| self.read(&p.data)).collect();
+        self.seen.lock().expect("recorder").push(seen);
+    }
+}
+
+impl Optimizer for Recorder {
+    fn step(&mut self, params: &[Tensor]) {
+        self.try_step(params).expect("step");
+    }
+
+    fn try_step(&mut self, params: &[Tensor]) -> Result<(), String> {
+        let (before, grads) = self.at_call(params);
+        self.inner.try_step(params)?;
+        let (packed, after) = (None, Vec::new());
+        self.keep(
+            params,
+            Seen {
+                before,
+                grads,
+                packed,
+                after,
+            },
+        );
+        Ok(())
+    }
+
+    fn step_flat(&mut self, params: &[Tensor], flat: &FlatGrads) -> Result<(), String> {
+        let (before, grads) = self.at_call(params);
+        let all = self.read(&flat.data);
+        let sizes = flat.layout.sizes().iter().enumerate();
+        let packed = sizes
+            .map(|(i, &n)| all[flat.layout.offset(i)..][..n].to_vec())
+            .collect();
+        self.inner.step_flat(params, flat)?;
+        let (packed, after) = (Some(packed), Vec::new());
+        self.keep(
+            params,
+            Seen {
+                before,
+                grads,
+                packed,
+                after,
+            },
+        );
+        Ok(())
+    }
+
+    fn zero_grad(&mut self, params: &[Tensor]) {
+        self.inner.zero_grad(params);
+    }
+
+    fn supports_flat_step(&self) -> bool {
+        self.inner.supports_flat_step()
+    }
+
+    fn supports_fused_step(&self) -> bool {
+        self.inner.supports_fused_step()
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.inner.set_lr(lr);
+    }
+}
+
+/// `a` (`rows` by `k`) times `b` (`k` by `cols`), row-major.
+fn matmul(a: &[f64], b: &[f64], rows: usize, k: usize, cols: usize) -> Vec<f64> {
+    let cell = |i: usize, j: usize| (0..k).map(|p| a[i * k + p] * b[p * cols + j]).sum();
+    (0..rows * cols).map(|n| cell(n / cols, n % cols)).collect()
+}
+
+/// The transpose of `a` (`rows` by `cols`).
+fn transpose(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    (0..rows * cols)
+        .map(|n| a[n % rows * cols + n / rows])
+        .collect()
+}
+
+/// Muon's update direction for `u` (`rows` by `cols`) in f64: the norm divided
+/// out, then five times `X = a X + (b A + c A A) X` with `A = X X^T`, on the
+/// short side.
+fn newton_schulz(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    let [a, b, c] = [3.4445f32, -4.775, 2.0315].map(f64::from);
+    let norm = u.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut x: Vec<f64> = u.iter().map(|v| v / (norm + 1e-7)).collect();
+    let (short, long) = (rows.min(cols), rows.max(cols));
+    if rows > cols {
+        x = transpose(&x, rows, cols);
+    }
+    for _ in 0..5 {
+        let gram = matmul(&x, &transpose(&x, short, long), short, long, short);
+        let square = matmul(&gram, &gram, short, short, short);
+        let poly: Vec<f64> = gram
+            .iter()
+            .zip(&square)
+            .map(|(g, gg)| b * g + c * gg)
+            .collect();
+        let step = matmul(&poly, &x, short, short, long);
+        x = x.iter().zip(&step).map(|(x, y)| a * x + y).collect();
+    }
+    if rows > cols {
+        x = transpose(&x, short, long);
+    }
+    x
+}
+
+fn norm_of(grads: &[Vec<f64>]) -> f64 {
+    grads.iter().flatten().map(|g| g * g).sum::<f64>().sqrt()
+}
+
+/// What each step of the swapped run should have written, in f64: two steps of
+/// AdamW (decay 0.1), then Muon over its matrices and its own AdamW (decay
+/// 0.01) over the rest, both new at the swap. A step starts from the weights
+/// the run held, so the difference from the run is the error of that step.
+/// Also checks that the gradients of each step have the clip norm.
+fn reference(seen: &[Seen], params: &[(String, Vec<usize>)], fused: bool) -> Exact {
+    let (lr, mu) = (f64::from(LR), f64::from(MUON_MOMENTUM));
+    let (beta1, beta2) = (f64::from(0.9f32), f64::from(0.999f32));
+    let zeros: Vec<Vec<f64>> = seen[0].before.iter().map(|w| vec![0.0; w.len()]).collect();
+    let (mut m, mut v) = (zeros.clone(), zeros.clone());
+    let mut all = Vec::new();
+    for (step, seen) in seen.iter().enumerate() {
+        let swapped = step >= 2;
+        if step == 2 {
+            (m, v) = (zeros.clone(), zeros.clone());
+        }
+        let read = seen.packed.as_ref().unwrap_or(&seen.grads);
+        let mut grads: Vec<Vec<f64>> = read
+            .iter()
+            .map(|g| g.iter().copied().map(f64::from).collect())
+            .collect();
+        if fused && !swapped {
+            // The kernel read the raw gradients: the factor it should have had.
+            let scale = f64::from(SCALE) * f64::from(1u32 << step);
+            let factor = f64::from(CLIP) / (norm_of(&grads) / scale + 1e-6) / scale;
+            grads.iter_mut().flatten().for_each(|g| *g *= factor);
+        }
+        let clipped = norm_of(&grads) / f64::from(CLIP);
+        assert!(
+            (clipped - 1.0).abs() < 1e-3,
+            "step {step}, fused {fused}: the gradient norm is {clipped} times the clip norm"
+        );
+        let mut after = Vec::new();
+        for (i, (name, shape)) in params.iter().enumerate() {
+            let weights = seen.before[i].iter().copied().map(f64::from);
+            if swapped && is_muon_param(name, shape) {
+                for (m, g) in m[i].iter_mut().zip(&grads[i]) {
+                    *m = mu * *m + g;
+                }
+                let nesterov: Vec<f64> = grads[i]
+                    .iter()
+                    .zip(&m[i])
+                    .map(|(g, m)| g + mu * m)
+                    .collect();
+                let rate = lr * f64::from(muon_scale(shape[0], shape[1]));
+                let keep = 1.0 - lr * f64::from(0.01f32);
+                let update = newton_schulz(&nesterov, shape[0], shape[1]);
+                after.push(
+                    weights
+                        .zip(update)
+                        .map(|(w, o)| w * keep - rate * o)
+                        .collect(),
+                );
+                continue;
+            }
+            let t = if swapped { step - 1 } else { step + 1 } as i32;
+            let decay = match (shape.len(), swapped) {
+                (1, _) => 0.0,
+                (_, false) => f64::from(0.1f32),
+                (_, true) => f64::from(0.01f32),
+            };
+            let moments = m[i].iter_mut().zip(&mut v[i]);
+            let stepped = weights.zip(&grads[i]).zip(moments).map(|((w, g), (m, v))| {
+                *m = beta1 * *m + (1.0 - beta1) * g;
+                *v = beta2 * *v + (1.0 - beta2) * g * g;
+                let m_hat = *m / (1.0 - beta1.powi(t));
+                let v_hat = *v / (1.0 - beta2.powi(t));
+                w - lr * (m_hat / (v_hat.sqrt() + f64::from(1e-8f32)) + decay * w)
+            });
+            after.push(stepped.collect());
+        }
+        all.push(after);
+    }
+    all
+}
+
+/// The largest magnitude in `values`.
+fn largest(values: impl Iterator<Item = f32>) -> f32 {
+    values.fold(0.0, |most, v| most.max(v.abs()))
+}
+
+/// The fused and the standard run next to each other and to f64: per step how
+/// far apart they are, then per tensor the element where they are furthest
+/// apart and each run's largest error. Also the tensors where a step is more
+/// than `STEP_ERROR` from f64.
+fn side_by_side(
+    params: &[(String, Vec<usize>)],
+    [fused, standard]: [&[Seen]; 2],
+    [f64_fused, f64_standard]: [&Exact; 2],
+) -> (String, Vec<String>) {
+    let mut table = String::new();
+    let difference = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+        let pairs = a.iter().flatten().zip(b.iter().flatten());
+        largest(pairs.map(|(a, b)| a - b))
+    };
+    for (step, (a, b)) in fused.iter().zip(standard).enumerate() {
+        writeln!(
+            table,
+            "step {step}: the gradients read are {:.1e} apart (of the largest), \
+             the weights written {:.1e}",
+            difference(&a.grads, &b.grads) / largest(b.grads.iter().flatten().copied()),
+            difference(&a.after, &b.after),
+        )
+        .expect("write to a string");
+    }
+    let mut off = Vec::new();
+    for (i, (name, _)) in params.iter().enumerate() {
+        let elements = fused[0].after[i].len();
+        let spots = (0..STEPS).flat_map(|s| (0..elements).map(move |k| (s, k)));
+        let pair = |(s, k): (usize, usize)| (fused[s].after[i][k], standard[s].after[i][k]);
+        let apart = |spot| (pair(spot).0 - pair(spot).1).abs();
+        let relative = spots.clone().fold(0.0f32, |most, spot| {
+            let size = pair(spot).1.abs().max(f32::MIN_POSITIVE);
+            most.max(apart(spot) / size)
+        });
+        let worst = |run: &[Seen], want: &Exact| {
+            spots
+                .clone()
+                .fold((0.0, 0.0), |(abs, rel): (f64, f64), (s, k)| {
+                    let error = (f64::from(run[s].after[i][k]) - want[s][i][k]).abs();
+                    // A weight that is not a number is off too.
+                    let error = if error.is_nan() { f64::INFINITY } else { error };
+                    let size = want[s][i][k].abs().max(f64::MIN_POSITIVE);
+                    (abs.max(error), rel.max(error / size))
+                })
+        };
+        let (s, k) = spots
+            .clone()
+            .max_by(|&a, &b| apart(a).total_cmp(&apart(b)))
+            .expect("elements");
+        let (fused_abs, fused_rel) = worst(fused, f64_fused);
+        let (standard_abs, standard_rel) = worst(standard, f64_standard);
+        writeln!(
+            table,
+            "{name}: apart {:.1e} ({relative:.1e} relative), most after step {s} at {k}: \
+             fused {} (f64 {}), standard {} (f64 {}); from f64 at most: \
+             fused {fused_abs:.1e} ({fused_rel:.1e} relative), \
+             standard {standard_abs:.1e} ({standard_rel:.1e} relative)",
+            apart((s, k)),
+            pair((s, k)).0,
+            f64_fused[s][i][k],
+            pair((s, k)).1,
+            f64_standard[s][i][k],
+        )
+        .expect("write to a string");
+        if fused_abs.max(standard_abs) > STEP_ERROR {
+            off.push(name.clone());
+        }
+    }
+    (table, off)
+}
+
 /// Muon put in place of AdamW after two fused steps gets gradients that the
-/// trainer has unscaled and clipped itself.
+/// trainer has unscaled and clipped itself, and trains as the standard run
+/// does. Each step of both runs is also held against the same step in f64,
+/// and the table printed first, which cargo test shows when the test fails,
+/// has both runs next to it.
 #[test]
 #[ignore = "needs a GPU"]
 fn muon_after_adamw_gets_scaled_and_clipped_gradients() {
@@ -386,21 +693,50 @@ fn muon_after_adamw_gets_scaled_and_clipped_gradients() {
             model.layers[0].mlp.up_proj.half.is_some(),
             "no f16 copy to check"
         );
-        let mut next = Some(muon(&gpu, &named));
-        let adamw = optimizer(&gpu, Kind::AdamW, &named);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = |inner| -> Box<dyn Optimizer> {
+            Box::new(Recorder {
+                ctx: gpu.ctx.clone(),
+                inner,
+                seen: Arc::clone(&seen),
+            })
+        };
+        let mut next = Some(recorded(Box::new(muon(&gpu, &named))));
+        let adamw = recorded(optimizer(&gpu, Kind::AdamW, &named));
+        let shapes: Vec<(String, Vec<usize>)> = named
+            .iter()
+            .map(|(name, p)| (name.clone(), p.data.shape.clone()))
+            .collect();
         let (names, params): (Vec<String>, Vec<Tensor>) = named.into_iter().unzip();
         let mut trainer = scaled_trainer(&gpu, model, adamw, fused).with_clip_grad_norm(CLIP);
         let losses = (0..STEPS)
             .map(|step| {
                 if step == 2 {
-                    trainer.optimizer = Box::new(next.take().expect("one swap"));
+                    trainer.optimizer = next.take().expect("one swap");
                 }
                 train_one(&gpu, &mut trainer, &params)
             })
             .collect();
-        finish(&gpu, names, &params, losses)
+        let seen = std::mem::take(&mut *seen.lock().expect("recorder"));
+        assert_eq!(seen.len(), STEPS);
+        (finish(&gpu, names, &params, losses), seen, shapes)
     };
-    assert_close(&swapped(true), &swapped(false), 1e-6, "swapped");
+    let (fused, fused_seen, params) = swapped(true);
+    let (standard, standard_seen, _) = swapped(false);
+    let (table, off) = side_by_side(
+        &params,
+        [&fused_seen, &standard_seen],
+        [
+            &reference(&fused_seen, &params, true),
+            &reference(&standard_seen, &params, false),
+        ],
+    );
+    println!("{table}");
+    assert!(
+        off.is_empty(),
+        "more than {STEP_ERROR:e} from f64 in one step: {off:?}"
+    );
+    assert_close(&fused, &standard, 1e-6, "swapped");
 }
 
 /// Muon's matrices join the parameters after a first step that held only the
