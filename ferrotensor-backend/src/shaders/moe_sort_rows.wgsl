@@ -319,8 +319,7 @@ var<workgroup> mq_count: array<atomic<u32>, 512>;
 var<workgroup> mq_first: array<vec2<u32>, 512>;
 var<workgroup> mq_used: u32;
 
-@compute @workgroup_size(256)
-fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
+fn ms_sort_core(lid: u32, tile_rows: u32) {
     let rows = mq_params[0].x;
     let each = mq_params[0].y;
     let slots = mq_params[0].z;
@@ -344,7 +343,7 @@ fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
             mq_first[s] = vec2<u32>(entry, tile);
             let n = atomicLoad(&mq_count[s]);
             entry += n;
-            tile += (n + MS_TILE - 1u) / MS_TILE;
+            tile += (n + tile_rows - 1u) / tile_rows;
         }
         mq_used = tile;
     }
@@ -352,11 +351,11 @@ fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
     for (var s = lid; s < slots; s += 256u) {
         let n = atomicLoad(&mq_count[s]);
         let first = mq_first[s];
-        for (var t = 0u; t * MS_TILE < n; t++) {
+        for (var t = 0u; t * tile_rows < n; t++) {
             let at = 3u * (first.y + t);
             mq_tab[at] = s;
-            mq_tab[at + 1u] = first.x + t * MS_TILE;
-            mq_tab[at + 2u] = min(MS_TILE, n - t * MS_TILE);
+            mq_tab[at + 1u] = first.x + t * tile_rows;
+            mq_tab[at + 2u] = min(tile_rows, n - t * tile_rows);
         }
         // From here on it counts the entries that have their place.
         atomicStore(&mq_count[s], 0u);
@@ -380,4 +379,14 @@ fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
     for (var r = lid; r <= rows; r += 256u) {
         mq_tab[mq_params[1].z + r] = mq_params[1].w + r * each;
     }
+}
+
+@compute @workgroup_size(256)
+fn moe_sort_rows(@builtin(local_invocation_index) lid: u32) {
+    ms_sort_core(lid, MS_TILE);
+}
+
+@compute @workgroup_size(256)
+fn moe_sort_rows_16(@builtin(local_invocation_index) lid: u32) {
+    ms_sort_core(lid, 16u);
 }

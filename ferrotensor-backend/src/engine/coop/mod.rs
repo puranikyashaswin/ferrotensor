@@ -89,9 +89,16 @@ pub use tiles::{CoopConfig, CoopTile};
 /// November 2026).
 pub const MIN_ROWS: u32 = 2;
 
-/// Environment variable that sends products against 4-bit and 8-bit weights
-/// to the cooperative-matrix kernels too: `1` turns it on, anything else leaves
-/// it off (the default). Read once, when the engine is built.
+/// Environment variable that controls cooperative-matrix routing for 4-bit and
+/// 8-bit weights:
+///
+/// - Unset or empty: off on a bare engine (training, eval, tests), and turned
+///   on automatically by `serve`, `generate`, and `chat` via
+///   [`ComputeEngine::enable_inference_coop_quant`] with automatic `f32` step
+///   retry when an `f16` staging overflow is seen.
+/// - `1`: forced on everywhere (training included).
+/// - Any other non-empty value (such as `0`): forced off everywhere, even in
+///   `serve`, `generate`, and `chat`.
 ///
 /// Off, such a product runs on the kernels that decode the weight in f32. On,
 /// an output differs from the exact product by the rounding below.
@@ -112,9 +119,15 @@ pub const MIN_ROWS: u32 = 2;
 ///   counted in [`ComputeEngine::coop_f16_overflows`].
 const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
 
-/// Whether a value of [`COOP_QUANT_ENV`] (`None`: unset) turns it on.
-fn coop_quant_from_env(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+/// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (caller chooses: off
+/// for training, on when inference calls [`ComputeEngine::enable_inference_coop_quant`]),
+/// `Some(true)` for `"1"`, and `Some(false)` for any other non-empty value.
+fn coop_quant_policy_from_env(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        None | Some("") => None,
+        Some("1") => Some(true),
+        Some(_) => Some(false),
+    }
 }
 
 /// Whether the router takes a product to the kernel on a device that runs it:
@@ -246,8 +259,10 @@ pub(super) struct Coop {
     forced: bool,
     /// Whether the first-use check failed, here or in an earlier run.
     refused: AtomicBool,
-    /// Whether 4-bit and 8-bit weights route here ([`COOP_QUANT_ENV`]).
-    quant: bool,
+    /// Explicit override from [`COOP_QUANT_ENV`], or `None` when unset/empty.
+    quant_env: Option<bool>,
+    /// Whether 4-bit and 8-bit weights currently route here.
+    quant: AtomicBool,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -383,6 +398,7 @@ impl Coop {
             (true, ctx.has_timestamps()),
             || adapter_header(ctx),
         );
+        let quant_env = coop_quant_policy_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref());
         Self {
             kernels: Mutex::new(HashMap::new()),
             rows: Mutex::new(HashMap::new()),
@@ -393,7 +409,8 @@ impl Coop {
             routed: AtomicBool::new(true),
             forced,
             refused: AtomicBool::new(false),
-            quant: coop_quant_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref()),
+            quant_env,
+            quant: AtomicBool::new(quant_env.unwrap_or(false)),
             target,
             tuned: profile.is_discrete(),
             max_bytes: profile.max_workgroup_storage_bytes,
@@ -661,11 +678,26 @@ impl ComputeEngine {
     }
 
     /// Whether products against 4-bit and 8-bit weights run on cooperative
-    /// matrices too: they are active and `FERROTENSOR_COOP_QUANT=1` was set.
+    /// matrices too: cooperative matmuls are active and either
+    /// `FERROTENSOR_COOP_QUANT=1` was set or inference enabled them via
+    /// [`enable_inference_coop_quant`](Self::enable_inference_coop_quant) while
+    /// `FERROTENSOR_COOP_QUANT` was unset.
     #[doc(hidden)]
     #[must_use]
     pub fn coop_quant_active(&self) -> bool {
-        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.quant)
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.quant.load(Relaxed))
+    }
+
+    /// Enables cooperative-matrix routing for 4-bit and 8-bit weights when
+    /// `FERROTENSOR_COOP_QUANT` is unset (`serve`, `generate`, and `chat` call
+    /// this alongside their `f32` overflow-retry guards; an explicit
+    /// `FERROTENSOR_COOP_QUANT=0` keeps them off, and training never calls it).
+    pub fn enable_inference_coop_quant(&self) {
+        if let Some(coop) = self.coop.as_ref() {
+            if coop.quant_env.is_none() {
+                coop.quant.store(true, Relaxed);
+            }
+        }
     }
 
     /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
@@ -777,7 +809,7 @@ impl ComputeEngine {
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
         self.coop_matmul_active()
             && weight_routes(
-                self.coop.as_ref().is_some_and(|c| c.quant),
+                self.coop.as_ref().is_some_and(|c| c.quant.load(Relaxed)),
                 dtype,
                 (m, k, n),
             )
@@ -2081,17 +2113,18 @@ mod tests {
     }
 
     #[test]
-    fn the_quant_switch_is_on_only_for_1() {
-        assert!(super::coop_quant_from_env(Some("1")));
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("yes"),
-            Some("11"),
-            Some("on"),
-        ] {
-            assert!(!super::coop_quant_from_env(value), "{value:?}");
+    fn the_quant_switch_is_tri_state() {
+        assert_eq!(super::coop_quant_policy_from_env(None), None);
+        assert_eq!(super::coop_quant_policy_from_env(Some("")), None);
+        assert_eq!(super::coop_quant_policy_from_env(Some("  ")), None);
+        assert_eq!(super::coop_quant_policy_from_env(Some("1")), Some(true));
+        assert_eq!(super::coop_quant_policy_from_env(Some(" 1 ")), Some(true));
+        for value in ["0", "yes", "11", "on", "false"] {
+            assert_eq!(
+                super::coop_quant_policy_from_env(Some(value)),
+                Some(false),
+                "{value:?}"
+            );
         }
     }
 

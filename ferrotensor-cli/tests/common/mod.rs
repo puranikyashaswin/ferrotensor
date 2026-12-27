@@ -151,6 +151,96 @@ pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
     std::fs::write(dir.join("model.safetensors"), data).expect("write weights");
 }
 
+/// Same as [`write_tiny_llama_with_norm`] with `norm = 1.0`, except layer 0's
+/// `post_attention_layernorm` uses `mlp0_norm`. That isolates an `f16` staging
+/// overflow to layer 0's MLP projections while keeping attention and `lm_head`
+/// inputs normalized near unit scale.
+pub fn write_tiny_llama_with_mlp0_norm(dir: &Path, mlp0_norm: f32) {
+    let config = serde_json::json!({
+        "model_type": "llama",
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "num_hidden_layers": LAYERS,
+        "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+
+    let kv = HIDDEN / HEADS * KV_HEADS;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut seed = 1;
+    let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
+        let n = shape.iter().product();
+        seed += 1;
+        let values = if scale == 0.0 {
+            let val = if name == "model.layers.0.post_attention_layernorm.weight" {
+                mlp0_norm
+            } else {
+                1.0
+            };
+            vec![val; n]
+        } else {
+            pseudo_random(n, seed, scale)
+        };
+        tensors.push((name.to_string(), shape, values));
+    };
+    add("model.embed_tokens.weight", vec![VOCAB, HIDDEN], 0.5);
+    for l in 0..LAYERS {
+        let p = format!("model.layers.{l}");
+        add(
+            &format!("{p}.self_attn.q_proj.weight"),
+            vec![HIDDEN, HIDDEN],
+            0.2,
+        );
+        add(
+            &format!("{p}.self_attn.k_proj.weight"),
+            vec![kv, HIDDEN],
+            0.2,
+        );
+        add(
+            &format!("{p}.self_attn.v_proj.weight"),
+            vec![kv, HIDDEN],
+            0.2,
+        );
+        add(
+            &format!("{p}.self_attn.o_proj.weight"),
+            vec![HIDDEN, HIDDEN],
+            0.2,
+        );
+        add(&format!("{p}.mlp.gate_proj.weight"), vec![FFN, HIDDEN], 0.2);
+        add(&format!("{p}.mlp.up_proj.weight"), vec![FFN, HIDDEN], 0.2);
+        add(&format!("{p}.mlp.down_proj.weight"), vec![HIDDEN, FFN], 0.2);
+        add(&format!("{p}.input_layernorm.weight"), vec![HIDDEN], 0.0);
+        add(
+            &format!("{p}.post_attention_layernorm.weight"),
+            vec![HIDDEN],
+            0.0,
+        );
+    }
+    add("model.norm.weight", vec![HIDDEN], 0.0);
+
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+        .iter()
+        .map(|(n, s, b)| {
+            (
+                n.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(dir.join("model.safetensors"), data).expect("write weights");
+}
+
 /// Write a word-level `tokenizer.json` with `VOCAB` entries into `dir`:
 /// ids 0..=3 are `<pad>`, `<s>`, `</s>`, `<unk>`; id `n >= 4` is the word `w{n}`.
 pub fn write_tiny_tokenizer(dir: &Path) {

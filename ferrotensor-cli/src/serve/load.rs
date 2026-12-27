@@ -161,6 +161,7 @@ type Loaded = (
 async fn load_llama(args: &ServeArgs) -> Result<Loaded> {
     refuse(args, "this model")?;
     let base = load_base(&args.model, KernelTiming::Off).await?;
+    base.engine.enable_inference_coop_quant();
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(&base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {
@@ -201,6 +202,7 @@ async fn load_qwen35(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir)?;
     let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     eprintln!(
         "model:  {} ({} layers, hidden {}, vocab {})",
@@ -227,6 +229,7 @@ async fn open_places(numbers: &[usize]) -> Result<Vec<Place>> {
     for &number in numbers {
         let ctx = Arc::new(WgpuContext::try_new_at(number, KernelTiming::Off).await?);
         let engine = Arc::new(ComputeEngine::new(&ctx));
+        engine.enable_inference_coop_quant();
         places.push(Place { ctx, engine });
     }
     Ok(places)
@@ -275,6 +278,7 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
         return Ok((Box::new(model), ctx, engine, tokenizer, config));
     }
     let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     eprintln!("{model_line}");
     let model = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())

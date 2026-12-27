@@ -185,6 +185,7 @@ fn gpu_budget() -> Budget {
 // It prints nothing: the screen owns the terminal.
 async fn load_plain_lane(args: &ChatArgs) -> Result<Lane> {
     let base = load_base_with(&args.model, KernelTiming::Off, true).await?;
+    base.engine.enable_inference_coop_quant();
     let mut model = build_model(&base, None, false)?;
     fuse_for_decode(&base, &mut model)?;
     Ok(Lane::new(base, model, args.sampling.sampler()?))

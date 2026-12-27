@@ -17,6 +17,18 @@ use ferrotensor_backend::{
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// Recurrent state snapshot taken on-device before a multi-token chunked call
+/// so an `f16` staging overflow can disable cooperative matrices and repeat cleanly.
+enum RecurrentBackup {
+    Empty,
+    Saved {
+        pos: usize,
+        ple_histories: Vec<Vec<u32>>,
+        gdn_waiting: Vec<Option<usize>>,
+        tensors: Vec<UnifiedTensor>,
+    },
+}
+
 /// The experts of one token that a wave runs.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct WaveCall {
@@ -490,17 +502,50 @@ impl Qwen4Model {
         if tokens.is_empty() {
             return Err(Qwen4Error("no tokens to run".to_string()));
         }
-        let mut logits = Vec::new();
-        let last = tokens.len().div_ceil(chunk) - 1;
-        for (i, part) in tokens.chunks(chunk).enumerate() {
-            let mode = if i == last {
-                ChunkHead::Last
-            } else {
-                ChunkHead::None
-            };
-            logits = self.run_chunk(ctx, engine, part, mode)?;
+        let guard = engine.coop_matmul_active() && tokens.len() > 1;
+        let ov_before = if guard {
+            pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0)
+        } else {
+            0
+        };
+        let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
+        let mut retried = false;
+        loop {
+            let mut logits = Vec::new();
+            let last = tokens.len().div_ceil(chunk) - 1;
+            let mut run_res: Result<(), Qwen4Error> = Ok(());
+            for (i, part) in tokens.chunks(chunk).enumerate() {
+                let mode = if i == last {
+                    ChunkHead::Last
+                } else {
+                    ChunkHead::None
+                };
+                match self.run_chunk(ctx, engine, part, mode) {
+                    Ok(v) => logits = v,
+                    Err(e) => {
+                        run_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if guard && !retried && engine.coop_matmul_active() {
+                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0);
+                if ov_after > ov_before {
+                    log::warn!(
+                        "qwen4 chunked prefill hit {} f16 overflows; disabling cooperative matrices and repeating on f32",
+                        ov_after - ov_before
+                    );
+                    engine.disable_coop();
+                    if let Some(ref snap) = backup {
+                        self.restore_recurrent_backup(ctx, engine, snap)?;
+                    }
+                    retried = true;
+                    continue;
+                }
+            }
+            run_res?;
+            return Ok(logits);
         }
-        Ok(logits)
     }
 
     /// Runs `tokens` in order, `chunk` of them at a time, for the state only,
@@ -521,10 +566,160 @@ impl Qwen4Model {
             }
             return Ok(());
         }
-        for part in tokens.chunks(chunk) {
-            self.run_chunk(ctx, engine, part, ChunkHead::None)?;
+        if tokens.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let guard = engine.coop_matmul_active() && tokens.len() > 1;
+        let ov_before = if guard {
+            pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0)
+        } else {
+            0
+        };
+        let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
+        let mut retried = false;
+        loop {
+            let mut run_res: Result<(), Qwen4Error> = Ok(());
+            for part in tokens.chunks(chunk) {
+                if let Err(e) = self.run_chunk(ctx, engine, part, ChunkHead::None) {
+                    run_res = Err(e);
+                    break;
+                }
+            }
+            if guard && !retried && engine.coop_matmul_active() {
+                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).unwrap_or(0);
+                if ov_after > ov_before {
+                    log::warn!(
+                        "qwen4 chunked advance hit {} f16 overflows; disabling cooperative matrices and repeating on f32",
+                        ov_after - ov_before
+                    );
+                    engine.disable_coop();
+                    if let Some(ref snap) = backup {
+                        self.restore_recurrent_backup(ctx, engine, snap)?;
+                    }
+                    retried = true;
+                    continue;
+                }
+            }
+            run_res?;
+            return Ok(());
+        }
+    }
+
+    fn capture_recurrent_backup(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+    ) -> RecurrentBackup {
+        if self.pos == 0 {
+            return RecurrentBackup::Empty;
+        }
+        let mut ple_histories = Vec::new();
+        let mut tensors = Vec::new();
+        let mut gdn_waiting = Vec::new();
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                ple_histories.push(ple.hasher().history().to_vec());
+                let src = ple.conv_state();
+                let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                engine.copy_tensor(ctx, src, &copy, 0);
+                tensors.push(copy);
+            }
+            match &layer.mixer {
+                Mixer::Linear(gdn) => {
+                    for src in gdn.state_tensors() {
+                        let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                        engine.copy_tensor(ctx, src, &copy, 0);
+                        tensors.push(copy);
+                    }
+                    if let Some(list) = gdn.updates() {
+                        let pending = list.pending();
+                        gdn_waiting.push(Some(pending));
+                        if pending > 0 {
+                            let src = list.tensor();
+                            let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                            engine.copy_tensor(ctx, src, &copy, 0);
+                            tensors.push(copy);
+                        }
+                    } else {
+                        gdn_waiting.push(None);
+                    }
+                }
+                Mixer::Attention(a) => {
+                    if let Some(ix) = &a.indexer {
+                        let src = &ix.krows;
+                        let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                        engine.copy_tensor(ctx, src, &copy, 0);
+                        tensors.push(copy);
+                    }
+                }
+            }
+        }
+        RecurrentBackup::Saved {
+            pos: self.pos,
+            ple_histories,
+            gdn_waiting,
+            tensors,
+        }
+    }
+
+    fn restore_recurrent_backup(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        backup: &RecurrentBackup,
+    ) -> Result<(), Qwen4Error> {
+        match backup {
+            RecurrentBackup::Empty => {
+                self.reset(ctx);
+                Ok(())
+            }
+            RecurrentBackup::Saved {
+                pos,
+                ple_histories,
+                gdn_waiting,
+                tensors,
+            } => {
+                let mut h_idx = 0usize;
+                let mut t_idx = 0usize;
+                let mut g_idx = 0usize;
+                for layer in &mut self.layers {
+                    if let Some(ple) = &mut layer.ple {
+                        ple.hasher_mut().set_history(&ple_histories[h_idx])?;
+                        h_idx += 1;
+                        engine.copy_tensor(ctx, &tensors[t_idx], ple.conv_state(), 0);
+                        t_idx += 1;
+                    }
+                    match &mut layer.mixer {
+                        Mixer::Linear(gdn) => {
+                            for dst in gdn.state_tensors() {
+                                engine.copy_tensor(ctx, &tensors[t_idx], dst, 0);
+                                t_idx += 1;
+                            }
+                            let pending = gdn_waiting[g_idx];
+                            g_idx += 1;
+                            if let (Some(list), Some(n)) = (gdn.updates(), pending) {
+                                if n > 0 {
+                                    engine.copy_tensor(ctx, &tensors[t_idx], list.tensor(), 0);
+                                    t_idx += 1;
+                                }
+                                list.restore(n)?;
+                            }
+                        }
+                        Mixer::Attention(a) => {
+                            if let Some(ix) = &a.indexer {
+                                engine.copy_tensor(ctx, &tensors[t_idx], &ix.krows, 0);
+                                t_idx += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.waiting = None;
+                }
+                self.pos = *pos;
+                Ok(())
+            }
+        }
     }
 
     /// One chunk through the layers; without `ChunkHead::Last` the returned logits are empty.

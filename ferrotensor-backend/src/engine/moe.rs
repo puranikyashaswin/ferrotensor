@@ -54,6 +54,20 @@ const WORKGROUP_BYTES: u32 = 2 * 4 * 256;
 /// for each row of a tile.
 const ROWS_WORKGROUP_BYTES: u32 = WORKGROUP_BYTES * ROW_TILE as u32;
 
+/// Threads and workgroup bytes of the cooperative-matrix Q4 rows kernels
+/// (`moe_experts_coop.wgsl`: `mc_sa` 2,304 B + `mc_sb` 9,216 B + `mc_sc` 4,352 B + `mc_ov` 16 B).
+const COOP_ROWS_THREADS: u32 = 128;
+const COOP_ROWS_WORKGROUP_BYTES: u32 = 15_888;
+
+/// The cooperative-matrix Q4 rows shader.
+const COOP_ROWS_SOURCE: &str = include_str!("../shaders/moe_experts_coop.wgsl");
+
+/// The cooperative-matrix kernels that run Q4 experts on 16-row entry tiles.
+struct CoopRowsKernels {
+    gate_up_q4: Kernel,
+    down_q4: Kernel,
+}
+
 /// The kernels that run an expert for several rows of a chunk.
 struct RowsKernels {
     gate_up: Kernel,
@@ -127,6 +141,9 @@ pub(super) struct MoeKernels {
     /// The rows kernels, compiled the first time a batch runs so that
     /// decoding does not pay for them.
     rows: OnceLock<Option<RowsKernels>>,
+    /// The cooperative-matrix Q4 rows kernels, compiled on first use when
+    /// `FERROTENSOR_COOP_QUANT=1` on a 16x16 cooperative-matrix adapter.
+    coop_rows: OnceLock<Option<CoopRowsKernels>>,
     /// The fast 4-bit down kernel, in a module of its own because it uses
     /// subgroup operations, compiled the first time a one-token down call
     /// reaches a device that has them.
@@ -178,6 +195,7 @@ impl MoeKernels {
             down_q4: Kernel::new(ctx, &module, "moe_down_q4"),
             scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
             rows: OnceLock::new(),
+            coop_rows: OnceLock::new(),
             down_q4_fast: OnceLock::new(),
             with_shared: OnceLock::new(),
             fp4: OnceLock::new(),
@@ -1780,6 +1798,48 @@ impl ComputeEngine {
             })
             .as_ref()
             .ok_or_else(|| "this device cannot build the MoE rows kernels".to_string())
+    }
+
+    /// The cooperative-matrix Q4 rows kernels, or `None` when quantized cooperative
+    /// matrices are off or this adapter lacks 16x16 fragments or 15,888 B of shared memory.
+    fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
+        if !self.coop_quant_active()
+            || !self.coop_sixteen()
+            || COOP_ROWS_THREADS > self.small_m_max_threads
+            || COOP_ROWS_WORKGROUP_BYTES > self.small_m_max_bytes
+        {
+            return None;
+        }
+        self.moe_kernels(ctx)?
+            .coop_rows
+            .get_or_init(|| {
+                let src = self.coop_text(COOP_ROWS_SOURCE.replace("\r\n", "\n"));
+                let built = ctx
+                    .catch_errors(|| {
+                        ctx.shader_checks()
+                            .module(&ctx.device, "moe_experts_coop", src)
+                    })
+                    .and_then(|module| {
+                        ctx.catch_errors(|| CoopRowsKernels {
+                            gate_up_q4: kernel_without_zeroing(
+                                ctx,
+                                &module,
+                                "moe_gate_up_q4_coop_rows",
+                            ),
+                            down_q4: kernel_without_zeroing(ctx, &module, "moe_down_q4_coop_rows"),
+                        })
+                    });
+                match built {
+                    Ok(kernels) => Some(kernels),
+                    Err(e) => {
+                        log::warn!(
+                            "the cooperative MoE Q4 rows kernels are off, this device refused them: {e}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     /// Runs the experts of one wave of `batch` for every row that picked them:

@@ -1286,6 +1286,7 @@ pub(crate) async fn build_run(
     // while the last ones are read.
     let _loading = ctx.hold_pins();
     let engine = ComputeEngine::new(&ctx);
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     let kv = kv_cost(config, positions);
     let mib = |bytes: u64| bytes as f64 / MIB as f64;

@@ -159,17 +159,28 @@ pub(super) fn emulated(src: &str) -> String {
 impl Coop {
     /// The kernels for `ctx` with emulated fragments, when it has f16 in
     /// shaders and no cooperative matrices of its own.
-    fn emulating(ctx: &WgpuContext) -> Option<Self> {
+    pub(in crate::engine) fn emulating(ctx: &WgpuContext) -> Option<Self> {
+        Self::emulating_with(ctx, Frag::Sixteen, Some(true))
+    }
+
+    /// Like [`emulating`](Self::emulating), selecting the hardware fragment
+    /// geometry and explicit `FERROTENSOR_COOP_QUANT` override (`None` = unset).
+    pub(in crate::engine) fn emulating_with(
+        ctx: &WgpuContext,
+        frag: Frag,
+        quant_env: Option<bool>,
+    ) -> Option<Self> {
         if !ctx.profile().has_f16 || device_supports(ctx).is_some() {
             return None;
         }
-        let mut coop = Self::with(ctx, 160, Frag::Sixteen, false);
+        let mut coop = Self::with(ctx, 160, frag, false);
         coop.emulated = true;
-        coop.quant = true;
+        coop.quant_env = quant_env;
+        coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
         // The attention kernels have no emulation.
         coop.flash = None;
-        coop.f16_sums = true;
-        coop.bytes = true;
+        coop.f16_sums = frag == Frag::Sixteen;
+        coop.bytes = frag == Frag::Sixteen;
         // The plans of a discrete GPU are the ones to check.
         coop.tuned = true;
         Some(coop)

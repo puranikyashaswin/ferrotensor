@@ -261,12 +261,15 @@ from the f16/f32/bf16 safetensors, and the matmul decodes them and
 computes in f32. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
 
-`FERROTENSOR_COOP_QUANT=1` (off by default) sends the matmuls against 4-bit
-and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
-matrices, on a device that runs the cooperative-matrix kernels (below). The
-decoded weight and the input are then rounded to f16 and the sums are f32, so
-the outputs differ from the kernels above by that rounding. Unset, or with any
-other value, nothing changes.
+`FERROTENSOR_COOP_QUANT` controls cooperative-matrix routing for 4-bit and
+8-bit weights (`--q4-weights`, `--q8-weights`, and Q4 packs) on devices with
+cooperative matrices (below). When unset, inference commands (`serve`,
+`generate`, and `chat`) turn it on by default and repeat a step in f32 if any
+value overflows the f16 range, while training commands leave it off so base
+weight training keeps f32 dequantize tolerances. Set `FERROTENSOR_COOP_QUANT=1`
+to force it on for training as well, or `FERROTENSOR_COOP_QUANT=0` to keep it
+off everywhere. When active, the decoded weight and the input are rounded to
+f16 and accumulated in f32.
 
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from

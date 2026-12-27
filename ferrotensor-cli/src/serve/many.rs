@@ -383,6 +383,10 @@ pub(super) struct Floor<'a> {
     pub(super) overflows: u32,
     /// How many proposals a step checks, for a model with a draft head.
     pub(super) drafting: Option<Drafting>,
+    /// Test-only synthetic overflow counter for exercising `Floor::forward`'s
+    /// overflow-repeat path on adapters without hardware cooperative matrices.
+    #[cfg(test)]
+    pub(super) test_overflow: Option<UnifiedTensor>,
 }
 
 /// The rows of the steps that [`Floor::warm_up`] runs after one of the largest number of
@@ -722,8 +726,9 @@ impl Floor<'_> {
             let count = read.pop().unwrap_or_default();
             let count = count.first().map_or(0, |v| v.to_bits());
             if count != self.overflows {
-                // A pass changes nothing that the model reads, so its proposals go and
-                // everything else stays.
+                // Disable cooperative matrices so later steps stay in f32 and drop
+                // the overflowing draft proposals.
+                crate::coop_overflowed(self.engine, u64::from(count - self.overflows));
                 self.overflows = count;
                 return Ok(vec![Vec::new(); last.len()]);
             }
@@ -937,6 +942,8 @@ impl Floor<'_> {
                 .transpose()?;
             let routed = self.engine.coop_matmul_active();
             let counter = self.engine.coop_overflow_counter().filter(|_| routed);
+            #[cfg(test)]
+            let counter = counter.or(self.test_overflow.as_ref());
             let read: Vec<&UnifiedTensor> = top.iter().chain(counter).collect();
             let mut read = pollster::block_on(UnifiedTensor::read_many(self.ctx, &read))?;
             if counter.is_some() {
@@ -1050,11 +1057,13 @@ mod tests {
     const BLOCK: usize = 8;
     const STOP: u32 = 3;
 
-    /// How a step fails: the model says so, or the device refuses something.
+    /// How a step fails: the model says so, the device refuses something, or a
+    /// cooperative-matrix staging tile overflows `f16`.
     #[derive(Clone, Copy)]
     enum Fault {
         Said,
         Device,
+        CoopOverflow,
     }
 
     /// A model whose next token depends on the last one and its position alone, and a
@@ -1067,6 +1076,8 @@ mod tests {
         min_replies: usize,
         /// The step that fails, and how.
         fault: Option<(usize, Fault)>,
+        /// Counter written by [`Fault::CoopOverflow`] to simulate the GPU overflow counter.
+        overflow_counter: Option<UnifiedTensor>,
         steps: Cell<usize>,
         passes: Cell<usize>,
     }
@@ -1074,7 +1085,9 @@ mod tests {
     fn logits(id: u32, position: u32) -> Vec<f32> {
         let mut s = u64::from(id) << 32 | u64::from(position);
         let mut next = || {
-            s = s.wrapping_mul(6_364_136_223_846_793_005) + 1_442_695_040_888_963_407;
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             ((s >> 40) % 1000) as f32 / 100.0
         };
         next();
@@ -1111,6 +1124,7 @@ mod tests {
             outputs: &[u32],
         ) -> std::result::Result<Tensor, String> {
             self.steps.set(self.steps.get() + 1);
+            let mut poisoned = false;
             match self.fault.filter(|(step, _)| *step == self.steps.get()) {
                 Some((_, Fault::Said)) => return Err("this step is not to be".to_string()),
                 Some((_, Fault::Device)) => {
@@ -1123,9 +1137,23 @@ mod tests {
                         mapped_at_creation: false,
                     });
                 }
+                Some((_, Fault::CoopOverflow)) => {
+                    if let Some(counter) = self.overflow_counter.as_ref() {
+                        self.ctx
+                            .queue
+                            .write_buffer(counter.buffer(), 0, &1u32.to_le_bytes());
+                    }
+                    poisoned = true;
+                }
                 None => {}
             }
-            let row = |row: &u32| logits(ids[*row as usize], step.positions[*row as usize]);
+            let row = |row: &u32| {
+                if poisoned {
+                    vec![f32::NAN; VOCAB]
+                } else {
+                    logits(ids[*row as usize], step.positions[*row as usize])
+                }
+            };
             // A step without logits still gives a tensor.
             let rows = if outputs.is_empty() { &[0] } else { outputs };
             let values: Vec<f32> = rows.iter().flat_map(row).collect();
@@ -1206,6 +1234,7 @@ mod tests {
             vocab: VOCAB,
             overflows: 0,
             drafting: None,
+            test_overflow: model.overflow_counter.clone(),
         }
     }
 
@@ -1221,6 +1250,7 @@ mod tests {
             head,
             min_replies: 1,
             fault: None,
+            overflow_counter: None,
             steps: Cell::new(0),
             passes: Cell::new(0),
         };
@@ -1327,6 +1357,7 @@ mod tests {
                 head: false,
                 min_replies: 1,
                 fault: None,
+                overflow_counter: None,
                 steps: Cell::new(0),
                 passes: Cell::new(0),
             };
@@ -1415,6 +1446,7 @@ mod tests {
             head: false,
             min_replies: 1,
             fault,
+            overflow_counter: None,
             steps: Cell::new(0),
             passes: Cell::new(0),
         }
@@ -1550,6 +1582,7 @@ mod tests {
                 head,
                 min_replies,
                 fault: None,
+                overflow_counter: None,
                 steps: Cell::new(0),
                 passes: Cell::new(0),
             };
@@ -1614,5 +1647,69 @@ mod tests {
             passes_two > 0,
             "draft head should activate when two replies decode together"
         );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_overflowing_step_repeats_on_f32_and_returns_the_f32_answer() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let run_case = |states: bool, fault_step: Option<usize>| {
+            let engine = ComputeEngine::new(&ctx);
+            engine.enable_inference_coop_quant();
+            let counter = fault_step.map(|_| UnifiedTensor::new(&ctx, &[0.0f32], &[1]));
+            let model = Known {
+                ctx: ctx.clone(),
+                states,
+                head: false,
+                min_replies: 1,
+                fault: fault_step.map(|s| (s, Fault::CoopOverflow)),
+                overflow_counter: counter,
+                steps: Cell::new(0),
+                passes: Cell::new(0),
+            };
+            let (queue, asks) = mpsc::sync_channel(4);
+            let receivers = send(&queue, &[300, 20]);
+            drop(queue);
+            floor(&model, &ctx, &engine)
+                .run(&asks)
+                .expect("serve recovers after coop overflow");
+            let outputs: Vec<Vec<u32>> = receivers
+                .into_iter()
+                .map(|rx| {
+                    rx.into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Token(id) => Some(id),
+                            Event::Failed(e) => panic!("unexpected error after overflow: {e:?}"),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect();
+            (
+                outputs,
+                model.steps.get(),
+                engine.coop_matmul_active() || engine.coop_quant_active(),
+            )
+        };
+
+        for states in [false, true] {
+            let (clean, clean_steps, _) = run_case(states, None);
+            for fault_step in [1usize, 2usize] {
+                let (recovered, steps, still_coop) = run_case(states, Some(fault_step));
+                assert_eq!(
+                    recovered, clean,
+                    "states={states} fault_step={fault_step} must match clean f32 tokens"
+                );
+                assert_eq!(
+                    steps,
+                    clean_steps + 1,
+                    "states={states} fault_step={fault_step} must repeat the overflowing step once"
+                );
+                assert!(
+                    !still_coop,
+                    "states={states} fault_step={fault_step} must disable coop after overflow"
+                );
+            }
+        }
     }
 }

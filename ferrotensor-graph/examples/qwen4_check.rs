@@ -345,6 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timing,
     ))?);
     let engine = ComputeEngine::new(&ctx);
+    engine.enable_inference_coop_quant();
     let coop_quant = engine.coop_quant_active();
     println!(
         "adapter={} coop_matmul={} coop_quant={} flash_coop={} timing={:?}",

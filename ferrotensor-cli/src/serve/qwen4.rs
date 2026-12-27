@@ -487,6 +487,7 @@ async fn run_paged(
         .await?,
     );
     let engine = Arc::new(ComputeEngine::new(&ctx));
+    engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());
     let source = qwen4_run::open_source(&input, sidecar.as_deref())?;
     let options = Qwen4PagedOptions {
@@ -575,6 +576,8 @@ async fn run_paged(
         vocab: config.vocab,
         overflows: 0,
         drafting: None,
+        #[cfg(test)]
+        test_overflow: None,
     };
     floor.warm_up()?;
     let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;

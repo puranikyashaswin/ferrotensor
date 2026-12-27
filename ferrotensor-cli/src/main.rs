@@ -1895,6 +1895,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         ));
     }
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    base.engine.enable_inference_coop_quant();
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {
         fuse_for_decode(&base, &mut model)?;
