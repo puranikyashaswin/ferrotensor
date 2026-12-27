@@ -585,14 +585,13 @@ on an A10G (24 GB) and 9 on a T4 (16 GB) (SmolLM2 135M, 360M and 1.7B and
 Qwen2.5-0.5B, f16 weights, sequence length 256 and 128). The estimate is at
 most 4.6% below each of them and at most 12% above the 250-step and
 single-pass peaks; it is up to 35% above 30-step runs that accumulate
-passes, which have not reached their peak. When the logits and their
-gradient would take more than 1 GiB (rows x vocabulary x 8 bytes, for more
-than 512 rows), the trainer runs `lm_head` and the loss over 512 rows at a
-time. It counts the rows of the head, which are the response rows, so the
-estimate counts the most rows it still forms whole (883 for Qwen's 151,936
-classes, at least 512); the two Qwen2.5-0.5B peaks above were measured
-before that and are not a check on it. Other GPUs, f32 and 4-bit weights and
-LFM2 models are not calibrated.
+passes, which have not reached their peak. The trainer keeps the logits of
+`lm_head` and their gradient within a bound (see
+[`--head-memory-mib`](#the-head-and-the-loss---head-memory-mib)) and the
+estimate counts one chunk of them at most. The peaks above were measured
+before the bound was lowered from 1 GiB to its present default, so they do not
+check that term. Other GPUs, f32 and 4-bit weights and LFM2 models are not
+calibrated.
 
 ### Planning a pretraining run: `plan --task pretrain`
 
@@ -668,6 +667,26 @@ held-out loss were identical with the flag on and off. The unit tests in
 `ferrotensor-trainer/tests/block_checkpointing.rs` compare the loss (to a
 relative 1e-5) and the gradients (to 1e-6 plus a relative 1e-4) with and
 without checkpointing.
+
+## The head and the loss: `--head-memory-mib`
+
+`lm_head` turns each position into one value for every token of the
+vocabulary. For 8 sequences of 256 tokens over 49,152 classes those logits
+take 384 MiB, and their gradient takes as much again. `train`, `finetune` and
+`pretrain` keep the two within a bound: `--head-memory-mib` when you give it,
+and else 128 MiB, or what 256 rows take where that is more (297 MiB at 151,936
+classes), because narrower chunks made steps slower. The bound is never less
+than one row. When the positions that carry a loss need more, the head and the
+loss run over chunks of rows, and only one chunk's logits are alive at a time.
+A chunk has at most 512 rows. Where at least 128 fit, the number is rounded
+down to a multiple of 64, because a matmul computes 64 rows of output at a
+time: by default 320 rows at 49,152 classes and 256 at 151,936, and 110 there
+with `--head-memory-mib 128`. Positions without a loss, the prompt of an
+example and the padding, do not reach the head at all. The loss and the
+gradients are those of the whole computation.
+The flag also bounds the `--eval-data` loss, and `eval` takes it too. A larger
+value means fewer, larger chunks and more memory. A bound above what the GPU
+can bind is lowered to it, the default included.
 
 ## Where GPU memory goes: `--memory-report`
 
@@ -1245,9 +1264,10 @@ step.
 `precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed))
 and `shape` (`layers`, `hidden`, `heads`, `mlp_hidden` and `context` of the
 model that was built, also when the four size flags chose it).
-`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
-`--adam-beta2` and `--log-every` work as in `train`, and `--seed` also seeds
-the initial weights; `pretrain --help` lists every flag and default.
+`--device`, `--checkpoint-blocks`, `--head-memory-mib`, `--grad-clip`,
+`--weight-decay`, `--adam-beta2` and `--log-every` work as in `train`, and
+`--seed` also seeds the initial weights; `pretrain --help` lists every flag
+and default.
 
 Weight decay applies only to tensors of two or more dimensions: weight
 matrices, the embedding table and LoRA matrices. A tensor of one dimension

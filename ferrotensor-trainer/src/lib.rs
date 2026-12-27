@@ -24,7 +24,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::lfm::Lfm2Model;
 use std::sync::Arc;
 
-use head_loss::{check_row_split, run_chunked_head};
+use head_loss::{check_row_split, head_bytes_bound, no_head_input, run_chunked_head};
 
 pub mod checkpoint;
 pub mod classify;
@@ -56,8 +56,10 @@ pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
 pub use distributed::FileGradSyncConfig;
 pub use head_loss::{
-    chunked_head_cross_entropy, chunked_head_loss, head_chunk_rows, max_whole_head_rows,
-    HEAD_CHUNK_MIN_BYTES, HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
+    chunked_head_cross_entropy, chunked_head_loss, default_head_memory_limit,
+    head_bytes_within_binding, head_chunk_rows, head_chunk_rows_within, max_whole_head_rows,
+    max_whole_head_rows_within, supervised_head_loss, HEAD_CHUNK_FLOOR_ROWS, HEAD_CHUNK_MIN_BYTES,
+    HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
 };
 
 /// Result of one [`Trainer::train_step_masked`] call.
@@ -133,10 +135,15 @@ pub struct Trainer {
     /// [`with_supervised_head_rows`](Self::with_supervised_head_rows)).
     pub head_on_supervised_rows: bool,
     /// Rows per chunk when `lm_head` and the loss run over row chunks:
-    /// `Some(rows)` always chunks, `None` (the default) chunks by
-    /// [`head_chunk_rows`] only when the logits would be large (see
+    /// `Some(rows)` always chunks, `None` (the default) chunks only when the
+    /// logits would pass [`head_memory_limit`](Self::head_memory_limit) (see
     /// [`with_head_chunk_rows`](Self::with_head_chunk_rows)).
     pub head_chunk_rows: Option<usize>,
+    /// Most bytes of GPU memory the logits of `lm_head` and their gradient
+    /// may take, or `None` (the default) for
+    /// [`default_head_memory_limit`] of the head's vocabulary (see
+    /// [`with_head_memory_limit`](Self::with_head_memory_limit)).
+    pub head_memory_limit: Option<u64>,
     /// Run seed for attention dropout. Each forward pass draws its masks
     /// from this seed, the rank, the optimizer step and the position in the
     /// accumulation window (see
@@ -275,6 +282,7 @@ impl Trainer {
             length_bucket: 0,
             head_on_supervised_rows: true,
             head_chunk_rows: None,
+            head_memory_limit: None,
             dropout_seed: 0,
             defer_loss_readback: false,
             optimizer_step_count: 0,
@@ -321,10 +329,24 @@ impl Trainer {
     /// gradient exist at a time. The loss and every gradient are those of
     /// the unchunked computation; only the memory and the number of
     /// vocab-sized kernel launches change. 0 restores the default, which
-    /// chunks by [`head_chunk_rows`] when the logits and their gradient
-    /// would take more than [`HEAD_CHUNK_MIN_BYTES`].
+    /// chunks by the memory bound of
+    /// [`with_head_memory_limit`](Self::with_head_memory_limit).
     pub fn with_head_chunk_rows(mut self, rows: usize) -> Self {
         self.head_chunk_rows = (rows > 0).then_some(rows);
+        self
+    }
+
+    /// Bound the logits of `lm_head` and their gradient to `bytes` of GPU
+    /// memory. A micro-batch whose rows would take more runs the head and the
+    /// loss over chunks of rows (at most [`HEAD_CHUNK_ROWS`], at least one),
+    /// with one chunk's logits alive at a time; the loss and every gradient
+    /// are those of the unchunked computation. A bound above what the device
+    /// can bind is lowered to it. Without one the bound is
+    /// [`default_head_memory_limit`]: 128 MiB, and never less than 256 rows.
+    /// [`with_head_chunk_rows`](Self::with_head_chunk_rows) sets the rows per
+    /// chunk instead.
+    pub fn with_head_memory_limit(mut self, bytes: u64) -> Self {
+        self.head_memory_limit = Some(bytes);
         self
     }
 
@@ -503,8 +525,19 @@ impl Trainer {
     fn head_chunk(&self, rows: usize, vocab: usize) -> Option<usize> {
         match self.head_chunk_rows {
             Some(chunk) => (rows > chunk).then_some(chunk),
-            None => head_chunk_rows(rows, vocab),
+            None => head_chunk_rows_within(
+                rows,
+                vocab,
+                head_bytes_bound(&self.ctx, self.head_limit(vocab)),
+            ),
         }
+    }
+
+    /// The head memory bound for `vocab` classes: the one set, else the
+    /// default.
+    fn head_limit(&self, vocab: usize) -> u64 {
+        self.head_memory_limit
+            .unwrap_or_else(|| default_head_memory_limit(vocab))
     }
 
     /// The forward pass up to the loss: the logits, or, when the head runs
@@ -553,9 +586,7 @@ impl Trainer {
                         )
                     }),
             };
-            let hidden = hidden.ok_or_else(|| {
-                TrainError("the model gave no hidden states for the chunked head".into())
-            })?;
+            let hidden = hidden.ok_or_else(no_head_input)?;
             return Ok(HeadOut::Hidden { hidden, chunk_rows });
         }
         let logits = match (tokens, head_rows) {
@@ -1212,11 +1243,19 @@ struct HeadRows {
 }
 
 impl HeadRows {
+    /// [`scored`](Self::scored), or `None` when there is no supervised
+    /// position, or when all positions are supervised and a gather would save
+    /// nothing.
+    fn select(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
+        let total = targets.len().min(masks.len());
+        let rows = Self::scored(targets, masks, sequences, vocab)?;
+        (!rows.positions.is_empty() && rows.positions.len() != total).then_some(rows)
+    }
+
     /// The supervised positions of `sequences` equally long sequences, with a
     /// target below `vocab` and a non-zero mask as in [`masked_ce_on_gpu`].
-    /// `None` when there are none, or when all positions are supervised and
-    /// a gather would save nothing.
-    fn select(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
+    /// `None` when the positions do not split into `sequences`.
+    fn scored(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
         let total = targets.len().min(masks.len());
         if sequences == 0 || total == 0 || !total.is_multiple_of(sequences) {
             return None;
@@ -1235,9 +1274,6 @@ impl HeadRows {
             }
             ranges.push(start..positions.len());
         }
-        if positions.is_empty() || positions.len() == total {
-            return None;
-        }
         Some(Self {
             positions,
             targets: picked,
@@ -1252,17 +1288,22 @@ impl HeadRows {
         if rows != self.positions.len() {
             return None;
         }
-        let tokens: Vec<usize> = self.ranges.iter().map(|r| r.len()).collect();
-        let mut weights = Vec::with_capacity(rows);
-        for (range, &t) in self.ranges.iter().zip(&tokens) {
-            weights.extend(range.clone().map(|_| seed / t as f32));
+        Some(self.weighted(|s| seed / self.ranges[s].len() as f32))
+    }
+
+    /// These rows for the kernel, each gradient weighted by `weight` of its
+    /// sequence.
+    fn weighted(&self, weight: impl Fn(usize) -> f32) -> CeRows {
+        let mut weights = Vec::with_capacity(self.positions.len());
+        for (s, range) in self.ranges.iter().enumerate() {
+            weights.extend(range.clone().map(|_| weight(s)));
         }
-        Some(CeRows {
+        CeRows {
             targets: self.targets.clone(),
             weights,
             ranges: self.ranges.clone(),
-            tokens,
-        })
+            tokens: self.ranges.iter().map(|r| r.len()).collect(),
+        }
     }
 
     /// The cross-entropy kernel over the gathered `logits`

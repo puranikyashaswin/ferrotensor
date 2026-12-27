@@ -359,6 +359,12 @@ pub struct PretrainArgs {
     /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Most GPU memory for the logits of lm_head and their gradient. A
+    /// micro-batch that needs more runs the head and the loss in chunks, with
+    /// the same loss and gradients [default: 128, and never less than 256
+    /// rows of logits].
+    #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+    head_memory_mib: Option<u64>,
     #[command(flatten)]
     budget: BudgetArgs,
     /// Train although the weights, gradients and optimizer state of the model
@@ -968,6 +974,13 @@ fn plan_settings(
         budget,
         margin: margin_for(adapter),
         tied: !args.no_tie_embeddings,
+        head_bytes: crate::plan::head_bytes_on(
+            adapter,
+            args.head_memory_mib.map_or_else(
+                || ferrotensor_trainer::default_head_memory_limit(size.vocab),
+                crate::head_memory_bytes,
+            ),
+        ),
         // A resume keeps the saved run's embeddings, so it is offered no switch.
         params: args.params.filter(|_| !args.resume),
     };
@@ -1072,6 +1085,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         sample_prompt: None,
         lite: false,
         checkpoint_blocks: settings.checkpoint_blocks,
+        head_memory_mib: args.head_memory_mib,
         length_bucket: None,
         world_size: 1,
         rank: 0,
@@ -2326,6 +2340,59 @@ mod tests {
         let args = parse(flags);
         let size = model_size(&args, DataMode::Text).expect("shape");
         plan_settings(&args, &size, 512, None, budget)
+    }
+
+    /// The trainer lowers `--head-memory-mib` to two of the largest buffers
+    /// the device binds, and the planner counts the lowered bound.
+    #[test]
+    fn the_planner_counts_the_head_bound_the_device_binds() {
+        let adapter = AdapterReport {
+            name: "test".into(),
+            vendor: "0x10de".into(),
+            device_type: "DiscreteGpu".into(),
+            backend: "Vulkan".into(),
+            driver: String::new(),
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16384,
+            shader_f16: false,
+            kernel_timing: None,
+            cooperative_matrix: Vec::new(),
+            selected: true,
+        };
+        let peak = |head_memory_mib: &str| {
+            let mut flags = params_flags("350m", &["--head-memory-mib", head_memory_mib]);
+            // At 32,768 classes two bindings, 256 MiB, hold 1,024 of the
+            // 4,096 rows of a micro-batch.
+            let vocab = flags.iter().position(|&f| f == "8192").expect("vocab");
+            flags[vocab] = "32768";
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let budget = user_budget(24_000);
+            let settings =
+                plan_settings(&args, &size, 512, Some(&adapter), &budget).expect("it fits");
+            settings.summary.expect("a plan").estimated_peak_mib
+        };
+        assert!(peak("128") < peak("256"), "the estimate counts the bound");
+        assert_eq!(peak("4096"), peak("256"));
+    }
+
+    /// Without --head-memory-mib the planner counts the trainer's default,
+    /// which holds 256 rows of a large vocabulary, more than 128 MiB do.
+    #[test]
+    fn the_planner_counts_256_rows_of_a_large_vocabulary_by_default() {
+        let peak = |bound: &[&'static str]| {
+            let mut flags = params_flags("350m", bound);
+            let vocab = flags.iter().position(|&f| f == "8192").expect("vocab");
+            flags[vocab] = "151936";
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let budget = user_budget(24_000);
+            let settings = plan_settings(&args, &size, 512, None, &budget).expect("it fits");
+            settings.summary.expect("a plan").estimated_peak_mib
+        };
+        assert!(peak(&[]) > peak(&["--head-memory-mib", "128"]));
     }
 
     /// Tied, the default, `--params` picks one block more at 1b and at 2b than
