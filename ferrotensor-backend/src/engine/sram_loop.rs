@@ -370,26 +370,13 @@ fn backward_matvecs(steps: u32, stride: u32) -> u64 {
     (3 * k).saturating_add(kept).saturating_add(replayed)
 }
 
-/// Where dW, (dWg,) ds, db and (dbg) sit in a slice of the backward's partial
-/// sums, as `(offset, length)`, and the slice's length, all in vec4s. The same
-/// layout as `sram_loop_backward.wgsl`.
-fn slice_layout(h4: u32, gated: bool) -> (Vec<(u64, u64)>, u64) {
+/// vec4s of one workgroup's partial gradients: dW and, gated, dWg, each
+/// `H x H4`, then ds, db and, gated, dbg, each `H4`. The shader's `AT_*`
+/// constants name the same places.
+fn slice_len(h4: u32, gated: bool) -> u64 {
     let h4 = u64::from(h4);
-    let square = 4 * h4 * h4;
     let matrices = 1 + u64::from(gated);
-    let ds = matrices * square;
-    let db = ds + h4;
-    let dbg = db + h4;
-    let mut parts = vec![(0, square)];
-    if gated {
-        parts.push((square, square));
-    }
-    parts.push((ds, h4));
-    parts.push((db, h4));
-    if gated {
-        parts.push((dbg, h4));
-    }
-    (parts, ds + (matrices + 1) * h4)
+    matrices * 4 * h4 * h4 + (matrices + 1) * h4
 }
 
 /// Whether `rows` rows of `hidden` values run for `steps` steps are within the
@@ -615,7 +602,7 @@ impl ComputeEngine {
             )));
         }
         if backward {
-            let bytes = 16 * slice_layout(h4, dims.gated).1;
+            let bytes = 16 * slice_len(h4, dims.gated);
             if bytes
                 > limits
                     .max_storage_buffer_binding_size
@@ -718,7 +705,7 @@ impl ComputeEngine {
         let dims = dims(h, weights, spec)?;
         let route = self.sram_loop_route(ctx, dims, spec, true, false)?;
         let chunks = dims.rows.div_ceil(route.plan.rows);
-        let slice = slice_layout(dims.hidden / 4, dims.gated).1;
+        let slice = slice_len(dims.hidden / 4, dims.gated);
         let binding = ctx.device.limits().max_storage_buffer_binding_size;
         let bounded = chunks_within(MAX_DISPATCH_WORK, route.chunk_work);
         let at_once = slice_count(chunks, slice, binding).min(u64::from(bounded));
@@ -1062,7 +1049,7 @@ impl ComputeEngine {
         // One slice of partial gradients per workgroup. A dispatch takes a
         // window of the chunks that keeps each workgroup, which runs its chunks
         // one after another, and the whole of it within their bounds.
-        let (parts, slice) = slice_layout(dims.hidden / 4, dims.gated);
+        let slice = slice_len(dims.hidden / 4, dims.gated);
         let chunks = dims.rows.div_ceil(route.plan.rows);
         let binding = ctx.device.limits().max_storage_buffer_binding_size;
         let slices = slice_count(chunks, slice, binding);
@@ -1129,22 +1116,22 @@ impl ComputeEngine {
         let norm = empty(weights.norm);
         let bias = empty(weights.bias);
         let gate_bias = weights.gate.map(|(_, bias)| empty(bias));
-        // In the order of `slice_layout`.
-        let sums = [
-            Some(&linear),
-            gate.as_ref(),
-            Some(&norm),
-            Some(&bias),
-            gate_bias.as_ref(),
+        // One dispatch adds up the slices of every gradient. A slice's bytes
+        // fit a binding, so its vec4s are within u32.
+        let params = params(ctx, &[slices, 0, 0, 0]);
+        let mut entries: Vec<(u32, &dyn Arg)> = vec![
+            (0, &params),
+            (1, part.buffer()),
+            (2, linear.buffer()),
+            (4, norm.buffer()),
+            (5, bias.buffer()),
         ];
-        for (sum, &(offset, len)) in sums.into_iter().flatten().zip(&parts) {
-            // Each is at most one slice, whose bytes fit a binding.
-            let params = params(ctx, &[offset as u32, len as u32, slices, slice as u32]);
-            let entries: [(u32, &dyn Arg); 3] =
-                [(0, &params), (1, part.buffer()), (2, sum.buffer())];
-            let groups = grid((len as u32).div_ceil(route.plan.lanes));
-            self.run(ctx, reduce, &entries, groups);
+        if let (Some(gate), Some(gate_bias)) = (&gate, &gate_bias) {
+            entries.push((3, gate.buffer()));
+            entries.push((6, gate_bias.buffer()));
         }
+        let groups = grid((slice as u32).div_ceil(route.plan.lanes));
+        self.run(ctx, reduce, &entries, groups);
         Ok(LoopGrads {
             hidden,
             norm,
@@ -1159,8 +1146,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        backward_matvecs, measured_faster, plan, slice_layout, source, workgroup_bytes, Key,
-        LoopAct, Plan,
+        backward_matvecs, measured_faster, plan, slice_len, source, workgroup_bytes, Key, LoopAct,
+        Plan,
     };
 
     const ACTS: [LoopAct; 5] = [
@@ -1246,9 +1233,10 @@ mod tests {
             let planned = workgroup_bytes(key.plan, h4, key.gated, key.backward);
             assert_eq!(bytes, planned, "{key:?}");
             if key.backward {
-                let (parts, slice) = slice_layout(h4, key.gated);
+                let slice = slice_len(h4, key.gated);
                 assert_eq!(constant(&module, "SLICE"), slice, "{key:?}");
-                let ds = parts[parts.len() - if key.gated { 3 } else { 2 }].0;
+                let matrices = 1 + u64::from(key.gated);
+                let ds = matrices * 4 * u64::from(h4).pow(2);
                 assert_eq!(constant(&module, "AT_DS"), ds, "{key:?}");
             }
         }

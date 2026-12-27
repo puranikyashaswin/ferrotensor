@@ -761,8 +761,8 @@ fn the_forward_is_one_dispatch_and_a_long_backward_splits() {
     let (whole, dispatches) = part(0, rows);
     let (first, _) = part(0, half);
     let (second, _) = part(half, rows);
-    // Five sums of the slices, after at least two dispatches of the loop.
-    assert!(dispatches >= 7, "{dispatches} dispatches");
+    // One dispatch of sums, after at least two of the loop.
+    assert!(dispatches >= 3, "{dispatches} dispatches");
 
     let dh: Vec<f64> = first[H]
         .iter()
@@ -810,9 +810,6 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
             .sram_loop_check(&ctx, &t[H], &weights(&t), spec, true)
             .unwrap();
         let what = format!("{rows} rows of {hidden}");
-        // The sums of the slices, one for each gradient of a weight.
-        let sums = if gated { 5 } else { 3 };
-
         let out = UnifiedTensor::empty(&ctx, &t[H].shape);
         let (_, dispatches, _) = counted(&ctx, || {
             engine.sram_loop_forward(&ctx, &t[H], &weights(&t), spec, &out)
@@ -831,12 +828,13 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
         let (grads, dispatches, _) = counted(&ctx, || {
             engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
         });
-        assert_eq!(dispatches, 1 + sums, "{what}: whole backward");
+        // One dispatch of the loop and one that adds up its slices.
+        assert_eq!(dispatches, 2, "{what}: whole backward");
         let whole = read_gradients(&ctx, &t, grads.unwrap());
         let (grads, dispatches, submits) = counted(&ctx, || {
             engine.sram_loop_backward_split(&ctx, &t[H], &cotangent, &weights(&t), spec, backward)
         });
-        assert_eq!(dispatches, 7 + sums, "{what}: split backward");
+        assert_eq!(dispatches, 7 + 1, "{what}: split backward");
         assert!(submits >= 7, "{what}: {submits} submissions going back");
         let split = read_gradients(&ctx, &t, grads.unwrap());
         for ((split, whole), name) in split.iter().zip(&whole).zip(NAMES) {
@@ -869,14 +867,14 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
         assert!(saved.reads_saved_steps(), "{what}");
         assert_eq!(dispatches, 1, "{what}: whole training forward");
         let (whole, dispatches) = back(&saved, unbounded);
-        assert_eq!(dispatches, 1 + sums, "{what}: whole training backward");
+        assert_eq!(dispatches, 2, "{what}: whole training backward");
         let (saved, out_split, dispatches) = train(forward);
         assert_eq!(dispatches, 7, "{what}: split training forward");
         assert_eq!(out_split, out_whole, "{what}: training forward");
         let (split, dispatches) = back(&saved, backward);
         assert_eq!(
             dispatches,
-            saved_loops + sums,
+            saved_loops + 1,
             "{what}: split training backward"
         );
         for ((split, whole), name) in split.iter().zip(&whole).zip(NAMES) {
@@ -947,7 +945,7 @@ fn a_call_above_the_bound_of_a_dispatch_takes_two() {
                 engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
             });
             grads.unwrap();
-            assert_eq!(dispatches, 2 + 3, "{rows} rows back");
+            assert_eq!(dispatches, 2 + 1, "{rows} rows back");
         } else {
             let out = UnifiedTensor::empty(&ctx, &t[H].shape);
             let (ran, dispatches, _) = counted(&ctx, || {

@@ -1,8 +1,8 @@
 // The backward persistent loop, with memory constant in K. For k = K - 1 down
 // to 0 a workgroup gets h_k and the linear outputs a_k and g_k, takes the local
 // gradients of step k, adds the weight gradients into its own slice of sl_part
-// and passes lambda, the gradient of the state, back. `sram_loop_reduce` then
-// adds the slices into the weight gradients.
+// and passes lambda, the gradient of the state, back. One dispatch of
+// `sram_loop_reduce` then adds the slices into the weight gradients.
 //
 // The `saved` kernel reads h_k, a_k and g_k from what the training forward
 // wrote, for K up to SAVED. The other stores no state per step: h0 comes from
@@ -296,29 +296,50 @@ fn sram_loop_backward(
     }
 }
 
-struct SlSum {
-    offset: u32, // of one gradient inside a slice, in vec4s
-    len: u32,    // of that gradient
-    slices: u32,
-    pitch: u32,  // vec4s per slice
-}
-@group(0) @binding(0) var<uniform> sl_r: SlSum;
+// The sums: binding 1 holds `slices` slices of SLICE vec4s, and one dispatch
+// adds them into the gradient of each weight, at the places AT_* name.
+@group(0) @binding(0) var<uniform> sl_r: vec4<u32>; // x = slices
 @group(0) @binding(1) var<storage, read> sl_sum_in: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> sl_sum_out: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> sl_sum_w: array<vec4<f32>>;
+//#gated
+@group(0) @binding(3) var<storage, read_write> sl_sum_wg: array<vec4<f32>>;
+//#end
+@group(0) @binding(4) var<storage, read_write> sl_sum_s: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> sl_sum_b: array<vec4<f32>>;
+//#gated
+@group(0) @binding(6) var<storage, read_write> sl_sum_bg: array<vec4<f32>>;
+//#end
 
-// Adds one gradient's slices.
 @compute @workgroup_size(WG)
 fn sram_loop_reduce(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) count: vec3<u32>,
 ) {
     let q = gid.x + gid.y * count.x * WG;
-    if q >= sl_r.len {
+    if q >= SLICE {
         return;
     }
     var acc = vec4<f32>(0.0);
-    for (var s = 0u; s < sl_r.slices; s++) {
-        acc += sl_sum_in[s * sl_r.pitch + sl_r.offset + q];
+    for (var s = 0u; s < sl_r.x; s++) {
+        acc += sl_sum_in[s * SLICE + q];
     }
-    sl_sum_out[q] = acc;
+    if q >= AT_DB {
+//#gated
+        if q >= AT_DBG {
+            sl_sum_bg[q - AT_DBG] = acc;
+            return;
+        }
+//#end
+        sl_sum_b[q - AT_DB] = acc;
+    } else if q >= AT_DS {
+        sl_sum_s[q - AT_DS] = acc;
+    } else {
+//#gated
+        if q >= AT_DWG {
+            sl_sum_wg[q - AT_DWG] = acc;
+            return;
+        }
+//#end
+        sl_sum_w[q] = acc;
+    }
 }
