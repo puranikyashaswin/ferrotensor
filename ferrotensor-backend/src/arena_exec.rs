@@ -35,11 +35,12 @@ use crate::bind_cache::BindGroupCache;
 use crate::memory::{wgpu_buffer_size, Allocation, MemoryTracker};
 use crate::{DType, MemoryCategory, WgpuContext};
 
-/// The first step, traced while the pool keeps nothing, waits for the GPU once
-/// the buffers it has dropped come to this much or to a 64th of what is live,
-/// whichever is more: wgpu frees one only after the GPU is done with it, so
-/// they would pile up to the sum of every temporary of the step. Later steps
-/// give dropped buffers back to the pool and do not wait.
+/// A step traced while no plan is installed (the first one, and the rest of one
+/// that outgrew its plan) keeps no idle buffer in the pool and waits for the
+/// GPU once the buffers it has dropped come to this much or to a 64th of what
+/// is live, whichever is more: wgpu frees one only after the GPU is done with
+/// it, so they would pile up to the sum of every temporary of the step. A step
+/// served from a plan gives dropped buffers back to the pool and does not wait.
 const LEAN_SYNC_BYTES: u64 = 1 << 20;
 
 /// Bytes of each of the two ranges of the buffer a probe binds twice: the
@@ -148,7 +149,8 @@ pub struct ArenaCounters {
     pub served: u64,
     /// GPU buffers taken outside the slabs by a step that had a layout: pool or
     /// new buffers for tensors, temporaries for a moved range, and slabs made
-    /// again.
+    /// for a new layout or after a step outgrew one. Slabs made again after
+    /// [`WgpuContext::arena_release`] are not counted.
     pub allocated: u64,
     /// Bindings and copies that went through a temporary because both ends lay
     /// in one slab.
