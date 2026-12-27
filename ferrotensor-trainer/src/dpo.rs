@@ -11,7 +11,9 @@
 //! [`eval_dpo`] scores held-out pairs.
 
 use crate::data::PreferencePair;
-use crate::{memory, padded_length, refuse_q8_trainable, StepStats, TrainError, Trainer};
+use crate::{
+    backward_pass, memory, padded_length, refuse_q8_trainable, StepStats, TrainError, Trainer,
+};
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
@@ -775,6 +777,8 @@ impl Trainer {
                 .collect()
         };
         let loss = dpo_loss(&scored, &reference, beta, &self.engine)?;
+        drop(scored);
+        drop(logits);
 
         // dpo_loss is the mean over this chunk; the window's update is the
         // mean over grad_accum_steps pairs.
@@ -785,11 +789,8 @@ impl Trainer {
         *loss.tensor.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &[seed], &[1]));
         {
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
-            loss.tensor.backward(&self.engine);
+            backward_pass(&loss.tensor, &self.model.params(), &self.engine)?;
             memory::tag_gradients(train_params);
-            for l in &logits {
-                memory::tag_loss(l);
-            }
         }
         drop(tag);
 
