@@ -2,7 +2,7 @@
 //! the GPU has finished with them) changes no training result, creates fewer
 //! buffers and lowers the peak of live + pool idle + awaiting-GPU bytes.
 //!
-//! The tiny model never fills the default 512 MiB cap, so both runs set the
+//! The tiny model never fills the default 128 MiB cap, so both runs set the
 //! cap to 0: every buffer the pool keeps is then kept by overflow.
 //!
 //! Needs a GPU, so `#[ignore]`d by default:
