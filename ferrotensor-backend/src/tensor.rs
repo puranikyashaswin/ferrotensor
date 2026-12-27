@@ -1377,8 +1377,8 @@ fn staging_layout(sources: &[Range<u64>], limit: u64) -> (Vec<u64>, Vec<Place>) 
 /// Staging buffers of finished read-backs, kept for the next one. Making them
 /// anew can cost as much as the copy into them, which a read-back that repeats,
 /// such as a periodic checkpoint, then saves. A buffer stays, and its host
-/// memory with it, until a read-back of its size takes it or the last clone of
-/// the pool is dropped.
+/// memory with it, until a read-back of its size takes it, one asks for a size
+/// that is not here, or the last clone of the pool is dropped.
 #[derive(Clone, Default)]
 pub struct StagingPool {
     idle: Arc<Mutex<Vec<(Buffer, Allocation)>>>,
@@ -1390,10 +1390,18 @@ impl StagingPool {
         self.idle().iter().map(|(buffer, _)| buffer.size()).sum()
     }
 
+    /// A buffer of `size` bytes that waits here. When none does, every waiting
+    /// buffer is let go: what is read back has been laid out anew, and buffers
+    /// kept for earlier layouts would add up for as long as the run goes on.
     fn take(&self, size: u64) -> Option<(Buffer, Allocation)> {
         let mut idle = self.idle();
-        let at = idle.iter().position(|(buffer, _)| buffer.size() == size)?;
-        Some(idle.swap_remove(at))
+        match idle.iter().position(|(buffer, _)| buffer.size() == size) {
+            Some(at) => Some(idle.swap_remove(at)),
+            None => {
+                idle.clear();
+                None
+            }
+        }
     }
 
     fn idle(&self) -> MutexGuard<'_, Vec<(Buffer, Allocation)>> {
