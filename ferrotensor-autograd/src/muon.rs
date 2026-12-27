@@ -13,10 +13,10 @@
 
 use crate::{
     AdamW, AdamWCheckpoint, Optimizer, OptimizerCheckpoint, OptimizerLoad, OptimizerTensorState,
-    Tensor,
+    PendingOptimizerState, Tensor,
 };
 use ferrotensor_backend::{
-    ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
+    ComputeEngine, DType, Epilogue, StagingPool, UnifiedTensor, WgpuContext, SUM_SQUARES_CHUNK,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -363,36 +363,45 @@ impl Optimizer for Muon {
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
     ) -> Option<OptimizerCheckpoint> {
-        let OptimizerCheckpoint::AdamW(adamw) = self.adamw.save_state(ctx, named_params)? else {
-            return None;
-        };
-        let mut entries: Vec<(&str, &UnifiedTensor)> = Vec::new();
+        let pending = self.start_save_state(ctx, named_params, None)?;
+        Some(
+            pending
+                .finish(ctx)
+                .expect("GPU device lost during readback"),
+        )
+    }
+
+    fn start_save_state(
+        &self,
+        ctx: &Arc<WgpuContext>,
+        named_params: &HashMap<String, Tensor>,
+        pool: Option<&StagingPool>,
+    ) -> Option<PendingOptimizerState> {
+        // The momentum buffers follow the AdamW moments in one readback.
+        let mut parts = Vec::new();
+        let adamw = self.adamw.state_parts(named_params, &mut parts);
+        let moments = parts.len();
+        let mut entries: Vec<(String, Vec<usize>)> = Vec::new();
         for (name, tensor) in named_params {
             let key = Arc::as_ptr(&tensor.data) as usize;
             if let Some(buffer) = self.buffers.get(&key) {
-                entries.push((name.as_str(), buffer));
+                parts.push((buffer, 0..(buffer.size_in_bytes() / 4) as usize));
+                entries.push((name.clone(), buffer.shape.clone()));
             }
         }
-        let tensors: Vec<&UnifiedTensor> = entries.iter().map(|&(_, b)| b).collect();
-        let datas = pollster::block_on(UnifiedTensor::read_many(ctx, &tensors))
-            .expect("GPU device lost during readback");
-        let buffers = entries
-            .into_iter()
-            .zip(datas)
-            .map(|((name, buffer), data)| {
-                (
-                    name.to_owned(),
-                    OptimizerTensorState {
-                        shape: buffer.shape.clone(),
-                        data,
-                    },
-                )
+        let copies = UnifiedTensor::start_readback_parts(ctx, &parts, pool);
+        let momentum = self.momentum;
+        Some(PendingOptimizerState::new(copies, move |mut values| {
+            let buffers = entries
+                .into_iter()
+                .zip(values.split_off(moments))
+                .map(|((name, shape), data)| (name, OptimizerTensorState { shape, data }))
+                .collect();
+            OptimizerCheckpoint::Muon(MuonCheckpoint {
+                momentum,
+                buffers,
+                adamw: adamw(values),
             })
-            .collect();
-        Some(OptimizerCheckpoint::Muon(MuonCheckpoint {
-            momentum: self.momentum,
-            buffers,
-            adamw,
         }))
     }
 

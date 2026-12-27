@@ -2179,8 +2179,9 @@ fn without_tying_the_losses_are_those_of_before_the_tie() {
     }
 }
 
-/// One table is saved, config.json says so, the optimizer holds one state for
-/// it, and the exported directory gives the loss of the trained weights.
+/// One table is saved, config.json says so, the checkpoint holds one copy and
+/// one optimizer state of it, and the exported directory gives the loss of the
+/// trained weights.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_tied_run_saves_one_table_and_one_optimizer_state_for_it() {
@@ -2213,15 +2214,18 @@ fn a_tied_run_saves_one_table_and_one_optimizer_state_for_it() {
             trained[TABLE]
         );
         let bytes = std::fs::read(run.join("trained_weights.safetensors.state.safetensors"))
-            .expect("optimizer moments");
-        let moments = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
-        let names: Vec<&str> = moments.names().into_iter().map(String::as_str).collect();
-        // Two moments for each saved tensor.
-        assert_eq!(names.len(), 2 * trained.len());
-        assert_eq!(names.iter().filter(|n| n.ends_with(TABLE)).count(), 2);
+            .expect("training state");
+        let state = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        let names: Vec<&str> = state.names().into_iter().map(String::as_str).collect();
+        // Each saved tensor is there once as a weight and twice as a moment.
+        let under = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
+        assert_eq!(under("w/"), trained.len());
+        assert_eq!(under("m/") + under("v/"), 2 * trained.len());
+        assert_eq!(names.len(), 3 * trained.len());
+        assert_eq!(names.iter().filter(|n| n.ends_with(TABLE)).count(), 3);
         assert_eq!(
             names.iter().filter(|n| n.ends_with(HEAD)).count(),
-            if tied { 0 } else { 2 }
+            if tied { 0 } else { 3 }
         );
 
         let tokens = run.join("tokens.bin");
