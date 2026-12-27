@@ -4,10 +4,54 @@
 //! Replaces the duplicated `flash_coop.wgsl` (16x16) and `flash_coop8.wgsl`
 //! (8x8) shaders with a single tile-parameterized emitter covering both
 //! 16x16 fragments (`rows = 32` or `64`, Vulkan/DX12) and 8x8 fragments
-//! (`rows = 32`, Apple Metal).
+//! (`rows = 32`, Apple Metal). Either takes a segment table of packed
+//! sequences: each query then sees the keys of its own segment only.
 
 use super::coop::Frag;
 use std::fmt::Write as _;
+
+/// Added to the tests that hide key `kc` from the query of this thread.
+const SEGMENT_KEY_TEST: &str = " || kc < seg.x || kc >= seg.y";
+/// Added to the tests that hide key `kr` from query `qc`.
+const SEGMENT_QUERY_TEST: &str =
+    " || qc + p.causal_offset < seg.x || qc + p.causal_offset >= seg.y";
+
+/// The segment table of packed sequences, `[batch, seq_k, 2]` f32 holding
+/// each position's segment as [begin, end).
+const SEGMENT_HEADER: &str = "
+@group(0) @binding(19) var<storage, read> fc_seg: array<f32>;
+
+fn fc_segment(b: u32, pos: u32, seq_k: u32) -> vec2<u32> {
+    let at = (b * seq_k + pos) * 2u;
+    return vec2<u32>(u32(fc_seg[at]), u32(fc_seg[at + 1u]));
+}
+";
+
+/// [`emit_key_loop`] with a segment table. The queries of a workgroup are
+/// consecutive, so none sees a key before the first one's segment or past the
+/// last one's.
+const SEGMENT_KEY_LOOP: &str = "    var seg = vec2<u32>(0u, p.seq_k);
+    if (i < p.seq_q) { seg = fc_segment(b, i + p.causal_offset, p.seq_k); }
+    let seg_first = fc_segment(b, qb * FC_BR + p.causal_offset, p.seq_k);
+    let seg_last = fc_segment(b, min(qb * FC_BR + FC_BR, p.seq_q) - 1u + p.causal_offset, p.seq_k);
+    let n_kv_causal_or_all = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    let n_kv = min(n_kv_causal_or_all, (seg_last.y + FC_BC - 1u) / FC_BC);
+    for (var t = seg_first.x / FC_BC; t < n_kv; t++) {
+";
+
+/// The loop over the query tiles of the dK/dV kernel with a segment table: a
+/// query sees key `kr` exactly when it lies in `kr`'s segment, so the
+/// workgroup reads the queries of its keys' segments only.
+const SEGMENT_QUERY_LOOP: &str = "
+    var seg = vec2<u32>(0u, p.seq_k);
+    if (kr < p.seq_k) { seg = fc_segment(b, kr, p.seq_k); }
+    let q_lo = fc_segment(b, k0, p.seq_k).x;
+    let q_hi = fc_segment(b, min(k0 + FC_BR, p.seq_k) - 1u, p.seq_k).y;
+    let n_qt = (min(p.seq_q, q_hi - min(q_hi, p.causal_offset)) + FC_BC - 1u) / FC_BC;
+    let qt_causal = select(0u, (k0 - min(k0, p.causal_offset)) / FC_BC, p.causal == 1u);
+    let qt0 = max(qt_causal, (q_lo - min(q_lo, p.causal_offset)) / FC_BC);
+    for (var qt = qt0; qt < n_qt; qt++) {
+";
 
 /// Geometry of one cooperative-matrix FlashAttention shader variant.
 #[derive(Clone, Copy)]
@@ -18,21 +62,34 @@ struct Config {
     br: u32,
     /// Key/value (fwd/dQ) or query (dK/dV) tile rows (`32` for 8x8, `64` for 16x16).
     bc: u32,
+    /// Whether the kernels read a segment table of packed sequences.
+    segments: bool,
 }
 
 impl Config {
-    fn new(frag: Frag, rows: u32) -> Self {
+    fn new(frag: Frag, rows: u32, segments: bool) -> Self {
         match frag {
             Frag::Eight => Self {
                 frag: 8,
                 br: 32,
                 bc: 32,
+                segments,
             },
             Frag::Sixteen => Self {
                 frag: 16,
                 br: rows,
                 bc: 64,
+                segments,
             },
+        }
+    }
+
+    /// `test` when the kernels read a segment table, else nothing.
+    fn segment_test(self, test: &'static str) -> &'static str {
+        if self.segments {
+            test
+        } else {
+            ""
         }
     }
 
@@ -99,11 +156,15 @@ impl Config {
 
 /// Emits the WGSL source containing `flash_coop_fwd`, `flash_coop_bwd_dq`,
 /// and `flash_coop_bwd_dkdv` for hardware fragment `frag` and `rows` rows per
-/// workgroup (`32` or `64` for 16x16; `32` for 8x8).
-pub(super) fn generate(frag: Frag, rows: u32) -> String {
-    let cfg = Config::new(frag, rows);
+/// workgroup (`32` or `64` for 16x16; `32` for 8x8). With `segments` they take
+/// a segment table of packed sequences at binding 19.
+pub(super) fn generate(frag: Frag, rows: u32, segments: bool) -> String {
+    let cfg = Config::new(frag, rows, segments);
     let mut w = String::with_capacity(28_000);
     emit_header(&mut w, cfg);
+    if segments {
+        w.push_str(SEGMENT_HEADER);
+    }
     emit_fwd(&mut w, cfg);
     emit_bwd_dq(&mut w, cfg);
     emit_bwd_dkdv(&mut w, cfg);
@@ -449,6 +510,39 @@ fn emit_stage_pair(
     );
 }
 
+/// Emits the start of the fwd and dQ loop over the key tiles the workgroup's
+/// queries can see.
+fn emit_key_loop(w: &mut String, c: Config) {
+    w.push_str(
+        "    let n_kv_all = (p.seq_k + FC_BC - 1u) / FC_BC;
+    let n_kv_causal = min(n_kv_all, (qb * FC_BR + FC_BR - 1u + p.causal_offset) / FC_BC + 1u);
+",
+    );
+    w.push_str(if c.segments {
+        SEGMENT_KEY_LOOP
+    } else {
+        "    let n_kv = select(n_kv_all, n_kv_causal, p.causal == 1u);
+    for (var t = 0u; t < n_kv; t++) {
+"
+    });
+    w.push_str("        let k0 = t * FC_BC;\n");
+}
+
+/// Emits the start of the dK/dV loop over the query tiles that can see the
+/// workgroup's keys.
+fn emit_query_loop(w: &mut String, c: Config) {
+    w.push_str(if c.segments {
+        SEGMENT_QUERY_LOOP
+    } else {
+        "
+    let n_qt = (p.seq_q + FC_BC - 1u) / FC_BC;
+    let qt0 = select(0u, (k0 - min(k0, p.causal_offset)) / FC_BC, p.causal == 1u);
+    for (var qt = qt0; qt < n_qt; qt++) {
+"
+    });
+    w.push_str("        let q0 = qt * FC_BC;\n");
+}
+
 fn emit_fwd(w: &mut String, c: Config) {
     let _ = write!(
         w,
@@ -514,14 +608,10 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var l_run = 0.0;
     var o_acc: array<f32, {nc}>;
 
-    let n_kv_all = (p.seq_k + FC_BC - 1u) / FC_BC;
-    let n_kv_causal = min(n_kv_all, (qb * FC_BR + FC_BR - 1u + p.causal_offset) / FC_BC + 1u);
-    let n_kv = select(n_kv_all, n_kv_causal, p.causal == 1u);
-    for (var t = 0u; t < n_kv; t++) {{
-        let k0 = t * FC_BC;
 ",
         nc = c.nc(),
     );
+    emit_key_loop(w, c);
     emit_stage_pair(
         w,
         "        ",
@@ -547,7 +637,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             let c = FC_LPR * e + q;
             var xv = fc_ss[rl * FC_SF + c] * scale;
             let kc = k0 + c;
-            if (kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset)) {{ xv = FC_NONE; }}
+            if (kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset){seg}) {{ xv = FC_NONE; }}
             x[e] = xv;
             mx = max(mx, xv);
         }}
@@ -568,6 +658,7 @@ fn flash_coop_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         workgroupBarrier();
 ",
         ns = c.ns(),
+        seg = c.segment_test(SEGMENT_KEY_TEST),
     );
     emit_load_a(w, c, "        ", "fp", "fc_ta", c.bc);
     emit_tile_product(w, c, "fp", "fc_tc", c.bc, c.out_n_blocks(), false);
@@ -684,13 +775,9 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     let lse_r = fc_sl[rl];
     let del_r = fc_sd[rl];
 
-    let n_kv_all = (p.seq_k + FC_BC - 1u) / FC_BC;
-    let n_kv_causal = min(n_kv_all, (qb * FC_BR + FC_BR - 1u + p.causal_offset) / FC_BC + 1u);
-    let n_kv = select(n_kv_all, n_kv_causal, p.causal == 1u);
-    for (var t = 0u; t < n_kv; t++) {{
-        let k0 = t * FC_BC;
 "
     );
+    emit_key_loop(w, c);
     emit_stage_pair(
         w,
         "        ",
@@ -715,12 +802,13 @@ fn flash_coop_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
             let c = FC_LPR * e + q;
             let kc = k0 + c;
             var pe = exp(fc_ss[rl * FC_SF + c] * scale - lse_r);
-            if (i >= p.seq_q || kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset)) {{ pe = 0.0; }}
+            if (i >= p.seq_q || kc >= p.seq_k || (p.causal == 1u && kc > i + p.causal_offset){seg}) {{ pe = 0.0; }}
             pr[e] = pe;
         }}
         workgroupBarrier();
 ",
         ns = c.ns(),
+        seg = c.segment_test(SEGMENT_KEY_TEST),
     );
     emit_tile_product(w, c, "fg", "fc_tc", 64, c.score_n_blocks(), true);
     let _ = write!(
@@ -820,15 +908,7 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
     let _ = writeln!(w, "    workgroupBarrier();");
     emit_zero_accs(w, c, "dk");
     emit_zero_accs(w, c, "dv");
-    let _ = write!(
-        w,
-        "
-    let n_qt = (p.seq_q + FC_BC - 1u) / FC_BC;
-    let qt0 = select(0u, (k0 - min(k0, p.causal_offset)) / FC_BC, p.causal == 1u);
-    for (var qt = qt0; qt < n_qt; qt++) {{
-        let q0 = qt * FC_BC;
-"
-    );
+    emit_query_loop(w, c);
     emit_stage_pair(
         w,
         "        ",
@@ -869,13 +949,14 @@ fn flash_coop_bwd_dkdv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invo
             let c = FC_LPR * e + q;
             let qc = q0 + c;
             var pe = exp(fc_ss[rl * FC_SF + c] * scale - fc_sl[c]);
-            if (qc >= p.seq_q || kr >= p.seq_k || (p.causal == 1u && kr > qc + p.causal_offset)) {{ pe = 0.0; }}
+            if (qc >= p.seq_q || kr >= p.seq_k || (p.causal == 1u && kr > qc + p.causal_offset){seg}) {{ pe = 0.0; }}
             pr[e] = pe;
             fc_ta[rl * FC_SH + c] = f16(pe);
         }}
         workgroupBarrier();
 ",
         ns = c.ns(),
+        seg = c.segment_test(SEGMENT_QUERY_TEST),
     );
     emit_load_a(w, c, "        ", "fp", "fc_ta", c.bc);
     emit_accum_product(w, c, "dv", "fp", "fc_tc", c.bc);

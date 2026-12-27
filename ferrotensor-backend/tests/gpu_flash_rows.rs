@@ -1,5 +1,6 @@
-//! Flash attention with 32-row and 64-row workgroups, and with RoPE applied
-//! inside the kernels, against CPU references.
+//! Flash attention with 32-row and 64-row workgroups, with RoPE applied
+//! inside the kernels and with a segment table of packed sequences, against
+//! CPU references.
 //!
 //! The cooperative kernels need a GPU with f16 cooperative matrices (16x16x16
 //! or 8x8x8, f32 accumulation) and subgroups of 32 threads (on by default for
@@ -18,7 +19,9 @@ mod common;
 mod gpu_lock;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
-use ferrotensor_backend::{AttentionOptions, ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    segment_mask, AttentionOptions, ComputeEngine, RopeFreqs, UnifiedTensor, WgpuContext,
+};
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
@@ -203,7 +206,18 @@ struct Outputs {
 }
 
 /// Runs forward and backward on the engine as it is set up.
-fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
+fn run(g: &Gpu, c: &Case, inputs: &[Vec<f32>; 4]) -> Outputs {
+    run_with(g, c, inputs, &c.options(), None)
+}
+
+/// [`run`] with other options and a mask.
+fn run_with(
+    g: &Gpu,
+    c: &Case,
+    [q, k, v, dout]: &[Vec<f32>; 4],
+    opts: &AttentionOptions,
+    mask: Option<&UnifiedTensor>,
+) -> Outputs {
     let (b, sq, sk, h, hkv) = (c.b, c.sq, c.sk, c.h, c.hkv);
     let (tq, tk, tv, tdo) = (
         upload(g, q, &[b, sq, h, HEAD]),
@@ -211,11 +225,10 @@ fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
         upload(g, v, &[b, sk, hkv, HEAD]),
         upload(g, dout, &[b, sq, h, HEAD]),
     );
-    let opts = c.options();
     let out = zeros(g, &[b, sq, h, HEAD]);
     let stats = zeros(g, &[b, h, sq, 2]);
     g.engine
-        .flash_attention_v2_with_stats(&g.ctx, &tq, &tk, &tv, &out, &stats, &opts, None);
+        .flash_attention_v2_with_stats(&g.ctx, &tq, &tk, &tv, &out, &stats, opts, mask);
     let lse = read(g, &stats).iter().skip(1).step_by(2).copied().collect();
     let (gq, gk, gv) = (
         zeros(g, &[b, sq, h, HEAD]),
@@ -223,7 +236,7 @@ fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
         zeros(g, &[b, sk, hkv, HEAD]),
     );
     g.engine.flash_attention_v2_backward_with_stats(
-        &g.ctx, &tq, &tk, &tv, &out, &tdo, &gq, &gk, &gv, &stats, &opts, None,
+        &g.ctx, &tq, &tk, &tv, &out, &tdo, &gq, &gk, &gv, &stats, opts, mask,
     );
     Outputs {
         out: read(g, &out),
@@ -318,6 +331,129 @@ fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
             assert_near(&format!("{label} 32 vs 64 {name}"), a, b, (atol, 1e-3));
         }
     }
+    g.engine.set_flash_rows(0);
+    assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
+}
+
+/// Packed sequences: the segments of each batch row, the query rows (the last
+/// positions, after a cached prefix when fewer than the keys), heads and KV
+/// heads, and causal masking.
+type Packed = (&'static [&'static [usize]], usize, (usize, usize), bool);
+
+const PACKED: &[Packed] = &[
+    // A segment of one token, and edges inside the 16-row blocks and tiles.
+    (&[&[5, 70, 1, 130, 40]], 246, (9, 3), true),
+    // Edges on the tile edges.
+    (&[&[64, 64, 32]], 160, (2, 2), true),
+    // Two batch rows, each with its own segments.
+    (&[&[33, 100, 27], &[90, 6, 64]], 160, (3, 1), true),
+    // No causal mask: each query sees its whole segment.
+    (&[&[40, 90, 30]], 160, (2, 1), false),
+    // Queries after a cached prefix.
+    (&[&[90, 80, 30]], 40, (3, 3), true),
+];
+
+/// The scalar kernels on any GPU, and the cooperative kernels of both row
+/// sizes where the device has them.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_with_a_segment_table_matches_each_segment_alone() {
+    let (_lock, g) = gpu();
+    let active = g.engine.flash_coop_active();
+    let mut kernels = vec![None];
+    if g.engine.flash_coop_available() {
+        kernels.extend([Some(32), Some(64)]);
+    } else {
+        eprintln!(
+            "flash_with_a_segment_table_matches_each_segment_alone: {} has no cooperative \
+             matrices, the scalar kernels only",
+            g.ctx.adapter_info()
+        );
+    }
+    let overflows = || pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    let before = overflows();
+    for (n, &(rows_of, sq, (h, hkv), causal)) in PACKED.iter().enumerate() {
+        let sk: usize = rows_of[0].iter().sum();
+        let offset = sk - sq;
+        let c = case(rows_of.len(), (sq, sk), (h, hkv), causal);
+        let name = format!("{} segments {rows_of:?}", c.name());
+        let inputs = c.inputs(900 + 4 * n as u64);
+        let [q, k, v, dout] = &inputs;
+        // The reference runs each batch row alone, a query seeing the keys of
+        // its own segment only.
+        let mut want = Outputs {
+            out: Vec::new(),
+            lse: Vec::new(),
+            grads: [Vec::new(), Vec::new(), Vec::new()],
+        };
+        let mut table = Vec::new();
+        for (row, lengths) in rows_of.iter().enumerate() {
+            table.extend(read(g, &segment_mask(&g.ctx, lengths)));
+            let bounds: Vec<(usize, usize)> = lengths
+                .iter()
+                .scan(0, |start, &len| {
+                    let segment = (*start, *start + len);
+                    *start += len;
+                    Some(std::iter::repeat_n(segment, len))
+                })
+                .flatten()
+                .collect();
+            let visible = |i: usize, j: usize| {
+                let at = i + offset;
+                let (start, end) = bounds[at];
+                j >= start && j < end && (!causal || j <= at)
+            };
+            let q_rows = row * sq * h * HEAD..(row + 1) * sq * h * HEAD;
+            let kv_rows = row * sk * hkv * HEAD..(row + 1) * sk * hkv * HEAD;
+            let dims = (1, sq, sk, h, hkv, HEAD);
+            let (q, dout) = (&q[q_rows.clone()], &dout[q_rows]);
+            let (k, v) = (&k[kv_rows.clone()], &v[kv_rows]);
+            let (out, probs) = cpu_attention(q, k, v, None, dims, visible);
+            let (dq, dk, dv) = cpu_attention_backward(q, k, v, dout, &probs, dims);
+            want.out.extend(out);
+            want.lse
+                .extend(cpu_attention_lse(q, k, None, dims, visible));
+            for (all, one) in want.grads.iter_mut().zip([dq, dk, dv]) {
+                all.extend(one);
+            }
+        }
+        let table = upload(g, &table, &[rows_of.len(), sk, 2]);
+        let opts = AttentionOptions {
+            causal,
+            causal_offset: offset as u32,
+            ..AttentionOptions::default()
+        };
+        for &rows in &kernels {
+            g.engine.set_flash_coop(rows.is_some());
+            g.engine.set_flash_rows(rows.unwrap_or(0));
+            let runs = g.engine.flash_coop_runs();
+            let got = run_with(g, &c, &inputs, &opts, Some(&table));
+            let routed = u64::from(rows.is_some());
+            assert_eq!(
+                g.engine.flash_coop_runs(),
+                (runs.0 + routed, runs.1 + routed),
+                "{name}: routed"
+            );
+            let with = rows.map_or_else(|| "scalar".to_string(), |r| format!("{r} rows"));
+            assert_near(
+                &format!("fwd {name} {with}"),
+                &got.out,
+                &want.out,
+                (2e-3, 1e-2),
+            );
+            assert_near(
+                &format!("lse {name} {with}"),
+                &got.lse,
+                &want.lse,
+                (5e-4, 1e-4),
+            );
+            for ((label, got), want) in ["dq", "dk", "dv"].iter().zip(&got.grads).zip(&want.grads) {
+                let atol = 0.01 * max_abs(want);
+                assert_near(&format!("{label} {name} {with}"), got, want, (atol, 2e-2));
+            }
+        }
+    }
+    g.engine.set_flash_coop(active);
     g.engine.set_flash_rows(0);
     assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
 }

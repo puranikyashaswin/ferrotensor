@@ -594,7 +594,7 @@ impl ComputeEngine {
             dims.check_stats(s);
         }
         if let Some(r) = rope {
-            if !self.flash_coop_routes(dims.shape(), opts, mask.is_some()) {
+            if !self.flash_coop_routes(dims.shape(), opts, mask) {
                 // Only the cooperative kernels rotate in place of the load:
                 // the others get rotated copies.
                 let (q_rot, k_rot) = self.rotated_copies(ctx, q, k, r);
@@ -651,8 +651,10 @@ impl ComputeEngine {
         }
         let stats_buf = stats.map_or_else(|| self.stub_rw_a(ctx), UnifiedTensor::buffer);
         let shape = dims.shape();
-        if self.flash_coop_routes(shape, opts, mask.is_some()) {
-            self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, (&params, rope));
+        if self.flash_coop_routes(shape, opts, mask) {
+            // A mask the cooperative kernels take is a segment table.
+            let params = (&params, rope, mask);
+            self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, params);
             return;
         }
         self.run(
@@ -889,7 +891,7 @@ impl ComputeEngine {
         }
         // The cooperative kernels need the saved log-sum-exp.
         let shape = dims.shape();
-        let coop = saved.is_some() && self.flash_coop_routes(shape, opts, mask.is_some());
+        let coop = saved.is_some() && self.flash_coop_routes(shape, opts, mask);
         if let Some(r) = rope {
             if !coop {
                 // The other kernels see rotated copies, and what they write
@@ -946,6 +948,7 @@ impl ComputeEngine {
                 shape,
                 [q, k, v, out, grad_out, grad_q],
                 (stats, &params, rope),
+                mask,
             );
         } else {
             self.run(
@@ -976,6 +979,7 @@ impl ComputeEngine {
                     [q, k, v, grad_out],
                     grads,
                     (stats, &params, rope),
+                    mask,
                 );
                 return;
             }
@@ -1265,7 +1269,7 @@ pub fn segment_mask(ctx: &WgpuContext, lengths: &[usize]) -> UnifiedTensor {
 
 /// Whether `mask` is a segment table (see [`segment_mask`]), told from an
 /// additive mask by its three dimensions, the last of size 2.
-fn is_segment_table(mask: &UnifiedTensor) -> bool {
+pub(super) fn is_segment_table(mask: &UnifiedTensor) -> bool {
     mask.shape.len() == 3 && mask.shape[2] == 2
 }
 
