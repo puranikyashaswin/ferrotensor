@@ -612,10 +612,10 @@ type PairChain = fn(&Tensor, &Tensor) -> Tensor;
 /// A chain kernel writes a step that reads one value twice as `op(v, v)`,
 /// which a compiler with fast math may fold (`v - v` to 0, `v / v` to 1,
 /// `v == v` to 1) although `v` may be infinite or NaN, and two identical steps
-/// are one value to it too. Such a chain stays on `fused`, which picks its
-/// operands by register numbers known only at run time.
+/// are one value to it too. Such a chain gets no kernel: it runs one dispatch
+/// per step, as with fusion off.
 #[test]
-fn chains_that_repeat_a_value_stay_on_fused_and_match_unfused_on_gpu() {
+fn chains_that_repeat_a_value_run_step_by_step_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
     // NaN, both infinities and zeros, subnormals and the largest finite values
     // among them, over enough elements for a kernel on the first run.
@@ -625,14 +625,26 @@ fn chains_that_repeat_a_value_stay_on_fused_and_match_unfused_on_gpu() {
     let ctx = gpu.gpu_ctx().expect("GPU device");
     let check = |name: &str, chain: &dyn Fn() -> Tensor| {
         gpu.set(false);
+        let before = gpu.dispatch_count();
         let off = chain().to_vec();
+        let dispatches = gpu.dispatch_count() - before;
         gpu.set(true);
         for run in 1..=2 {
-            let (kernels, repeats) = (ctx.chain_runs(), ctx.repeat_runs());
+            let (kernels, steps) = (ctx.chain_runs(), ctx.step_runs());
+            let before = gpu.dispatch_count();
             let on = chain().to_vec();
             assert_bits(&format!("{name}, run {run}"), &on, &off);
             assert_eq!(ctx.chain_runs(), kernels, "{name}: a chain kernel ran");
-            assert_eq!(ctx.repeat_runs() - repeats, 1, "{name}: fused dispatches");
+            assert_eq!(
+                ctx.step_runs() - steps,
+                1,
+                "{name}: chains run step by step"
+            );
+            assert_eq!(
+                gpu.dispatch_count() - before,
+                dispatches,
+                "{name}: dispatches"
+            );
         }
     };
     // `x - x`, `x / x`, `x == x` and every other binary op on one value.
@@ -980,7 +992,7 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
     let tiles = CHAIN_NOW_ELEMENTS.div_ceil(RandomChain::LEN);
     let mut rng = StdRng::seed_from_u64(5);
     let mut cases = 0;
-    let before = (ctx.chain_runs(), ctx.repeat_runs());
+    let before = (ctx.chain_runs(), ctx.step_runs());
     while cases < 300 {
         let chain = RandomChain::new(&mut rng);
         let Some(want) = chain.reference() else {
@@ -993,11 +1005,11 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
         let off = chain.run(&gpu, tiles);
         gpu.set(true);
         for run in 1..=2 {
-            let (fused, kernels, repeats) = (ctx.fused_runs(), ctx.chain_runs(), ctx.repeat_runs());
+            let (fused, kernels, steps) = (ctx.fused_runs(), ctx.chain_runs(), ctx.step_runs());
             let on = chain.run(&gpu, tiles);
             assert_eq!(
                 ctx.fused_runs() - fused,
-                (ctx.chain_runs() - kernels) + (ctx.repeat_runs() - repeats),
+                (ctx.chain_runs() - kernels) + (ctx.step_runs() - steps),
                 "random chain {cases}, run {run}: a dispatch without its kernel"
             );
             assert_eq!(off.len(), on.len());
@@ -1010,7 +1022,7 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
     }
     // Both kinds of chain were met.
     assert!(ctx.chain_runs() > before.0, "no chain kernel ran");
-    assert!(ctx.repeat_runs() > before.1, "no chain repeated a value");
+    assert!(ctx.step_runs() > before.1, "no chain ran step by step");
 }
 
 // ============================================================================

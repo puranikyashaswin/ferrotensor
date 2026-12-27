@@ -18,4 +18,4 @@ mod fusion_tests;
 
 pub use autograd::{is_grad_enabled, no_grad, NoGradGuard};
 pub use core::Tensor;
-pub(crate) use core::{lock_two, Storage};
+pub(crate) use core::{alloc, lock_two, Storage};

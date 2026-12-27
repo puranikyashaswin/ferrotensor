@@ -111,8 +111,9 @@ const WORKGROUP_1D: u32 = 256;
 /// Largest workgroup count allowed in one grid dimension.
 const MAX_GROUPS_PER_DIM: u32 = 65_535;
 
-/// Most chain shapes that get a kernel of their own; the `fused` kernel runs
-/// the chains of any further shape, so the cache cannot grow without bound.
+/// Most chain shapes that get a kernel of their own; the chains of any further
+/// shape run one dispatch per step, as with fusion off. Also the most first
+/// runs remembered at once, so neither grows without bound.
 const MAX_CHAINS: usize = 256;
 
 /// Chain shapes ([`chain::shape`]) met so far.
@@ -122,6 +123,17 @@ struct Chains {
     seen: HashSet<Vec<u32>>,
     /// Their kernels, `None` where one did not compile.
     compiled: HashMap<Vec<u32>, Option<Arc<Kernel>>>,
+}
+
+/// How a chain of two or more steps runs.
+pub(crate) enum ChainRun {
+    /// With the kernel of its shape.
+    Kernel(Arc<Kernel>),
+    /// With `fused`: the first run of its shape, over a small tensor.
+    Fused,
+    /// With one dispatch per step, as with fusion off: its shape gets no
+    /// kernel, and `fused` can take longer than the dispatches it saves.
+    Steps,
 }
 
 /// A compiled pipeline with the layout of its bind group.
@@ -264,36 +276,37 @@ impl ComputeEngine {
         })
     }
 
-    /// The kernel of the shape of `program`, a program of the `fused` kernel.
-    /// It is compiled when the shape runs a second time, or at once with
-    /// `compile_now`, so that a small chain that runs once costs no compile.
-    /// `None` means `fused` runs the chain: on a first run, when a value
-    /// repeats in it (see [`chain::repeats_a_value`]), when the kernel did not
-    /// compile, or when [`MAX_CHAINS`] shapes have one already.
+    /// How to run `program`, a program of the `fused` kernel.
+    ///
+    /// The kernel of its shape is compiled when the shape runs a second time,
+    /// or at once with `compile_now`, so that a small chain that runs once
+    /// costs no compile: `fused` runs that first run. A shape without a kernel
+    /// runs one dispatch per step: one in which a value repeats (see
+    /// [`chain::repeats_a_value`]), one whose kernel does not compile, and a
+    /// new one past [`MAX_CHAINS`] shapes.
     #[expect(
         clippy::expect_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
-    pub(crate) fn chain(&self, program: &[u32], compile_now: bool) -> Option<Arc<Kernel>> {
+    pub(crate) fn chain(&self, program: &[u32], compile_now: bool) -> ChainRun {
         let shape = chain::shape(program);
         let mut chains = self.chains.lock().expect("chain cache lock poisoned");
         if let Some(kernel) = chains.compiled.get(&shape) {
-            return kernel.clone();
+            return kernel.clone().map_or(ChainRun::Steps, ChainRun::Kernel);
         }
         if chains.compiled.len() >= MAX_CHAINS || chain::repeats_a_value(&shape) {
-            return None;
+            return ChainRun::Steps;
         }
         if !chains.seen.remove(&shape) && !compile_now {
-            // Forget old first runs rather than grow without bound.
             if chains.seen.len() >= MAX_CHAINS {
                 chains.seen.clear();
             }
             chains.seen.insert(shape);
-            return None;
+            return ChainRun::Fused;
         }
         let kernel = self.compile_chain(&shape).map(Arc::new);
         chains.compiled.insert(shape, kernel.clone());
-        kernel
+        kernel.map_or(ChainRun::Steps, ChainRun::Kernel)
     }
 
     /// Drop every chain kernel and first run seen, as on a new device.
@@ -354,7 +367,7 @@ impl ComputeEngine {
         let internal = pollster::block_on(internal.pop());
         if let Some(error) = validation.or(internal) {
             eprintln!(
-                "ferrotensor: a chain kernel did not compile, so `fused` runs its chain: {error}"
+                "ferrotensor: a chain kernel did not compile, so its chain runs one op at a time: {error}"
             );
             return None;
         }

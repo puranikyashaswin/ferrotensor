@@ -57,11 +57,11 @@ Ops are fused where dispatches are queued, not in the tensor graph.
 1. A step is `{ kind: unary | binary, op, a, b, inputs, output, n }`.
 2. `GpuContext` keeps an open fusion group: a program over the same element
    count `n`. A new step joins it when it has the same `n` and the group stays
-   within seven buffer slots and seven registers; otherwise the group is
-   closed into one dispatch of the `fused` kernel and a new group starts. Any
-   other dispatch, sync point, copy or host write closes the group first, so
-   the order against other kernels is unchanged. A group is also closed every
-   `MAX_PENDING_OPS` ops.
+   within seven buffer slots and seven registers; otherwise the group is closed
+   and a new group starts. Any other dispatch, sync point, copy or host write
+   closes the group first, so the order against other kernels is unchanged. A
+   group is also closed every `MAX_PENDING_OPS` ops. A closed group is one
+   dispatch, or one per step for a chain that gets no kernel (see below).
 3. The `fused` kernel interprets the program from a storage buffer: for each
    element it runs the instructions in order on registers. No shader is
    generated for it, so one pipeline serves every chain.
@@ -112,16 +112,19 @@ cases in use. The scalars stay in the program buffer: chains that differ only
 in their scalars share a kernel.
 
 A chain in which a step reads one value twice (`x - x`, `x / x`, or
-`x.relu() - x.relu()`, where two steps compute the same thing) never gets a
-kernel. Written out, such a step is `op(v, v)`, which a compiler with fast math
-may fold although `v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over
-infinities, where one dispatch per op gives NaN. `fused` picks its registers at
-run time, so nothing there can be folded.
+`x.relu() - x.relu()`, where two steps compute the same thing) gets no kernel.
+Written out, such a step is `op(v, v)`, which a compiler with fast math may
+fold although `v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over
+infinities, where one dispatch per op gives NaN.
 
 A compile costs more than a small chain saves once. So a chain over fewer than
 65,536 elements runs on `fused` the first time and is compiled when its shape
-comes back. A device keeps at most 256 chain kernels, and `fused` runs the
-shapes beyond that, or one whose kernel does not compile.
+comes back.
+
+A chain that cannot get a kernel runs one dispatch per op, as with fusion off,
+because `fused` can take longer than the dispatches it saves. That is a chain
+that reads one value twice, one whose kernel does not compile, and a new shape
+once the device keeps 256 kernels.
 
 ## Bit-exactness
 
@@ -173,12 +176,13 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   writes, reads and drops inside a chain; random chains; gradients against the
   unfused path and against finite differences; `no_grad`; several threads. The
   special values and the random chains also run large enough for chain
-  kernels, and chains that repeat a value are checked to get none.
+  kernels, and chains that repeat a value are checked to run one dispatch per
+  op.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
 - `ferrotensor/src/device.rs`: the switch and its warning, when a chain is
   compiled, one compile for 1,000 runs of it, a chain kernel that does not
-  compile, and a GPU with too few storage buffers.
+  compile, the cap on chain shapes, and a GPU with too few storage buffers.
 - `ferrotensor/src/backend/compute.rs`: every kernel entry point, and a chain
   kernel of every op, translates to SPIR-V, MSL and HLSL, and the guard of a
   chain kernel is checked in all three.

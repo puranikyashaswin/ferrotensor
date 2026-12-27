@@ -19,9 +19,10 @@ use wgpu::{
 };
 
 use crate::backend::{
-    ComputeEngine, Dispatch, Kernel, KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS, NO_STORE,
+    ChainRun, ComputeEngine, Dispatch, Kernel, KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS,
+    NO_STORE,
 };
-use crate::tensor::Storage;
+use crate::tensor::{alloc, Storage};
 
 /// Ops recorded before the pending commands are submitted anyway, so the GPU
 /// starts on long op sequences that never read back to the host.
@@ -229,6 +230,15 @@ fn group_buffer(storage: &Storage) -> &Buffer {
     match storage {
         Storage::Gpu(buffer) => buffer,
         Storage::Cpu(_) => unreachable!("fused step on a CPU tensor"),
+    }
+}
+
+/// The GPU buffer of the value in register `reg`, as [`GpuContext::stage_steps`]
+/// holds them.
+fn register_buffer(held: &[Option<Arc<Storage>>], reg: u32) -> &Buffer {
+    match &held[reg as usize] {
+        Some(storage) => group_buffer(storage),
+        None => unreachable!("fused step reads a free register"),
     }
 }
 
@@ -484,14 +494,14 @@ pub(crate) struct GpuContext {
     /// The last `fused` dispatch recorded.
     #[cfg(test)]
     last_fused: Mutex<Option<GroupSummary>>,
-    /// Fused dispatches recorded, those with a kernel of their chain's shape,
-    /// and those that get none because a value repeats in them.
+    /// Groups of two or more steps recorded, those that ran with a kernel of
+    /// their chain's shape, and those that ran one dispatch per step.
     #[cfg(test)]
     fused_runs: AtomicUsize,
     #[cfg(test)]
     chain_runs: AtomicUsize,
     #[cfg(test)]
-    repeat_runs: AtomicUsize,
+    step_runs: AtomicUsize,
 }
 
 /// Work recorded since the last submission.
@@ -547,7 +557,7 @@ impl GpuContext {
             #[cfg(test)]
             chain_runs: AtomicUsize::new(0),
             #[cfg(test)]
-            repeat_runs: AtomicUsize::new(0),
+            step_runs: AtomicUsize::new(0),
         }
     }
 
@@ -577,9 +587,10 @@ impl GpuContext {
         self.count_op(&mut pending);
     }
 
-    /// Record the open fusion group, if any, as one `fused` dispatch, or as
-    /// the `unary` or `binary` dispatch of its only op. A group whose results
-    /// no tensor holds records nothing.
+    /// Record the open fusion group, if any: as one dispatch of `fused` or of
+    /// the kernel of its chain's shape, or as one `unary` or `binary` dispatch
+    /// per step for a single op and for a chain that gets no kernel. A group
+    /// whose results no tensor holds records nothing.
     fn close_group(&self, pending: &mut Pending) {
         let Some(group) = pending.group.take() else {
             return;
@@ -589,28 +600,31 @@ impl GpuContext {
             return;
         };
         let workgroups = ComputeEngine::workgroups_1d(n);
-        let large = n >= CHAIN_NOW_ELEMENTS;
-        let n = n as u32;
         if let Some((step, [x, y])) = lone_step(&program) {
-            let (kind, op, a, b) = (step[0], step[1], step[5], step[6]);
-            let x = Arg::Buffer(group_buffer(&slots[x]));
-            let out = Arg::Buffer(group_buffer(&slots[step[7] as usize]));
-            if kind == 0 {
-                let params = Arg::Params([op, n, a, b]);
-                let kernel = self.engine.kernel(KernelId::Unary);
-                self.stage(pending, kernel, &[x, out, params], workgroups);
-            } else {
-                // One axis of `n` elements with stride 1 on both sides.
-                let y = Arg::Buffer(group_buffer(&slots[y]));
-                let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&[n, 1, 1])];
-                let kernel = self.engine.kernel(KernelId::Binary);
-                self.stage(pending, kernel, &args, workgroups);
-            }
+            let buffers = [x, y, step[7] as usize].map(|slot| group_buffer(&slots[slot]));
+            self.stage_step(pending, step, buffers, n, workgroups);
             return;
         }
         #[cfg(test)]
         if let Ok(mut last) = self.last_fused.lock() {
             *last = Some(GroupSummary::of(&program));
+        }
+        #[cfg(test)]
+        self.fused_runs.fetch_add(1, Ordering::Relaxed);
+        // A kernel of the chain's shape binds the same arguments as `fused`.
+        let chain = match self.engine.chain(&program, n >= CHAIN_NOW_ELEMENTS) {
+            ChainRun::Kernel(kernel) => Some(kernel),
+            ChainRun::Fused => None,
+            ChainRun::Steps => {
+                #[cfg(test)]
+                self.step_runs.fetch_add(1, Ordering::Relaxed);
+                self.stage_steps(pending, &slots, &program, n, workgroups);
+                return;
+            }
+        };
+        #[cfg(test)]
+        if chain.is_some() {
+            self.chain_runs.fetch_add(1, Ordering::Relaxed);
         }
         let dummies = self.fused_dummies.get_or_init(|| {
             std::array::from_fn(|_| {
@@ -628,43 +642,94 @@ impl GpuContext {
             } else if i == FUSED_SLOTS {
                 Arg::Meta(&program)
             } else {
-                Arg::Params([n, (program.len() / 8) as u32, 0, 0])
+                Arg::Params([n as u32, (program.len() / 8) as u32, 0, 0])
             }
         });
-        // A kernel of the chain's shape binds the same arguments as `fused`.
-        let chain = self.engine.chain(&program, large);
-        #[cfg(test)]
-        {
-            self.fused_runs.fetch_add(1, Ordering::Relaxed);
-            if chain.is_some() {
-                self.chain_runs.fetch_add(1, Ordering::Relaxed);
-            } else if crate::backend::repeats_a_value(&program) {
-                self.repeat_runs.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         let kernel = chain
             .as_deref()
             .unwrap_or_else(|| self.engine.kernel(KernelId::Fused));
         self.stage(pending, kernel, &args, workgroups);
     }
 
-    /// Fused dispatches recorded so far.
+    /// Record one instruction of a fused program as the dispatch of its own
+    /// op: `unary` or `binary` over `n` elements of `x` (and `y`) into `out`.
+    fn stage_step(
+        &self,
+        pending: &mut Pending,
+        step: &[u32; 8],
+        [x, y, out]: [&Buffer; 3],
+        n: usize,
+        workgroups: (u32, u32, u32),
+    ) {
+        let &[kind, op, _, _, _, a, b, _] = step;
+        let n = n as u32;
+        let (x, out) = (Arg::Buffer(x), Arg::Buffer(out));
+        if kind == 0 {
+            let params = Arg::Params([op, n, a, b]);
+            let kernel = self.engine.kernel(KernelId::Unary);
+            self.stage(pending, kernel, &[x, out, params], workgroups);
+        } else {
+            // One axis of `n` elements with stride 1 on both sides.
+            let y = Arg::Buffer(y);
+            let args = [x, y, out, Arg::Params([op, n, 1, 0]), Arg::Meta(&[n, 1, 1])];
+            let kernel = self.engine.kernel(KernelId::Binary);
+            self.stage(pending, kernel, &args, workgroups);
+        }
+    }
+
+    /// Record every step of `program` as its own dispatch, as with fusion off.
+    /// `slots` holds the inputs and the stored results. A result no tensor
+    /// holds goes to a buffer from the pool, which returns there once its
+    /// register is used again or the group is recorded; the queue runs the
+    /// dispatches in order, so a later user of that buffer comes after.
+    fn stage_steps(
+        &self,
+        pending: &mut Pending,
+        slots: &[Arc<Storage>],
+        program: &[u32],
+        n: usize,
+        workgroups: (u32, u32, u32),
+    ) {
+        // The storage of the value in each register.
+        let mut held: [Option<Arc<Storage>>; FUSED_REGS] = Default::default();
+        for step in program.as_chunks::<8>().0 {
+            let &[kind, _, x, y, dst, _, _, store] = step;
+            if kind == FUSED_LOAD {
+                held[dst as usize] = Some(Arc::clone(&slots[x as usize]));
+                continue;
+            }
+            let out = match store {
+                NO_STORE => Arc::new(Storage::Gpu(alloc(self, n))),
+                slot => Arc::clone(&slots[slot as usize]),
+            };
+            let x = register_buffer(&held, x);
+            // A unary op has one operand.
+            let y = if kind == 0 {
+                x
+            } else {
+                register_buffer(&held, y)
+            };
+            self.stage_step(pending, step, [x, y, group_buffer(&out)], n, workgroups);
+            held[dst as usize] = Some(out);
+        }
+    }
+
+    /// Groups of two or more steps recorded so far.
     #[cfg(test)]
     pub(crate) fn fused_runs(&self) -> usize {
         self.fused_runs.load(Ordering::Relaxed)
     }
 
-    /// Fused dispatches recorded so far with a chain's own kernel.
+    /// Groups recorded so far that ran with their chain's own kernel.
     #[cfg(test)]
     pub(crate) fn chain_runs(&self) -> usize {
         self.chain_runs.load(Ordering::Relaxed)
     }
 
-    /// Fused dispatches recorded so far that have no kernel of their own
-    /// because a value repeats in them.
+    /// Groups recorded so far that ran one dispatch per step.
     #[cfg(test)]
-    pub(crate) fn repeat_runs(&self) -> usize {
-        self.repeat_runs.load(Ordering::Relaxed)
+    pub(crate) fn step_runs(&self) -> usize {
+        self.step_runs.load(Ordering::Relaxed)
     }
 
     /// The last `fused` dispatch recorded since the previous call.
@@ -1306,10 +1371,11 @@ mod tests {
         assert_eq!(device.dispatch_count(), 1006);
     }
 
-    /// A chain whose kernel does not compile runs on `fused`, without a
-    /// second try, and chains of other shapes still get their kernels.
+    /// A chain whose kernel does not compile runs one dispatch per step,
+    /// without a second try, and chains of other shapes still get their
+    /// kernels.
     #[test]
-    fn a_chain_kernel_that_does_not_compile_leaves_its_chain_to_fused_on_gpu() {
+    fn a_chain_kernel_that_does_not_compile_runs_its_chain_step_by_step_on_gpu() {
         if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
             return;
         }
@@ -1336,10 +1402,66 @@ mod tests {
         ctx.engine.spoil_chains(false);
         assert_eq!(chain(), want);
         assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (0, 0));
+        // Three runs of three ops, each op in its own dispatch.
+        assert_eq!((ctx.step_runs(), device.dispatch_count()), (2, 9));
 
         let negated: Vec<f32> = values.iter().map(|v| 0.5 - v).collect();
         assert_eq!(x.neg().add_scalar(0.5).to_vec(), negated);
         assert_eq!((ctx.engine.compiled_chains(), ctx.chain_runs()), (1, 1));
+        assert_eq!((ctx.step_runs(), device.dispatch_count()), (2, 10));
+    }
+
+    /// A device keeps at most 256 chain kernels and runs a new shape past
+    /// that one dispatch per step, not on `fused`. Shapes that ran once and
+    /// never again do not keep a later shape from its kernel.
+    #[test]
+    fn chain_shapes_past_the_cap_run_step_by_step_on_gpu() {
+        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let gpu = crate::tensor::tests::shared_gpu();
+        let device = another_device(&gpu, |_| {});
+        let ctx = device.gpu_ctx().expect("GPU device");
+        ctx.set_fusion(true);
+        if !ctx.fusion() {
+            return;
+        }
+
+        let x = crate::Tensor::from_data(&[1.5; 4], &[4], &device);
+        let n = CHAIN_NOW_ELEMENTS;
+        let large = crate::Tensor::from_data(&vec![1.5; n], &[n], &device);
+        // Two unary ops, a different pair for every `shape` below 258.
+        let run = |x: &crate::Tensor, shape: u32| {
+            x.unary_raw(shape % 16, 0.5, 0.25)
+                .unary_raw(shape / 16, 0.5, 0.25)
+                .to_vec()
+        };
+        let counts = || {
+            (
+                ctx.engine.compiled_chains(),
+                ctx.chain_runs(),
+                ctx.step_runs(),
+                device.dispatch_count(),
+            )
+        };
+        // 256 shapes that run once, on `fused`, and one more that runs twice.
+        for shape in 0..=256 {
+            run(&x, shape);
+        }
+        run(&x, 256);
+        assert_eq!(counts(), (1, 1, 0, 258));
+        // Each of these runs twice in a row and gets its kernel.
+        for shape in 0..255 {
+            run(&x, shape);
+            run(&x, shape);
+        }
+        assert_eq!(counts(), (256, 256, 0, 768));
+        // All 256 kernels are taken: a new shape runs step by step, small or
+        // large, and a compiled one keeps its kernel.
+        run(&x, 255);
+        run(&large, 257);
+        run(&large, 0);
+        assert_eq!(counts(), (256, 257, 2, 773));
     }
 
     /// A group of one op has nothing to merge: it runs through `unary` or
