@@ -15,9 +15,12 @@
 
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "common/shader_f16.rs"]
+mod shader_f16;
 
 use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, MASKED_CE_SKIP};
 use half::f16;
+use shader_f16::has_f16;
 
 /// Elements of an element-wise case: several workgroups of 64 and a tail, and
 /// an odd count.
@@ -1231,18 +1234,6 @@ fn engines() -> Vec<(WgpuContext, ComputeEngine)> {
             (ctx, engine)
         })
         .collect()
-}
-
-/// Whether the GPU has 16-bit shader floats. Where it has, the engine's device
-/// must too, so that no 16-bit test is skipped on it by mistake.
-fn has_f16(ctx: &WgpuContext) -> bool {
-    let adapter = ctx.adapter.features().contains(wgpu::Features::SHADER_F16);
-    let device = ctx.device.features().contains(wgpu::Features::SHADER_F16);
-    assert_eq!(adapter, device, "the device was not asked for SHADER_F16");
-    if !device {
-        eprintln!("skipped: {} has no SHADER_F16", ctx.adapter.get_info().name);
-    }
-    device
 }
 
 #[test]

@@ -74,6 +74,8 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FERROTENSOR_RUN_GPU_TESTS: "1"
+      # Lavapipe has SHADER_F16: a 16-bit test that would be skipped here fails.
+      FERROTENSOR_REQUIRE_SHADER_F16: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       # Lavapipe comes from apt, and the runner has no route to the Ubuntu
@@ -336,6 +338,9 @@ jobs:
       # sweeps runs one test with the zeroing on, as users get it. The value
       # keeps `noloop`, the user default, so only the zeroing differs.
       FERROTENSOR_SHADER_CHECKS: ${{ matrix.backend == 'dx12' && 'noloop,nozeroinit' || '' }}
+      # The Metal runner's GPU has SHADER_F16, and so has WARP with DXC: a
+      # 16-bit test that would be skipped here fails.
+      FERROTENSOR_REQUIRE_SHADER_F16: "1"
     defaults:
       run:
         shell: bash
@@ -385,7 +390,8 @@ jobs:
       # steps, which check forward values and gradients against the CPU, the
       # job took 36 minutes. The PyTorch gradient parity binary alone took 7
       # more. The GPU counter and kernel timing tests are small and run here
-      # too, and so do the tests of the Qwen4 kernels (3 min).
+      # too, and so do the tests of the Qwen4 kernels (3 min) and of the
+      # 16-bit activation kernels (act_f16, matmul_f16, refuse_f16).
       - name: GPU kernels (DX12 pull-request subset)
         if: ${{ !cancelled() && env.FULL_SUITE != 'true' }}
         run: |
@@ -393,6 +399,7 @@ jobs:
           cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters \
             --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
             --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
+            --test act_f16 --test matmul_f16 --test refuse_f16 \
             --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one

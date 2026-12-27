@@ -16,12 +16,15 @@
 
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "common/shader_f16.rs"]
+mod shader_f16;
 
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, DType, Epilogue, LoraGrad, LoraProj, MatmulPath, RopeFreqs,
     UnifiedTensor, WgpuContext,
 };
 use half::f16;
+use shader_f16::has_f16;
 
 /// The unit roundoff of f32.
 const U32: f64 = 1.0 / (1u64 << 24) as f64;
@@ -213,15 +216,6 @@ fn engines() -> Vec<(WgpuContext, ComputeEngine)> {
             (ctx, engine)
         })
         .collect()
-}
-
-/// Whether the GPU has 16-bit shader floats; says so where it has none.
-fn has_f16(ctx: &WgpuContext) -> bool {
-    let has = ctx.device.features().contains(wgpu::Features::SHADER_F16);
-    if !has {
-        eprintln!("skipped: {} has no SHADER_F16", ctx.adapter.get_info().name);
-    }
-    has
 }
 
 /// Runs `out = alpha * op(a) @ op(b) + beta * out` for one case and returns
