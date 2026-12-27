@@ -411,14 +411,23 @@ fn a_chunked_dpo_step_has_the_gradient_of_the_whole_logits() {
         .flat_map(|p| [&p.chosen, &p.rejected])
         .collect();
     let beta = 0.5f32;
+    // The cooperative-matrix kernels round their inputs to f16, and one pass
+    // over every side does not round the same numbers as a pass per side. So
+    // the cases held to 1e-5 run on the f32 kernels, and the last case runs on
+    // the device's own routing, held to 1e-2.
+    let device_coop = gpu.engine.coop_matmul_active();
     let cases = [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, false, device_coop),
     ];
-    for (f16, head_adapter, conv) in cases {
-        let what = format!("f16: {f16}, adapter on lm_head: {head_adapter}, conv: {conv}");
+    for (f16, head_adapter, conv, coop) in cases {
+        gpu.engine.set_coop_routed(coop);
+        let tolerance = if coop { 1e-2 } else { 1e-5 };
+        let what =
+            format!("f16: {f16}, adapter on lm_head: {head_adapter}, conv: {conv}, coop: {coop}");
         let mut model = if head_adapter {
             let mut lora = lora_config();
             lora.target_modules.push("lm_head".into());
@@ -479,7 +488,10 @@ fn a_chunked_dpo_step_has_the_gradient_of_the_whole_logits() {
             assert!(!got.optimizer_step, "{what}");
             assert_eq!(got.tokens, want.tokens, "{what}");
             let (got, want) = (f64::from(got.loss), want.loss.loss);
-            assert!((got - want).abs() <= 1e-5 * want, "{what}: {got} vs {want}");
+            assert!(
+                (got - want).abs() <= f64::from(tolerance) * want,
+                "{what}: {got} vs {want}"
+            );
         }
         for ((name, got), want) in names.iter().zip(&got).zip(&want) {
             let largest = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
@@ -489,7 +501,7 @@ fn a_chunked_dpo_step_has_the_gradient_of_the_whole_logits() {
                 .fold(0.0f32, |m, (g, w)| m.max((2.0 * g - w).abs()));
             assert!(largest > 0.0, "{what}: {name} gradient is all zero");
             assert!(
-                worst <= 1e-5 * largest,
+                worst <= tolerance * largest,
                 "{what}: {name} differs by {worst}, its largest entry is {largest}"
             );
         }

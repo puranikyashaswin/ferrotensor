@@ -335,10 +335,18 @@ fn assert_within_1e_6(got: &Outcome, want: &Outcome, what: &str) {
 /// Chunks of 1 row, of 7 and of all 39, with no row supervised, some of them
 /// and every one, for heads that train and frozen ones, f32 and f16, tied and
 /// not.
+///
+/// The cooperative-matrix kernels round their inputs to f16. A product takes
+/// them from 2 rows up and a weight gradient from 16, so chunks of 1 and 7
+/// take f32 kernels in places where the whole head takes cooperative ones:
+/// those sizes are compared with the cooperative kernels off. Chunks of 20
+/// and 19 rows take the same kernels as the whole head and are compared on
+/// the device's own.
 #[test]
 #[ignore = "needs a GPU"]
 fn chunks_of_1_7_and_all_rows_equal_the_whole_head_to_1e_6() {
     let gpu = gpu();
+    let device_coop = gpu.engine.coop_matmul_active();
     let kinds = [
         Head::Everything,
         Head::FrozenWeight,
@@ -351,12 +359,15 @@ fn chunks_of_1_7_and_all_rows_equal_the_whole_head_to_1e_6() {
     ];
     for kind in kinds {
         for mask in [mixed_mask(), one_empty_sequence_mask(), vec![1; ROWS]] {
-            let whole = run(&gpu, kind, &mask, None);
             let supervised = mask.iter().filter(|&&m| m != 0).count();
-            for rows in [1, 7, ROWS] {
-                let chunked = run(&gpu, kind, &mask, Some(rows));
-                let what = format!("{kind:?}, {supervised} rows supervised, chunks of {rows}");
-                assert_within_1e_6(&chunked, &whole, &what);
+            for (coop, sizes) in [(false, &[1, 7, ROWS][..]), (device_coop, &[20][..])] {
+                gpu.engine.set_coop_routed(coop);
+                let whole = run(&gpu, kind, &mask, None);
+                for &rows in sizes {
+                    let chunked = run(&gpu, kind, &mask, Some(rows));
+                    let what = format!("{kind:?}, {supervised} rows supervised, chunks of {rows}");
+                    assert_within_1e_6(&chunked, &whole, &what);
+                }
             }
         }
         // No row supervised: neither path has a loss, and nothing gets a
