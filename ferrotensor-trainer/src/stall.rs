@@ -82,6 +82,13 @@ impl StallGuard {
         Ok(())
     }
 
+    /// Whether a streak has begun and one more skipped step or non-finite
+    /// loss would stop the run.
+    pub(crate) fn stops_on_next_failure(&self) -> bool {
+        let streak = self.skipped_in_a_row.max(self.bad_loss_in_a_row);
+        self.limit > 0 && streak > 0 && streak + 1 >= self.limit
+    }
+
     /// Windows whose optimizer step was skipped.
     pub fn skipped(&self) -> u64 {
         self.skipped
@@ -121,6 +128,19 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("Lower the learning rate"), "{error}");
+    }
+
+    #[test]
+    fn only_the_last_window_before_the_stop_is_announced() {
+        let mut guard = StallGuard::new(3);
+        assert!(!guard.stops_on_next_failure());
+        assert!(guard.record(true, false).is_ok());
+        assert!(!guard.stops_on_next_failure());
+        assert!(guard.record(false, true).is_ok());
+        assert!(!guard.stops_on_next_failure(), "the skip streak was reset");
+        assert!(guard.record(false, true).is_ok());
+        assert!(guard.stops_on_next_failure());
+        assert!(!StallGuard::new(0).stops_on_next_failure());
     }
 
     #[test]

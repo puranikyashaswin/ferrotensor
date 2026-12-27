@@ -306,6 +306,22 @@ pub fn gpu() -> Gpu {
     Gpu { ctx, engine }
 }
 
+/// Whether the device stores f16, for a test of f16 activations. As in
+/// ferrotensor-backend's `tests/common/shader_f16.rs`, a runner that has the
+/// feature sets `FERROTENSOR_REQUIRE_SHADER_F16=1`, so that losing it there
+/// fails the run instead of skipping.
+pub fn has_f16(gpu: &Gpu) -> bool {
+    if gpu.engine.has_act16() {
+        return true;
+    }
+    assert!(
+        std::env::var("FERROTENSOR_REQUIRE_SHADER_F16").as_deref() != Ok("1"),
+        "FERROTENSOR_REQUIRE_SHADER_F16=1 and the device has no SHADER_F16"
+    );
+    eprintln!("skipped: the device has no SHADER_F16");
+    false
+}
+
 pub fn lora_config() -> LoRaConfig {
     LoRaConfig {
         rank: 4,

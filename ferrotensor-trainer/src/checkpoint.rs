@@ -1200,6 +1200,7 @@ mod tests {
                 found_overflow: false,
                 enabled: true,
                 skipped_steps: 2,
+                forward_overflow_steps: 1,
             }),
             keep_best: Some(KeepBestState {
                 best_step: Some(20),
@@ -1221,7 +1222,9 @@ mod tests {
             OptimizerCheckpoint::AdamW(state) => assert_eq!(state.t, 42.0),
             OptimizerCheckpoint::Muon(_) => panic!("an AdamW state came back as Muon's"),
         }
-        assert_eq!(loaded.grad_scaler_state.as_ref().unwrap().scale, 1024.0);
+        let scaler = loaded.grad_scaler_state.as_ref().unwrap();
+        assert_eq!(scaler.scale, 1024.0);
+        assert_eq!(scaler.forward_overflow_steps, 1);
         assert_eq!(
             loaded.keep_best,
             Some(KeepBestState {

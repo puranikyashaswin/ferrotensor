@@ -37,6 +37,7 @@ pub mod memory;
 pub mod merge;
 pub mod peft;
 pub mod pissa;
+mod precision;
 pub mod pretrain;
 pub mod scaler;
 pub mod stall;
@@ -48,6 +49,7 @@ pub use data::{
 };
 pub use demo::{print_banner, run_demo, DemoConfig};
 pub use dpo::{DpoMeans, DpoStats};
+pub use precision::PrecisionReport;
 pub use scaler::{GradScaler, GradScalerStats};
 pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
@@ -152,6 +154,11 @@ pub struct Trainer {
     pub stall_guard: StallGuard,
     /// Optimizer steps skipped in a row for a non-finite gradient norm.
     skipped_in_a_row: u32,
+    /// Whether a loss of the current window was not finite.
+    window_loss_not_finite: bool,
+    /// Where the passes of a run about to stall first stored a value that was
+    /// not finite (see [`Trainer::with_activation_dtype`]).
+    overflow_fault: Option<String>,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -246,6 +253,8 @@ impl Trainer {
             optimizer_step_count: 0,
             stall_guard: StallGuard::default(),
             skipped_in_a_row: 0,
+            window_loss_not_finite: false,
+            overflow_fault: None,
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -413,6 +422,36 @@ impl Trainer {
         train_params: &[Tensor],
     ) -> Result<(), TrainError> {
         refuse_q8_trainable(train_params)?;
+        let (inputs, targets, mask) = self.padded_sequence(input_ids, target_ids, loss_mask);
+
+        let dropout_seed = Some(self.attention_dropout_seed());
+        let head = self.supervised_head_rows(&targets, &mask, 1);
+        self.watched(|trainer| {
+            let out = {
+                let _tag = trainer.ctx.memory().scope(MemoryCategory::Activations);
+                trainer.forward_to_head(
+                    Tokens::One(&inputs),
+                    dropout_seed,
+                    head.as_ref(),
+                    inputs.len(),
+                )?
+            };
+            let labels = match &head {
+                Some(head) => Labels::Gathered(head),
+                None => Labels::Full(targets.as_slice(), mask.as_slice()),
+            };
+            trainer.loss_and_step(&out, labels, 1, true, train_params)
+        })
+    }
+
+    /// One sequence padded to its micro-batch length: its inputs, targets and
+    /// loss mask (all ones without `loss_mask`, zero on the padding).
+    fn padded_sequence(
+        &self,
+        input_ids: &[u32],
+        target_ids: &[u32],
+        loss_mask: Option<&[u8]>,
+    ) -> (Vec<u32>, Vec<u32>, Vec<u8>) {
         let len = input_ids.len().min(target_ids.len());
         let padded_len = padded_length(len, 1, self.length_bucket);
         let mut inputs = input_ids[..len].to_vec();
@@ -427,23 +466,7 @@ impl Trainer {
         inputs.resize(padded_len, pad);
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
-
-        let dropout_seed = Some(self.attention_dropout_seed());
-        let head = self.supervised_head_rows(&targets, &mask, 1);
-        let out = {
-            let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
-            self.forward_to_head(
-                Tokens::One(&inputs),
-                dropout_seed,
-                head.as_ref(),
-                padded_len,
-            )?
-        };
-        let labels = match &head {
-            Some(head) => Labels::Gathered(head),
-            None => Labels::Full(targets.as_slice(), mask.as_slice()),
-        };
-        self.loss_and_step(&out, labels, 1, true, train_params)
+        (inputs, targets, mask)
     }
 
     /// The supervised positions of `sequences` equally long padded
@@ -563,40 +586,8 @@ impl Trainer {
             memory::tag_loss(logits);
         }
         let tag = self.ctx.memory().scope(MemoryCategory::Loss);
-        // Seed backward with d(total)/d(loss): the accumulation average
-        // times the loss scale. The kernel applies it to the gradient, so
-        // backward never reads it back.
-        let mut seed = 1.0 / self.grad_accum_steps as f32;
-        if let Some(scaler) = self.scaler.as_ref() {
-            seed *= scaler.scale_factor();
-        }
-        let ce = match (out, labels) {
-            (HeadOut::Logits(logits), Labels::Full(targets, masks)) => {
-                masked_ce_on_gpu(logits, targets, masks, sequences, seed, &self.engine)
-            }
-            (HeadOut::Logits(logits), Labels::Gathered(head)) => {
-                head.cross_entropy(logits, seed, &self.engine)
-            }
-            // The head's own gradients are added here, chunk by chunk; the
-            // loss node below carries the hidden states' gradient.
-            (HeadOut::Hidden { hidden, chunk_rows }, labels) => {
-                let head = &self.model.lm_head;
-                let vocab = head.out_features();
-                let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
-                let rows = hidden.data.shape.iter().product::<usize>() / width;
-                let spec = head_spec(rows, vocab, labels, sequences, seed)?;
-                match spec {
-                    Some(spec) => Some(run_chunked_head(
-                        head,
-                        hidden,
-                        spec,
-                        *chunk_rows,
-                        &self.engine,
-                    )?),
-                    None => None,
-                }
-            }
-        };
+        let seed = self.backward_seed();
+        let ce = self.cross_entropy_of(out, labels, sequences, seed)?;
         if let Some(ce) = ce {
             let index = self.pending_rows.len();
             for (range, &tokens) in ce.ranges.iter().zip(&ce.tokens) {
@@ -609,11 +600,7 @@ impl Trainer {
                 });
             }
             self.pending_rows.push(ce.row_loss);
-            // Nothing reads the loss tensor's value: only the gradient
-            // flows back from it.
-            let value = UnifiedTensor::new(&self.ctx, &[0.0], &[1]);
-            let loss = ce_loss_tensor(out.input(), ce.grad, value, Some(seed));
-            *loss.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &[seed], &[1]));
+            let loss = self.seeded_loss(out, ce.grad, seed);
             // Without a readback the host can run several micro-batches
             // ahead of a busy GPU, and the pool can trim none of their idle
             // buffers until the GPU catches up. Waiting here for the
@@ -654,6 +641,65 @@ impl Trainer {
         Ok(())
     }
 
+    /// The gradient seed of a micro-batch's loss, d(total)/d(loss): the
+    /// accumulation average times the loss scale.
+    fn backward_seed(&self) -> f32 {
+        let mean = 1.0 / self.grad_accum_steps as f32;
+        self.scaler
+            .as_ref()
+            .map_or(mean, |scaler| mean * scaler.scale_factor())
+    }
+
+    /// The cross-entropy of `out` against `labels`, its gradient weighted by
+    /// `seed`: the kernel applies the seed, so backward never reads it back.
+    /// `None` when no position is supervised.
+    fn cross_entropy_of(
+        &self,
+        out: &HeadOut,
+        labels: Labels<'_>,
+        sequences: usize,
+        seed: f32,
+    ) -> Result<Option<GpuCrossEntropy>, TrainError> {
+        Ok(match (out, labels) {
+            (HeadOut::Logits(logits), Labels::Full(targets, masks)) => {
+                masked_ce_on_gpu(logits, targets, masks, sequences, seed, &self.engine)
+            }
+            (HeadOut::Logits(logits), Labels::Gathered(head)) => {
+                head.cross_entropy(logits, seed, &self.engine)
+            }
+            // The head's own gradients are added here, chunk by chunk; the
+            // loss node of `seeded_loss` carries the hidden states'
+            // gradient.
+            (HeadOut::Hidden { hidden, chunk_rows }, labels) => {
+                let head = &self.model.lm_head;
+                let vocab = head.out_features();
+                let width = hidden.data.shape.last().copied().unwrap_or(1).max(1);
+                let rows = hidden.data.shape.iter().product::<usize>() / width;
+                match head_spec(rows, vocab, labels, sequences, seed)? {
+                    Some(spec) => Some(run_chunked_head(
+                        head,
+                        hidden,
+                        spec,
+                        *chunk_rows,
+                        &self.engine,
+                    )?),
+                    None => None,
+                }
+            }
+        })
+    }
+
+    /// The loss tensor of `out` with the cross-entropy gradient `grad`, seeded
+    /// for backward.
+    fn seeded_loss(&self, out: &HeadOut, grad: UnifiedTensor, seed: f32) -> Tensor {
+        // Nothing reads the loss tensor's value: only the gradient flows
+        // back from it.
+        let value = UnifiedTensor::new(&self.ctx, &[0.0], &[1]);
+        let loss = ce_loss_tensor(out.input(), grad, value, Some(seed));
+        *loss.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &[seed], &[1]));
+        loss
+    }
+
     /// Reads every per-row loss buffer of the window in one readback and
     /// fills in the deferred sequences' mean losses, summed in f64 as
     /// [`masked_cross_entropy`] does.
@@ -672,6 +718,7 @@ impl Trainer {
             if let Some((index, rows)) = d.rows.take() {
                 let sum: f64 = losses[index][rows].iter().map(|&l| l as f64).sum();
                 d.stats.loss = (sum / d.stats.tokens.max(1) as f64) as f32;
+                self.window_loss_not_finite |= d.stats.tokens > 0 && !d.stats.loss.is_finite();
             }
         }
         self.pending_rows.clear();
@@ -749,6 +796,7 @@ impl Trainer {
         train_params: &[Tensor],
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
+        let forward_overflow = std::mem::take(&mut self.window_loss_not_finite);
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
             .filter_map(|p| p.grad.borrow().clone())
@@ -785,7 +833,19 @@ impl Trainer {
         // A window with no supervised tokens has no loss to judge.
         let loss_not_finite = stats.tokens > 0 && !stats.loss.is_finite();
         let Some(unscale) = unscale else {
-            log::warn!("gradient norm is {scaled_norm}; skipping optimizer step");
+            // A loss that is not finite means a forward value overflowed,
+            // which a smaller loss scale cannot cure: counted apart.
+            if forward_overflow {
+                if let Some(scaler) = self.scaler.as_mut() {
+                    scaler.note_forward_overflow();
+                }
+                log::warn!(
+                    "the loss is not finite (a forward value overflowed) and the gradient norm \
+                     is {scaled_norm}; skipping optimizer step"
+                );
+            } else {
+                log::warn!("gradient norm is {scaled_norm}; skipping optimizer step");
+            }
             // The coop fallback (three skips) acts first; the stall guard
             // stops the run only if f32 kernels skip as well.
             self.note_skipped_step();
@@ -931,20 +991,22 @@ impl Trainer {
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());
-        let out = {
-            let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
-            self.forward_to_head(
-                Tokens::Batch(&rows, &lens),
-                dropout_seed,
-                head.as_ref(),
-                padded_len * chunk.len(),
-            )?
-        };
-        let labels = match &head {
-            Some(head) => Labels::Gathered(head),
-            None => Labels::Full(targets.as_slice(), masks.as_slice()),
-        };
-        self.loss_and_step(&out, labels, chunk.len(), false, train_params)
+        self.watched(|trainer| {
+            let out = {
+                let _tag = trainer.ctx.memory().scope(MemoryCategory::Activations);
+                trainer.forward_to_head(
+                    Tokens::Batch(&rows, &lens),
+                    dropout_seed,
+                    head.as_ref(),
+                    padded_len * chunk.len(),
+                )?
+            };
+            let labels = match &head {
+                Some(head) => Labels::Gathered(head),
+                None => Labels::Full(targets.as_slice(), masks.as_slice()),
+            };
+            trainer.loss_and_step(&out, labels, chunk.len(), false, train_params)
+        })
     }
 }
 
@@ -1056,7 +1118,8 @@ impl AutogradNode for MaskedCrossEntropyNode {
         {
             return vec![self.grad_input.clone()];
         }
-        let scaled = UnifiedTensor::empty(ctx, &self.grad_input.shape);
+        let shape = &self.grad_input.shape;
+        let scaled = UnifiedTensor::empty_with_dtype(ctx, shape, self.grad_input.dtype);
         scaled.set_memory_category(MemoryCategory::Loss);
         engine.copy_tensor(ctx, &self.grad_input, &scaled, 0);
         engine.gradient_scale(ctx, &scaled, upstream);
@@ -1283,7 +1346,8 @@ fn ce_kernel(
     let ctx = &logits.ctx;
     let target_buf = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(targets), &[rows]);
     let weight_buf = UnifiedTensor::new(ctx, weights, &[rows]);
-    let grad = UnifiedTensor::empty(ctx, &logits.data.shape);
+    // The kernel writes the gradient in the dtype of the logits.
+    let grad = UnifiedTensor::empty_with_dtype(ctx, &logits.data.shape, logits.data.dtype);
     let row_loss = UnifiedTensor::empty(ctx, &[rows]);
     engine.masked_cross_entropy_weighted(
         ctx,

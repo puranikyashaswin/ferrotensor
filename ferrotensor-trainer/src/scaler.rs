@@ -50,6 +50,9 @@ pub struct GradScaler {
     enabled: bool,
     /// Optimizer steps skipped because the gradients overflowed.
     skipped_steps: u64,
+    /// Of the skipped steps, those whose loss was not finite either: a
+    /// forward value overflowed, which a smaller scale cannot cure.
+    forward_overflow_steps: u64,
 }
 
 /// Serialized [`GradScaler`] state.
@@ -73,6 +76,10 @@ pub struct GradScalerCheckpoint {
     /// was recorded.
     #[serde(default)]
     pub skipped_steps: u64,
+    /// Of those, steps skipped for a forward overflow; 0 in checkpoints
+    /// written before it was recorded.
+    #[serde(default)]
+    pub forward_overflow_steps: u64,
 }
 
 impl GradScaler {
@@ -89,6 +96,7 @@ impl GradScaler {
             found_overflow: false,
             enabled: true,
             skipped_steps: 0,
+            forward_overflow_steps: 0,
         }
     }
 
@@ -108,6 +116,7 @@ impl GradScaler {
             found_overflow: false,
             enabled: true,
             skipped_steps: 0,
+            forward_overflow_steps: 0,
         }
     }
 
@@ -196,6 +205,19 @@ impl GradScaler {
         self.skipped_steps
     }
 
+    /// Count the last skipped step as a forward overflow: its loss was not
+    /// finite, so a value of the forward pass overflowed, which a smaller
+    /// scale cannot cure.
+    pub fn note_forward_overflow(&mut self) {
+        self.forward_overflow_steps += 1;
+    }
+
+    /// Of [`skipped_steps`](Self::skipped_steps), those skipped for a forward
+    /// overflow; the others overflowed in the gradients alone.
+    pub fn forward_overflow_steps(&self) -> u64 {
+        self.forward_overflow_steps
+    }
+
     /// Update the scale factor based on whether overflow occurred.
     ///
     /// Call this at the end of each training step.
@@ -268,6 +290,7 @@ impl GradScaler {
             found_overflow: self.found_overflow,
             enabled: self.enabled,
             skipped_steps: self.skipped_steps,
+            forward_overflow_steps: self.forward_overflow_steps,
         }
     }
 
@@ -281,6 +304,7 @@ impl GradScaler {
         self.found_overflow = checkpoint.found_overflow;
         self.enabled = checkpoint.enabled;
         self.skipped_steps = checkpoint.skipped_steps;
+        self.forward_overflow_steps = checkpoint.forward_overflow_steps;
     }
 }
 

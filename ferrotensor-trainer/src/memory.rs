@@ -286,6 +286,15 @@ impl MemoryReport {
                     oc.allocated_bytes - oc.f16_bytes - oc.q4_bytes - oc.q8_bytes,
                     None,
                 );
+            } else if pc.f16_bytes > 0 || oc.f16_bytes > 0 {
+                // f16 activations and their gradients, or f16 weight copies.
+                row("  of which f16", pc.f16_bytes, oc.f16_bytes, None);
+                row(
+                    "  of which f32",
+                    pc.allocated_bytes - pc.f16_bytes,
+                    oc.allocated_bytes - oc.f16_bytes,
+                    None,
+                );
             }
         }
         row(

@@ -15,8 +15,9 @@
 //! `python scripts/gen_gradient_fixtures.py --amp` (it needs a GPU) writes the
 //! same batches as PyTorch AMP computes them in float16, to
 //! `expected_amp.safetensors` and `cases_amp.json` in that folder, which
-//! `amp_gradient_fixtures.rs` in ferrotensor-graph checks. No test here
-//! compares Ferrotensor with them yet.
+//! `amp_gradient_fixtures.rs` in ferrotensor-graph checks. The `f16_*` tests
+//! here run those batches with f16 activations and compare with them; they
+//! are skipped without `SHADER_F16`.
 //!
 //! These need a GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -26,8 +27,11 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use common::{gpu, has_f16, Gpu};
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{DType, UnifiedTensor};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::Linear;
@@ -37,22 +41,23 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-/// An element passes when `|actual - expected| <= ATOL + RTOL * |expected|`
-/// (the `torch.allclose` rule).
+/// An element passes in float32 when `|actual - expected| <= F32_TOL`.
 ///
 /// Both sides compute in f32 from the same weights. Recomputing the PyTorch
 /// side in f64 moves its gradients by at most 7e-7 and its loss by 2e-7, so
 /// that is the size of f32 rounding here; the GPU adds different summation
 /// orders (blocked matmuls, online softmax in the attention kernels) and its
-/// own `exp`, which are of the same order. The gradients are of order 0.1
-/// to 1, so 1e-4 absolute plus 1e-3 relative leaves about two orders of
-/// magnitude of headroom, while a real backward mistake (a missing LoRA
-/// scale, a transposed product, a dropped residual or norm term, the wrong
-/// loss normalisation) changes gradients by 1e-2 or more.
-const ATOL: f32 = 1e-4;
-const RTOL: f32 = 1e-3;
+/// own `exp`. On llvmpipe the largest difference is 2.2e-6 (a logit of size
+/// 2.8; 1.7e-6 for a gradient), and the bound leaves room for other drivers,
+/// while a real backward mistake (a missing LoRA scale, a transposed
+/// product, a dropped residual or norm term, the wrong loss normalisation)
+/// changes gradients by 1e-2 or more.
+const F32_TOL: f32 = 1e-5;
+
+/// The same bound with f16 activations, against PyTorch AMP in float16, whose
+/// own gradients differ from its float32 ones by up to 4.5e-3.
+const F16_TOL: f32 = 1e-2;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -77,6 +82,9 @@ struct Case {
     masks: Vec<Vec<u8>>,
     trainable_base: bool,
     loss: f32,
+    /// The loss scale PyTorch AMP took its gradients at.
+    #[serde(default)]
+    loss_scale: Option<f32>,
 }
 
 /// `(shape, values)` by name.
@@ -109,13 +117,18 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn load() -> Self {
+    /// The float32 references, or for f16 activations PyTorch AMP's.
+    fn load(activations: DType) -> Self {
         let dir = fixture_dir();
-        let meta = std::fs::read_to_string(dir.join("cases.json")).expect("read cases.json");
+        let (cases, expected) = match activations {
+            DType::FP16 => ("cases_amp.json", "expected_amp.safetensors"),
+            _ => ("cases.json", "expected.safetensors"),
+        };
+        let meta = std::fs::read_to_string(dir.join(cases)).expect("read the cases");
         Self {
-            meta: serde_json::from_str(&meta).expect("parse cases.json"),
+            meta: serde_json::from_str(&meta).expect("parse the cases"),
             adapters: read_tensors(&dir.join("adapters.safetensors")),
-            expected: read_tensors(&dir.join("expected.safetensors")),
+            expected: read_tensors(&dir.join(expected)),
         }
     }
 
@@ -130,19 +143,9 @@ impl Fixture {
 // Model
 // ---------------------------------------------------------------------------
 
-struct Gpu {
-    ctx: Arc<WgpuContext>,
-    engine: Arc<ComputeEngine>,
-}
-
-fn gpu() -> Gpu {
-    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
-    let engine = Arc::new(ComputeEngine::new(&ctx));
-    Gpu { ctx, engine }
-}
-
+/// The values in f32, whatever dtype they are stored in.
 fn host(gpu: &Gpu, t: &UnifiedTensor) -> Vec<f32> {
-    pollster::block_on(t.to_vec(&gpu.ctx)).expect("GPU readback")
+    pollster::block_on(t.to_vec_widened(&gpu.ctx)).expect("GPU readback")
 }
 
 /// The fixture checkpoint with an adapter on every linear layer and the LM
@@ -278,7 +281,7 @@ struct Diff {
     name: String,
     max_abs: f32,
     max_rel: f32,
-    /// Largest `|a - e| / (ATOL + RTOL * |e|)`; the check passes at <= 1.
+    /// Largest `|a - e|` over the tolerance; the check passes at <= 1.
     worst: f32,
     expected_max: f32,
 }
@@ -290,7 +293,7 @@ impl Diff {
     }
 }
 
-fn diff(name: &str, actual: &[f32], expected: &[f32]) -> Diff {
+fn diff(name: &str, actual: &[f32], expected: &[f32], tol: f32) -> Diff {
     assert_eq!(actual.len(), expected.len(), "{name}: length mismatch");
     let mut d = Diff {
         name: name.to_string(),
@@ -309,7 +312,7 @@ fn diff(name: &str, actual: &[f32], expected: &[f32]) -> Diff {
         if e.abs() > 1e-3 {
             d.max_rel = d.max_rel.max(err / e.abs());
         }
-        d.worst = d.worst.max(err / (ATOL + RTOL * e.abs()));
+        d.worst = d.worst.max(err / tol);
         d.expected_max = d.expected_max.max(e.abs());
     }
     d
@@ -317,9 +320,9 @@ fn diff(name: &str, actual: &[f32], expected: &[f32]) -> Diff {
 
 /// Print every diff (to the real stderr, so it shows in CI logs even for
 /// passing tests) and fail listing every tensor out of tolerance.
-fn report(case: &str, diffs: &[Diff]) {
+fn report(case: &str, diffs: &[Diff], tol: f32) {
     let mut text = format!(
-        "\ngradient parity [{case}] vs PyTorch, pass if |a-e| <= {ATOL:e} + {RTOL:e}*|e|\n\
+        "\ngradient parity [{case}] vs PyTorch, pass if |a-e| <= {tol:e}\n\
          {:<52} {:>10} {:>10} {:>10} {:>8}\n",
         "tensor", "max|e|", "max abs", "max rel", "worst"
     );
@@ -359,17 +362,38 @@ fn report(case: &str, diffs: &[Diff]) {
     );
 }
 
-/// Forward, loss and backward for one fixture case, compared with PyTorch.
-fn check_case(case_name: &str) {
-    let fixture = Fixture::load();
+/// Forward, loss and backward for one fixture case with activations of
+/// `activations`, compared with PyTorch.
+fn check_case(case_name: &str, activations: DType) {
+    let gpu = gpu();
+    let f16 = activations == DType::FP16;
+    if f16 && !has_f16(&gpu) {
+        return;
+    }
+    let tol = if f16 { F16_TOL } else { F32_TOL };
+    let label = if f16 {
+        format!("{case_name}, f16 activations")
+    } else {
+        case_name.to_string()
+    };
+    let fixture = Fixture::load(activations);
     let case = fixture
         .meta
         .cases
         .get(case_name)
         .unwrap_or_else(|| panic!("fixture has no case {case_name}"));
-    let gpu = gpu();
     let mut model = build(&gpu, &fixture.meta, case.trainable_base);
     load_adapters(&gpu, &mut model, &fixture.adapters);
+    if f16 {
+        if case.trainable_base {
+            // As `--precision f16-mixed` does. Every linear here has an
+            // adapter, so none gets an f16 copy of its weight.
+            model.enable_half_weights(&gpu.engine).expect("f16 copies");
+        }
+        model
+            .set_activation_dtype(&gpu.engine, activations)
+            .expect("f16 activations");
+    }
 
     let (logits, loss, value) = if let [row] = &case.rows[..] {
         let logits = model.forward(&gpu.engine, row, 0, None, None);
@@ -391,12 +415,22 @@ fn check_case(case_name: &str) {
         let value = loss.per_sequence.iter().map(|&(l, _)| l).sum::<f32>();
         (logits, loss.tensor, value)
     };
+    // Seeded with the loss scale, as AMP's scaler does it; the gradients are
+    // divided by it again.
+    let scale = case.loss_scale.unwrap_or(1.0);
+    let seed = vec![scale; loss.data.shape.iter().product()];
+    *loss.grad.borrow_mut() = Some(UnifiedTensor::new(&gpu.ctx, &seed, &loss.data.shape));
     loss.backward(&gpu.engine);
 
-    let mut diffs = vec![diff("loss", &[value], &[case.loss])];
+    let mut diffs = vec![diff("loss", &[value], &[case.loss], tol)];
     let (shape, expected_logits) = fixture.expected(&format!("logits.{case_name}"));
     assert_eq!(&logits.data.shape, shape, "logits shape");
-    diffs.push(diff("logits", &host(&gpu, &logits.data), expected_logits));
+    diffs.push(diff(
+        "logits",
+        &host(&gpu, &logits.data),
+        expected_logits,
+        tol,
+    ));
 
     let prefix = format!("grad.{case_name}.");
     let expected_count = fixture
@@ -408,23 +442,25 @@ fn check_case(case_name: &str) {
         let grad = tensor.grad.borrow().clone();
         match (fixture.expected.get(&format!("{prefix}{name}")), grad) {
             (Some((shape, expected)), Some(grad)) => {
-                assert_eq!(&grad.shape, shape, "{case_name}: gradient shape of {name}");
-                diffs.push(diff(&name, &host(&gpu, &grad), expected));
+                assert_eq!(&grad.shape, shape, "{label}: gradient shape of {name}");
+                assert_eq!(grad.dtype, DType::FP32, "{label}: {name} gradient dtype");
+                let values: Vec<f32> = host(&gpu, &grad).iter().map(|g| g / scale).collect();
+                diffs.push(diff(&name, &values, expected, tol));
             }
-            (Some(_), None) => panic!("{case_name}: no gradient for {name}"),
+            (Some(_), None) => panic!("{label}: no gradient for {name}"),
             // Frozen base weights, and the embedding (frozen unless
             // `with_trainable_embedding` is set; PyTorch keeps it frozen
             // too).
-            (None, Some(_)) => panic!("{case_name}: {name} should be frozen but got a gradient"),
+            (None, Some(_)) => panic!("{label}: {name} should be frozen but got a gradient"),
             (None, None) => {}
         }
     }
     assert_eq!(
         diffs.len() - 2,
         expected_count,
-        "{case_name}: not every expected gradient was compared"
+        "{label}: not every expected gradient was compared"
     );
-    report(case_name, &diffs);
+    report(&label, &diffs, tol);
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +472,7 @@ fn check_case(case_name: &str) {
 #[test]
 #[ignore = "needs a GPU"]
 fn lora_gradients_match_pytorch_for_one_sequence() {
-    check_case("single");
+    check_case("single", DType::FP32);
 }
 
 /// Two sequences through `forward_batch` and `masked_cross_entropy_batch`
@@ -444,7 +480,7 @@ fn lora_gradients_match_pytorch_for_one_sequence() {
 #[test]
 #[ignore = "needs a GPU"]
 fn lora_gradients_match_pytorch_for_a_batch() {
-    check_case("batch");
+    check_case("batch", DType::FP32);
 }
 
 /// The batch with ignored target positions, a different number in each
@@ -452,7 +488,7 @@ fn lora_gradients_match_pytorch_for_a_batch() {
 #[test]
 #[ignore = "needs a GPU"]
 fn lora_gradients_match_pytorch_with_a_loss_mask() {
-    check_case("masked");
+    check_case("masked", DType::FP32);
 }
 
 /// The masked batch with trainable base weights: the gradients of every
@@ -460,5 +496,37 @@ fn lora_gradients_match_pytorch_with_a_loss_mask() {
 #[test]
 #[ignore = "needs a GPU"]
 fn all_gradients_match_pytorch_with_a_trainable_base() {
-    check_case("full");
+    check_case("full", DType::FP32);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_activations_match_pytorch_amp_for_one_sequence() {
+    check_case("single", DType::FP16);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_activations_match_pytorch_amp_for_a_batch() {
+    check_case("batch", DType::FP16);
+}
+
+/// AMP overflowed twice on these four sequences and took its gradients at a
+/// loss scale of 16384.
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_activations_match_pytorch_amp_for_four_sequences() {
+    check_case("batch4", DType::FP16);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_activations_match_pytorch_amp_with_a_loss_mask() {
+    check_case("masked", DType::FP16);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn f16_activations_match_pytorch_amp_with_a_trainable_base() {
+    check_case("full", DType::FP16);
 }

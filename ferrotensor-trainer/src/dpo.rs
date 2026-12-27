@@ -151,7 +151,7 @@ pub fn sequence_log_probs(
         bytemuck::cast_slice(&rows.targets),
         &[rows.targets.len()],
     );
-    let grad = UnifiedTensor::empty(ctx, &logits.data.shape);
+    let grad = UnifiedTensor::empty_with_dtype(ctx, &logits.data.shape, logits.data.dtype);
     let weights = vec![0.0f32; rows.targets.len()];
     let log_probs = log_probs_and_grad(
         ctx,
@@ -344,7 +344,7 @@ impl AutogradNode for DpoNode {
                 if unit && (t.creator.is_some() || !t.requires_grad) {
                     return g.clone();
                 }
-                let scaled = UnifiedTensor::empty(ctx, &g.shape);
+                let scaled = UnifiedTensor::empty_with_dtype(ctx, &g.shape, g.dtype);
                 scaled.set_memory_category(MemoryCategory::Loss);
                 engine.copy_tensor(ctx, g, &scaled, 0);
                 if !unit {
@@ -393,7 +393,8 @@ pub fn dpo_loss(
         let rows = scored_rows(&p.logits.data.shape, p.target_ids, p.loss_mask, p.sequences)?;
         let n = rows.targets.len();
         let target_buf = UnifiedTensor::from_bytes(&ctx, bytemuck::cast_slice(&rows.targets), &[n]);
-        let grad = UnifiedTensor::empty(&ctx, &p.logits.data.shape);
+        let logits = &p.logits.data;
+        let grad = UnifiedTensor::empty_with_dtype(&ctx, &logits.shape, logits.dtype);
         grad.set_memory_category(MemoryCategory::Loss);
         let weight_buf = UnifiedTensor::zeros(&ctx, &[n]);
         let row_loss = UnifiedTensor::empty(&ctx, &[n]);
@@ -723,13 +724,42 @@ impl Trainer {
         };
 
         let dropout_seed = Some(self.attention_dropout_seed());
+        self.watched(|trainer| {
+            trainer.dpo_step(
+                chunk,
+                &rows,
+                (targets, masks, padded_len),
+                &reference,
+                beta,
+                dropout_seed,
+                train_params,
+            )
+        })
+    }
+
+    /// The policy passes of one DPO micro-batch, their backward pass, and an
+    /// optimizer step when the window is full.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one micro-batch's padded rows, its reference and its settings"
+    )]
+    fn dpo_step(
+        &mut self,
+        chunk: &[PreferencePair],
+        rows: &[&[u32]],
+        (targets, masks, padded_len): (&[u32], &[u8], usize),
+        reference: &[f64],
+        beta: f32,
+        dropout_seed: Option<u64>,
+        train_params: &[Tensor],
+    ) -> Result<Vec<DpoStats>, TrainError> {
         let batched = rows.len() > 1 && self.model.supports_batching();
         let logits: Vec<Tensor> = {
             let _tag = self.ctx.memory().scope(MemoryCategory::Activations);
             if batched {
                 vec![self
                     .model
-                    .forward_batch_with_dropout(&self.engine, &rows, dropout_seed)]
+                    .forward_batch_with_dropout(&self.engine, rows, dropout_seed)]
             } else {
                 rows.iter()
                     .map(|row| {
@@ -768,7 +798,8 @@ impl Trainer {
                 })
                 .collect()
         };
-        let loss = dpo_loss(&scored, &reference, beta, &self.engine)?;
+        let loss = dpo_loss(&scored, reference, beta, &self.engine)?;
+        self.window_loss_not_finite |= loss.pairs.iter().any(|p| !p.loss.loss.is_finite());
 
         // dpo_loss is the mean over this chunk; the window's update is the
         // mean over grad_accum_steps pairs.
