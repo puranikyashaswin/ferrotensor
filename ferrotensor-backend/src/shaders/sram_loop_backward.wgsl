@@ -51,7 +51,13 @@ var<workgroup> w_da: array<vec4<f32>, R * H4>;
 var<workgroup> w_dg: array<vec4<f32>, R * H4>;
 //#end
 //#end
+//#perrow
 var<workgroup> w_dot: array<f32, R>;
+//#end
+//#spread
+// One part of a row's sum from each lane that takes one.
+var<workgroup> w_part: array<f32, WG>;
+//#end
 
 // A slice of sl_part, in vec4s: dW, (dWg,) ds, db, (dbg). The host splits it
 // the same way for sram_loop_reduce.
@@ -196,13 +202,52 @@ fn sl_linear(e: u32, k: u32, base: u32) -> SlUpdate {
 //#end
 }
 
+//#spread
+// The factor of `row` from the `parts` sums of squares that w_part holds.
+fn sl_factor(row: u32, rows: u32, parts: u32, eps: f32) -> f32 {
+    var squares = 0.0;
+    for (var t = 0u; t < parts; t++) {
+        squares += w_part[t * rows + row];
+    }
+    return 1.0 / sqrt(squares / f32(H) + eps);
+}
+
+// What sl_norm does, with `parts` lanes summing the squares of each row.
+fn sl_norm_spread(lane: u32, rows: u32, parts: u32, eps: f32) {
+    if lane < rows * parts {
+        let row = (lane % rows) * H4;
+        var squares = 0.0;
+        for (var j = lane / rows; j < H4; j += parts) {
+            let v = w_h[row + j];
+            squares += dot(v, v);
+        }
+        w_part[lane] = squares;
+    }
+    workgroupBarrier();
+    if lane < rows {
+        w_m[lane] = sl_factor(lane, rows, parts, eps);
+    }
+    for (var e = lane; e < rows * H4; e += WG) {
+        w_n[e] = w_h[e] * sl_factor(e / H4, rows, parts, eps) * sl_s[e % H4];
+    }
+    workgroupBarrier();
+}
+//#end
+
 // The backward of step k, whose input state is in w_h: lambda (w_lam) goes
 // from the gradient of its output to the gradient of its input, and the
 // weight gradients join the slice.
 fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
     let size = rows * H4;
     let place = sl_place(k);
+//#perrow
     sl_norm(lane, rows, sl_p.eps);
+//#end
+//#spread
+    // Lanes that sum one row together.
+    let parts = clamp(WG / rows, 1u, H4);
+    sl_norm_spread(lane, rows, parts, sl_p.eps);
+//#end
     // da and dg: the gradients of the two linear outputs.
     for (var e = lane; e < size; e += WG) {
         let u = sl_linear(e, k, base);
@@ -258,6 +303,7 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
         sl_part[at + AT_DS + j] += ds;
 //#end
     }
+//#perrow
     if lane < rows {
         var sqdn = 0.0;
         for (var j = 0u; j < H4; j++) {
@@ -265,6 +311,17 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
         }
         w_dot[lane] = sqdn;
     }
+//#end
+//#spread
+    if lane < rows * parts {
+        let row = (lane % rows) * H4;
+        var sqdn = 0.0;
+        for (var j = lane / rows; j < H4; j += parts) {
+            sqdn += dot(sl_s[j] * w_h[row + j], w_n[row + j]);
+        }
+        w_part[lane] = sqdn;
+    }
+//#end
     workgroupBarrier();
     // dh = m (s dn - q sum(s q dn) / H), plus lambda itself if residual. A
     // compiler may regroup the factors of one product (Metal compiles with
@@ -275,7 +332,16 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
     // sum of squares f32 holds.
     for (var e = lane; e < size; e += WG) {
         let r = e / H4;
-        let dh = w_m[r] * (sl_s[e % H4] * w_n[e] - w_h[e] * w_dot[r] / f32(H));
+//#perrow
+        let sqdn = w_dot[r];
+//#end
+//#spread
+        var sqdn = 0.0;
+        for (var t = 0u; t < parts; t++) {
+            sqdn += w_part[t * rows + r];
+        }
+//#end
+        let dh = w_m[r] * (sl_s[e % H4] * w_n[e] - w_h[e] * sqdn / f32(H));
         w_lam[e] = select(dh, w_lam[e] + dh, RESIDUAL);
     }
 }

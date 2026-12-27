@@ -316,6 +316,8 @@ struct Plan {
     /// The backward keeps the factors of every saved step in workgroup memory
     /// and writes each weight gradient once a chunk.
     once: bool,
+    /// The backward step's row sums are spread over the lanes.
+    spread: bool,
 }
 
 /// Bytes the kernel's workgroup arrays take, counted as the workgroup storage
@@ -324,14 +326,20 @@ fn workgroup_bytes(plan: Plan, h4: u32, gated: bool, backward: bool) -> u64 {
     let rows = u64::from(plan.rows);
     let array = 16 * rows * u64::from(h4);
     let scalars = (4 * rows).div_ceil(16) * 16;
+    // The backward's w_m and w_dot, or w_m and a part of a row sum per lane.
+    let sums = if plan.spread {
+        scalars + (4 * u64::from(plan.lanes)).div_ceil(16) * 16
+    } else {
+        2 * scalars
+    };
     if plan.once {
         // w_h, w_n, w_lam, then w_nk, w_da, (w_dg) of every saved step, w_ds,
-        // w_m, w_dot
+        // and the row sums
         let factors = u64::from(SAVED_STEPS) * (2 + u64::from(gated));
-        array * (3 + factors) + 16 * u64::from(h4) + 2 * scalars
+        array * (3 + factors) + 16 * u64::from(h4) + sums
     } else if backward {
-        // w_ck, w_h, w_n, w_lam, w_da, (w_dg), w_m, w_dot
-        array * (u64::from(plan.slots) + 4 + u64::from(gated)) + 2 * scalars
+        // w_ck, w_h, w_n, w_lam, w_da, (w_dg), and the row sums
+        array * (u64::from(plan.slots) + 4 + u64::from(gated)) + sums
     } else {
         // w_h, w_n, w_m
         2 * array + scalars
@@ -349,6 +357,7 @@ fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) ->
             rows,
             slots,
             once: false,
+            spread: false,
         };
         workgroup_bytes(plan, h4, gated, backward) <= u64::from(max_bytes)
     };
@@ -364,7 +373,22 @@ fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) ->
         rows,
         slots,
         once: false,
+        spread: false,
     })
+}
+
+/// The backward plan with the step's row sums spread over the lanes, where the
+/// parts of them still fit.
+fn with_spread(plan: Plan, h4: u32, gated: bool, max_bytes: u32) -> Plan {
+    let spread = Plan {
+        spread: true,
+        ..plan
+    };
+    if workgroup_bytes(spread, h4, gated, true) <= u64::from(max_bytes) {
+        spread
+    } else {
+        plan
+    }
 }
 
 /// The plan of a backward that reads the saved steps: it recomputes none, so it
@@ -479,6 +503,8 @@ fn source(key: Key) -> String {
                 "//#unsaved" => open.push(!key.saved),
                 "//#once" => open.push(key.plan.once),
                 "//#stepwise" => open.push(!key.plan.once),
+                "//#spread" => open.push(key.plan.spread),
+                "//#perrow" => open.push(!key.plan.spread),
                 "//#end" => {
                     open.pop();
                 }
@@ -600,6 +626,11 @@ impl ComputeEngine {
         // A backward that reads the saved steps needs two products a step.
         let plan = if backward && saved {
             saved_plan(plan, h4, dims.gated, profile.max_workgroup_storage_bytes)
+        } else {
+            plan
+        };
+        let plan = if backward {
+            with_spread(plan, h4, dims.gated, profile.max_workgroup_storage_bytes)
         } else {
             plan
         };
@@ -1178,8 +1209,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        backward_matvecs, measured_faster, plan, saved_plan, slice_len, source, workgroup_bytes,
-        Key, LoopAct, Plan,
+        backward_matvecs, measured_faster, plan, saved_plan, slice_len, source, with_spread,
+        workgroup_bytes, Key, LoopAct, Plan,
     };
 
     const ACTS: [LoopAct; 5] = [
@@ -1195,22 +1226,24 @@ mod tests {
         let mut keys = Vec::new();
         for (hidden, rows, slots) in [(4, 64, 3), (8, 1, 0), (64, 4, 1), (1024, 1, 3)] {
             for (backward, saved) in [(false, false), (false, true), (true, false), (true, true)] {
-                // Only a backward that reads the saved steps sums them once.
-                let sums: &[bool] = if backward && saved {
-                    &[false, true]
-                } else {
-                    &[false]
+                // Only a backward that reads the saved steps sums them once,
+                // and only a backward spreads its row sums.
+                let plans: &[(bool, bool)] = match (backward, saved) {
+                    (false, _) => &[(false, false)],
+                    (true, false) => &[(false, false), (false, true)],
+                    (true, true) => &[(false, false), (false, true), (true, false), (true, true)],
                 };
                 for gated in [false, true] {
                     for act in ACTS {
                         for residual in [false, true] {
-                            for &once in sums {
+                            for &(once, spread) in plans {
                                 let slots = if backward && !saved { slots } else { 0 };
                                 let plan = Plan {
                                     lanes: 64,
                                     rows,
                                     slots,
                                     once,
+                                    spread,
                                 };
                                 keys.push(Key {
                                     backward,
@@ -1330,6 +1363,7 @@ mod tests {
                 rows,
                 slots,
                 once: false,
+                spread: false,
             })
         };
         assert_eq!(plan_of(1, false), at(64, 64, 0));
@@ -1357,6 +1391,19 @@ mod tests {
                 got,
                 Some((0, once)),
                 "h4 {h4}, gated {gated}, {bytes} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn row_sums_are_spread_where_their_parts_fit() {
+        // The widest gated row a backward takes leaves no 256 bytes for them.
+        for (h4, bytes, spread) in [(16, 32_768, true), (409, 32_768, false)] {
+            let got = plan(h4, 256, bytes, true, true).map(|p| with_spread(p, h4, true, bytes));
+            assert_eq!(
+                got.map(|p| p.spread),
+                Some(spread),
+                "h4 {h4}, {bytes} bytes"
             );
         }
     }
