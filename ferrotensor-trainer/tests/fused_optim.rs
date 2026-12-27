@@ -21,7 +21,7 @@ use ferrotensor_backend::{UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
-use ferrotensor_trainer::{GradScaler, Trainer};
+use ferrotensor_trainer::{masked_cross_entropy, GradScaler, Trainer};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -333,6 +333,43 @@ fn two_dispatches_a_tensor_give_the_standard_bits() {
         finish(&gpu, names, &params, losses)
     };
     assert_close(&train(true), &train(false), 0.0, "two dispatches a tensor");
+}
+
+/// The loss and the gradient norm of a step come back in one readback, so the
+/// host waits for the GPU once per optimizer step.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_optimizer_step_reads_back_once() {
+    let dir = TempDir::new("fused-readbacks");
+    write_tiny_llama(dir.path());
+    let seq = pattern_sequence();
+    let (input, target) = (&seq[..seq.len() - 1], &seq[1..]);
+    for fused in [false, true] {
+        let gpu = gpu();
+        // The probe of the fused kernel reads back too, once per engine.
+        gpu.engine.fused_adamw_is_exact(&gpu.ctx);
+        let model = build_model(&gpu, dir.path());
+        let (_, params) = sorted_lora_params(&model);
+        let expected = {
+            let logits = model.forward(&gpu.engine, input, 0, None, None);
+            masked_cross_entropy(&logits, target, &vec![1; target.len()], &gpu.engine)
+                .expect("supervised tokens")
+                .value
+        };
+        let mut trainer = trainer(&gpu, model, LR)
+            .with_clip_grad_norm(CLIP)
+            .with_fused_optim(fused);
+        let before = gpu.ctx.gpu_counters();
+        let stats = trainer.train_step(input, target, &params).expect("step");
+        let readbacks = gpu.ctx.gpu_counters().since(&before).readbacks;
+        assert_eq!(readbacks, 1, "fused {fused}");
+        assert!(
+            (stats.loss - expected).abs() <= 1e-5 * expected,
+            "fused {fused}: loss {} and not {expected}",
+            stats.loss
+        );
+        assert!(stats.grad_norm.is_some_and(|norm| norm > CLIP));
+    }
 }
 
 /// A trainer whose loss scale doubles after every step.

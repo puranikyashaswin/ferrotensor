@@ -173,6 +173,18 @@ struct DeferredStats {
     rows: Option<(usize, std::ops::Range<usize>)>,
 }
 
+/// An optimizer step whose gradient norm is still on the GPU.
+struct PendingStep {
+    grads: Vec<UnifiedTensor>,
+    /// The gradients in one buffer, when the optimizer steps from one.
+    packed: Option<FlatGrads>,
+    /// The norm's partial sums until they are read; `None` also when there is
+    /// no element to sum.
+    partials: Option<UnifiedTensor>,
+    /// Whether the fused kernel does the updates.
+    fused: bool,
+}
+
 /// Optimizer steps skipped in a row after which the cooperative-matrix
 /// kernels are turned off and training continues on the f32 kernels.
 pub const COOP_FALLBACK_SKIPS: u32 = 3;
@@ -689,9 +701,19 @@ impl Trainer {
         self.step_in_accum += sequences;
         if self.step_in_accum >= self.grad_accum_steps {
             self.step_in_accum = 0;
-            self.read_pending_losses();
+            // The norm is dispatched before the losses are read, so one
+            // readback brings both and the step waits for the GPU once.
+            let mut pending = self.dispatch_grad_norm(train_params);
+            let partials = match &mut pending {
+                Ok(Some(step)) => step.partials.take(),
+                _ => None,
+            };
+            let scaled_norm = self.read_losses_and_norm(partials);
             let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
-            let applied = self.apply_gradients(train_params, &mut stats);
+            let applied = pending.and_then(|pending| match pending {
+                Some(pending) => self.apply_update(train_params, pending, scaled_norm, &mut stats),
+                None => Ok(()),
+            });
             self.optimizer.zero_grad(train_params);
             self.deferred.push(DeferredStats { stats, rows: None });
             applied?;
@@ -699,27 +721,39 @@ impl Trainer {
         Ok(())
     }
 
-    /// Reads every per-row loss buffer of the window in one readback and
-    /// fills in the deferred sequences' mean losses, summed in f64 as
-    /// [`masked_cross_entropy`] does.
+    /// Reads the losses still on the GPU into their deferred stats.
+    fn read_pending_losses(&mut self) {
+        self.read_losses_and_norm(None);
+    }
+
+    /// Reads every per-row loss buffer of the window, and the `partials` of a
+    /// pending step's gradient norm, in one readback. Fills in the deferred
+    /// sequences' mean losses, summed in f64 as [`masked_cross_entropy`] does,
+    /// and returns the norm, 0 without partial sums.
     #[expect(
         clippy::expect_used,
         reason = "a readback fails only on device loss, and the caller has no error path"
     )]
-    fn read_pending_losses(&mut self) {
-        if self.pending_rows.is_empty() {
-            return;
+    fn read_losses_and_norm(&mut self, partials: Option<UnifiedTensor>) -> f32 {
+        let mut buffers: Vec<&UnifiedTensor> = self.pending_rows.iter().collect();
+        buffers.extend(&partials);
+        if buffers.is_empty() {
+            return 0.0;
         }
-        let buffers: Vec<&UnifiedTensor> = self.pending_rows.iter().collect();
-        let losses = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
+        let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        // The partial sums came last.
+        let norm = partials
+            .and_then(|_| read.pop())
+            .map_or(0.0, |sums| norm_of_partials(&sums));
         for d in &mut self.deferred {
             if let Some((index, rows)) = d.rows.take() {
-                let sum: f64 = losses[index][rows].iter().map(|&l| l as f64).sum();
+                let sum: f64 = read[index][rows].iter().map(|&l| l as f64).sum();
                 d.stats.loss = (sum / d.stats.tokens.max(1) as f64) as f32;
             }
         }
         self.pending_rows.clear();
+        norm
     }
 
     /// The stats of every sequence trained and not yet returned, with their
@@ -803,12 +837,26 @@ impl Trainer {
         train_params: &[Tensor],
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
+        let Some(mut pending) = self.dispatch_grad_norm(train_params)? else {
+            return Ok(());
+        };
+        let scaled_norm = self.read_losses_and_norm(pending.partials.take());
+        self.apply_update(train_params, pending, scaled_norm, stats)
+    }
+
+    /// Collects the accumulated gradients, averages them across processes when
+    /// that is set, and dispatches the partial sums of their norm. `None` when
+    /// no parameter has a gradient.
+    fn dispatch_grad_norm(
+        &self,
+        train_params: &[Tensor],
+    ) -> Result<Option<PendingStep>, TrainError> {
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
             .filter_map(|p| p.grad.borrow().clone())
             .collect();
         if grads.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         if let Some(cfg) = self.distributed_grad_sync.as_ref() {
@@ -827,18 +875,40 @@ impl Trainer {
         // there, so it needs no packed copy. It is for an optimizer that says
         // so at this step; it may have been replaced since the last one.
         let fused = self.uses_fused_optim() && self.optimizer.supports_fused_step();
-
-        // One readback serves the scaler and the clip: the scaled norm tells
-        // whether anything overflowed, and the norm over S is the true norm.
         let packed = if fused {
             None
         } else {
             self.pack_flat_grads(&grads)
         };
-        let scaled_norm = match &packed {
-            Some(packed) => flat_grad_norm(packed, &self.ctx, &self.engine),
-            None => global_grad_norm(&grads, &self.ctx, &self.engine),
+        let partials = match &packed {
+            Some(packed) => flat_norm_partials(packed, &self.ctx, &self.engine),
+            None => grad_norm_partials(&grads, &self.ctx, &self.engine),
         };
+        Ok(Some(PendingStep {
+            grads,
+            packed,
+            partials,
+            fused,
+        }))
+    }
+
+    /// Unscales, clips and applies a `pending` step whose gradient norm was
+    /// read back as `scaled_norm`.
+    fn apply_update(
+        &mut self,
+        train_params: &[Tensor],
+        pending: PendingStep,
+        scaled_norm: f32,
+        stats: &mut StepStats,
+    ) -> Result<(), TrainError> {
+        let PendingStep {
+            grads,
+            packed,
+            fused,
+            ..
+        } = pending;
+        // One norm serves the scaler and the clip: the scaled norm tells
+        // whether anything overflowed, and the norm over S is the true norm.
         let unscale = match self.scaler.as_mut() {
             Some(scaler) => scaler.unscale_factor(scaled_norm),
             None => scaled_norm.is_finite().then_some(1.0),
@@ -1038,6 +1108,20 @@ pub(crate) fn global_grad_norm(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
 ) -> f32 {
+    grad_norm_partials(grads, ctx, engine).map_or(0.0, |partials| {
+        let sums =
+            pollster::block_on(partials.to_vec(ctx)).expect("GPU device lost during readback");
+        norm_of_partials(&sums)
+    })
+}
+
+/// Dispatches the partial sums of squares of all gradient tensors, one value
+/// per chunk; `None` when there is no element to sum.
+fn grad_norm_partials(
+    grads: &[UnifiedTensor],
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+) -> Option<UnifiedTensor> {
     let chunks: usize = grads
         .iter()
         .map(|g| {
@@ -1048,44 +1132,36 @@ pub(crate) fn global_grad_norm(
         })
         .sum();
     if chunks == 0 {
-        return 0.0;
+        return None;
     }
     let partials = UnifiedTensor::empty(ctx, &[chunks]);
     let mut offset = 0;
     for grad in grads {
         offset += engine.sum_squares_partial(ctx, grad, &partials, offset);
     }
-    let sum_sq: f64 = pollster::block_on(partials.to_vec(ctx))
-        .expect("GPU device lost during readback")
-        .iter()
-        .map(|&x| x as f64)
-        .sum();
-    sum_sq.sqrt() as f32
+    Some(partials)
 }
 
-/// [`global_grad_norm`] over gradients packed into one buffer: one dispatch.
+/// [`grad_norm_partials`] over gradients packed into one buffer: one dispatch.
 /// Each gradient starts on a chunk boundary, so the partial sums are the same
 /// as the per-tensor ones and so is the norm.
-#[expect(
-    clippy::expect_used,
-    reason = "a readback fails only on device loss, and the caller has no error path"
-)]
-pub(crate) fn flat_grad_norm(
+fn flat_norm_partials(
     packed_grads: &FlatGrads,
     ctx: &WgpuContext,
     engine: &ComputeEngine,
-) -> f32 {
+) -> Option<UnifiedTensor> {
     let chunks = packed_grads.layout.total() / SUM_SQUARES_CHUNK;
     if chunks == 0 {
-        return 0.0;
+        return None;
     }
     let partials = UnifiedTensor::empty(ctx, &[chunks]);
     engine.sum_squares_partial(ctx, &packed_grads.data, &partials, 0);
-    let sum_sq: f64 = pollster::block_on(partials.to_vec(ctx))
-        .expect("GPU device lost during readback")
-        .iter()
-        .map(|&x| x as f64)
-        .sum();
+    Some(partials)
+}
+
+/// The norm from partial sums of squares, added up in f64.
+fn norm_of_partials(sums: &[f32]) -> f32 {
+    let sum_sq: f64 = sums.iter().map(|&x| f64::from(x)).sum();
     sum_sq.sqrt() as f32
 }
 
