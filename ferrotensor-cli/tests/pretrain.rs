@@ -2396,7 +2396,7 @@ fn the_static_arena_changes_no_result_tied_or_untied() {
                 .map(|file| tensor_bytes(&model.join(file)));
             (losses, weights, text(&out.stderr))
         };
-        let (losses, weights, stderr) = run("arena", &[]);
+        let (losses, weights, stderr) = run("arena", &["--static-arena"]);
         let (pool_losses, pool_weights, pool_stderr) = run("pool", &["--no-static-arena"]);
         assert_eq!(losses, pool_losses, "{name}");
         assert!(weights == pool_weights, "{name}: the saved weights differ");

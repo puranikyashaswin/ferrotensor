@@ -651,12 +651,12 @@ struct TrainArgs {
     #[arg(long, value_name = "DIR")]
     sync_dir: Option<PathBuf>,
     /// Take each optimizer step's temporary tensors from one arena planned
-    /// from the first step, not from the buffer pool (the default). Results
+    /// from the first step, not from the buffer pool. Off unless given. Results
     /// are the same bit for bit. A step that needs more than the plan holds
     /// (a longer batch) takes the rest from the pool and is planned again.
     #[arg(long, overrides_with = "no_static_arena")]
     static_arena: bool,
-    /// Take every temporary tensor from the buffer pool.
+    /// Take every temporary tensor from the buffer pool (the default).
     #[arg(long, overrides_with = "static_arena")]
     no_static_arena: bool,
     /// Print GPU memory by category after the model loads and after each of
@@ -678,6 +678,13 @@ struct TrainArgs {
     /// goes to stderr.
     #[arg(long)]
     json: bool,
+}
+
+impl TrainArgs {
+    /// Whether the steps run from the static arena: only when asked for.
+    fn uses_static_arena(&self) -> bool {
+        self.static_arena && !self.no_static_arena
+    }
 }
 
 #[derive(Args, Debug)]
@@ -3111,7 +3118,7 @@ async fn train_with_flag(
         .with_clip_grad_norm(args.grad_clip)
         .with_lr_scheduler(Box::new(scheduler))
         .with_deferred_loss_readback();
-    if !args.no_static_arena {
+    if args.uses_static_arena() {
         trainer = trainer.with_static_arena();
     }
     if let Some(tokens) = args.length_bucket {
@@ -3930,22 +3937,22 @@ mod tests {
     }
 
     #[test]
-    fn the_static_arena_is_on_unless_switched_off() {
-        let off = |command: &str, extra: &[&str]| {
+    fn the_static_arena_is_off_unless_asked_for() {
+        let on = |command: &str, extra: &[&str]| {
             let args = [&[command, "--model", "m", "--data", "d.jsonl"][..], extra].concat();
             match parse(&args).expect("parse").command {
-                Command::Train(t) => t.no_static_arena,
-                Command::Finetune(f) => f.train.no_static_arena,
+                Command::Train(t) => t.uses_static_arena(),
+                Command::Finetune(f) => f.train.uses_static_arena(),
                 _ => panic!("expected train or finetune"),
             }
         };
         for command in ["train", "finetune"] {
-            assert!(!off(command, &[]), "{command}");
-            assert!(!off(command, &["--static-arena"]), "{command}");
-            assert!(off(command, &["--no-static-arena"]), "{command}");
+            assert!(!on(command, &[]), "{command}");
+            assert!(on(command, &["--static-arena"]), "{command}");
+            assert!(!on(command, &["--no-static-arena"]), "{command}");
             // The last of the two counts.
-            assert!(!off(command, &["--no-static-arena", "--static-arena"]));
-            assert!(off(command, &["--static-arena", "--no-static-arena"]));
+            assert!(on(command, &["--no-static-arena", "--static-arena"]));
+            assert!(!on(command, &["--static-arena", "--no-static-arena"]));
         }
     }
 

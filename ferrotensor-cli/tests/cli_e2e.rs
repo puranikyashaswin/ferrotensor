@@ -3830,8 +3830,8 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
     );
 }
 
-/// The static arena is on by default and changes no result: the same losses
-/// and the same saved weights with `--no-static-arena`, for pretraining with
+/// The static arena changes no result: the same losses and the same saved
+/// weights with `--static-arena` and `--no-static-arena`, for pretraining with
 /// evaluations and block checkpointing, for SFT on examples of uneven length
 /// and for DPO.
 #[test]
@@ -3945,7 +3945,7 @@ fn the_static_arena_changes_no_result() {
             weights.sort();
             (rows, weights, text(&output.stderr))
         };
-        let (rows, weights, stderr) = run(&[]);
+        let (rows, weights, stderr) = run(&["--static-arena"]);
         let (pool_rows, pool_weights, pool_stderr) = run(&["--no-static-arena"]);
         assert!(!rows.is_empty() && !weights.is_empty(), "{name}");
         assert_eq!(rows, pool_rows, "{name}");
@@ -3969,7 +3969,7 @@ fn the_static_arena_changes_no_result() {
     }
 }
 
-/// `classify-train` runs its steps from the static arena unless told not to,
+/// `classify-train` runs its steps from the static arena when asked to,
 /// with the same losses, adapters and head either way. Three epochs of five
 /// batches in windows of two, with an evaluation after each, so a window is
 /// open when the slabs are released and the last one is closed by the end of
@@ -4045,7 +4045,7 @@ fn classify_train_gives_the_same_bits_from_the_static_arena() {
         (log, tensors, text(&done.stderr))
     };
 
-    let (log, tensors, stderr) = run("arena", &[]);
+    let (log, tensors, stderr) = run("arena", &["--static-arena"]);
     let (pool_log, pool_tensors, pool_stderr) = run("pool", &["--no-static-arena"]);
     assert_eq!(log, pool_log);
     assert_eq!(tensors, pool_tensors);

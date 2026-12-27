@@ -359,11 +359,11 @@ pub struct PretrainArgs {
     #[arg(long)]
     checkpoint_blocks: bool,
     /// Take each optimizer step's temporary tensors from one arena planned
-    /// from the first step, not from the buffer pool (the default). Results
+    /// from the first step, not from the buffer pool. Off unless given. Results
     /// are the same bit for bit.
     #[arg(long, overrides_with = "no_static_arena")]
     static_arena: bool,
-    /// Take every temporary tensor from the buffer pool.
+    /// Take every temporary tensor from the buffer pool (the default).
     #[arg(long, overrides_with = "static_arena")]
     no_static_arena: bool,
     #[command(flatten)]
@@ -1950,19 +1950,16 @@ mod tests {
     }
 
     #[test]
-    fn the_static_arena_is_on_unless_switched_off() {
-        let off = |extra: &[&str]| {
+    fn the_static_arena_is_off_unless_asked_for() {
+        let on = |extra: &[&str]| {
             let flags = [&["--data", "d.txt", "--out", "o"][..], extra].concat();
             let args = parse(&flags);
-            let train = train_args(&args, 16, &Settings::asked(&args));
-            (args.no_static_arena, train.no_static_arena)
+            train_args(&args, 16, &Settings::asked(&args)).uses_static_arena()
         };
-        assert_eq!(off(&[]), (false, false));
-        assert_eq!(off(&["--no-static-arena"]), (true, true));
-        assert_eq!(
-            off(&["--no-static-arena", "--static-arena"]),
-            (false, false)
-        );
+        assert!(!on(&[]));
+        assert!(on(&["--static-arena"]));
+        assert!(!on(&["--no-static-arena"]));
+        assert!(on(&["--no-static-arena", "--static-arena"]));
     }
 
     /// A fresh directory holding `data` as `name`, and the flags that train

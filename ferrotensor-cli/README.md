@@ -623,12 +623,12 @@ without checkpointing.
 
 ## Reused buffers for a step: `--static-arena`
 
-`train`, `finetune`, `pretrain` and `classify-train` record when each
-temporary tensor of the first optimizer step is made and dropped, and from the
-second step on serve the temporaries from a few buffers planned for them (the
-slabs of one arena), so while the shapes stay the same a step takes no new
-buffers for them. This is on by default; `--no-static-arena` takes every
-temporary from the buffer pool.
+With `--static-arena`, `train`, `finetune`, `pretrain` and `classify-train`
+record when each temporary tensor of the first optimizer step is made and
+dropped, and from the second step on serve the temporaries from a few buffers
+planned for them (the slabs of one arena), so while the shapes stay the same a
+step takes no new buffers for them. This is off unless given: without it, and
+with `--no-static-arena`, every temporary comes from the buffer pool.
 
 The loss and the trained weights are the same bit for bit with it on and off.
 

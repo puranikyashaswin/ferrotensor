@@ -101,12 +101,12 @@ pub(crate) struct ClassifyTrainArgs {
     #[arg(long, default_value_t = 10)]
     pub(crate) log_every: usize,
     /// Take each optimizer step's temporary tensors from one arena planned
-    /// from the first step, not from the buffer pool (the default). Results
+    /// from the first step, not from the buffer pool. Off unless given. Results
     /// are the same bit for bit. A step that needs more than the plan holds
     /// (a longer batch) takes the rest from the pool and is planned again.
     #[arg(long, overrides_with = "no_static_arena")]
     pub(crate) static_arena: bool,
-    /// Take every temporary tensor from the buffer pool.
+    /// Take every temporary tensor from the buffer pool (the default).
     #[arg(long, overrides_with = "static_arena")]
     pub(crate) no_static_arena: bool,
 }
@@ -429,7 +429,7 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         warmup,
         total_steps,
     )));
-    if !args.no_static_arena {
+    if args.static_arena && !args.no_static_arena {
         trainer = trainer.with_static_arena();
     }
     let lora_params: usize = trainer
