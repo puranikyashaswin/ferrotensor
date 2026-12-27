@@ -10,15 +10,16 @@
 
 use super::embedding::EmbeddingRows;
 use super::model::{
-    load_expert, load_hc, load_indexer_weights, reject_nan_logits, MtpBase, MtpExpertEntry,
-    Qwen4Model,
+    load_expert, load_hc, load_indexer_weights, reject_nan_logits, score_chunked_logits_nll,
+    MtpBase, MtpExpertEntry, Qwen4Model,
 };
 use super::ngram::ple_gate_norm;
 use super::source::{Qwen4Source, SourceRows};
 use super::{expect_len, vector, HyperConnection, NgramConfig, NgramHasher, Proj, Qwen4Error};
 use crate::model_builder::qwen35::paired;
 use crate::paged::{
-    Drafter, LayerShape, LayerStep, PagedModel, PartialStateCommit, Proposal, StateShape, Step,
+    Conversations, Drafter, LayerShape, LayerStep, PagedModel, Part, PartialStateCommit, Proposal,
+    StateShape, Step, Wanted,
 };
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
@@ -1225,6 +1226,12 @@ enum EmbedStore {
     Host(Mutex<EmbeddingRows>),
 }
 
+struct NllTap {
+    tokens: Vec<u32>,
+    pos: usize,
+    out: Vec<(f64, u32)>,
+}
+
 /// Multi-conversation paged Qwen4 executor with optional MTP drafting.
 pub struct Qwen4PagedModel {
     ctx: Arc<WgpuContext>,
@@ -1249,6 +1256,7 @@ pub struct Qwen4PagedModel {
     qsa: bool,
     weight_bytes: u64,
     verify_scratch: Mutex<HashMap<u64, VerificationScratch>>,
+    nll_tap: Mutex<Option<NllTap>>,
 }
 
 impl Qwen4PagedModel {
@@ -1460,7 +1468,99 @@ impl Qwen4PagedModel {
             qsa,
             weight_bytes,
             verify_scratch: Mutex::new(HashMap::new()),
+            nll_tap: Mutex::new(None),
         })
+    }
+
+    /// Runs `tokens` through `cache` in chunks of `chunk` and returns `(nll, top1_id)`
+    /// in `f64` for every position `0..tokens.len() - 1` predicting `tokens[pos + 1]`.
+    ///
+    /// # Errors
+    /// Returns an error if reserving cache pages, running a step, or reading logits fails.
+    pub fn prefill_nll(
+        &self,
+        engine: &ComputeEngine,
+        cache: &mut Conversations,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<(f64, u32)>, String> {
+        if tokens.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let step = chunk.max(1);
+        {
+            let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(NllTap {
+                tokens: tokens.to_vec(),
+                pos: 0,
+                out: Vec::with_capacity(tokens.len() - 1),
+            });
+        }
+        let run_res = (|| -> Result<(), String> {
+            let begin = cache
+                .begin(engine, tokens, tokens.len() + 2)
+                .map_err(|e| format!("begin: {e:?}"))?;
+            let mut seq = begin.sequence;
+            let mut pos = seq.len();
+            let mut step_err = None;
+            while pos < tokens.len() {
+                let take = (tokens.len() - pos).min(step);
+                let slice = &tokens[pos..pos + take];
+                let mut parts = [Part {
+                    sequence: &mut seq,
+                    ids: slice,
+                    logits: Wanted::None,
+                }];
+                if let Err(e) = cache.run(self, engine, &mut parts) {
+                    step_err = Some(e);
+                    break;
+                }
+                cache.advance(&mut seq, slice);
+                pos += take;
+            }
+            cache.finish(seq);
+            if let Some(e) = step_err {
+                return Err(e);
+            }
+            Ok(())
+        })();
+        let tap = self
+            .nll_tap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        run_res?;
+        Ok(tap.map_or_else(Vec::new, |t| t.out))
+    }
+
+    fn score_nll_streams(
+        &self,
+        engine: &ComputeEngine,
+        x: &UnifiedTensor,
+        targets: &[u32],
+        out: &mut Vec<(f64, u32)>,
+    ) -> Result<(), Qwen4Error> {
+        let width = self.config.hc_streams * self.config.hidden;
+        for start in (0..targets.len()).step_by(16) {
+            let sub = (targets.len() - start).min(16);
+            let x_sub = copy_rows(&self.ctx, engine, x, start, sub, width);
+            let mixed = self.mixer_hc.mix(&self.ctx, engine, &x_sub)?;
+            let parts: Vec<UnifiedTensor> = self
+                .head
+                .iter()
+                .map(|p| p.forward_rows(&self.ctx, engine, &mixed.block_input, sub))
+                .collect();
+            let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+            let raw = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &refs))
+                .map_err(|e| Qwen4Error(e.to_string()))?;
+            let mut part_vecs = Vec::with_capacity(parts.len());
+            for (t, v) in parts.iter().zip(raw) {
+                reject_nan_logits(&v)?;
+                part_vecs.push((v, t.shape[1]));
+            }
+            score_chunked_logits_nll(&part_vecs, &targets[start..start + sub], out)?;
+        }
+        Ok(())
     }
 
     /// The configuration loaded into this executor.
@@ -2129,6 +2229,26 @@ impl PagedModel for Qwen4PagedModel {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             guard.insert(step.cache_id(), sc);
+        }
+
+        let tap_targets = {
+            let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_mut().map(|tap| {
+                let avail = tap.tokens.len().saturating_sub(1).saturating_sub(tap.pos);
+                let take = avail.min(total_rows);
+                let targets = tap.tokens[tap.pos + 1..tap.pos + 1 + take].to_vec();
+                tap.pos += total_rows;
+                targets
+            })
+        };
+        if let Some(targets) = tap_targets {
+            let mut scored = Vec::with_capacity(targets.len());
+            self.score_nll_streams(engine, &x, &targets, &mut scored)
+                .map_err(|e| e.0)?;
+            let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(tap) = guard.as_mut() {
+                tap.out.extend(scored);
+            }
         }
 
         if outputs.is_empty() {

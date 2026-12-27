@@ -377,7 +377,97 @@ impl ChunkMoe<'_> {
     }
 }
 
+/// What [`Qwen4Model::run_chunk`] computes from the final layer's streams.
+enum ChunkHead<'a> {
+    None,
+    Last,
+    Nll {
+        targets: &'a [u32],
+        out: &'a mut Vec<(f64, u32)>,
+    },
+}
+
+/// Computes `f64` cross-entropy NLL and argmax token for `targets.len()` rows split
+/// across head output chunks `parts` (`(flat_f32_rows, chunk_vocab_width)`).
+pub(in crate::qwen4) fn score_chunked_logits_nll(
+    parts: &[(Vec<f32>, usize)],
+    targets: &[u32],
+    out: &mut Vec<(f64, u32)>,
+) -> Result<(), Qwen4Error> {
+    for (r, &target_u32) in targets.iter().enumerate() {
+        let target = target_u32 as usize;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut best_id = 0u32;
+        let mut target_v = f64::NEG_INFINITY;
+        let mut col_base = 0usize;
+        for (pv, w) in parts {
+            let row = &pv[r * *w..(r + 1) * *w];
+            for (j, &val) in row.iter().enumerate() {
+                let vf = f64::from(val);
+                if vf > max_v {
+                    max_v = vf;
+                    best_id = u32::try_from(col_base + j).unwrap_or(u32::MAX);
+                }
+            }
+            if target >= col_base && target < col_base + *w {
+                target_v = f64::from(row[target - col_base]);
+            }
+            col_base += *w;
+        }
+        let mut sum_exp = 0.0f64;
+        for (pv, w) in parts {
+            let row = &pv[r * *w..(r + 1) * *w];
+            for &val in row {
+                sum_exp += (f64::from(val) - max_v).exp();
+            }
+        }
+        let nll = -(target_v - (max_v + sum_exp.ln()));
+        if !nll.is_finite() {
+            return Err(Qwen4Error(format!(
+                "non-finite NLL ({nll}) at target token {target_u32}"
+            )));
+        }
+        out.push((nll, best_id));
+    }
+    Ok(())
+}
+
 impl Qwen4Model {
+    /// Runs `tokens` in order, `chunk` of them at a time, and returns `(nll, top1_id)`
+    /// in `f64` for every position `0..tokens.len() - 1` predicting `tokens[pos + 1]`.
+    ///
+    /// # Errors
+    /// As [`prefill_chunked`](Self::prefill_chunked), or if any logit is non-finite.
+    pub fn prefill_nll(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<(f64, u32)>, Qwen4Error> {
+        if tokens.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let step = chunk.max(1);
+        let mut out = Vec::with_capacity(tokens.len() - 1);
+        let mut base = 0usize;
+        for part in tokens.chunks(step) {
+            let end = (base + part.len() + 1).min(tokens.len());
+            let targets = &tokens[base + 1..end];
+            self.run_chunk(
+                ctx,
+                engine,
+                part,
+                ChunkHead::Nll {
+                    targets,
+                    out: &mut out,
+                },
+            )?;
+            base += part.len();
+        }
+        Ok(out)
+    }
+
     /// Runs `tokens` in order, `chunk` of them at a time, and returns the
     /// logits after the last. The result is that of
     /// [`prefill`](Self::prefill) up to rounding: the sums of a chunk are
@@ -403,7 +493,12 @@ impl Qwen4Model {
         let mut logits = Vec::new();
         let last = tokens.len().div_ceil(chunk) - 1;
         for (i, part) in tokens.chunks(chunk).enumerate() {
-            logits = self.run_chunk(ctx, engine, part, i == last)?;
+            let mode = if i == last {
+                ChunkHead::Last
+            } else {
+                ChunkHead::None
+            };
+            logits = self.run_chunk(ctx, engine, part, mode)?;
         }
         Ok(logits)
     }
@@ -427,18 +522,18 @@ impl Qwen4Model {
             return Ok(());
         }
         for part in tokens.chunks(chunk) {
-            self.run_chunk(ctx, engine, part, false)?;
+            self.run_chunk(ctx, engine, part, ChunkHead::None)?;
         }
         Ok(())
     }
 
-    /// One chunk through the layers; without `head` the logits are empty.
+    /// One chunk through the layers; without `ChunkHead::Last` the returned logits are empty.
     fn run_chunk(
         &mut self,
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         tokens: &[u32],
-        head: bool,
+        head: ChunkHead<'_>,
     ) -> Result<Vec<f32>, Qwen4Error> {
         let Qwen4Config {
             hidden,
@@ -539,8 +634,11 @@ impl Qwen4Model {
             // The expert block of the last layer feeds only the head, and
             // the head reads only the last token (a trace wants the picks
             // of every token, the draft head the streams).
-            let tail = l + 1 == layers && trace.is_none() && self.mtp.is_none();
-            if tail && !head {
+            let tail = l + 1 == layers
+                && trace.is_none()
+                && self.mtp.is_none()
+                && !matches!(head, ChunkHead::Nll { .. });
+            if tail && matches!(head, ChunkHead::None) {
                 break;
             }
             x = layer.attn_hc.combine(ctx, engine, &x, &block, &mixed)?;
@@ -617,22 +715,54 @@ impl Qwen4Model {
             self.last_streams = Some(row_of(ctx, engine, &x, rows - 1, total));
         }
         let mut logits = Vec::new();
-        if head {
-            let x = row_of(ctx, engine, &x, rows - 1, total);
-            let last = self.mixer_hc.mix(ctx, engine, &x)?;
-            let parts: Vec<UnifiedTensor> = self
-                .head
-                .iter()
-                .map(|(proj, _)| proj.forward(ctx, engine, &last.block_input))
-                .collect();
-            let refs: Vec<&UnifiedTensor> = parts.iter().collect();
-            logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &refs))
-                .map_err(|e| Qwen4Error(e.to_string()))?;
-            super::reject_nan_logits(&logits)?;
-        } else {
-            // No readback ends this chunk, so its kernels are handed to the
-            // GPU here and run while the host prepares the next one.
-            ctx.flush();
+        match head {
+            ChunkHead::Last => {
+                let x = row_of(ctx, engine, &x, rows - 1, total);
+                let last = self.mixer_hc.mix(ctx, engine, &x)?;
+                let parts: Vec<UnifiedTensor> = self
+                    .head
+                    .iter()
+                    .map(|(proj, _)| proj.forward(ctx, engine, &last.block_input))
+                    .collect();
+                let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+                logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &refs))
+                    .map_err(|e| Qwen4Error(e.to_string()))?;
+                super::reject_nan_logits(&logits)?;
+            }
+            ChunkHead::Nll { targets, out } => {
+                for start in (0..targets.len()).step_by(16) {
+                    let sub = (targets.len() - start).min(16);
+                    let x_sub = UnifiedTensor::empty(ctx, &[sub, total]);
+                    engine.copy_tensor_slice(
+                        ctx,
+                        &x,
+                        start * total * 4,
+                        &x_sub,
+                        0,
+                        sub * total * 4,
+                    );
+                    let mixed = self.mixer_hc.mix(ctx, engine, &x_sub)?;
+                    let parts: Vec<UnifiedTensor> = self
+                        .head
+                        .iter()
+                        .map(|(proj, _)| proj.forward_rows(ctx, engine, &mixed.block_input, sub))
+                        .collect();
+                    let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+                    let raw = pollster::block_on(UnifiedTensor::read_many(ctx, &refs))
+                        .map_err(|e| Qwen4Error(e.to_string()))?;
+                    let mut part_vecs = Vec::with_capacity(parts.len());
+                    for (t, v) in parts.iter().zip(raw) {
+                        super::reject_nan_logits(&v)?;
+                        part_vecs.push((v, t.shape[1]));
+                    }
+                    score_chunked_logits_nll(&part_vecs, &targets[start..start + sub], out)?;
+                }
+            }
+            ChunkHead::None => {
+                // No readback ends this chunk, so its kernels are handed to the
+                // GPU here and run while the host prepares the next one.
+                ctx.flush();
+            }
         }
         if let (Some(trace), Some((started, gpu_wait))) = (trace, started) {
             // The clocks and the reads belong to the chunk as a whole: each

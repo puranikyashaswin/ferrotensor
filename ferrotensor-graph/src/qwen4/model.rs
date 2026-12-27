@@ -19,6 +19,7 @@ use super::{
     hyper::Streams, vector, GatedDeltaNet, GatedDeltaNetConfig, HyperConnection, NgramConfig,
     NgramPle, NgramPleWeights, Proj, Qwen4Error,
 };
+pub(super) use chunk::score_chunked_logits_nll;
 use ferrotensor_backend::{
     moe_route_skipping, qwen4_index_rope, qwen4_rope_table, ComputeEngine, ExpertEncoding,
     ExpertSlots, ExpertStore, MoeBlock, MoeRouting, PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape,

@@ -73,6 +73,7 @@ SKIPPED=(
   "ferrotensor-monitor/tui_demo|interactive terminal UI"
   "ferrotensor-graph/muse_generate|needs a Muse Glimmer 1.5 checkpoint"
   "ferrotensor-graph/many_sequences|needs the directory of a model"
+  "ferrotensor-graph/qwen4_check|needs a Qwen4 pack or checkpoint"
 )
 
 # Crates whose examples are not checked here. The trainer examples run in the
