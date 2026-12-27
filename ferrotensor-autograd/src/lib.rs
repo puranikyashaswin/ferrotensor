@@ -27,6 +27,9 @@ pub use fused::{
 };
 mod muon;
 pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
+mod precision;
+use precision::{activation_dtype, as_dtype, empty_like, fallback_f32, unify, zeros_like};
+pub use precision::{watch_stores, CastNode, Stored};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -111,6 +114,10 @@ pub trait AutogradNode {
     fn backward_accumulate(&self, _grad: &UnifiedTensor, _engine: &ComputeEngine) -> bool {
         false
     }
+    /// The name of this op for diagnostics: the node's type.
+    fn op_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 /// A GPU tensor that records the ops applied to it for backpropagation.
@@ -174,6 +181,7 @@ impl Tensor {
         if !GRAD_ENABLED.with(Cell::get) {
             return Self::frozen(ctx, data);
         }
+        precision::report(creator.as_ref(), &data, false);
         let requires_grad = creator.inputs().iter().any(|t| t.requires_grad);
         Tensor {
             data: Arc::new(data),
@@ -198,7 +206,9 @@ impl Tensor {
         if self.creator.is_none() {
             return self.clone();
         }
-        let mut stub = UnifiedTensor::empty(&self.ctx, &[1]);
+        // The stub keeps the dtype: backward allocates this tensor's gradient
+        // from it.
+        let mut stub = empty_like(&self.ctx, &[1], &self.data);
         stub.shape.clone_from(&self.data.shape);
         Tensor {
             data: Arc::new(stub),
@@ -256,7 +266,11 @@ impl Tensor {
             let shape = &self.data.shape;
             let size = shape.iter().product::<usize>();
             let ones = vec![1.0f32; size];
-            *self.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, &ones, shape));
+            let seed = match activation_dtype(&self.data) {
+                DType::FP16 => UnifiedTensor::from_f32_as_f16(&self.ctx, &ones, shape),
+                _ => UnifiedTensor::new(&self.ctx, &ones, shape),
+            };
+            *self.grad.borrow_mut() = Some(seed);
         }
 
         // Iterate backwards. A non-leaf's gradient is complete when it is
@@ -274,6 +288,7 @@ impl Tensor {
             let Some(grad) = tensor.grad.borrow_mut().take() else {
                 continue;
             };
+            precision::report(creator.as_ref(), &grad, true);
             if creator.backward_accumulate(&grad, engine) {
                 continue;
             }
@@ -292,14 +307,18 @@ impl Tensor {
     /// The first gradient is kept as given: the stored gradient then shares
     /// its GPU buffer with `new_grad`, so the caller must not write into
     /// `new_grad` afterwards. A later gradient is summed into a new buffer.
+    /// A gradient in another dtype than the tensor's is cast to it.
     pub fn accumulate_grad(&self, engine: &ComputeEngine, new_grad: &UnifiedTensor) {
+        let dtype = activation_dtype(&self.data);
+        let new_grad = as_dtype(engine, &self.ctx, new_grad, dtype);
         let mut grad_ref = self.grad.borrow_mut();
         if let Some(existing) = grad_ref.as_ref() {
-            let res = UnifiedTensor::empty(&self.ctx, &self.data.shape);
-            engine.add(&self.ctx, existing, new_grad, &res);
+            let existing = as_dtype(engine, &self.ctx, existing, dtype);
+            let res = empty_like(&self.ctx, &self.data.shape, &self.data);
+            engine.add(&self.ctx, &existing, &new_grad, &res);
             *grad_ref = Some(res);
         } else if new_grad.shape == self.data.shape {
-            *grad_ref = Some(new_grad.clone());
+            *grad_ref = Some(new_grad);
         } else {
             // Defensive: every node returns its input's shape today.
             *grad_ref = Some(new_grad.reshaped(&self.data.shape));
@@ -321,21 +340,25 @@ impl Tensor {
     ) {
         let mut grad_ref = self.grad.borrow_mut();
         let size: usize = self.data.shape.iter().product();
+        let dtype = activation_dtype(&self.data);
         match grad_ref.as_ref() {
             Some(existing)
-                if existing.is_unique() && existing.shape.iter().product::<usize>() == size =>
+                if existing.is_unique()
+                    && existing.dtype == dtype
+                    && existing.shape.iter().product::<usize>() == size =>
             {
                 run(existing, Epilogue::ACCUMULATE);
             }
             Some(existing) => {
-                let product = UnifiedTensor::empty(&self.ctx, &self.data.shape);
+                let existing = as_dtype(engine, &self.ctx, existing, dtype);
+                let product = empty_like(&self.ctx, &self.data.shape, &self.data);
                 run(&product, Epilogue::STORE);
-                let res = UnifiedTensor::empty(&self.ctx, &self.data.shape);
-                engine.add(&self.ctx, existing, &product, &res);
+                let res = empty_like(&self.ctx, &self.data.shape, &self.data);
+                engine.add(&self.ctx, &existing, &product, &res);
                 *grad_ref = Some(res);
             }
             None => {
-                let product = UnifiedTensor::empty(&self.ctx, &self.data.shape);
+                let product = empty_like(&self.ctx, &self.data.shape, &self.data);
                 run(&product, Epilogue::STORE);
                 *grad_ref = Some(product);
             }
@@ -394,7 +417,7 @@ impl AutogradNode for MatMulNode {
         // Inputs that need no gradient get a placeholder that backward
         // never reads, which skips a matmul per frozen weight.
         let grad_a = if self.a.requires_grad {
-            let g = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
+            let g = empty_like(&self.a.ctx, &self.a.data.shape, &self.a.data);
             match self.b.data.dtype {
                 DType::FP16 => engine.matmul_bt_f16b(&self.a.ctx, grad, &self.b.data, &g),
                 DType::Q4 => engine.matmul_bt_q4b(&self.a.ctx, grad, &self.b.data, &g),
@@ -406,7 +429,7 @@ impl AutogradNode for MatMulNode {
             UnifiedTensor::empty(&self.a.ctx, &[1])
         };
         let grad_b = if self.b.requires_grad {
-            let g = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+            let g = empty_like(&self.b.ctx, &self.b.data.shape, &self.b.data);
             engine.matmul_at(&self.a.ctx, &self.a.data, grad, &g);
             g
         } else {
@@ -450,7 +473,7 @@ impl AutogradNode for MatMulBtNode {
         let grad_a = if self.a.requires_grad {
             // dA[M, K] = grad[M, N] @ b[N, K]: the plain layout, so b is
             // read in the order it is stored.
-            let g = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
+            let g = empty_like(&self.a.ctx, &self.a.data.shape, &self.a.data);
             match self.b.data.dtype {
                 DType::FP16 => engine.matmul_f16b(&self.a.ctx, grad, &self.b.data, &g),
                 _ => engine.matmul(&self.a.ctx, grad, &self.b.data, &g),
@@ -461,7 +484,7 @@ impl AutogradNode for MatMulBtNode {
         };
         let grad_b = if self.b.requires_grad {
             // dB[N, K] = grad[M, N]^T @ a[M, K]
-            let g = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+            let g = empty_like(&self.b.ctx, &self.b.data.shape, &self.b.data);
             engine.matmul_at(&self.a.ctx, grad, &self.a.data, &g);
             g
         } else {
@@ -506,14 +529,14 @@ impl AutogradNode for MatMulHalfNode {
         // Inputs that need no gradient get a placeholder that backward
         // never reads, as in MatMulNode.
         let grad_x = if self.x.requires_grad {
-            let g = UnifiedTensor::empty(&self.x.ctx, &self.x.data.shape);
+            let g = empty_like(&self.x.ctx, &self.x.data.shape, &self.x.data);
             engine.matmul_bt_f16b(&self.x.ctx, grad, &self.half, &g);
             g
         } else {
             UnifiedTensor::empty(&self.x.ctx, &[1])
         };
         let grad_w = if self.w.requires_grad {
-            let g = UnifiedTensor::empty(&self.w.ctx, &self.w.data.shape);
+            let g = empty_like(&self.w.ctx, &self.w.data.shape, &self.w.data);
             engine.matmul_at_mixed_into(&self.x.ctx, &self.x.data, grad, &g, Epilogue::STORE);
             g
         } else {
@@ -558,7 +581,7 @@ impl LoraMatMulNode {
     /// The gradient of `x @ a`: `scale * grad @ b^T`, with the bits of the
     /// separate matmul and scale ops.
     fn grad_xa(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> UnifiedTensor {
-        let g = UnifiedTensor::empty(&self.x.ctx, &self.xa.shape);
+        let g = empty_like(&self.x.ctx, &self.xa.shape, &self.xa);
         let ep = Epilogue::scaled(self.scale);
         engine.matmul_bt_into(&self.x.ctx, grad, &self.b.data, &g, ep);
         g
@@ -651,8 +674,11 @@ impl AutogradNode for LoraMatMulNode {
         let ctx = &self.x.ctx;
         // Inputs that need no gradient get a placeholder, as in MatMulNode.
         let slot = |t: &Tensor| {
-            let shape: &[usize] = if t.requires_grad { &t.data.shape } else { &[1] };
-            UnifiedTensor::empty(ctx, shape)
+            if t.requires_grad {
+                empty_like(ctx, &t.data.shape, &t.data)
+            } else {
+                UnifiedTensor::empty(ctx, &[1])
+            }
         };
         let (grad_x, grad_w, grad_a, grad_b) =
             (slot(&self.x), slot(&self.w), slot(&self.a), slot(&self.b));
@@ -739,7 +765,7 @@ impl AutogradNode for AddNode {
             if t.creator.is_some() || !t.requires_grad {
                 return grad.clone();
             }
-            let copy = UnifiedTensor::empty(&t.ctx, &grad.shape);
+            let copy = empty_like(&t.ctx, &grad.shape, grad);
             engine.copy_tensor(&t.ctx, grad, &copy, 0);
             copy
         };
@@ -760,8 +786,8 @@ impl AutogradNode for MulNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_a = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
-        let grad_b = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+        let grad_a = empty_like(&self.a.ctx, &self.a.data.shape, &self.a.data);
+        let grad_b = empty_like(&self.b.ctx, &self.b.data.shape, &self.b.data);
         engine.mul_backward(
             &self.a.ctx,
             grad,
@@ -787,7 +813,7 @@ impl AutogradNode for ScaleNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.copy_tensor(&self.input.ctx, grad, &grad_in, 0);
         engine.gradient_scale(&self.input.ctx, &grad_in, self.factor);
         vec![grad_in]
@@ -807,8 +833,8 @@ impl AutogradNode for SubNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_a = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
-        let grad_b = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
+        let grad_a = empty_like(&self.a.ctx, &self.a.data.shape, &self.a.data);
+        let grad_b = empty_like(&self.b.ctx, &self.b.data.shape, &self.b.data);
         engine.sub_backward(&self.a.ctx, grad, &grad_a, &grad_b);
         vec![grad_a, grad_b]
     }
@@ -825,7 +851,7 @@ impl AutogradNode for SiLUNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.silu_backward(&self.input.ctx, grad, &self.input.data, &grad_in);
         vec![grad_in]
     }
@@ -842,7 +868,7 @@ impl AutogradNode for ReluNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.relu_backward(&self.input.ctx, grad, &self.input.data, &grad_in);
         vec![grad_in]
     }
@@ -859,7 +885,7 @@ impl AutogradNode for GeluTanhNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.gelu_tanh_backward(&self.input.ctx, grad, &self.input.data, &grad_in);
         vec![grad_in]
     }
@@ -876,7 +902,7 @@ impl AutogradNode for GeluErfNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.gelu_erf_backward(&self.input.ctx, grad, &self.input.data, &grad_in);
         vec![grad_in]
     }
@@ -895,7 +921,7 @@ impl AutogradNode for SoftmaxNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
+        let grad_in = empty_like(&self.input.ctx, &self.input.data.shape, &self.input.data);
         engine.softmax_backward(&self.input.ctx, grad, &self.output.data, &grad_in);
         vec![grad_in]
     }
@@ -1000,7 +1026,7 @@ impl AutogradNode for RoPENode {
         // The gradient of a rotation is the inverse rotation; it is written
         // to a new buffer so the upstream gradient is left untouched.
         let ctx = &self.input.ctx;
-        let grad_in = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        let grad_in = empty_like(ctx, &self.input.data.shape, &self.input.data);
         let (head_dim, pos) = (self.head_dim, self.pos);
         let freqs = (self.theta, self.inv_freq.as_ref());
         engine.rope_freqs_inverse_to(ctx, (grad, &grad_in), head_dim, pos, freqs);
@@ -1055,7 +1081,7 @@ impl AutogradNode for RMSNormNode {
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
-        let grad_x = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        let grad_x = empty_like(ctx, &self.input.data.shape, &self.input.data);
         let grad_w = UnifiedTensor::empty(ctx, &self.weight.data.shape);
         // A frozen norm weight's gradient is never read, so its kernel is
         // skipped; `grad_w` only fills the weight's place in the result.
@@ -1123,7 +1149,7 @@ impl AutogradNode for LayerNormNode {
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
-        let grad_x = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        let grad_x = empty_like(ctx, &self.input.data.shape, &self.input.data);
         // A frozen parameter's gradient is never read, so its sum over rows
         // is skipped; its slot in the result is a one-element placeholder.
         let slot = |t: &Tensor| {
@@ -1161,8 +1187,12 @@ impl AutogradNode for SelectTokenNode {
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
-        let full_grad = UnifiedTensor::zeros_on_gpu(ctx, &self.input.data.shape);
-        let byte_offset = self.token_index * self.vocab_size * std::mem::size_of::<f32>();
+        let dtype = activation_dtype(&self.input.data);
+        let full_grad = match dtype {
+            DType::FP16 => zeros_like(ctx, &self.input.data.shape, &self.input.data),
+            _ => UnifiedTensor::zeros_on_gpu(ctx, &self.input.data.shape),
+        };
+        let byte_offset = self.token_index * self.vocab_size * dtype.size_bytes();
         engine.copy_tensor(ctx, grad, &full_grad, byte_offset);
         vec![full_grad]
     }
@@ -1226,7 +1256,7 @@ impl AutogradNode for GpuEmbeddingNode {
         let (index, slots) =
             ComputeEngine::embedding_scatter_index(&self.ids, self.table.data.shape[0]);
         let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
-        let table_grad = UnifiedTensor::empty(ctx, &self.table.data.shape);
+        let table_grad = empty_like(ctx, &self.table.data.shape, &self.table.data);
         engine.embedding_scatter(ctx, grad, &index_buf, slots, &table_grad);
         vec![table_grad]
     }
@@ -1247,7 +1277,7 @@ impl AutogradNode for ScatterRowsNode {
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
         let id_buf = UnifiedTensor::from_u32(ctx, &self.rows, &[self.rows.len()]);
-        let input_grad = UnifiedTensor::empty(ctx, &self.input.data.shape);
+        let input_grad = empty_like(ctx, &self.input.data.shape, &self.input.data);
         engine.embedding_gather(ctx, grad, &id_buf, &input_grad);
         vec![input_grad]
     }
@@ -1307,7 +1337,7 @@ impl AutogradNode for CrossEntropyLossNode {
         reason = "a readback fails only on device loss, and the caller has no error path"
     )]
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_logits = UnifiedTensor::empty(&self.logits.ctx, &self.logits.data.shape);
+        let grad_logits = empty_like(&self.logits.ctx, &self.logits.data.shape, &self.logits.data);
         engine.cross_entropy_backward(
             &self.logits.ctx,
             &self.logits.data,
@@ -1341,8 +1371,8 @@ impl AutogradNode for SiLUGateNode {
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_up = UnifiedTensor::empty(&self.up.ctx, &self.up.data.shape);
-        let grad_gate = UnifiedTensor::empty(&self.gate.ctx, &self.gate.data.shape);
+        let grad_up = empty_like(&self.up.ctx, &self.up.data.shape, &self.up.data);
+        let grad_gate = empty_like(&self.gate.ctx, &self.gate.data.shape, &self.gate.data);
         engine.silu_gate_backward(
             &self.up.ctx,
             &self.up.data,
@@ -1372,7 +1402,7 @@ impl AutogradNode for Conv1dNode {
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
         // Zeroed: the kernel leaves input elements past `dim * seq_len` alone.
-        let grad_input = UnifiedTensor::zeros(ctx, &self.input.data.shape);
+        let grad_input = zeros_like(ctx, &self.input.data.shape, &self.input.data);
         let grad_weight = UnifiedTensor::empty(ctx, &self.weight.data.shape);
         let grad_bias = UnifiedTensor::empty(ctx, &self.bias.data.shape);
         engine.conv1d_backward(
@@ -1463,7 +1493,7 @@ impl AutogradNode for CheckpointedNode {
                 leaf.grad
                     .borrow()
                     .clone()
-                    .unwrap_or_else(|| UnifiedTensor::zeros(&leaf.ctx, &leaf.data.shape))
+                    .unwrap_or_else(|| zeros_like(&leaf.ctx, &leaf.data.shape, &leaf.data))
             })
             .collect()
     }
@@ -1594,25 +1624,32 @@ impl Tensor {
     /// Matrix product of `[M, K]` and `[K, N]`.
     ///
     /// `b` may be stored as f16 ([`UnifiedTensor::from_f32_as_f16`]) when it
-    /// does not require a gradient, as for frozen base weights; the product
-    /// is still computed in f32. `b` may also be 4-bit
-    /// ([`UnifiedTensor::from_f32_as_q4`]) under the same condition; the
-    /// input gradient then reads the same 4-bit tensor. An 8-bit `b`
-    /// ([`UnifiedTensor::from_f32_as_q8`]) works the same way: forward reads
-    /// it as `a @ b` and the input gradient reads the same tensor as `dY @ bᵀ`.
+    /// is not a trainable leaf, as for frozen base weights or f16 activations;
+    /// the product is still computed in f32. `b` may also be 4-bit
+    /// ([`UnifiedTensor::from_f32_as_q4`]) when it does not require a
+    /// gradient; the input gradient then reads the same 4-bit tensor. An
+    /// 8-bit `b` ([`UnifiedTensor::from_f32_as_q8`]) works the same way:
+    /// forward reads it as `a @ b` and the input gradient reads the same
+    /// tensor as `dY @ bᵀ`. The output has the dtype of `a`; an f16 `a` with a
+    /// 4-bit or 8-bit `b` is cast to f32 first.
     ///
     /// # Panics
     ///
-    /// If `b` is f16, 4-bit or 8-bit and requires a gradient: such weights
-    /// are never trainable.
+    /// If `b` is an f16 leaf that requires a gradient, or is 4-bit or 8-bit
+    /// and requires one: such weights are never trainable.
     pub fn matmul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
+        // The 4-bit and 8-bit products have no 16-bit form.
+        let a = &match b.data.dtype {
+            DType::Q4 | DType::Q8 => fallback_f32(a, engine),
+            _ => a.clone(),
+        };
         let out_shape = vec![a.data.shape[0], b.data.shape[1]];
-        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        let out_data = empty_like(&a.ctx, &out_shape, &a.data);
         match b.data.dtype {
             DType::FP16 => {
                 assert!(
-                    !b.requires_grad,
-                    "matmul: an f16 right operand must not require a gradient"
+                    !b.requires_grad || b.creator.is_some(),
+                    "matmul: an f16 weight must not require a gradient"
                 );
                 engine.matmul_f16b(&a.ctx, &a.data, &b.data, &out_data);
             }
@@ -1643,26 +1680,27 @@ impl Tensor {
     ///
     /// A tied `lm_head` uses this to read the embedding table `[vocab,
     /// hidden]` directly, so the model keeps one copy of it. An f16 `b` is
-    /// widened inside the kernel and must not require a gradient; the
+    /// widened inside the kernel and must not be a trainable leaf; the
     /// products and sums are f32. The input gradient is `grad @ b` and, for
-    /// an f32 `b` that requires one, the weight gradient is `grad^T @ a`.
+    /// a `b` that requires one, the weight gradient is `grad^T @ a`. The
+    /// output has the dtype of `a`.
     ///
     /// # Panics
     ///
-    /// If `b` is f16 and requires a gradient, or is 4-bit or 8-bit: the
-    /// transposed read exists for f32 and f16 only.
+    /// If `b` is an f16 leaf that requires a gradient, or is 4-bit or 8-bit:
+    /// the transposed read exists for f32 and f16 only.
     #[expect(
         clippy::panic,
         reason = "documented precondition of an op that returns Tensor"
     )]
     pub fn matmul_bt(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
         let out_shape = vec![a.data.shape[0], b.data.shape[0]];
-        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        let out_data = empty_like(&a.ctx, &out_shape, &a.data);
         match b.data.dtype {
             DType::FP16 => {
                 assert!(
-                    !b.requires_grad,
-                    "matmul_bt: an f16 right operand must not require a gradient"
+                    !b.requires_grad || b.creator.is_some(),
+                    "matmul_bt: an f16 weight must not require a gradient"
                 );
                 engine.matmul_bt_f16b(&a.ctx, &a.data, &b.data, &out_data);
             }
@@ -1683,7 +1721,7 @@ impl Tensor {
     /// The products and sums are f32, as in [`matmul`](Self::matmul) with an
     /// f16 right operand. Only the values of the weight are rounded to f16,
     /// in forward and in the input gradient; the weight gradient is an f32
-    /// product of the f32 input and the output gradient.
+    /// product of the input and the output gradient.
     ///
     /// # Panics
     ///
@@ -1699,7 +1737,7 @@ impl Tensor {
             "matmul_half: the f16 copy must have the shape of the weight"
         );
         let out_shape = vec![a.data.shape[0], w.data.shape[1]];
-        let out_data = UnifiedTensor::empty(&a.ctx, &out_shape);
+        let out_data = empty_like(&a.ctx, &out_shape, &a.data);
         engine.matmul_f16b(&a.ctx, &a.data, half, &out_data);
         let node = Arc::new(MatMulHalfNode {
             x: a.saved_for(w),
@@ -1719,7 +1757,8 @@ impl Tensor {
     /// gradients of `a` and `b` are sums over the rows that run in tiles with
     /// the tile sums added in a fixed order (the grouped LoRA kernels): the
     /// same bits on every run, and equal to the separate matmuls up to the
-    /// rounding of the sum.
+    /// rounding of the sum. The output and `x @ a` have the dtype of `x`; an
+    /// f16 `x` with a 4-bit or 8-bit `w` is cast to f32 first.
     pub fn lora_matmul(
         x: &Tensor,
         w: &Tensor,
@@ -1727,11 +1766,16 @@ impl Tensor {
         scale: f32,
         engine: &ComputeEngine,
     ) -> Tensor {
+        // The 4-bit and 8-bit products have no 16-bit form.
+        let x = &match w.data.dtype {
+            DType::Q4 | DType::Q8 => fallback_f32(x, engine),
+            _ => x.clone(),
+        };
         let ctx = &x.ctx;
         let rows = x.data.shape[0];
-        let out = UnifiedTensor::empty(ctx, &[rows, w.data.shape[1]]);
+        let out = empty_like(ctx, &[rows, w.data.shape[1]], &x.data);
         engine.matmul_into(ctx, &x.data, &w.data, &out, Epilogue::STORE);
-        let xa = UnifiedTensor::empty(ctx, &[rows, a.data.shape[1]]);
+        let xa = empty_like(ctx, &[rows, a.data.shape[1]], &x.data);
         engine.matmul_into(ctx, &x.data, &a.data, &xa, Epilogue::scaled(scale));
         engine.matmul_into(ctx, &xa, &b.data, &out, Epilogue::ACCUMULATE);
         let node = Arc::new(LoraMatMulNode {
@@ -1744,9 +1788,11 @@ impl Tensor {
         });
         Tensor::with_creator(ctx.clone(), out, node)
     }
-    /// Element-wise sum of equally shaped tensors.
+    /// Element-wise sum of equally shaped tensors. When one is f16, the other
+    /// is cast to f16 and so is the sum.
     pub fn add(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        let (a, b) = &unify(a, b, engine);
+        let out_data = empty_like(&a.ctx, &a.data.shape, &a.data);
         engine.add(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(AddNode {
             a: a.without_values(),
@@ -1754,9 +1800,11 @@ impl Tensor {
         });
         Tensor::with_creator(a.ctx.clone(), out_data, node)
     }
-    /// Element-wise product of equally shaped tensors.
+    /// Element-wise product of equally shaped tensors. When one is f16, the
+    /// other is cast to f16 and so is the product.
     pub fn mul(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        let (a, b) = &unify(a, b, engine);
+        let out_data = empty_like(&a.ctx, &a.data.shape, &a.data);
         engine.mul(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(MulNode {
             a: a.clone(),
@@ -1766,7 +1814,7 @@ impl Tensor {
     }
     /// Element-wise product with a constant that gets no gradient.
     pub fn scale(input: &Tensor, factor: f32, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.copy_tensor(&input.ctx, &input.data, &out_data, 0);
         engine.gradient_scale(&input.ctx, &out_data, factor);
         let node = Arc::new(ScaleNode {
@@ -1775,9 +1823,11 @@ impl Tensor {
         });
         Tensor::with_creator(input.ctx.clone(), out_data, node)
     }
-    /// Element-wise difference of equally shaped tensors.
+    /// Element-wise difference of equally shaped tensors. When one is f16, the
+    /// other is cast to f16 and so is the difference.
     pub fn sub(a: &Tensor, b: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        let (a, b) = &unify(a, b, engine);
+        let out_data = empty_like(&a.ctx, &a.data.shape, &a.data);
         engine.sub(&a.ctx, &a.data, &b.data, &out_data);
         let node = Arc::new(SubNode {
             a: a.without_values(),
@@ -1787,7 +1837,7 @@ impl Tensor {
     }
     /// SiLU activation `x * sigmoid(x)`.
     pub fn silu(input: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.silu(&input.ctx, &input.data, &out_data);
         let node = Arc::new(SiLUNode {
             input: input.clone(),
@@ -1796,12 +1846,15 @@ impl Tensor {
     }
     /// Squared-error loss `0.5 * sum((pred - target)^2)`, shape `[1]`.
     ///
-    /// Its gradient is `pred - target` (the backward kernel's output).
+    /// Its gradient is `pred - target` (the backward kernel's output). An f16
+    /// operand is cast to f32 first: a loss is summed from f32 values.
     #[expect(
         clippy::expect_used,
         reason = "a readback fails only on device loss, and the caller has no error path"
     )]
     pub fn mse_loss(pred: &Tensor, target: &Tensor, engine: &ComputeEngine) -> Tensor {
+        let pred = &fallback_f32(pred, engine);
+        let target = &fallback_f32(target, engine);
         // The kernel writes 0.5 * (p - t)^2 per element; sum on the host.
         let per_element = UnifiedTensor::empty(&pred.ctx, &pred.data.shape);
         engine.mse_loss(&pred.ctx, &pred.data, &target.data, &per_element);
@@ -1819,7 +1872,7 @@ impl Tensor {
 
     /// ReLU activation `max(0, x)`.
     pub fn relu(input: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.relu(&input.ctx, &input.data, &out_data);
         let node = Arc::new(ReluNode {
             input: input.clone(),
@@ -1830,7 +1883,7 @@ impl Tensor {
     /// GELU in the tanh form, `0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))`
     /// (GPT-2 `gelu_new`, BLOOM, Gemma).
     pub fn gelu_tanh(input: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.gelu_tanh(&input.ctx, &input.data, &out_data);
         let node = Arc::new(GeluTanhNode {
             input: input.clone(),
@@ -1841,7 +1894,7 @@ impl Tensor {
     /// GELU in the exact form, `x * Phi(x)` with `Phi` the standard normal
     /// CDF (GPT-NeoX); the kernel approximates `erf` to 1.5e-7.
     pub fn gelu_erf(input: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.gelu_erf(&input.ctx, &input.data, &out_data);
         let node = Arc::new(GeluErfNode {
             input: input.clone(),
@@ -1851,7 +1904,7 @@ impl Tensor {
 
     /// Softmax over the last dimension.
     pub fn softmax(input: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.softmax(&input.ctx, &input.data, &out_data);
         let out_tensor = Tensor::new(input.ctx.clone(), out_data);
         let node = Arc::new(SoftmaxNode {
@@ -1888,7 +1941,7 @@ impl Tensor {
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
         engine: &ComputeEngine,
     ) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         let io = (input.data.as_ref(), &out_data);
         engine.rope_freqs_to(&input.ctx, io, head_dim, pos, (theta, inv_freq));
         let node = Arc::new(RoPENode {
@@ -1903,7 +1956,9 @@ impl Tensor {
 
     /// RMS normalization over the last dimension, scaled by `weight`.
     pub fn rms_norm(input: &Tensor, weight: &Tensor, eps: f32, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        // The kernel binds its parameter as f32, as do the other norms.
+        let weight = &fallback_f32(weight, engine);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.rms_norm_eps(&input.ctx, &input.data, &weight.data, &out_data, eps);
         let node = Arc::new(RMSNormNode {
             input: input.clone(),
@@ -1922,10 +1977,11 @@ impl Tensor {
     /// values have the bits those two ops give, so backward is unchanged.
     /// Only the dispatch count differs: one for the two ops.
     ///
-    /// `a` and `b` must have one shape and be f32, and `weight` the length of
+    /// `a` and `b` must have one shape, and `weight` be f32 and the length of
     /// the last dimension; when they do not, [`Tensor::add`] and
     /// [`Tensor::rms_norm`] run one after the other, with what they ask of
-    /// their inputs.
+    /// their inputs. When `a` or `b` is f16, the other is cast and both
+    /// outputs are f16, as in [`Tensor::add`].
     pub fn add_rms_norm(
         a: &Tensor,
         b: &Tensor,
@@ -1933,20 +1989,21 @@ impl Tensor {
         eps: f32,
         engine: &ComputeEngine,
     ) -> (Tensor, Tensor) {
+        let (a, b) = &unify(a, b, engine);
         let size = a.data.shape.last().copied().unwrap_or(0);
         let fits = a.data.shape == b.data.shape
             && size > 0
             && weight.data.shape.iter().product::<usize>() == size
-            && [&a.data, &b.data, &weight.data]
-                .iter()
-                .all(|t| t.dtype == DType::FP32);
+            && a.data.dtype == b.data.dtype
+            && matches!(a.data.dtype, DType::FP32 | DType::FP16)
+            && weight.data.dtype == DType::FP32;
         if !fits {
             let h = Tensor::add(a, b, engine);
             let normed = Tensor::rms_norm(&h, weight, eps, engine);
             return (h, normed);
         }
-        let sum = UnifiedTensor::empty(&a.ctx, &a.data.shape);
-        let out = UnifiedTensor::empty(&a.ctx, &a.data.shape);
+        let sum = empty_like(&a.ctx, &a.data.shape, &a.data);
+        let out = empty_like(&a.ctx, &a.data.shape, &a.data);
         engine.add_rms_norm(&a.ctx, &a.data, &b.data, &weight.data, &sum, &out, eps);
         let h = Tensor::with_creator(
             a.ctx.clone(),
@@ -1985,7 +2042,9 @@ impl Tensor {
         eps: f32,
         engine: &ComputeEngine,
     ) -> Result<Tensor, LayerNormError> {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let weight = &fallback_f32(weight, engine);
+        let bias = &fallback_f32(bias, engine);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         let size = input.data.shape.last().copied().unwrap_or(1).max(1);
         let rows = input.data.shape.iter().product::<usize>() / size;
         let stats = UnifiedTensor::empty(&input.ctx, &[rows, 2]);
@@ -2073,18 +2132,20 @@ impl Tensor {
     /// gradient puts each output row's gradient back at its source row and
     /// leaves every other row at zero, so a loss on the gathered rows trains
     /// the model as the same loss with zero gradient on the other rows would.
-    /// A row index past the end gives zeros and no gradient. `None` for an
-    /// input that is not `f32` or an empty `rows`.
+    /// A row index past the end gives zeros and no gradient. The output has
+    /// the dtype of `input`. `None` for an input stored in 4 or 8 bits or an
+    /// empty `rows`.
     pub fn gather_rows(input: &Tensor, rows: &[u32], engine: &ComputeEngine) -> Option<Tensor> {
         let hidden = *input.data.shape.last()?;
         let flat = input.data.shape.iter().product::<usize>() / hidden.max(1);
-        if input.data.dtype != DType::FP32 || rows.is_empty() || flat * hidden == 0 {
+        let readable = matches!(input.data.dtype, DType::FP32 | DType::FP16);
+        if !readable || rows.is_empty() || flat * hidden == 0 {
             return None;
         }
         let table = Tensor::reshape(input, &[flat, hidden]);
         let ctx = &table.ctx;
         let id_buf = UnifiedTensor::from_u32(ctx, rows, &[rows.len()]);
-        let out_data = UnifiedTensor::empty(ctx, &[rows.len(), hidden]);
+        let out_data = empty_like(ctx, &[rows.len(), hidden], &input.data);
         engine.embedding_gather(ctx, &table.data, &id_buf, &out_data);
         let node = Arc::new(GpuEmbeddingNode {
             table: table.clone(),
@@ -2098,8 +2159,9 @@ impl Tensor {
     /// inverse of [`gather_rows`](Self::gather_rows) for distinct indices
     /// below `total`. Input rows sent to the same index add up, and an index
     /// past the end drops its row. The gradient of an input row is the
-    /// gradient of the row it went to. `None` for an input that is not `f32`
-    /// or not `[rows.len(), hidden]`, or an empty `rows`.
+    /// gradient of the row it went to. The output has the dtype of `input`.
+    /// `None` for an input stored in 4 or 8 bits or not `[rows.len(), hidden]`,
+    /// or an empty `rows`.
     pub fn scatter_rows(
         input: &Tensor,
         rows: &[u32],
@@ -2109,13 +2171,14 @@ impl Tensor {
         let [n, hidden] = input.data.shape[..] else {
             return None;
         };
-        if input.data.dtype != DType::FP32 || rows.is_empty() || n != rows.len() || hidden == 0 {
+        let readable = matches!(input.data.dtype, DType::FP32 | DType::FP16);
+        if !readable || rows.is_empty() || n != rows.len() || hidden == 0 {
             return None;
         }
         let ctx = &input.ctx;
         let (index, slots) = ComputeEngine::embedding_scatter_index(rows, total);
         let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
-        let out_data = UnifiedTensor::empty(ctx, &[total, hidden]);
+        let out_data = empty_like(ctx, &[total, hidden], &input.data);
         engine.embedding_scatter(ctx, &input.data, &index_buf, slots, &out_data);
         let node = Arc::new(ScatterRowsNode {
             input: input.clone(),
@@ -2124,10 +2187,12 @@ impl Tensor {
         Some(Tensor::with_creator(ctx.clone(), out_data, node))
     }
 
-    /// Row `token_index` of `[seq, vocab]` logits, copied directly on the GPU.
+    /// Row `token_index` of `[seq, vocab]` logits, in the dtype of `input`:
+    /// copied directly on the GPU, or through the host for f16, whose row can
+    /// start half way through a word.
     #[expect(
         clippy::expect_used,
-        reason = "shape precondition: input has at least one dimension"
+        reason = "shape precondition: input has a dimension; a readback fails only on device loss"
     )]
     pub fn select_token(input: &Tensor, token_index: usize) -> Tensor {
         let vocab_size = *input
@@ -2143,15 +2208,22 @@ impl Tensor {
             input.data.shape
         );
         let ctx = &input.ctx;
-        let out_data = UnifiedTensor::empty(ctx, &[vocab_size]);
-        let f32_bytes = std::mem::size_of::<f32>() as u64;
-        ctx.copy_buffer_range(
-            input.data.buffer(),
-            start as u64 * f32_bytes,
-            out_data.buffer(),
-            0,
-            vocab_size as u64 * f32_bytes,
-        );
+        let out_data = if input.data.dtype == DType::FP16 {
+            let values = pollster::block_on(input.data.to_vec_widened(ctx))
+                .expect("GPU device lost during readback");
+            UnifiedTensor::from_f32_as_f16(ctx, &values[start..start + vocab_size], &[vocab_size])
+        } else {
+            let out_data = UnifiedTensor::empty(ctx, &[vocab_size]);
+            let f32_bytes = std::mem::size_of::<f32>() as u64;
+            ctx.copy_buffer_range(
+                input.data.buffer(),
+                start as u64 * f32_bytes,
+                out_data.buffer(),
+                0,
+                vocab_size as u64 * f32_bytes,
+            );
+            out_data
+        };
         let node = Arc::new(SelectTokenNode {
             input: input.clone(),
             token_index,
@@ -2175,7 +2247,8 @@ impl Tensor {
     /// Fused SiLU-Gate: out = SiLU(up) * gate
     /// Used in Llama MLP, reduces memory bandwidth by 2x
     pub fn silu_gate_fused(up: &Tensor, gate: &Tensor, engine: &ComputeEngine) -> Tensor {
-        let out_data = UnifiedTensor::empty(&up.ctx, &up.data.shape);
+        let (up, gate) = &unify(up, gate, engine);
+        let out_data = empty_like(&up.ctx, &up.data.shape, &up.data);
         engine.silu_gate_fused(&up.ctx, &up.data, &gate.data, &out_data);
         let node = Arc::new(SiLUGateNode {
             up: up.clone(),
@@ -2193,7 +2266,9 @@ impl Tensor {
         bias: &Tensor,
         engine: &ComputeEngine,
     ) -> Tensor {
-        let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
+        let weight = &fallback_f32(weight, engine);
+        let bias = &fallback_f32(bias, engine);
+        let out_data = empty_like(&input.ctx, &input.data.shape, &input.data);
         engine.conv1d(&input.ctx, &input.data, &weight.data, &bias.data, &out_data);
         let node = Arc::new(Conv1dNode {
             input: input.clone(),
@@ -2236,8 +2311,22 @@ impl Tensor {
         seed: u64,
         engine: &ComputeEngine,
     ) -> Tensor {
+        // The kernels read q, k and v in one dtype; only decode reads an f16
+        // KV cache with an f32 q. Backward reads out and its gradient in the
+        // same dtype too, so the output takes q's.
+        let cached = !GRAD_ENABLED.with(Cell::get)
+            && k.data.dtype == DType::FP16
+            && v.data.dtype == DType::FP16;
+        let (k, v) = &match q.data.dtype {
+            DType::FP16 => (
+                Tensor::cast(k, DType::FP16, engine),
+                Tensor::cast(v, DType::FP16, engine),
+            ),
+            _ if cached => (k.clone(), v.clone()),
+            _ => (fallback_f32(k, engine), fallback_f32(v, engine)),
+        };
         // Output shape same as Query
-        let out_data = UnifiedTensor::empty(&q.ctx, &q.data.shape);
+        let out_data = empty_like(&q.ctx, &q.data.shape, &q.data);
         let mask_data = mask.map(|m| &*m.data);
         let opts = AttentionOptions {
             causal,
@@ -2320,9 +2409,9 @@ impl AutogradNode for FlashAttentionNode {
 
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
-        let grad_q = UnifiedTensor::empty(&self.q.ctx, &self.q.data.shape);
-        let grad_k = UnifiedTensor::empty(&self.k.ctx, &self.k.data.shape);
-        let grad_v = UnifiedTensor::empty(&self.v.ctx, &self.v.data.shape);
+        let grad_q = empty_like(&self.q.ctx, &self.q.data.shape, &self.q.data);
+        let grad_k = empty_like(&self.k.ctx, &self.k.data.shape, &self.k.data);
+        let grad_v = empty_like(&self.v.ctx, &self.v.data.shape, &self.v.data);
 
         let mask_data = self.mask.as_ref().map(|m| &*m.data);
         let opts = AttentionOptions {

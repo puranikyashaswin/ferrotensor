@@ -302,6 +302,13 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Whether activations may be f16: the device has `SHADER_F16`, so the
+    /// 16-bit kernels and casts run.
+    #[must_use]
+    pub fn has_act16(&self) -> bool {
+        self.act16.enabled
+    }
+
     /// This engine as on a device without `SHADER_F16`, for tests of what a
     /// 16-bit request does there.
     #[doc(hidden)]

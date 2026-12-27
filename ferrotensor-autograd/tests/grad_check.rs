@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use ferrotensor_autograd::{checkpoint_single, Tensor};
-use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext};
 
 type Op = Box<dyn Fn(&[Tensor], &ComputeEngine) -> Tensor>;
 
@@ -152,6 +152,17 @@ fn cases() -> Vec<Case> {
                 input(&[1, 4, 2, 8], 18),
             ],
             |x, e| Tensor::flash_attention(&x[0], &x[1], &x[2], None, true, 0.0, 0, e),
+        ),
+        case(
+            "flash_attention_window",
+            vec![
+                input(&[1, 4, 2, 8], 16),
+                input(&[1, 4, 2, 8], 17),
+                input(&[1, 4, 2, 8], 18),
+            ],
+            |x, e| {
+                Tensor::flash_attention_windowed(&x[0], &x[1], &x[2], None, (true, 2), 0.0, 0, e)
+            },
         ),
         case(
             "flash_attention_mask",
@@ -387,5 +398,109 @@ fn backward_releases_intermediate_gradients() {
     assert!(
         g1a.iter().any(|g| *g != 0.0),
         "a's gradient should not be all zeros"
+    );
+}
+
+/// The output and the input gradients of `sum(w * f(inputs))`, with the inputs
+/// whose bit is set in `halves` passed to `f` as f16 activations.
+fn run_with_halves(
+    ctx: &Arc<WgpuContext>,
+    engine: &ComputeEngine,
+    case: &Case,
+    halves: u32,
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let leaves: Vec<Tensor> = case
+        .inputs
+        .iter()
+        .map(|(data, shape)| Tensor::new(ctx.clone(), UnifiedTensor::new(ctx, data, shape)))
+        .collect();
+    let inputs: Vec<Tensor> = leaves
+        .iter()
+        .enumerate()
+        .map(|(i, leaf)| {
+            if halves & (1 << i) == 0 {
+                leaf.clone()
+            } else {
+                Tensor::cast(leaf, DType::FP16, engine)
+            }
+        })
+        .collect();
+    let out = Tensor::cast(&(case.f)(&inputs, engine), DType::FP32, engine);
+    let y = read(ctx, &out.data);
+    let w = values(y.len(), 99, false);
+    out.accumulate_grad(engine, &UnifiedTensor::new(ctx, &w, &out.data.shape));
+    out.backward(engine);
+    let grads = leaves
+        .iter()
+        .map(|leaf| match leaf.grad.borrow().as_ref() {
+            Some(g) => {
+                assert_eq!(g.dtype, DType::FP32, "a leaf keeps its own dtype");
+                read(ctx, g)
+            }
+            None => vec![0.0; leaf.data.shape.iter().product()],
+        })
+        .collect();
+    (y, grads)
+}
+
+/// Every op takes f16 activations, in every mix with f32 inputs, and gives
+/// the f32 values: a mix that no kernel takes is cast, never refused.
+#[test]
+fn ops_on_f16_activations_match_f32() {
+    if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping f16 op checks; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
+        return;
+    }
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = ComputeEngine::new(&ctx);
+    if !engine.has_act16() {
+        assert!(
+            std::env::var("FERROTENSOR_REQUIRE_SHADER_F16").as_deref() != Ok("1"),
+            "FERROTENSOR_REQUIRE_SHADER_F16=1 and the device has no SHADER_F16"
+        );
+        eprintln!("skipped: the device has no SHADER_F16");
+        return;
+    }
+    let far = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(
+                0.0f32,
+                |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) },
+            )
+    };
+    let mut failures = Vec::new();
+    for case in cases() {
+        // The `embedding` case reads its table on the host: it is a parameter.
+        if case.name == "embedding" {
+            continue;
+        }
+        let (y, grads) = run_with_halves(&ctx, &engine, &case, 0);
+        for halves in 1..1u32 << case.inputs.len() {
+            let (y_half, grads_half) = run_with_halves(&ctx, &engine, &case, halves);
+            let output = far(&y_half, &y);
+            if output > 1e-2 {
+                failures.push(format!(
+                    "{} {halves:#b}: output off by {output:e}",
+                    case.name
+                ));
+            }
+            for (i, (got, want)) in grads_half.iter().zip(&grads).enumerate() {
+                let gradient = far(got, want);
+                if gradient > 1e-2 {
+                    failures.push(format!(
+                        "{} {halves:#b}: gradient of input {i} off by {gradient:e}",
+                        case.name
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "f16 and f32 differ:\n{}",
+        failures.join("\n")
     );
 }

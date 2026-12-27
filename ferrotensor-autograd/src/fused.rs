@@ -23,7 +23,7 @@
 //! buffer is the only copy a caller needs to keep: it can drop the separate
 //! weights and ask for one back with [`FusedProjections::projection`].
 
-use super::{adapters_enabled, AutogradNode, Tensor, GRAD_ENABLED};
+use super::{adapters_enabled, fallback_f32, AutogradNode, Tensor, GRAD_ENABLED};
 use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, DType, FusedA, FusedOut, FusedSpec, LoraGrad, LoraMirror,
     LoraProj, RopeFreqs, UnifiedTensor, WgpuContext, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
@@ -824,6 +824,8 @@ impl Tensor {
         rows: Option<RowMap>,
         engine: &ComputeEngine,
     ) -> Tensor {
+        // The fused matmul reads f32 activations only.
+        let x = &fallback_f32(x, engine);
         let ctx = &x.ctx;
         let (qw, kw) = (
             geom.n_heads * geom.head_dim,
@@ -908,6 +910,8 @@ impl Tensor {
         proj: &Arc<FusedProjections>,
         engine: &ComputeEngine,
     ) -> Tensor {
+        // The fused matmul reads f32 activations only.
+        let x = &fallback_f32(x, engine);
         let ctx = &x.ctx;
         let shape = x.data.shape.clone();
         let hidden = shape.last().copied().unwrap_or(0);
