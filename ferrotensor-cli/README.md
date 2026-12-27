@@ -1499,8 +1499,9 @@ The step is that of Keller Jordan's implementation,
    Newton-Schulz iterations, `X = a X + (b A + c A A) X` with `A = X X^T`
    (or `A = X^T X` and the product on the other side, whichever `A` is
    smaller) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. It runs on the GPU in
-   f32 with the same matmul kernels as the model, no transpose is written, and
-   Muon reads nothing back from the GPU;
+   f32 with kernels of its own: matrices of one shape go through it together,
+   up to 64 MiB of scratch at a time, no transpose is written, and Muon reads
+   nothing back from the GPU;
 3. the weight is multiplied by `1 - rate * weight_decay` when `--weight-decay`
    is above 0, then changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`
    is the orthogonalised update and `in` and `out` are the two sides of the
