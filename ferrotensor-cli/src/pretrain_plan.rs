@@ -29,8 +29,9 @@ const KEPT_SCALE: f64 = 1.05;
 // Fitted with `KEPT_SCALE`. The likely sources are one matrix's gradient before it is added
 // and the rounding of buffers to size classes; neither is proven.
 const PER_PARAM_BYTES: f64 = 1.0;
-/// Idle bytes the buffer pool keeps, its default cap.
-// `ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES` holds the same number.
+/// Idle bytes counted for the buffer pool: its default cap in the measured runs.
+// The default is now `ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES`, 128 MiB. The
+// estimate has not been fitted again, so it keeps 512.
 const POOL_MIB: f64 = 512.0;
 /// MiB of driver and allocator memory that Ferrotensor does not count, at the least.
 // The measured gap of every flat run up to 370M parameters was 260 to 409 MiB.
@@ -41,12 +42,13 @@ pub(crate) const MARGIN: f64 = 0.15;
 /// The margin on a backend or a GPU the estimate was not measured on:
 /// Metal and DX12, or a GPU that shares system memory.
 pub(crate) const UNMEASURED_MARGIN: f64 = 0.25;
-/// Share of the gradient bytes added to the allowance once they are larger than the pool cap.
+/// Share of the gradient bytes added to the allowance once they are larger than
+/// [`POOL_CAP_BYTES`].
 // Before the pool kept the gradients, the peak of a 1B run grew over 50 steps by 1,527 MiB of
 // untracked memory. This stays until a run on the final build shows the peak flat for a
 // second shape.
 pub(crate) const GRADIENT_ALLOWANCE: f64 = 0.25;
-/// The pool cap in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
+/// The pool cap of the measured runs in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
 const POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// Tokens per sequence the estimate is calibrated for; no other length was
 /// measured.
@@ -70,7 +72,7 @@ const PRESETS: [(&str, usize); 5] = [
 // backward are `layers x tokens x (28 h + 12 f)` bytes (`tokens = batch x seq`), or with
 // `checkpoint` the input of every block plus one block: `tokens x (4 layers h + 28 h + 12 f)`.
 // The logits and their gradient are 8 bytes per value over at most the rows the head forms
-// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
+// whole. The pool adds [`POOL_MIB`] and each parameter [`PER_PARAM_BYTES`].
 pub(crate) fn estimate_pretrain(
     size: &LlamaSize,
     tied: bool,
@@ -107,7 +109,7 @@ fn gradient_bytes(size: &LlamaSize, tied: bool) -> u64 {
 
 /// The smallest budget in MiB on which an estimate of `estimate_mib` fits.
 // It is the estimate times `1 + margin`, plus [`UNTRACKED_MIB`], plus a quarter of the gradient
-// bytes when they are larger than the pool cap.
+// bytes when they are larger than [`POOL_CAP_BYTES`].
 pub(crate) fn needed_budget_mib(
     estimate_mib: u64,
     size: &LlamaSize,
@@ -886,7 +888,7 @@ mod tests {
         // D at batch 1: 18,759 x 1.15 + 400 = 21,972.85, and a quarter of the
         // 3,935.5 MiB of gradients: 983.9.
         assert_eq!(needed_budget_mib(18_759, &d(), false, MARGIN), 22_957);
-        // 100M: gradients (371 MiB) are under the pool cap, no allowance.
+        // 100M: gradients (371 MiB) are under `POOL_CAP_BYTES`, no allowance.
         assert_eq!(needed_budget_mib(4403, &e(), false, MARGIN), 5_464);
         // The wider margin of an unmeasured backend.
         assert_eq!(
@@ -1612,7 +1614,7 @@ mod tests {
     //   logits 8 x 8192 x 4096                                     268,435,456
     //   scratch 1 per parameter                                     98,794,176
     // 4,321,702,797 bytes are 4,121.5 MiB; with the 512 MiB pool, 4,633.
-    // The gradients (377 MiB) are under the pool cap, so the budget needed is
+    // The gradients (377 MiB) are under `POOL_CAP_BYTES`, so the budget needed is
     // 4,633 x 1.15 + 400 = 5,727.95, or x 1.25 + 400 = 6,191.25.
     #[test]
     fn a_tied_100m_shape_is_estimated_without_a_head() {

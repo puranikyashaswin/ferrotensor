@@ -14,10 +14,13 @@
 mod common;
 
 use common::*;
+use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::memory::{wgpu_buffer_size, MemorySnapshot};
 use ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES;
 use ferrotensor_backend::{FlatLayout, MemoryCategory, UnifiedTensor};
+use ferrotensor_graph::ClassifierHead;
 use ferrotensor_trainer::memory::{tag_trainable, MemoryRecorder};
+use ferrotensor_trainer::{ClassifierTrainer, PreferencePair, TrainError};
 use std::io::Write as _;
 
 /// Bytes wgpu allocates for `n` values stored as f32.
@@ -141,7 +144,9 @@ fn memory_report_adds_up_and_does_not_change_training() {
     let mut trainer_on = trainer(&gpu_on, model, 1e-2);
     let mut losses_on = Vec::new();
     for step in 1..=2 {
+        gpu_on.ctx.memory().record_lifetimes();
         let stats = trainer_on.train_step(input, target, &params).expect("step");
+        let log = gpu_on.ctx.memory().take_lifetimes().expect("a recording");
         assert!(stats.optimizer_step);
         losses_on.push(stats.loss);
         let r = recorder.record(format!("optimizer step {step}")).clone();
@@ -169,12 +174,51 @@ fn memory_report_adds_up_and_does_not_change_training() {
         assert!(r.overall_peak_total_bytes >= r.peak_total_bytes);
         assert_eq!(r.live.awaiting_gpu_bytes, 0, "record waits for the GPU");
         assert_eq!(r.pool_cap_bytes, DEFAULT_MAX_POOLED_BYTES);
-        // The peak of this toy model falls in the optimizer step, where the
-        // padded gradient and weight buffers are live with the moments, after
-        // the backward scratch is gone, so scratch is not checked here.
-        for c in [MemoryCategory::Activations, MemoryCategory::Loss] {
-            assert!(r.peak.category(c).allocated_bytes > 0, "{c:?} at the peak");
+        // The peak of this toy model falls in the optimizer step. Backward
+        // released the graph on its way there, so nothing of the forward and
+        // backward pass is left but the adapters' gradients.
+        let counter = counter_bytes(&gpu_on);
+        for category in MemoryCategory::ALL {
+            let expected = match category {
+                MemoryCategory::BaseWeights => (base, 9 * LAYERS + 2),
+                MemoryCategory::Trainable | MemoryCategory::Gradients => (lora, params.len()),
+                // Beside the moments the packed gradients and the new
+                // weights, in the same padded layout.
+                MemoryCategory::OptimizerState => (2 * moments, 4),
+                MemoryCategory::Other => (counter, usize::from(counter > 0)),
+                MemoryCategory::Activations
+                | MemoryCategory::BackwardScratch
+                | MemoryCategory::Loss
+                | MemoryCategory::Staging => (0, 0),
+            };
+            let at_peak = r.peak.category(category);
+            assert_eq!(
+                (at_peak.allocated_bytes, at_peak.buffers as usize),
+                expected,
+                "{category:?} at the peak of step {step}"
+            );
         }
+        // The peak would look the same if the graph were dropped as a whole
+        // after backward. Released, the logits and their gradient are gone
+        // before the first gradient of an adapter is there.
+        let of = |category| log.buffers.iter().filter(move |b| b.category == category);
+        for category in [MemoryCategory::Activations, MemoryCategory::BackwardScratch] {
+            assert!(of(category).next().is_some(), "{category:?} in no buffer");
+        }
+        let logits: Vec<u64> = of(MemoryCategory::Loss)
+            .filter(|b| b.requested_bytes == f32_bytes(input.len() * VOCAB))
+            .map(|b| b.death.expect("a logits buffer outlived the step").event)
+            .collect();
+        assert_eq!(logits.len(), 2, "the logits and their gradient");
+        let first_gradient = of(MemoryCategory::Gradients)
+            .filter_map(|b| b.birth.map(|birth| birth.event))
+            .min()
+            .expect("adapter gradients");
+        assert!(
+            logits.iter().all(|&death| death < first_gradient),
+            "the logits, dropped at {logits:?}, outlived the birth of a gradient at \
+             {first_gradient}"
+        );
         // Between steps only the weights, adapters and the two flat AdamW
         // moment buffers stay live.
         let live = &r.live;
@@ -229,6 +273,123 @@ fn memory_report_adds_up_and_does_not_change_training() {
         bits(&losses_on),
         bits(&losses_off),
         "the memory report changed the loss"
+    );
+}
+
+/// Runs one pass of an accumulation window, first putting the given tensor in
+/// the place of a weight.
+type Pass<'a> = Box<dyn FnMut(Option<Tensor>) -> Result<(), TrainError> + 'a>;
+
+/// A weight that ops made once, before the window, trains what it was made
+/// from like one made anew for each pass, bit for bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_weight_made_once_trains_through_every_pass_of_a_window() {
+    let dir = TempDir::new("made-weight");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = || build_model(&gpu, dir.path());
+    let seq = pattern_sequence();
+    let (input, target) = (&seq[..seq.len() - 1], &seq[1..]);
+    let pairs = &[
+        PreferencePair::from_tokens(&seq[..8], &seq[8..14], &seq[14..22], 64)
+            .expect("both sides fit"),
+    ];
+
+    let supervised = || -> Pass<'_> {
+        let mut trainer = trainer(&gpu, model(), 0.0).with_grad_accum_steps(3);
+        let (_, params) = sorted_lora_params(&trainer.model);
+        Box::new(move |made| {
+            if let Some(weight) = made {
+                trainer.model.layers[0].operator_norm.weight = weight;
+            }
+            trainer.train_step(input, target, &params).map(drop)
+        })
+    };
+    let preference = || -> Pass<'_> {
+        let mut trainer = trainer(&gpu, model(), 0.0).with_grad_accum_steps(3);
+        let (_, params) = sorted_lora_params(&trainer.model);
+        Box::new(move |made| {
+            if let Some(weight) = made {
+                trainer.model.layers[0].operator_norm.weight = weight;
+            }
+            trainer.train_dpo(pairs, 0.1, &params).map(drop)
+        })
+    };
+    let classifier = |in_head: bool| -> Pass<'_> {
+        let (ctx, engine) = (gpu.ctx.clone(), gpu.engine.clone());
+        let head = ClassifierHead::new_seeded(ctx.clone(), HIDDEN, 2, &[1, 2], 7);
+        let mut trainer =
+            ClassifierTrainer::new(model(), head, ctx, engine, 0.0, 0.0).with_grad_accum(3);
+        Box::new(move |made| {
+            let place = if in_head {
+                &mut trainer.head.norms[0]
+            } else {
+                &mut trainer.model.layers[0].operator_norm.weight
+            };
+            if let Some(weight) = made {
+                *place = weight;
+            }
+            trainer.train_batch(&[input], &[1]).map(drop)
+        })
+    };
+
+    // Two passes of the three, so that no optimizer step clears the gradient.
+    let gradient = |name: &str, mut pass: Pass<'_>, anew: bool| -> Vec<u32> {
+        let ones = UnifiedTensor::new(&gpu.ctx, &[1.0; HIDDEN], &[HIDDEN]);
+        let leaf = Tensor::new(gpu.ctx.clone(), ones);
+        let make = || Tensor::silu(&leaf, &gpu.engine);
+        for (number, made) in [(1, Some(make())), (2, anew.then(make))] {
+            let ran = pass(made);
+            assert!(ran.is_ok(), "{name}, pass {number}: {ran:?}");
+        }
+        let grad = leaf.grad.borrow().clone().expect("a gradient");
+        let grad = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback");
+        let largest = grad.iter().fold(0.0f32, |m, g| m.max(g.abs()));
+        assert!(largest > 1e-4, "{name}: {largest}");
+        grad.iter().map(|g| g.to_bits()).collect()
+    };
+    let compare = |name: &str, [once, anew]: [Pass<'_>; 2]| {
+        assert_eq!(
+            gradient(name, once, false),
+            gradient(name, anew, true),
+            "{name}"
+        );
+    };
+    compare("supervised", [supervised(), supervised()]);
+    compare("preference", [preference(), preference()]);
+    compare("classifier", [classifier(false), classifier(false)]);
+    compare("classifier head", [classifier(true), classifier(true)]);
+}
+
+/// A pass over a detached copy of a made weight leaves the ops behind it to
+/// their owner, who gets silu'(1) from backward through them.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pass_releases_no_op_behind_a_detached_weight() {
+    let dir = TempDir::new("detached-weight");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let mut trainer = trainer(&gpu, build_model(&gpu, dir.path()), 0.0);
+    let (_, params) = sorted_lora_params(&trainer.model);
+    let ones = UnifiedTensor::new(&gpu.ctx, &[1.0; HIDDEN], &[HIDDEN]);
+    let leaf = Tensor::new(gpu.ctx.clone(), ones);
+    let made = Tensor::silu(&leaf, &gpu.engine);
+    trainer.model.layers[0].operator_norm.weight = Tensor {
+        requires_grad: false,
+        ..made.clone()
+    };
+    let seq = pattern_sequence();
+    trainer
+        .train_step(&seq[..seq.len() - 1], &seq[1..], &params)
+        .expect("a pass");
+    assert!(leaf.grad.borrow().is_none(), "the pass trained the leaf");
+    made.backward(&gpu.engine);
+    let grad = leaf.grad.borrow().clone().expect("a gradient");
+    let grad = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback");
+    assert!(
+        grad.iter().all(|g| (g - 0.927_670_5).abs() < 1e-5),
+        "{grad:?}"
     );
 }
 
