@@ -1352,6 +1352,28 @@ pub(crate) async fn build_run(
     })
 }
 
+/// Rejects `ModelArgs` and `KvCacheArgs` flags that `qwen4_moe` runs ignore.
+pub(crate) fn reject_unsupported_model_flags(
+    model: &crate::ModelArgs,
+    kv_cache: &crate::KvCacheArgs,
+) -> Result<()> {
+    if model.device == crate::Device::Cpu {
+        return Err(unmet("--device cpu is not supported for qwen4_moe models"));
+    }
+    if model.q8_weights {
+        return Err(unmet("--q8-weights is not supported for qwen4_moe models"));
+    }
+    if model.q4_weights {
+        return Err(unmet("--q4-weights is not supported for qwen4_moe models"));
+    }
+    if kv_cache.f32_kv_cache {
+        return Err(unmet(
+            "--f32-kv-cache is not supported for qwen4_moe models",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `generate` for a Qwen4 model.
 pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
@@ -1362,6 +1384,10 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
+    if args.no_kv_cache {
+        return Err(unmet("--no-kv-cache is not supported for qwen4_moe models"));
+    }
     args.qwen4.apply_fast(&mut args.sampling);
     let fast = args.qwen4.fast;
     if fast && (args.speculate.is_set() || args.trace.is_some() || args.dump_layers.is_some()) {
@@ -1369,6 +1395,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             "--fast does not run with --speculate, --trace or --dump-layers",
         ));
     }
+    args.speculate.explain_unused_qwen4();
     let config = load_config(&input)?;
     let tokenizer = Arc::new(load_tokenizer(&input)?);
     let prompt = tokenizer.encode(&args.prompt)?;
@@ -1652,6 +1679,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
     if args.speculate.is_set() {
         return Err(unmet(
             "--speculate is not supported by chat for qwen4_moe models",

@@ -1070,6 +1070,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         seed: args.seed,
         sample_prompt: None,
         lite: false,
+        lite_given: crate::LiteGiven::default(),
         checkpoint_blocks: settings.checkpoint_blocks,
         length_bucket: None,
         world_size: 1,

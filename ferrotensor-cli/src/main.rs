@@ -627,9 +627,12 @@ struct TrainArgs {
     /// Generate from this prompt after training (a quick sanity check).
     #[arg(long)]
     sample_prompt: Option<String>,
-    /// Consumer-hardware preset: seq-len 128, rank 4, grad-accum 8 unless set.
+    /// Consumer-hardware preset: seq-len 128, rank 4 (alpha 8), grad-accum 8 unless set.
     #[arg(long)]
     lite: bool,
+    /// Which `--lite`-managed flags were explicitly given on the command line.
+    #[arg(skip)]
+    pub(crate) lite_given: LiteGiven,
     /// Recompute each decoder block during backward instead of keeping its
     /// activations: less GPU memory for a second forward pass through every
     /// block per step. Printed losses and gradient norms are unchanged in the
@@ -669,6 +672,72 @@ struct TrainArgs {
     /// goes to stderr.
     #[arg(long)]
     json: bool,
+}
+
+/// Which `--lite`-managed `train` flags were explicitly passed on the command
+/// line.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiteGiven {
+    pub(crate) tracked: bool,
+    pub(crate) seq_len: bool,
+    pub(crate) lora_rank: bool,
+    pub(crate) lora_alpha: bool,
+    pub(crate) grad_accum: bool,
+}
+
+impl LiteGiven {
+    fn from_matches(matches: Option<&clap::ArgMatches>) -> Self {
+        use clap::parser::ValueSource;
+        let given = |id: &str| {
+            matches
+                .and_then(|m| m.value_source(id))
+                .is_some_and(|src| src == ValueSource::CommandLine)
+        };
+        Self {
+            tracked: matches.is_some(),
+            seq_len: given("seq_len"),
+            lora_rank: given("lora_rank"),
+            lora_alpha: given("lora_alpha"),
+            grad_accum: given("grad_accum"),
+        }
+    }
+}
+
+impl TrainArgs {
+    /// Applies the `--lite` preset to any setting the user did not explicitly
+    /// pass on the command line.
+    fn apply_lite(&mut self) {
+        if !self.lite {
+            return;
+        }
+        let (seq_set, rank_set, alpha_set, accum_set) = if self.lite_given.tracked {
+            (
+                self.lite_given.seq_len,
+                self.lite_given.lora_rank,
+                self.lite_given.lora_alpha,
+                self.lite_given.grad_accum,
+            )
+        } else {
+            (
+                self.data.seq_len != 256,
+                self.lora_rank != 8,
+                (self.lora_alpha - 16.0).abs() > f32::EPSILON,
+                self.grad_accum != 4,
+            )
+        };
+        if !seq_set {
+            self.data.seq_len = 128;
+        }
+        if !rank_set {
+            self.lora_rank = 4;
+            if !alpha_set {
+                self.lora_alpha = 8.0;
+            }
+        }
+        if !accum_set {
+            self.grad_accum = 8;
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -953,7 +1022,8 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
                 .map_or_else(finetune::UserSet::default, finetune::UserSet::from_matches);
             finetune::run(*args, user_set)?;
         }
-        Command::Train(args) => {
+        Command::Train(mut args) => {
+            args.lite_given = LiteGiven::from_matches(matches.subcommand_matches("train"));
             let summary = pollster::block_on(train(*args))?;
             if json {
                 print_json(&summary)?;
@@ -962,7 +1032,13 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Eval(args) => pollster::block_on(eval(args))?,
         Command::Generate(args) => pollster::block_on(generate(args))?,
         Command::Chat(args) => pollster::block_on(chat::run(args))?,
-        Command::Serve(args) => pollster::block_on(serve::run(args))?,
+        Command::Serve(mut args) => {
+            args.max_context_set = matches
+                .subcommand_matches("serve")
+                .and_then(|m| m.value_source("max_context"))
+                .is_some_and(|src| src == clap::parser::ValueSource::CommandLine);
+            pollster::block_on(serve::run(args))?;
+        }
         Command::ClassifyTrain(args) => pollster::block_on(classify::classify_train(*args))?,
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
@@ -2739,19 +2815,7 @@ async fn train_with_flag(
     interrupted: &Arc<std::sync::atomic::AtomicBool>,
     catch_sigint: bool,
 ) -> Result<TrainSummary> {
-    if args.lite {
-        // Explicit flags win; only defaults are replaced.
-        if args.data.seq_len == 256 {
-            args.data.seq_len = 128;
-        }
-        if args.lora_rank == 8 {
-            args.lora_rank = 4;
-            args.lora_alpha = 8.0;
-        }
-        if args.grad_accum == 4 {
-            args.grad_accum = 8;
-        }
-    }
+    args.apply_lite();
     keep_best::validate(
         args.keep_best,
         args.patience,
@@ -6314,5 +6378,91 @@ mod tests {
         let (_, off) = run_with_drafts(&base, &model, &prompt, 12, cache.as_mut(), 0);
         assert_eq!((off.draft_proposed, off.draft_accepted), (0, 0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lite_preset_respects_explicit_flags_even_when_matching_defaults() {
+        let parse_train = |extra: &[&str]| {
+            let mut argv = vec!["ferrotensor", "train", "--model", "m", "--data", "d"];
+            argv.extend_from_slice(extra);
+            let matches = Cli::command().try_get_matches_from(argv).unwrap();
+            let cli = Cli::from_arg_matches(&matches).unwrap();
+            let Command::Train(mut args) = cli.command else {
+                panic!("expected train command");
+            };
+            args.lite_given = LiteGiven::from_matches(matches.subcommand_matches("train"));
+            args.apply_lite();
+            args
+        };
+
+        let plain = parse_train(&["--lite"]);
+        assert_eq!(
+            (
+                plain.data.seq_len,
+                plain.lora_rank,
+                plain.lora_alpha,
+                plain.grad_accum
+            ),
+            (128, 4, 8.0, 8)
+        );
+
+        let rank8 = parse_train(&["--lite", "--lora-rank", "8"]);
+        assert_eq!(
+            (
+                rank8.data.seq_len,
+                rank8.lora_rank,
+                rank8.lora_alpha,
+                rank8.grad_accum
+            ),
+            (128, 8, 16.0, 8)
+        );
+
+        let rank16 = parse_train(&["--lite", "--lora-rank", "16"]);
+        assert_eq!((rank16.lora_rank, rank16.lora_alpha), (16, 16.0));
+
+        let alpha32 = parse_train(&["--lite", "--lora-alpha", "32"]);
+        assert_eq!((alpha32.lora_rank, alpha32.lora_alpha), (4, 32.0));
+
+        let alpha16 = parse_train(&["--lite", "--lora-alpha", "16"]);
+        assert_eq!((alpha16.lora_rank, alpha16.lora_alpha), (4, 16.0));
+
+        let explicit_defaults = parse_train(&[
+            "--lite",
+            "--seq-len",
+            "256",
+            "--lora-rank",
+            "8",
+            "--lora-alpha",
+            "16",
+            "--grad-accum",
+            "4",
+        ]);
+        assert_eq!(
+            (
+                explicit_defaults.data.seq_len,
+                explicit_defaults.lora_rank,
+                explicit_defaults.lora_alpha,
+                explicit_defaults.grad_accum
+            ),
+            (256, 8, 16.0, 4)
+        );
+
+        // Untracked fallback when TrainArgs is built without ArgMatches.
+        let cli = parse(&[
+            "train",
+            "--model",
+            "m",
+            "--data",
+            "d",
+            "--lite",
+            "--lora-alpha",
+            "32",
+        ])
+        .unwrap();
+        let Command::Train(mut untracked) = cli.command else {
+            panic!("expected train command");
+        };
+        untracked.apply_lite();
+        assert_eq!((untracked.lora_rank, untracked.lora_alpha), (4, 32.0));
     }
 }
