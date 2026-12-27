@@ -959,12 +959,11 @@ impl ComputeEngine {
     /// work than one dispatch should take is split as
     /// [`sram_loop_forward`](Self::sram_loop_forward) is.
     ///
-    /// Above 64 values a row this is slower than the ordinary kernels, and at
-    /// one step it is slower at 64 too. On an NVIDIA L4 (Vulkan), with a gated
-    /// step, K = 8 and 1 and 64 rows, it ran 0.94 to 1.08 times as fast as
-    /// they did at 64 values; wider states (256 and 1024 values) were slower in
-    /// direct engine calls, and `Tensor::sram_loop` runs those as the ordinary
-    /// ops. Metal and DX12 are not measured.
+    /// Recomputing the states takes matrix products that
+    /// [`sram_loop_backward_train`](Self::sram_loop_backward_train) does not,
+    /// so a call that trains should run forward with
+    /// [`sram_loop_forward_train`](Self::sram_loop_forward_train) and back
+    /// with that one.
     ///
     /// # Errors
     ///
