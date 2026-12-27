@@ -55,9 +55,9 @@ const GRAM_PARTS: [usize; 2] = [3, NS_STEPS - 3];
 
 /// Whether a matrix of this shape is orthogonalised through the Gram matrix of
 /// its shorter side: when its longer side is at least twice the shorter one.
-/// There every iteration stays on the shorter side and the matrix itself is
-/// multiplied only once per part, which takes fewer multiply-adds; a squarer
-/// matrix is cheaper to iterate itself.
+/// Every iteration then stays on the shorter side and the matrix itself is
+/// multiplied only once per part, which takes fewer multiply-adds. The saving
+/// shrinks as the shape nears a square, so the limit keeps a margin.
 fn on_gram(rows: usize, cols: usize) -> bool {
     rows.max(cols) >= 2 * rows.min(cols)
 }
