@@ -138,7 +138,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   `training_state.json` (read by `ferrotensor monitor`). A first Ctrl-C during
   `train`, `finetune` or `pretrain` finishes the current optimizer step, saves
   the adapter and its state, prints the step and the `--resume FILE` to pass,
-  and exits with 130; a second Ctrl-C ends the process at once.
+  and exits with 130; a second Ctrl-C ends the process at once. SIGTERM and
+  SIGUSR1 save and exit with 0 (see
+  [Stopping a run and resuming it](#stopping-a-run-and-resuming-it)).
 - `--train-modules` picks what trains: `lora` (the default), or base weights
   by group: `attn`, `mlp`, `norm`, `head`, `all` (every base weight but the
   token embedding), `embed` (only the token embedding) and `full` (`all`
@@ -242,7 +244,9 @@ invalid or this machine cannot meet the request: a missing model or data file,
 a flag value out of range, no GPU adapter, or no configuration that fits.
 clap's usage errors also exit with 2. A training run that a first Ctrl-C stopped after saving
 exits with 130; with `--json` its error object also has `step`, `saved` and
-`resume`.
+`resume`. A training run that SIGTERM or SIGUSR1 stopped after saving exits
+with 0; with `--json` stdout carries
+`{"preempted", "step", "saved", "resume"}`.
 
 ## Frozen base weights: f16, f32 or 4-bit (experimental)
 
@@ -421,6 +425,49 @@ run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
 took the held-out loss from 2.6474 to 1.0612. The full table is in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 
+## Stopping a run and resuming it
+
+`train`, `finetune` and `pretrain` write checkpoints on a second thread. A
+save asks the GPU for one copy of the values and training goes on at once: the
+second thread waits for the copy and writes the files, one write at a time. The
+copy shares the GPU's one queue with training, so the step after a save takes
+longer: about 0.29 s for the 1.2 GB of a 100 million parameter model on one
+NVIDIA L4. A save that comes due while one is still being written waits for it.
+A save holds the values in host memory until it has written them: up to 16 bytes
+for each trained value (the weight, its two optimizer moments and the gradient
+of an open accumulation window, in f32), and up to 24 for a moment while they
+are read back. With `--save-every` of 100 or less, the buffers the copy goes
+into stay from one save to the next, so that they are not made anew. Each file
+is written under a temporary name, synced and renamed.
+`<adapter>.state.safetensors` is renamed first and holds the whole checkpoint
+(weights, optimizer moments, the gradients of an open accumulation window and
+the position in the data), so a kill during a write leaves the checkpoint
+before it, and `--resume` rewrites the adapter
+from the state file when a kill came between the renames. It rewrites only the
+files that save was replacing. When it finds others beside the state file
+(another run's, or an older adapter copied back), it changes nothing and names
+them: with a `.state.json` among them it exits with code 2, and without one it
+goes on from the weights in the adapter alone. The weights are therefore on
+disk twice.
+
+- SIGTERM or SIGUSR1 (Unix: what a preempted SLURM job or cloud spot instance
+  gets) finishes the micro-batch that is running and any save in flight, saves,
+  prints one line with the `--resume` to pass and exits with 0. A second SIGTERM
+  or SIGUSR1 changes nothing. A signal during an evaluation is honoured once it
+  has finished.
+  A signal that arrives before training starts (while `pretrain` tokenizes
+  its data or `finetune` plans) ends the process as before, and so do the
+  signals with `--world-size` above 1.
+- A first Ctrl-C (SIGINT) finishes the optimizer step, saves and exits with
+  130; a second one ends the process at once.
+- `--resume` with the same data and flags on the same machine continues bit for
+  bit: the next steps log the losses and train the weights of a run that never
+  stopped. The tests check this with real signals on a software GPU. A resume
+  with another batch size, accumulation, task or data, and a checkpoint from
+  0.7.6 or earlier, instead skips the data of the trained steps and says on
+  stderr that it is not bit for bit. `FERROTENSOR_AUTOTUNE` can pick other
+  kernels after a resume, which changes the rounding.
+
 ## Keep the best adapter: `--keep-best` and `--patience`
 
 On a small data set the held-out loss reaches its lowest value long before
@@ -456,11 +503,12 @@ ferrotensor finetune --model ./data/models/SmolLM2-135M-Instruct \
 `--resume` after a `--keep-best` run continues from the file you give it.
 The adapter file and its `.state.json` and `.state.safetensors` are one
 checkpoint of the kept step, so resuming from the adapter file continues from
-that step and drops the later ones. `--save-every` and the Ctrl-C save of a
-`--keep-best` run go to a second checkpoint, the adapter path with `.last`
-before the extension (`lora_adapters.last.safetensors`), because the adapter
-path holds the best step. To continue an interrupted run from the step where
-it stopped, use `--resume` with the `.last` file.
+that step and drops the later ones. `--save-every` and the Ctrl-C, SIGTERM
+and SIGUSR1 saves of a `--keep-best` run go to a second checkpoint, the
+adapter path with `.last` before the extension
+(`lora_adapters.last.safetensors`), because the adapter path holds the best
+step. To continue an interrupted run from the step where it stopped, use
+`--resume` with the `.last` file.
 
 The adapter file of the best step also carries that step and its held-out
 loss in its own metadata (`keep_best_step` and `keep_best_eval_loss`), and every
@@ -1187,7 +1235,7 @@ reuses the saved `tokenizer.json` and never learns it again; when its size
 differs from what `--tokenizer` and `--vocab-size` ask for, it exits with 2.
 Without
 `--resume`, an `--out` that already holds `model.safetensors` or `init/` is
-refused. A run that stops early (Ctrl-C, a crash) leaves no
+refused. A run that stops early (Ctrl-C, SIGTERM, a crash) leaves no
 `model.safetensors`, so `generate` refuses the directory and names
 `pretrain --resume`; a resume with `--max-steps` at or below the step in
 `training_state.json` trains nothing and exports the weights saved at that

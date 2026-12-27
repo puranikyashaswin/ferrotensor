@@ -3175,6 +3175,23 @@ fn lowest_after_a_step(rows: &[(u64, f64)]) -> (u64, f64) {
     best
 }
 
+/// The line of a new best step is printed while its adapter is still being
+/// written, so it must not call the adapter saved: here the write fails.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_best_step_that_cannot_be_written_is_not_called_saved() {
+    let run = KeepBestRun::new("keep-best-blocked");
+    // The state file is written under this name first; a directory of the name
+    // makes that write fail.
+    let blocked = "lora_adapters.safetensors.state.safetensors.tmp";
+    std::fs::create_dir(run.out.path().join(blocked)).expect("a directory in the way");
+    let failed = run.train(24, &["--keep-best", "--eval-every", "2"]);
+    let stderr = text(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("best:   step 2, eval loss "), "{stderr}");
+    assert!(!stderr.contains(", saved"), "{stderr}");
+}
+
 /// `--keep-best` makes the saved adapter the one with the lowest held-out
 /// loss: `eval --lora` on the file gives the lowest logged loss, which is
 /// below the loss after the last step, and `best_step` names that step.
