@@ -80,7 +80,7 @@ pub use qwen4_step::{
 };
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
-pub use sram_loop::{LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError};
+pub use sram_loop::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };

@@ -12,6 +12,12 @@
 //! [`ComputeEngine::sram_loop_takes_kernels`] says where the tape takes them,
 //! and everywhere else it runs the same steps as the ordinary ops.
 //!
+//! A forward that will be run back,
+//! [`ComputeEngine::sram_loop_forward_train`], also saves the input state and
+//! the linear outputs of its first eight steps in one buffer whose size does
+//! not depend on K. Up to eight steps the backward reads them; above that it
+//! recomputes every state.
+//!
 //! No dispatch is to run long enough for a driver's watchdog: rows beyond what
 //! one dispatch should take go to further dispatches, each submitted on its
 //! own, and a loop too long for one workgroup is refused.
@@ -31,6 +37,9 @@ const BACKWARD: &str = include_str!("../shaders/sram_loop_backward.wgsl");
 const LANES: u32 = 64;
 /// The most states the backward keeps in workgroup memory besides h0.
 const MAX_SLOTS: u32 = 3;
+/// The steps a training forward saves for its backward, the most the tape
+/// takes as kernels. The buffer has this many places whatever K is.
+const SAVED_STEPS: u32 = 8;
 // The bounds on work are in multiply-adds, one for each weight a row reads.
 /// The most one workgroup does in one dispatch. A workgroup cannot be split,
 /// so a loop that needs more is refused and runs as ordinary ops.
@@ -142,6 +151,27 @@ pub struct LoopGrads {
     pub gate: Option<(UnifiedTensor, UnifiedTensor)>,
 }
 
+/// What [`ComputeEngine::sram_loop_forward_train`] keeps for
+/// [`ComputeEngine::sram_loop_backward_train`]: the call's spec and shapes
+/// and, where the device holds them, the input state and linear outputs of its
+/// first eight steps.
+#[derive(Debug, Clone)]
+pub struct LoopSaved {
+    spec: LoopSpec,
+    dims: Dims,
+    /// h, a and, gated, g of each of the eight places, each `[M, H]`, in the
+    /// order the shaders index them; `None` when the backward recomputes.
+    steps: Option<UnifiedTensor>,
+}
+
+impl LoopSaved {
+    /// Whether the backward reads what was saved instead of recomputing.
+    #[doc(hidden)]
+    pub fn reads_saved_steps(&self) -> bool {
+        self.steps.is_some() && self.spec.steps <= SAVED_STEPS
+    }
+}
+
 /// Why a loop call did not run as a kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SramLoopError {
@@ -164,7 +194,7 @@ impl std::fmt::Display for SramLoopError {
 impl std::error::Error for SramLoopError {}
 
 /// Rows M, width H and the gate of a call.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dims {
     rows: u32,
     hidden: u32,
@@ -232,6 +262,49 @@ fn dims(
     }
 }
 
+/// [`dims`], and `out` is f32 of `h`'s size in a buffer of its own.
+fn forward_dims(
+    h: &UnifiedTensor,
+    weights: &LoopWeights<'_>,
+    spec: LoopSpec,
+    out: &UnifiedTensor,
+) -> Result<Dims, SramLoopError> {
+    let dims = dims(h, weights, spec)?;
+    if out.dtype != DType::FP32 || elements(out) != elements(h) {
+        return Err(SramLoopError::Input(format!(
+            "out must be f32 of shape {:?}, is {:?} {:?}",
+            h.shape, out.dtype, out.shape
+        )));
+    }
+    let mut read = vec![h, weights.norm, weights.linear, weights.bias];
+    if let Some((matrix, bias)) = weights.gate {
+        read.extend([matrix, bias]);
+    }
+    if read.iter().any(|t| t.buffer() == out.buffer()) {
+        return Err(SramLoopError::Input(
+            "out shares a buffer with an input".into(),
+        ));
+    }
+    Ok(dims)
+}
+
+/// [`dims`], and `grad_out` is f32 of `h`'s size.
+fn backward_dims(
+    h: &UnifiedTensor,
+    weights: &LoopWeights<'_>,
+    spec: LoopSpec,
+    grad_out: &UnifiedTensor,
+) -> Result<Dims, SramLoopError> {
+    let dims = dims(h, weights, spec)?;
+    if grad_out.dtype != DType::FP32 || elements(grad_out) != elements(h) {
+        return Err(SramLoopError::Input(format!(
+            "grad_out must be f32 of shape {:?}, is {:?} {:?}",
+            h.shape, grad_out.dtype, grad_out.shape
+        )));
+    }
+    Ok(dims)
+}
+
 /// How the workgroups of one kernel split a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Plan {
@@ -274,6 +347,14 @@ fn plan(h4: u32, max_lanes: u32, max_bytes: u32, gated: bool, backward: bool) ->
         0
     };
     Some(Plan { lanes, rows, slots })
+}
+
+/// Bytes of the buffer a training forward saves its steps into.
+fn saved_bytes(dims: Dims) -> u64 {
+    let kinds = 2 + u64::from(dims.gated);
+    (4 * u64::from(SAVED_STEPS) * kinds)
+        .saturating_mul(u64::from(dims.rows))
+        .saturating_mul(u64::from(dims.hidden))
 }
 
 /// Matrix-vector products one row costs the backward with a kept state every
@@ -344,6 +425,8 @@ pub(super) struct Key {
     gated: bool,
     act: LoopAct,
     residual: bool,
+    /// The forward saves its steps, or the backward reads them.
+    saved: bool,
 }
 
 /// The WGSL module of `key`: its sizes and activation, then the shared step
@@ -354,6 +437,7 @@ fn source(key: Key) -> String {
     let mut src = format!(
         "const H: u32 = {}u;\nconst H4: u32 = {}u;\nconst R: u32 = {}u;\n\
          const WG: u32 = {}u;\nconst SLOTS: u32 = {}u;\nconst RESIDUAL: bool = {};\n\
+         const SAVED: u32 = {SAVED_STEPS}u;\nconst KINDS: u32 = {}u;\n\
          fn loop_act(x: vec4<f32>) -> vec4<f32> {{\n    return {act};\n}}\n\
          fn loop_back(lam: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{\n    return {back};\n}}\n",
         key.hidden,
@@ -362,17 +446,23 @@ fn source(key: Key) -> String {
         key.plan.lanes,
         key.plan.slots,
         key.residual,
+        2 + u32::from(key.gated),
     );
     let body = if key.backward { BACKWARD } else { FORWARD };
     for part in [COMMON, body] {
-        let mut keep = true;
+        // The open blocks, outermost first; a line is kept when all are on.
+        let mut open = Vec::new();
         for line in part.lines() {
             match line.trim() {
-                "//#gated" => keep = key.gated,
-                "//#plain" => keep = !key.gated,
-                "//#slots" => keep = key.plan.slots > 0,
-                "//#end" => keep = true,
-                _ if keep => {
+                "//#gated" => open.push(key.gated),
+                "//#plain" => open.push(!key.gated),
+                "//#slots" => open.push(key.plan.slots > 0),
+                "//#saved" => open.push(key.saved),
+                "//#unsaved" => open.push(!key.saved),
+                "//#end" => {
+                    open.pop();
+                }
+                _ if open.iter().all(|&on| on) => {
                     src.push_str(line);
                     src.push('\n');
                 }
@@ -440,13 +530,16 @@ impl ComputeEngine {
             .clone()
     }
 
-    /// The plan and kernels of one direction, or why it cannot run.
+    /// The plan and kernels of one direction, or why it cannot run. `saved`
+    /// asks for the forward that saves its steps or the backward that reads
+    /// them.
     fn sram_loop_route(
         &self,
         ctx: &WgpuContext,
         dims: Dims,
         spec: LoopSpec,
         backward: bool,
+        saved: bool,
     ) -> Result<Route, SramLoopError> {
         let no = |why: String| {
             log::debug!("sram_loop: no kernel: {why}");
@@ -457,7 +550,14 @@ impl ComputeEngine {
         }
         let h4 = dims.hidden / 4;
         let limits = ctx.device.limits();
-        let buffers = if backward { 7 } else { 5 } + 2 * u32::from(dims.gated);
+        let gates = u32::from(dims.gated);
+        let buffers = match (backward, saved) {
+            (false, false) => 5 + 2 * gates,
+            (false, true) => 6 + 2 * gates,
+            (true, false) => 7 + 2 * gates,
+            // h, the bias and the gate bias are not read.
+            (true, true) => 6 + gates,
+        };
         if buffers > limits.max_storage_buffers_per_shader_stage {
             return Err(no(format!(
                 "needs {buffers} storage buffers per stage, this device allows {}",
@@ -477,12 +577,32 @@ impl ComputeEngine {
                 dims.hidden, profile.max_workgroup_storage_bytes
             )));
         };
-        let (stride, matvecs) = if backward {
-            let stride = spec.steps.div_ceil(plan.slots + 1);
-            (stride, backward_matvecs(spec.steps, stride))
+        // A backward that reads the saved steps recomputes none, so it keeps
+        // no state and needs two products a step.
+        let plan = if backward && saved {
+            Plan { slots: 0, ..plan }
         } else {
-            (spec.steps, u64::from(spec.steps))
+            plan
         };
+        let (stride, matvecs) = match (backward, saved) {
+            (false, _) => (spec.steps, u64::from(spec.steps)),
+            (true, true) => (spec.steps, 2 * u64::from(spec.steps)),
+            (true, false) => {
+                let stride = spec.steps.div_ceil(plan.slots + 1);
+                (stride, backward_matvecs(spec.steps, stride))
+            }
+        };
+        if saved {
+            let bytes = saved_bytes(dims);
+            let binding = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            if bytes > binding {
+                return Err(no(format!(
+                    "{bytes} bytes of saved steps are more than a binding may be"
+                )));
+            }
+        }
         let chunk_work = u64::from(plan.rows.min(dims.rows))
             .saturating_mul(u64::from(dims.hidden) * u64::from(dims.hidden))
             .saturating_mul(1 + u64::from(dims.gated))
@@ -513,6 +633,7 @@ impl ComputeEngine {
             gated: dims.gated,
             act: spec.act,
             residual: spec.residual,
+            saved,
         };
         let kernels = self.sram_loop_kernels(ctx, key).map_err(no)?;
         Ok(Route {
@@ -543,9 +664,9 @@ impl ComputeEngine {
         train: bool,
     ) -> Result<(), SramLoopError> {
         let dims = dims(h, weights, spec)?;
-        self.sram_loop_route(ctx, dims, spec, false)?;
+        self.sram_loop_route(ctx, dims, spec, false, false)?;
         if train {
-            self.sram_loop_route(ctx, dims, spec, true)?;
+            self.sram_loop_route(ctx, dims, spec, true, false)?;
         }
         Ok(())
     }
@@ -595,7 +716,7 @@ impl ComputeEngine {
         spec: LoopSpec,
     ) -> Result<bool, SramLoopError> {
         let dims = dims(h, weights, spec)?;
-        let route = self.sram_loop_route(ctx, dims, spec, true)?;
+        let route = self.sram_loop_route(ctx, dims, spec, true, false)?;
         let chunks = dims.rows.div_ceil(route.plan.rows);
         let slice = slice_layout(dims.hidden / 4, dims.gated).1;
         let binding = ctx.device.limits().max_storage_buffer_binding_size;
@@ -648,31 +769,115 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         max_dispatch_work: u64,
     ) -> Result<(), SramLoopError> {
-        let dims = dims(h, weights, spec)?;
-        if out.dtype != DType::FP32 || elements(out) != elements(h) {
-            return Err(SramLoopError::Input(format!(
-                "out must be f32 of shape {:?}, is {:?} {:?}",
-                h.shape, out.dtype, out.shape
-            )));
-        }
+        let dims = forward_dims(h, weights, spec, out)?;
+        let route = self.sram_loop_route(ctx, dims, spec, false, false)?;
+        self.run_loop_forward(
+            ctx,
+            h,
+            weights,
+            spec,
+            out,
+            dims,
+            &route,
+            None,
+            max_dispatch_work,
+        );
+        Ok(())
+    }
+
+    /// [`sram_loop_forward`](Self::sram_loop_forward) for a call that will be
+    /// run back with
+    /// [`sram_loop_backward_train`](Self::sram_loop_backward_train): it also
+    /// saves the input state and linear outputs of the first eight steps, in
+    /// one buffer whose size depends on the rows and their width and not on
+    /// the number of steps. Where the device cannot hold that buffer it saves
+    /// nothing, and the backward recomputes.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_forward`](Self::sram_loop_forward).
+    pub fn sram_loop_forward_train(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        out: &UnifiedTensor,
+    ) -> Result<LoopSaved, SramLoopError> {
+        self.sram_loop_forward_train_split(ctx, h, weights, spec, out, MAX_DISPATCH_WORK)
+    }
+
+    /// [`sram_loop_forward_train`](Self::sram_loop_forward_train) with
+    /// `max_dispatch_work` multiply-adds as the bound on one dispatch, for
+    /// tests of where it splits.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_forward`](Self::sram_loop_forward).
+    #[doc(hidden)]
+    pub fn sram_loop_forward_train_split(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        out: &UnifiedTensor,
+        max_dispatch_work: u64,
+    ) -> Result<LoopSaved, SramLoopError> {
+        let dims = forward_dims(h, weights, spec, out)?;
+        let (route, steps) = match self.sram_loop_route(ctx, dims, spec, false, true) {
+            Ok(route) => {
+                // Within a binding, or the route would have been refused.
+                let values = (saved_bytes(dims) / 4) as usize;
+                (route, Some(UnifiedTensor::empty(ctx, &[values])))
+            }
+            Err(_) => (self.sram_loop_route(ctx, dims, spec, false, false)?, None),
+        };
+        self.run_loop_forward(
+            ctx,
+            h,
+            weights,
+            spec,
+            out,
+            dims,
+            &route,
+            steps.as_ref(),
+            max_dispatch_work,
+        );
+        Ok(LoopSaved { spec, dims, steps })
+    }
+
+    /// Records the dispatches of a forward of checked shapes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call's own arguments, its route and where to save"
+    )]
+    fn run_loop_forward(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        out: &UnifiedTensor,
+        dims: Dims,
+        route: &Route,
+        steps: Option<&UnifiedTensor>,
+        max_dispatch_work: u64,
+    ) {
         let mut entries: Vec<(u32, &dyn Arg)> = vec![
             (1, h.buffer()),
             (2, weights.norm.buffer()),
             (3, weights.linear.buffer()),
             (4, weights.bias.buffer()),
         ];
-        let mut read = vec![h, weights.norm, weights.linear, weights.bias];
         if let Some((matrix, bias)) = weights.gate {
             entries.push((5, matrix.buffer()));
             entries.push((6, bias.buffer()));
-            read.extend([matrix, bias]);
         }
-        if read.iter().any(|t| t.buffer() == out.buffer()) {
-            return Err(SramLoopError::Input(
-                "out shares a buffer with an input".into(),
-            ));
+        entries.push((7, out.buffer()));
+        if let Some(steps) = steps {
+            entries.push((10, steps.buffer()));
         }
-        let route = self.sram_loop_route(ctx, dims, spec, false)?;
         let chunks = dims.rows.div_ceil(route.plan.rows);
         let per_dispatch = chunks_within(max_dispatch_work, route.chunk_work);
         // Split, each dispatch gets a command buffer of its own.
@@ -686,17 +891,16 @@ impl ComputeEngine {
             let end = dims
                 .rows
                 .min((first + count).saturating_mul(route.plan.rows));
-            let params = params(ctx, &[end, spec.steps, spec.eps.to_bits(), first]);
+            let eps = spec.eps.to_bits();
+            let params = params(ctx, &[end, spec.steps, eps, first, dims.rows, 0, 0, 0]);
             let mut entries = entries.clone();
             entries.push((0, &params));
-            entries.push((7, out.buffer()));
             self.run(ctx, &route.kernels.main, &entries, grid(count));
             if split {
                 ctx.flush();
             }
             first += count;
         }
-        Ok(())
     }
 
     /// The gradients of the loop for `h`, its weights and `grad_out`, the
@@ -745,14 +949,112 @@ impl ComputeEngine {
         spec: LoopSpec,
         max_dispatch_work: u64,
     ) -> Result<LoopGrads, SramLoopError> {
-        let dims = dims(h, weights, spec)?;
-        if grad_out.dtype != DType::FP32 || elements(grad_out) != elements(h) {
+        let dims = backward_dims(h, weights, spec, grad_out)?;
+        let route = self.sram_loop_route(ctx, dims, spec, true, false)?;
+        self.run_loop_backward(
+            ctx,
+            h,
+            grad_out,
+            weights,
+            spec,
+            dims,
+            &route,
+            None,
+            max_dispatch_work,
+        )
+    }
+
+    /// The gradients of a loop that ran with
+    /// [`sram_loop_forward_train`](Self::sram_loop_forward_train), from what it
+    /// saved, `grad_out` and the same `h` and weights. Up to eight steps it
+    /// reads the saved states and linear outputs; above that, or where nothing
+    /// was saved, it recomputes them as
+    /// [`sram_loop_backward`](Self::sram_loop_backward) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_backward`](Self::sram_loop_backward), and
+    /// [`SramLoopError::Input`] when `h` and the weights are not of the
+    /// forward's shapes.
+    pub fn sram_loop_backward_train(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        saved: &LoopSaved,
+    ) -> Result<LoopGrads, SramLoopError> {
+        self.sram_loop_backward_train_split(ctx, h, grad_out, weights, saved, MAX_DISPATCH_WORK)
+    }
+
+    /// [`sram_loop_backward_train`](Self::sram_loop_backward_train) with
+    /// `max_dispatch_work` multiply-adds as the bound on one dispatch, for
+    /// tests of where it splits.
+    ///
+    /// # Errors
+    ///
+    /// As [`sram_loop_backward_train`](Self::sram_loop_backward_train).
+    #[doc(hidden)]
+    pub fn sram_loop_backward_train_split(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        saved: &LoopSaved,
+        max_dispatch_work: u64,
+    ) -> Result<LoopGrads, SramLoopError> {
+        let spec = saved.spec;
+        let dims = backward_dims(h, weights, spec, grad_out)?;
+        if dims != saved.dims {
             return Err(SramLoopError::Input(format!(
-                "grad_out must be f32 of shape {:?}, is {:?} {:?}",
-                h.shape, grad_out.dtype, grad_out.shape
+                "the forward ran {:?}, the backward is given {dims:?}",
+                saved.dims
             )));
         }
-        let route = self.sram_loop_route(ctx, dims, spec, true)?;
+        let reading = saved
+            .steps
+            .as_ref()
+            .filter(|_| saved.reads_saved_steps())
+            .and_then(|steps| {
+                let route = self.sram_loop_route(ctx, dims, spec, true, true).ok()?;
+                Some((route, Some(steps)))
+            });
+        let (route, steps) = match reading {
+            Some(reading) => reading,
+            None => (self.sram_loop_route(ctx, dims, spec, true, false)?, None),
+        };
+        self.run_loop_backward(
+            ctx,
+            h,
+            grad_out,
+            weights,
+            spec,
+            dims,
+            &route,
+            steps,
+            max_dispatch_work,
+        )
+    }
+
+    /// Records the dispatches of a backward of checked shapes, reading the
+    /// saved `steps` when the route was made for that.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call's own arguments, its route and what was saved"
+    )]
+    fn run_loop_backward(
+        &self,
+        ctx: &WgpuContext,
+        h: &UnifiedTensor,
+        grad_out: &UnifiedTensor,
+        weights: &LoopWeights<'_>,
+        spec: LoopSpec,
+        dims: Dims,
+        route: &Route,
+        steps: Option<&UnifiedTensor>,
+        max_dispatch_work: u64,
+    ) -> Result<LoopGrads, SramLoopError> {
         let Some(reduce) = &route.kernels.reduce else {
             return Err(SramLoopError::Unsupported("no gradient sum kernel".into()));
         };
@@ -796,17 +1098,24 @@ impl ComputeEngine {
             );
             let mut entries: Vec<(u32, &dyn Arg)> = vec![
                 (0, &params),
-                (1, h.buffer()),
                 (2, weights.norm.buffer()),
                 (3, weights.linear.buffer()),
-                (4, weights.bias.buffer()),
                 (7, grad_out.buffer()),
                 (8, hidden.buffer()),
                 (9, part.buffer()),
             ];
-            if let Some((matrix, bias)) = weights.gate {
+            if let Some((matrix, _)) = weights.gate {
                 entries.push((5, matrix.buffer()));
-                entries.push((6, bias.buffer()));
+            }
+            match steps {
+                Some(steps) => entries.push((10, steps.buffer())),
+                None => {
+                    entries.push((1, h.buffer()));
+                    entries.push((4, weights.bias.buffer()));
+                    if let Some((_, bias)) = weights.gate {
+                        entries.push((6, bias.buffer()));
+                    }
+                }
             }
             self.run(ctx, &route.kernels.main, &entries, grid(slices));
             if split {
@@ -866,11 +1175,11 @@ mod tests {
     fn keys() -> Vec<Key> {
         let mut keys = Vec::new();
         for (hidden, rows, slots) in [(4, 64, 3), (8, 1, 0), (64, 4, 1), (1024, 1, 3)] {
-            for backward in [false, true] {
+            for (backward, saved) in [(false, false), (false, true), (true, false), (true, true)] {
                 for gated in [false, true] {
                     for act in ACTS {
                         for residual in [false, true] {
-                            let slots = if backward { slots } else { 0 };
+                            let slots = if backward && !saved { slots } else { 0 };
                             let plan = Plan {
                                 lanes: 64,
                                 rows,
@@ -883,6 +1192,7 @@ mod tests {
                                 gated,
                                 act,
                                 residual,
+                                saved,
                             });
                         }
                     }

@@ -1,10 +1,14 @@
-// The backward persistent loop, with memory constant in K. No state is stored
-// per step: h0 comes from storage, up to SLOTS later states are kept in
-// workgroup memory, and the rest are recomputed with the forward's own step
-// (sram_loop_common.wgsl). For k = K - 1 down to 0 a workgroup rebuilds h_k,
-// takes the local gradients of step k, adds the weight gradients into its own
-// slice of sl_part and passes lambda, the gradient of the state, back.
-// `sram_loop_reduce` then adds the slices into the weight gradients.
+// The backward persistent loop, with memory constant in K. For k = K - 1 down
+// to 0 a workgroup gets h_k and the linear outputs a_k and g_k, takes the local
+// gradients of step k, adds the weight gradients into its own slice of sl_part
+// and passes lambda, the gradient of the state, back. `sram_loop_reduce` then
+// adds the slices into the weight gradients.
+//
+// The `saved` kernel reads h_k, a_k and g_k from what the training forward
+// wrote, for K up to SAVED. The other stores no state per step: h0 comes from
+// storage, up to SLOTS later states are kept in workgroup memory, the rest are
+// recomputed with the forward's own step (sram_loop_common.wgsl), and a_k and
+// g_k are taken again.
 
 struct SlLoop {
     rows: u32,
@@ -20,6 +24,9 @@ struct SlLoop {
 @group(0) @binding(7) var<storage, read> sl_dy: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> sl_dh: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> sl_part: array<vec4<f32>>;
+//#saved
+@group(0) @binding(10) var<storage, read> sl_saved: array<vec4<f32>>;
+//#end
 
 //#slots
 var<workgroup> w_ck: array<vec4<f32>, SLOTS * R * H4>;
@@ -123,15 +130,32 @@ fn sl_pull(e: u32) -> vec4<f32> {
     return dn;
 }
 
-// The backward of one step, whose input state is in w_h: lambda (w_lam) goes
+// a and g of step k for element e of the chunk whose rows start at `base`:
+// saved by the forward, or taken again from the normed rows.
+fn sl_linear(e: u32, k: u32, base: u32) -> SlUpdate {
+//#saved
+    let place = sl_p.rows * H4;
+    let at = (k * KINDS + 1u) * place + base + e;
+    var u = SlUpdate(sl_saved[at], vec4<f32>(0.0));
+//#gated
+    u.g = sl_saved[at + place];
+//#end
+    return u;
+//#end
+//#unsaved
+    return sl_products(e);
+//#end
+}
+
+// The backward of step k, whose input state is in w_h: lambda (w_lam) goes
 // from the gradient of its output to the gradient of its input, and the
 // weight gradients join the slice.
-fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
+fn sl_step_back(lane: u32, at: u32, rows: u32, base: u32, k: u32) {
     let size = rows * H4;
-    sl_norm(lane, rows, eps);
+    sl_norm(lane, rows, sl_p.eps);
     // da and dg: the gradients of the two linear outputs.
     for (var e = lane; e < size; e += WG) {
-        let u = sl_products(e);
+        let u = sl_linear(e, k, base);
         let dz = loop_back(w_lam[e], sl_input(u));
 //#gated
         w_da[e] = dz * sl_silu(u.g);
@@ -181,6 +205,7 @@ fn sl_step_back(lane: u32, at: u32, rows: u32, eps: f32) {
     }
 }
 
+//#unsaved
 // Puts the kept state of `slot` (the input of step slot * stride) into w_h.
 fn sl_reload(lane: u32, size: u32, base: u32, slot: u32) {
 //#slots
@@ -195,6 +220,7 @@ fn sl_reload(lane: u32, size: u32, base: u32, slot: u32) {
         w_h[e] = sl_h[base + e];
     }
 }
+//#end
 
 // Back-propagates the rows of one chunk into this workgroup's slice.
 fn sl_chunk(lane: u32, at: u32, chunk: u32) {
@@ -202,8 +228,10 @@ fn sl_chunk(lane: u32, at: u32, chunk: u32) {
     let rows = min(R, sl_p.rows - first);
     let size = rows * H4;
     let base = first * H4;
+//#unsaved
     let eps = sl_p.eps;
     let stride = sl_p.stride;
+//#end
     for (var e = lane; e < size; e += WG) {
         w_lam[e] = sl_dy[base + e];
     }
@@ -223,13 +251,22 @@ fn sl_chunk(lane: u32, at: u32, chunk: u32) {
 //#end
     for (var i = 0u; i < sl_p.steps; i++) {
         let k = sl_p.steps - 1u - i;
+//#saved
+        let h_k = k * KINDS * sl_p.rows * H4 + base;
+        for (var e = lane; e < size; e += WG) {
+            w_h[e] = sl_saved[h_k + e];
+        }
+        workgroupBarrier();
+//#end
+//#unsaved
         let slot = k / stride;
         sl_reload(lane, size, base, slot);
         workgroupBarrier();
         for (var t = slot * stride; t < k; t++) {
             sl_step(lane, rows, eps);
         }
-        sl_step_back(lane, at, rows, eps);
+//#end
+        sl_step_back(lane, at, rows, base, k);
     }
     for (var e = lane; e < size; e += WG) {
         sl_dh[base + e] = w_lam[e];
