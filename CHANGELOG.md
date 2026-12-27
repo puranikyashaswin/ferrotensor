@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-autograd`: `Tensor::backward` also holds less memory. The gradient an op was given goes back to the buffer pool before the gradients of its inputs are summed, the replay of a checkpointed computation releases its own graph on the way, and an op of the crate saves nothing when none of its inputs requires a gradient. On such an op `Tensor::creator` still lists the inputs, but without their values, and calling its `backward` by hand panics.
 - `ferrotensor-autograd`: `Tensor::backward` panics when an op returns no gradient for an input that requires one and nothing else gave that input one. Before, the input was left without a gradient and nothing said so. This concerns ops written outside the crate, such as one that lists a mask made with `Tensor::new`: `Tensor::frozen` makes a tensor that needs no gradient. A gradient that has no input is dropped, as before.
 
+### Fixed
+- `ferrotensor-backend`: `ComputeEngine::conv1d` and `conv1d_backward` work on the rows the input holds when it has fewer rows than the weight. Before, both kernels ran over one row per row of the weight and indexed past the input. On Metal that index is clamped, so the last element of the output was overwritten. `Tensor::conv1d` gives zero gradients for the weight and bias rows past the input.
+
 ## [0.7.6] - 2026-12-26
 
 ### Added

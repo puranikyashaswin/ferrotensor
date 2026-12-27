@@ -1422,8 +1422,9 @@ impl AutogradNode for Conv1dNode {
         let ctx = &self.input.ctx;
         // Zeroed: the kernel leaves input elements past `dim * seq_len` alone.
         let grad_input = UnifiedTensor::zeros(ctx, &self.input.data.shape);
-        let grad_weight = UnifiedTensor::empty(ctx, &self.weight.data.shape);
-        let grad_bias = UnifiedTensor::empty(ctx, &self.bias.data.shape);
+        // Zeroed too: the kernel writes only the rows that the input holds.
+        let grad_weight = UnifiedTensor::zeros(ctx, &self.weight.data.shape);
+        let grad_bias = UnifiedTensor::zeros(ctx, &self.bias.data.shape);
         engine.conv1d_backward(
             ctx,
             &self.input.data,
