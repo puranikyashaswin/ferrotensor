@@ -661,9 +661,10 @@ The loss and the trained weights are the same bit for bit with it on and off.
   arena. `classify-train` has no `--memory-report`; it prints the line at its
   end.
 
-Its effect on peak GPU memory and on speed has not been measured on a
-graphics card. The estimates of `plan` and `pretrain` were fitted to runs
-without it.
+Measure before relying on it. On one NVIDIA L4 through Vulkan its effect on
+peak GPU memory went from a saving to an increase with the shape of the run,
+and steps on data of varying length took longer. The estimates of `plan` and
+`pretrain` were fitted to runs without it.
 
 ## Where GPU memory goes: `--memory-report`
 
