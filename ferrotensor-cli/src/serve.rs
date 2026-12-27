@@ -10,9 +10,8 @@
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
 use crate::{
-    adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
-    new_tokens_within, restore_adapter, unmet, DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt,
-    Result, SamplingArgs, Unmet,
+    build_with_adapter, fuse_for_decode, generate_tokens, load_base, new_tokens_within, unmet,
+    DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt, Result, SamplingArgs, Unmet,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -193,12 +192,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "serve found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer",
         ));
     };
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let mut model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
     // keeps the separate weights.
     fuse_for_decode(&base, &mut model)?;
