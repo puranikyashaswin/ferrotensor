@@ -308,3 +308,53 @@ fn the_extra_bytes_of_a_reused_larger_buffer_are_pool_slack() {
         "the 8,192 bytes are idle again"
     );
 }
+
+/// Elements of an f32 tensor whose pool buffer is 32 MiB.
+const BIG: usize = 8 << 20;
+
+#[test]
+#[ignore = "needs a GPU"]
+fn an_idle_pool_holds_128_mib_by_default_and_a_set_cap_replaces_that() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let src = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.pool.set_overflow(true);
+    let mem = ctx.memory();
+
+    // By hand: of six 32 MiB buffers, 128 MiB holds four, 64 MiB two and
+    // 512 MiB all six. `None` leaves the pool at its default.
+    for (cap, kept) in [(None, 4), (Some(64 << 20), 2), (Some(512 << 20), 6)] {
+        ctx.synchronize();
+        ctx.pool.clear();
+        match cap {
+            Some(cap) => ctx.pool.set_max_pooled_bytes(cap),
+            None => assert_eq!(ctx.pool.max_pooled_bytes(), 134_217_728),
+        }
+        let six: Vec<_> = (0..6)
+            .map(|_| {
+                let tensor = UnifiedTensor::empty(&ctx, &[BIG]);
+                engine.copy_tensor(&ctx, &src, &tensor, 0);
+                tensor
+            })
+            .collect();
+        drop(six);
+        assert_eq!(
+            ctx.pool.pooled_bytes(),
+            6 * 33_554_432,
+            "{cap:?}: all kept while the GPU has not run the copies"
+        );
+
+        ctx.synchronize();
+        assert_eq!(ctx.pool.pooled_bytes(), kept * 33_554_432, "{cap:?}");
+        assert_eq!(mem.pool_idle_bytes(), kept * 33_554_432, "{cap:?}");
+        assert_eq!(mem.awaiting_gpu_bytes(), 0, "{cap:?}: the rest is gone");
+
+        // The idle buffers serve that many requests; one more is new.
+        let created = ctx.pool.buffers_created();
+        let again: Vec<_> = (0..=kept)
+            .map(|_| UnifiedTensor::empty(&ctx, &[BIG]))
+            .collect();
+        assert_eq!(ctx.pool.buffers_created(), created + 1, "{cap:?}");
+        drop(again);
+    }
+}
