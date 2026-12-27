@@ -298,6 +298,8 @@ pub(crate) fn backward_rows(
     // gradient as it is (the value of the seed is not read).
     let value = UnifiedTensor::new(ctx, &[0.0], &[1]);
     let loss = ce_loss_tensor(logits, logits_grad, value, Some(1.0));
+    // No `backward_release`: the next chunk, and backward from the hidden
+    // states, may need the ops that made the head's weight.
     loss.backward(engine);
     let grad = input.grad.borrow_mut().take();
     (grad, row_loss)
@@ -538,5 +540,48 @@ mod tests {
         let bindable = ctx.device.limits().max_storage_buffer_binding_size;
         assert_eq!(head_bytes_bound(&ctx, u64::MAX), bindable.saturating_mul(2));
         assert_eq!(head_bytes_bound(&ctx, 1 << 20), 1 << 20);
+    }
+
+    /// The ops that made the head's weight run backward for every chunk, and
+    /// once more for hidden states computed from the same tensor.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_computed_head_weight_trains_what_it_was_made_from() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let values = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 0.7).cos()).collect() };
+        let gradients = |chunk_rows: Option<usize>| {
+            let inner = leaf(&ctx, &values(4), &[2, 2], true);
+            let table = leaf(&ctx, &values(6), &[2, 3], true);
+            let shared = Tensor::scale(&inner, 0.5, &engine);
+            let head = Linear::new(Tensor::matmul(&shared, &table, &engine));
+            let inputs = leaf(&ctx, &values(8), &[4, 2], false);
+            let hidden = Tensor::matmul(&inputs, &shared, &engine);
+            let (targets, mask) = ([0, 2, 1, 2], [1; 4]);
+            let loss = if let Some(rows) = chunk_rows {
+                chunked_head_cross_entropy(&head, &hidden, &targets, &mask, 1, rows, &engine)
+                    .expect("valid arguments")
+            } else {
+                let logits = head.forward(&engine, &hidden);
+                crate::masked_cross_entropy_batch(&logits, &targets, &mask, 1, &engine)
+            };
+            let loss = loss.expect("supervised rows");
+            loss.tensor.backward(&engine);
+            [inner, table].map(|leaf| {
+                let grad = leaf.grad.borrow().clone().expect("a gradient");
+                pollster::block_on(grad.to_vec(&ctx)).expect("GPU readback")
+            })
+        };
+        let whole = gradients(None);
+        let largest = whole
+            .each_ref()
+            .map(|g| g.iter().fold(0.0, |m, v| v.abs().max(m)));
+        assert!(largest.iter().all(|&m| m > 1e-2), "{whole:?}");
+        for rows in [4, 3, 1] {
+            let chunked = gradients(Some(rows));
+            for (got, want) in chunked.iter().flatten().zip(whole.iter().flatten()) {
+                assert!((got - want).abs() <= 1e-6, "{chunked:?} for {whole:?}");
+            }
+        }
     }
 }

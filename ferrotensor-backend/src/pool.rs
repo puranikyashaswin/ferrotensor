@@ -284,8 +284,10 @@ impl BufferPool {
         &self.pins
     }
 
-    /// Takes `buffer`, about to be dropped, out of the bind groups and pins.
+    /// Takes `buffer`, about to be dropped, out of the pool's bytes, the bind
+    /// groups and the pins.
     fn let_go(&self, buffer: &Buffer) {
+        self.tracker.pool_let_go(buffer.size());
         self.bind_groups.evict(buffer);
         if let Some(pins) = self.pins.get() {
             pins.forget(buffer);
@@ -438,6 +440,7 @@ impl BufferPool {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.create_nanos.fetch_add(nanos, Relaxed);
         }
+        self.tracker.pool_created(buffer.size());
         self.note_bound(&buffer, exact);
         buffer
     }

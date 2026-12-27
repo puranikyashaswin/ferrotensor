@@ -18,8 +18,8 @@ use crate::head_loss::{
     no_head_input, run_chunked_head,
 };
 use crate::{
-    ce_kernel, ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable,
-    GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer,
+    backward_pass, ce_kernel, ce_loss_tensor, head_chunk_rows_within, memory, padded_length,
+    refuse_q8_trainable, GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer,
 };
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
@@ -1112,11 +1112,13 @@ impl Trainer {
         )?;
         {
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
+            let weights = self.model.params();
             for ((hidden, _), grad) in passes.iter().zip(grads) {
                 // The gradient already carries the seed, and nothing reads the
                 // value of the loss node.
                 let value = UnifiedTensor::new(&self.ctx, &[0.0], &[1]);
-                ce_loss_tensor(hidden, grad, value, Some(1.0)).backward(&self.engine);
+                let root = ce_loss_tensor(hidden, grad, value, Some(1.0));
+                backward_pass(&root, &weights, &self.engine)?;
             }
             memory::tag_gradients(train_params);
         }
