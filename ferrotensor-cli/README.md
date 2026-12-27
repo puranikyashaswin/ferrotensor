@@ -649,8 +649,9 @@ The loss and the trained weights are the same bit for bit with it on and off.
   it is at the end of that step.
 - Work that takes another path through the trainer than the first
   micro-batch did, such as one sequence left over from a batch at the end of
-  an epoch, uses the pool. After four optimizer steps in a row without the
-  first path, the arena starts over.
+  an epoch, frees the slabs and uses the pool; the next micro-batch of the
+  first path makes them again. After four optimizer steps in a row without
+  the first path, the arena starts over.
 - A run prints one line at its end: the arena's size, how full it is at the
   plan's peak, the buffers taken outside it after step 1, the replans and the
   micro-batches left to the pool. `--memory-report` also prints the line after

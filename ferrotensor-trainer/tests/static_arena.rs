@@ -474,11 +474,24 @@ fn a_short_last_batch_does_not_undo_the_plan() {
     };
     let calls: Vec<Call> = [(2, 24), (1, 24)].repeat(8);
     let name = "a batch of one at the end of every epoch";
-    let (_, arena) = both(name, &setup, &calls);
+    let (pool, arena) = both(name, &setup, &calls);
     println!(
         "{name}: allocations after each call {:?}",
         arena.allocations
     );
+    println!(
+        "{name}: peak bytes of each call: pool {:?}, arena {:?}",
+        pool.peaks, arena.peaks
+    );
+    // A short batch takes its temporaries in the memory the slabs had, not on
+    // top of them: no call holds more than the pool alone holds for it.
+    for (call, (&arena_peak, &pool_peak)) in arena.peaks.iter().zip(&pool.peaks).enumerate() {
+        assert!(
+            arena_peak <= pool_peak,
+            "call {call} held {arena_peak} bytes, the pool alone {pool_peak}: {:?}",
+            arena.peaks
+        );
+    }
     assert_eq!(arena.arena.left_to_pool, 8, "{:?}", arena.arena);
     assert_eq!(arena.arena.replans, 0, "{:?}", arena.arena);
     assert!(arena.arena.utilization() >= 0.9, "{:?}", arena.arena);

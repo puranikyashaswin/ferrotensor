@@ -352,9 +352,10 @@ impl Trainer {
     ///
     /// The plan is of the code the first micro-batch runs. A micro-batch that
     /// runs other code, such as the one sequence left over at the end of an
-    /// epoch of batches, takes its tensors from the pool.
+    /// epoch of batches, frees the slabs and takes its tensors from the pool;
+    /// the next micro-batch of the planned code makes them again.
     ///
-    /// The slabs stay between micro-batches. Call
+    /// Otherwise the slabs stay between micro-batches. Call
     /// [`release_arena_slabs`](Self::release_arena_slabs) before other work
     /// that needs their memory.
     pub fn with_static_arena(mut self) -> Self {
@@ -406,6 +407,9 @@ impl Trainer {
                 state.used = true;
                 state.arena.resume_sized(&size);
             } else {
+                // Its temporaries come from the pool, in the memory the slabs
+                // had rather than on top of them.
+                state.arena.release_slabs();
                 state.arena.leave_to_pool();
             }
         }
