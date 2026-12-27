@@ -111,20 +111,23 @@ and `binary_apply` with literal op codes, so that the compiler keeps only the
 cases in use. The scalars stay in the program buffer: chains that differ only
 in their scalars share a kernel.
 
-A chain in which a step reads one value twice (`x - x`, `x / x`, or
-`x.relu() - x.relu()`, where two steps compute the same thing) gets no kernel.
-Written out, such a step is `op(v, v)`, which a compiler with fast math may
-fold although `v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over
-infinities, where one dispatch per op gives NaN.
+A chain with a step that fast math could write a constant for gets no kernel:
+`x - x`, `x / x`, `x == x`, `x >= x` or `x <= x`, also as
+`x.relu() - x.relu()`, where two steps compute the same thing. Written out,
+such a step is `op(v, v)`, which a compiler with fast math may fold although
+`v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over infinities, where
+one dispatch per op gives NaN. The other ops on one value get kernels: `x + x`
+and `x * x` have no constant to fold to, `max` and `min` give `x`, and `x > x`
+and `x < x` are false for every `x`.
 
 A compile costs more than a small chain saves once. So a chain over fewer than
 65,536 elements runs on `fused` the first time and is compiled when its shape
 comes back.
 
 A chain that cannot get a kernel runs one dispatch per op, as with fusion off,
-because `fused` can take longer than the dispatches it saves. That is a chain
-that reads one value twice, one whose kernel does not compile, and a new shape
-once the device keeps 256 kernels.
+because `fused` can take longer than the dispatches it saves. That is the
+foldable chain above, one whose kernel does not compile, and a new shape once
+the device keeps 256 kernels.
 
 ## Bit-exactness
 
@@ -176,8 +179,9 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   writes, reads and drops inside a chain; random chains; gradients against the
   unfused path and against finite differences; `no_grad`; several threads. The
   special values and the random chains also run large enough for chain
-  kernels, and chains that repeat a value are checked to run one dispatch per
-  op.
+  kernels. Chains with a step fast math could fold are checked to run one
+  dispatch per op, and the other chains that read a value twice to get kernels
+  with the bits of the unfused path.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
 - `ferrotensor/src/device.rs`: the switch and its warning, when a chain is

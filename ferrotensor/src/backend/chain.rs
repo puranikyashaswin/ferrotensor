@@ -55,18 +55,23 @@ fn reads_scalars(op: u32) -> bool {
     )
 }
 
-/// Whether some step of `program` reads one value twice: the same register, or
-/// two values computed the same way. The kernel of its shape would hold
-/// `op(v, v)`, which fast math may fold (`v - v` to 0, `v / v` to 1) although
-/// `v` is infinite or NaN. Such a chain stays on `fused`, which picks its
-/// registers at run time.
+/// Whether fast math could turn a step of `program` into a constant: `x - x`,
+/// `x / x`, `x == x`, `x >= x` or `x <= x`, on one value. A compiler that
+/// assumes there is no NaN may write 0 or 1 there, in the kernel of the chain's
+/// shape, although `x` is infinite or NaN. Such a chain gets no kernel.
+///
+/// The other ops on one value are safe there: `x + x` and `x * x` have no
+/// constant to fold to, `max` and `min` give `x`, and `x > x` and `x < x` are
+/// false for every `x`, NaN too.
 ///
 /// Values are numbered by what computes them. Two loads of one slot are one
 /// value, and so are two applications of one op to the same values, with the
 /// operands of a commutative op in either order and `a < b` the same as
-/// `b > a`. An op that reads a scalar makes a new value each time: the scalars
+/// `b > a`. So are the steps a compiler can see are equal under other names:
+/// `square(x)` and `x * x`, `max(x, x)` and `min(x, x)`, and every `x > x` and
+/// `x < x`. An op that reads a scalar makes a new value each time: the scalars
 /// come from the program buffer, so a compiler cannot know two of them equal.
-pub(crate) fn repeats_a_value(program: &[u32]) -> bool {
+pub(crate) fn may_fold_to_a_constant(program: &[u32]) -> bool {
     let mut numbers: HashMap<[u32; 4], u32> = HashMap::new();
     // The number of the value in each register.
     let mut held = [0; FUSED_STORAGE_BINDINGS as usize];
@@ -75,13 +80,30 @@ pub(crate) fn repeats_a_value(program: &[u32]) -> bool {
         let value = match kind {
             FUSED_LOAD => [kind, x, 0, 0],
             0 if reads_scalars(op) => [kind, op, u32::MAX, k as u32],
-            0 => [kind, op, held[x as usize], 0],
+            0 => {
+                let a = held[x as usize];
+                match op {
+                    unary_op::SQUARE => [1, binary_op::MUL, a, a],
+                    _ => [kind, op, a, 0],
+                }
+            }
             _ => {
                 let (a, b) = (held[x as usize], held[y as usize]);
-                if a == b {
-                    return true;
-                }
                 match op {
+                    binary_op::SUB
+                    | binary_op::DIV
+                    | binary_op::EQ
+                    | binary_op::GE
+                    | binary_op::LE
+                        if a == b =>
+                    {
+                        return true;
+                    }
+                    // One constant, whatever `x` is.
+                    binary_op::GT | binary_op::LT if a == b => {
+                        [kind, binary_op::GT, u32::MAX, u32::MAX]
+                    }
+                    binary_op::MIN if a == b => [kind, binary_op::MAX, a, a],
                     binary_op::LT => [kind, binary_op::GT, b, a],
                     binary_op::LE => [kind, binary_op::GE, b, a],
                     binary_op::ADD
@@ -167,38 +189,45 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_reads_one_value_twice_is_a_repeat() {
-        use binary_op::{ADD, GE, GT, LE, LT, MUL, SUB};
-        use unary_op::{NEG, RELU};
+    fn a_step_that_fast_math_could_make_a_constant_is_found() {
+        use binary_op::{ADD, DIV, EQ, GE, GT, LE, LT, MAX, MIN, MUL, SUB};
+        use unary_op::{NEG, RELU, SQUARE};
         let (x, y) = (load(0, 0), load(1, 1));
+        let mut cases = Vec::new();
         // One register twice, or one slot loaded into two.
-        let one_register = [x, binary(SUB, 0, 0, 1)];
-        let one_slot = [x, load(0, 1), binary(SUB, 0, 1, 2)];
+        for op in [SUB, DIV, EQ, GE, LE] {
+            cases.push(vec![x, binary(op, 0, 0, 1)]);
+            cases.push(vec![x, load(0, 1), binary(op, 0, 1, 2)]);
+        }
         // Two steps that compute the same value: relu(x) - relu(x).
-        let one_value = [
+        cases.push(vec![
             x,
             unary(RELU, 0, 1),
             unary(RELU, 0, 2),
             binary(SUB, 1, 2, 3),
-        ];
+        ]);
         // The same further down, after a register was reused.
-        let deeper = [
+        cases.push(vec![
             x,
             unary(RELU, 0, 1),
             unary(NEG, 1, 2),
             unary(RELU, 0, 1),
             unary(NEG, 1, 3),
             binary(SUB, 2, 3, 4),
-        ];
-        let mut cases = vec![
-            one_register.to_vec(),
-            one_slot.to_vec(),
-            one_value.to_vec(),
-            deeper.to_vec(),
-        ];
+        ]);
         // The two ways of writing one value: (x + y) - (y + x),
         // (x < y) - (y > x), and so on.
-        for (op, mirrored) in [(ADD, ADD), (MUL, MUL), (LT, GT), (LE, GE), (GE, LE)] {
+        for (op, mirrored) in [
+            (ADD, ADD),
+            (MUL, MUL),
+            (MAX, MAX),
+            (MIN, MIN),
+            (EQ, EQ),
+            (GT, LT),
+            (LT, GT),
+            (LE, GE),
+            (GE, LE),
+        ] {
             cases.push(vec![
                 x,
                 y,
@@ -207,17 +236,53 @@ mod tests {
                 binary(SUB, 2, 3, 4),
             ]);
         }
+        // Other names for one value: square(x) and x * x, max(x, x) and
+        // min(x, x), and x > x and y < y.
+        cases.push(vec![
+            x,
+            unary(SQUARE, 0, 1),
+            binary(MUL, 0, 0, 2),
+            binary(SUB, 1, 2, 3),
+        ]);
+        cases.push(vec![
+            x,
+            binary(MAX, 0, 0, 1),
+            binary(MIN, 0, 0, 2),
+            binary(SUB, 1, 2, 3),
+        ]);
+        cases.push(vec![
+            x,
+            y,
+            binary(GT, 0, 0, 2),
+            binary(LT, 1, 1, 3),
+            binary(DIV, 2, 3, 4),
+        ]);
         for case in cases {
-            assert!(repeats_a_value(&program(&case)), "{case:?}");
+            assert!(may_fold_to_a_constant(&program(&case)), "{case:?}");
         }
     }
 
     #[test]
-    fn a_chain_of_distinct_values_is_not_a_repeat() {
-        use binary_op::{ADD, DIV, SUB};
-        use unary_op::{ADD_SCALAR, IN_RANGE, RELU, TANH};
+    fn a_chain_fast_math_cannot_make_a_constant_keeps_its_kernel() {
+        use binary_op::{ADD, DIV, GT, LT, MAX, MIN, MUL, SUB};
+        use unary_op::{ADD_SCALAR, IN_RANGE, RELU, SQUARE, TANH};
         let (x, y) = (load(0, 0), load(1, 1));
-        for case in [
+        let mut cases = Vec::new();
+        // One value twice where no constant can come of it.
+        for op in [ADD, MUL, MAX, MIN, GT, LT] {
+            cases.push(vec![x, binary(op, 0, 0, 1)]);
+            cases.push(vec![x, load(0, 1), binary(op, 0, 1, 2)]);
+        }
+        cases.extend([
+            // d = x - y; relu(d * d + x)
+            vec![
+                x,
+                y,
+                binary(SUB, 0, 1, 2),
+                binary(MUL, 2, 2, 3),
+                binary(ADD, 3, 0, 4),
+                unary(RELU, 4, 5),
+            ],
             vec![x, y, binary(ADD, 0, 1, 2)],
             vec![
                 x,
@@ -260,8 +325,13 @@ mod tests {
                 unary(TANH, 1, 1),
                 binary(SUB, 1, 0, 2),
             ],
-        ] {
-            assert!(!repeats_a_value(&program(&case)), "{case:?}");
+            // max(x, x) is a value of its own, not the load: the guard after
+            // the step keeps the compiler from seeing it is x.
+            vec![x, binary(MAX, 0, 0, 1), binary(SUB, 0, 1, 2)],
+            vec![x, unary(SQUARE, 0, 1), binary(SUB, 0, 1, 2)],
+        ]);
+        for case in cases {
+            assert!(!may_fold_to_a_constant(&program(&case)), "{case:?}");
         }
     }
 }

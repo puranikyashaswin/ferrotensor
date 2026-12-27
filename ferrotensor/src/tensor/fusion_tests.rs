@@ -609,13 +609,13 @@ fn chain_kernels_round_each_step_on_its_own_on_gpu() {
 
 type PairChain = fn(&Tensor, &Tensor) -> Tensor;
 
-/// A chain kernel writes a step that reads one value twice as `op(v, v)`,
-/// which a compiler with fast math may fold (`v - v` to 0, `v / v` to 1,
-/// `v == v` to 1) although `v` may be infinite or NaN, and two identical steps
-/// are one value to it too. Such a chain gets no kernel: it runs one dispatch
-/// per step, as with fusion off.
+/// A chain kernel writes a step that reads one value twice as `op(v, v)`, and
+/// a compiler with fast math may write a constant for `v - v`, `v / v`,
+/// `v == v`, `v >= v` and `v <= v` although `v` is infinite or NaN; two
+/// identical steps are one value to it too. A chain with such a step gets no
+/// kernel: it runs one dispatch per step, as with fusion off.
 #[test]
-fn chains_that_repeat_a_value_run_step_by_step_on_gpu() {
+fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
     // NaN, both infinities and zeros, subnormals and the largest finite values
     // among them, over enough elements for a kernel on the first run.
@@ -647,8 +647,8 @@ fn chains_that_repeat_a_value_run_step_by_step_on_gpu() {
             );
         }
     };
-    // `x - x`, `x / x`, `x == x` and every other binary op on one value.
-    for op in BINARY {
+    use binary_op::{DIV, EQ, GE, GT, LE, LT, MAX, MIN, SUB};
+    for op in [SUB, DIV, EQ, GE, LE] {
         check(&format!("binary op {op} of x and x"), &|| {
             x.binary_raw(&x, op).mul_scalar(1.0)
         });
@@ -657,23 +657,76 @@ fn chains_that_repeat_a_value_run_step_by_step_on_gpu() {
             v.binary_raw(&v, op)
         });
     }
-    let chains: [(&str, PairChain); 5] = [
+    let chains: [(&str, PairChain); 8] = [
         ("relu(x) - relu(x)", |x, _| x.relu().sub(&x.relu())),
         ("-relu(x) / -relu(x)", |x, _| {
             x.relu().neg().div(&x.relu().neg())
         }),
         ("(x + y) - (y + x)", |x, y| x.add(y).sub(&y.add(x))),
         ("(x < y) - (y > x)", |x, y| {
-            x.binary_raw(y, binary_op::LT)
-                .sub(&y.binary_raw(x, binary_op::GT))
+            x.binary_raw(y, LT).sub(&y.binary_raw(x, GT))
         }),
         ("(x <= y) - (y >= x)", |x, y| {
-            x.binary_raw(y, binary_op::LE)
-                .sub(&y.binary_raw(x, binary_op::GE))
+            x.binary_raw(y, LE).sub(&y.binary_raw(x, GE))
+        }),
+        ("square(x) - x * x", |x, _| x.square().sub(&x.mul(x))),
+        ("max(x, x) - min(x, x)", |x, _| {
+            x.binary_raw(x, MAX).sub(&x.binary_raw(x, MIN))
+        }),
+        ("(x > x) / (y < y)", |x, y| {
+            x.binary_raw(x, GT).div(&y.binary_raw(y, LT))
         }),
     ];
     for (name, chain) in chains {
         check(name, &|| chain(&x, &y));
+    }
+}
+
+/// The other ops on one value have no constant to fold to (`x + x`, `x * x`,
+/// `max` and `min`), or are false for every value (`x > x`, `x < x`), so those
+/// chains get kernels. Bit for bit, special values included.
+#[test]
+fn chains_that_repeat_a_value_safely_get_kernels_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    let (a, b) = special_pairs(LARGE_TILES);
+    let x = Tensor::from_data(&a, &[a.len()], &gpu);
+    let y = Tensor::from_data(&b, &[b.len()], &gpu);
+    use binary_op::{ADD, GT, LT, MAX, MIN, MUL};
+    for op in [ADD, MUL, MAX, MIN, GT, LT] {
+        chain_kernel_against_unfused(&format!("binary op {op} of x and x"), &gpu, || {
+            vec![x.binary_raw(&x, op).mul_scalar(1.0).to_vec()]
+        });
+        let name = format!("binary op {op} of one result twice");
+        chain_kernel_against_unfused(&name, &gpu, || {
+            let v = x.mul_scalar(1.0);
+            vec![v.binary_raw(&v, op).to_vec()]
+        });
+    }
+    // With d = x - y, which is read twice.
+    let chains: [(&str, PairChain); 5] = [
+        ("d * d", |x, y| {
+            let d = x.sub(y);
+            d.mul(&d)
+        }),
+        ("relu(d * d + y)", |x, y| {
+            let d = x.sub(y);
+            d.mul(&d).add(y).relu()
+        }),
+        ("d + d", |x, y| {
+            let d = x.sub(y);
+            d.add(&d)
+        }),
+        ("max(d, d) + min(d, d)", |x, y| {
+            let d = x.sub(y);
+            d.binary_raw(&d, MAX).add(&d.binary_raw(&d, MIN))
+        }),
+        ("(d > d) + (d < d)", |x, y| {
+            let d = x.sub(y);
+            d.binary_raw(&d, GT).add(&d.binary_raw(&d, LT))
+        }),
+    ];
+    for (name, chain) in chains {
+        chain_kernel_against_unfused(name, &gpu, || vec![chain(&x, &y).to_vec()]);
     }
 }
 
@@ -984,7 +1037,8 @@ fn random_exact_chains_match_rust_arithmetic_on_gpu() {
 }
 
 /// The same chains over enough elements for chain kernels: each fused dispatch
-/// then has its own kernel from its first run, unless a value repeats in it.
+/// then has its own kernel from its first run, unless fast math could fold
+/// one of its steps.
 #[test]
 fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
