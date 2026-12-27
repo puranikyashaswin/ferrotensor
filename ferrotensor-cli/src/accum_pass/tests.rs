@@ -246,11 +246,11 @@ fn a_hand_set_number_is_bound_and_dispatch_checked() {
     let worst = l4_passes();
     let mut estimator = smollm2_estimator(&args, &config);
     assert_eq!(estimator.at_most(&worst, 8), (8, None));
-    estimator.binding_limit = estimator.largest_binding(worst[7]) - 1;
+    estimator.binding_limit = estimator.largest_binding(worst[7], None) - 1;
     let (k, why) = estimator.at_most(&worst, 8);
     assert_eq!(k, 4, "{why:?}");
     assert!(why.is_some_and(|why| why.contains("binds at most")));
-    assert!(estimator.need(&worst, 8).is_err());
+    assert!(estimator.need(&worst, 8, false).is_err());
     // 8 sequences of 32 heads take 256 dispatch groups.
     estimator.binding_limit = u64::MAX;
     estimator.group_limit = 255;
@@ -292,6 +292,7 @@ fn smollm2_estimator<'a>(args: &'a TrainArgs, config: &'a Lfm2Config) -> Estimat
         margin: 0.15,
         binding_limit: u64::MAX,
         group_limit: 65_535,
+        head_rows: None,
     }
 }
 
@@ -320,7 +321,7 @@ fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
         (4, 10_571, 12_437, 7464, 7540),
         (8, 12_517, 14_726, 10_024, 10_418),
     ] {
-        let need = estimator.need(&worst, k).expect("a need");
+        let need = estimator.need(&worst, k, false).expect("a need");
         assert_eq!(need, Need { peak, budget }, "{k} per pass");
         // At least 1.2 times the highest peak measured, at most 1.45 times
         // the lowest.
@@ -329,6 +330,114 @@ fn need_is_above_the_peaks_a_card_measured_and_not_far_above() {
             "{k} per pass: {need:?}"
         );
     }
+}
+
+/// The `train` arguments of the run [`l4_passes`] is of, with `rest`.
+fn l4_args(rest: &[&str]) -> TrainArgs {
+    let mut line = vec!["--model", "m", "--data", "d", "--grad-accum", "8"];
+    line.extend(rest);
+    train_args(&line)
+}
+
+/// Unless the memory hint asks for speed, the passes taken stay within
+/// [`PEAK_BOUND`] of one batch per pass, with block checkpointing where the
+/// activations of a pass need it.
+#[test]
+fn the_memory_hint_holds_the_peak_near_that_of_one_batch_per_pass() {
+    let (args, config) = (l4_args(&[]), smollm2_1_7b());
+    let mut estimator = smollm2_estimator(&args, &config);
+    estimator.head_rows = Some(224);
+    let worst = l4_passes();
+    let free = Ok((22_000, "free"));
+    let one = estimator.need(&worst, 1, false).expect("a need").peak;
+    let (taken, why) = estimator.auto(&worst, 8, free.clone(), true);
+    assert_eq!(taken, Some((8, true)), "{why}");
+    let need = estimator.need(&worst, 8, true).expect("a need");
+    assert!(need.peak * 10 <= one * 11, "{need:?} against {one}");
+    // For speed, the most batches that fit are taken as they are.
+    let (taken, why) = estimator.auto(&worst, 8, free, false);
+    assert_eq!(taken, Some((8, false)), "{why}");
+    let plain = estimator.need(&worst, 8, false).expect("a need");
+    assert!(plain.peak * 10 > one * 11, "{plain:?} against {one}");
+}
+
+/// Block checkpointing costs a replay of every block, so it is added only to
+/// passes of many small batches; larger batches stay within the bound with
+/// fewer of them.
+#[test]
+fn checkpointing_is_added_only_to_passes_of_many_small_batches() {
+    let (args, config) = (l4_args(&[]), smollm2_1_7b());
+    let estimator = smollm2_estimator(&args, &config);
+    let worst = l4_passes();
+    assert!(!estimator.may_checkpoint(&worst, 3));
+    assert!(estimator.may_checkpoint(&worst, 4));
+    let batches = |tokens: usize| [1, 2, 4, 4, 8, 8, 8, 8].map(|k| pass(k, k * tokens, k * tokens));
+    assert!(estimator.may_checkpoint(&batches(512), 8));
+    assert!(!estimator.may_checkpoint(&batches(513), 8));
+    let (taken, why) = estimator.auto(&batches(1000), 8, Ok((1 << 40, "free")), true);
+    assert_eq!(taken, None);
+    assert!(
+        why.contains("over 1.1 times") && why.contains("FERROTENSOR_MEMORY_HINT=performance"),
+        "{why}"
+    );
+    // Asked for, it is on already and nothing is added.
+    let asked = l4_args(&["--checkpoint-blocks"]);
+    let estimator = smollm2_estimator(&asked, &config);
+    assert!(!estimator.may_checkpoint(&worst, 8));
+    let (taken, why) = estimator.auto(&worst, 8, Ok((22_000, "free")), true);
+    assert_eq!(taken, Some((8, true)), "{why}");
+}
+
+/// A resumed run takes the recorded count, with block checkpointing where
+/// `auto` would add it.
+#[test]
+fn a_resumed_count_takes_checkpointing_where_auto_would() {
+    let (args, config) = (l4_args(&[]), smollm2_1_7b());
+    let estimator = smollm2_estimator(&args, &config);
+    let worst = l4_passes();
+    let free = || Ok((22_000, "free"));
+    assert!(estimator.needs_checkpoint(&worst, 8, free()));
+    assert!(estimator.needs_checkpoint(&worst, 4, free()));
+    assert!(!estimator.needs_checkpoint(&worst, 2, free()));
+    // Batches that add little stay within the bound without it, unless the
+    // free memory does not hold them.
+    let small = [1, 2, 4, 4, 8, 8, 8, 8].map(|k| pass(k, k * 8, k * 8));
+    assert!(!estimator.needs_checkpoint(&small, 8, free()));
+    let tight = estimator.need(&small, 8, false).expect("a need").budget - 1;
+    assert!(estimator.needs_checkpoint(&small, 8, Ok((tight, "free"))));
+}
+
+/// A head in chunks holds the logits of one chunk and not of the pass; one
+/// batch per pass is as it was.
+#[test]
+fn a_chunked_head_lowers_what_a_merged_pass_needs() {
+    let (args, config) = (l4_args(&[]), smollm2_1_7b());
+    let mut estimator = smollm2_estimator(&args, &config);
+    let worst = l4_passes();
+    let need = |e: &Estimator<'_>, k| e.need(&worst, k, false).expect("a need").peak;
+    let (one, eight) = (need(&estimator, 1), need(&estimator, 8));
+    let binding = estimator.largest_binding(worst[7], None);
+    estimator.head_rows = Some(224);
+    assert_eq!(need(&estimator, 1), one);
+    // Logits and their gradient of 878 - 224 rows, counted at
+    // [`INCREMENT_FACTOR`].
+    let rows = (878 - 224) * 49_152 * 8 / MIB;
+    let saved = eight - need(&estimator, 8);
+    assert!(
+        saved * 10 >= rows * 7 - 10 && saved <= rows,
+        "{saved} of {rows} MiB"
+    );
+    assert!(estimator.largest_binding(worst[7], Some(224)) < binding);
+}
+
+#[test]
+fn only_the_performance_hint_leaves_the_peak_unbounded() {
+    assert!(bounded(None));
+    assert!(bounded(Some("")));
+    assert!(bounded(Some("memory-usage")));
+    assert!(bounded(Some("64-256")));
+    assert!(!bounded(Some("performance")));
+    assert!(!bounded(Some(" performance ")));
 }
 
 /// Need grows with the batches per pass; 2 fit under 6000 MiB, 4 under
@@ -341,21 +450,36 @@ fn made_up(k: usize) -> std::result::Result<Need, String> {
     })
 }
 
+/// [`pick`] over `counts` with neither checkpointing nor a bound on the peak:
+/// the count taken, 1 without one.
+fn pick_count(
+    counts: &[usize],
+    allowed: std::result::Result<(u64, &str), String>,
+    need: impl Fn(usize) -> std::result::Result<Need, String>,
+) -> (usize, String) {
+    let options: Vec<(usize, bool)> = counts.iter().map(|&k| (k, false)).collect();
+    let (taken, why) = pick(&options, allowed, None, |k, _| need(k));
+    (taken.map_or(1, |(k, _)| k), why)
+}
+
 #[test]
 fn the_largest_count_that_fits_is_taken() {
-    let (k, why) = pick(&[8, 4, 3, 2], Ok((9000, "free")), made_up);
+    let (k, why) = pick_count(&[8, 4, 3, 2], Ok((9000, "free")), made_up);
     assert_eq!(k, 4, "{why}");
     assert!(
         why.contains("7500 MiB") && why.contains("9000 MiB free"),
         "{why}"
     );
-    assert_eq!(pick(&[8, 4, 3, 2], Ok((12_000, "free")), made_up).0, 8);
-    assert_eq!(pick(&[8, 4, 3, 2], Ok((7999, "free")), made_up).0, 3);
+    assert_eq!(
+        pick_count(&[8, 4, 3, 2], Ok((12_000, "free")), made_up).0,
+        8
+    );
+    assert_eq!(pick_count(&[8, 4, 3, 2], Ok((7999, "free")), made_up).0, 3);
 }
 
 #[test]
 fn when_nothing_fits_the_pass_stays_one_batch() {
-    let (k, why) = pick(&[8, 4, 3, 2], Ok((5000, "free")), made_up);
+    let (k, why) = pick_count(&[8, 4, 3, 2], Ok((5000, "free")), made_up);
     assert_eq!(k, 1);
     assert_eq!(
         why,
@@ -363,14 +487,14 @@ fn when_nothing_fits_the_pass_stays_one_batch() {
     );
     let unbound = |_| Err("too large a buffer".to_string());
     assert_eq!(
-        pick(&[2], Ok((1 << 40, "free")), unbound),
+        pick_count(&[2], Ok((1 << 40, "free")), unbound),
         (1, "too large a buffer".to_string())
     );
 }
 
 #[test]
 fn without_a_reading_of_free_memory_the_pass_stays_one_batch() {
-    let (k, why) = pick(&[8, 2], Err("no driver".into()), made_up);
+    let (k, why) = pick_count(&[8, 2], Err("no driver".into()), made_up);
     assert_eq!(k, 1);
     assert!(
         why.contains("no driver") && why.contains("--batches-per-pass"),
@@ -406,7 +530,7 @@ fn a_budget_given_bounds_the_free_memory_and_the_reverse() {
         Err("no reading".into())
     );
     // A budget set lowers what is picked.
-    let pick_with = |m: Memory| pick(&[8, 4, 2], m.allowed(), made_up).0;
+    let pick_with = |m: Memory| pick_count(&[8, 4, 2], m.allowed(), made_up).0;
     assert_eq!(pick_with(memory(None, None, Some(20_000))), 8);
     assert_eq!(pick_with(memory(Some(9000), None, Some(20_000))), 4);
     assert_eq!(pick_with(memory(Some(4000), None, Some(20_000))), 1);
@@ -602,6 +726,8 @@ mod gpu {
         step: Step,
         /// The model on disk has tied embeddings, as `pretrain` writes it.
         tied: bool,
+        /// Rows per chunk of the head, 0 for a whole head.
+        head_rows: usize,
     }
 
     const LORA: Setup = Setup {
@@ -615,6 +741,7 @@ mod gpu {
         checkpoint: false,
         step: PROPORTIONAL,
         tied: false,
+        head_rows: 0,
     };
 
     const FULL: Setup = Setup {
@@ -777,6 +904,9 @@ mod gpu {
             .with_deferred_loss_readback();
         if let Some(clip) = setup.clip {
             trainer = trainer.with_clip_grad_norm(clip);
+        }
+        if setup.head_rows > 0 {
+            trainer = trainer.with_head_chunk_rows(setup.head_rows);
         }
         (trainer, log)
     }
@@ -989,10 +1119,13 @@ mod gpu {
                 dataset: &dataset,
                 pairs: &[],
                 total_steps: 3,
+                bounded: true,
             };
             let estimator = Estimator::new(&run, adapter_report(&base.ctx).as_ref());
             assert_eq!(estimator.tied, is_tied);
-            let need = estimator.need(&[pass(1, 33, 33)], 1).expect("a need");
+            let need = estimator
+                .need(&[pass(1, 33, 33)], 1, false)
+                .expect("a need");
             std::fs::remove_dir_all(&dir).expect("remove the model");
             need
         });
@@ -1265,6 +1398,146 @@ mod gpu {
         std::fs::remove_dir_all(&dir).expect("remove the model");
     }
 
+    /// The same losses, gradient norms, gradients and weights, bit for bit.
+    fn assert_bits(want: &Outcome, got: &Outcome, what: &str) {
+        assert_eq!(want.steps, got.steps, "{what}: step losses");
+        assert_eq!(want.losses, got.losses, "{what}: losses");
+        assert_eq!(want.norms, got.norms, "{what}: gradient norms");
+        assert_eq!(want.recorded.len(), got.recorded.len(), "{what}: recorded");
+        for (step, (w, g)) in want.recorded.iter().zip(&got.recorded).enumerate() {
+            assert!(w.grads == g.grads, "{what}: step {step}, gradients");
+            assert!(w.weights == g.weights, "{what}: step {step}, weights");
+        }
+    }
+
+    /// Every step of `got` took more dispatches than that of `want`, so what
+    /// was to differ between them did.
+    fn assert_more_dispatches(want: &Outcome, got: &Outcome, what: &str) {
+        assert!(
+            want.dispatches
+                .iter()
+                .zip(&got.dispatches)
+                .all(|(a, b)| b > a),
+            "{what}: {:?} dispatches against {:?}",
+            got.dispatches,
+            want.dispatches
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn block_checkpointing_changes_no_bit_of_a_merged_pass() {
+        for (name, setup) in [
+            ("ckpt-lora", LORA),
+            ("ckpt-full", FULL),
+            ("ckpt-tied", TIED),
+        ] {
+            let dir = written_model(name, 32, setup.tied);
+            let base = base(&dir, true);
+            let whole = run(&base, &dir, setup, 8, true);
+            assert_weights_moved(&whole);
+            let replayed = Setup {
+                checkpoint: true,
+                ..setup
+            };
+            let replayed = run(&base, &dir, replayed, 8, true);
+            assert_bits(&whole, &replayed, name);
+            assert_more_dispatches(&whole, &replayed, name);
+            std::fs::remove_dir_all(&dir).expect("remove the model");
+        }
+    }
+
+    /// The head over chunks of a merged pass's rows gives what the whole head
+    /// gives, to rounding: its matrix products take other shapes, and a head
+    /// that trains adds its gradient chunk by chunk.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_chunked_head_gives_what_the_whole_head_gives() {
+        for (name, setup) in [
+            ("head-lora", LORA),
+            ("head-full", FULL),
+            ("head-tied", TIED),
+        ] {
+            let dir = written_model(name, 32, setup.tied);
+            let base = base(&dir, true);
+            let whole = run(&base, &dir, setup, 8, true);
+            assert_weights_moved(&whole);
+            for head_rows in [7, 33] {
+                let what = format!("{name}, chunks of {head_rows} rows");
+                let chunked = Setup { head_rows, ..setup };
+                let chunked = run(&base, &dir, chunked, 8, true);
+                assert_more_dispatches(&whole, &chunked, &what);
+                assert_same(&whole, &chunked, &what);
+            }
+            std::fs::remove_dir_all(&dir).expect("remove the model");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_choice_sets_its_checkpointing_and_head_chunk_on_the_trainer() {
+        let dir = model_dir("apply");
+        let base = base(&dir, true);
+        let (model, names, _) = trainable(&base, &dir, LORA);
+        let (trainer, _) = trainer(&base, model, &names, LORA, false);
+        let trainer = Chosen::ONE.apply(trainer);
+        assert!(!trainer.model.block_checkpointing());
+        assert_eq!(trainer.head_chunk_rows, None);
+        let chosen = Chosen {
+            checkpoint: true,
+            head_rows: Some(7),
+            ..Chosen::ONE
+        };
+        let trainer = chosen.apply(trainer);
+        assert!(trainer.model.block_checkpointing());
+        assert_eq!(trainer.head_chunk_rows, Some(7));
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
+    /// The head of a merged pass runs in chunks of the largest batch's padded
+    /// rows, unless the memory hint asks for speed; one batch per pass and DPO
+    /// are left as they were.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_merged_pass_takes_the_head_in_chunks_of_one_batch() {
+        let dir = model_dir("chunks");
+        let base = base(&dir, true);
+        let (model, names, params) = trainable(&base, &dir, LORA);
+        let (trainer, _) = trainer(&base, model, &names, LORA, false);
+        let params: HashMap<String, Tensor> = names.into_iter().zip(params).collect();
+        let dataset = corpus();
+        let pairs = pairs();
+        let loader = || DataLoader::new_with_pad_token(corpus(), 1, true, 0).with_seed(7);
+        let chosen = |line: &[&str], bounded: bool| {
+            let mut all = vec!["--model", "m", "--data", "d", "--grad-accum", "8"];
+            all.extend(line);
+            let args = train_args(&all);
+            let run = Run {
+                resumed: None,
+                args: &args,
+                base: &base,
+                trainer: &trainer,
+                params: &params,
+                dataset: &dataset,
+                pairs: &pairs,
+                total_steps: 3,
+                bounded,
+            };
+            let chosen = choose(&run, &mut loader());
+            (chosen.per_pass, chosen.head_rows, chosen.checkpoint)
+        };
+        let set = ["--batches-per-pass", "8"];
+        // One batch of the corpus pads its longest sequence, of 33 tokens, to
+        // this many rows.
+        let rows = padded_length(33, 1, 0);
+        assert_eq!(chosen(&set, true), (8, Some(rows), false));
+        assert_eq!(chosen(&set, false), (8, None, false));
+        assert_eq!(chosen(&["--batches-per-pass", "1"], true), (1, None, false));
+        let dpo = ["--batches-per-pass", "4", "--task", "dpo"];
+        assert_eq!(chosen(&dpo, true), (4, None, false));
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn a_memory_budget_holds_the_batches_per_pass_below_the_accumulation() {
@@ -1287,10 +1560,11 @@ mod gpu {
                 dataset: &dataset,
                 pairs: &[],
                 total_steps: 3,
+                bounded: false,
             };
             let estimator = Estimator::new(&run, adapter_report(&base.ctx).as_ref());
             let worst = largest_passes(&run, &mut loader(), 8);
-            let budget = |k| estimator.need(&worst, k).expect("a need").budget;
+            let budget = |k| estimator.need(&worst, k, false).expect("a need").budget;
             (budget(2), budget(4), budget(8))
         };
         assert!(two <= four && four < eight, "{two} {four} {eight}");
@@ -1305,6 +1579,7 @@ mod gpu {
                 dataset: &dataset,
                 pairs: &[],
                 total_steps: 3,
+                bounded: false,
             };
             let chosen = choose(&run, &mut loader());
             assert_eq!(chosen.per_pass, want, "{budget} MiB");

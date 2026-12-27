@@ -3401,10 +3401,7 @@ async fn train_with_flag(
     if length_buckets_on(&args, distributed) {
         loader = loader.with_length_buckets();
     }
-    let accum_pass::Chosen {
-        per_pass,
-        need: pass_estimate,
-    } = accum_pass::choose(
+    let chosen = accum_pass::choose(
         &accum_pass::Run {
             resumed: resumed_per_pass,
             args: &args,
@@ -3414,9 +3411,12 @@ async fn train_with_flag(
             dataset: &dataset,
             pairs: &pairs,
             total_steps,
+            bounded: accum_pass::bounded_by_memory_hint(),
         },
         &mut loader,
     );
+    let mut trainer = chosen.apply(trainer);
+    let (per_pass, pass_estimate) = (chosen.per_pass, chosen.need);
     recorded_per_pass.set((per_pass > 1).then_some(per_pass));
     let mut step = start_step;
     let skip_micro = start_step * micro_per_step;

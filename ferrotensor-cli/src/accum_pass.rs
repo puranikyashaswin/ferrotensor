@@ -10,6 +10,11 @@
 //! `k` is chosen once, before the first step, from the planner's memory bound
 //! at the largest pass the run's own data order can form. A checkpoint records
 //! it, and a resumed run takes it, so it repeats the run it continues.
+//!
+//! A pass of more batches keeps more activations. Unless the memory hint asks
+//! for speed, the choice holds the estimated peak near that of one batch per
+//! pass, turning block checkpointing on where a pass needs it, and the head
+//! of a merged pass runs in chunks of one batch's rows.
 
 use crate::dpo::Micro;
 use crate::plan::{self, BudgetArgs, BudgetSource, Checkpointing, ModelShape, TrainConfig};
@@ -17,14 +22,14 @@ use crate::pretrain_plan::{estimate_pretrain, margin_for, needed_budget_mib};
 use crate::{Loaded, Result, Task, TrainArgs};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::adapters::{self, AdapterReport};
-use ferrotensor_backend::WgpuContext;
+use ferrotensor_backend::{WgpuContext, MEMORY_HINT_ENV};
 use ferrotensor_loader::Lfm2Config;
 use ferrotensor_trainer::data::shuffled_indices;
 use ferrotensor_trainer::dpo::MAX_PAIRS_PER_PASS;
 use ferrotensor_trainer::pretrain::LlamaSize;
 use ferrotensor_trainer::{
     max_whole_head_rows, padded_length, Batch, DataLoader, Dataset, PreferencePair, TextDataset,
-    Trainer,
+    Trainer, HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
 };
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -40,6 +45,17 @@ const MIB: u64 = 1024 * 1024;
 /// with cooperative matrices off, over 3 steps). With 0.7 every one of those
 /// peaks is at least 1.2 times under the estimate, before the margin.
 const INCREMENT_FACTOR: f64 = 0.7;
+
+/// Under the memory hint, the estimated peak of the passes `auto` takes is at
+/// most this many times that of one batch per pass.
+const PEAK_BOUND: f64 = 1.1;
+
+/// Under the memory hint `auto` turns block checkpointing on only for passes
+/// of at least this many batches, and only while one batch holds at most
+/// [`CHECKPOINT_MAX_TOKENS`] real tokens. The recompute costs time on every
+/// token, which only merged passes of small batches win back.
+const CHECKPOINT_MIN_BATCHES: usize = 4;
+const CHECKPOINT_MAX_TOKENS: usize = 512;
 
 /// Sequences (pairs for DPO) the walk over the data order looks at before it
 /// gives up and bounds the pass from the longest sequences alone.
@@ -312,6 +328,20 @@ pub(crate) struct Run<'a> {
     /// The preference pairs; empty unless DPO.
     pub(crate) pairs: &'a [PreferencePair],
     pub(crate) total_steps: usize,
+    /// Passes are held near the memory of one batch per pass: the memory
+    /// hint does not ask for speed ([`bounded_by_memory_hint`]).
+    pub(crate) bounded: bool,
+}
+
+/// Whether the memory of passes is held near that of one batch per pass:
+/// unless `FERROTENSOR_MEMORY_HINT=performance` asks for speed.
+pub(crate) fn bounded_by_memory_hint() -> bool {
+    bounded(std::env::var(MEMORY_HINT_ENV).ok().as_deref())
+}
+
+/// [`bounded_by_memory_hint`] for the value `hint` of the variable.
+fn bounded(hint: Option<&str>) -> bool {
+    hint.map(str::trim) != Some("performance")
 }
 
 /// The largest pass of 1 to `cap` batches the run can form. `loader` is left
@@ -399,6 +429,8 @@ struct Estimator<'a> {
     binding_limit: u64,
     /// The most workgroups one dispatch dimension may have.
     group_limit: usize,
+    /// Rows per chunk of the head in merged passes, when the choice sets it.
+    head_rows: Option<usize>,
 }
 
 impl<'a> Estimator<'a> {
@@ -451,12 +483,27 @@ impl<'a> Estimator<'a> {
             // Metal and DX12 allow 65535; a driver that allows more is held
             // to the same.
             group_limit: limits.max_compute_workgroups_per_dimension.min(65_535) as usize,
+            head_rows: None,
         }
     }
 
+    /// The most rows of logits a pass of `rows` supervised rows at most forms
+    /// at once, with the head chunked at `chunk` rows.
+    fn logit_rows(&self, rows: usize, chunk: Option<usize>) -> usize {
+        let whole = rows.min(max_whole_head_rows(self.config.vocab_size));
+        chunk.map_or(whole, |chunk| whole.min(chunk))
+    }
+
     /// The planner's peak of a run whose passes are as large as `pass`, with
-    /// `passes` of them per optimizer step.
-    fn estimate_mib(&self, pass: Pass, passes: usize) -> u64 {
+    /// `passes` of them per optimizer step, block checkpointing on with
+    /// `checkpoint`, and the head in chunks of `chunk` rows.
+    fn estimate_mib(
+        &self,
+        pass: Pass,
+        passes: usize,
+        checkpoint: bool,
+        chunk: Option<usize>,
+    ) -> u64 {
         let (args, config) = (self.args, self.config);
         let blocks = config.num_hidden_layers.max(1);
         let overlap = if passes > 1 {
@@ -468,7 +515,7 @@ impl<'a> Estimator<'a> {
         // The packed pass lays queries, keys, values and the attention output
         // out padded again, which the count of its real rows misses.
         let scattered = if pass.padded > pass.active {
-            let held = if args.checkpoint_blocks { 1 } else { blocks };
+            let held = if checkpoint { 1 } else { blocks };
             (pass.padded * held * 3 * (q + kv)) as f64 * 4.0 * overlap
         } else {
             0.0
@@ -482,8 +529,12 @@ impl<'a> Estimator<'a> {
         } else {
             0.0
         };
+        // The planners count the logits of every token of a pass, up to the
+        // rows the head forms whole; a chunked head holds fewer.
+        let unformed = self.logit_rows(pass.active, None) - self.logit_rows(pass.active, chunk);
+        let saved = (unformed * config.vocab_size) as u64 * HEAD_LOGIT_BYTES_PER_VALUE / MIB;
         let peak = if self.lora {
-            let checkpointing = if args.checkpoint_blocks {
+            let checkpointing = if checkpoint {
                 Checkpointing::Blocks
             } else {
                 Checkpointing::Off
@@ -500,7 +551,7 @@ impl<'a> Estimator<'a> {
                     checkpointing,
                 },
             );
-            let held = if args.checkpoint_blocks { blocks } else { 1 };
+            let held = if checkpoint { blocks } else { 1 };
             let extra = (self.extra_values / held * pass.active) as f64 * 4.0 * overlap;
             estimate.peak_mib - estimate.adapters_mib
                 + estimate.adapters_mib.max(self.adapter_mib)
@@ -513,14 +564,15 @@ impl<'a> Estimator<'a> {
                 pass.active,
                 args.precision,
                 args.optimizer,
-                args.checkpoint_blocks,
+                checkpoint,
             )
         };
-        peak + ((scattered + pair_logits) / MIB as f64).ceil() as u64
+        (peak + ((scattered + pair_logits) / MIB as f64).ceil() as u64).saturating_sub(saved)
     }
 
-    /// The bytes of the largest buffer a pass binds.
-    fn largest_binding(&self, pass: Pass) -> u64 {
+    /// The bytes of the largest buffer a pass binds, with the head in chunks
+    /// of `chunk` rows.
+    fn largest_binding(&self, pass: Pass, chunk: Option<usize>) -> u64 {
         let config = self.config;
         let (q, kv) = attention_widths(config);
         let per_token = config
@@ -530,7 +582,7 @@ impl<'a> Estimator<'a> {
         let logit_rows = if self.args.data.task == Task::Dpo {
             pass.padded
         } else {
-            pass.padded.min(max_whole_head_rows(config.vocab_size))
+            self.logit_rows(pass.padded, chunk)
         };
         4 * (pass.active as u64 * per_token as u64)
             .max(pass.padded as u64 * q.max(kv) as u64)
@@ -557,7 +609,7 @@ impl<'a> Estimator<'a> {
     /// large for the GPU. One batch per pass is what a run does anyway.
     fn fits(&self, worst: &[Pass], k: usize) -> std::result::Result<(), String> {
         self.dispatch_fits(worst, k)?;
-        let bytes = self.largest_binding(worst[k - 1]);
+        let bytes = self.largest_binding(worst[k - 1], self.head_rows.filter(|_| k > 1));
         if k > 1 && bytes > self.binding_limit {
             return Err(format!(
                 "{k} per pass need a {} MiB buffer, this GPU binds at most {} MiB",
@@ -582,14 +634,21 @@ impl<'a> Estimator<'a> {
         }
     }
 
-    /// What passes of `k` batches need, from the largest passes of the run;
-    /// an error when such a pass does not fit the GPU.
-    fn need(&self, worst: &[Pass], k: usize) -> std::result::Result<Need, String> {
+    /// What passes of `k` batches need, from the largest passes of the run,
+    /// with block checkpointing on with `checkpoint`; an error when such a
+    /// pass does not fit the GPU. Only merged passes chunk the head.
+    fn need(
+        &self,
+        worst: &[Pass],
+        k: usize,
+        checkpoint: bool,
+    ) -> std::result::Result<Need, String> {
         self.fits(worst, k)?;
         let accum = self.args.grad_accum;
         let (one, pass) = (worst[0], worst[k - 1]);
-        let base = self.estimate_mib(one, accum);
-        let merged = self.estimate_mib(pass, accum.div_ceil(k));
+        let chunk = self.head_rows.filter(|_| k > 1);
+        let base = self.estimate_mib(one, accum, checkpoint, chunk);
+        let merged = self.estimate_mib(pass, accum.div_ceil(k), checkpoint, chunk);
         let growth = merged.saturating_sub(base) as f64 * INCREMENT_FACTOR;
         let peak = base + growth.ceil() as u64;
         let budget = if self.lora {
@@ -598,6 +657,61 @@ impl<'a> Estimator<'a> {
             needed_budget_mib(peak, &self.size, self.tied, self.margin)
         };
         Ok(Need { peak, budget })
+    }
+
+    /// The estimated peak the memory hint holds merged passes to.
+    fn bound(&self, worst: &[Pass]) -> Option<u64> {
+        let one = self.need(worst, 1, self.args.checkpoint_blocks).ok()?;
+        Some((one.peak as f64 * PEAK_BOUND) as u64)
+    }
+
+    /// Whether the choice may turn block checkpointing on for passes of `k`
+    /// batches.
+    fn may_checkpoint(&self, worst: &[Pass], k: usize) -> bool {
+        !self.args.checkpoint_blocks
+            && k >= CHECKPOINT_MIN_BATCHES
+            && worst[0].active <= CHECKPOINT_MAX_TOKENS
+    }
+
+    /// Whether passes of `k` batches taken by the run a run resumes take
+    /// block checkpointing: they do where `auto` would not take them without
+    /// it.
+    fn needs_checkpoint(
+        &self,
+        worst: &[Pass],
+        k: usize,
+        allowed: std::result::Result<(u64, &str), String>,
+    ) -> bool {
+        let need = |k, checkpoint| self.need(worst, k, checkpoint);
+        self.may_checkpoint(worst, k)
+            && pick(&[(k, false)], allowed, self.bound(worst), need)
+                .0
+                .is_none()
+    }
+
+    /// What `auto` takes of the passes of at most `cap` batches within
+    /// `allowed`: the batches per pass and whether block checkpointing is on,
+    /// or `None` for one batch per pass; and why. With `bounded` the
+    /// estimated peak also stays under [`bound`](Self::bound).
+    fn auto(
+        &self,
+        worst: &[Pass],
+        cap: usize,
+        allowed: std::result::Result<(u64, &str), String>,
+        bounded: bool,
+    ) -> (Option<(usize, bool)>, String) {
+        let asked = self.args.checkpoint_blocks;
+        let mut options = Vec::new();
+        for k in candidates(self.args.grad_accum, cap) {
+            options.push((k, asked));
+            if bounded && self.may_checkpoint(worst, k) {
+                options.push((k, true));
+            }
+        }
+        let bound = self.bound(worst).filter(|_| bounded);
+        pick(&options, allowed, bound, |k, checkpoint| {
+            self.need(worst, k, checkpoint)
+        })
     }
 }
 
@@ -787,39 +901,49 @@ fn candidates(accum: usize, cap: usize) -> Vec<usize> {
     out
 }
 
-/// The first of `candidates` whose need fits `allowed`, else 1, and why.
+/// The first of `options` (batches per pass, block checkpointing) whose need
+/// fits `allowed` and whose estimated peak is at most `bound`, or `None` for
+/// one batch per pass; and why.
 fn pick(
-    candidates: &[usize],
+    options: &[(usize, bool)],
     allowed: std::result::Result<(u64, &str), String>,
-    need: impl Fn(usize) -> std::result::Result<Need, String>,
-) -> (usize, String) {
+    bound: Option<u64>,
+    need: impl Fn(usize, bool) -> std::result::Result<Need, String>,
+) -> (Option<(usize, bool)>, String) {
     let (allowed, figure) = match allowed {
         Ok(allowed) => allowed,
         Err(why) => {
             let line = format!("free memory unknown, {why}; --batches-per-pass N sets it by hand");
-            return (1, line);
+            return (None, line);
         }
     };
     let mut refused = String::from("no other size to try");
-    for &k in candidates {
-        match need(k) {
-            Ok(n) if n.budget <= allowed => {
-                let line = format!(
-                    "estimated peak {} MiB, {} MiB with the margin, {allowed} MiB {figure}",
-                    n.peak, n.budget
-                );
-                return (k, line);
-            }
-            Ok(n) => {
+    for &(k, checkpoint) in options {
+        match need(k, checkpoint) {
+            Ok(n) if n.budget > allowed => {
                 refused = format!(
                     "{k} per pass would need {} MiB with the margin, {allowed} MiB {figure}",
                     n.budget
                 );
             }
+            Ok(n) if bound.is_some_and(|bound| n.peak > bound) => {
+                refused = format!(
+                    "{k} per pass would peak at an estimated {} MiB, over {PEAK_BOUND} times one \
+                     batch per pass; {MEMORY_HINT_ENV}=performance allows it",
+                    n.peak
+                );
+            }
+            Ok(n) => {
+                let line = format!(
+                    "estimated peak {} MiB, {} MiB with the margin, {allowed} MiB {figure}",
+                    n.peak, n.budget
+                );
+                return (Some((k, checkpoint)), line);
+            }
             Err(why) => refused = why,
         }
     }
-    (1, refused)
+    (None, refused)
 }
 
 /// What the passes of a run take.
@@ -828,6 +952,30 @@ pub(crate) struct Chosen {
     pub(crate) per_pass: usize,
     /// The planner's figures for such passes, when they take more than one.
     pub(crate) need: Option<Need>,
+    /// Block checkpointing the choice turns on.
+    pub(crate) checkpoint: bool,
+    /// Rows per chunk of the head, `None` to leave it to the trainer.
+    pub(crate) head_rows: Option<usize>,
+}
+
+impl Chosen {
+    const ONE: Self = Self {
+        per_pass: 1,
+        need: None,
+        checkpoint: false,
+        head_rows: None,
+    };
+
+    /// `trainer` with what the choice needs beside the batches per pass.
+    pub(crate) fn apply(&self, mut trainer: Trainer) -> Trainer {
+        if self.checkpoint {
+            trainer.model = trainer.model.with_block_checkpointing(true);
+        }
+        match self.head_rows {
+            Some(rows) => trainer.with_head_chunk_rows(rows),
+            None => trainer,
+        }
+    }
 }
 
 /// The batches each pass of this run takes, chosen before its first step; the
@@ -835,12 +983,8 @@ pub(crate) struct Chosen {
 pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> Chosen {
     let args = run.args;
     let accum = args.grad_accum;
-    let one = Chosen {
-        per_pass: 1,
-        need: None,
-    };
     if accum <= 1 {
-        return one;
+        return Chosen::ONE;
     }
     let say = |k: usize, why: &str| eprintln!("batches per pass: {k} ({why})");
     // A number that is not this run's to choose: asked for, or taken by the
@@ -859,11 +1003,11 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> Cho
     };
     if let Some((1, why, _)) = set {
         say(1, why);
-        return one;
+        return Chosen::ONE;
     }
     if !run.trainer.model.supports_batching() {
         say(1, "this model runs its sequences one at a time");
-        return one;
+        return Chosen::ONE;
     }
     let cap = if args.data.task == Task::Dpo {
         accum.min((MAX_PAIRS_PER_PASS / args.batch_size.max(1)).max(1))
@@ -872,21 +1016,50 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> Cho
     };
     if cap == 1 {
         say(1, "a DPO pass takes at most 4 pairs");
-        return one;
+        return Chosen::ONE;
     }
     let adapter = adapter_report(&run.base.ctx);
-    let estimator = Estimator::new(run, adapter.as_ref());
+    let mut estimator = Estimator::new(run, adapter.as_ref());
     let worst = largest_passes(run, loader, cap);
-    let k = match set {
+    // A DPO pass forms the logits of every row, and only a model that hands
+    // out its hidden states can run its head over chunks.
+    let chunks = args.data.task != Task::Dpo && run.trainer.model.supports_head_input();
+    estimator.head_rows =
+        (run.bounded && chunks).then(|| worst[0].padded.clamp(1, HEAD_CHUNK_ROWS));
+    let asked = args.checkpoint_blocks;
+    // What the choice says of the settings it adds to merged passes.
+    let added = |checkpoint: bool| {
+        let mut out = String::new();
+        if checkpoint && !asked {
+            out.push_str("; block checkpointing on");
+        }
+        if let Some(rows) = estimator.head_rows {
+            out.push_str(&format!("; the head in chunks of {rows} rows"));
+        }
+        out
+    };
+    let (k, checkpoint) = match set {
         Some((n, why, name)) => {
             let n = n.min(cap);
             let (k, refused) = estimator.at_most(&worst, n);
+            // A resumed run is held to the bound as the run it continues was;
+            // a number asked for by hand is taken as it is.
+            let resumed = run.bounded && args.batches_per_pass == PerPass::Auto;
+            let checkpoint = resumed && {
+                let memory = Memory::read(run, adapter.as_ref());
+                estimator.needs_checkpoint(&worst, k, memory.allowed())
+            };
+            let added = if k > 1 {
+                added(checkpoint)
+            } else {
+                String::new()
+            };
             match refused {
-                None => say(k, why),
-                Some(refused) => say(k, &format!("{n} {name}, but {refused}")),
+                None => say(k, &format!("{why}{added}")),
+                Some(refused) => say(k, &format!("{n} {name}, but {refused}{added}")),
             }
             if let Some(user) = args.memory_budget_mib {
-                match estimator.need(&worst, k) {
+                match estimator.need(&worst, k, checkpoint || asked) {
                     Ok(need) if need.budget > user => eprintln!(
                         "warning: {k} batches per pass are estimated to need {} MiB, over the \
                          {user} MiB budget",
@@ -896,19 +1069,29 @@ pub(crate) fn choose(run: &Run<'_>, loader: &mut DataLoader<TextDataset>) -> Cho
                     Err(why) => eprintln!("warning: {why}"),
                 }
             }
-            k
+            (k, checkpoint)
         }
         None => {
             let memory = Memory::read(run, adapter.as_ref());
-            let need = |k| estimator.need(&worst, k);
-            let (k, why) = pick(&candidates(accum, cap), memory.allowed(), need);
-            say(k, &why);
-            k
+            let (taken, why) = estimator.auto(&worst, cap, memory.allowed(), run.bounded);
+            let (k, checkpoint) = taken.unwrap_or((1, asked));
+            let added = if k > 1 {
+                added(checkpoint)
+            } else {
+                String::new()
+            };
+            say(k, &format!("{why}{added}"));
+            (k, checkpoint && !asked)
         }
     };
+    if k == 1 {
+        return Chosen::ONE;
+    }
     Chosen {
         per_pass: k,
-        need: (k > 1).then(|| estimator.need(&worst, k).ok()).flatten(),
+        need: estimator.need(&worst, k, checkpoint || asked).ok(),
+        checkpoint,
+        head_rows: estimator.head_rows,
     }
 }
 
