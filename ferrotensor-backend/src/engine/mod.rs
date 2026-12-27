@@ -68,7 +68,7 @@ pub use moe_route_gpu::{
     MAX_ROUTED_EXPERTS, RESIDENT_TOP_K_MAX,
 };
 pub use moe_rows::{RowBatch, RowEntry};
-pub use muon::MuonKernels;
+pub use muon::{MuonKernels, MuonLimitError};
 pub use norm::LayerNormError;
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{

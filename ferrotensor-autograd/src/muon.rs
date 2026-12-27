@@ -62,6 +62,28 @@ fn on_gram(rows: usize, cols: usize) -> bool {
     rows.max(cols) >= 2 * rows.min(cols)
 }
 
+/// The matrices of one shape in a step: the shape and their places in it.
+type ShapeGroup = ([usize; 2], Vec<usize>);
+
+/// The matrices of each shape, as places in `mats`, in the order the shapes
+/// first appear.
+fn by_shape(mats: &[(&Tensor, UnifiedTensor)]) -> Result<Vec<ShapeGroup>, String> {
+    let mut shapes: Vec<ShapeGroup> = Vec::new();
+    for (at, (param, _)) in mats.iter().enumerate() {
+        let [rows, cols] = *param.data.shape.as_slice() else {
+            return Err(format!(
+                "Muon updates 2-D matrices, not shape {:?}",
+                param.data.shape
+            ));
+        };
+        match shapes.iter_mut().find(|(shape, _)| *shape == [rows, cols]) {
+            Some((_, members)) => members.push(at),
+            None => shapes.push(([rows, cols], vec![at])),
+        }
+    }
+    Ok(shapes)
+}
+
 /// How many matrices of shape `[rows, cols]` iterate together in `bytes` of
 /// scratch: each needs its iterate twice and two products on its shorter side,
 /// or five of them when it goes through the Gram matrix.
@@ -320,8 +342,10 @@ impl Muon {
                 others.push(param.clone());
             }
         }
-        // The rate is checked and the kernels are compiled before anything
-        // changes, so that a refused step leaves every parameter as it was.
+        let shapes = by_shape(&mats)?;
+        // The rate and the device's limits are checked and the kernels are
+        // compiled before anything changes, so that a refused step leaves
+        // every parameter as it was.
         if let Some((first, _)) = mats.first() {
             let has_share = self.base_lr > 0.0 && self.base_lr.is_finite();
             if !has_share {
@@ -330,6 +354,11 @@ impl Muon {
                      Muon was made with, which is {} and not above 0",
                     self.base_lr
                 ));
+            }
+            let limits = first.ctx.device.limits();
+            for (shape, members) in &shapes {
+                MuonKernels::check_limits(&limits, *shape, members.len())
+                    .map_err(|refused| refused.to_string())?;
             }
             compiled(&mut self.kernels, &self.adamw.engine, &first.ctx)?;
         }
@@ -345,7 +374,7 @@ impl Muon {
         if !others.is_empty() {
             self.adamw.try_step(&others)?;
         }
-        self.muon_step(&mats)?;
+        self.muon_step(&mats, shapes)?;
         if let (Some(held), Some(ctx)) = (held, &ctx) {
             drop(held);
             ctx.flush();
@@ -353,11 +382,15 @@ impl Muon {
         Ok(())
     }
 
-    /// The Muon update of `mats`, each a matrix with its gradient. The norms of
-    /// the updates of one shape are finished in one dispatch, and their
-    /// matrices go through the iteration together, up to [`batch_len`] at a
-    /// time.
-    fn muon_step(&mut self, mats: &[(&Tensor, UnifiedTensor)]) -> Result<(), String> {
+    /// The Muon update of `mats`, each a matrix with its gradient, grouped
+    /// [`by_shape`]. The norms of the updates of one shape are finished in one
+    /// dispatch, and their matrices go through the iteration together, up to
+    /// [`batch_len`] at a time.
+    fn muon_step(
+        &mut self,
+        mats: &[(&Tensor, UnifiedTensor)],
+        shapes: Vec<ShapeGroup>,
+    ) -> Result<(), String> {
         let Some((first, _)) = mats.first() else {
             return Ok(());
         };
@@ -373,20 +406,6 @@ impl Muon {
         } else {
             1.0
         };
-        // The matrices of each shape, in the order the shapes first appear.
-        let mut shapes: Vec<([usize; 2], Vec<usize>)> = Vec::new();
-        for (at, (param, _)) in mats.iter().enumerate() {
-            let [rows, cols] = *param.data.shape.as_slice() else {
-                return Err(format!(
-                    "Muon updates 2-D matrices, not shape {:?}",
-                    param.data.shape
-                ));
-            };
-            match shapes.iter_mut().find(|(shape, _)| *shape == [rows, cols]) {
-                Some((_, members)) => members.push(at),
-                None => shapes.push(([rows, cols], vec![at])),
-            }
-        }
         let kernels = compiled(&mut self.kernels, &engine, &ctx)?;
         // The chunk sums of the updates of one shape, matrix after matrix, and
         // their inverse norms, in two buffers that every shape uses again.

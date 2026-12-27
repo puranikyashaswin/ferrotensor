@@ -13,6 +13,67 @@ use super::{
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, UnifiedTensor, WgpuContext};
 
+/// The invocations of a workgroup of the momentum and norm passes, each with
+/// an f32 of workgroup memory: `@workgroup_size` in muon.wgsl.
+const LANES: u32 = 256;
+
+/// Something the momentum and norm passes of a Muon step need that the device
+/// does not allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuonLimitError {
+    /// A matrix has more elements than the kernels index, `u32::MAX`.
+    Elements {
+        /// Rows of the matrix.
+        rows: usize,
+        /// Columns of the matrix.
+        cols: usize,
+    },
+    /// A tensor is larger than a storage binding or a buffer may be.
+    Binding {
+        /// Which tensor.
+        tensor: &'static str,
+        /// Its size.
+        bytes: u64,
+        /// The device's limit.
+        most: u64,
+    },
+    /// The workgroup of the kernels is larger than the device allows.
+    Workgroup {
+        /// Which of its sizes.
+        size: &'static str,
+        /// What the kernels take.
+        need: u32,
+        /// The device's limit.
+        most: u32,
+    },
+}
+
+impl std::fmt::Display for MuonLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Elements { rows, cols } => write!(
+                f,
+                "a {rows} x {cols} matrix has more elements than the Muon kernels index"
+            ),
+            Self::Binding {
+                tensor,
+                bytes,
+                most,
+            } => write!(
+                f,
+                "Muon needs {bytes} bytes for {tensor}, above the {most} a storage binding \
+                 of this device holds"
+            ),
+            Self::Workgroup { size, need, most } => write!(
+                f,
+                "the Muon kernels take {need} {size}, above this device's {most}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MuonLimitError {}
+
 /// Operand layouts of `muon_product`, the codes of its params.
 const PLAIN: u32 = 0;
 const B_TRANSPOSED: u32 = 1;
@@ -36,6 +97,63 @@ pub struct MuonKernels {
 }
 
 impl MuonKernels {
+    /// Whether a device with `limits` runs the momentum and norm passes for
+    /// `matrices` matrices of `[rows, cols]`, the matrices of one shape in a
+    /// step: what they bind and the workgroup they take.
+    ///
+    /// # Errors
+    ///
+    /// The first limit they are above.
+    pub fn check_limits(
+        limits: &wgpu::Limits,
+        [rows, cols]: [usize; 2],
+        matrices: usize,
+    ) -> Result<(), MuonLimitError> {
+        let elements = rows
+            .checked_mul(cols)
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or(MuonLimitError::Elements { rows, cols })?;
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let sums = matrices.saturating_mul(elements.div_ceil(SUM_SQUARES_CHUNK));
+        for (tensor, floats) in [
+            ("a weight, its gradient or its momentum", elements),
+            ("the chunk sums of one shape", sums),
+        ] {
+            let bytes = (floats as u64).saturating_mul(4);
+            if bytes > most {
+                return Err(MuonLimitError::Binding {
+                    tensor,
+                    bytes,
+                    most,
+                });
+            }
+        }
+        for (size, need, most) in [
+            (
+                "bytes of workgroup memory",
+                4 * LANES,
+                limits.max_compute_workgroup_storage_size,
+            ),
+            (
+                "invocations in a workgroup",
+                LANES,
+                limits.max_compute_invocations_per_workgroup,
+            ),
+            (
+                "invocations along x",
+                LANES,
+                limits.max_compute_workgroup_size_x,
+            ),
+        ] {
+            if need > most {
+                return Err(MuonLimitError::Workgroup { size, need, most });
+            }
+        }
+        Ok(())
+    }
+
     /// Compiles the kernels for `engine` on `ctx`.
     ///
     /// # Errors
@@ -575,7 +693,7 @@ fn expect_stack(x: &UnifiedTensor, shape: [u32; 3]) -> Result<(), String> {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{immediate_params, source};
+    use super::{immediate_params, source, MuonKernels, MuonLimitError, LANES};
 
     fn validate(src: &str, capabilities: naga::valid::Capabilities) -> naga::Module {
         let module = match naga::front::wgsl::parse_str(src) {
@@ -588,6 +706,80 @@ mod tests {
             panic!("muon: WGSL validation error:\n{}", e.emit_to_string(src));
         }
         module
+    }
+
+    #[test]
+    fn the_momentum_and_norm_passes_take_the_checked_workgroup() {
+        let module = validate(&source(), naga::valid::Capabilities::empty());
+        for name in ["muon_momentum", "muon_finish_norms"] {
+            let entry = module.entry_points.iter().find(|e| e.name == name);
+            assert_eq!(
+                entry.map(|e| e.workgroup_size),
+                Some([LANES, 1, 1]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sizes_above_a_device_limit_are_refused() {
+        let limits = wgpu::Limits::default();
+        // The matrices of SmolLM2-135M.
+        for shape in [[576, 576], [576, 192], [1536, 576], [576, 1536]] {
+            assert_eq!(MuonKernels::check_limits(&limits, shape, 90), Ok(()));
+        }
+        let small = wgpu::Limits {
+            max_storage_buffer_binding_size: 1000,
+            ..wgpu::Limits::default()
+        };
+        let binding = |shape, matrices| match MuonKernels::check_limits(&small, shape, matrices) {
+            Err(MuonLimitError::Binding { bytes, most, .. }) => Some((bytes, most)),
+            _ => None,
+        };
+        assert_eq!(MuonKernels::check_limits(&small, [10, 25], 250), Ok(()));
+        assert_eq!(binding([10, 26], 1), Some((1040, 1000)));
+        assert_eq!(binding([10, 10], 251), Some((1004, 1000)));
+        // A matrix of two chunks has two sums.
+        let medium = wgpu::Limits {
+            max_buffer_size: 20_000,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(MuonKernels::check_limits(&medium, [1, 4097], 2500), Ok(()));
+        assert_eq!(
+            MuonKernels::check_limits(&medium, [1, 4097], 2501),
+            Err(MuonLimitError::Binding {
+                tensor: "the chunk sums of one shape",
+                bytes: 20_008,
+                most: 20_000
+            })
+        );
+        let workgroup = |limits| match MuonKernels::check_limits(&limits, [4, 4], 1) {
+            Err(MuonLimitError::Workgroup { need, most, .. }) => Some((need, most)),
+            _ => None,
+        };
+        let memory = wgpu::Limits {
+            max_compute_workgroup_storage_size: 1023,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(workgroup(memory), Some((1024, 1023)));
+        let invocations = wgpu::Limits {
+            max_compute_invocations_per_workgroup: 128,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(workgroup(invocations), Some((256, 128)));
+        let along_x = wgpu::Limits {
+            max_compute_workgroup_size_x: 255,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(workgroup(along_x), Some((256, 255)));
+        let refused = MuonKernels::check_limits(&limits, [1 << 17, 1 << 15], 1);
+        assert_eq!(
+            refused,
+            Err(MuonLimitError::Elements {
+                rows: 1 << 17,
+                cols: 1 << 15
+            })
+        );
     }
 
     #[test]
