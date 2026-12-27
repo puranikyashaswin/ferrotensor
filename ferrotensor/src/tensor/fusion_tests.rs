@@ -611,17 +611,15 @@ type PairChain = fn(&Tensor, &Tensor) -> Tensor;
 
 /// A chain kernel writes a step that reads one value twice as `op(v, v)`, and
 /// a compiler with fast math may write a constant for `v - v`, `v / v`,
-/// `v == v`, `v >= v` and `v <= v` although `v` is infinite or NaN; two
-/// identical steps are one value to it too. A chain with such a step gets no
-/// kernel: it runs one dispatch per step, as with fusion off.
+/// `v == v`, `v >= v` and `v <= v` although `v` is infinite or NaN. Such a step
+/// on one tensor is dispatched on its own, as with fusion off.
 #[test]
-fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
+fn a_step_fast_math_could_fold_on_one_tensor_is_dispatched_alone_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
     // NaN, both infinities and zeros, subnormals and the largest finite values
     // among them, over enough elements for a kernel on the first run.
-    let (a, b) = special_pairs(LARGE_TILES);
+    let (a, _) = special_pairs(LARGE_TILES);
     let x = Tensor::from_data(&a, &[a.len()], &gpu);
-    let y = Tensor::from_data(&b, &[b.len()], &gpu);
     let ctx = gpu.gpu_ctx().expect("GPU device");
     let check = |name: &str, chain: &dyn Fn() -> Tensor| {
         gpu.set(false);
@@ -630,16 +628,12 @@ fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
         let dispatches = gpu.dispatch_count() - before;
         gpu.set(true);
         for run in 1..=2 {
-            let (kernels, steps) = (ctx.chain_runs(), ctx.step_runs());
+            let (fused, alone) = (ctx.fused_runs(), ctx.alone_runs());
             let before = gpu.dispatch_count();
             let on = chain().to_vec();
             assert_bits(&format!("{name}, run {run}"), &on, &off);
-            assert_eq!(ctx.chain_runs(), kernels, "{name}: a chain kernel ran");
-            assert_eq!(
-                ctx.step_runs() - steps,
-                1,
-                "{name}: chains run step by step"
-            );
+            assert_eq!(ctx.alone_runs() - alone, 1, "{name}: steps on their own");
+            assert_eq!(ctx.fused_runs(), fused, "{name}: a group of two or more");
             assert_eq!(
                 gpu.dispatch_count() - before,
                 dispatches,
@@ -647,7 +641,7 @@ fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
             );
         }
     };
-    use binary_op::{DIV, EQ, GE, GT, LE, LT, MAX, MIN, SUB};
+    use binary_op::{DIV, EQ, GE, LE, SUB};
     for op in [SUB, DIV, EQ, GE, LE] {
         check(&format!("binary op {op} of x and x"), &|| {
             x.binary_raw(&x, op).mul_scalar(1.0)
@@ -657,6 +651,19 @@ fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
             v.binary_raw(&v, op)
         });
     }
+}
+
+/// Two results computed alike are one value to a compiler too. The step that
+/// reads both gets them from their buffers, after the group that wrote them,
+/// and the steps around it still fuse.
+#[test]
+fn a_step_on_two_results_computed_alike_starts_a_new_group_on_gpu() {
+    let Some(gpu) = FusedGpu::new() else { return };
+    let (a, b) = special_pairs(LARGE_TILES);
+    let x = Tensor::from_data(&a, &[a.len()], &gpu);
+    let y = Tensor::from_data(&b, &[b.len()], &gpu);
+    let ctx = gpu.gpu_ctx().expect("GPU device");
+    use binary_op::{GE, GT, LE, LT, MAX, MIN};
     let chains: [(&str, PairChain); 8] = [
         ("relu(x) - relu(x)", |x, _| x.relu().sub(&x.relu())),
         ("-relu(x) / -relu(x)", |x, _| {
@@ -678,8 +685,33 @@ fn chains_fast_math_could_fold_run_step_by_step_on_gpu() {
         }),
     ];
     for (name, chain) in chains {
-        check(name, &|| chain(&x, &y));
+        gpu.set(false);
+        let off = chain(&x, &y).to_vec();
+        gpu.set(true);
+        for run in 1..=2 {
+            let (fused, kernels) = (ctx.fused_runs(), ctx.chain_runs());
+            let before = gpu.dispatch_count();
+            let on = chain(&x, &y).to_vec();
+            assert_bits(&format!("{name}, run {run}"), &on, &off);
+            // The steps before the last as one kernel, then the last.
+            assert_eq!(gpu.dispatch_count() - before, 2, "{name}: dispatches");
+            assert_eq!(ctx.fused_runs() - fused, 1, "{name}: groups");
+            assert_eq!(ctx.chain_runs() - kernels, 1, "{name}: chain kernels");
+        }
     }
+    // d - d in the middle of a chain: the steps after it fuse with each other,
+    // not with d.
+    let middle = |x: &Tensor, y: &Tensor| {
+        let d = x.sub(y);
+        d.sub(&d).add(y).relu()
+    };
+    gpu.set(false);
+    let off = middle(&x, &y).to_vec();
+    gpu.set(true);
+    let (kernels, before) = (ctx.chain_runs(), gpu.dispatch_count());
+    assert_bits("d - d in a chain", &middle(&x, &y).to_vec(), &off);
+    assert_eq!(gpu.dispatch_count() - before, 3, "d - d in a chain");
+    assert_eq!(ctx.chain_runs() - kernels, 1, "add and relu as one kernel");
 }
 
 /// The other ops on one value have no constant to fold to (`x + x`, `x * x`,
@@ -1037,8 +1069,7 @@ fn random_exact_chains_match_rust_arithmetic_on_gpu() {
 }
 
 /// The same chains over enough elements for chain kernels: each fused dispatch
-/// then has its own kernel from its first run, unless fast math could fold
-/// one of its steps.
+/// then has its own kernel from its first run.
 #[test]
 fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
     let Some(gpu) = FusedGpu::new() else { return };
@@ -1046,7 +1077,7 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
     let tiles = CHAIN_NOW_ELEMENTS.div_ceil(RandomChain::LEN);
     let mut rng = StdRng::seed_from_u64(5);
     let mut cases = 0;
-    let before = (ctx.chain_runs(), ctx.step_runs());
+    let before = (ctx.chain_runs(), ctx.alone_runs());
     while cases < 300 {
         let chain = RandomChain::new(&mut rng);
         let Some(want) = chain.reference() else {
@@ -1059,11 +1090,11 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
         let off = chain.run(&gpu, tiles);
         gpu.set(true);
         for run in 1..=2 {
-            let (fused, kernels, steps) = (ctx.fused_runs(), ctx.chain_runs(), ctx.step_runs());
+            let (fused, kernels) = (ctx.fused_runs(), ctx.chain_runs());
             let on = chain.run(&gpu, tiles);
             assert_eq!(
                 ctx.fused_runs() - fused,
-                (ctx.chain_runs() - kernels) + (ctx.step_runs() - steps),
+                ctx.chain_runs() - kernels,
                 "random chain {cases}, run {run}: a dispatch without its kernel"
             );
             assert_eq!(off.len(), on.len());
@@ -1074,9 +1105,9 @@ fn random_exact_chains_with_chain_kernels_match_unfused_on_gpu() {
             }
         }
     }
-    // Both kinds of chain were met.
+    // Both kinds of step were met.
     assert!(ctx.chain_runs() > before.0, "no chain kernel ran");
-    assert!(ctx.step_runs() > before.1, "no chain ran step by step");
+    assert!(ctx.alone_runs() > before.1, "no step ran on its own");
 }
 
 // ============================================================================

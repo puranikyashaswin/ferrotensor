@@ -281,9 +281,9 @@ impl ComputeEngine {
     /// The kernel of its shape is compiled when the shape runs a second time,
     /// or at once with `compile_now`, so that a small chain that runs once
     /// costs no compile: `fused` runs that first run. A shape without a kernel
-    /// runs one dispatch per step: one that fast math could turn into a
-    /// constant (see [`chain::may_fold_to_a_constant`]), one whose kernel does
-    /// not compile, and a new one past [`MAX_CHAINS`] shapes.
+    /// runs one dispatch per step: one whose kernel does not compile, and a
+    /// new one past [`MAX_CHAINS`] shapes. `program` holds no step fast math
+    /// could fold (see [`chain::may_fold_to_a_constant`]).
     #[expect(
         clippy::expect_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
@@ -294,7 +294,7 @@ impl ComputeEngine {
         if let Some(kernel) = chains.compiled.get(&shape) {
             return kernel.clone().map_or(ChainRun::Steps, ChainRun::Kernel);
         }
-        if chains.compiled.len() >= MAX_CHAINS || chain::may_fold_to_a_constant(&shape) {
+        if chains.compiled.len() >= MAX_CHAINS {
             return ChainRun::Steps;
         }
         if !chains.seen.remove(&shape) && !compile_now {

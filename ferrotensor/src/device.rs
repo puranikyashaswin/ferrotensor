@@ -19,8 +19,8 @@ use wgpu::{
 };
 
 use crate::backend::{
-    ChainRun, ComputeEngine, Dispatch, Kernel, KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS,
-    NO_STORE,
+    folds_on_one_value, may_fold_to_a_constant, ChainRun, ComputeEngine, Dispatch, Kernel,
+    KernelId, FUSED_LOAD, FUSED_STORAGE_BINDINGS, NO_STORE,
 };
 use crate::tensor::{alloc, Storage};
 
@@ -340,10 +340,34 @@ impl FusionGroup {
             .expect("no free register in a fusion group")
     }
 
-    /// Add `step` when it has the group's element count and fits.
+    /// Whether `step` is an op fast math could fold on two results of the
+    /// group that a compiler can see are one value, as in
+    /// `x.relu() - x.relu()`.
+    fn folds_two_results(&self, step: &ElementwiseStep) -> bool {
+        let [x, y] = step.inputs.as_slice() else {
+            return false;
+        };
+        let result = |s| {
+            self.register(s)
+                .filter(|&r| matches!(self.regs[r], Some(Value::Result { .. })))
+        };
+        let (true, Some(x), Some(y)) =
+            (folds_on_one_value(step.kind, step.op), result(x), result(y))
+        else {
+            return false;
+        };
+        let mut program = self.program.clone();
+        let step = [step.kind, step.op, x as u32, y as u32, x as u32];
+        program.extend_from_slice(&step);
+        program.extend_from_slice(&[0, 0, NO_STORE]);
+        may_fold_to_a_constant(&program)
+    }
+
+    /// Add `step` when it has the group's element count, fits, and gives fast
+    /// math nothing to fold there.
     fn join(&mut self, step: &ElementwiseStep) -> bool {
         self.release_dead();
-        let fits = self.n == step.n && self.fits(step);
+        let fits = self.n == step.n && self.fits(step) && !self.folds_two_results(step);
         if fits {
             self.push(step);
         }
@@ -502,6 +526,9 @@ pub(crate) struct GpuContext {
     chain_runs: AtomicUsize,
     #[cfg(test)]
     step_runs: AtomicUsize,
+    /// Steps on one tensor kept out of every group.
+    #[cfg(test)]
+    alone_runs: AtomicUsize,
 }
 
 /// Work recorded since the last submission.
@@ -558,6 +585,8 @@ impl GpuContext {
             chain_runs: AtomicUsize::new(0),
             #[cfg(test)]
             step_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            alone_runs: AtomicUsize::new(0),
         }
     }
 
@@ -576,13 +605,26 @@ impl GpuContext {
 
     /// Record an element-wise op, joining the open fusion group when it has
     /// the same element count and room for the op's buffers.
+    ///
+    /// A step fast math could write a constant for is kept out of the groups
+    /// that would show a compiler its one value: `x - x` on one tensor is
+    /// dispatched on its own, as with fusion off, and two results computed
+    /// alike are written to their buffers before the step reads them.
     pub(crate) fn elementwise(&self, step: ElementwiseStep) {
         let mut pending = self.lock();
-        if !pending.group.as_mut().is_some_and(|g| g.join(&step)) {
+        let alone = folds_on_one_value(step.kind, step.op)
+            && matches!(step.inputs.as_slice(), [x, y] if Arc::ptr_eq(x, y));
+        if alone || !pending.group.as_mut().is_some_and(|g| g.join(&step)) {
             self.close_group(&mut pending);
             let mut group = FusionGroup::new(step.n);
             group.push(&step);
             pending.group = Some(group);
+        }
+        if alone {
+            // A group of one step is recorded as that op's own dispatch.
+            self.close_group(&mut pending);
+            #[cfg(test)]
+            self.alone_runs.fetch_add(1, Ordering::Relaxed);
         }
         self.count_op(&mut pending);
     }
@@ -730,6 +772,12 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn step_runs(&self) -> usize {
         self.step_runs.load(Ordering::Relaxed)
+    }
+
+    /// Steps on one tensor dispatched on their own so far.
+    #[cfg(test)]
+    pub(crate) fn alone_runs(&self) -> usize {
+        self.alone_runs.load(Ordering::Relaxed)
     }
 
     /// The last `fused` dispatch recorded since the previous call.

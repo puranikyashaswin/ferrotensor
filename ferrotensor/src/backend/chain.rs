@@ -55,10 +55,17 @@ fn reads_scalars(op: u32) -> bool {
     )
 }
 
-/// Whether fast math could turn a step of `program` into a constant: `x - x`,
-/// `x / x`, `x == x`, `x >= x` or `x <= x`, on one value. A compiler that
-/// assumes there is no NaN may write 0 or 1 there, in the kernel of the chain's
-/// shape, although `x` is infinite or NaN. Such a chain gets no kernel.
+/// Whether fast math could write a constant for this op on one value twice:
+/// `x - x`, `x / x`, `x == x`, `x >= x` or `x <= x`. A compiler that assumes
+/// there is no NaN may write 0 or 1 there, although `x` is infinite or NaN.
+pub(crate) fn folds_on_one_value(kind: u32, op: u32) -> bool {
+    use binary_op::{DIV, EQ, GE, LE, SUB};
+    kind == 1 && matches!(op, SUB | DIV | EQ | GE | LE)
+}
+
+/// Whether a step of `program` is such an op ([`folds_on_one_value`]) on one
+/// value, which a compiler can see in the kernel of the chain's shape. Such a
+/// step stays out of a fusion group.
 ///
 /// The other ops on one value are safe there: `x + x` and `x * x` have no
 /// constant to fold to, `max` and `min` give `x`, and `x > x` and `x < x` are
@@ -89,16 +96,10 @@ pub(crate) fn may_fold_to_a_constant(program: &[u32]) -> bool {
             }
             _ => {
                 let (a, b) = (held[x as usize], held[y as usize]);
+                if a == b && folds_on_one_value(kind, op) {
+                    return true;
+                }
                 match op {
-                    binary_op::SUB
-                    | binary_op::DIV
-                    | binary_op::EQ
-                    | binary_op::GE
-                    | binary_op::LE
-                        if a == b =>
-                    {
-                        return true;
-                    }
                     // One constant, whatever `x` is.
                     binary_op::GT | binary_op::LT if a == b => {
                         [kind, binary_op::GT, u32::MAX, u32::MAX]

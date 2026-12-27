@@ -61,7 +61,9 @@ Ops are fused where dispatches are queued, not in the tensor graph.
    and a new group starts. Any other dispatch, sync point, copy or host write
    closes the group first, so the order against other kernels is unchanged. A
    group is also closed every `MAX_PENDING_OPS` ops. A closed group is one
-   dispatch, or one per step for a chain that gets no kernel (see below).
+   dispatch, or one per step for a chain that gets no kernel (see below). A
+   step that fast math could write a constant for is never one value in a group
+   (see "A kernel per chain shape").
 3. The `fused` kernel interprets the program from a storage buffer: for each
    element it runs the instructions in order on registers. No shader is
    generated for it, so one pipeline serves every chain.
@@ -111,23 +113,24 @@ and `binary_apply` with literal op codes, so that the compiler keeps only the
 cases in use. The scalars stay in the program buffer: chains that differ only
 in their scalars share a kernel.
 
-A chain with a step that fast math could write a constant for gets no kernel:
-`x - x`, `x / x`, `x == x`, `x >= x` or `x <= x`, also as
-`x.relu() - x.relu()`, where two steps compute the same thing. Written out,
-such a step is `op(v, v)`, which a compiler with fast math may fold although
-`v` is infinite or NaN: llvmpipe's gave 0 for `x - x` over infinities, where
-one dispatch per op gives NaN. The other ops on one value get kernels: `x + x`
-and `x * x` have no constant to fold to, `max` and `min` give `x`, and `x > x`
-and `x < x` are false for every `x`.
+Fast math could write a constant for `x - x`, `x / x`, `x == x`, `x >= x` or
+`x <= x` although `x` is infinite or NaN: written into a chain kernel, such a
+step is `op(v, v)`, and llvmpipe's compiler gave 0 for `x - x` over
+infinities, where one dispatch per op gives NaN. So such a step on one tensor
+takes no group: it is the plain dispatch of its op, and the ops around it
+still fuse. In `x.relu() - x.relu()` two steps compute the same thing, so the
+subtraction starts a new group, which reads the two results from their
+buffers. The other ops on one value fuse: `x + x` and `x * x` have no constant
+to fold to, `max` and `min` give `x`, and `x > x` and `x < x` are false for
+every `x`.
 
 A compile costs more than a small chain saves once. So a chain over fewer than
 65,536 elements runs on `fused` the first time and is compiled when its shape
 comes back.
 
-A chain that cannot get a kernel runs one dispatch per op, as with fusion off,
-because `fused` can take longer than the dispatches it saves. That is the
-foldable chain above, one whose kernel does not compile, and a new shape once
-the device keeps 256 kernels.
+A chain that cannot get a kernel runs one dispatch per op, because `fused` can
+take longer than the dispatches it saves. That is one whose kernel does not
+compile, and a new shape once the device keeps 256 kernels.
 
 ## Bit-exactness
 
@@ -179,9 +182,9 @@ cargo run --release -p ferrotensor-benchmarks --bin fusion-chain
   writes, reads and drops inside a chain; random chains; gradients against the
   unfused path and against finite differences; `no_grad`; several threads. The
   special values and the random chains also run large enough for chain
-  kernels. Chains with a step fast math could fold are checked to run one
-  dispatch per op, and the other chains that read a value twice to get kernels
-  with the bits of the unfused path.
+  kernels. Steps fast math could fold are checked to stay out of a group or
+  to start a new one, and the other chains that read a value twice to get
+  kernels with the bits of the unfused path.
 - `ferrotensor/src/tensor/tests.rs`: interrupted groups, held intermediates
   that fill the binding budget, dead intermediates and pool reuse.
 - `ferrotensor/src/device.rs`: the switch and its warning, when a chain is
