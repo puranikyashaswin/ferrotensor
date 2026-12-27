@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-backend`: matmuls, rotary embeddings, FlashAttention and the grouped LoRA kernels take 16-bit activations too, outside the cooperative-matrix kernels. `matmul`, `matmul_bt` and `matmul_at` take `a`, `b` and `out` each as `f16` or `f32`; with 4-bit or 8-bit weights, `a` and `out` stay `f32`. Rotary embeddings take input and output of one type. FlashAttention takes `q`, `k` and `v` of one type (or an `f32` `q` over an `f16` KV cache, as before) and writes `out` in either; its backward pass reads `out` and the output gradient in the type of `q` and writes the three gradients in either. The grouped LoRA kernels take each set of activations in one type, and `lora_grads_grouped` reads all of its activations in one; adapter weights and their gradients stay `f32`. Sums are kept in 32 bits. A kernel without a 16-bit form refuses an `f16` activation instead of reading its bytes as `f32`. Tested on software Vulkan.
 
 ### Fixed
-- `ferrotensor-backend`: `copy_tensor` and `copy_tensor_slice` no longer fail when an odd number of `f16` values ends the destination.
+- `ferrotensor-backend`: `copy_tensor` and `copy_tensor_slice` no longer fail when a copy of an odd number of `f16` values that starts at a multiple of 4 bytes ends the destination.
+- `ferrotensor-backend`: `copy_tensor` of `f16` values no longer writes the unused half of an odd source over the destination value that follows. A copy that a GPU cannot make (a destination offset that is not a multiple of 4 bytes, or an odd number of values that stops before the end of the destination) panics with that reason.
 - `ferrotensor-backend`: reading back an `f16` tensor with an odd number of values no longer fails.
 
 ## [0.7.6] - 2026-12-26

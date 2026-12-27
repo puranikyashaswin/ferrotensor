@@ -1098,7 +1098,10 @@ impl ComputeEngine {
     ///
     /// # Panics
     ///
-    /// When one of `src` and `dst` is f16 and the other is not.
+    /// When one of `src` and `dst` is f16 and the other is not. A GPU copy
+    /// moves whole 32-bit words, so for f16 also when `dst_offset` is not a
+    /// multiple of 4, and when an odd number of values would end before the
+    /// last value of `dst`.
     pub fn copy_tensor(
         &self,
         ctx: &WgpuContext,
@@ -1113,7 +1116,24 @@ impl ComputeEngine {
             dst.dtype == crate::DType::FP16,
             "copy_tensor: src and dst must both be f16 or neither"
         );
-        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, src.size_in_bytes() as usize);
+        let bytes = if src.dtype == crate::DType::FP16 {
+            // Two bytes a value. `size_in_bytes` of an uploaded tensor of an
+            // odd count includes the unused half of its last word, which
+            // would land on a value of `dst`.
+            let values: usize = src.shape.iter().product();
+            let bytes = 2 * values;
+            let room: usize = dst.shape.iter().product();
+            let ends_dst = dst_offset + bytes >= 2 * room;
+            assert!(
+                values == 0 || (dst_offset % 4 == 0 && (bytes % 4 == 0 || ends_dst)),
+                "copy_tensor: a GPU copy moves whole 32-bit words, so {values} f16 values \
+                 cannot be copied to byte offset {dst_offset} of a dst of {room} values"
+            );
+            bytes
+        } else {
+            src.size_in_bytes() as usize
+        };
+        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, bytes);
     }
 
     /// Copies `bytes` from `src` starting at byte offset `src_offset` into

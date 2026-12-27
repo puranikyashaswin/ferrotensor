@@ -1382,10 +1382,15 @@ fn a_store_out_of_range_is_infinity_and_edge_values_keep_their_bits() {
     }
 }
 
+/// The message of the panic of `call`, or `None` when it returns.
+fn refusal_of(call: impl FnOnce()) -> Option<String> {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).err()?;
+    Some(panic.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
 /// The message of the panic with which the engine refuses `call`.
 fn refusal(call: impl FnOnce()) -> String {
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_err();
-    panic.downcast_ref::<String>().cloned().unwrap_or_default()
+    refusal_of(call).unwrap_or_else(|| panic!("the call ran instead of refusing"))
 }
 
 /// A request for 16-bit work that the engine cannot do is refused as it refuses
@@ -1629,6 +1634,68 @@ fn readbacks_never_return_padding() {
         let got: Vec<Vec<u32>> = got.iter().map(|words| bits(words)).collect();
         assert_eq!(got, want, "read_many");
     }
+}
+
+/// `copy_tensor` of f16 values writes those values and no other. A GPU copy
+/// moves whole 32-bit words, so the unused half of a source of an odd count may
+/// land only past the last value of `dst`. A copy that would need it elsewhere,
+/// or that starts inside a word, is refused before anything is recorded. Only
+/// copies run, so this needs no 16-bit shader floats.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn copy_tensor_of_f16_writes_only_the_copied_values() {
+    let _lock = gpu_lock::lock();
+    // The values of src, whether it is sized to them alone, the values of dst,
+    // the byte offset, and whether a GPU can make the copy.
+    let cases = [
+        (3, false, 8, 0, false),
+        (3, true, 8, 0, false),
+        (3, false, 7, 8, true),
+        (3, true, 7, 8, true),
+        (3, false, 3, 0, true),
+        (2, false, 8, 4, true),
+        (2, false, 8, 6, false),
+        (3, false, 8, 10, false),
+    ];
+    let mut wrong = Vec::new();
+    for case @ (n, bare, room, at, fits) in cases {
+        // A device each, since a copy that wgpu rejects ends in a panic.
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::new(&ctx);
+        let values: Vec<f32> = (0..n).map(|i| 100.0 + i as f32).collect();
+        let src = if bare {
+            UnifiedTensor::empty_with_dtype(&ctx, &[n], DType::FP16)
+        } else {
+            UnifiedTensor::from_f32_as_f16(&ctx, &values, &[n])
+        };
+        // Infinity in the half past an odd count, which dst must never show.
+        if n % 2 == 1 {
+            let halves: Vec<u16> = values.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            let data = bytemuck::cast_slice(&halves);
+            fill_with_poison(&ctx, &src, data, &0x7c00u16.to_le_bytes());
+        }
+        let old: Vec<f32> = (1..=room).map(|i| i as f32).collect();
+        let dst = UnifiedTensor::from_f32_as_f16(&ctx, &old, &[room]);
+        let said = refusal_of(|| engine.copy_tensor(&ctx, &src, &dst, at));
+        // The readback submits the recorded copy.
+        let mut got = Vec::new();
+        let rejected = refusal_of(|| {
+            got = pollster::block_on(dst.to_vec_widened(&ctx)).unwrap();
+        });
+        let mut want = old;
+        if fits {
+            want[at / 2..at / 2 + n].copy_from_slice(&values);
+        }
+        let answered = match &said {
+            None => fits,
+            Some(why) => !fits && why.contains("32-bit word"),
+        };
+        if !answered || got != want {
+            let rejected = rejected.map_or(String::new(), |why| format!(", wgpu: {why}"));
+            wrong.push(format!("{case:?}: refused {said:?}, dst {got:?}{rejected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Rows of negative logits, with the padding after them poisoned with values
