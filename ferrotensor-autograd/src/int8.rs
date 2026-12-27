@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+mod screen;
+
 thread_local! {
     /// The weights this thread's matmuls read as int8.
     static ACTIVE: RefCell<Option<Arc<Int8Weights>>> = const { RefCell::new(None) };
@@ -31,6 +33,9 @@ pub struct Int8Weights {
     kernels: Q8Train,
     seed: u64,
     state: Mutex<State>,
+    /// Measurement only: training products read int8-rounded operands
+    /// ([`screen`]).
+    screen: bool,
 }
 
 /// How the codes of the copies are rounded.
@@ -111,6 +116,7 @@ impl Int8Weights {
             kernels: Q8Train::new(ctx, engine)?,
             seed,
             state: Mutex::default(),
+            screen: screen::requested(),
         }))
     }
 
@@ -380,10 +386,16 @@ impl Int8Weights {
         let out = UnifiedTensor::empty(&a.ctx, &[rows, n]);
         let training = self.state().training;
         if let Some(scaled) = training {
+            let rounded = if self.screen {
+                Some(screen::rounded(&a.ctx, [(&a.data, screen::Along::Cols)])?)
+            } else {
+                None
+            };
+            let x = rounded.as_ref().map_or(&*a.data, |[x]| x);
             self.kernels.train_product(
                 &a.ctx,
                 engine,
-                [&a.data, &codes, &out],
+                [x, &codes, &out],
                 false,
                 scaled,
                 Epilogue::STORE,
@@ -401,6 +413,31 @@ impl Int8Weights {
             training,
         });
         Ok(Some(Tensor::with_creator(a.ctx.clone(), out, node)))
+    }
+
+    /// The weights of `codes` in blocks along their outputs, as the input
+    /// gradient of an int8-by-int8 product reads them: decoded, then rounded to
+    /// nearest again, so that the copy's inputs are the weight's outputs.
+    fn reblocked(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        codes: &UnifiedTensor,
+        order: Q8Order,
+    ) -> Result<UnifiedTensor, String> {
+        let &[k, n] = codes.shape.as_slice() else {
+            return Err(format!("the copy is {:?}, not [k, n]", codes.shape));
+        };
+        let (shape, flipped) = match order {
+            Q8Order::InputsFirst => ([k, n], Q8Order::OutputsFirst),
+            Q8Order::OutputsFirst => ([n, k], Q8Order::InputsFirst),
+        };
+        let dense = UnifiedTensor::empty(ctx, &shape);
+        self.kernels.dequantize(ctx, engine, codes, &dense, order)?;
+        let blocked = Q8Train::empty_copy(ctx, n, k).map_err(|e| e.to_string())?;
+        self.kernels
+            .quantize_nearest(ctx, engine, &dense, &blocked, flipped)?;
+        Ok(blocked)
     }
 }
 
@@ -454,6 +491,17 @@ impl Int8MatMulNode {
     ) {
         let kernels = &self.weights.kernels;
         let result = match self.training {
+            Some(scaled) if self.weights.screen => {
+                // Both operands in blocks along the outputs, as int8 by int8
+                // reads them: the reblocked copy makes this a forward product.
+                let ctx = &self.x.ctx;
+                screen::rounded(ctx, [(grad, screen::Along::Cols)]).and_then(|[grad]| {
+                    let weights = self
+                        .weights
+                        .reblocked(ctx, engine, &self.codes, self.order)?;
+                    kernels.train_product(ctx, engine, [&grad, &weights, out], false, scaled, ep)
+                })
+            }
             Some(scaled) => kernels.train_product(
                 &self.x.ctx,
                 engine,
@@ -478,6 +526,23 @@ impl Int8MatMulNode {
     ) {
         let kernels = &self.weights.kernels;
         let result = match self.training {
+            Some(scaled) if self.weights.screen => screen::rounded(
+                &self.x.ctx,
+                [
+                    (&*self.x.data, screen::Along::Rows),
+                    (grad, screen::Along::Rows),
+                ],
+            )
+            .and_then(|[x, grad]| {
+                kernels.train_weight_grad(
+                    &self.x.ctx,
+                    engine,
+                    [&x, &grad, out],
+                    self.order,
+                    scaled,
+                    ep,
+                )
+            }),
             Some(scaled) => kernels.train_weight_grad(
                 &self.x.ctx,
                 engine,
