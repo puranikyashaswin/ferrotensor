@@ -1124,8 +1124,9 @@ impl ComputeEngine {
             let bytes = 2 * values;
             let room: usize = dst.shape.iter().product();
             let ends_dst = dst_offset + bytes >= 2 * room;
+            let words = dst_offset.is_multiple_of(4) && (bytes.is_multiple_of(4) || ends_dst);
             assert!(
-                values == 0 || (dst_offset % 4 == 0 && (bytes % 4 == 0 || ends_dst)),
+                values == 0 || words,
                 "copy_tensor: a GPU copy moves whole 32-bit words, so {values} f16 values \
                  cannot be copied to byte offset {dst_offset} of a dst of {room} values"
             );
