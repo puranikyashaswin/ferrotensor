@@ -543,10 +543,21 @@ struct TrainArgs {
     /// The optimizer; `pretrain` sets it, every other command uses AdamW.
     #[arg(skip)]
     optimizer: pretrain::OptimizerKind,
-    /// The number format of the matmuls; `pretrain` sets it, every other
-    /// command trains in f32.
-    #[arg(skip)]
+    /// Number format of the activations and matmuls. `f16-mixed` stores the
+    /// activations of training passes and their gradients as f16 on a device
+    /// with SHADER_F16 (they stay f32 without it) and keeps an f16 copy of
+    /// each trained base weight for the matmuls. Parameters, their gradients
+    /// and the optimizer state stay f32. The loss is scaled dynamically: a
+    /// step with a non-finite gradient is skipped and the scale halves.
+    /// --resume needs the precision of the first run.
+    #[arg(long, value_enum, default_value_t = pretrain::Precision::F32)]
     precision: pretrain::Precision,
+    /// Before the first step, run its first sequence once with f32
+    /// activations and print how many of the values f16 storage would turn
+    /// into infinity or zero. Needs the memory of an f32 step (counted in the
+    /// measured peak) and reads every op's values back.
+    #[arg(long)]
+    precision_report: bool,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -2647,7 +2658,7 @@ struct TrainSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     q8_weights: Option<Q8Record>,
     /// The dynamic loss scaler; left out unless matmuls ran on f16
-    /// cooperative matrices.
+    /// cooperative matrices or `--precision f16-mixed` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     loss_scaler: Option<LossScalerRecord>,
     /// Weights that kept an f16 copy under `--precision f16-mixed`; left out
@@ -2713,8 +2724,47 @@ struct LossScalerRecord {
     scale: f32,
     /// Optimizer steps skipped because a gradient overflowed.
     skipped_steps: u64,
+    /// Of those, steps whose loss was not finite either: a forward value
+    /// overflowed.
+    forward_overflow_steps: u64,
     /// Staging threads (per workgroup) that met an input past the f16 range.
     f16_overflows: u64,
+}
+
+/// Prints what f16 storage would do to the first sequence of `micro` that has
+/// a supervised token (see [`Trainer::precision_report`]).
+fn print_precision_report(
+    trainer: &mut Trainer,
+    micro: &dpo::Micro,
+    train_params: &[ferrotensor_autograd::Tensor],
+) -> Result<()> {
+    let first = match micro {
+        dpo::Micro::Text(batch) => batch
+            .input_ids
+            .iter()
+            .zip(&batch.target_ids)
+            .zip(&batch.loss_masks)
+            .map(|((input, target), mask)| (input, target, mask))
+            .find(|(_, _, mask)| mask.iter().any(|&m| m != 0)),
+        dpo::Micro::Pairs(chunk) => chunk.first().map(|p| {
+            (
+                &p.chosen.input_ids,
+                &p.chosen.target_ids,
+                &p.chosen.loss_mask,
+            )
+        }),
+    };
+    let Some((input_ids, target_ids, loss_mask)) = first else {
+        eprintln!("precision report: no supervised token in the first micro-batch");
+        return Ok(());
+    };
+    let scale = trainer
+        .scaler
+        .as_ref()
+        .map_or(1.0, GradScaler::scale_factor);
+    let report = trainer.precision_report(input_ids, target_ids, Some(loss_mask), train_params)?;
+    eprintln!("precision report (first sequence, loss scale {scale}): {report}");
+    Ok(())
 }
 
 /// Whether the batches of an SFT run are cut from examples sorted by length.
@@ -3019,22 +3069,40 @@ async fn train_with_flag(
         eprintln!("block checkpointing: on");
     }
     let mixed = args.precision == pretrain::Precision::F16Mixed;
+    // f16 activations need SHADER_F16; without it they stay f32.
+    let f16_activations = mixed && base.engine.has_act16();
     let mut f16_tensors = None;
     if mixed {
         // The f32 weights stay the masters: the optimizer, the checkpoints
-        // and the gradients are f32, and only the matmuls read the copies.
+        // and the parameter gradients are f32, and only the matmuls read the
+        // copies.
         let made = model.enable_half_weights(&base.engine).map_err(unmet)?;
-        if made == 0 {
+        if made == 0 && !lora_on && !f16_activations {
             return Err(unmet(
                 "--precision f16-mixed found no trainable f32 weight to keep an f16 copy of",
             ));
         }
-        eprintln!(
-            "precision: f16-mixed, {made} weights have an f16 copy (f32 master weights, f32 accumulation), dynamic loss scaling on"
-        );
-        f16_tensors = Some(made);
+        if made > 0 {
+            eprintln!(
+                "precision: f16-mixed, {made} weights have an f16 copy (f32 master weights, f32 accumulation), dynamic loss scaling on"
+            );
+            f16_tensors = Some(made);
+        }
+        if f16_activations {
+            eprintln!(
+                "precision: f16-mixed, activations and their gradients are stored as f16 (parameters, their gradients and the optimizer state stay f32), dynamic loss scaling on"
+            );
+        } else {
+            eprintln!(
+                "precision: f16-mixed, but this device lacks SHADER_F16: activations stay f32"
+            );
+        }
     }
-    if lora_on {
+    if lora_on && f16_activations {
+        // The fused groups read f32 activations, so they would hold f32
+        // copies of what f16 storage saves.
+        eprintln!("fused projections: off, their kernels read f32 activations");
+    } else if lora_on {
         // The switches are read here, once, for the whole run.
         let rows = args.batch_size * args.data.seq_len;
         let (qkv, gate_up) = model.enable_fused_projections_with(
@@ -3115,6 +3183,9 @@ async fn train_with_flag(
     }
     if mixed || base.engine.coop_matmul_active() {
         trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    if f16_activations {
+        trainer = trainer.with_activation_dtype(DType::FP16)?;
     }
     if distributed {
         let sync_dir = args
@@ -3406,6 +3477,7 @@ async fn train_with_flag(
     if let Some(m) = &memory {
         m.begin_steps();
     }
+    let mut report_due = args.precision_report;
     let mut profile = args
         .profile
         .then(|| profile_report::ProfileRun::start(&base.ctx));
@@ -3437,6 +3509,12 @@ async fn train_with_flag(
                 continue;
             }
             micro_seen += size;
+            if std::mem::take(&mut report_due) {
+                print_precision_report(&mut trainer, &micro, &train_params)?;
+                if let Some(m) = &memory {
+                    m.begin_steps();
+                }
+            }
             let stats = match micro {
                 dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
                 dpo::Micro::Pairs(chunk) => {
@@ -3752,6 +3830,7 @@ async fn train_with_flag(
         loss_scaler = Some(LossScalerRecord {
             scale: scaler.scale_factor(),
             skipped_steps: scaler.skipped_steps(),
+            forward_overflow_steps: scaler.forward_overflow_steps(),
             f16_overflows: base.engine.coop_f16_overflows(&base.ctx).await?,
         });
     }
@@ -4647,13 +4726,19 @@ mod tests {
             loss_scaler: Some(LossScalerRecord {
                 scale: 32768.0,
                 skipped_steps: 1,
+                forward_overflow_steps: 1,
                 f16_overflows: 4,
             }),
             ..summary
         };
         assert_eq!(
             serde_json::to_value(&scaled).unwrap()["loss_scaler"],
-            serde_json::json!({ "scale": 32768.0, "skipped_steps": 1, "f16_overflows": 4 })
+            serde_json::json!({
+                "scale": 32768.0,
+                "skipped_steps": 1,
+                "forward_overflow_steps": 1,
+                "f16_overflows": 4,
+            })
         );
         let tuned = TrainSummary {
             autotune: Some(AutotuneRecord {

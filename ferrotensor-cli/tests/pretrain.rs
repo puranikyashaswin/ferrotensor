@@ -1868,7 +1868,8 @@ fn transposed(values: &[f64], rows: usize, cols: usize) -> Vec<f64> {
 /// The weights `steps` AdamW steps give when the gradient of the table is the
 /// sum of what a model with a head of its own, holding the table's transpose,
 /// gives the embedding and that head. With `mixed` that model reads f16
-/// copies of its weights as `--precision f16-mixed` does, and its backward
+/// copies of its weights and, on a device with `SHADER_F16`, stores f16
+/// activations, as `--precision f16-mixed` does, and its backward
 /// pass starts from the loss scale `mixed` holds (the run's, 1 for a run
 /// without a scaler), so both round the same matmul inputs: an f16 operand of
 /// an unscaled gradient loses most of its bits. `decay` is the decoupled
@@ -1905,6 +1906,11 @@ fn host_reference(
     .expect("every weight trains");
     if mixed.is_some() {
         model.enable_half_weights(&engine).expect("f16 copies");
+        if engine.has_act16() {
+            model
+                .set_activation_dtype(&engine, ferrotensor_backend::DType::FP16)
+                .expect("f16 activations");
+        }
     }
     // The reference's backward starts from the run's loss scale, so that the
     // f16 gradient operand of a cooperative matmul rounds as the run's did.
@@ -2087,12 +2093,12 @@ fn tied_steps_equal_a_host_adamw_on_the_summed_gradient() {
 #[test]
 #[ignore = "needs a GPU"]
 fn tied_f16_mixed_steps_follow_the_same_reference() {
-    // The reference reads f16 copies too, so both multiply the same rounded
-    // inputs and only the order of f32 sums differs: the f32 bound holds.
-    // On software Vulkan the largest gap is 1.7e-7, as in f32. Against an f32
-    // reference it was 2.00e-3, twice the rate: AdamW gives a weight with a
-    // near-zero gradient a whole step whichever way the f16 rounding leaves
-    // its sign. Not run on a cooperative-matrix GPU.
+    // The reference reads f16 copies and stores f16 activations too, so both
+    // round the same values and the f32 bound holds. On software Vulkan the
+    // largest gap is 9.2e-6 (1.7e-7 in f32). Against a reference that stores
+    // f32 activations it was 1.1e-3: AdamW gives a weight with a near-zero
+    // gradient a whole step whichever way the rounding leaves its sign. Not
+    // run on a cooperative-matrix GPU.
     assert_steps_match_the_host("pretrain-tied-f16", "f16-mixed", 2e-5);
 }
 

@@ -101,17 +101,19 @@ impl OptimizerKind {
     }
 }
 
-/// The number format of the forward and backward matmuls.
+/// The number format of the activations and the matmuls.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize)]
 pub(crate) enum Precision {
-    /// f32 weights in every matmul.
+    /// f32 activations, f32 weights in every matmul.
     #[default]
     #[value(name = "f32")]
     #[serde(rename = "f32")]
     F32,
-    /// f32 master weights, optimizer state and gradients, with an f16 copy of
-    /// each projection weight that the matmuls read, refreshed after every
-    /// optimizer step, and dynamic loss scaling. Products and sums are f32.
+    /// f32 master weights, optimizer state and parameter gradients, with an
+    /// f16 copy of each trained weight that the matmuls read, refreshed after
+    /// every optimizer step, activations of training passes and their
+    /// gradients stored as f16 on a device with SHADER_F16, and dynamic loss
+    /// scaling. Products and sums are f32.
     #[value(name = "f16-mixed")]
     #[serde(rename = "f16-mixed")]
     F16Mixed,
@@ -332,14 +334,23 @@ pub struct PretrainArgs {
     /// optimizer of the first run.
     #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
     optimizer: OptimizerKind,
-    /// Number format of the matmuls. `f16-mixed` keeps f32 master weights,
-    /// optimizer state and gradients, runs the forward and backward matmuls
-    /// on an f16 copy of each projection weight (the copy is refreshed after
-    /// every optimizer step), accumulates in f32 everywhere and scales the
-    /// loss dynamically: a step with a non-finite gradient is skipped and the
-    /// scale halves. --resume needs the precision of the first run.
+    /// Number format of the activations and matmuls. `f16-mixed` keeps f32
+    /// master weights, optimizer state and parameter gradients, stores the
+    /// activations of training passes and their gradients as f16 on a device
+    /// with SHADER_F16 (they stay f32 without it), runs the forward and
+    /// backward matmuls on an f16 copy of each trained weight (the copy is
+    /// refreshed after every optimizer step), accumulates in f32 everywhere
+    /// and scales the loss dynamically: a step with a non-finite gradient is
+    /// skipped and the scale halves. --resume needs the precision of the
+    /// first run.
     #[arg(long, value_enum, default_value_t = Precision::F32)]
     precision: Precision,
+    /// Before the first step, run its first sequence once with f32
+    /// activations and print how many of the values f16 storage would turn
+    /// into infinity or zero. Needs the memory of an f32 step and reads every
+    /// op's values back.
+    #[arg(long)]
+    precision_report: bool,
     /// Log every N optimizer steps.
     #[arg(long, default_value_t = 50)]
     log_every: usize,
@@ -1053,6 +1064,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         adam_beta2: args.adam_beta2,
         optimizer: args.optimizer,
         precision: args.precision,
+        precision_report: args.precision_report,
         lora_rank: 8,
         lora_alpha: 16.0,
         lora_targets: Vec::new(),

@@ -345,6 +345,64 @@ fn train_writes_adapter_state_and_metrics() {
     }
 }
 
+/// `--precision f16-mixed` stores the activations of LoRA training as f16, as
+/// the memory report shows, and `--precision-report` prints what that storage
+/// does to the values of the first sequence. Without SHADER_F16 the
+/// activations stay f32 and there is nothing to check.
+#[test]
+#[ignore = "needs a GPU"]
+fn train_with_f16_mixed_stores_f16_activations_and_reports_the_range() {
+    let model = model_dir("f16-model");
+    let out = common::TempDir::new("f16-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 400);
+
+    let run = train(
+        model.path(),
+        &data,
+        out.path(),
+        2,
+        &[
+            "--precision",
+            "f16-mixed",
+            "--precision-report",
+            "--memory-report=2",
+            "--json",
+        ],
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    if stderr.contains("this device lacks SHADER_F16") {
+        assert!(
+            std::env::var("FERROTENSOR_REQUIRE_SHADER_F16").as_deref() != Ok("1"),
+            "FERROTENSOR_REQUIRE_SHADER_F16=1 and the device has no SHADER_F16"
+        );
+        return;
+    }
+    assert!(
+        stderr.contains("precision report (first sequence, loss scale 65536): of ")
+            && stderr.contains("f16 would store 0 as infinity"),
+        "{stderr}"
+    );
+
+    let summary: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("train json");
+    let scaler = &summary["loss_scaler"];
+    assert_eq!(scaler["skipped_steps"], 0, "{summary}");
+    assert_eq!(scaler["forward_overflow_steps"], 0, "{summary}");
+    let report = read_json(&out.path().join("memory_report.json"));
+    let f16_bytes = report["reports"]
+        .as_array()
+        .expect("reports")
+        .iter()
+        .filter_map(|r| r["peak"]["categories"]["activations"]["f16_bytes"].as_u64())
+        .max();
+    assert!(f16_bytes > Some(0), "{report}");
+    assert_eq!(
+        read_json(&out.path().join("training_state.json"))["precision"],
+        "f16-mixed"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn eval_reports_a_finite_loss_with_the_adapter() {
