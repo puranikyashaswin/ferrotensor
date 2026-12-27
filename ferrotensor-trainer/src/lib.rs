@@ -175,15 +175,36 @@ struct TrainerArena {
     used: bool,
     /// Optimizer steps in a row without one.
     strayed: u32,
+    /// What the arenas this one took over from came to.
+    earlier: ArenaStats,
 }
 
 impl TrainerArena {
-    fn new(ctx: &Arc<WgpuContext>) -> Self {
+    fn new(ctx: &Arc<WgpuContext>, earlier: ArenaStats) -> Self {
         Self {
             arena: StaticArena::new(Arc::clone(ctx)),
             path: None,
             used: false,
             strayed: 0,
+            earlier,
+        }
+    }
+
+    /// What the run's arenas came to: the counts of this one and the earlier
+    /// ones added up, and the sizes of the newest plan.
+    fn stats(&self) -> ArenaStats {
+        let now = self.arena.stats();
+        let earlier = self.earlier;
+        let sized = if now.arena_bytes > 0 { now } else { earlier };
+        ArenaStats {
+            steps: earlier.steps + now.steps,
+            replans: earlier.replans + now.replans,
+            served: earlier.served + now.served,
+            allocations_after_first_step: earlier.allocations_after_first_step
+                + now.allocations_after_first_step,
+            moved: earlier.moved + now.moved,
+            left_to_pool: earlier.left_to_pool + now.left_to_pool,
+            ..sized
         }
     }
 }
@@ -359,14 +380,16 @@ impl Trainer {
     /// [`release_arena_slabs`](Self::release_arena_slabs) before other work
     /// that needs their memory.
     pub fn with_static_arena(mut self) -> Self {
-        self.static_arena = Some(TrainerArena::new(&self.ctx));
+        self.static_arena = Some(TrainerArena::new(&self.ctx, ArenaStats::default()));
         self
     }
 
     /// What the static arena came to, when
-    /// [`with_static_arena`](Self::with_static_arena) asked for one.
+    /// [`with_static_arena`](Self::with_static_arena) asked for one. The counts
+    /// cover the whole run, also after the arena started over, and the sizes
+    /// are those of the newest plan.
     pub fn arena_stats(&self) -> Option<ArenaStats> {
-        self.static_arena.as_ref().map(|state| state.arena.stats())
+        self.static_arena.as_ref().map(TrainerArena::stats)
     }
 
     /// Frees the static arena's slabs until the next micro-batch, so that
@@ -428,7 +451,8 @@ impl Trainer {
                 log::warn!("static arena off, temporaries come from the pool: {e}");
                 self.static_arena = None;
             } else if state.strayed >= ARENA_STRAY_STEPS {
-                self.static_arena = Some(TrainerArena::new(&self.ctx));
+                let earlier = state.stats();
+                self.static_arena = Some(TrainerArena::new(&self.ctx, earlier));
             }
         }
         if stepped {

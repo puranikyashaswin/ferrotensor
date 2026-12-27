@@ -389,9 +389,16 @@ fn a_run_that_changes_its_path_gets_a_new_plan() {
     let calls: Vec<Call> = std::iter::once((1, 24)).chain([(2, 24); 10]).collect();
     let name = "one sequence first, batches after";
     let (_, arena) = both(name, &setup, &calls);
-    // With no accumulation a batch of two is two steps. The new arena counts
-    // from its own first one, after the four that strayed.
-    assert_eq!(arena.arena.steps, 16, "{:?}", arena.arena);
+    // With no accumulation a batch of two is two steps. After the four that
+    // strayed the arena starts over, and its counts are still those of the
+    // whole run: of the 21 steps the arena ran the first and the last 16, and
+    // the four micro-batches between were left to the pool.
+    assert_eq!(
+        (arena.arena.steps, arena.arena.left_to_pool),
+        (17, 4),
+        "{:?}",
+        arena.arena
+    );
     assert!(arena.arena.served > 0, "{:?}", arena.arena);
     assert_eq!(
         (
