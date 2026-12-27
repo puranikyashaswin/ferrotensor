@@ -265,7 +265,10 @@ when no adapter could be selected;
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
 from an adapter trained with the other `--rslora` setting or from a state
-saved with another `--lora-plus-ratio`; `train` or `finetune` with
+saved with another `--lora-plus-ratio`; a `--resume` whose `.state.json` and
+adapter are not those of the save that its `.state.safetensors` holds (files of
+different saves or runs put together; nothing is changed); `train` or
+`finetune` with
 `--lora-init pissa` and 4-bit or 8-bit base weights, a `--train-modules` other
 than `lora`, `--task dpo`, `--world-size` above 1, a GPT-2 model, a target that
 reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
