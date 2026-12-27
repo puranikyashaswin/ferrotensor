@@ -1530,8 +1530,20 @@ Activations are not quantized, so the activation memory does not shrink. On a
 GPU whose matmuls run on cooperative matrices, the products of `q8-train` run
 on them too, with the int8 copy decoded to f16 as the other operands are
 rounded; elsewhere they run on plain compute shaders. The AdamW step draws the
-next copy in the same dispatch that writes the master. No run has measured
-its step time, memory or loss on a real GPU.
+next copy in the same dispatch that writes the master.
+
+On an NVIDIA L4 it is no faster than `f16-mixed` and saves little memory.
+`pretrain` on Tiny Shakespeare, batch 8, context 256, one card:
+
+| | 120M parameters, 250 steps | 518M parameters, 60 steps |
+|---|---:|---:|
+| median step, `f16-mixed` / `q8-train` | 0.143 / 0.150 s | 0.968 / 0.965 s |
+| peak GPU memory, `f16-mixed` / `q8-train` | 4,590 / 4,413 MiB | 17,345 / 16,892 MiB |
+| held-out loss, `f16-mixed` / `q8-train` | 1.957 / 1.954 | 2.824 / 2.903 |
+
+At 518M some steps took several times the median, in both precisions and more
+often with `q8-train` (111 s against 72 s for the 60 steps). The cause is not
+known.
 
 ### Muon: `--optimizer muon`
 
