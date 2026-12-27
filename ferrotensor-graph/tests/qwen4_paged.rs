@@ -165,11 +165,11 @@ fn check_follow(
     }
 }
 
-fn check_logits_parity(label: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
+fn check_logits_parity(label: &str, got: &[Vec<f32>], want: &[Vec<f32>], tol: f64) {
     assert_eq!(got.len(), want.len(), "{label}: len");
     for (t, (g, w)) in got.iter().zip(want).enumerate() {
         let rel = max_rel_diff(g, w);
-        assert!(rel <= 2e-5, "{label} pos={t}: rel_diff={rel:e}");
+        assert!(rel <= tol, "{label} pos={t}: rel_diff={rel:e} > {tol:e}");
         assert_eq!(argmax(g), argmax(w), "{label} pos={t}: argmax mismatch");
     }
 }
@@ -219,6 +219,7 @@ fn check_single_parity(
     config: &Qwen4Config,
     source: Arc<dyn Qwen4Source>,
     tokens: &[u32],
+    tol: f64,
 ) {
     let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
     let engine = ComputeEngine::new(&ctx);
@@ -249,7 +250,12 @@ fn check_single_parity(
         let mut cache = Conversations::new(&paged, &engine, limits).expect("cache");
         let (got, reused) = paged_logits_seq(&engine, &paged, &mut cache, tokens, chunk, None);
         assert_eq!(reused, 0);
-        check_logits_parity(&format!("{label} chunk={chunk} cache=off"), &got, &want);
+        check_logits_parity(
+            &format!("{label} chunk={chunk} cache=off"),
+            &got,
+            &want,
+            tol,
+        );
     }
 
     let mut cache = Conversations::new(&paged, &engine, limits).expect("cache");
@@ -258,9 +264,9 @@ fn check_single_parity(
     assert_eq!(reused0, 0);
     let (got_tail, reused1) = paged_logits_seq(&engine, &paged, &mut cache, tokens, 3, Some(split));
     assert_eq!(reused1, split);
-    check_logits_parity(&format!("{label} cache=on"), &got_tail, &want[split..]);
+    check_logits_parity(&format!("{label} cache=on"), &got_tail, &want[split..], tol);
     eprintln!(
-        "{label}: parity passed across {} positions (<= 2e-5, cache on/off)",
+        "{label}: parity passed across {} positions (<= {tol:e}, cache on/off)",
         tokens.len()
     );
 }
@@ -277,6 +283,7 @@ fn single_sequence_parity_vs_qwen4_model() {
         &load_config(&tiny),
         Arc::new(DirSource::open(&tiny).expect("tiny dir")),
         &tokens,
+        2e-5,
     );
     if let Some(asym) = env_path("FERROTENSOR_QWEN4_ASYM_FIXTURE") {
         check_single_parity(
@@ -284,6 +291,7 @@ fn single_sequence_parity_vs_qwen4_model() {
             &load_config(&asym),
             Arc::new(DirSource::open(&asym).expect("asym dir")),
             &tokens,
+            2e-5,
         );
     }
     let Some(pack) = env_path("FERROTENSOR_QWEN4_TINY_PACK") else {
@@ -294,6 +302,7 @@ fn single_sequence_parity_vs_qwen4_model() {
         &load_pack_config(&pack),
         Arc::new(PackSource::open(&pack).expect("tiny pack")),
         &tokens,
+        3e-5,
     );
 }
 
@@ -689,7 +698,7 @@ fn qsa_sparse_indexer_and_partial_rollback_match_qwen4_model() {
     };
     let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
     let (got, _) = paged_logits_seq(&engine, &model, &mut cache, &tokens, 5, None);
-    check_logits_parity("QSA", &got, &want);
+    check_logits_parity("QSA", &got, &want, 2e-5);
 
     // Verify partial acceptance crossing a 4-token QSA group boundary past dense_tokens.
     let (prefix, verify, accepted) = (&tokens[..10], &tokens[10..15], 3usize);

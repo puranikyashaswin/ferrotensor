@@ -51,12 +51,22 @@ impl ServerGuard {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
+            let mut err_lines = Vec::new();
+            let mut listening = false;
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(rest) = line.strip_prefix("listening on http://") {
+                    listening = true;
                     let _ = tx.send(Ok(rest.trim().to_owned()));
+                } else if !listening {
+                    err_lines.push(line);
                 }
             }
-            let _ = tx.send(Err("server exited before listening".to_owned()));
+            if !listening {
+                let _ = tx.send(Err(format!(
+                    "server exited before listening; stderr:\n{}",
+                    err_lines.join("\n")
+                )));
+            }
         });
         let addr = rx
             .recv_timeout(Duration::from_secs(90))
@@ -241,6 +251,66 @@ fn require_fixture(var: &str) -> Option<PathBuf> {
     }
 }
 
+struct TempChatDir(PathBuf);
+
+impl Drop for TempChatDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copies a tiny Qwen4 fixture directory into a temporary folder with Qwen4
+/// chat and tool markers registered in `tokenizer.json` (ids 250..=255) so
+/// `ferrotensor serve` can render chat prompts without altering the raw
+/// byte-level fixture required by `qwen4_generate`.
+fn prepare_chat_fixture(label: &str, src: &Path) -> TempChatDir {
+    const TAGS: &[(u64, &str)] = &[
+        (250, "</think>"),
+        (251, "<think>"),
+        (252, "</tool_call>"),
+        (253, "<tool_call>"),
+        (254, "<|im_start|>"),
+        (255, "<|im_end|>"),
+    ];
+    let dir = std::env::temp_dir().join(format!("ft-serve-qwen4-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp chat fixture dir");
+    for file in ["config.json", "model.safetensors"] {
+        std::fs::copy(src.join(file), dir.join(file))
+            .unwrap_or_else(|e| panic!("copy {file} from {}: {e}", src.display()));
+    }
+    let tok_src = std::fs::read_to_string(src.join("tokenizer.json")).expect("read tokenizer.json");
+    let mut json: serde_json::Value = serde_json::from_str(&tok_src).expect("parse tokenizer.json");
+    let vocab = json["model"]["vocab"]
+        .as_object_mut()
+        .expect("tokenizer model.vocab object");
+    vocab.retain(|k, v| {
+        let id_clash = v.as_u64().is_some_and(|id| (250..=255).contains(&id));
+        let key_clash = TAGS.iter().any(|&(_, tag)| tag == k);
+        !id_clash && !key_clash
+    });
+    let mut added = Vec::with_capacity(TAGS.len());
+    for &(id, tag) in TAGS {
+        vocab.insert(tag.to_owned(), serde_json::json!(id));
+        added.push(serde_json::json!({
+            "id": id,
+            "content": tag,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+    }
+    json["added_tokens"] = serde_json::Value::Array(added);
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_string_pretty(&json).expect("serialize tokenizer.json"),
+    )
+    .expect("write tokenizer.json");
+    TempChatDir(dir)
+}
+
 #[test]
 #[ignore = "needs GPU and fixture env vars"]
 fn serve_four_concurrent_sse_requests_on_tiny_and_draft() {
@@ -250,8 +320,10 @@ fn serve_four_concurrent_sse_requests_on_tiny_and_draft() {
     let Some(draft) = require_fixture("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
         return;
     };
-    check_four_concurrent_requests("tiny", &tiny, &[]);
+    let tiny_chat = prepare_chat_fixture("tiny", &tiny);
+    let draft_chat = prepare_chat_fixture("draft", &draft);
+    check_four_concurrent_requests("tiny", &tiny_chat.0, &[]);
 
-    check_four_concurrent_requests("draft", &draft, &[]);
-    check_four_concurrent_requests("draft_no_draft", &draft, &["--no-draft"]);
+    check_four_concurrent_requests("draft", &draft_chat.0, &[]);
+    check_four_concurrent_requests("draft_no_draft", &draft_chat.0, &["--no-draft"]);
 }
