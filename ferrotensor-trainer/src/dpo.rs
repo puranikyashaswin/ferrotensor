@@ -14,12 +14,12 @@
 
 use crate::data::PreferencePair;
 use crate::head_loss::{
-    backward_rows, chunked_row_losses, forward_rows, head_bytes_bound, no_head_input,
-    run_chunked_head,
+    backward_rows, chunked_row_losses, default_head_memory_limit, forward_rows, head_bytes_bound,
+    no_head_input, run_chunked_head,
 };
 use crate::{
     ce_kernel, ce_loss_tensor, head_chunk_rows_within, memory, padded_length, refuse_q8_trainable,
-    GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer, HEAD_CHUNK_MIN_BYTES,
+    GpuCrossEntropy, HeadRows, StepStats, TrainError, Trainer,
 };
 use ferrotensor_autograd::{no_grad, without_adapters, AutogradNode, Tensor};
 use ferrotensor_backend::{
@@ -264,7 +264,7 @@ fn log_prob(losses: &[f32]) -> f64 {
 /// Log-probability of each of `rows` under the reference model: `model`
 /// with its LoRA adapters switched off, run without recording a graph. The
 /// logits of the head are formed in chunks under the default bound,
-/// [`HEAD_CHUNK_MIN_BYTES`].
+/// [`default_head_memory_limit`].
 ///
 /// `rows` must be equally long; `target_ids` and `loss_mask` hold one entry
 /// per row position, rows one after another.
@@ -285,7 +285,7 @@ pub fn reference_log_probs(
         rows,
         target_ids,
         loss_mask,
-        HEAD_CHUNK_MIN_BYTES,
+        default_head_memory_limit(model.lm_head.out_features()),
     )
 }
 
@@ -333,7 +333,7 @@ pub fn policy_log_probs(
             rows,
             target_ids,
             loss_mask,
-            HEAD_CHUNK_MIN_BYTES,
+            default_head_memory_limit(model.lm_head.out_features()),
         )
     })
 }
@@ -961,7 +961,7 @@ pub fn eval_dpo(
         beta,
         length_bucket,
         pairs_per_pass,
-        HEAD_CHUNK_MIN_BYTES,
+        default_head_memory_limit(model.lm_head.out_features()),
     )
 }
 
@@ -1073,7 +1073,7 @@ impl Trainer {
                 &rows,
                 targets,
                 masks,
-                self.head_memory_limit,
+                self.head_limit(vocab),
             )?
             .into_iter()
             .map(|(log_prob, _)| log_prob)
@@ -1100,7 +1100,7 @@ impl Trainer {
             seed *= scaler.scale_factor();
         }
         let tag = self.ctx.memory().scope(MemoryCategory::Loss);
-        let limit = head_bytes_bound(&self.ctx, self.head_memory_limit);
+        let limit = head_bytes_bound(&self.ctx, self.head_limit(vocab));
         let (pairs, grads) = head_dpo_grads(
             &self.model.lm_head,
             &passes,

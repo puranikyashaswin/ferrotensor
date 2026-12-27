@@ -53,9 +53,10 @@ pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
 pub use distributed::FileGradSyncConfig;
 pub use head_loss::{
-    chunked_head_cross_entropy, chunked_head_loss, head_bytes_within_binding, head_chunk_rows,
-    head_chunk_rows_within, max_whole_head_rows, max_whole_head_rows_within, supervised_head_loss,
-    HEAD_CHUNK_MIN_BYTES, HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
+    chunked_head_cross_entropy, chunked_head_loss, default_head_memory_limit,
+    head_bytes_within_binding, head_chunk_rows, head_chunk_rows_within, max_whole_head_rows,
+    max_whole_head_rows_within, supervised_head_loss, HEAD_CHUNK_FLOOR_ROWS, HEAD_CHUNK_MIN_BYTES,
+    HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
 };
 
 /// Result of one [`Trainer::train_step_masked`] call.
@@ -136,9 +137,10 @@ pub struct Trainer {
     /// [`with_head_chunk_rows`](Self::with_head_chunk_rows)).
     pub head_chunk_rows: Option<usize>,
     /// Most bytes of GPU memory the logits of `lm_head` and their gradient
-    /// may take (see
+    /// may take, or `None` (the default) for
+    /// [`default_head_memory_limit`] of the head's vocabulary (see
     /// [`with_head_memory_limit`](Self::with_head_memory_limit)).
-    pub head_memory_limit: u64,
+    pub head_memory_limit: Option<u64>,
     /// Run seed for attention dropout. Each forward pass draws its masks
     /// from this seed, the rank, the optimizer step and the position in the
     /// accumulation window (see
@@ -246,7 +248,7 @@ impl Trainer {
             length_bucket: 0,
             head_on_supervised_rows: true,
             head_chunk_rows: None,
-            head_memory_limit: HEAD_CHUNK_MIN_BYTES,
+            head_memory_limit: None,
             dropout_seed: 0,
             defer_loss_readback: false,
             optimizer_step_count: 0,
@@ -300,15 +302,16 @@ impl Trainer {
     }
 
     /// Bound the logits of `lm_head` and their gradient to `bytes` of GPU
-    /// memory ([`HEAD_CHUNK_MIN_BYTES`], 128 MiB, by default). A micro-batch
-    /// whose rows would take more runs the head and the loss over chunks of
-    /// rows (at most [`HEAD_CHUNK_ROWS`], at least one), with one chunk's
-    /// logits alive at a time; the loss and every gradient are those of the
-    /// unchunked computation. A bound above what the device can bind is
-    /// lowered to it. [`with_head_chunk_rows`](Self::with_head_chunk_rows)
-    /// sets the rows per chunk instead.
+    /// memory. A micro-batch whose rows would take more runs the head and the
+    /// loss over chunks of rows (at most [`HEAD_CHUNK_ROWS`], at least one),
+    /// with one chunk's logits alive at a time; the loss and every gradient
+    /// are those of the unchunked computation. A bound above what the device
+    /// can bind is lowered to it. Without one the bound is
+    /// [`default_head_memory_limit`]: 128 MiB, and never less than 256 rows.
+    /// [`with_head_chunk_rows`](Self::with_head_chunk_rows) sets the rows per
+    /// chunk instead.
     pub fn with_head_memory_limit(mut self, bytes: u64) -> Self {
-        self.head_memory_limit = bytes;
+        self.head_memory_limit = Some(bytes);
         self
     }
 
@@ -490,9 +493,16 @@ impl Trainer {
             None => head_chunk_rows_within(
                 rows,
                 vocab,
-                head_bytes_bound(&self.ctx, self.head_memory_limit),
+                head_bytes_bound(&self.ctx, self.head_limit(vocab)),
             ),
         }
+    }
+
+    /// The head memory bound for `vocab` classes: the one set, else the
+    /// default.
+    fn head_limit(&self, vocab: usize) -> u64 {
+        self.head_memory_limit
+            .unwrap_or_else(|| default_head_memory_limit(vocab))
     }
 
     /// The forward pass up to the loss: the logits, or, when the head runs

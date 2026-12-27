@@ -669,7 +669,7 @@ fn a_chunked_head_holds_one_chunk_of_logits() {
 
 /// No GPU: the condition that turns chunking on.
 #[test]
-fn a_head_chunks_once_its_logits_and_gradient_pass_128_mib() {
+fn a_head_chunks_past_128_mib_and_never_in_fewer_than_256_rows_by_default() {
     assert_eq!(HEAD_CHUNK_MIN_BYTES, 128 << 20);
     assert_eq!(HEAD_LOGIT_BYTES_PER_VALUE, 8);
     // Exactly 128 MiB (2,048 x 8,192 x 8) stays whole, one more row does not.
@@ -679,13 +679,15 @@ fn a_head_chunks_once_its_logits_and_gradient_pass_128_mib() {
     // (341 fit, and a matmul computes its output 64 rows at a time).
     assert_eq!(head_chunk_rows(256, 49_152), None);
     assert_eq!(head_chunk_rows(8 * 256, 49_152), Some(320));
-    // Qwen (151,936 classes, 110 rows fit: under two tiles, so all of them),
-    // Llama 3 (128,256, 130) and Gemma (262,208, 63).
-    assert_eq!(head_chunk_rows(2048, 151_936), Some(110));
-    assert_eq!(head_chunk_rows(2048, 128_256), Some(128));
-    assert_eq!(head_chunk_rows(1024, 262_208), Some(63));
-    // A vocabulary so large that 512 rows pass the bound goes in fewer.
-    assert_eq!(head_chunk_rows(513, 1_000_000), Some(16));
+    // Qwen (151,936), Llama 3 (128,256), Gemma (262,208) and a larger one:
+    // 128 MiB hold fewer than 256 rows there, and the default holds 256.
+    for vocab in [128_256, 151_936, 262_208, 1_000_000] {
+        assert_eq!(head_chunk_rows(256, vocab), None, "{vocab} classes");
+        assert_eq!(head_chunk_rows(257, vocab), Some(256), "{vocab} classes");
+    }
+    // A bound the caller sets holds what fits it, under 256 rows too.
+    assert_eq!(head_chunk_rows_within(2048, 151_936, 128 << 20), Some(110));
+    assert_eq!(head_chunk_rows_within(513, 1_000_000, 128 << 20), Some(16));
     // A row that passes the bound alone goes on its own, and a product that
     // overflows u64 still chunks.
     assert_eq!(head_chunk_rows(1, usize::MAX), None);
@@ -707,13 +709,9 @@ fn the_most_whole_rows_are_the_last_ones_that_do_not_chunk() {
         (1, HEAD_CHUNK_ROWS),
         (49_152, 320),
         (65_536, 256),
-        (128_256, 128),
-        // 129 rows fit and round down to two tiles, 127 stay as they are.
-        (130_000, 128),
-        (132_000, 127),
-        (151_936, 110),
-        (262_208, 63),
-        (1_000_000, 16),
+        (130_000, 256),
+        (151_936, 256),
+        (262_208, 256),
     ] {
         let most = max_whole_head_rows(vocab);
         assert_eq!(head_chunk_rows(most, vocab), None, "{vocab} classes");
@@ -724,8 +722,19 @@ fn the_most_whole_rows_are_the_last_ones_that_do_not_chunk() {
         );
     }
     assert_eq!(max_whole_head_rows(49_152), 341);
-    assert_eq!(max_whole_head_rows(151_936), 110);
+    assert_eq!(max_whole_head_rows(151_936), 256);
     assert_eq!(max_whole_head_rows(usize::MAX), 1);
+    // Under a bound of the caller's own the rows are those that fit, rounded
+    // down to a multiple of 64 from two tiles (128 rows) up.
+    for (vocab, chunk) in [(130_000, 128), (132_000, 127), (262_208, 63)] {
+        let most = max_whole_head_rows_within(vocab, 128 << 20);
+        assert_eq!(head_chunk_rows_within(most, vocab, 128 << 20), None);
+        assert_eq!(
+            head_chunk_rows_within(most + 1, vocab, 128 << 20),
+            Some(chunk),
+            "{vocab} classes"
+        );
+    }
     assert_eq!(max_whole_head_rows_within(151_936, 1 << 30), 883);
 }
 

@@ -27,21 +27,40 @@ use ferrotensor_graph::Linear;
 /// gradient.
 pub const HEAD_LOGIT_BYTES_PER_VALUE: u64 = 8;
 
-/// The default bound on the logits of a head and their gradient
-/// (`rows * vocab * 8` bytes): 128 MiB. A head with more rows than fit it runs
-/// over chunks that do. At SmolLM2's 49,152 classes it holds 341 rows and at
-/// Qwen's 151,936 it holds 110, and each of the two buffers (64 MiB) is inside
-/// the 128 MiB that every WebGPU device can bind.
+/// The least the default bound on the logits of a head and their gradient
+/// (`rows * vocab * 8` bytes) is: 128 MiB (see [`default_head_memory_limit`]).
+/// A head with more rows than its bound holds runs over chunks that fit. At
+/// SmolLM2's 49,152 classes 128 MiB hold 341 rows, and each of the two buffers
+/// (64 MiB) is inside the 128 MiB that every WebGPU device can bind.
 pub const HEAD_CHUNK_MIN_BYTES: u64 = 128 << 20;
+
+/// Rows the default bound holds at least, however large the vocabulary: the
+/// head of a micro-batch of up to this many rows is formed whole. Chunks of
+/// 110 and 128 rows made the measured steps at 151,936 classes 12% to 31%
+/// slower on a software GPU.
+pub const HEAD_CHUNK_FLOOR_ROWS: usize = 256;
 
 /// Rows per chunk at most when the head is chunked: a chunk of 512 rows is
 /// already a matmul with enough rows to fill the GPU, so a larger bound only
 /// lets more rows stay whole.
 pub const HEAD_CHUNK_ROWS: usize = 512;
 
-/// [`head_chunk_rows_within`] the default bound, [`HEAD_CHUNK_MIN_BYTES`].
+/// The head memory bound of a run that sets none, for a head over `vocab`
+/// classes: [`HEAD_CHUNK_MIN_BYTES`], or the bytes of
+/// [`HEAD_CHUNK_FLOOR_ROWS`] rows when those are more (above 65,536 classes).
+/// A device that cannot bind buffers that large lowers it, as it lowers a
+/// bound the caller sets.
+pub fn default_head_memory_limit(vocab: usize) -> u64 {
+    (HEAD_CHUNK_FLOOR_ROWS as u64)
+        .saturating_mul(vocab as u64)
+        .saturating_mul(HEAD_LOGIT_BYTES_PER_VALUE)
+        .max(HEAD_CHUNK_MIN_BYTES)
+}
+
+/// [`head_chunk_rows_within`] the default bound of a head over `vocab`
+/// classes, [`default_head_memory_limit`].
 pub fn head_chunk_rows(rows: usize, vocab: usize) -> Option<usize> {
-    head_chunk_rows_within(rows, vocab, HEAD_CHUNK_MIN_BYTES)
+    head_chunk_rows_within(rows, vocab, default_head_memory_limit(vocab))
 }
 
 /// Rows of output the tile matmul kernel computes at a time. It computes a
@@ -67,9 +86,10 @@ pub fn head_chunk_rows_within(rows: usize, vocab: usize, limit: u64) -> Option<u
     })
 }
 
-/// [`max_whole_head_rows_within`] the default bound, [`HEAD_CHUNK_MIN_BYTES`].
+/// [`max_whole_head_rows_within`] the default bound of a head over `vocab`
+/// classes, [`default_head_memory_limit`].
 pub fn max_whole_head_rows(vocab: usize) -> usize {
-    max_whole_head_rows_within(vocab, HEAD_CHUNK_MIN_BYTES)
+    max_whole_head_rows_within(vocab, default_head_memory_limit(vocab))
 }
 
 /// The most rows of a head over `vocab` classes whose logits and gradient fit

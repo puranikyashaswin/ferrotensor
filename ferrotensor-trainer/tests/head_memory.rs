@@ -2,7 +2,8 @@
 //! 4 MiB bound on the head, the peak of live GPU memory stays below the size
 //! of those logits, and no buffer at the peak has more rows over the
 //! vocabulary than one chunk. The same run with no bound does form them, so
-//! the memory report sees them when they are there.
+//! the memory report sees them when they are there. Without a bound of the
+//! caller's own the head of a large vocabulary forms up to 256 rows whole.
 //!
 //! The GPU tests are `#[ignore]`d by default. Run them with:
 //!
@@ -20,9 +21,9 @@ use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::data::{Batch, PreferencePair, TrainingExample};
-use ferrotensor_trainer::dpo::eval_dpo_within;
+use ferrotensor_trainer::dpo::{eval_dpo, eval_dpo_within};
 use ferrotensor_trainer::pretrain::{write_random_llama, LlamaSize};
-use ferrotensor_trainer::supervised_head_loss;
+use ferrotensor_trainer::{supervised_head_loss, Trainer};
 use std::path::Path;
 
 /// A vocabulary far wider than the model, so that the logits dwarf every
@@ -35,6 +36,8 @@ const BOUND: u64 = 4 << 20;
 const CHUNK: usize = BOUND as usize / (WIDE * 8);
 const SEQUENCES: usize = 4;
 const LEN: usize = 64;
+/// Qwen's vocabulary, where 128 MiB hold 110 rows of logits and gradient.
+const LARGE: usize = 151_936;
 
 #[derive(Clone, Copy, Debug)]
 enum Command {
@@ -129,9 +132,10 @@ fn pairs() -> Vec<PreferencePair> {
         .collect()
 }
 
-/// The memory report at the peak of one run of `command` with the logits of
-/// the head and their gradient bounded to `limit` bytes.
-fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
+/// The memory report at the peak of one run of `command` over `vocab` classes
+/// with the logits of the head and their gradient bounded to `limit` bytes, or
+/// by the default when `None`.
+fn peak_of(command: Command, vocab: usize, limit: Option<u64>) -> MemorySnapshot {
     let dir = TempDir::new("head-memory");
     let size = LlamaSize {
         layers: 1,
@@ -139,7 +143,7 @@ fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
         heads: 2,
         mlp_hidden: 16,
         context: 256,
-        vocab: WIDE,
+        vocab,
     };
     write_random_llama(dir.path(), &size, 7).expect("model");
     let gpu = gpu();
@@ -153,9 +157,8 @@ fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
                 Command::Pretrain => model.params(),
                 _ => model.lora_params(),
             };
-            let mut trainer = trainer(&gpu, model, 1e-3)
-                .with_grad_accum_steps(SEQUENCES)
-                .with_head_memory_limit(limit);
+            let mut trainer =
+                bounded(trainer(&gpu, model, 1e-3), limit).with_grad_accum_steps(SEQUENCES);
             memory.reset_peak();
             trainer
                 .train_batch(&batch(command), &params)
@@ -163,15 +166,18 @@ fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
         }
         Command::Dpo => {
             let params = model.lora_params();
-            let mut trainer = trainer(&gpu, model, 1e-3)
-                .with_grad_accum_steps(SEQUENCES)
-                .with_head_memory_limit(limit);
+            let mut trainer =
+                bounded(trainer(&gpu, model, 1e-3), limit).with_grad_accum_steps(SEQUENCES);
             memory.reset_peak();
             trainer.train_dpo(&pairs(), 0.1, &params).expect("dpo");
         }
         Command::EvalDpo => {
             memory.reset_peak();
-            eval_dpo_within(&model, &gpu.engine, &pairs(), 0.1, 0, 4, limit).expect("eval dpo");
+            match limit {
+                Some(limit) => eval_dpo_within(&model, &gpu.engine, &pairs(), 0.1, 0, 4, limit),
+                None => eval_dpo(&model, &gpu.engine, &pairs(), 0.1, 0, 4),
+            }
+            .expect("eval dpo");
         }
         Command::EvalLoss => {
             // One sequence, as `ferrotensor eval` scores it.
@@ -183,7 +189,7 @@ fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
                 &e.input_ids,
                 &e.target_ids,
                 &e.loss_mask,
-                limit,
+                limit.expect("the evaluation loss takes its bound"),
             )
             .expect("loss")
             .expect("supervised positions");
@@ -193,15 +199,22 @@ fn peak_of(command: Command, limit: u64) -> MemorySnapshot {
     memory.peak().expect("detailed tracking is on")
 }
 
+fn bounded(trainer: Trainer, limit: Option<u64>) -> Trainer {
+    match limit {
+        Some(limit) => trainer.with_head_memory_limit(limit),
+        None => trainer,
+    }
+}
+
 fn holds_one_chunk_of_logits(command: Command) {
     let logits = (command.rows() * WIDE * 4) as u64;
-    let unbounded = peak_of(command, u64::MAX);
+    let unbounded = peak_of(command, WIDE, Some(u64::MAX));
     assert!(
         unbounded.live_bytes >= logits,
         "{command:?} with no bound: the peak of {} bytes is below the {logits} of its logits",
         unbounded.live_bytes
     );
-    let bounded = peak_of(command, BOUND);
+    let bounded = peak_of(command, WIDE, Some(BOUND));
     assert!(
         bounded.live_bytes < logits,
         "{command:?}: the peak of {} bytes reaches the {logits} of all the logits",
@@ -248,4 +261,33 @@ fn dpo_evaluation_holds_one_chunk_of_logits() {
 #[ignore = "needs a GPU"]
 fn the_evaluation_loss_holds_one_chunk_of_logits() {
     holds_one_chunk_of_logits(Command::EvalLoss);
+}
+
+/// The most rows of a buffer over `vocab` classes at the peak, the head's
+/// weight of [`NARROW`] rows aside.
+fn logit_rows(peak: &MemorySnapshot, vocab: usize) -> usize {
+    peak.largest
+        .iter()
+        .filter(|b| b.shape.last() == Some(&vocab))
+        .map(|b| b.shape.iter().product::<usize>() / vocab)
+        .filter(|&rows| rows > NARROW)
+        .max()
+        .unwrap_or(0)
+}
+
+/// 128 MiB hold 110 rows of 151,936 classes. The default keeps up to 256
+/// whole, so the 128 response rows of finetuning and DPO are one buffer
+/// without a bound of the caller's own, and are split by 128 MiB.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_default_forms_128_rows_of_a_large_vocabulary_whole() {
+    for command in [Command::Finetune, Command::Dpo, Command::EvalDpo] {
+        let by_default = logit_rows(&peak_of(command, LARGE, None), LARGE);
+        assert_eq!(by_default, command.rows(), "{command:?}");
+        let by_bound = logit_rows(&peak_of(command, LARGE, Some(128 << 20)), LARGE);
+        assert!(
+            (1..=110).contains(&by_bound),
+            "{command:?}: {by_bound} rows under 128 MiB"
+        );
+    }
 }

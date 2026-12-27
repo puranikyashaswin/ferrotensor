@@ -570,7 +570,7 @@ pub fn choose_for(
             checkpointing,
             head_bytes: pinned
                 .head_bytes
-                .unwrap_or(ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES),
+                .unwrap_or_else(|| ferrotensor_trainer::default_head_memory_limit(shape.vocab)),
         };
         let estimate = estimate_peak_mib(shape, &config);
         // The margin covers the rare batch that is longer than the planning
@@ -926,7 +926,18 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
         ..Pinned::default()
     };
     let mut report = match &args.model {
-        Some(dir) => plan_model(dir, budget.mib, args.weights, args.lora_rank, pinned, None)?.1,
+        Some(dir) => {
+            let (_, report) = plan_model(
+                dir,
+                budget.mib,
+                args.weights,
+                args.lora_rank,
+                pinned,
+                None,
+                None,
+            )?;
+            report
+        }
         None => plan_documented(&args, budget.mib, pinned),
     };
     push_common_notes(&mut report.notes, &budget);
@@ -975,18 +986,20 @@ pub fn plan_training(
     dir: &Path,
     precision: Precision,
     lora_rank: usize,
-    mut pinned: Pinned,
+    pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<TrainingPlan, Box<dyn std::error::Error>> {
     let (adapter, budget) = machine_budget(flags)?;
     // The run trains on this GPU, where the trainer caps the head bound.
-    pinned.head_bytes = Some(head_bytes_on(
+    let (plan, mut report) = plan_model(
+        dir,
+        budget.mib,
+        precision,
+        lora_rank,
+        pinned,
+        lengths,
         adapter.as_ref(),
-        pinned
-            .head_bytes
-            .unwrap_or(ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES),
-    ));
-    let (plan, mut report) = plan_model(dir, budget.mib, precision, lora_rank, pinned, lengths)?;
+    )?;
     push_common_notes(&mut report.notes, &budget);
     Ok(TrainingPlan {
         plan,
@@ -1036,8 +1049,9 @@ fn push_common_notes(notes: &mut Vec<String>, budget: &Budget) {
          most 4.6% below them, at most 12% above the 250-step and single-pass peaks, \
          and up to 35% above the shorter runs that accumulate passes, which have not \
          reached their peak; the trainer keeps the logits of lm_head and their gradient \
-         within --head-memory-mib (128 by default) and the estimate counts one chunk of \
-         them at most, which no run has measured"
+         within --head-memory-mib (by default 128 MiB, or 256 rows of logits where those \
+         are larger) and the estimate counts one chunk of them at most, which no run has \
+         measured"
             .into(),
     );
     notes.push("replace train.jsonl in the train command with your dataset".into());
@@ -1089,7 +1103,7 @@ fn run_pretrain(
         optimizer: args.optimizer,
         budget: &budget,
         margin,
-        head_bytes: ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES,
+        head_bytes: ferrotensor_trainer::default_head_memory_limit(size.vocab),
     };
     let request = Request {
         batch_size: args.batch_size.unwrap_or(8),
@@ -1285,12 +1299,17 @@ fn plan_model(
     budget_mib: u64,
     precision: Precision,
     lora_rank: usize,
-    pinned: Pinned,
+    mut pinned: Pinned,
     lengths: Option<&LengthProfile>,
+    adapter: Option<&AdapterReport>,
 ) -> Result<(Plan, Report), Box<dyn std::error::Error>> {
     let config = crate::model_id::open_model(dir)?.config()?;
     let model_arg = dir.display().to_string();
     let shape = ModelShape::from_config(model_arg.clone(), &config);
+    let head_bytes = pinned
+        .head_bytes
+        .unwrap_or_else(|| ferrotensor_trainer::default_head_memory_limit(shape.vocab));
+    pinned.head_bytes = Some(head_bytes_on(adapter, head_bytes));
     let plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);
     let mut notes: Vec<String> = short_seq_note(&shape.name, plan.config.seq_len)
         .into_iter()
@@ -1648,35 +1667,42 @@ mod tests {
 
     #[test]
     fn the_logits_count_the_most_rows_the_trainer_forms_whole() {
-        // The trainer chunks the head above 128 MiB of logits and gradient,
-        // counted over the supervised rows it gathers. The planner does not
-        // know how many those are, so for Qwen's 151,936 classes it counts
-        // 110 rows (110 x 151,936 x 8 bytes is just under 128 MiB): 2 x 110
-        // x 151,936 x 4 bytes.
+        // By default the trainer chunks the head above 128 MiB of logits and
+        // gradient, in no fewer than 256 rows, counted over the supervised
+        // rows it gathers. The planner does not know how many those are, so
+        // for Qwen's 151,936 classes it counts 256 rows: 2 x 256 x 151,936
+        // x 4 bytes.
         let qwen = shape("Qwen2.5-0.5B-Instruct");
-        let whole = estimate_peak_mib(&qwen, &config(8, Checkpointing::Off)).logits_mib;
-        assert_eq!(whole, 128);
+        let by_default = |shape: &ModelShape, batch| {
+            let mut c = config(batch, Checkpointing::Off);
+            c.head_bytes = ferrotensor_trainer::default_head_memory_limit(shape.vocab);
+            c
+        };
+        let whole = estimate_peak_mib(&qwen, &by_default(&qwen, 8)).logits_mib;
+        assert_eq!(whole, 297);
         // 8 x 256 tokens with about 850 supervised rows: the trainer forms
-        // chunks of 110 rows, the rows counted here.
+        // chunks of 256 rows, the rows counted here.
         assert_eq!(
             ferrotensor_trainer::head_chunk_rows(850, qwen.vocab),
-            Some(110)
+            Some(256)
         );
         // A longer pass counts the same rows.
-        let mut long = config(1, Checkpointing::Off);
+        let mut long = by_default(&qwen, 1);
         long.padded_len = 4096;
-        assert_eq!(estimate_peak_mib(&qwen, &long).logits_mib, 128);
-        // Gemma's 262,208 classes: 63 rows, 2 x 63 x 262,208 x 4 bytes.
+        assert_eq!(estimate_peak_mib(&qwen, &long).logits_mib, 297);
+        // Gemma's 262,208 classes: 256 rows, 2 x 256 x 262,208 x 4 bytes.
         let mut gemma = qwen.clone();
         gemma.vocab = 262_208;
         assert_eq!(
-            estimate_peak_mib(&gemma, &config(8, Checkpointing::Off)).logits_mib,
-            127
+            estimate_peak_mib(&gemma, &by_default(&gemma, 8)).logits_mib,
+            513
         );
-        // A raised bound counts more rows: 1 GiB holds 883 of Qwen's.
-        let mut raised = config(8, Checkpointing::Off);
-        raised.head_bytes = MEASURED_HEAD_BYTES;
-        assert_eq!(estimate_peak_mib(&qwen, &raised).logits_mib, 1024);
+        // A bound of the user's own counts the rows that fit it: 110 of
+        // Qwen's in 128 MiB, and 883 in 1 GiB.
+        let mut own = config(8, Checkpointing::Off);
+        assert_eq!(estimate_peak_mib(&qwen, &own).logits_mib, 128);
+        own.head_bytes = MEASURED_HEAD_BYTES;
+        assert_eq!(estimate_peak_mib(&qwen, &own).logits_mib, 1024);
     }
 
     #[test]
@@ -2024,6 +2050,28 @@ mod tests {
     /// `finetune` runs on this machine, so its plan counts the head bound as
     /// the trainer applies it here: at most two of the largest buffers the
     /// device binds.
+    /// Without --head-memory-mib the plan counts the trainer's default, 256
+    /// rows of a large vocabulary; a bound of the user's own is counted as it
+    /// is.
+    #[test]
+    fn the_default_head_bound_counts_256_rows_of_a_large_vocabulary() {
+        let qwen = shape("Qwen2.5-0.5B-Instruct");
+        let pinned = Pinned {
+            seq_len: NonZeroUsize::new(2048),
+            batch_size: NonZeroUsize::new(8),
+            ..Pinned::default()
+        };
+        let by_default = choose(&qwen, 100_000, Precision::F16, 8, pinned);
+        assert_eq!(by_default.config.head_bytes, 256 * 151_936 * 8);
+        let own = Pinned {
+            head_bytes: Some(128 << 20),
+            ..pinned
+        };
+        let by_bound = choose(&qwen, 100_000, Precision::F16, 8, own);
+        assert_eq!(by_bound.config.head_bytes, 128 << 20);
+        assert!(by_bound.estimate.logits_mib < by_default.estimate.logits_mib);
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn plan_training_counts_the_head_bound_the_device_binds() {
@@ -2058,6 +2106,37 @@ mod tests {
         };
         let two_bindings = bindable.saturating_mul(2);
         assert_eq!(peak(u64::MAX), peak(two_bindings));
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// `finetune` and `plan --model` read the vocabulary from the model and
+    /// count the trainer's default bound for it.
+    #[test]
+    fn a_model_is_planned_with_the_default_head_bound_of_its_vocabulary() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-default-head-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":576,"intermediate_size":1536,"num_hidden_layers":30,"num_attention_heads":9,"num_key_value_heads":3,"vocab_size":151936,"max_position_embeddings":8192,"tie_word_embeddings":true}"#,
+        )
+        .expect("write config");
+        let logits = |head_bytes: Option<u64>| {
+            let pinned = Pinned {
+                seq_len: NonZeroUsize::new(2048),
+                batch_size: NonZeroUsize::new(8),
+                head_bytes,
+                ..Pinned::default()
+            };
+            let (plan, _) =
+                plan_model(&dir, 24_000, Precision::F16, 8, pinned, None, None).expect("a plan");
+            plan.estimate.logits_mib
+        };
+        // 2 x 256 x 151,936 x 4 bytes, and the 110 rows that 128 MiB hold.
+        assert_eq!(logits(None), 297);
+        assert_eq!(logits(Some(128 << 20)), 128);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

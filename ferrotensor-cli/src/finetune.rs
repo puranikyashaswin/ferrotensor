@@ -58,8 +58,7 @@ fn pinned(args: &TrainArgs, user_set: UserSet) -> Result<Pinned> {
             .then(|| positive(args.batch_size, "--batch-size"))
             .transpose()?,
         checkpointing: args.checkpoint_blocks.then_some(Checkpointing::Blocks),
-        head_bytes: (args.head_memory_mib != crate::DEFAULT_HEAD_MEMORY_MIB)
-            .then(|| crate::head_memory_bytes(args.head_memory_mib)),
+        head_bytes: args.head_memory_mib.map(crate::head_memory_bytes),
     })
 }
 
@@ -408,6 +407,11 @@ mod tests {
         let (args, user_set) = parse(&["--head-memory-mib", "64"]);
         let bound = pinned(&args, user_set).expect("pinned").head_bytes;
         assert_eq!(bound, Some(64 << 20));
+        // 128 typed out is the user's bound too: without the flag a head of a
+        // large vocabulary gets more.
+        let (args, user_set) = parse(&["--head-memory-mib", "128"]);
+        let bound = pinned(&args, user_set).expect("pinned").head_bytes;
+        assert_eq!(bound, Some(128 << 20));
         // SmolLM2-135M on 100,000 MiB would get seq 256 and batch 8 unpinned.
         let shape = plan::ModelShape::documented()[0].clone();
         let chosen = plan::choose(&shape, 100_000, Precision::F16, 8, pins).config;
