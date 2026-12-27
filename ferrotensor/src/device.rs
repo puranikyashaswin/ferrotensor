@@ -1050,6 +1050,12 @@ enum Kind {
 /// when the device is made, turns this off; a GPU that cannot bind the fused
 /// kernel's buffers runs every op on its own.
 ///
+/// Drop a GPU device and its tensors before the process exits, and do not keep
+/// them in a `static`, which is never dropped. The NVIDIA Vulkan driver
+/// recompiles busy kernels on a thread of its own, and on Linux an exit during
+/// such a compile can end in a segmentation fault after the program's last
+/// line. Dropping the device waits for that thread.
+///
 /// # Example
 /// ```rust,no_run
 /// use ferrotensor::Device;
