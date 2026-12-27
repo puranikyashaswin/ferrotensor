@@ -60,10 +60,11 @@ impl Tensor {
     ///
     /// The bounds come from an NVIDIA L4 (Vulkan) with a gated SiLU step,
     /// timing the [`ComputeEngine`] calls against the ordinary kernels at 1 and
-    /// 64 rows. At K = 8 and 64 values a row, forward and backward together ran
-    /// 1.30 and 1.55 times as fast as those. They were slower at 256 values
-    /// (0.32 and 0.22 times) and at 1024 (0.04 times, 1 row), and at 64 values
-    /// with one step (0.64 and 0.60 times). Metal and DX12 are not measured.
+    /// 64 rows. At K = 8 and 64 values a row, forward ran 3.39 to 3.83 times as
+    /// fast as those and forward and backward together 1.23 to 1.39 times;
+    /// wider states (256 and 1024 values), and one step at 64 values, were
+    /// slower in direct engine calls, and the op runs those as the ordinary
+    /// ops. Metal and DX12 are not measured.
     ///
     /// # Errors
     ///

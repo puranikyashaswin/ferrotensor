@@ -60,8 +60,8 @@ const TAPE_MAX_WIDTH: u32 = 64;
 /// The most rows: the L4 was timed with 1 and 64.
 const TAPE_MAX_ROWS: u32 = 64;
 /// The steps. At 64 values one step was slower (forward and backward together
-/// 0.60 to 0.64 times as fast as the ordinary kernels) and 4 and 8 were faster
-/// (1.26 to 1.55 times). 2 and 3 are not measured, and neither is more than 8,
+/// 0.53 to 0.65 times as fast as the ordinary kernels) and 4 and 8 were faster
+/// (1.13 to 1.39 times). 2 and 3 are not measured, and neither is more than 8,
 /// where the backward replays ever more states.
 const TAPE_STEPS: RangeInclusive<u32> = 4..=8;
 
@@ -611,10 +611,10 @@ impl ComputeEngine {
     ///
     /// Above 64 values a row this is slower than the ordinary kernels, and at
     /// one step it is no faster than they are. On an NVIDIA L4 (Vulkan), with a
-    /// gated step, K = 8 and 1 and 64 rows, it ran 3.64 and 4.51 times as fast
-    /// as they did at 64 values, 0.63 and 0.92 times at 256 and 0.08 and 0.27
-    /// times at 1024. At K = 1 and 64 values it ran 0.98 and 0.93 times as
-    /// fast. Metal and DX12 are not measured.
+    /// gated step, K = 8 and 1 and 64 rows, it ran 3.39 to 3.83 times as fast
+    /// as they did at 64 values; wider states (256 and 1024 values) were slower
+    /// in direct engine calls, and `Tensor::sram_loop` runs those as the
+    /// ordinary ops. Metal and DX12 are not measured.
     ///
     /// # Errors
     ///
@@ -707,10 +707,10 @@ impl ComputeEngine {
     ///
     /// Above 64 values a row this is slower than the ordinary kernels, and at
     /// one step it is slower at 64 too. On an NVIDIA L4 (Vulkan), with a gated
-    /// step, K = 8 and 1 and 64 rows, it ran 0.99 and 1.14 times as fast as
-    /// they did at 64 values, 0.26 and 0.15 times at 256 and 0.03 and 0.003
-    /// times at 1024. At K = 1 and 64 values it ran 0.53 and 0.48 times as
-    /// fast. Metal and DX12 are not measured.
+    /// step, K = 8 and 1 and 64 rows, it ran 0.94 to 1.08 times as fast as
+    /// they did at 64 values; wider states (256 and 1024 values) were slower in
+    /// direct engine calls, and `Tensor::sram_loop` runs those as the ordinary
+    /// ops. Metal and DX12 are not measured.
     ///
     /// # Errors
     ///
