@@ -1615,6 +1615,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 device: 0,
                 draft: false,
                 page_aux_f32: 0,
+                aux_group_tokens: 0,
             },
             eps: c.norm_eps,
             fc: int4(

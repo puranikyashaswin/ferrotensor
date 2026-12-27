@@ -552,6 +552,7 @@ impl PagedAttn {
             device: 0,
             draft,
             page_aux_f32: self.indexer.as_ref().map_or(0, PagedIndexer::page_aux_f32),
+            aux_group_tokens: self.indexer.as_ref().map_or(0, |ix| ix.shape.group),
         }
     }
 

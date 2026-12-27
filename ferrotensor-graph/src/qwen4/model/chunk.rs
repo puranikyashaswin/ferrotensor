@@ -446,6 +446,26 @@ pub(in crate::qwen4) fn score_chunked_logits_nll(
     Ok(())
 }
 
+/// Notification passed to the per-chunk callback of chunked Qwen4 prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkEvent {
+    /// `usize` prompt tokens just finished on the device.
+    Ran(usize),
+    /// A cooperative-matrix `f16` overflow was detected; device state has been
+    /// restored to the start of the call and chunks will replay on `f32`.
+    Rollback,
+}
+
+/// Whether chunked prefill should continue to the next chunk or stop early
+/// (for example on a request timeout or disconnected client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkStep {
+    /// Run remaining chunks.
+    Continue,
+    /// Stop after the chunks already run.
+    Stop,
+}
+
 impl Qwen4Model {
     /// Runs `tokens` in order, `chunk` of them at a time, and returns `(nll, top1_id)`
     /// in `f64` for every position `0..tokens.len() - 1` predicting `tokens[pos + 1]`.
@@ -498,13 +518,13 @@ impl Qwen4Model {
         tokens: &[u32],
         chunk: usize,
     ) -> Result<Vec<f32>, Qwen4Error> {
-        self.prefill_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(()))
+        self.prefill_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(ChunkStep::Continue))
     }
 
     /// As [`prefill_chunked`](Self::prefill_chunked), calling `on_chunk` after
-    /// each chunk of tokens so callers (such as memory watchers) can inspect
-    /// the machine between chunks while keeping one overflow guard over the
-    /// whole prompt.
+    /// each chunk of tokens (and on overflow rollback before replaying on `f32`)
+    /// so callers can inspect memory, check deadlines, or stop early while
+    /// keeping one overflow guard over the whole prompt.
     ///
     /// # Errors
     /// As [`prefill_chunked`](Self::prefill_chunked) or when `on_chunk` fails.
@@ -514,16 +534,28 @@ impl Qwen4Model {
         engine: &ComputeEngine,
         tokens: &[u32],
         chunk: usize,
-        on_chunk: F,
+        mut on_chunk: F,
     ) -> Result<Vec<f32>, Qwen4Error>
     where
-        F: FnMut(&mut Self, usize) -> Result<(), Qwen4Error>,
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
     {
-        if chunk <= 1 {
-            return self.prefill(ctx, engine, tokens);
-        }
         if tokens.is_empty() {
             return Err(Qwen4Error("no tokens to run".to_string()));
+        }
+        if chunk <= 1 {
+            let mut logits = Vec::new();
+            let last = tokens.len() - 1;
+            for (i, &token) in tokens.iter().enumerate() {
+                if i == last {
+                    logits = self.step(ctx, engine, token)?;
+                } else {
+                    self.advance(ctx, engine, token)?;
+                }
+                if matches!(on_chunk(self, ChunkEvent::Ran(1))?, ChunkStep::Stop) {
+                    break;
+                }
+            }
+            return Ok(logits);
         }
         self.run_chunked(ctx, engine, tokens, chunk, true, on_chunk)
     }
@@ -540,16 +572,38 @@ impl Qwen4Model {
         tokens: &[u32],
         chunk: usize,
     ) -> Result<(), Qwen4Error> {
-        if chunk <= 1 {
-            for &token in tokens {
-                self.advance(ctx, engine, token)?;
-            }
-            return Ok(());
-        }
+        self.advance_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(ChunkStep::Continue))
+    }
+
+    /// As [`advance_chunked`](Self::advance_chunked), calling `on_chunk` after
+    /// each chunk of tokens (and on overflow rollback before replaying on `f32`).
+    ///
+    /// # Errors
+    /// As [`advance_chunked`](Self::advance_chunked) or when `on_chunk` fails.
+    pub fn advance_chunked_with<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        mut on_chunk: F,
+    ) -> Result<(), Qwen4Error>
+    where
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
+    {
         if tokens.is_empty() {
             return Ok(());
         }
-        self.run_chunked(ctx, engine, tokens, chunk, false, |_, _| Ok(()))?;
+        if chunk <= 1 {
+            for &token in tokens {
+                self.advance(ctx, engine, token)?;
+                if matches!(on_chunk(self, ChunkEvent::Ran(1))?, ChunkStep::Stop) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        self.run_chunked(ctx, engine, tokens, chunk, false, on_chunk)?;
         Ok(())
     }
 
@@ -563,9 +617,10 @@ impl Qwen4Model {
         mut on_chunk: F,
     ) -> Result<Vec<f32>, Qwen4Error>
     where
-        F: FnMut(&mut Self, usize) -> Result<(), Qwen4Error>,
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
     {
-        let guard = engine.coop_quant_active() && tokens.len() > 1;
+        let guard = tokens.len() > 1
+            && (engine.coop_quant_active() || (self.f16_weights && engine.coop_matmul_active()));
         let ov_before = if guard {
             pollster::block_on(engine.coop_f16_overflows(ctx)).map_err(|e| {
                 Qwen4Error(format!(
@@ -577,12 +632,17 @@ impl Qwen4Model {
         };
         let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
         let mut retried = false;
-        let last = tokens.len().div_ceil(chunk) - 1;
+        let mut active = tokens;
+        let mut need_logits = want_last_logits;
         loop {
             let mut logits = Vec::new();
-            let mut run_res: Result<(), Qwen4Error> = Ok(());
-            for (i, part) in tokens.chunks(chunk).enumerate() {
-                let mode = if want_last_logits && i == last {
+            let mut chunk_err: Option<Qwen4Error> = None;
+            let mut cb_err: Option<Qwen4Error> = None;
+            let mut stopped_early = false;
+            let mut ran_tokens = 0usize;
+            let last = active.len().div_ceil(chunk) - 1;
+            for (i, part) in active.chunks(chunk).enumerate() {
+                let mode = if need_logits && i == last {
                     ChunkHead::Last
                 } else {
                     ChunkHead::None
@@ -590,13 +650,21 @@ impl Qwen4Model {
                 match self.run_chunk(ctx, engine, part, mode) {
                     Ok(v) => {
                         logits = v;
-                        if let Err(e) = on_chunk(self, part.len()) {
-                            run_res = Err(e);
-                            break;
+                        ran_tokens += part.len();
+                        match on_chunk(self, ChunkEvent::Ran(part.len())) {
+                            Ok(ChunkStep::Continue) => {}
+                            Ok(ChunkStep::Stop) => {
+                                stopped_early = true;
+                                break;
+                            }
+                            Err(e) => {
+                                cb_err = Some(e);
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
-                        run_res = Err(e);
+                        chunk_err = Some(e);
                         break;
                     }
                 }
@@ -614,11 +682,30 @@ impl Qwen4Model {
                     if let Some(ref snap) = backup {
                         self.restore_recurrent_backup(ctx, engine, snap)?;
                     }
+                    let rollback_res = on_chunk(self, ChunkEvent::Rollback);
+                    if let Some(e) = cb_err {
+                        return Err(e);
+                    }
+                    rollback_res?;
+                    if stopped_early {
+                        if ran_tokens == 0 {
+                            return Ok(Vec::new());
+                        }
+                        if ran_tokens < active.len() {
+                            active = &active[..ran_tokens];
+                            need_logits = false;
+                        }
+                    }
                     retried = true;
                     continue;
                 }
             }
-            run_res?;
+            if let Some(e) = chunk_err {
+                return Err(e);
+            }
+            if let Some(e) = cb_err {
+                return Err(e);
+            }
             return Ok(logits);
         }
     }

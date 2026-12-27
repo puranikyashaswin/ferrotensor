@@ -10,7 +10,7 @@
 
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
-    required_tensors, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4Source,
+    required_tensors, ChunkEvent, ChunkStep, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4Source,
 };
 use ferrotensor_loader::q8side::Q8Rows;
 use ferrotensor_loader::qwen4_config::Qwen4Config;
@@ -490,7 +490,8 @@ fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
 
         let mut got_model =
             Qwen4Model::build(&ctx, config.clone(), source.clone(), opts).expect("got B");
-        let mut ref_model = Qwen4Model::build(&ctx, config, source, opts).expect("ref B");
+        let mut ref_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), opts).expect("ref B");
 
         // Populate GDN recurrent states, PLE conv + history, and QSA krows with 5 1-token steps
         // (1-token steps bypass coop matmul so coop stays active entering pos == 5).
@@ -526,5 +527,67 @@ fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
             let rel = max_rel_diff(&g, &w);
             assert!(rel <= 1e-6, "Case B follow rel_diff {rel:e} > 1e-6");
         }
+    }
+
+    // Case C: f16_weights == true with coop_quant OFF still guards f16 cooperative matmuls.
+    {
+        let opts_f16 = Qwen4Options {
+            f16_weights: true,
+            ..opts
+        };
+        let coop_c = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine C");
+        assert!(
+            !coop_c.coop_quant_active() && coop_c.coop_matmul_active(),
+            "Case C needs coop_quant off while f16 coop matmul stays on"
+        );
+        let mut got_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), opts_f16).expect("got C");
+        let mut ref_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), opts_f16).expect("ref C");
+
+        let got = got_model
+            .prefill_chunked(&ctx, &coop_c, &prompt[..12], 4)
+            .expect("f16_weights prefill_chunked rollback with coop_quant off");
+        let want = ref_model
+            .prefill_chunked(&ctx, &f32_engine, &prompt[..12], 4)
+            .expect("ref f16_weights prefill_chunked");
+        assert!(
+            got_model.take_coop_overflows() > 0,
+            "expected f16_weights overflow to trigger rollback even with coop_quant off"
+        );
+        assert!(
+            !coop_c.coop_matmul_active(),
+            "overflow must disable coop after f16_weights rollback"
+        );
+        let rel = max_rel_diff(&got, &want);
+        assert!(
+            rel <= 1e-3,
+            "Case C f16_weights prefill rel_diff {rel:e} > 1e-3"
+        );
+    }
+
+    // Case D: prefill_chunked_with notifies Rollback on overflow and never swallows an on_chunk Err.
+    {
+        let coop_d = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine D");
+        coop_d.enable_inference_coop_quant();
+        let mut got_model = Qwen4Model::build(&ctx, config, source, opts).expect("got D");
+        let mut saw_rollback = false;
+        let err = got_model
+            .prefill_chunked_with(&ctx, &coop_d, &prompt[..12], 4, |_, ev| match ev {
+                ChunkEvent::Ran(_) => Err(Qwen4Error("caller aborted".to_string())),
+                ChunkEvent::Rollback => {
+                    saw_rollback = true;
+                    Ok(ChunkStep::Continue)
+                }
+            })
+            .expect_err("on_chunk error must not be swallowed by an earlier overflow");
+        assert_eq!(err.0, "caller aborted");
+        assert!(saw_rollback, "caller must receive Rollback after overflow");
+        assert_eq!(
+            got_model.position(),
+            0,
+            "state must be restored on error after overflow"
+        );
+        assert!(!coop_d.coop_matmul_active());
     }
 }

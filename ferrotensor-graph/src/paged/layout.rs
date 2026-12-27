@@ -218,6 +218,7 @@ mod tests {
             device: 0,
             draft: false,
             page_aux_f32: 0,
+            aux_group_tokens: 0,
         }
     }
 
@@ -389,6 +390,7 @@ mod tests {
             device: 0,
             draft: false,
             page_aux_f32: 32 * 128,
+            aux_group_tokens: 4,
         };
         let mtp = LayerShape {
             draft: true,
@@ -437,6 +439,7 @@ mod tests {
             device: 0,
             draft: false,
             page_aux_f32: 0,
+            aux_group_tokens: 0,
         };
         let layout = Layout::new(&[main]);
         let bytes = vec![main.page_bytes(DType::FP16), 64 << 20];

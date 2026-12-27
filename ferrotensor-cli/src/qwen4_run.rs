@@ -755,6 +755,16 @@ impl Watcher {
         self.after_tokens(ctx, model, 1, mid_text)
     }
 
+    /// Tokens since the last look, for rollback snapshots.
+    pub(crate) fn tokens_since_look(&self) -> usize {
+        self.tokens
+    }
+
+    /// Restores the token count since the last look after a chunked rollback.
+    pub(crate) fn restore_tokens_since_look(&mut self, saved: usize) {
+        self.tokens = saved;
+    }
+
     /// As [`after_token`](Self::after_token) for the `count` tokens of a
     /// prompt chunk that has ended.
     pub(crate) fn after_tokens(
@@ -790,10 +800,18 @@ fn chunked_prompt(
     (chunk, draft_head): (usize, bool),
 ) -> Result<Vec<f32>> {
     if !draft_head {
-        let logits = model.prefill_chunked_with(ctx, engine, tokens, chunk, |m, n| {
-            watcher
-                .after_tokens(ctx, m, n, false)
-                .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))
+        let saved_tokens = watcher.tokens_since_look();
+        let logits = model.prefill_chunked_with(ctx, engine, tokens, chunk, |m, ev| match ev {
+            ferrotensor_graph::qwen4::ChunkEvent::Ran(n) => {
+                watcher
+                    .after_tokens(ctx, m, n, false)
+                    .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))?;
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
+            ferrotensor_graph::qwen4::ChunkEvent::Rollback => {
+                watcher.restore_tokens_since_look(saved_tokens);
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
         })?;
         let grown = model.take_coop_overflows();
         if grown > 0 {
@@ -1484,7 +1502,9 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     } else {
         args.qwen4.prefill_chunk()
     };
-    if !fast && !mtp && prefill_chunk > 1 {
+    if fast || mtp {
+        engine.disable_coop_quant();
+    } else if prefill_chunk > 1 {
         engine.enable_inference_coop_quant();
     }
     let mut logits = Vec::new();
@@ -1745,6 +1765,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     )
     .await?;
     if fast {
+        engine.disable_coop_quant();
         qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
     } else if args.qwen4.prefill_chunk() > 1 {
         engine.enable_inference_coop_quant();

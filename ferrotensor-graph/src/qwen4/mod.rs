@@ -24,8 +24,8 @@ pub use chat::{
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
 pub use model::{
-    reject_nan_logits, ExpertStats, LateStats, MtpChainOptions, MtpTimes, Qwen4Model, Qwen4Options,
-    ReadAheadMode, ResidentOptions, ResidentToken, WIDE_ROWS,
+    reject_nan_logits, ChunkEvent, ChunkStep, ExpertStats, LateStats, MtpChainOptions, MtpTimes,
+    Qwen4Model, Qwen4Options, ReadAheadMode, ResidentOptions, ResidentToken, WIDE_ROWS,
 };
 pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,

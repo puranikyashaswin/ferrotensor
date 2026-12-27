@@ -57,6 +57,9 @@ pub struct LayerShape {
     /// Optional auxiliary `f32` values stored per 128-token page alongside K and V (such
     /// as QSA completed group keys `[32, 128]` = `4096` `f32`s); `0` when unused.
     pub page_aux_f32: usize,
+    /// Number of tokens represented by one auxiliary group inside a page (for example
+    /// `config.indexer.group` for QSA); `0` when `page_aux_f32 == 0`.
+    pub aux_group_tokens: usize,
 }
 
 /// A device and the engine on it.
@@ -1153,14 +1156,18 @@ impl Conversations {
                     }
                 }
                 if let Some(Some(aux)) = self.cache.aux_pools[pool].get(column) {
-                    let qsa_groups = PAGE / 4;
-                    if shape.page_aux_f32 > 0 && shape.page_aux_f32.is_multiple_of(qsa_groups) {
-                        let group_bytes = (shape.page_aux_f32 / qsa_groups) * 4;
-                        let start_group = in_page / 4;
-                        let off = (place as usize * shape.page_aux_f32 * 4
-                            + start_group * group_bytes) as u64;
-                        let len = ((qsa_groups - start_group) * group_bytes) as u64;
-                        enc.clear_buffer(aux.buffer(), off, Some(len));
+                    let group_tokens = shape.aux_group_tokens;
+                    if group_tokens > 0 && PAGE.is_multiple_of(group_tokens) {
+                        let qsa_groups = PAGE / group_tokens;
+                        if shape.page_aux_f32 > 0 && shape.page_aux_f32.is_multiple_of(qsa_groups) {
+                            let group_bytes = (shape.page_aux_f32 / qsa_groups) * 4;
+                            let start_group = in_page / group_tokens;
+                            let off = (place as usize * shape.page_aux_f32 * 4
+                                + start_group * group_bytes)
+                                as u64;
+                            let len = ((qsa_groups - start_group) * group_bytes) as u64;
+                            enc.clear_buffer(aux.buffer(), off, Some(len));
+                        }
                     }
                 }
             }

@@ -741,6 +741,7 @@ impl Attention {
             device: 0,
             draft: false,
             page_aux_f32: 0,
+            aux_group_tokens: 0,
         }
     }
 

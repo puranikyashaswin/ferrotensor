@@ -882,25 +882,84 @@ impl Backend {
                 Some(end) if at < end => end,
                 _ => ids.len(),
             };
-            let width = if self.prefill_chunk > 1 {
-                self.prefill_chunk
-            } else {
-                PREFILL_SLICE
-            };
-            let chunk = &ids[at..(at + width).min(stop)];
-            // Only the end of the prompt needs logits; the chunks before it
-            // run for their state.
-            if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
-                logits = self.model.prefill_chunked(
-                    &self.ctx,
-                    &self.engine,
-                    chunk,
-                    self.prefill_chunk,
-                )?;
-            } else {
-                self.model
-                    .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+            if self.prefill_chunk > 1 {
+                let segment = &ids[at..stop];
+                let history_base = self.history.len();
+                let watcher_tokens_base = self.watcher.tokens_since_look();
+                let mut done = 0usize;
+                let mut on_chunk = |model: &mut Qwen4Model,
+                                    ev: ferrotensor_graph::qwen4::ChunkEvent|
+                 -> std::result::Result<
+                    ferrotensor_graph::qwen4::ChunkStep,
+                    ferrotensor_graph::qwen4::Qwen4Error,
+                > {
+                    match ev {
+                        ferrotensor_graph::qwen4::ChunkEvent::Rollback => {
+                            self.history.truncate(history_base);
+                            self.watcher.restore_tokens_since_look(watcher_tokens_base);
+                            done = 0;
+                            run.timed_out = false;
+                            run.client_gone = false;
+                            Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+                        }
+                        ferrotensor_graph::qwen4::ChunkEvent::Ran(n) => {
+                            self.history.extend_from_slice(&segment[done..done + n]);
+                            done += n;
+                            self.watcher
+                                .after_tokens(&self.ctx, model, n, false)
+                                .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))?;
+                            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                                run.timed_out = true;
+                                return Ok(ferrotensor_graph::qwen4::ChunkStep::Stop);
+                            }
+                            if last_sent.elapsed() >= KEEP_ALIVE {
+                                out.keep_alive();
+                                last_sent = Instant::now();
+                            }
+                            if out.gone() {
+                                run.client_gone = true;
+                                return Ok(ferrotensor_graph::qwen4::ChunkStep::Stop);
+                            }
+                            Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+                        }
+                    }
+                };
+                if stop == ids.len() {
+                    logits = self.model.prefill_chunked_with(
+                        &self.ctx,
+                        &self.engine,
+                        segment,
+                        self.prefill_chunk,
+                        &mut on_chunk,
+                    )?;
+                } else {
+                    self.model.advance_chunked_with(
+                        &self.ctx,
+                        &self.engine,
+                        segment,
+                        self.prefill_chunk,
+                        &mut on_chunk,
+                    )?;
+                }
+                let grown = self.model.take_coop_overflows();
+                if grown > 0 {
+                    crate::coop_overflowed(&self.engine, grown);
+                }
+                at = self.history.len();
+                if run.timed_out || run.client_gone {
+                    break;
+                }
+                if Some(at) == save_at {
+                    let started = Instant::now();
+                    self.save_prefix(&ids[..at]);
+                    saving += started.elapsed();
+                }
+                continue;
             }
+            let chunk = &ids[at..(at + PREFILL_SLICE).min(stop)];
+            logits =
+                self.model
+                    .prefill_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
             let grown = self.model.take_coop_overflows();
             if grown > 0 {
                 crate::coop_overflowed(&self.engine, grown);

@@ -715,6 +715,15 @@ impl ComputeEngine {
         }
     }
 
+    /// Disables cooperative-matrix routing for 4-bit and 8-bit weights on this
+    /// engine (even when `FERROTENSOR_COOP_QUANT=1` was set), for inference
+    /// modes whose drafting path has no overflow-retry guard.
+    pub fn disable_coop_quant(&self) {
+        if let Some(coop) = self.coop.as_ref() {
+            coop.quant.store(false, Relaxed);
+        }
+    }
+
     /// Creates an engine with real `16x16` cooperative matrices when the adapter
     /// provides them, or emulated `16x16` cooperative matrices on an `f16`
     /// adapter without hardware support (for cross-crate overflow-rollback tests).
