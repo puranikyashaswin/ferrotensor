@@ -87,6 +87,17 @@ def _extract_declared_token_string(cfg: dict[str, Any], key: str) -> str | None:
     raise ValueError(f"tokenizer_config.json field {key!r} must be a string, object, or null")
 
 
+def _config_eos_token_ids(model_cfg: dict[str, Any]) -> list[int]:
+    """The `eos_token_id` values of a `config.json`: one id or a list of ids."""
+    raw = model_cfg.get("eos_token_id")
+    items = raw if isinstance(raw, list) else [raw]
+    return [
+        item
+        for item in items
+        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 0xFFFFFFFF
+    ]
+
+
 def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
     """Load `tokenizer.json` with `tokenizers`, disable padding/truncation, and detect its chat template."""
     tok_path = model_or_tok_path / "tokenizer.json" if model_or_tok_path.is_dir() else model_or_tok_path
@@ -102,10 +113,12 @@ def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
         tok_cfg = loaded
 
     model_cfg_path = tok_path.parent / "config.json"
+    config_eos_ids: list[int] = []
     if model_cfg_path.is_file():
         loaded = load_json_file(model_cfg_path)
         if not isinstance(loaded, dict):
             raise ValueError(f"{model_cfg_path.name}: expected a JSON object")
+        config_eos_ids = _config_eos_token_ids(loaded)
 
     try:
         import tokenizers
@@ -132,11 +145,23 @@ def load_tokenizer_bundle(model_or_tok_path: Path) -> dict[str, Any]:
     if bos_id is None and 1 in vocab_ids:
         bos_id = 1
 
+    # Same order as `ferrotensor_loader::Tokenizer`: the declared `eos_token`,
+    # the known end markers, the `eos_token_id` of `config.json`, then id 2.
     eos_id: int | None = None
-    for candidate in ("<|im_end|>", "</s>", "<|eot_id|>"):
-        if candidate in vocab:
-            eos_id = int(vocab[candidate])
-            break
+    if tok_cfg is not None:
+        declared_eos = _extract_declared_token_string(tok_cfg, "eos_token")
+        if declared_eos is not None and declared_eos in vocab:
+            eos_id = int(vocab[declared_eos])
+    if eos_id is None:
+        for candidate in ("<|im_end|>", "</s>", "<|eot_id|>", "<|endoftext|>", "<|end|>"):
+            if candidate in vocab:
+                eos_id = int(vocab[candidate])
+                break
+    if eos_id is None:
+        for candidate_id in config_eos_ids:
+            if candidate_id in vocab_ids:
+                eos_id = candidate_id
+                break
     if eos_id is None and 2 in vocab_ids:
         eos_id = 2
 

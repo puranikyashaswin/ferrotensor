@@ -550,7 +550,7 @@ class TestTokenizerRules(unittest.TestCase):
             bundle = eval_heldout.load_tokenizer_bundle(no_tpl_dir)
             self.assertIsNone(bundle["detected_template"])
             self.assertEqual(bundle["bos_token_id"], 0)
-            self.assertEqual(bundle["eos_token_id"], 2)
+            self.assertEqual(bundle["eos_token_id"], 6)
             with self.assertRaisesRegex(ValueError, "unsupported chat template"):
                 eval_heldout.build_sft_example(bundle, "alpha", "beta", None, max_len=32, use_chat_template=True)
             fb_ex = eval_heldout.build_sft_example(
@@ -1132,7 +1132,8 @@ class TestEvalHeldoutWithSyntheticLlama(unittest.TestCase):
             self.assertEqual(pt_b["response_tokens"], ft_b["tokens"])
             self.assertLessEqual(abs(pt_b["mean_loss"] - ft_b["loss"]), 1e-4)
 
-            # Case C: GPT-2-style fallback tokenizer without <|im_end|>, </s>, or <|eot_id|>.
+            # Case C: GPT-2-style fallback tokenizer without <|im_end|>, </s>, or <|eot_id|>;
+            # its declared eos_token <|endoftext|> (id 0) is the stop token.
             gpt2_dir = make_model(
                 root / "gpt2_fb",
                 ["<|endoftext|>", "<unk>", "user", "assistant", "system"] + words[3:],
@@ -1143,7 +1144,7 @@ class TestEvalHeldoutWithSyntheticLlama(unittest.TestCase):
                 gpt2_dir, data_path, seq_len=64, dtype_name="f32", device_name="cpu", allow_chatml_fallback=True
             )
             ft_c = self._run_ferrotensor_eval(ft_bin, gpt2_dir, data_path)
-            self.assertEqual(pt_c["stop_token_id"], 2)
+            self.assertEqual(pt_c["stop_token_id"], 0)
             self.assertEqual(pt_c["examples_evaluated"], ft_c["examples"])
             self.assertEqual(pt_c["response_tokens"], ft_c["tokens"])
             self.assertLessEqual(abs(pt_c["mean_loss"] - ft_c["loss"]), 1e-4)
