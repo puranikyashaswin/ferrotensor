@@ -1242,6 +1242,7 @@ fn write_layer<W: Write>(
 mod tests {
     use super::*;
     use crate::gguf::tests::temp_dir;
+    use crate::merge::temp_files_of;
     use ferrotensor_backend::q4::{dequantize, quantize_rows};
     use ferrotensor_backend::{wgpu, WgpuContext};
     use ferrotensor_loader::expert_store::ExpertStore;
@@ -1956,7 +1957,8 @@ mod tests {
         let err = pack_qwen4(&dir, &out, None).unwrap_err().to_string();
         assert!(err.contains("embed_tokens.weight"), "{err}");
         assert!(!out.exists());
-        assert!(!dir.join("m.ft.gguf.tmp").exists());
+        let left = temp_files_of(&out);
+        assert!(left.is_empty(), "temporary files left: {left:?}");
     }
 
     /// Reads the table of a checkpoint from `name dtype dims` lines.

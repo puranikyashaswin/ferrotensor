@@ -482,6 +482,27 @@ pub(crate) fn write_through_temp_file(
     Ok(())
 }
 
+/// The entries beside `path` whose file name starts with `<file name>.tmp`,
+/// sorted: the temporary files a writer of `path` left behind.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn temp_files_of(path: &Path) -> Vec<PathBuf> {
+    let mut prefix = path.file_name().unwrap().to_owned();
+    prefix.push(".tmp");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.as_encoded_bytes()
+                .starts_with(prefix.as_encoded_bytes())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
 /// Writes the safetensors file: the header length, the header, then the
 /// bytes of each entry in order.
 fn write_weights(
@@ -861,6 +882,22 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("model.gguf")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_files_of_reports_a_temporary_file_and_nothing_else() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_tmp_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("model.gguf");
+        std::fs::write(&out, b"done").unwrap();
+        assert_eq!(temp_files_of(&out), Vec::<PathBuf>::new());
+
+        let left = dir.join("model.gguf.tmp.1.0");
+        std::fs::write(&left, b"half").unwrap();
+        assert_eq!(temp_files_of(&out), vec![left]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
