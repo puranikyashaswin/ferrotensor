@@ -162,8 +162,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "--fast is for `generate` and `chat`: the server runs the exact model only",
         ));
     }
-    let qwen4_input = qwen4_run::detect(&args.model.model)?;
-    if qwen4_input.is_some() {
+    // A model path that cannot be read is reported after the bind below, so a
+    // port that is taken is always the first error.
+    let qwen4_input = qwen4_run::detect(&args.model.model);
+    if matches!(qwen4_input, Ok(Some(_))) {
         qwen4::validate_args(&args)?;
     }
     for (name, value) in [
@@ -184,7 +186,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
-    if let Some(input) = qwen4_input {
+    if let Some(input) = qwen4_input? {
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {
