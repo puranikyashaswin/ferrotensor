@@ -15,8 +15,10 @@ use ferrotensor_autograd::{
 use ferrotensor_backend::{DType, WgpuContext};
 use ferrotensor_graph::lfm::legacy_llama_name;
 use ferrotensor_loader::{LoaderError, WeightsContext};
+use safetensors::tensor::TensorInfo;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +43,7 @@ pub(crate) fn f32_as_le_bytes(values: &[f32]) -> Cow<'_, [u8]> {
 
 /// Decodes little-endian F32 bytes into `Vec<f32>`, using a direct slice copy
 /// on aligned little-endian inputs.
-fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     #[cfg(target_endian = "little")]
     if let Ok(slice) = bytemuck::try_cast_slice::<u8, f32>(bytes) {
         return slice.to_vec();
@@ -116,7 +118,7 @@ impl LoraMetadata {
         }
     }
 
-    fn to_map(&self) -> HashMap<String, String> {
+    pub(crate) fn to_map(&self) -> HashMap<String, String> {
         let format = match self.trained_modules {
             Some(_) => "ferrotensor-weights",
             None => "ferrotensor-lora",
@@ -284,42 +286,154 @@ pub async fn save_lora_checkpoint_kept<P: AsRef<Path>>(
     metadata: Option<&LoraMetadata>,
     kept: Option<KeptBest>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut data_to_save = Vec::with_capacity(tensors.len());
+    let mut host = HostTensors::with_capacity(tensors.len());
     for (name, tensor) in tensors {
         if tensor.data.dtype != DType::FP32 {
-            return Err(format!(
-                "tensor {name} is stored as {:?}; only f32 tensors can be saved",
-                tensor.data.dtype
-            )
-            .into());
+            return Err(not_f32(name, tensor.data.dtype).into());
         }
         let values = tensor.data.to_vec(ctx).await?;
-        data_to_save.push((name.clone(), tensor.data.shape.clone(), values));
+        host.insert(name.clone(), (tensor.data.shape.clone(), values));
     }
+    write_adapter(
+        path.as_ref(),
+        &host,
+        metadata.map(LoraMetadata::to_map),
+        kept,
+    )
+}
 
-    let raw_bytes: Vec<_> = data_to_save
-        .iter()
-        .map(|(name, shape, values)| (name.as_str(), shape.as_slice(), f32_as_le_bytes(values)))
-        .collect();
-    let mut tensor_map = HashMap::with_capacity(raw_bytes.len());
-    for (name, shape, bytes) in &raw_bytes {
-        tensor_map.insert(
-            (*name).to_string(),
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
-        );
-    }
+/// The refusal for a tensor that is not f32 on the device.
+pub(crate) fn not_f32(name: &str, dtype: DType) -> String {
+    format!("tensor {name} is stored as {dtype:?}; only f32 tensors can be saved")
+}
 
-    let mut map = metadata.map(LoraMetadata::to_map);
+/// Tensor name to `(shape, values)` in host memory.
+pub type HostTensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+/// Writes `tensors` from host memory as the adapter file at `path`, with the
+/// header `metadata` and, for `--keep-best`, `kept`.
+pub(crate) fn write_adapter(
+    path: &Path,
+    tensors: &HostTensors,
+    mut metadata: Option<HashMap<String, String>>,
+    kept: Option<KeptBest>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(kept) = kept {
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = metadata.get_or_insert_with(HashMap::new);
         map.insert(KEPT_STEP_KEY.to_string(), kept.step.to_string());
         map.insert(KEPT_LOSS_KEY.to_string(), kept.eval_loss.to_string());
     }
-    let path = path.as_ref();
-    let tmp = path.with_extension("safetensors.tmp");
-    safetensors::tensor::serialize_to_file(tensor_map, &map, &tmp)?;
-    std::fs::rename(&tmp, path)?;
+    let entries = tensors
+        .iter()
+        .map(|(name, (shape, values))| (name.clone(), shape.as_slice(), values.as_slice()))
+        .collect();
+    write_safetensors(path, entries, metadata)
+}
+
+/// Writes F32 tensors and `metadata` as safetensors to `path`, atomically.
+///
+/// Equal tensors and metadata give equal bytes. The library's writer is not
+/// used because it lists the header metadata in `HashMap` order, which changes
+/// from one process to the next.
+pub(crate) fn write_safetensors(
+    path: &Path,
+    entries: Vec<(String, &[usize], &[f32])>,
+    metadata: Option<HashMap<String, String>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize)]
+    struct Head<'a> {
+        #[serde(rename = "__metadata__", skip_serializing_if = "Option::is_none")]
+        metadata: Option<BTreeMap<&'a String, &'a String>>,
+        #[serde(flatten)]
+        tensors: BTreeMap<&'a str, TensorInfo>,
+    }
+
+    // By name, which is also the order of the data.
+    let sorted: BTreeMap<&str, (&[usize], &[f32])> = entries
+        .iter()
+        .map(|(name, shape, values)| (name.as_str(), (*shape, *values)))
+        .collect();
+    let mut tensors = BTreeMap::new();
+    let mut end = 0;
+    for (&name, &(shape, values)) in &sorted {
+        if shape.iter().product::<usize>() != values.len() {
+            let count = values.len();
+            return Err(format!("tensor {name} has {count} values for shape {shape:?}").into());
+        }
+        let start = end;
+        end += size_of_val(values);
+        let info = TensorInfo {
+            dtype: safetensors::Dtype::F32,
+            shape: shape.to_vec(),
+            data_offsets: (start, end),
+        };
+        tensors.insert(name, info);
+    }
+    let metadata = metadata.as_ref().map(|map| map.iter().collect());
+    let mut header = serde_json::to_vec(&Head { metadata, tensors })?;
+    // The data starts on a multiple of 8, as the format asks.
+    header.resize(header.len().next_multiple_of(8), b' ');
+    write_atomically(path, &path.with_extension("safetensors.tmp"), |tmp| {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(tmp)?);
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(&header)?;
+        for (_, values) in sorted.values() {
+            file.write_all(&f32_as_le_bytes(values))?;
+        }
+        file.flush()?;
+        Ok(())
+    })
+}
+
+/// Replaces `path` with what `write` puts into `tmp`. The bytes are on disk
+/// before the rename and the rename before the return, so a process that is
+/// killed, or a machine that loses power, leaves the old file or the new one.
+/// A write that fails removes `tmp`.
+pub(crate) fn write_atomically(
+    path: &Path,
+    tmp: &Path,
+    write: impl FnOnce(&Path) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let replace = || -> Result<(), Box<dyn std::error::Error>> {
+        write(tmp)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp)?
+            .sync_all()?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = replace() {
+        // Part of a file is of no use, and on a full disk it holds the room
+        // the next save needs.
+        match std::fs::remove_file(tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {left}", tmp.display());
+            }
+            _ => {}
+        }
+        return Err(e);
+    }
+    sync_directory_of(path);
     Ok(())
+}
+
+/// Puts the directory entry of a renamed file on disk. Some file systems
+/// refuse to sync a directory; the file is complete either way, so that only
+/// warns. Windows has no call for it.
+fn sync_directory_of(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all()) {
+            log::warn!("cannot sync the directory {}: {e}", parent.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// The step and held-out loss that the adapter file at `path` carries from a
@@ -632,9 +746,11 @@ impl TrainingState {
 
     /// Write as pretty JSON.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
+        let path = path.as_ref();
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        write_atomically(path, &path.with_extension("json.tmp"), |tmp| {
+            Ok(std::fs::write(tmp, json)?)
+        })
     }
 
     /// Read a state written by [`save`](Self::save).
@@ -719,23 +835,23 @@ impl TrainingCheckpoint {
     /// mismatch instead of resuming with the wrong moments.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
         let path = path.as_ref();
-        let mut light = TrainingCheckpoint {
-            training_state: self.training_state.clone(),
-            optimizer_state: None,
-            grad_scaler_state: self.grad_scaler_state.clone(),
-            keep_best: self.keep_best,
-        };
         if let Some(state) = &self.optimizer_state {
             if tensor_count(state) > 0 {
                 write_moments(&moments_path(path), state, self.training_state.step)?;
             }
-            light.optimizer_state = Some(light_state(state));
         }
-        let json = serde_json::to_string_pretty(&light)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_json(path, &self.light())
+    }
+
+    /// This checkpoint with the shapes of the optimizer moments and none of
+    /// their values, as the JSON file holds it.
+    pub(crate) fn light(&self) -> Self {
+        Self {
+            training_state: self.training_state.clone(),
+            optimizer_state: self.optimizer_state.as_ref().map(light_state),
+            grad_scaler_state: self.grad_scaler_state.clone(),
+            keep_best: self.keep_best,
+        }
     }
 
     /// Read a checkpoint written by [`save`](Self::save). Checkpoints that
@@ -756,6 +872,17 @@ impl TrainingCheckpoint {
         }
         Ok(state)
     }
+}
+
+/// Writes `value` as pretty JSON to `path`, atomically.
+pub(crate) fn write_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = serde_json::to_string_pretty(value)?;
+    write_atomically(path, &path.with_extension("json.tmp"), |tmp| {
+        Ok(std::fs::write(tmp, json)?)
+    })
 }
 
 /// Where [`TrainingCheckpoint::save`] puts the optimizer moments for a
@@ -816,7 +943,7 @@ fn tensor_count(state: &OptimizerCheckpoint) -> usize {
 }
 
 /// A copy of `state` that keeps every shape and no values, for the JSON file.
-fn light_state(state: &OptimizerCheckpoint) -> OptimizerCheckpoint {
+pub(crate) fn light_state(state: &OptimizerCheckpoint) -> OptimizerCheckpoint {
     fn light_adam(adam: &AdamWCheckpoint) -> AdamWCheckpoint {
         AdamWCheckpoint {
             lr: adam.lr,
@@ -835,6 +962,7 @@ fn light_state(state: &OptimizerCheckpoint) -> OptimizerCheckpoint {
             momentum: muon.momentum,
             buffers: shapes_only(&muon.buffers),
             adamw: light_adam(&muon.adamw),
+            base_lr: muon.base_lr,
         }),
     }
 }
@@ -859,32 +987,35 @@ fn write_moments(
     state: &OptimizerCheckpoint,
     step: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_safetensors(
+        path,
+        moment_entries(state),
+        Some(moment_metadata(state, step)),
+    )
+}
+
+/// The moments of `state` under their names in the moments file.
+pub(crate) fn moment_entries(state: &OptimizerCheckpoint) -> Vec<(String, &[usize], &[f32])> {
     let mut entries = Vec::with_capacity(tensor_count(state));
     for (prefix, states) in groups(state) {
         for (name, t) in states {
             entries.push((
                 format!("{prefix}{name}"),
                 t.shape.as_slice(),
-                f32_as_le_bytes(&t.data),
+                t.data.as_slice(),
             ));
         }
     }
-    let mut views = HashMap::with_capacity(entries.len());
-    for (name, shape, bytes) in &entries {
-        views.insert(
-            name.as_str(),
-            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), bytes)?,
-        );
-    }
-    let metadata = HashMap::from([
+    entries
+}
+
+/// The header keys [`read_moments`] checks.
+pub(crate) fn moment_metadata(state: &OptimizerCheckpoint, step: usize) -> HashMap<String, String> {
+    HashMap::from([
         ("format".to_string(), moments_format(state)),
         ("step".to_string(), step.to_string()),
         ("t".to_string(), adam_steps(state).to_string()),
-    ]);
-    let tmp = path.with_extension("safetensors.tmp");
-    safetensors::tensor::serialize_to_file(views, &Some(metadata), &tmp)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    ])
 }
 
 fn read_moments(
@@ -940,8 +1071,9 @@ fn read_moments(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        load_lora_checkpoint, moments_path, read_kept_best, KeepBestState, KeptBest, LoraMetadata,
-        Q4Record, TrainingCheckpoint, TrainingState, KEPT_LOSS_KEY, KEPT_STEP_KEY,
+        load_lora_checkpoint, moments_path, read_kept_best, write_atomically, write_safetensors,
+        KeepBestState, KeptBest, LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+        KEPT_LOSS_KEY, KEPT_STEP_KEY,
     };
     use crate::scaler::GradScalerCheckpoint;
     use ferrotensor_autograd::{
@@ -949,6 +1081,48 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn equal_tensors_and_metadata_give_equal_file_bytes() {
+        let path = temp_path("header_order");
+        let keys = ["rank", "alpha", "format", "epoch", "base", "task"];
+        let metadata: HashMap<String, String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.to_string(), i.to_string()))
+            .collect();
+        let (one, two) = ([1.0_f32], [2.0_f32, 3.0]);
+        let (shape_one, shape_two) = ([1], [2]);
+        let entries = vec![
+            ("b".to_string(), shape_two.as_slice(), two.as_slice()),
+            ("a".to_string(), shape_one.as_slice(), one.as_slice()),
+        ];
+        write_safetensors(&path, entries, Some(metadata)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut header = concat!(
+            r#"{"__metadata__":{"alpha":"1","base":"4","epoch":"3","#,
+            r#""format":"2","rank":"0","task":"5"},"#,
+            r#""a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"#,
+            r#""b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#,
+        )
+        .to_string();
+        while !header.len().is_multiple_of(8) {
+            header.push(' ');
+        }
+        let mut expected = (header.len() as u64).to_le_bytes().to_vec();
+        expected.extend_from_slice(header.as_bytes());
+        for value in [1.0_f32, 2.0, 3.0] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(bytes, expected);
+        // And the library reads it.
+        let read = safetensors::tensor::SafeTensors::deserialize(&bytes).unwrap();
+        let b = read.tensor("b").unwrap();
+        assert_eq!(b.shape(), [2]);
+        assert_eq!(b.data(), &expected[expected.len() - 8..]);
+    }
 
     #[test]
     fn resume_validation_rejects_task_mismatch() {
@@ -1332,8 +1506,58 @@ mod tests {
                 ("layers.0.k_proj.weight".to_string(), buffer(-0.125)),
             ]),
             adamw,
+            base_lr: Some(3e-4),
         }));
         ckpt
+    }
+
+    /// A write that fails, or a rename that does, leaves the file as it was and
+    /// no partial `.tmp` beside it.
+    #[test]
+    fn a_write_that_fails_leaves_no_partial_file() {
+        let path = temp_path("failed_write");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&path, b"the file before").expect("write");
+
+        let full = write_atomically(&path, &tmp, |tmp| {
+            std::fs::write(tmp, b"half a fi")?;
+            Err("no space left on device".into())
+        });
+        assert_eq!(full.unwrap_err().to_string(), "no space left on device");
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).expect("read"), b"the file before");
+
+        // A file cannot be renamed over a directory.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("directory");
+        let written = write_atomically(&path, &tmp, |tmp| Ok(std::fs::write(tmp, b"all of it")?));
+        assert!(written.is_err());
+        assert!(!tmp.exists());
+        std::fs::remove_dir(&path).expect("remove the directory");
+    }
+
+    #[test]
+    fn a_muon_state_saved_without_a_base_rate_still_loads() {
+        let path = temp_path("muon_without_base_lr");
+        muon_checkpoint_at(4, 400).save(&path).expect("save");
+        let json = std::fs::read_to_string(&path).expect("read json");
+        let mut value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        let removed = value["optimizer_state"]["Muon"]
+            .as_object_mut()
+            .expect("a Muon state")
+            .remove("base_lr");
+        assert!(removed.is_some(), "base_lr is saved");
+        std::fs::write(&path, value.to_string()).expect("write json");
+        let loaded = TrainingCheckpoint::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(moments_path(&path));
+
+        let Some(OptimizerCheckpoint::Muon(state)) = &loaded.optimizer_state else {
+            panic!("a Muon state came back as another optimizer's");
+        };
+        assert_eq!(state.base_lr, None);
+        assert_eq!(state.momentum, 0.95);
+        assert_eq!(state.buffers.len(), 2);
     }
 
     #[test]
@@ -1354,6 +1578,7 @@ mod tests {
             panic!("a Muon state came back as another optimizer's");
         };
         assert_eq!(b.momentum, 0.95);
+        assert_eq!(b.base_lr, Some(3e-4));
         assert_eq!(b.adamw.t, 9.0);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for (orig, back) in [

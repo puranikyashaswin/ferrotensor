@@ -23,8 +23,8 @@
 //! from one thread at a time and drop scopes in reverse order (checked in
 //! debug builds).
 //!
-//! The counters are relaxed atomics and always on. The breakdown at the
-//! peak and the list of the largest buffers need a lock per allocation, so
+//! The counters are relaxed atomics and always on. The breakdowns at the
+//! peaks and the list of the largest buffers need a lock per allocation, so
 //! they are only kept after [`MemoryTracker::set_detailed`]`(true)`. So are
 //! the lifetimes of single buffers, between
 //! [`MemoryTracker::record_lifetimes`] and [`MemoryTracker::take_lifetimes`].
@@ -377,6 +377,9 @@ struct Registry {
     /// when it was taken: a buffer alive now with an id up to that (or with
     /// no id) was alive then.
     peak: Option<(u64, MemorySnapshot)>,
+    /// The same at the highest total of live, idle pool and awaiting-GPU
+    /// bytes, which idle or dropped buffers can put at another moment.
+    total_peak: Option<(u64, MemorySnapshot)>,
     recording: Option<Recording>,
 }
 
@@ -665,7 +668,8 @@ impl MemoryTracker {
         if self.is_detailed() {
             let mut reg = self.registry.lock().unwrap();
             let snap = self.snapshot(&reg);
-            reg.peak = Some((reg.next_id, snap));
+            reg.peak = Some((reg.next_id, snap.clone()));
+            reg.total_peak = Some((reg.next_id, snap));
         }
     }
 
@@ -692,6 +696,18 @@ impl MemoryTracker {
     pub fn peak(&self) -> Option<MemorySnapshot> {
         let reg = self.registry.lock().unwrap();
         reg.peak.as_ref().map(|(_, s)| s.clone())
+    }
+
+    /// The bytes held when [`peak_total_bytes`](Self::peak_total_bytes) was
+    /// reached, if detailed tracking was on since the last reset: its live,
+    /// idle pool and awaiting-GPU bytes add up to that peak.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
+    pub fn total_peak(&self) -> Option<MemorySnapshot> {
+        let reg = self.registry.lock().unwrap();
+        reg.total_peak.as_ref().map(|(_, s)| s.clone())
     }
 
     fn snapshot(&self, reg: &Registry) -> MemorySnapshot {
@@ -749,12 +765,27 @@ impl MemoryTracker {
         op(&c.buffers, 1);
     }
 
-    /// Raise the held and total peaks to the current counters.
-    fn note_peaks(&self, live: u64) {
+    /// Raise the held and total peaks to the current counters. Returns
+    /// whether the total peak rose.
+    fn note_peaks(&self, live: u64) -> bool {
         let held = live + self.pool_idle_bytes();
         self.peak_held.fetch_max(held, Relaxed);
-        self.peak_total
-            .fetch_max(held + self.awaiting_gpu_bytes(), Relaxed);
+        let total = held + self.awaiting_gpu_bytes();
+        total > self.peak_total.fetch_max(total, Relaxed)
+    }
+
+    /// Take the breakdown again after the total peak rose without a new
+    /// tensor buffer.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "lock poisoning means another thread panicked while holding the lock"
+    )]
+    fn keep_total_peak(&self) {
+        if self.is_detailed() {
+            let mut reg = self.registry.lock().unwrap();
+            let snap = self.snapshot(&reg);
+            reg.total_peak = Some((reg.next_id, snap));
+        }
     }
 
     /// Count a new buffer of `buffer_bytes` bytes holding a tensor of
@@ -807,7 +838,7 @@ impl MemoryTracker {
         self.slack.fetch_add(slack, Relaxed);
         let physical = allocated + slack;
         let live = self.live.fetch_add(physical, Relaxed) + physical;
-        self.note_peaks(live);
+        let total_rose = self.note_peaks(live);
         let previous_peak = self.peak_live.fetch_max(live, Relaxed);
         let mut id = 0;
         let detailed = self.is_detailed();
@@ -835,6 +866,10 @@ impl MemoryTracker {
                 if live > previous_peak || reg.peak.is_none() {
                     let snap = self.snapshot(&reg);
                     reg.peak = Some((id, snap));
+                }
+                if total_rose || reg.total_peak.is_none() {
+                    let snap = self.snapshot(&reg);
+                    reg.total_peak = Some((id, snap));
                 }
             }
         }
@@ -897,7 +932,9 @@ impl MemoryTracker {
             let awaiting = self.awaiting_gpu.fetch_add(size, Relaxed) + size;
             self.peak_awaiting_gpu.fetch_max(awaiting, Relaxed);
         }
-        self.note_peaks(self.live_bytes());
+        if self.note_peaks(self.live_bytes()) {
+            self.keep_total_peak();
+        }
     }
 
     /// Number of the submission being recorded.
@@ -1006,35 +1043,12 @@ impl MemoryTracker {
         if let Some(life) = reg.recording.as_mut().and_then(|r| r.born_mut(a.id)) {
             life.category = category;
         }
-        // The buffer is alive now; if it already existed when the peak was
-        // taken, it was alive then too, so move it in the peak breakdown.
-        if let Some((last_id, snap)) = reg.peak.as_mut() {
+        // The buffer is alive now; if it already existed when a peak was
+        // taken, it was alive then too, so move it in that breakdown.
+        let reg = &mut *reg;
+        for (last_id, snap) in reg.peak.iter_mut().chain(&mut reg.total_peak) {
             if a.id <= *last_id {
-                let from = &mut snap.categories[old as usize];
-                from.allocated_bytes -= a.allocated;
-                from.logical_bytes -= a.logical;
-                from.buffers -= 1;
-                match a.dtype {
-                    DType::FP16 => from.f16_bytes -= a.allocated,
-                    DType::Q4 => from.q4_bytes -= a.allocated,
-                    DType::Q8 => from.q8_bytes -= a.allocated,
-                    DType::FP32 => {}
-                }
-                let to = &mut snap.categories[category as usize];
-                to.allocated_bytes += a.allocated;
-                to.logical_bytes += a.logical;
-                to.buffers += 1;
-                match a.dtype {
-                    DType::FP16 => to.f16_bytes += a.allocated,
-                    DType::Q4 => to.q4_bytes += a.allocated,
-                    DType::Q8 => to.q8_bytes += a.allocated,
-                    DType::FP32 => {}
-                }
-                if a.id != 0 {
-                    for rec in snap.largest.iter_mut().filter(|r| r.id == a.id) {
-                        rec.category = category;
-                    }
-                }
+                move_in_breakdown(snap, a, old as usize, category);
             }
         }
     }
@@ -1064,7 +1078,44 @@ impl MemoryTracker {
     pub(crate) fn pool_put(&self, requested: u64) {
         self.pool_idle
             .fetch_add(wgpu_buffer_size(requested), Relaxed);
-        self.note_peaks(self.live_bytes());
+        if self.note_peaks(self.live_bytes()) {
+            self.keep_total_peak();
+        }
+    }
+}
+
+/// Moves the buffer of `a` from the category at index `old` to `category` in
+/// a breakdown taken while it was alive.
+fn move_in_breakdown(
+    snap: &mut MemorySnapshot,
+    a: &Allocation,
+    old: usize,
+    category: MemoryCategory,
+) {
+    let from = &mut snap.categories[old];
+    from.allocated_bytes -= a.allocated;
+    from.logical_bytes -= a.logical;
+    from.buffers -= 1;
+    match a.dtype {
+        DType::FP16 => from.f16_bytes -= a.allocated,
+        DType::Q4 => from.q4_bytes -= a.allocated,
+        DType::Q8 => from.q8_bytes -= a.allocated,
+        DType::FP32 => {}
+    }
+    let to = &mut snap.categories[category as usize];
+    to.allocated_bytes += a.allocated;
+    to.logical_bytes += a.logical;
+    to.buffers += 1;
+    match a.dtype {
+        DType::FP16 => to.f16_bytes += a.allocated,
+        DType::Q4 => to.q4_bytes += a.allocated,
+        DType::Q8 => to.q8_bytes += a.allocated,
+        DType::FP32 => {}
+    }
+    if a.id != 0 {
+        for rec in snap.largest.iter_mut().filter(|r| r.id == a.id) {
+            rec.category = category;
+        }
     }
 }
 
@@ -1292,6 +1343,61 @@ mod tests {
         assert_eq!(t.peak().expect("peak").live_bytes, 64);
         drop(logits);
         assert_eq!(t.live_bytes(), 0);
+    }
+
+    #[test]
+    fn the_total_peak_has_its_own_breakdown() {
+        let t = tracker();
+        t.set_detailed(true);
+        // Live tensors peak with the activations; the total peaks later, when
+        // the gradients are made while the activations still await the GPU.
+        let activations = {
+            let _scope = t.scope(MemoryCategory::Activations);
+            t.allocate(DType::FP32, &[256], 1024, 1024, 1024, true)
+        };
+        drop(activations);
+        let gradients = {
+            let _scope = t.scope(MemoryCategory::Gradients);
+            t.allocate(DType::FP32, &[25], 100, 100, 100, false)
+        };
+        let peak = t.peak().expect("peak");
+        assert_eq!(peak.live_bytes, 1024);
+        assert_eq!(
+            peak.category(MemoryCategory::Activations).allocated_bytes,
+            1024
+        );
+        let at_total = t.total_peak().expect("total peak");
+        assert_eq!(t.peak_total_bytes(), 1124);
+        assert_eq!(
+            (at_total.live_bytes, at_total.awaiting_gpu_bytes),
+            (100, 1024)
+        );
+        assert_eq!(
+            at_total.category(MemoryCategory::Gradients).allocated_bytes,
+            100
+        );
+        assert_eq!(
+            at_total
+                .category(MemoryCategory::Activations)
+                .allocated_bytes,
+            0
+        );
+
+        // A retag reaches both breakdowns.
+        gradients.set_category(MemoryCategory::Loss);
+        let at_total = t.total_peak().expect("total peak");
+        assert_eq!(at_total.category(MemoryCategory::Loss).allocated_bytes, 100);
+        assert_eq!(
+            at_total.category(MemoryCategory::Gradients).allocated_bytes,
+            0
+        );
+
+        // A dispatch buffer raises the total without a new tensor.
+        t.count_dispatch_buffer(16);
+        let at_total = t.total_peak().expect("total peak");
+        assert_eq!(at_total.awaiting_gpu_bytes, 1040);
+        assert_eq!(t.peak_total_bytes(), 1140);
+        assert_eq!(t.peak().expect("peak").awaiting_gpu_bytes, 0);
     }
 
     #[test]

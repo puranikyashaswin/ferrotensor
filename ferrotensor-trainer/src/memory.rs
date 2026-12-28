@@ -63,6 +63,12 @@ pub struct MemoryReport {
     pub peak: MemorySnapshot,
     /// At the highest tensor bytes of all phases recorded so far.
     pub overall_peak: MemorySnapshot,
+    /// At the highest total of this phase (live tensors, idle pool and
+    /// buffers awaiting the GPU), which can be another moment than the
+    /// highest tensor bytes.
+    pub at_total_peak: MemorySnapshot,
+    /// At the highest total of all phases recorded so far.
+    pub overall_at_total_peak: MemorySnapshot,
     /// When the phase was recorded.
     pub live: MemorySnapshot,
     /// Highest tensor plus idle pool bytes during this phase.
@@ -93,6 +99,7 @@ pub struct MemoryReport {
 pub struct MemoryRecorder {
     ctx: Arc<WgpuContext>,
     overall: Option<MemorySnapshot>,
+    overall_at_total: Option<MemorySnapshot>,
     overall_held: u64,
     overall_awaiting: u64,
     overall_total: u64,
@@ -108,6 +115,7 @@ impl MemoryRecorder {
         Self {
             ctx,
             overall: None,
+            overall_at_total: None,
             overall_held: 0,
             overall_awaiting: 0,
             overall_total: 0,
@@ -142,6 +150,10 @@ impl MemoryRecorder {
             tracker.peak_awaiting_gpu_bytes(),
             tracker.peak_total_bytes(),
         );
+        let at_total_peak = tracker.total_peak().unwrap_or_else(|| tracker.current());
+        if self.overall_at_total.is_none() || total > self.overall_total {
+            self.overall_at_total = Some(at_total_peak.clone());
+        }
         self.overall_held = self.overall_held.max(held);
         self.overall_awaiting = self.overall_awaiting.max(awaiting);
         self.overall_total = self.overall_total.max(total);
@@ -149,6 +161,8 @@ impl MemoryRecorder {
             label: label.into(),
             overall_peak: self.overall.clone().unwrap_or_default(),
             peak,
+            at_total_peak,
+            overall_at_total_peak: self.overall_at_total.clone().unwrap_or_default(),
             live: tracker.current(),
             peak_held_bytes: held,
             overall_peak_held_bytes: self.overall_held,
@@ -241,6 +255,8 @@ impl MemoryReport {
             "label": self.label,
             "peak": snapshot_json(&self.peak),
             "overall_peak": snapshot_json(&self.overall_peak),
+            "at_total_peak": snapshot_json(&self.at_total_peak),
+            "overall_at_total_peak": snapshot_json(&self.overall_at_total_peak),
             "live": snapshot_json(&self.live),
             "peak_held_bytes": self.peak_held_bytes,
             "overall_peak_held_bytes": self.overall_peak_held_bytes,
@@ -250,6 +266,38 @@ impl MemoryReport {
             "overall_peak_total_bytes": self.overall_peak_total_bytes,
             "pool_cap_bytes": self.pool_cap_bytes,
         })
+    }
+
+    /// The rows of the moment the total was highest, which add up.
+    fn write_total_peak(&self, t: &mut String) {
+        let (p, o) = (&self.at_total_peak, &self.overall_at_total_peak);
+        let _ = writeln!(t, "  when the total incl. awaiting GPU peaked:");
+        let mut row = |name: &str, a: u64, b: u64| {
+            let _ = writeln!(t, "  {name:<34} {:>14.2} {:>14.2}", mib(a), mib(b));
+        };
+        for c in MemoryCategory::ALL {
+            row(
+                c.label(),
+                p.category(c).allocated_bytes,
+                o.category(c).allocated_bytes,
+            );
+        }
+        row(
+            "pool slack (larger buffers)",
+            p.pool_slack_bytes,
+            o.pool_slack_bytes,
+        );
+        row("pool idle", p.pool_idle_bytes, o.pool_idle_bytes);
+        row(
+            "freed, awaiting GPU",
+            p.awaiting_gpu_bytes,
+            o.awaiting_gpu_bytes,
+        );
+        row(
+            "total incl. awaiting GPU",
+            p.live_bytes + p.pool_idle_bytes + p.awaiting_gpu_bytes,
+            o.live_bytes + o.pool_idle_bytes + o.awaiting_gpu_bytes,
+        );
     }
 
     /// The report as a text table in MiB.
@@ -324,6 +372,7 @@ impl MemoryReport {
             "  Rows down to pool idle are taken when live tensors peaked. The last three \
 are the highest each reached, so they can come from other moments and need not add up."
         );
+        self.write_total_peak(&mut t);
         let _ = writeln!(
             t,
             "  live tensors at the phase peak need {:.2} MiB; wgpu's rounding adds {:.2} MiB and pool slack {:.2} MiB",

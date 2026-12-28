@@ -14,7 +14,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::device::GroupSummary;
+use crate::device::{tests::device_on, GroupSummary};
 use crate::{no_grad, Device, Tensor};
 
 /// Input generator for one argument of a case.
@@ -567,58 +567,77 @@ fn test_gpu() -> Option<SharedGpu> {
     Some(shared_gpu())
 }
 
-/// Makes the GPU tests of this binary run one at a time. They share one
-/// device, so the fusion switch, the last fused group, the buffer pool and
-/// the memory category kept on it belong to whichever test ran last: two
-/// tests on two threads overwrite each other's settings and read each other's
-/// counts. A test holds its [`SharedGpu`] for its whole body, so
+/// Makes the GPU tests of this binary run one at a time, so that at most one
+/// shared device exists. A test holds its [`SharedGpu`] for its whole body, so
 /// `--test-threads` of any value gives the results of `--test-threads=1`.
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
-thread_local! {
-    /// The guard this thread holds, if any, so that a helper called from a
-    /// test that already holds the lock does not wait for it.
-    static HELD: RefCell<Weak<MutexGuard<'static, ()>>> = const { RefCell::new(Weak::new()) };
+/// The GPU device of the running test. The device comes before the lock, so
+/// it is gone when the next test makes its own.
+struct Lease {
+    device: Device,
+    _guard: MutexGuard<'static, ()>,
 }
 
-/// The shared GPU device, which derefs to [`Device`], with the lock that keeps
-/// the other tests off it until the last one of this thread is dropped.
-pub(crate) struct SharedGpu {
-    device: Device,
-    _guard: Rc<MutexGuard<'static, ()>>,
+thread_local! {
+    /// The lease this thread holds, if any, so that a helper called from a
+    /// test that already holds the lock does not wait for it.
+    static HELD: RefCell<Weak<Lease>> = const { RefCell::new(Weak::new()) };
 }
+
+/// The GPU device of this test, which derefs to [`Device`], with the lock that
+/// keeps the other tests waiting until the last one of this thread is dropped.
+pub(crate) struct SharedGpu(Rc<Lease>);
 
 impl Deref for SharedGpu {
     type Target = Device;
 
     fn deref(&self) -> &Device {
-        &self.device
+        &self.0.device
     }
 }
 
-/// One GPU device for every test in the process, behind [`GPU_LOCK`]. On
-/// WARP, the DX12 software adapter, creating a device per test failed with
-/// `OutOfMemory` after about 20 devices in one process; lavapipe and Metal did
-/// not, and a program uses one device anyway.
+/// The GPU device of this test, dropped at its end.
+///
+/// No device may be alive when the process exits: the NVIDIA Vulkan driver
+/// recompiles busy pipelines on a thread of its own, and an exit during such a
+/// compile ends in a segmentation fault in that thread. Dropping the device
+/// waits for the thread.
+///
+/// The adapter stays, and the Vulkan instance with it: on an NVIDIA L4, making
+/// an instance per test found no GPU any more part way through the tests.
+///
+/// On DX12 one device serves every test: on WARP, its software adapter,
+/// creating a device per test failed with `OutOfMemory` after about 20 devices
+/// in one process.
 pub(crate) fn shared_gpu() -> SharedGpu {
-    let guard = HELD.with(|held| {
-        if let Some(guard) = held.borrow().upgrade() {
-            return guard;
+    static ADAPTER: OnceLock<wgpu::Adapter> = OnceLock::new();
+    static DX12: OnceLock<Device> = OnceLock::new();
+    HELD.with(|held| {
+        if let Some(lease) = held.borrow().upgrade() {
+            return SharedGpu(lease);
         }
         // A test that panicked while holding the lock does not stop the others.
-        let guard = Rc::new(GPU_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
-        *held.borrow_mut() = Rc::downgrade(&guard);
-        guard
-    });
-    static GPU: OnceLock<Option<Device>> = OnceLock::new();
-    let device = GPU
-        .get_or_init(Device::gpu)
-        .clone()
-        .expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available");
-    SharedGpu {
-        device,
-        _guard: guard,
-    }
+        let guard = GPU_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let device = DX12.get().cloned().unwrap_or_else(|| {
+            let adapter = ADAPTER.get_or_init(|| {
+                let device =
+                    Device::gpu().expect("FERROTENSOR_RUN_GPU_TESTS=1 but no GPU is available");
+                device.gpu_ctx().expect("GPU device").adapter.clone()
+            });
+            let device = device_on(adapter, adapter.limits());
+            if adapter.get_info().backend == wgpu::Backend::Dx12 {
+                DX12.get_or_init(|| device.clone());
+            }
+            device
+        });
+        let lease = Rc::new(Lease {
+            device,
+            _guard: guard,
+        });
+        *held.borrow_mut() = Rc::downgrade(&lease);
+        SharedGpu(lease)
+    })
 }
 
 #[test]
