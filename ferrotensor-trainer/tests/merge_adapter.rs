@@ -271,6 +271,26 @@ fn mismatches_and_quantized_bases_are_refused_before_writing() {
     let e = err(&q(HIDDEN, HIDDEN), base_dir.path(), &out);
     assert!(e.contains("quantized"), "{e}");
 
+    let non_string_dir = TempDir::new("merge-refuse-non-string");
+    std::fs::write(
+        non_string_dir.path().join("config.json"),
+        r#"{"model_type": 123}"#,
+    )
+    .unwrap();
+    let e = err(&q(HIDDEN, HIDDEN), non_string_dir.path(), &out);
+    assert!(e.contains("model_type must be a string"), "{e}");
+    assert!(e.contains("123"), "{e}");
+
+    let unlisted_dir = TempDir::new("merge-refuse-unlisted");
+    std::fs::write(
+        unlisted_dir.path().join("config.json"),
+        r#"{"model_type": "made_up_type"}"#,
+    )
+    .unwrap();
+    let e = err(&q(HIDDEN, HIDDEN), unlisted_dir.path(), &out);
+    assert!(e.contains("unsupported model_type"), "{e}");
+    assert!(e.contains("made_up_type"), "{e}");
+
     assert!(!out.exists(), "nothing is written on error");
 }
 
