@@ -1,7 +1,10 @@
 //! The K loop: the 16x16 fragment multiplies of each staged step, and the
 //! order of loads, multiplies and barriers around them.
 
-use super::loader::{load_step, stage_q4_word, stage_q8_words, LoaderKind, WeightKind};
+use super::loader::{
+    load_step, q4_coords, q4_load, q4_store, q4_type, stage_q8_words, LoaderKind, WeightKind,
+    Q4_PREAMBLE,
+};
 use super::{CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
@@ -175,10 +178,10 @@ fn prefetch_counts(key: CoopKey) -> (u32, u32) {
     } else {
         bm * bk / nt
     };
-    let b = if key.b_vec8 {
-        bn * bk / 8 / nt
-    } else {
-        bn * bk / nt
+    let b = match key.weight {
+        WeightKind::Q4 { words } if key.b_vec8 => bn * bk / (8 * u32::from(words)) / nt,
+        _ if key.b_vec8 => bn * bk / 8 / nt,
+        _ => bn * bk / nt,
     };
     (a, b)
 }
@@ -188,10 +191,9 @@ fn prefetch_decls(key: CoopKey) -> String {
     let (na, nb) = prefetch_counts(key);
     let mut s = String::new();
     match key.weight {
-        WeightKind::F16 => {}
-        WeightKind::Q4 => {
-            s.push_str("  let q4_lg = params[1].z;\n  let q4_groups = (k * n + (1u << q4_lg) - 1u) >> q4_lg;\n  let q4_scales = q4_groups << (q4_lg - 3u);\n");
-        }
+        // `codes.rs` writes its own loop.
+        WeightKind::F16 | WeightKind::Q4Codes { .. } => {}
+        WeightKind::Q4 { .. } => s.push_str(&format!("  {Q4_PREAMBLE}")),
         WeightKind::Q8 => {
             let (row_dim, other_dim) = if key.transposed_b {
                 ("k", "n")
@@ -219,9 +221,11 @@ fn prefetch_decls(key: CoopKey) -> String {
                     format!("  var pb{i} = 0u;\n")
                 });
             }
-            WeightKind::Q4 => {
-                s.push_str(&format!("  var pb{i} = 0u;\n  var ps{i} = 0u;\n"));
+            WeightKind::Q4 { words } => {
+                let ty = q4_type(words);
+                s.push_str(&format!("  var pb{i} = {ty}();\n  var ps{i} = 0u;\n"));
             }
+            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 s.push_str(&format!(
                     "  var pb{i} = vec2<u32>(0u);\n  var ps{i} = 0u;\n"
@@ -319,32 +323,17 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
 "
                 ),
             }),
-            WeightKind::Q4 => {
-                let (chunks, coords) = if key.transposed_b {
-                    (
-                        bk / 8,
-                        "      let gn = n0 + idx / {chunks}u;\n      let gk = k0 + (idx % {chunks}u) * 8u;\n      let s = gn * k + gk;\n",
-                    )
-                } else {
-                    (
-                        bn / 8,
-                        "      let gk = k0 + idx / {chunks}u;\n      let gn = n0 + (idx % {chunks}u) * 8u;\n      let s = gk * n + gn;\n",
-                    )
-                };
-                let coords = coords.replace("{chunks}", &chunks.to_string());
+            WeightKind::Q4 { words } => {
                 s.push_str(&format!(
                     "    {{
       let idx = li + {off}u;
-{coords}      pb{i} = 0u;
-      ps{i} = 0u;
-      if (gn < n && gk < k) {{
-        pb{i} = b[s >> 3u];
-        ps{i} = b[q4_scales + (s >> q4_lg)];
-      }}
-    }}
-"
+{coords}{load}    }}
+",
+                    coords = q4_coords(key, words),
+                    load = q4_load(words, (&format!("pb{i}"), &format!("ps{i}"))),
                 ));
             }
+            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 let (chunks, coords) = if key.transposed_b {
                     (
@@ -468,16 +457,15 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
 "
                 )
             }),
-            WeightKind::Q4 => s.push_str(&format!(
+            WeightKind::Q4 { words } => s.push_str(&format!(
                 "    {{
-      let p = pb{i};
-      let sm = unpack2x16float(ps{i});
       let idx = li + {off}u;
-      let o = (idx / {chunks}u) * {stride} + (idx % {chunks}u) * 8u;
-{}    }}
+{coords}{store}    }}
 ",
-                stage_q4_word(sb)
+                coords = q4_coords(key, words),
+                store = q4_store(words, (&format!("pb{i}"), &format!("ps{i}")), sb),
             )),
+            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 let blk_expr = if key.transposed_b {
                     format!("((n0 + idx / {chunks}u) * q8_kp + k0 + (idx % {chunks}u) * 8u) >> 5u")
@@ -652,6 +640,30 @@ mod tests {
             assert!(!src.contains(&format!("var pa{na} ")), "{key:?}");
             assert!(src.contains(&format!("var pb{} ", nb - 1)), "{key:?}");
             assert!(!src.contains(&format!("var pb{nb} ")), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn prefetch_registers_cover_a_4_bit_tile() {
+        let tiles = CoopTile::PIPELINED.into_iter().chain(CoopTile::FEW_ROWS);
+        for tile in tiles {
+            for transposed_b in [false, true] {
+                let words = super::super::loader::q4_load_words(tile, 6656, 256);
+                let key = CoopKey {
+                    tile,
+                    transposed_b,
+                    a_vec4: true,
+                    b_vec8: true,
+                    weight: WeightKind::Q4 { words },
+                    loader: LoaderKind::Plain,
+                    epilogue: EpilogueKind::AlphaBeta,
+                    grouped: false,
+                };
+                let (_, nb) = super::prefetch_counts(key);
+                let codes = 8 * u32::from(words);
+                assert_eq!(nb * codes * tile.threads(), tile.bn * tile.bk, "{key:?}");
+                validate(key, &source(key), naga::valid::Capabilities::empty());
+            }
         }
     }
 

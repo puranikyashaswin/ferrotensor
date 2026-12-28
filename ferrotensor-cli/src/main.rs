@@ -459,7 +459,7 @@ struct Q4Args {
         requires = "q4_weights"
     )]
     q4_skip: Vec<String>,
-    /// With --q4-weights: weights per scale and minimum: 16, 32, 64 or 128
+    /// With --q4-weights: weights per scale and minimum: 16, 32, 64, 128 or 256
     /// (4 + 32 / N bits per weight). Default 64.
     #[arg(long, value_name = "N", value_parser = parse_q4_group, requires = "q4_weights")]
     q4_group: Option<Q4Group>,
@@ -4887,12 +4887,20 @@ mod tests {
             for alone in [&flags[1..3], &flags[3..5], &flags[5..]] {
                 assert!(parse(&with(alone)).is_err(), "{alone:?} needs --q4-weights");
             }
-            for bad in ["48", "256", "x"] {
+            for bad in ["48", "512", "x"] {
                 let err = parse(&with(&["--q4-weights", "--q4-group", bad]))
                     .unwrap_err()
                     .to_string();
                 assert!(err.contains("--q4-group"), "{err}");
             }
+            assert_eq!(
+                model(&with(&["--q4-weights", "--q4-group", "256"])).q4_selection(),
+                Some(Q4Selection {
+                    group: Q4Group::new(256).unwrap(),
+                    ..Q4Selection::default()
+                }),
+                "{cmd:?}"
+            );
         }
     }
 
