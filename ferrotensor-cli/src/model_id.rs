@@ -149,13 +149,22 @@ impl ModelSource {
                     unmet(format!("{} holds no tokenizer.json", origin.display()))
                 })?;
                 let config = text("tokenizer_config.json")?;
+                let jinja = text("chat_template.jinja")?;
                 if config.is_none() {
                     eprintln!(
                         "note: {} holds no tokenizer_config.json (it was written by an older ferrotensor), so the beginning-of-text token is guessed from the vocabulary",
                         origin.display()
                     );
                 }
-                Tokenizer::from_json_text(origin, tokenizer, config).map_err(|e| {
+                Tokenizer::from_json_text_with_templates(
+                    origin,
+                    tokenizer,
+                    config,
+                    jinja,
+                    pack.chat_template(),
+                    pack.add_bos_token(),
+                )
+                .map_err(|e| {
                     unmet(format!(
                         "cannot load the tokenizer of {}: {e}",
                         origin.display()

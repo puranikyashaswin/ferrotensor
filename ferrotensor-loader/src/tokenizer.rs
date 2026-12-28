@@ -143,6 +143,11 @@ pub struct Tokenizer {
     /// that is a plain `model.vocab` map with no model `type`, which encodes
     /// with the whitespace and character reader of [`Tokenizer::encode`].
     pub hf_tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    /// The model's own released Jinja chat template and its source text, from
+    /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
+    released_template: Option<(crate::chat_template::ChatTemplate, String)>,
+    /// Explicit `add_bos_token` setting from `tokenizer_config.json`, if set.
+    add_bos_token: Option<bool>,
 }
 
 /// Largest `tokenizer.json` the loader will read (real ones are well under 100 MB).
@@ -175,11 +180,19 @@ impl Tokenizer {
         let path = path.as_ref();
         let file = crate::open_regular_file(path, Some(MAX_TOKENIZER_FILE_BYTES))
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
-        let declared_bos = declared_bos_token(path)?;
+        let config_text = read_sibling_text(path, "tokenizer_config.json")?;
+        let jinja_text = read_sibling_text(path, "chat_template.jinja")?;
         let mut content = String::new();
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        Self::from_json(path, &content, declared_bos.as_deref())
+        Self::from_json_text_with_templates(
+            path,
+            &content,
+            config_text.as_deref(),
+            jinja_text.as_deref(),
+            None,
+            None,
+        )
     }
 
     /// Loads a tokenizer from the text of a `tokenizer.json` that `origin`
@@ -191,19 +204,50 @@ impl Tokenizer {
         tokenizer_json: &str,
         tokenizer_config: Option<&str>,
     ) -> Result<Self, String> {
+        Self::from_json_text_with_templates(
+            origin,
+            tokenizer_json,
+            tokenizer_config,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Loads a tokenizer from `tokenizer.json` text with optional
+    /// `tokenizer_config.json`, standalone `chat_template.jinja`, fallback
+    /// template text (such as GGUF `tokenizer.chat_template`), and fallback
+    /// `add_bos_token` setting (such as GGUF `tokenizer.ggml.add_bos_token`).
+    pub fn from_json_text_with_templates(
+        origin: &Path,
+        tokenizer_json: &str,
+        tokenizer_config: Option<&str>,
+        chat_template_jinja: Option<&str>,
+        fallback_chat_template: Option<&str>,
+        fallback_add_bos_token: Option<bool>,
+    ) -> Result<Self, String> {
         if tokenizer_json.len() as u64 > MAX_TOKENIZER_FILE_BYTES {
             return Err(format!("{}: file is too large", origin.display()));
         }
-        let declared_bos = match tokenizer_config {
-            Some(text) => declared_bos_from(text).map_err(|e| {
+        let (declared_bos, add_bos_token) = match tokenizer_config {
+            Some(text) => declared_bos_and_flag_from(text).map_err(|e| {
                 format!(
                     "Failed to parse tokenizer_config.json of {}: {e}",
                     origin.display()
                 )
             })?,
-            None => None,
+            None => (None, None),
         };
-        Self::from_json(origin, tokenizer_json, declared_bos.as_deref())
+        let released_template = crate::chat_template::ChatTemplate::from_texts(
+            chat_template_jinja,
+            tokenizer_config,
+            fallback_chat_template,
+        )
+        .map_err(|e| format!("Failed to parse chat template of {}: {e}", origin.display()))?;
+        let mut tok = Self::from_json(origin, tokenizer_json, declared_bos.as_deref())?;
+        tok.released_template = released_template;
+        tok.add_bos_token = add_bos_token.or(fallback_add_bos_token);
+        Ok(tok)
     }
 
     fn from_json(path: &Path, content: &str, declared_bos: Option<&str>) -> Result<Self, String> {
@@ -263,6 +307,8 @@ impl Tokenizer {
             eos_token_id,
             pad_token_id,
             hf_tokenizer: None,
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -300,6 +346,8 @@ impl Tokenizer {
             eos_token_id,
             pad_token_id,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -425,6 +473,139 @@ impl Tokenizer {
         }
     }
 
+    /// Whether the model provided its own Jinja chat template via
+    /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
+    #[must_use]
+    pub fn has_released_chat_template(&self) -> bool {
+        self.released_template.is_some()
+    }
+
+    /// Whether the tokenizer has either a released Jinja chat template or
+    /// recognizable special-token markers for a built-in template.
+    #[must_use]
+    pub fn has_any_chat_template(&self) -> bool {
+        self.released_template.is_some() || self.chat_template().is_some()
+    }
+
+    /// Stop token ids mentioned as turn-closing markers or via `eos_token` in
+    /// the released Jinja chat template that exist as single tokens in this
+    /// vocabulary.
+    #[must_use]
+    pub fn released_chat_stop_tokens(&self) -> Vec<u32> {
+        let Some((template, source)) = &self.released_template else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for marker in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "</s>",
+            "<end_of_turn>",
+            "<｜end▁of▁sentence｜>",
+        ] {
+            if source.contains(marker) {
+                if let Some(&id) = self.vocab.get(marker) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if template.uses_eos_token() {
+            let eos_id = template
+                .token_value("eos_token")
+                .and_then(|s| self.vocab.get(s).copied())
+                .unwrap_or(self.eos_token_id);
+            if !ids.contains(&eos_id) {
+                ids.push(eos_id);
+            }
+        }
+        ids
+    }
+
+    /// Renders `(role, content)` pairs using the model's released Jinja chat
+    /// template (mapping `"developer"` to `"system"` when the template does not
+    /// check for `"developer"`), returning `Ok(None)` when no released template
+    /// is loaded.
+    ///
+    /// # Errors
+    /// If the released template refuses the messages or fails to render.
+    pub fn render_released_messages(
+        &self,
+        messages: &[(&str, &str)],
+    ) -> Result<Option<String>, String> {
+        let Some((template, _)) = &self.released_template else {
+            return Ok(None);
+        };
+        let knows_developer = template.handles_developer_role();
+        let list: Vec<crate::chat_template::Value> = messages
+            .iter()
+            .map(|&(role, content)| {
+                let role = if role == "developer" && !knows_developer {
+                    "system"
+                } else {
+                    role
+                };
+                crate::chat_template::Value::dict([
+                    ("role", crate::chat_template::Value::str(role)),
+                    ("content", crate::chat_template::Value::str(content)),
+                ])
+            })
+            .collect();
+        template
+            .render(crate::chat_template::Value::list(list), None, Vec::new())
+            .map(Some)
+            .map_err(|e| format!("chat template error: {e}"))
+    }
+
+    /// Encodes text rendered by a released Jinja chat template, keeping single
+    /// BOS behavior consistent with `add_bos_token` in `tokenizer_config.json`
+    /// or GGUF metadata, and honoring the tokenizer post-processor when
+    /// `add_bos_token` is not explicitly specified.
+    ///
+    /// # Errors
+    /// If the Hugging Face tokenizer fails to encode the prompt.
+    pub fn encode_released_prompt(&self, rendered: &str) -> Result<Vec<u32>, String> {
+        match self.add_bos_token {
+            Some(true) => {
+                let mut ids = self.encode_continuation(rendered)?;
+                if ids.first() != Some(&self.bos_token_id) {
+                    ids.insert(0, self.bos_token_id);
+                }
+                Ok(ids)
+            }
+            Some(false) => self.encode_continuation(rendered),
+            None => {
+                if self.hf_tokenizer.is_some() {
+                    let mut ids = self.encode(rendered)?;
+                    if ids.len() >= 2 && ids[0] == self.bos_token_id && ids[1] == self.bos_token_id
+                    {
+                        ids.remove(0);
+                    }
+                    Ok(ids)
+                } else {
+                    self.encode_continuation(rendered)
+                }
+            }
+        }
+    }
+
+    /// Encodes `(role, content)` pairs using the model's released Jinja chat
+    /// template when present, returning `Ok(None)` otherwise.
+    ///
+    /// # Errors
+    /// If the template fails to render or the tokenizer fails to encode.
+    pub fn encode_released_messages(
+        &self,
+        messages: &[(&str, &str)],
+    ) -> Result<Option<Vec<u32>>, String> {
+        let Some(rendered) = self.render_released_messages(messages)? else {
+            return Ok(None);
+        };
+        self.encode_released_prompt(&rendered).map(Some)
+    }
+
     /// The detected chat template, else ChatML, which every tokenizer without
     /// a detected template got before templates were detected.
     #[must_use]
@@ -520,17 +701,33 @@ impl Tokenizer {
         self.encode_conversation(system, &[user])
     }
 
-    /// Encode a conversation with the tokenizer's detected chat template
-    /// (falling back to ChatML when none is detected).
+    /// Encode a conversation with the model's released Jinja chat template when
+    /// available, else the tokenizer's detected chat template (falling back to
+    /// ChatML when none is detected).
     ///
     /// # Errors
     ///
-    /// If the Hugging Face tokenizer fails to encode the prompt.
+    /// If the template fails to render or the Hugging Face tokenizer fails to
+    /// encode the prompt.
     pub fn encode_conversation(
         &self,
         system: Option<&str>,
         turns: &[impl AsRef<str>],
     ) -> Result<Vec<u32>, String> {
+        if self.released_template.is_some() {
+            let mut msgs: Vec<(&str, &str)> =
+                Vec::with_capacity(turns.len() + usize::from(system.is_some()));
+            if let Some(sys) = system {
+                msgs.push(("system", sys));
+            }
+            for (i, turn) in turns.iter().enumerate() {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                msgs.push((role, turn.as_ref()));
+            }
+            if let Some(ids) = self.encode_released_messages(&msgs)? {
+                return Ok(ids);
+            }
+        }
         self.encode_conversation_with(self.chat_template_or_chatml(), system, turns)
     }
 }
@@ -868,30 +1065,37 @@ fn read_with_pair_merges(content: &str) -> Option<tokenizers::Tokenizer> {
     Some(tokenizer)
 }
 
-/// The `bos_token` that the `tokenizer_config.json` beside `tokenizer_path`
-/// declares, as a string or as an added-token object; `None` when the file
-/// is absent or declares none (`null` or no key).
-fn declared_bos_token(tokenizer_path: &Path) -> Result<Option<String>, String> {
-    let config_path = tokenizer_path.with_file_name("tokenizer_config.json");
-    if !config_path.exists() {
-        return Ok(None);
-    }
-    let file = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES))
-        .map_err(|e| format!("Failed to read tokenizer_config.json: {e}"))?;
+/// Reads an optional sibling text file beside `tokenizer_path` (such as
+/// `tokenizer_config.json` or `chat_template.jinja`), returning `Ok(None)` when
+/// the file does not exist.
+fn read_sibling_text(tokenizer_path: &Path, file_name: &str) -> Result<Option<String>, String> {
+    let sibling = tokenizer_path.with_file_name(file_name);
+    let file = match crate::open_regular_file(&sibling, Some(MAX_TOKENIZER_FILE_BYTES)) {
+        Ok(file) => file,
+        Err(crate::LoaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Failed to read {file_name}: {e}")),
+    };
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
-        .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
-    declared_bos_from(&text).map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))
+        .map_err(|e| format!("Failed to read {}: {e}", sibling.display()))?;
+    Ok(Some(text))
 }
 
-/// The `bos_token` in the text of a `tokenizer_config.json`.
-fn declared_bos_from(text: &str) -> Result<Option<String>, serde_json::Error> {
+/// The `bos_token` and optional `add_bos_token` flag in the text of a
+/// `tokenizer_config.json`.
+fn declared_bos_and_flag_from(
+    text: &str,
+) -> Result<(Option<String>, Option<bool>), serde_json::Error> {
     let config: serde_json::Value = serde_json::from_str(text)?;
     let bos = &config["bos_token"];
-    Ok(bos
+    let bos_token = bos
         .as_str()
         .or_else(|| bos["content"].as_str())
-        .map(str::to_owned))
+        .map(str::to_owned);
+    let add_bos_token = config["add_bos_token"].as_bool();
+    Ok((bos_token, add_bos_token))
 }
 
 /// Next-token sampler: temperature, top-k and nucleus (top-p) filtering.
@@ -1497,6 +1701,8 @@ mod tests {
             eos_token_id: 2,
             pad_token_id: 0,
             hf_tokenizer: Some(Arc::new(hf)),
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -2198,6 +2404,179 @@ mod tests {
         let plain = r#"{"model":{"vocab":{"<s>":1,"</s>":2,"[INST]":3,"[/INST]":4,"u":5}}}"#;
         let tokenizer = Tokenizer::from_json_text(Path::new("tokenizer.json"), plain, None)?;
         assert_eq!(tokenizer.chat_template(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn released_jinja_template_preserves_model_default_system_message() -> Result<(), String> {
+        let json = byte_level_tokenizer_json();
+        let cfg = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "{%- if messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' }}{% endif %}{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        assert!(tok.has_released_chat_template());
+        assert!(tok.has_any_chat_template());
+        let Some(rendered) = tok.render_released_messages(&[("user", "Hi")])? else {
+            return Err("expected rendered prompt".into());
+        };
+        assert_eq!(
+            rendered,
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(ids, tok.encode_continuation(&rendered)?);
+        let Some(custom) =
+            tok.render_released_messages(&[("developer", "Be brief."), ("user", "Hi")])?
+        else {
+            return Err("expected rendered prompt".into());
+        };
+        assert!(custom.starts_with("<|im_start|>system\nBe brief.<|im_end|>\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn released_jinja_template_handles_phi_stop_tokens_and_add_bos_token() -> Result<(), String> {
+        let tok_phi = templated(&["<|user|>", "<|assistant|>", "<|end|>"], false, None)?;
+        assert_eq!(tok_phi.chat_template(), None);
+        let mut json = byte_level_tokenizer_json();
+        for (id, marker) in (259u32..).zip(["<|user|>", "<|assistant|>", "<|end|>"]) {
+            json["model"]["vocab"][marker] = id.into();
+            let Some(added) = json["added_tokens"].as_array_mut() else {
+                return Err("added_tokens must be an array".into());
+            };
+            added.push(serde_json::json!({
+                "id": id,
+                "content": marker,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        let phi_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|end|>",
+            "add_bos_token": true,
+            "chat_template": "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}<|assistant|>\n"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&phi_cfg.to_string()),
+        )?;
+        assert!(tok.has_released_chat_template());
+        let end_id = tok.vocab["<|end|>"];
+        assert!(tok.released_chat_stop_tokens().contains(&end_id));
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(
+            ids.first(),
+            Some(&tok.bos_token_id),
+            "add_bos_token=true should prepend BOS once"
+        );
+        assert_ne!(
+            ids.get(1),
+            Some(&tok.bos_token_id),
+            "BOS must not be duplicated"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn released_template_developer_role_and_eos_stop_token_and_bos_postprocessor(
+    ) -> Result<(), String> {
+        let mut json = byte_level_tokenizer_json();
+        json["model"]["vocab"]["<end_of_turn>"] = 259.into();
+        let Some(added) = json["added_tokens"].as_array_mut() else {
+            return Err("added_tokens must be an array".into());
+        };
+        added.push(serde_json::json!({
+            "id": 259,
+            "content": "<end_of_turn>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+        // Add a TemplateProcessing post-processor that prepends BOS (`<s>` = 1).
+        json["post_processor"] = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "pair": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}}
+            ],
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}
+            }
+        });
+
+        // 1. A default prompt mentioning "software developer" must still map
+        //    the `developer` role to `system`, and `{{ eos_token }}` adds
+        //    `<end_of_turn>` to stop tokens.
+        let cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<end_of_turn>",
+            "chat_template": "{% if messages[0]['role'] != 'system' %}[SYS]You are a helpful software developer.[/SYS]{% endif %}{% for m in messages %}[{{ m.role }}]{{ m.content }}{{ eos_token }}{% endfor %}[assistant]"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        let rendered = tok
+            .render_released_messages(&[("developer", "Be brief."), ("user", "Hi")])?
+            .ok_or("expected rendered prompt")?;
+        assert!(
+            rendered.starts_with("[system]Be brief.<end_of_turn>"),
+            "{rendered}"
+        );
+        assert!(
+            tok.released_chat_stop_tokens().contains(&259),
+            "expected eos_token id 259 in stop tokens: {:?}",
+            tok.released_chat_stop_tokens()
+        );
+        // When `add_bos_token` is omitted, the tokenizer post-processor adds BOS once.
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(ids.first(), Some(&1));
+        assert_ne!(ids.get(1), Some(&1));
+
+        // 2. Fallback add_bos_token=false (as from GGUF metadata) suppresses BOS.
+        let tok_no_bos = Tokenizer::from_json_text_with_templates(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+            None,
+            None,
+            Some(false),
+        )?;
+        let ids_no_bos = tok_no_bos.encode_conversation(None, &["Hi"])?;
+        assert_ne!(ids_no_bos.first(), Some(&1));
+
+        // 3. A template that checks `m.role == 'developer'` keeps the role intact.
+        let dev_cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'developer' %}[DEV]{{ m.content }}[/DEV]{% else %}[{{ m.role }}]{{ m.content }}{% endif %}{% endfor %}"
+        });
+        let tok_dev = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&dev_cfg.to_string()),
+        )?;
+        let dev_rendered = tok_dev
+            .render_released_messages(&[("developer", "Rules"), ("user", "Hi")])?
+            .ok_or("expected rendered prompt")?;
+        assert_eq!(dev_rendered, "[DEV]Rules[/DEV][user]Hi");
         Ok(())
     }
 }

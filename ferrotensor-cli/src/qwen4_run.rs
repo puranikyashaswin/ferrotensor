@@ -1629,14 +1629,15 @@ pub(crate) fn chat_ids(tokenizer: &Tokenizer) -> Result<ChatIds> {
 }
 
 /// The system block that opens a conversation: the template of the model
-/// with `reasoning_effort="off"`, plus `system` when it is given.
+/// with `reasoning_effort="off"`, followed by the user's system message in its
+/// own block when given.
 fn system_block(system: Option<&str>) -> String {
-    let mut text = String::from("<|im_start|>system\nReasoning effort is set to off.");
-    if let Some(system) = system.map(str::trim).filter(|s| !s.is_empty()) {
-        text.push_str("\n\n");
+    let mut text = String::from("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+    if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
+        text.push_str("<|im_start|>system\n");
         text.push_str(system);
+        text.push_str("<|im_end|>\n");
     }
-    text.push_str("<|im_end|>\n");
     text
 }
 
@@ -2405,8 +2406,8 @@ mod tests {
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
         );
         assert_eq!(
-            system_block(Some(" Be brief. ")),
-            "<|im_start|>system\nReasoning effort is set to off.\n\nBe brief.<|im_end|>\n"
+            system_block(Some("Be terse.  extra")),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe terse.  extra<|im_end|>\n"
         );
         assert_eq!(system_block(Some("  ")), system_block(None));
         assert_eq!(

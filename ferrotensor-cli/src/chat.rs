@@ -65,11 +65,11 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
     let tokenizer = &base.tokenizer;
-    let Some(template) = tokenizer.chat_template() else {
+    if !tokenizer.has_any_chat_template() {
         return Err(unmet(
-            "chat found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer; use generate --raw",
+            "chat found no supported chat template (chat_template.jinja, tokenizer_config.json, GGUF metadata, or ChatML, Llama 3, Zephyr, Mistral markers) in the tokenizer; use generate --raw",
         ));
-    };
+    }
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
@@ -117,7 +117,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             }
             said_dropped = true;
         }
-        let prompt = Prompt::for_template(&base.tokenizer, &base.config, template, prompt_ids);
+        let prompt = Prompt::for_model_chat(&base.tokenizer, &base.config, prompt_ids);
         if args.rerun_conversation || cache.is_none() {
             cache = DecodeCache::new(
                 &base,
@@ -205,41 +205,30 @@ fn drop_oldest_exchanges(
     turns: &mut Vec<String>,
     budget: usize,
 ) -> Result<Option<()>> {
-    // Encodings of growing prefixes give the token count of each exchange;
-    // special tokens split turns, so the counts add up. They leave the system
-    // message out, whose own count comes from the new message alone: Mistral
-    // writes it before the last user turn, so it would move between prefixes.
-    let count = |system: Option<&str>, turns: &[String]| {
+    // Every suffix starting at `2 * drop` begins with a user turn and ends with
+    // the newest user turn, so released templates that inspect `messages[0]` or
+    // `messages[-1]` always receive a valid conversation and exact length.
+    let count = |turns: &[String]| {
         tokenizer
             .encode_conversation(system, turns)
             .map(|ids| ids.len())
     };
-    let ends = (0..turns.len()).step_by(2).chain([turns.len()]);
-    let lens: Vec<usize> = ends
-        .map(|end| count(None, &turns[..end]))
-        .collect::<std::result::Result<_, _>>()?;
-    let exchanges: Vec<usize> = lens.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
-    let newest = &turns[turns.len().saturating_sub(1)..];
-    let system_len = count(system, newest)?.saturating_sub(count(None, newest)?);
-    let Some(drop) = exchanges_to_drop(lens[0] + system_len, &exchanges, budget) else {
+    let max_drop = turns.len() / 2;
+    if count(&turns[2 * max_drop..])? > budget {
         return Ok(None);
-    };
-    turns.drain(..2 * drop);
-    Ok(Some(()))
-}
-
-/// How many of the oldest exchanges to drop so that `fixed` tokens plus the
-/// remaining `exchanges` fit in `budget`. The last exchange is never
-/// dropped; `None` when it does not fit even alone.
-fn exchanges_to_drop(fixed: usize, exchanges: &[usize], budget: usize) -> Option<usize> {
-    let mut total = fixed + exchanges.iter().sum::<usize>();
-    for (dropped, &count) in exchanges.iter().enumerate() {
-        if total <= budget {
-            return Some(dropped);
-        }
-        total -= count;
     }
-    None
+    let mut lo = 0;
+    let mut hi = max_drop;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if count(&turns[2 * mid..])? <= budget {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    turns.drain(..2 * lo);
+    Ok(Some(()))
 }
 
 #[cfg(test)]
@@ -272,14 +261,19 @@ mod tests {
         assert_eq!(chat(&[])?, 64);
         assert_eq!(chat(&["--max-new-tokens", "128"])?, 128);
         assert_eq!(chat(&["--max-new-tokens", "9"])?, 9);
-        // A 128-position model: the default leaves room for 20 tokens of
-        // conversation and more, a given 128 leaves none.
+        // A 128-position model: the default leaves room for a short message,
+        // while `--max-new-tokens 128` leaves zero budget.
+        let tokenizer = mistral_tokenizer()?;
         let budget = |max_new: usize| 128_usize.saturating_sub(max_new);
-        assert_eq!(exchanges_to_drop(10, &[20], budget(chat(&[])?)), Some(0));
-        assert_eq!(
-            exchanges_to_drop(10, &[20], budget(chat(&["--max-new-tokens", "128"])?)),
-            None
-        );
+        let mut turns = vec!["hello".to_string()];
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, budget(chat(&[])?))?.is_some());
+        assert!(drop_oldest_exchanges(
+            &tokenizer,
+            None,
+            &mut turns,
+            budget(chat(&["--max-new-tokens", "128"])?)
+        )?
+        .is_none());
         Ok(())
     }
 
@@ -315,33 +309,86 @@ mod tests {
     }
 
     #[test]
-    fn keeps_every_exchange_that_fits() {
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 100), Some(0));
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 90), Some(0));
+    fn keeps_every_exchange_that_fits() -> Result<()> {
+        let tokenizer = mistral_tokenizer()?;
+        let all: Vec<String> = ["one", "two", "three", "four", "five"]
+            .map(String::from)
+            .into();
+        let exact = tokenizer.encode_conversation(None, &all)?.len();
+        for budget in [exact + 20, exact] {
+            let mut turns = all.clone();
+            assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, budget)?.is_some());
+            assert_eq!(turns, all);
+        }
+        Ok(())
     }
 
     #[test]
-    fn drops_the_oldest_exchanges_first() {
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 89), Some(1));
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 60), Some(1));
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 59), Some(2));
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 30), Some(2));
+    fn drops_the_oldest_exchanges_first() -> Result<()> {
+        let tokenizer = mistral_tokenizer()?;
+        let all: Vec<String> = [
+            "first user",
+            "first reply",
+            "second user",
+            "second reply",
+            "last",
+        ]
+        .map(String::from)
+        .into();
+        let len_drop_1 = tokenizer.encode_conversation(None, &all[2..])?.len();
+        let len_drop_2 = tokenizer.encode_conversation(None, &all[4..])?.len();
+        let mut turns = all.clone();
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, len_drop_1)?.is_some());
+        assert_eq!(turns, all[2..]);
+        let mut turns = all.clone();
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, len_drop_1 - 1)?.is_some());
+        assert_eq!(turns, all[4..]);
+        let mut turns = all.clone();
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, len_drop_2)?.is_some());
+        assert_eq!(turns, all[4..]);
+        Ok(())
     }
 
     #[test]
-    fn a_message_that_does_not_fit_alone_is_refused() {
-        assert_eq!(exchanges_to_drop(10, &[30, 30, 20], 29), None);
-        assert_eq!(exchanges_to_drop(10, &[25], 34), None);
+    fn a_message_that_does_not_fit_alone_is_refused() -> Result<()> {
+        let tokenizer = mistral_tokenizer()?;
+        let all: Vec<String> = ["a", "b", "this final message is too long"]
+            .map(String::from)
+            .into();
+        let min_len = tokenizer.encode_conversation(None, &all[2..])?.len();
+        let mut turns = all.clone();
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, min_len - 1)?.is_none());
+        assert_eq!(turns, all);
+        Ok(())
     }
 
     #[test]
-    fn a_128_position_budget_drops_old_exchanges_and_keeps_the_last() {
-        // 128 positions, 64 reserved for the reply: 64 tokens of conversation.
-        let budget = 128 - 64;
-        assert_eq!(exchanges_to_drop(6, &[20, 20, 20], budget), Some(1));
-        assert_eq!(exchanges_to_drop(6, &[20, 20, 20, 20], budget), Some(2));
-        // A question of 70 tokens does not fit next to a 64-token reply.
-        assert_eq!(exchanges_to_drop(6, &[20, 70], budget), None);
+    fn context_trimming_works_with_strict_released_jinja_template() -> Result<()> {
+        // A released template that accesses `messages[0]['role']` and raises
+        // when the conversation is empty or does not end with a user message.
+        let json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let cfg = serde_json::json!({
+            "chat_template": "{% if messages | length == 0 or messages[-1]['role'] != 'user' %}{{ raise_exception('need user message') }}{% endif %}{% if messages[0]['role'] != 'system' %}<|sys|>default<|end|>{% endif %}{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}<|end|>{% endfor %}<|assistant|>"
+        });
+        let tokenizer = Tokenizer::from_json_text(
+            std::path::Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        let all: Vec<String> = [
+            "oldest question with lots of words",
+            "oldest answer with lots of words",
+            "middle question",
+            "middle answer",
+            "newest question",
+        ]
+        .map(String::from)
+        .into();
+        let budget = tokenizer.encode_conversation(None, &all[2..])?.len();
+        let mut turns = all.clone();
+        assert!(drop_oldest_exchanges(&tokenizer, None, &mut turns, budget)?.is_some());
+        assert_eq!(turns, all[2..]);
+        Ok(())
     }
 
     #[test]
