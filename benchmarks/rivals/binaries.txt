@@ -1,0 +1,4 @@
+# Pinned binary releases and commits for non-Python comparison tools.
+llama.cpp==v1.2.0@7b923e60af99239b876f33c192b736623ab573cf
+ollama==0.40.26@e26e8ad74e547a85e3c723c7410cee2ffe87cedf
+qvac-fabric==b9257

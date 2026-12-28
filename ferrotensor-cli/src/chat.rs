@@ -54,7 +54,7 @@ fn opens_screen(args: &ChatArgs, stdin_is_terminal: bool, stdout_is_terminal: bo
 /// Runs the conversation until end of input, `/exit` or `/quit`; in a
 /// terminal, until the window is closed.
 pub async fn run(args: ChatArgs) -> Result<()> {
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_run::detect(&args.model.model)? {
         return qwen4_run::chat(args, input).await;
     }
     if args.qwen4.read_ahead() != ReadAheadArg::Off {
@@ -73,7 +73,8 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
-    args.speculate.explain_unused(sampler.is_greedy(), true);
+    args.speculate
+        .explain_unused(sampler.is_greedy(), model.supports_kv_cache());
     if opens_screen(
         &args,
         std::io::stdin().is_terminal(),
@@ -117,7 +118,9 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             }
             said_dropped = true;
         }
-        let prompt = Prompt::for_model_chat(&base.tokenizer, &base.config, prompt_ids);
+        let mut prompt = Prompt::for_model_chat(&base.tokenizer, &base.config, prompt_ids);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        prompt.cancel = Some(std::sync::Arc::clone(&cancel));
         if args.rerun_conversation || cache.is_none() {
             cache = DecodeCache::new(
                 &base,
@@ -127,6 +130,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             );
         }
         let mut reply = String::new();
+        let mut write_err: Option<std::io::Error> = None;
         let decoded = generate_tokens(
             &base,
             &model,
@@ -137,11 +141,19 @@ pub async fn run(args: ChatArgs) -> Result<()> {
             args.speculate.max_draft(),
             |delta| {
                 reply.push_str(delta);
-                stream_text(delta, args.json);
+                if write_err.is_none() {
+                    if let Err(err) = stream_text(delta, args.json) {
+                        write_err = Some(err);
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             },
         )
         .await?;
-        stream_text("\n", args.json);
+        if let Some(err) = write_err {
+            return Err(err.into());
+        }
+        stream_text("\n", args.json)?;
         let kv_cache = cache.is_some();
         let summary = GenerateSummary::new(reply, prompt.ids.len(), &decoded, kv_cache);
         eprintln!("{}", summary.stats_line());
@@ -157,7 +169,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
                 "draft_tokens_proposed": summary.draft_tokens_proposed,
                 "draft_tokens_accepted": summary.draft_tokens_accepted,
             });
-            println!("{line}");
+            crate::print_json_line(&line)?;
         }
         turns.push(summary.text);
     }

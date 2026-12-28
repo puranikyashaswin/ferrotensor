@@ -10,9 +10,8 @@
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
 use crate::{
-    adapter_metadata, build_model, fuse_for_decode, generate_tokens, load_base, loaded_line,
-    new_tokens_within, restore_adapter, unmet, DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt,
-    Result, SamplingArgs, Unmet,
+    build_with_adapter, fuse_for_decode, generate_tokens, load_base, new_tokens_within, unmet,
+    DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt, Result, SamplingArgs, Unmet,
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
@@ -78,6 +77,9 @@ pub struct ServeArgs {
     /// Context length in tokens for a model whose config.json has none.
     #[arg(long, default_value_t = 4096, value_name = "N")]
     max_context: usize,
+    /// Whether `--max-context` was explicitly passed on the command line.
+    #[arg(skip)]
+    pub(crate) max_context_set: bool,
     /// The most tokens one reply may have, whatever the request asks for.
     #[arg(long, default_value_t = 2048, value_name = "N")]
     max_tokens_cap: usize,
@@ -170,6 +172,17 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if args.sampling.max_new() == 0 {
         return Err(unmet("--max-new-tokens must be at least 1"));
     }
+    if args.qwen4.fast {
+        return Err(unmet(
+            "--fast is for `generate` and `chat`: the server runs the exact model only",
+        ));
+    }
+    // A model path that cannot be read is reported after the bind below, so a
+    // port that is taken is always the first error.
+    let qwen4_input = qwen4_run::detect(&args.model.model);
+    if matches!(qwen4_input, Ok(Some(_))) {
+        qwen4::validate_args(&args)?;
+    }
     for (name, value) in [
         ("--max-context", args.max_context as u64),
         ("--max-tokens-cap", args.max_tokens_cap as u64),
@@ -178,11 +191,6 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         if value == 0 {
             return Err(unmet(format!("{name} must be at least 1")));
         }
-    }
-    if args.qwen4.fast {
-        return Err(unmet(
-            "--fast is for `generate` and `chat`: the server runs the exact model only",
-        ));
     }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
@@ -193,7 +201,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_input? {
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {
@@ -219,12 +227,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "serve found no supported chat template (chat_template.jinja, tokenizer_config.json, GGUF metadata, or ChatML, Llama 3, Zephyr, Mistral markers) in the tokenizer",
         ));
     };
-    let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
-    let mut model = build_model(&base, meta.as_ref(), false)?;
-    if let Some(path) = &args.lora {
-        let n = restore_adapter(&base, &model, path)?;
-        eprintln!("{}", loaded_line(path, n, meta.as_ref()));
-    }
+    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
     // keeps the separate weights.
     fuse_for_decode(&base, &mut model)?;
@@ -724,9 +727,95 @@ fn stop_strings(value: Option<&Value>) -> ApiResult<Vec<String>> {
     Ok(stops.into_iter().filter(|stop| !stop.is_empty()).collect())
 }
 
+/// Checks settings the server cannot honor across all models, returning any
+/// validated `response_format.type` for the template-specific check.
+fn check_common_unsupported_fields(obj: &Map<String, Value>) -> ApiResult<Option<&str>> {
+    for name in ["frequency_penalty", "presence_penalty"] {
+        if let Some(value) = field(obj, name) {
+            match value.as_f64() {
+                Some(0.0) => {}
+                Some(_) => {
+                    return Err(ApiError::invalid(format!(
+                        "{name} is not supported; omit it or set it to 0"
+                    )));
+                }
+                None => {
+                    return Err(ApiError::invalid(format!("{name} must be a number")));
+                }
+            }
+        }
+    }
+    if let Some(value) = field(obj, "logit_bias") {
+        match value.as_object() {
+            Some(map) if map.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("logit_bias is not supported")),
+            None => return Err(ApiError::invalid("logit_bias must be an object")),
+        }
+    }
+    if let Some(value) = field(obj, "logprobs") {
+        match value.as_bool() {
+            Some(false) => {}
+            Some(true) => return Err(ApiError::invalid("logprobs is not supported")),
+            None => return Err(ApiError::invalid("logprobs must be true or false")),
+        }
+    }
+    if field(obj, "top_logprobs").is_some() {
+        return Err(ApiError::invalid("top_logprobs is not supported"));
+    }
+    if let Some(value) = field(obj, "functions") {
+        match value.as_array() {
+            Some(items) if items.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("functions is not supported")),
+            None => return Err(ApiError::invalid("functions must be an array")),
+        }
+    }
+    if field(obj, "function_call").is_some_and(|v| v.as_str() != Some("none")) {
+        return Err(ApiError::invalid("function_call is not supported"));
+    }
+    match field(obj, "response_format") {
+        None => Ok(None),
+        Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
+            Some("text") if map.len() > 1 => Err(ApiError::invalid(
+                "response_format with type \"text\" does not accept extra fields",
+            )),
+            Some(kind) => Ok(Some(kind)),
+            None => Err(ApiError::invalid("response_format.type must be a string")),
+        },
+        Some(_) => Err(ApiError::invalid("response_format must be an object")),
+    }
+}
+
+/// Rejects `tools` and `tool_choice` on models whose prompt template cannot
+/// carry tool definitions.
+fn check_chat_without_tools(obj: &Map<String, Value>) -> ApiResult<()> {
+    if let Some(tools) = field(obj, "tools") {
+        match tools.as_array() {
+            Some(items) if items.is_empty() => {}
+            Some(_) => return Err(ApiError::invalid("tools is not supported by this model")),
+            None => return Err(ApiError::invalid("tools must be an array")),
+        }
+    }
+    if field(obj, "tool_choice").is_some_and(|choice| choice.as_str() != Some("none")) {
+        return Err(ApiError::invalid(
+            "tool_choice is not supported by this model",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_non_text_response_format(kind: Option<&str>) -> ApiResult<()> {
+    if let Some(kind) = kind.filter(|k| *k != "text") {
+        return Err(ApiError::invalid(format!(
+            "response_format {kind:?} is not supported by this model"
+        )));
+    }
+    Ok(())
+}
+
 impl ChatRequest {
     /// Reads a request body. Unknown fields and the `model` field are
-    /// ignored; a `null` field counts as absent.
+    /// ignored; a `null` field counts as absent; known unsupported request
+    /// settings are rejected with 400 naming the field.
     fn parse(body: &[u8], defaults: &Defaults) -> ApiResult<Self> {
         let value: Value = serde_json::from_slice(body)
             .map_err(|e| ApiError::invalid(format!("the body is not valid JSON: {e}")))?;
@@ -737,10 +826,20 @@ impl ChatRequest {
             .and_then(Value::as_array)
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
+        let response_format_type = check_common_unsupported_fields(obj)?;
         let (prompt, schemas) = match &defaults.template {
-            Template::Chat(t) => (format_chat_prompt(*t, messages)?, None),
-            Template::Model(tok) => (format_model_prompt(tok, messages)?, None),
+            Template::Chat(t) => {
+                check_chat_without_tools(obj)?;
+                reject_non_text_response_format(response_format_type)?;
+                (format_chat_prompt(*t, messages)?, None)
+            }
+            Template::Model(tok) => {
+                check_chat_without_tools(obj)?;
+                reject_non_text_response_format(response_format_type)?;
+                (format_model_prompt(tok, messages)?, None)
+            }
             Template::Qwen4 => {
+                reject_non_text_response_format(response_format_type)?;
                 let (prompt, schemas) = qwen4::prompt(body)?;
                 (prompt, Some(schemas))
             }
@@ -1481,10 +1580,10 @@ impl Engine<'_> {
             request.seed,
         );
         // The deadline of this reply; no deadline when the sum overflows.
-        let deadline = Instant::now().checked_add(self.timeout);
-        let mut timed_out = false;
-        let mut client_gone = false;
-        let mut until_check = CLIENT_CHECK_TOKENS;
+        let mut guard = ReplyTokenGuard::new(
+            Arc::clone(&cancel),
+            Instant::now().checked_add(self.timeout),
+        );
         let result = generate_tokens(
             self.base,
             self.model,
@@ -1493,26 +1592,7 @@ impl Engine<'_> {
             &mut sampler,
             self.cache.as_mut(),
             0,
-            |delta| {
-                // The model loop looks at `cancel` after every token, so the
-                // reasons to stop are decided here, once per token.
-                if !cancel.load(Ordering::Relaxed) {
-                    until_check = until_check.saturating_sub(1);
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        timed_out = true;
-                        cancel.store(true, Ordering::Relaxed);
-                    } else if until_check == 0 && transport.client_gone() {
-                        client_gone = true;
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-                if until_check == 0 {
-                    until_check = CLIENT_CHECK_TOKENS;
-                }
-                if transport.push_text(delta) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
+            |delta| guard.on_delta(delta, &mut transport),
         )
         .await;
         let decoded = match result {
@@ -1520,17 +1600,70 @@ impl Engine<'_> {
             Err(e) => {
                 // The cache may hold a half-run request: start a new one.
                 self.cache = None;
-                return transport.fail(e.as_ref(), client_gone, false);
+                return transport.fail(e.as_ref(), guard.client_gone, false);
             }
         };
-        if client_gone {
+        if guard.client_gone {
             if let Some(io_error) = transport.write_error.take() {
                 return Err(io_error);
             }
             log::debug!("the client left during a reply");
             return Ok(());
         }
-        transport.finish(timed_out, prompt.ids.len(), decoded.new_tokens, max_new)
+        transport.finish(
+            guard.timed_out,
+            prompt.ids.len(),
+            decoded.new_tokens,
+            max_new,
+        )
+    }
+}
+
+/// Per-token timeout, disconnect, and text-forwarding guard shared by
+/// [`Engine::answer`] and unit tests.
+struct ReplyTokenGuard {
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    timed_out: bool,
+    client_gone: bool,
+    until_check: usize,
+}
+
+impl ReplyTokenGuard {
+    fn new(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
+        Self {
+            cancel,
+            deadline,
+            timed_out: false,
+            client_gone: false,
+            until_check: CLIENT_CHECK_TOKENS,
+        }
+    }
+
+    /// Runs once per generated token (including when `delta` is empty while
+    /// holding back an incomplete UTF-8 character) so timeout and disconnect
+    /// checks stay active.
+    fn on_delta(&mut self, delta: &str, transport: &mut ReplyTransport<'_>) {
+        if !self.cancel.load(Ordering::Relaxed) {
+            self.until_check = self.until_check.saturating_sub(1);
+            if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                self.timed_out = true;
+                self.cancel.store(true, Ordering::Relaxed);
+            } else if self.until_check == 0 && transport.client_gone() {
+                self.client_gone = true;
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.until_check == 0 {
+            self.until_check = CLIENT_CHECK_TOKENS;
+        }
+        if !self.client_gone
+            && !transport.has_write_error()
+            && !delta.is_empty()
+            && transport.push_text(delta)
+        {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1882,6 +2015,109 @@ mod tests {
         assert_eq!(request.max_tokens, 1);
         let hot = rejected(r#"{"messages":[{"role":"user","content":"x"}],"temperature":3}"#);
         assert_eq!(hot.status, 400);
+    }
+
+    #[test]
+    fn unsupported_request_settings_are_rejected_with_400_naming_the_field() {
+        let user = r#""messages":[{"role":"user","content":"x"}]"#;
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let rejected_cases = [
+            (
+                format!(r#"{{{user},"response_format":{{"type":"json_object"}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{"type":"json_schema"}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":"json_object"}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"response_format":{{"type":"text","json_schema":{{}}}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":0.5}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":-0.5}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":"high"}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":0.5}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":-0.5}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":"high"}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"logit_bias":{{"10":5}}}}"#),
+                "logit_bias",
+            ),
+            (format!(r#"{{{user},"logit_bias":[1]}}"#), "logit_bias"),
+            (format!(r#"{{{user},"logprobs":true}}"#), "logprobs"),
+            (format!(r#"{{{user},"logprobs":1}}"#), "logprobs"),
+            (format!(r#"{{{user},"top_logprobs":0}}"#), "top_logprobs"),
+            (format!(r#"{{{user},"top_logprobs":3}}"#), "top_logprobs"),
+            (format!(r#"{{{user},"tools":[{tool}]}}"#), "tools"),
+            (format!(r#"{{{user},"tools":"bad"}}"#), "tools"),
+            (format!(r#"{{{user},"tool_choice":"auto"}}"#), "tool_choice"),
+            (
+                format!(r#"{{{user},"tool_choice":"required"}}"#),
+                "tool_choice",
+            ),
+            (
+                format!(
+                    r#"{{{user},"tool_choice":{{"type":"function","function":{{"name":"f"}}}}}}"#
+                ),
+                "tool_choice",
+            ),
+            (format!(r#"{{{user},"tool_choice":123}}"#), "tool_choice"),
+            (
+                format!(r#"{{{user},"functions":[{{"name":"f"}}]}}"#),
+                "functions",
+            ),
+            (format!(r#"{{{user},"functions":"bad"}}"#), "functions"),
+            (
+                format!(r#"{{{user},"function_call":"auto"}}"#),
+                "function_call",
+            ),
+            (
+                format!(r#"{{{user},"function_call":{{"name":"f"}}}}"#),
+                "function_call",
+            ),
+        ];
+        for (body, field_name) in rejected_cases {
+            let error = parse(&body).expect_err(&body);
+            assert_eq!(error.status, 400, "{body}");
+            assert!(
+                error.message.contains(field_name),
+                "{body}: {}",
+                error.message
+            );
+        }
+
+        // Harmless no-op defaults stay accepted so standard clients work unchanged.
+        let allowed = format!(
+            r#"{{{user},"response_format":{{"type":"text"}},"frequency_penalty":0,"presence_penalty":0.0,"logit_bias":{{}},"logprobs":false,"top_logprobs":null,"tools":[],"tool_choice":"none","functions":[],"function_call":"none"}}"#
+        );
+        assert!(parse(&allowed).is_ok(), "{allowed}");
     }
 
     // --- response shapes ---------------------------------------------------
@@ -2629,5 +2865,77 @@ mod tests {
         let req_dev = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
         assert_eq!(req_dev.prompt, "[DEV]Be brief.[/DEV][USR]Hi[/USR][AST]");
         Ok(())
+    }
+
+    #[test]
+    fn empty_deltas_still_check_deadline_and_client_disconnect() {
+        // Deadline expiry cancels both buffered and streamed requests even when
+        // every token holds back an incomplete UTF-8 character.
+        for stream in [false, true] {
+            let (mut server_stream, _client) = connected_pair();
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":3,"stream":{stream}}}"#
+            );
+            let req = ChatRequest::parse(body.as_bytes(), &defaults()).unwrap();
+            let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let prompt = Prompt {
+                ids: vec![1],
+                stop: Vec::new(),
+                stop_text: Vec::new(),
+                cancel: Some(Arc::clone(&cancel)),
+            };
+            let mut guard = ReplyTokenGuard::new(
+                Arc::clone(&cancel),
+                Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap()),
+            );
+            let mut chars = crate::reply_text::ReplyChars::default();
+            let halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
+                assert!(delta.is_empty());
+                guard.on_delta(delta, &mut transport);
+            });
+            assert!(halted, "stream={stream}");
+            assert!(guard.timed_out, "stream={stream}");
+            assert!(!guard.client_gone, "stream={stream}");
+        }
+
+        // Dropping a buffered client cancels after CLIENT_CHECK_TOKENS empty-delta tokens.
+        let (mut server_stream, client) = connected_pair();
+        let req = ChatRequest::parse(
+            br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"stream":false}"#,
+            &defaults(),
+        )
+        .unwrap();
+        let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
+        drop(client);
+        let start = Instant::now();
+        while !transport.client_gone() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the close was not seen"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prompt = Prompt {
+            ids: vec![1],
+            stop: Vec::new(),
+            stop_text: Vec::new(),
+            cancel: Some(Arc::clone(&cancel)),
+        };
+        let mut guard = ReplyTokenGuard::new(Arc::clone(&cancel), None);
+        let mut chars = crate::reply_text::ReplyChars::default();
+        let mut halted = false;
+        for _ in 0..CLIENT_CHECK_TOKENS {
+            halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
+                assert!(delta.is_empty());
+                guard.on_delta(delta, &mut transport);
+            });
+            if halted {
+                break;
+            }
+        }
+        assert!(halted);
+        assert!(guard.client_gone);
     }
 }

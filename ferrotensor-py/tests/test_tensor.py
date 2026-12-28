@@ -440,3 +440,18 @@ def test_tensors_are_not_interned_by_equality():
     assert not (a == b)
     assert a.eq(b).tolist() == [1.0, 1.0]
     assert len({a, b}) == 2
+
+
+def test_tensor_bool():
+    assert not bool(ft.tensor([0.0]) > 1)
+    assert bool(ft.tensor([2.0]) > 1)
+    assert not bool(ft.tensor([1.0]).eq(2.0))
+    assert bool(ft.tensor([2.0]).eq(2.0))
+    assert not bool(ft.tensor(0.0))
+    assert not bool(ft.tensor(-0.0))
+    assert bool(ft.tensor(0.5))
+    assert bool(ft.tensor(0.005) < 0.01)
+    assert not bool(ft.tensor(0.5) < 0.01)
+    assert bool(ft.tensor([[1.0]]))
+    assert not bool(ft.tensor([[0.0]]))
+    assert bool(ft.tensor(float("nan")))

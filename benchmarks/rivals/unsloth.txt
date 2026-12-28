@@ -1,0 +1,11 @@
+# Isolated environment pins for Unsloth LoRA benchmarks.
+# Install into a dedicated virtual environment so torch and transformers
+# upper bounds do not conflict with PyTorch + PEFT or other tools.
+unsloth==2026.12.16
+unsloth_zoo==2026.12.13
+torch==2.14.1
+transformers==5.18.0
+datasets==4.8.5
+trl==1.20.0
+bitsandbytes==0.51.0
+accelerate==1.16.0

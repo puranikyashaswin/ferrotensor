@@ -34,3 +34,16 @@ pub fn clean(text: &str) -> String {
     }
     out
 }
+
+/// `text` with each unsafe character replaced by [`MARK`], preserving tabs.
+pub fn clean_keep_tabs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe(c) {
+            out.push(MARK);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

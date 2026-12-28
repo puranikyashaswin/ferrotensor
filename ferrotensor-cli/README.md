@@ -117,6 +117,12 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - An id that is not cached exits with 2 and names the cache directory and the
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
   on older installs). Ferrotensor never runs it and never downloads.
+- A `config.json` whose `model_type` is not in the supported list (`gpt2`,
+  `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, plus `qwen4_moe` on its
+  own path) or is not a string exits with 2 before weights load, naming the
+  rejected value and the supported list. A config that omits `model_type` keeps
+  loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
+  stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
   `chat` and `merge` commands for this run, with `--model` as given.
 
@@ -416,6 +422,10 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
 - When no configuration fits, it prints the estimate and the budget that
   would fit, exits with code 2 and does not train. `--force` trains anyway
   with the smallest configuration.
+- `--autotune-plan` runs short GPU trial steps across memory-fitting
+  `(batch_size, grad_accum, checkpoint_blocks)` plans on identical sequence
+  draws (within `--autotune-budget-secs`, up to 300 s) and replaces the
+  default plan when a candidate is more than 3% faster within budget.
 - After training it prints the estimated peak, the measured peak of the
   GPU buffers Ferrotensor tracks (without the driver context), and the
   difference in percent.
@@ -470,6 +480,25 @@ disk twice.
   0.7.6 or earlier, instead skips the data of the trained steps and says on
   stderr that it is not bit for bit. `FERROTENSOR_AUTOTUNE` can pick other
   kernels after a resume, which changes the rounding.
+
+## Calibrate to this GPU: `tune`
+
+`ferrotensor tune` runs four compute probes (memory roofline, verified
+matrix-core tiles, decode matvecs, and Flash attention / QKV / GateUp
+fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
+(override with `--cache PATH` or `FERROTENSOR_CALIBRATE_CACHE`). Pass
+`--retune` to re-measure, `--json` for structured output, and
+`--allow-software` on a software Vulkan adapter.
+
+- `FERROTENSOR_CALIBRATE=0` disables loading cached calibration in training and
+  inference commands, while `ferrotensor tune` still reads its stored result
+  unless `--retune` is passed. `finetune --autotune-plan` runs the `tune`
+  measurements first when no cache exists and stores them for later runs
+  (skipped when `FERROTENSOR_CALIBRATE=0`). `FERROTENSOR_CALIBRATE=1` also
+  seeds cooperative matmuls without `FERROTENSOR_AUTOTUNE`, and explicit kernel
+  environment variables always win over cached calibration.
+- `ferrotensor info` and `ferrotensor info --json` also report host
+  `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
 
 ## Keep the best adapter: `--keep-best` and `--patience`
 
@@ -1627,9 +1656,9 @@ tokenizer and the batches come on top). GPU memory is the f32 weights, their gra
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer instead (12 bytes per parameter of those matrices), and the
-Newton-Schulz scratch during the step. `plan` does
-not cover `pretrain`. Not included: document boundaries (the corpus is one
-stream).
+Newton-Schulz scratch during the step. `plan --task pretrain` estimates memory
+for `pretrain` (see [Planning a pretraining run](#planning-a-pretraining-run-plan---task-pretrain)).
+Not included: document boundaries (the corpus is one stream).
 
 The CI test trains a tiny tied model (2 layers, hidden 64, 4 heads, context 64,
 147,968 parameters) on one sentence repeated 100 times, on software Vulkan

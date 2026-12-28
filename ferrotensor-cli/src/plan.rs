@@ -2,10 +2,12 @@
 //! expected to fit this machine's GPU memory, from a first-principles
 //! estimate calibrated on measured peaks.
 
+use crate::model_id::ModelSource;
 use crate::Exit;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
+use ferrotensor_graph::family::{family_spec, Architecture, FamilySpec};
 use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
 use std::num::NonZeroUsize;
@@ -492,6 +494,8 @@ pub struct Pinned {
     pub seq_len: Option<NonZeroUsize>,
     /// Sequences per forward pass [tried: 8, 4, 2, 1].
     pub batch_size: Option<NonZeroUsize>,
+    /// Gradient accumulation passes per optimizer step [default: `grad_accum_for(batch_size)`].
+    pub grad_accum: Option<NonZeroUsize>,
     /// Block checkpointing [tried: off, then on].
     pub checkpointing: Option<Checkpointing>,
     /// `--head-memory-mib` in bytes [the trainer's default].
@@ -562,7 +566,9 @@ pub fn choose_for(
     let plan_for = |checkpointing, batch_size, seq_len| {
         let config = TrainConfig {
             batch_size,
-            grad_accum: grad_accum_for(batch_size),
+            grad_accum: pinned
+                .grad_accum
+                .map_or_else(|| grad_accum_for(batch_size), NonZeroUsize::get),
             seq_len,
             padded_len: lengths.map_or(seq_len, |profile| profile.planning_len(seq_len)),
             lora_rank,
@@ -917,26 +923,35 @@ fn check_task_flags(task: Task, given: &[String]) -> Result<(), Box<dyn std::err
 
 pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error::Error>> {
     check_task_flags(args.task, given)?;
-    let (adapter, budget) = machine_budget(&args.budget)?;
     if args.task == Task::Pretrain {
+        let (adapter, budget) = machine_budget(&args.budget)?;
         return run_pretrain(&args, adapter, budget);
     }
+    let validated = args
+        .model
+        .as_deref()
+        .map(load_validated_checkpoint)
+        .transpose()?;
+    if let Some(ckpt) = &validated {
+        crate::note_assumed_model_type(&ckpt.family, false);
+    }
+    let (adapter, budget) = machine_budget(&args.budget)?;
     let pinned = Pinned {
         seq_len: args.seq_len,
         ..Pinned::default()
     };
-    let mut report = match &args.model {
-        Some(dir) => {
-            let (_, report) = plan_model(
-                dir,
+    let mut report = match validated {
+        Some(ckpt) => {
+            plan_model(
+                &ckpt,
                 budget.mib,
                 args.weights,
                 args.lora_rank,
                 pinned,
                 None,
                 None,
-            )?;
-            report
+            )
+            .1
         }
         None => plan_documented(&args, budget.mib, pinned),
     };
@@ -973,17 +988,42 @@ pub struct TrainingPlan {
     pub lines: Vec<String>,
 }
 
-/// Plans training the model in `dir` at `precision` and `lora_rank`,
-/// keeping the `pinned` values, with memory estimated for the rows `lengths`
-/// says the data pads to (`--seq-len` rows when it is `None`).
+/// A checkpoint source whose `config.json` has been parsed and accepted by
+/// [`family_spec`].
+pub(crate) struct ValidatedCheckpoint {
+    pub(crate) source: ModelSource,
+    pub(crate) config: Lfm2Config,
+    pub(crate) family: FamilySpec,
+    pub(crate) model_arg: String,
+}
+
+/// Opens `dir`, parses `config.json`, and validates its architecture before
+/// reading any weight files or inspecting GPU adapters.
+pub(crate) fn load_validated_checkpoint(
+    dir: &Path,
+) -> Result<ValidatedCheckpoint, Box<dyn std::error::Error>> {
+    let source = crate::model_id::open_model(dir)?;
+    let config = source.config()?;
+    let family = family_spec(&config)
+        .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
+    Ok(ValidatedCheckpoint {
+        source,
+        config,
+        family,
+        model_arg: dir.display().to_string(),
+    })
+}
+
+/// Plans training for a previously validated checkpoint at `precision` and
+/// `lora_rank`, keeping the `pinned` values, with memory estimated for the
+/// rows `lengths` says the data pads to (`--seq-len` rows when it is `None`).
 ///
 /// # Errors
 ///
-/// When no GPU adapter is found and no budget is given, or `dir` has no
-/// readable config.json.
-pub fn plan_training(
+/// When no GPU adapter is found and no budget is given.
+pub(crate) fn plan_training_validated(
     flags: &BudgetArgs,
-    dir: &Path,
+    ckpt: &ValidatedCheckpoint,
     precision: Precision,
     lora_rank: usize,
     pinned: Pinned,
@@ -992,14 +1032,14 @@ pub fn plan_training(
     let (adapter, budget) = machine_budget(flags)?;
     // The run trains on this GPU, where the trainer caps the head bound.
     let (plan, mut report) = plan_model(
-        dir,
+        ckpt,
         budget.mib,
         precision,
         lora_rank,
         pinned,
         lengths,
         adapter.as_ref(),
-    )?;
+    );
     push_common_notes(&mut report.notes, &budget);
     Ok(TrainingPlan {
         plan,
@@ -1295,17 +1335,16 @@ fn human_lines(adapter: Option<&AdapterReport>, budget: &Budget, report: &Report
 }
 
 fn plan_model(
-    dir: &Path,
+    ckpt: &ValidatedCheckpoint,
     budget_mib: u64,
     precision: Precision,
     lora_rank: usize,
     mut pinned: Pinned,
     lengths: Option<&LengthProfile>,
     adapter: Option<&AdapterReport>,
-) -> Result<(Plan, Report), Box<dyn std::error::Error>> {
-    let config = crate::model_id::open_model(dir)?.config()?;
-    let model_arg = dir.display().to_string();
-    let shape = ModelShape::from_config(model_arg.clone(), &config);
+) -> (Plan, Report) {
+    let model_arg = ckpt.model_arg.clone();
+    let shape = ModelShape::from_config(model_arg.clone(), &ckpt.config);
     let head_bytes = pinned
         .head_bytes
         .unwrap_or_else(|| ferrotensor_trainer::default_head_memory_limit(shape.vocab));
@@ -1314,7 +1353,7 @@ fn plan_model(
     let mut notes: Vec<String> = short_seq_note(&shape.name, plan.config.seq_len)
         .into_iter()
         .collect();
-    if !config.layer_types.is_empty() || config.model_type.as_deref() == Some("lfm2") {
+    if ckpt.family.architecture == Architecture::Lfm2 {
         notes.push("LFM2 blocks are estimated as Llama blocks; not calibrated".into());
     }
     if let Some(profile) = lengths.filter(|_| plan.config.padded_len < plan.config.seq_len) {
@@ -1399,7 +1438,7 @@ fn plan_model(
         lines,
         notes,
     };
-    Ok((plan, report))
+    (plan, report)
 }
 
 fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned) -> Report {
@@ -2090,6 +2129,7 @@ mod tests {
         .expect("write config");
         // 8 x 2,048 rows of 151,936 classes need 18.5 GiB whole, more than
         // two bindings of any device.
+        let ckpt = load_validated_checkpoint(&dir).expect("validated checkpoint");
         let peak = |head_bytes: u64| {
             let pinned = Pinned {
                 seq_len: NonZeroUsize::new(2048),
@@ -2098,7 +2138,7 @@ mod tests {
                 ..Pinned::default()
             };
             let budget = args(Some(24_000), None);
-            plan_training(&budget, &dir, Precision::F16, 8, pinned, None)
+            plan_training_validated(&budget, &ckpt, Precision::F16, 8, pinned, None)
                 .expect("a plan")
                 .plan
                 .estimate
@@ -2123,6 +2163,7 @@ mod tests {
             r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":576,"intermediate_size":1536,"num_hidden_layers":30,"num_attention_heads":9,"num_key_value_heads":3,"vocab_size":151936,"max_position_embeddings":8192,"tie_word_embeddings":true}"#,
         )
         .expect("write config");
+        let ckpt = load_validated_checkpoint(&dir).expect("validated checkpoint");
         let logits = |head_bytes: Option<u64>| {
             let pinned = Pinned {
                 seq_len: NonZeroUsize::new(2048),
@@ -2130,8 +2171,7 @@ mod tests {
                 head_bytes,
                 ..Pinned::default()
             };
-            let (plan, _) =
-                plan_model(&dir, 24_000, Precision::F16, 8, pinned, None, None).expect("a plan");
+            let (plan, _) = plan_model(&ckpt, 24_000, Precision::F16, 8, pinned, None, None);
             plan.estimate.logits_mib
         };
         // 2 x 256 x 151,936 x 4 bytes, and the 110 rows that 128 MiB hold.

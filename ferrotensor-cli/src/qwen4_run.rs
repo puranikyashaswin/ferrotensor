@@ -37,16 +37,51 @@ pub enum Qwen4Input {
 }
 
 /// Whether `arg` is a Qwen4 checkpoint directory (or cached model id) or a
-/// Qwen4 FerroPack; `None` for any other model, which the Llama-style path
-/// handles.
-pub fn detect(arg: &Path) -> Option<Qwen4Input> {
+/// Qwen4 FerroPack; `Ok(None)` for any other valid model directory or
+/// FerroPack, which the Llama-style path handles.
+///
+/// # Errors
+/// [`crate::Unmet`] when `arg` does not exist or is a damaged or unreadable GGUF or
+/// FerroPack file, so missing or cut-short paths report the file error before
+/// Qwen4-only flag checks run.
+pub fn detect(arg: &Path) -> Result<Option<Qwen4Input>> {
     if arg.is_file() {
-        return Q4Pack::open(arg)
-            .ok()
-            .map(|_| Qwen4Input::Pack(arg.to_path_buf()));
+        return match Q4Pack::open(arg) {
+            Ok(_) => Ok(Some(Qwen4Input::Pack(arg.to_path_buf()))),
+            Err(q4_err) => match ferrotensor_loader::pack::PackFile::open(arg) {
+                Ok(_) => Ok(None),
+                Err(pack_err)
+                    if ferrotensor_loader::pack::PackFile::looks_like_gguf(arg)
+                        || crate::model_id::has_gguf_extension(arg) =>
+                {
+                    let q4_msg = q4_err.to_string();
+                    let pack_msg = pack_err.to_string();
+                    let detail = if (q4_msg.contains("is not a Qwen4 pack")
+                        || q4_msg.contains("which a Qwen4 pack does not use")
+                        || q4_msg.contains("layout f16_kn"))
+                        && !pack_msg.contains("this is a Qwen4 pack")
+                    {
+                        pack_msg
+                    } else {
+                        q4_msg
+                    };
+                    let path_text = arg.display().to_string();
+                    let message = if detail.contains(&path_text) {
+                        format!("cannot open {detail}")
+                    } else {
+                        format!("cannot open {path_text}: {detail}")
+                    };
+                    Err(unmet(message))
+                }
+                Err(_) => Err(unmet(format!(
+                    "{} is not a model directory or FerroPack file",
+                    arg.display()
+                ))),
+            },
+        };
     }
-    let dir = crate::resolve_model(arg).ok()?;
-    is_qwen4_model(&dir).then_some(Qwen4Input::Dir(dir))
+    let dir = crate::resolve_model(arg)?;
+    Ok(is_qwen4_model(&dir).then_some(Qwen4Input::Dir(dir)))
 }
 
 /// What `generate --json` prints for a Qwen4 model.
@@ -1352,6 +1387,28 @@ pub(crate) async fn build_run(
     })
 }
 
+/// Rejects `ModelArgs` and `KvCacheArgs` flags that `qwen4_moe` runs ignore.
+pub(crate) fn reject_unsupported_model_flags(
+    model: &crate::ModelArgs,
+    kv_cache: &crate::KvCacheArgs,
+) -> Result<()> {
+    if model.device == crate::Device::Cpu {
+        return Err(unmet("--device cpu is not supported for qwen4_moe models"));
+    }
+    if model.q8_weights {
+        return Err(unmet("--q8-weights is not supported for qwen4_moe models"));
+    }
+    if model.q4_weights {
+        return Err(unmet("--q4-weights is not supported for qwen4_moe models"));
+    }
+    if kv_cache.f32_kv_cache {
+        return Err(unmet(
+            "--f32-kv-cache is not supported for qwen4_moe models",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `generate` for a Qwen4 model.
 pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if !args.raw {
@@ -1362,6 +1419,10 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
+    if args.no_kv_cache {
+        return Err(unmet("--no-kv-cache is not supported for qwen4_moe models"));
+    }
     args.qwen4.apply_fast(&mut args.sampling);
     let fast = args.qwen4.fast;
     if fast && (args.speculate.is_set() || args.trace.is_some() || args.dump_layers.is_some()) {
@@ -1369,6 +1430,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             "--fast does not run with --speculate, --trace or --dump-layers",
         ));
     }
+    args.speculate.explain_unused_qwen4();
     let config = load_config(&input)?;
     let tokenizer = Arc::new(load_tokenizer(&input)?);
     let prompt = tokenizer.encode(&args.prompt)?;
@@ -1524,7 +1586,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
         watcher.after_token(&ctx, &mut model, true)?;
     }
     let text = reply.finish()?;
-    crate::stream_text("\n", args.json);
+    crate::stream_text("\n", args.json)?;
     let stats = model.expert_stats();
     model.set_trace(None);
     let trace_summary = trace
@@ -1653,6 +1715,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     if args.lora.is_some() {
         return Err(unmet("--lora is not supported for qwen4_moe models"));
     }
+    reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
     if args.speculate.is_set() {
         return Err(unmet(
             "--speculate is not supported by chat for qwen4_moe models",
@@ -1789,6 +1852,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         let reply = ReplyThread::start(tokenizer.clone(), args.json)?;
         let mut steps = 0usize;
         let mut fast_report = None;
+        let mut fast_written = None;
         if fast {
             let writer = FastReply {
                 ctx: &ctx,
@@ -1799,10 +1863,9 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             };
             let (written, done) =
                 writer.write(&mut model, &mut watcher, &mut sampler, &logits, &reply)?;
-            written.settle((&ctx, &engine), &mut model, ids.im_end)?;
-            reply_ids = written.ids;
             steps = done.tokens();
             fast_report = Some(done);
+            fast_written = Some(written);
         }
         while !fast && reply_ids.len() < limit {
             let next = sampler.sample(&logits);
@@ -1821,7 +1884,11 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         }
         let decode = decode_start.elapsed();
         let reply = reply.finish()?;
-        crate::stream_text("\n", args.json);
+        crate::stream_text("\n", args.json)?;
+        if let Some(written) = fast_written {
+            written.settle((&ctx, &engine), &mut model, ids.im_end)?;
+            reply_ids = written.ids;
+        }
         if fast {
             // The end of the turn and the next message run every expert.
             model.stop_resident_routing();
@@ -1867,7 +1934,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             if let Some(fast) = &fast_report {
                 line["fast"] = serde_json::to_value(fast)?;
             }
-            println!("{line}");
+            crate::print_json_line(&line)?;
         }
     }
     model.set_trace(None);
@@ -2414,5 +2481,40 @@ mod tests {
             user_turn("hi"),
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
+    }
+
+    #[test]
+    fn detect_reports_missing_and_truncated_gguf_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-qwen4-detect-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        for missing in [
+            PathBuf::from("none.ft.gguf"),
+            PathBuf::from("qwen4/typo.ft.gguf"),
+        ] {
+            let err = detect(&missing).err().expect("missing file must error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&missing.display().to_string()),
+                "missing path not named: {msg}"
+            );
+            assert!(msg.contains("does not exist"), "{msg}");
+        }
+
+        let truncated = dir.join("cut.ft.gguf");
+        std::fs::write(&truncated, b"GGUF\x03\x00\x00\x00").expect("write truncated");
+        let err = detect(&truncated).err().expect("truncated pack must error");
+        let msg = err.to_string();
+        assert!(msg.contains("cut.ft.gguf"), "damaged path not named: {msg}");
+        assert!(
+            !msg.contains("qwen4_moe models only"),
+            "unexpected flag error: {msg}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("remove dir");
     }
 }

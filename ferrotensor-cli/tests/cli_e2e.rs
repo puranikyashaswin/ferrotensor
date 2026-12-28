@@ -268,6 +268,102 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     assert!(!out.exists(), "nothing is written");
 }
 
+#[test]
+fn export_adapter_refuses_a_non_empty_output_directory_with_2() {
+    let model = model_dir("export-non-empty");
+    let lora_path = model.path().join("lora_adapters.safetensors");
+    let rank = 2usize;
+    let a_bytes: Vec<u8> = vec![0.0f32; common::HIDDEN * rank]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b_bytes: Vec<u8> = vec![0.0f32; rank * common::HIDDEN]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut views = std::collections::HashMap::new();
+    for l in 0..common::LAYERS {
+        views.insert(
+            format!("model.layers.{l}.self_attn.q_proj.lora_A.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![common::HIDDEN, rank],
+                &a_bytes,
+            )
+            .expect("lora_A"),
+        );
+        views.insert(
+            format!("model.layers.{l}.self_attn.q_proj.lora_B.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![rank, common::HIDDEN],
+                &b_bytes,
+            )
+            .expect("lora_B"),
+        );
+    }
+    let metadata = std::collections::HashMap::from([
+        ("format".to_string(), "ferrotensor-lora".to_string()),
+        ("rank".to_string(), rank.to_string()),
+        ("alpha".to_string(), "8".to_string()),
+        ("target_modules".to_string(), "q_proj".to_string()),
+    ]);
+    safetensors::tensor::serialize_to_file(views, &Some(metadata), &lora_path)
+        .expect("write adapter");
+
+    let out = model.path().join("peft");
+    let first = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&out),
+    ]);
+    assert_success(&first);
+    let sentinel = out.join("adapter_config.json");
+    let original = std::fs::read(&sentinel).expect("read first export");
+
+    let second = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&out),
+    ]);
+    let stderr = text(&second.stderr);
+    assert_eq!(second.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("not empty"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("lora_adapters.safetensors"),
+        "refusal should point to the output directory: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read after refusal"),
+        original,
+        "existing files must stay untouched"
+    );
+
+    let file_out = model.path().join("existing-file");
+    std::fs::write(&file_out, b"keep").expect("write existing file");
+    let third = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&file_out),
+    ]);
+    let third_err = text(&third.stderr);
+    assert_eq!(third.status.code(), Some(2), "stderr: {third_err}");
+    assert!(third_err.contains("not a directory"), "stderr: {third_err}");
+    assert_eq!(std::fs::read(&file_out).expect("read file"), b"keep");
+}
+
 /// A config feature the forward pass lacks is refused before the GPU is
 /// touched, with exit code 2 and the field named, for every model command.
 #[test]
@@ -1285,7 +1381,7 @@ fn finetune_on_a_model_id_announces_it_once_and_prints_the_next_commands() {
     assert_eq!(stderr.matches("model: org/name (").count(), 1, "{stderr}");
     let adapter = out.path().join("lora_adapters.safetensors");
     let next = format!(
-        "next:\n  ferrotensor chat --model org/name --lora {adapter}\n  \
+        "next:\n  ferrotensor generate --model org/name --lora {adapter} --raw --prompt \"Hello\"\n  \
          ferrotensor merge --model org/name --lora {adapter} --out {out}-merged\n",
         adapter = adapter.display(),
         out = out.path().display()
@@ -3911,4 +4007,1062 @@ fn generate_names_fallback_template_when_tokenizer_has_none() {
         stderr.contains("ChatML"),
         "expected stderr note naming ChatML fallback, got: {stderr}"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_uses_adapter_packed_inside_ferropack() {
+    let model = model_dir("serve-pack-lora");
+    let config_path = model.path().join("config.json");
+    let mut config = read_json(&config_path);
+    config["max_position_embeddings"] = 64.into();
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+
+    // Byte-level BPE tokenizer (64 tokens) covering ASCII letters, space, newline, and ChatML markers.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("<|im_start|>".to_string(), 0.into());
+    vocab.insert("<|im_end|>".to_string(), 1.into());
+    vocab.insert("Ċ".to_string(), 2.into());
+    vocab.insert("Ġ".to_string(), 3.into());
+    for (i, ch) in ('a'..='z').enumerate() {
+        vocab.insert(ch.to_string(), ((i + 4) as u64).into());
+    }
+    for (i, ch) in ('A'..='Z').enumerate() {
+        vocab.insert(ch.to_string(), ((i + 30) as u64).into());
+    }
+    for i in 56..common::VOCAB {
+        vocab.insert(
+            format!("{}", (b'0' + (i - 56) as u8) as char),
+            (i as u64).into(),
+        );
+    }
+    let byte_level = serde_json::json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
+    });
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": byte_level,
+        "post_processor": null,
+        "decoder": byte_level,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": "0",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+            "vocab": vocab, "merges": []
+        }
+    });
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
+        .expect("write tokenizer");
+
+    // Train 1 step to get exact adapter tensor names/metadata, then amplify lora_B so
+    // the adapter deterministically changes greedy output from the base model.
+    let train_out = common::TempDir::new("serve-pack-lora-train");
+    let data = train_out.path().join("tokens.bin");
+    common::write_token_bin(&data, 256);
+    assert_success(&train(
+        model.path(),
+        &data,
+        train_out.path(),
+        1,
+        &["--lora-alpha", "64"],
+    ));
+    let adapter_path = train_out.path().join("lora_adapters.safetensors");
+    let raw = std::fs::read(&adapter_path).expect("read adapter");
+    let parsed = safetensors::SafeTensors::deserialize(&raw).expect("parse adapter");
+    let (_, header) = safetensors::SafeTensors::read_metadata(&raw).expect("read metadata");
+    let meta = header.metadata().clone();
+    let mut updated: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, view) in parsed.tensors() {
+        let shape = view.shape().to_vec();
+        let n: usize = shape.iter().product();
+        let bytes: Vec<u8> = if name.contains("lora_B") || name.contains("lora_b") {
+            (0..n)
+                .map(|i| if i % 3 == 0 { -1.25f32 } else { 0.75f32 })
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        } else {
+            (0..n)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.5f32)
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+        updated.push((name, shape, bytes));
+    }
+    let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = updated
+        .iter()
+        .map(|(n, sh, b)| {
+            (
+                n.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), b)
+                    .expect("view"),
+            )
+        })
+        .collect();
+    let serialized = safetensors::serialize(views, &meta).expect("serialize adapter");
+    std::fs::write(&adapter_path, serialized).expect("write amplified adapter");
+
+    let pack_path = train_out.path().join("packed.ft.gguf");
+    assert_success(&ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--lora",
+        s(&adapter_path),
+        "--out",
+        s(&pack_path),
+    ]));
+
+    let flags = ["--json", "--temperature", "0", "--f32-kv-cache"];
+    let base_chat = chat(model.path(), &flags, "w5w6\n");
+    assert_success(&base_chat);
+    let base_reply = json_body(text(&base_chat.stdout).lines().next().expect("line"))["reply"]
+        .as_str()
+        .expect("base reply")
+        .to_owned();
+
+    let packed_chat = chat(&pack_path, &flags, "w5w6\n");
+    assert_success(&packed_chat);
+    let chat_reply = json_body(text(&packed_chat.stdout).lines().next().expect("line"))["reply"]
+        .as_str()
+        .expect("packed chat reply")
+        .to_owned();
+    assert_ne!(
+        chat_reply, base_reply,
+        "packed adapter must change greedy output vs base model"
+    );
+
+    let server = Server::start(&pack_path, &[]);
+    let msgs = [("user", "w5w6")];
+    let (status, body) = http_post(
+        &server.addr,
+        "/v1/chat/completions",
+        &chat_body(&msgs, serde_json::json!({})),
+    );
+    assert_eq!(status, 200, "serve packed: {body}");
+    let serve_reply = json_body(&body)["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("serve reply")
+        .to_owned();
+    assert_eq!(
+        serve_reply, chat_reply,
+        "serve must apply the adapter inside the FerroPack file (got base={base_reply:?}, chat={chat_reply:?}, serve={serve_reply:?})"
+    );
+}
+
+/// Writes a 1-layer Llama checkpoint using Ferrotensor's real byte-level
+/// tokenizer (`byte_level_tokenizer_json`) plus ChatML `<|im_start|>` (259)
+/// and `<|im_end|>` (260). Orthogonal unit embeddings and `lm_head` rows with
+/// zero attention/MLP outputs make greedy decoding deterministically emit the
+/// exact real byte token IDs of `target_text` after `\n` (token 13), or cycle
+/// incomplete UTF-8 lead/continuation bytes when `loop_incomplete` is true.
+fn write_utf8_chain_model(dir: &Path, target_text: &str, loop_incomplete: bool) -> Vec<u32> {
+    const VOCAB: usize = 261;
+    const HIDDEN: usize = 64;
+    const FFN: usize = 128;
+    const IM_START: u32 = 259;
+    const IM_END: u32 = 260;
+    const NEWLINE_ID: u32 =
+        (b'\n' as u32) + ferrotensor_loader::tokenizer::BYTE_LEVEL_FIRST_BYTE_ID;
+
+    let mut tok = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+    let vocab = tok["model"]["vocab"]
+        .as_object_mut()
+        .expect("byte-level vocab");
+    vocab.insert("<|im_start|>".to_owned(), serde_json::json!(IM_START));
+    vocab.insert("<|im_end|>".to_owned(), serde_json::json!(IM_END));
+    let mut added = Vec::new();
+    for (id, content) in [(IM_START, "<|im_start|>"), (IM_END, "<|im_end|>")] {
+        added.push(serde_json::json!({
+            "id": id,
+            "content": content,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+    }
+    tok["added_tokens"] = serde_json::Value::Array(added);
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, tok.to_string()).expect("write byte-level chatml tokenizer");
+
+    let tokenizer = ferrotensor_loader::Tokenizer::from_file(&tok_path).expect("load tokenizer");
+    let target_ids = if loop_incomplete {
+        vec![
+            0xF0 + ferrotensor_loader::tokenizer::BYTE_LEVEL_FIRST_BYTE_ID,
+            0x9F + ferrotensor_loader::tokenizer::BYTE_LEVEL_FIRST_BYTE_ID,
+        ]
+    } else {
+        let ids = tokenizer
+            .encode_continuation(target_text)
+            .expect("encode target utf-8 text");
+        assert!(
+            ids.len() > target_text.chars().count(),
+            "expected multi-token UTF-8 ids for {target_text:?}, got {ids:?}"
+        );
+        ids
+    };
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "max_position_embeddings": 256,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "bos_token_id": 1,
+        "eos_token_id": IM_END,
+        "tie_word_embeddings": false,
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+
+    let mut embed = vec![0.0_f32; VOCAB * HIDDEN];
+    let mut lm_head = vec![0.0_f32; VOCAB * HIDDEN];
+    if loop_incomplete {
+        let transitions = [
+            (NEWLINE_ID, target_ids[0]),
+            (target_ids[0], target_ids[1]),
+            (target_ids[1], target_ids[0]),
+        ];
+        for (slot, (from, to)) in transitions.into_iter().enumerate() {
+            embed[(from as usize) * HIDDEN + slot] = 1.0;
+            lm_head[(to as usize) * HIDDEN + slot] = 10.0;
+        }
+    } else {
+        let mut chain = Vec::with_capacity(target_ids.len() + 2);
+        chain.push(NEWLINE_ID);
+        chain.extend_from_slice(&target_ids);
+        chain.push(IM_END);
+        assert!(chain.len() <= HIDDEN, "chain exceeds hidden basis");
+        for (slot, pair) in chain.windows(2).enumerate() {
+            let (from, to) = (pair[0] as usize, pair[1] as usize);
+            embed[from * HIDDEN + slot] = 1.0;
+            lm_head[to * HIDDEN + slot] = 10.0;
+        }
+    }
+
+    let kv = HIDDEN / 4 * 2;
+    let tensors: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+        ("model.embed_tokens.weight", vec![VOCAB, HIDDEN], embed),
+        ("lm_head.weight", vec![VOCAB, HIDDEN], lm_head),
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![HIDDEN, HIDDEN],
+            vec![0.0; HIDDEN * HIDDEN],
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight",
+            vec![kv, HIDDEN],
+            vec![0.0; kv * HIDDEN],
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight",
+            vec![kv, HIDDEN],
+            vec![0.0; kv * HIDDEN],
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![HIDDEN, HIDDEN],
+            vec![0.0; HIDDEN * HIDDEN],
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight",
+            vec![FFN, HIDDEN],
+            vec![0.0; FFN * HIDDEN],
+        ),
+        (
+            "model.layers.0.mlp.up_proj.weight",
+            vec![FFN, HIDDEN],
+            vec![0.0; FFN * HIDDEN],
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            vec![HIDDEN, FFN],
+            vec![0.0; HIDDEN * FFN],
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            vec![HIDDEN],
+            vec![1.0; HIDDEN],
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![HIDDEN],
+            vec![1.0; HIDDEN],
+        ),
+        ("model.norm.weight", vec![HIDDEN], vec![1.0; HIDDEN]),
+    ];
+    let bytes: Vec<(&str, Vec<usize>, Vec<u8>)> = tensors
+        .into_iter()
+        .map(|(n, sh, v)| (n, sh, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        .collect();
+    let views: std::collections::HashMap<&str, safetensors::tensor::TensorView<'_>> = bytes
+        .iter()
+        .map(|(n, sh, b)| {
+            (
+                *n,
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(dir.join("model.safetensors"), data).expect("write weights");
+    target_ids
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn split_utf8_characters_stream_whole_across_generate_chat_and_serve() {
+    for (tag, target) in [
+        ("utf8-accent", "aéb"),
+        ("utf8-emoji", "a😊b"),
+        ("utf8-cjk", "中文"),
+    ] {
+        let model = common::TempDir::new(tag);
+        let ids = write_utf8_chain_model(model.path(), target, false);
+
+        // 1. generate with KV cache (decode_ahead): plain stdout and --json
+        let gen_cached_json = greedy_generate(model.path(), "hi", "16", &["--f32-kv-cache"]);
+        assert_eq!(
+            gen_cached_json["text"], target,
+            "{tag} generate cached json"
+        );
+        assert_eq!(
+            gen_cached_json["new_tokens"],
+            ids.len(),
+            "{tag} generate cached new_tokens"
+        );
+        let gen_cached_plain = ferrotensor(&[
+            "generate",
+            "--model",
+            s(model.path()),
+            "--prompt",
+            "hi",
+            "--max-new-tokens",
+            "16",
+            "--temperature",
+            "0",
+            "--f32-kv-cache",
+        ]);
+        assert_success(&gen_cached_plain);
+        assert_eq!(
+            text(&gen_cached_plain.stdout),
+            format!("{target}\n"),
+            "{tag} generate cached plain"
+        );
+
+        // 2. generate without KV cache (plain loop): plain stdout and --json
+        let gen_nocache_json = greedy_generate(model.path(), "hi", "16", &["--no-kv-cache"]);
+        assert_eq!(
+            gen_nocache_json["text"], target,
+            "{tag} generate no-kv-cache json"
+        );
+        let gen_nocache_plain = ferrotensor(&[
+            "generate",
+            "--model",
+            s(model.path()),
+            "--prompt",
+            "hi",
+            "--max-new-tokens",
+            "16",
+            "--temperature",
+            "0",
+            "--no-kv-cache",
+        ]);
+        assert_success(&gen_nocache_plain);
+        assert_eq!(
+            text(&gen_nocache_plain.stdout),
+            format!("{target}\n"),
+            "{tag} generate no-kv-cache plain"
+        );
+
+        // 3. generate --speculate ngram (decode_speculative) with prompt carrying target bytes
+        let spec_prompt = format!("Repeat: {target}");
+        let gen_spec = greedy_generate(
+            model.path(),
+            &spec_prompt,
+            "16",
+            &["--f32-kv-cache", "--speculate", "ngram"],
+        );
+        assert_eq!(gen_spec["text"], target, "{tag} generate speculate");
+        assert!(
+            gen_spec["draft_tokens_accepted"].as_u64().unwrap_or(0) > 0,
+            "{tag} expected accepted draft tokens: {gen_spec}"
+        );
+
+        // 4. chat: plain stdout and --json across two turns
+        let chat_json_out = ferrotensor_with_input(
+            &[
+                "chat",
+                "--model",
+                s(model.path()),
+                "--max-new-tokens",
+                "16",
+                "--temperature",
+                "0",
+                "--f32-kv-cache",
+                "--json",
+            ],
+            "hi\nagain\n",
+        );
+        let replies = chat_replies(&chat_json_out);
+        assert_eq!(replies.len(), 2, "{tag} chat json turns");
+        for (i, r) in replies.iter().enumerate() {
+            assert_eq!(r["reply"], target, "{tag} chat json turn {i}");
+        }
+        let chat_plain_out = ferrotensor_with_input(
+            &[
+                "chat",
+                "--model",
+                s(model.path()),
+                "--max-new-tokens",
+                "16",
+                "--temperature",
+                "0",
+                "--f32-kv-cache",
+                "--plain",
+            ],
+            "hi\n",
+        );
+        assert_success(&chat_plain_out);
+        assert_eq!(
+            text(&chat_plain_out.stdout),
+            format!("{target}\n"),
+            "{tag} chat plain"
+        );
+
+        // 5. serve: without stream and with stream
+        let server = Server::start(model.path(), &[]);
+        let msgs = [("user", "hi")];
+        let (st_plain, body_plain) = http_post(
+            &server.addr,
+            "/v1/chat/completions",
+            &chat_body(&msgs, serde_json::json!({"max_tokens": 16})),
+        );
+        assert_eq!(st_plain, 200, "{tag} serve plain: {body_plain}");
+        let resp_plain = json_body(&body_plain);
+        assert_eq!(
+            resp_plain["choices"][0]["message"]["content"], target,
+            "{tag} serve non-stream content"
+        );
+        assert_eq!(resp_plain["choices"][0]["finish_reason"], "stop");
+
+        let (st_stream, body_stream) = http_post(
+            &server.addr,
+            "/v1/chat/completions",
+            &chat_body(&msgs, serde_json::json!({"max_tokens": 16, "stream": true})),
+        );
+        assert_eq!(st_stream, 200, "{tag} serve stream: {body_stream}");
+        for ev in stream_events(&body_stream) {
+            if let Some(piece) = ev["choices"][0]["delta"]["content"].as_str() {
+                assert!(
+                    !piece.contains('\u{FFFD}'),
+                    "{tag} leaked replacement char in SSE chunk: {piece:?}"
+                );
+            }
+        }
+        let (streamed, reason) = stream_text_and_reason(&body_stream);
+        assert_eq!(streamed, target, "{tag} serve stream content");
+        assert_eq!(reason, "stop");
+
+        // 6. Reply ending mid-character (only for the 4-byte emoji case):
+        // 'a' + first 2 bytes of '😊' -> single U+FFFD at the very end, once.
+        if target == "a😊b" {
+            let cut_gen = greedy_generate(model.path(), "hi", "3", &["--f32-kv-cache"]);
+            assert_eq!(cut_gen["text"], "a\u{FFFD}", "generate cut mid-emoji");
+            let cut_nocache = greedy_generate(model.path(), "hi", "3", &["--no-kv-cache"]);
+            assert_eq!(
+                cut_nocache["text"], "a\u{FFFD}",
+                "generate no-kv-cache cut mid-emoji"
+            );
+            let (st_cut, body_cut) = http_post(
+                &server.addr,
+                "/v1/chat/completions",
+                &chat_body(&msgs, serde_json::json!({"max_tokens": 3})),
+            );
+            assert_eq!(st_cut, 200, "{body_cut}");
+            assert_eq!(
+                json_body(&body_cut)["choices"][0]["message"]["content"],
+                "a\u{FFFD}"
+            );
+            let (st_cut_s, body_cut_s) = http_post(
+                &server.addr,
+                "/v1/chat/completions",
+                &chat_body(&msgs, serde_json::json!({"max_tokens": 3, "stream": true})),
+            );
+            assert_eq!(st_cut_s, 200, "{body_cut_s}");
+            let (cut_streamed, cut_reason) = stream_text_and_reason(&body_cut_s);
+            assert_eq!(cut_streamed, "a\u{FFFD}");
+            assert_eq!(cut_reason, "length");
+        }
+    }
+
+    // 7. Stop word right after an emoji in serve (streamed and non-streamed).
+    let stop_model = common::TempDir::new("utf8-stop-after-emoji");
+    let _ = write_utf8_chain_model(stop_model.path(), "a😊END!", false);
+    let stop_server = Server::start(stop_model.path(), &[]);
+    let msgs = [("user", "hi")];
+    for stream in [false, true] {
+        let (st, body) = http_post(
+            &stop_server.addr,
+            "/v1/chat/completions",
+            &chat_body(
+                &msgs,
+                serde_json::json!({
+                    "max_tokens": 16,
+                    "stop": ["END"],
+                    "stream": stream,
+                    "stream_options": {"include_usage": true}
+                }),
+            ),
+        );
+        assert_eq!(st, 200, "stop stream={stream}: {body}");
+        if stream {
+            let (out, reason) = stream_text_and_reason(&body);
+            assert_eq!(out, "a😊", "stop stream=true content");
+            assert_eq!(reason, "stop");
+        } else {
+            let resp = json_body(&body);
+            assert_eq!(resp["choices"][0]["message"]["content"], "a😊");
+            assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+            assert_eq!(resp["usage"]["completion_tokens"], 8, "stopped before '!'");
+        }
+    }
+
+    // 8. Reply consisting solely of incomplete UTF-8 bytes still hits timeout / length
+    // in both buffered and streamed modes and ends with a single replacement character once.
+    let loop_model = common::TempDir::new("utf8-incomplete-loop");
+    let _ = write_utf8_chain_model(loop_model.path(), "", true);
+    let loop_server = Server::start(loop_model.path(), &["--request-timeout", "1"]);
+    for stream in [false, true] {
+        let (st, body) = http_post(
+            &loop_server.addr,
+            "/v1/chat/completions",
+            &chat_body(
+                &msgs,
+                serde_json::json!({"max_tokens": 128, "stream": stream}),
+            ),
+        );
+        assert_eq!(st, 200, "incomplete loop stream={stream}: {body}");
+        if stream {
+            let (out, reason) = stream_text_and_reason(&body);
+            assert_eq!(out, "\u{FFFD}");
+            assert_eq!(reason, "length");
+        } else {
+            let resp = json_body(&body);
+            assert_eq!(resp["choices"][0]["message"]["content"], "\u{FFFD}");
+            assert_eq!(resp["choices"][0]["finish_reason"], "length");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ferrotensor_to_full_disk(args: &[&str], stdin_text: Option<&str>) -> Output {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    cmd.args(args)
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped());
+    if stdin_text.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("run the ferrotensor binary");
+    if let Some(input) = stdin_text {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+    }
+    child
+        .wait_with_output()
+        .expect("wait for the ferrotensor binary")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_output_to_full_disk_exits_with_1_without_panicking() {
+    let model = model_dir("plan-full-disk");
+    let out = ferrotensor_to_full_disk(
+        &[
+            "plan",
+            "--model",
+            s(model.path()),
+            "--memory-mib",
+            "4096",
+            "--json",
+        ],
+        None,
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert!(stderr.contains("error:"), "stderr: {stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a GPU"]
+fn generate_and_chat_to_full_disk_exit_with_1_without_panicking() {
+    let model = chatml_model_dir("generate-full-disk");
+    let dir = s(model.path());
+    for (args, input) in [
+        (
+            &[
+                "generate",
+                "--model",
+                dir,
+                "--raw",
+                "--prompt",
+                "w5",
+                "--max-new-tokens",
+                "2",
+            ][..],
+            None,
+        ),
+        (
+            &[
+                "generate",
+                "--model",
+                dir,
+                "--raw",
+                "--prompt",
+                "w5",
+                "--max-new-tokens",
+                "2",
+                "--json",
+            ][..],
+            None,
+        ),
+        (
+            &["chat", "--model", dir, "--plain", "--max-new-tokens", "2"][..],
+            Some("w5\n"),
+        ),
+        (
+            &["chat", "--model", dir, "--json", "--max-new-tokens", "2"][..],
+            Some("w5\n"),
+        ),
+    ] {
+        let out = ferrotensor_to_full_disk(args, input);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: stderr: {stderr}");
+        assert!(stderr.contains("error:"), "{args:?}: stderr: {stderr}");
+    }
+}
+
+/// A 1-layer LFM2 model with a single convolution block and a ChatML tokenizer,
+/// which cannot use a KV cache (`supports_kv_cache() == false`).
+fn lfm2_conv_chatml_model_dir(tag: &str) -> common::TempDir {
+    use std::collections::HashMap;
+    let dir = common::TempDir::new(tag);
+    let config = serde_json::json!({
+        "model_type": "lfm2",
+        "layer_types": ["conv"],
+        "hidden_size": common::HIDDEN,
+        "intermediate_size": common::FFN,
+        "num_attention_heads": common::HEADS,
+        "num_key_value_heads": common::KV_HEADS,
+        "num_hidden_layers": 1,
+        "vocab_size": common::VOCAB,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("write config");
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut seed = 101u64;
+    let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
+        let n = shape.iter().product();
+        seed += 1;
+        let values = if scale == 0.0 {
+            vec![1.0; n]
+        } else {
+            common::pseudo_random(n, seed, scale)
+        };
+        tensors.push((name.to_string(), shape, values));
+    };
+    add(
+        "model.embed_tokens.weight",
+        vec![common::VOCAB, common::HIDDEN],
+        0.5,
+    );
+    add(
+        "model.layers.0.operator_norm.weight",
+        vec![common::HIDDEN],
+        0.0,
+    );
+    add(
+        "model.layers.0.conv.in_proj.weight",
+        vec![common::HIDDEN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.conv.conv.weight",
+        vec![common::HIDDEN, 3],
+        0.2,
+    );
+    add(
+        "model.layers.0.conv.out_proj.weight",
+        vec![common::HIDDEN, common::HIDDEN],
+        0.2,
+    );
+    add("model.layers.0.ffn_norm.weight", vec![common::HIDDEN], 0.0);
+    add(
+        "model.layers.0.feed_forward.w1.weight",
+        vec![common::FFN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.feed_forward.w3.weight",
+        vec![common::FFN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.feed_forward.w2.weight",
+        vec![common::HIDDEN, common::FFN],
+        0.2,
+    );
+    add("model.norm.weight", vec![common::HIDDEN], 0.0);
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+        .iter()
+        .map(|(n, s, b)| {
+            (
+                n.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(dir.path().join("model.safetensors"), data).expect("write weights");
+    common::write_tiny_chatml_tokenizer(dir.path());
+    dir
+}
+
+#[test]
+fn qwen4_commands_refuse_ignored_flags_with_2() {
+    let model = qwen4_model("qwen4-refused-flags");
+    let pack = model.path().join("qwen4.ft.gguf");
+    assert_success(&ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&pack),
+    ]));
+    let pack_str = s(&pack);
+
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--no-kv-cache"],
+            "--no-kv-cache",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "8192"],
+            "--max-context",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "4096"],
+            "--max-context",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "0"],
+            "--max-context is not supported",
+        ),
+    ];
+
+    for (base, extra, flag_name) in cases {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: stderr={stderr}");
+        assert!(
+            stderr.contains(flag_name),
+            "{args:?}: expected {flag_name:?} in stderr={stderr}"
+        );
+    }
+
+    let spec = ferrotensor(&[
+        "generate",
+        "--model",
+        pack_str,
+        "--raw",
+        "--prompt",
+        "Hi",
+        "--speculate",
+        "ngram",
+    ]);
+    let spec_err = text(&spec.stderr);
+    assert!(
+        spec_err.contains("--speculate ngram"),
+        "expected unused --speculate ngram notice on stderr, got: {spec_err}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn chat_on_lfm2_conv_model_explains_unused_speculate_on_stderr() {
+    let model = lfm2_conv_chatml_model_dir("chat-lfm2-speculate");
+    let run = ferrotensor_with_input(
+        &[
+            "chat",
+            "--model",
+            s(model.path()),
+            "--plain",
+            "--temperature",
+            "0",
+            "--speculate",
+            "ngram",
+            "--max-new-tokens",
+            "2",
+            "--json",
+        ],
+        "w5\n/exit\n",
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("--speculate needs the KV cache; decoding without it"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn train_lite_keeps_explicit_user_settings() {
+    let model = model_dir("train-lite-explicit");
+    let work = common::TempDir::new("train-lite-out");
+    let data = work.path().join("tokens.bin");
+    common::write_token_bin(&data, 300);
+
+    let out1 = work.path().join("rank8");
+    let run1 = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--out",
+        s(&out1),
+        "--max-steps",
+        "1",
+        "--grad-accum",
+        "1",
+        "--lite",
+        "--lora-rank",
+        "8",
+    ]);
+    assert_success(&run1);
+    let bytes1 = std::fs::read(out1.join("lora_adapters.safetensors")).expect("read adapter 1");
+    let (_, meta1) = safetensors::SafeTensors::read_metadata(&bytes1).expect("read metadata 1");
+    let map1 = meta1.metadata().as_ref().expect("metadata map 1");
+    assert_eq!(map1.get("rank").map(String::as_str), Some("8"), "{map1:?}");
+    assert_eq!(
+        map1.get("alpha").map(String::as_str),
+        Some("16"),
+        "{map1:?}"
+    );
+
+    let out2 = work.path().join("alpha32");
+    let run2 = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--out",
+        s(&out2),
+        "--max-steps",
+        "1",
+        "--grad-accum",
+        "1",
+        "--lite",
+        "--lora-alpha",
+        "32",
+    ]);
+    assert_success(&run2);
+    let bytes2 = std::fs::read(out2.join("lora_adapters.safetensors")).expect("read adapter 2");
+    let (_, meta2) = safetensors::SafeTensors::read_metadata(&bytes2).expect("read metadata 2");
+    let map2 = meta2.metadata().as_ref().expect("metadata map 2");
+    assert_eq!(map2.get("rank").map(String::as_str), Some("4"), "{map2:?}");
+    assert_eq!(
+        map2.get("alpha").map(String::as_str),
+        Some("32"),
+        "{map2:?}"
+    );
+}
+
+#[test]
+fn qwen4_flags_report_missing_or_truncated_pack_before_family_check() {
+    let dir = common::TempDir::new("qwen4-missing-pack");
+    let missing = dir.path().join("none.ft.gguf");
+    let truncated = dir.path().join("cut.ft.gguf");
+    std::fs::write(&truncated, b"GGUF\x03\x00\x00\x00").expect("write truncated");
+
+    for (args, expected_name) in [
+        (
+            vec!["chat", "--model", s(&missing), "--fast"],
+            "none.ft.gguf",
+        ),
+        (
+            vec!["chat", "--model", s(&truncated), "--fast"],
+            "cut.ft.gguf",
+        ),
+        (
+            vec![
+                "generate",
+                "--model",
+                s(&missing),
+                "--read-ahead",
+                "layer",
+                "--raw",
+                "--prompt",
+                "hi",
+            ],
+            "none.ft.gguf",
+        ),
+        (
+            vec![
+                "serve",
+                "--model",
+                s(&missing),
+                "--read-ahead",
+                "layer",
+                "--port",
+                "0",
+            ],
+            "none.ft.gguf",
+        ),
+    ] {
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(expected_name),
+            "{args:?} must name {expected_name}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("qwen4_moe models only"),
+            "{args:?} must not blame model family: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn pre_quantized_checkpoint_is_refused_early_with_f16_bf16_message() {
+    let dir = common::TempDir::new("pre-quant-mlx");
+    let config = serde_json::json!({
+        "model_type": "llama",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 1,
+        "vocab_size": 64,
+        "quantization": {"group_size": 64, "bits": 4}
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("config");
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(dir.path()),
+        "--raw",
+        "--prompt",
+        "hi",
+    ]);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("already quantized"), "stderr: {stderr}");
+    assert!(stderr.contains("F16 or BF16"), "stderr: {stderr}");
 }

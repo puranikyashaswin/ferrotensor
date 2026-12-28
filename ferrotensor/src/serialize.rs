@@ -32,7 +32,9 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 
@@ -81,11 +83,46 @@ impl From<safetensors::SafeTensorError> for SerializeError {
     }
 }
 
+fn create_exclusive_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut raw = path.as_os_str().to_owned();
+        raw.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(raw);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Save named tensors to a safetensors file (as `F32`).
 pub fn save_tensors<P: AsRef<Path>>(
     tensors: &HashMap<String, Tensor>,
     path: P,
 ) -> Result<(), SerializeError> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot save tensors to an empty path",
+        )
+        .into());
+    }
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("{} is a directory", path.display()),
+        )
+        .into());
+    }
     let values: BTreeMap<&str, (Vec<usize>, Vec<f32>)> = tensors
         .iter()
         .map(|(name, t)| (name.as_str(), (t.shape.clone(), t.to_vec())))
@@ -114,7 +151,18 @@ pub fn save_tensors<P: AsRef<Path>>(
         .iter()
         .map(|(name, (shape, data))| Ok((*name, TensorView::new(Dtype::F32, shape.clone(), data)?)))
         .collect::<Result<Vec<_>, SerializeError>>()?;
-    safetensors::serialize_to_file(views, &None, path.as_ref())?;
+    let bytes = safetensors::serialize(views, &None)?;
+    let (tmp, mut file) = create_exclusive_temp(path)?;
+    let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -377,5 +425,44 @@ mod tests {
         assert!(f16_to_f32(0x7e00).is_nan());
         let bf = to_f32("x", Dtype::BF16, &0x3fc0u16.to_le_bytes()).unwrap();
         assert_eq!(bf, vec![1.5]);
+    }
+
+    #[test]
+    fn save_tensors_replaces_atomically_without_clobbering_hard_link() {
+        let d = Device::cpu();
+        let path = temp("atomic_target");
+        let link = temp("atomic_link");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&link);
+
+        let first = HashMap::from([("v".to_string(), Tensor::from_data(&[1.0, 2.0], &[2], &d))]);
+        save_tensors(&first, &path).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+
+        let second = HashMap::from([("v".to_string(), Tensor::from_data(&[9.0, 8.0], &[2], &d))]);
+        save_tensors(&second, &path).unwrap();
+
+        let kept = load_tensors(&link, &d).unwrap();
+        let updated = load_tensors(&path, &d).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&link);
+
+        assert_eq!(kept["v"].to_vec(), vec![1.0, 2.0]);
+        assert_eq!(updated["v"].to_vec(), vec![9.0, 8.0]);
+    }
+
+    #[test]
+    fn save_tensors_rejects_empty_and_directory_paths_without_temp_files() {
+        let d = Device::cpu();
+        let tensors = HashMap::from([("v".to_string(), Tensor::from_data(&[1.0], &[1], &d))]);
+        assert!(save_tensors(&tensors, "").is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_save_dir_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(save_tensors(&tensors, &dir).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,9 +3,9 @@
 //! Loads Hugging Face safetensors checkpoints of three families into the same
 //! decoder structure, with optional LoRA adapters:
 //!
-//! * **Llama-style** (any `model_type` but `lfm2`, e.g. SmolLM2, TinyLlama,
-//!   Qwen2.5, Qwen3): every block is RoPE grouped-query attention plus a
-//!   SwiGLU MLP; weights named `self_attn.{q,k,v,o}_proj`,
+//! * **Llama-style** (`model_type` `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`,
+//!   such as SmolLM2, TinyLlama, Qwen2.5, Qwen3): every block is RoPE grouped-query
+//!   attention plus a SwiGLU MLP; weights named `self_attn.{q,k,v,o}_proj`,
 //!   `mlp.{gate,up,down}_proj`, `input_layernorm`, `post_attention_layernorm`
 //!   and `model.norm`. A projection with a `<name>.bias` tensor (Qwen2) gets
 //!   that bias. When a checkpoint has `self_attn.q_norm` / `self_attn.k_norm`
@@ -149,13 +149,30 @@ impl Default for LoRaConfig {
     }
 }
 
-/// Error returned when a checkpoint cannot be turned into a model.
+/// Error returned when a checkpoint cannot be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildError(pub String);
+#[non_exhaustive]
+pub enum BuildError {
+    /// `config.json` names a `model_type` not in
+    /// [`crate::family::SUPPORTED_MODEL_TYPES`].
+    UnsupportedModelType {
+        /// The rejected `model_type` string from `config.json`.
+        model_type: String,
+    },
+    /// Any other missing weight, shape mismatch or unsupported config option.
+    Other(String),
+}
 
 impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::UnsupportedModelType { model_type } => write!(
+                f,
+                "unsupported model_type {model_type:?}; supported model_type values: {}",
+                crate::family::SUPPORTED_MODEL_TYPES.join(", ")
+            ),
+            Self::Other(message) => f.write_str(message),
+        }
     }
 }
 
@@ -292,10 +309,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
             UnifiedTensor::new(&self.ctx, data, shape)
         } else if self.q8_for(shape) {
             UnifiedTensor::from_f32_as_q8(&self.ctx, data, shape)
-                .map_err(|e| BuildError(format!("{name}: {e}")))?
+                .map_err(|e| BuildError::Other(format!("{name}: {e}")))?
         } else if let Some(q4) = self.q4_for(name, shape) {
             UnifiedTensor::from_f32_as_q4(&self.ctx, data, shape, q4.group)
-                .map_err(|e| BuildError(format!("{name}: {e}")))?
+                .map_err(|e| BuildError::Other(format!("{name}: {e}")))?
         } else if self.f16_weights {
             UnifiedTensor::from_f32_as_f16(&self.ctx, data, shape)
         } else {
@@ -323,13 +340,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
         if !self.trainable_base {
             if self.q8_for(&logical) {
                 return UnifiedTensor::from_f32_transposed_as_q8(&self.ctx, data, rows, cols)
-                    .map_err(|e| BuildError(format!("{name}: {e}")));
+                    .map_err(|e| BuildError::Other(format!("{name}: {e}")));
             }
             if let Some(q4) = self.q4_for(name, &logical) {
                 return UnifiedTensor::from_f32_transposed_as_q4(
                     &self.ctx, data, rows, cols, q4.group,
                 )
-                .map_err(|e| BuildError(format!("{name}: {e}")));
+                .map_err(|e| BuildError::Other(format!("{name}: {e}")));
             }
         }
         Ok(UnifiedTensor::from_f32_transposed(
@@ -402,20 +419,41 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self.weights
             .get_tensor_info(name)
             .map(|meta| meta.is_some())
-            .map_err(|e| BuildError(format!("cannot read {name} from the checkpoint: {e}")))
+            .map_err(|e| BuildError::Other(format!("cannot read {name} from the checkpoint: {e}")))
     }
 
     fn read(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         self.weights
             .read_f32_tensor(name)
-            .map_err(|e| BuildError(format!("failed to load weight {name}: {e}")))
+            .map_err(|e| BuildError::Other(format!("failed to load weight {name}: {e}")))
     }
 
     /// Fails if `name` is stored pre-quantized (a `<name>.scales` tensor).
     fn reject_pre_quantized(&self, name: &str) -> Result<()> {
         if self.has(&format!("{name}.scales"))? {
-            return Err(BuildError(format!(
-                "{name} is pre-quantized ({name}.scales found); pre-quantized checkpoints are not supported. Load the f16/f32 checkpoint and use 4-bit base weights (with_q4_weights / --q4-weights) instead"
+            return Err(BuildError::Other(format!(
+                "this model is already quantized ({name}.scales found); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rejects checkpoints that declare quantization metadata or carry
+    /// pre-quantized weight tensors before looking up layer projections.
+    fn check_not_pre_quantized(&self) -> Result<()> {
+        if let Some(desc) = self.config.pre_quantized_description() {
+            return Err(BuildError::Other(format!(
+                "this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
+            )));
+        }
+        if let Some(tensor) = self.weights.tensor_names().find(|name| {
+            name.ends_with(".scales")
+                || name.ends_with(".qweight")
+                || name.ends_with(".absmax")
+                || name.contains(".quant_state.bitsandbytes")
+        }) {
+            return Err(BuildError::Other(format!(
+                "this model is already quantized ({tensor} found); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
             )));
         }
         Ok(())
@@ -503,10 +541,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
         {
             return Ok(None);
         }
-        let Some(meta) = self
-            .weights
-            .get_tensor_info(name)
-            .map_err(|e| BuildError(format!("cannot read {name} from the checkpoint: {e}")))?
+        let Some(meta) = self.weights.get_tensor_info(name).map_err(|e| {
+            BuildError::Other(format!("cannot read {name} from the checkpoint: {e}"))
+        })?
         else {
             return Ok(None);
         };
@@ -520,11 +557,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .read_packed_linear(name, |bytes, shape| {
                 uploaded = Some(UnifiedTensor::from_f16_bytes(&self.ctx, bytes, shape));
             })
-            .map_err(|e| BuildError(format!("failed to load weight {name}: {e}")))?;
+            .map_err(|e| BuildError::Other(format!("failed to load weight {name}: {e}")))?;
         match uploaded.filter(|_| found) {
             Some(result) => result
                 .map(Some)
-                .map_err(|e| BuildError(format!("{name}: {e}"))),
+                .map_err(|e| BuildError::Other(format!("{name}: {e}"))),
             None => Ok(None),
         }
     }
@@ -577,7 +614,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             let bias = self.load_raw_tensor(&bias_name)?;
             let out_dim = weight.data.shape[1];
             if bias.data.shape != [out_dim] {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "{bias_name} has shape {:?}, expected [{out_dim}]",
                     bias.data.shape
                 )));
@@ -603,7 +640,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let bias = self.load_raw_tensor(&format!("{prefix}.bias"))?;
         for (part, tensor) in [("weight", &weight), ("bias", &bias)] {
             if tensor.data.shape != [hidden] {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "{prefix}.{part} has shape {:?}, expected [{hidden}]",
                     tensor.data.shape
                 )));
@@ -627,7 +664,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         }
         let norm = self.build_rms_norm(prefix)?;
         if norm.weight.data.shape != [head_dim] {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{prefix}.weight has shape {:?}, expected [{head_dim}] (one weight per head dimension)",
                 norm.weight.data.shape
             )));
@@ -662,7 +699,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         }
         let (bias, shape) = self.read(&bias_name)?;
         if shape != [expected] {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{bias_name} has shape {shape:?}, expected [{expected}]"
             )));
         }
@@ -682,12 +719,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let weight_name = format!("{fused_prefix}.weight");
         let (data, shape) = self.read(&weight_name)?;
         let [rows, cols] = shape[..] else {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{weight_name} must be 2-D, got {shape:?}"
             )));
         };
         if rows == 0 || !rows.is_multiple_of(2) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{weight_name} has {rows} rows, expected a positive even count (2 * intermediate_size)"
             )));
         }
@@ -731,12 +768,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let (data, shape) = self.read(&weight_name)?;
         let total_out = q_out + 2 * kv_out;
         let [rows, cols] = shape[..] else {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{weight_name} must be 2-D, got {shape:?}"
             )));
         };
         if rows != total_out {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{weight_name} has {rows} rows, expected {total_out} (q={q_out} + k={kv_out} + v={kv_out})"
             )));
         }
@@ -783,7 +820,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         } else if self.has(&format!("{prefix}.gate_up_proj.weight"))? {
             self.build_fused_gate_up(prefix, [gate, up], seed)?
         } else {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "missing MLP projections: neither {prefix}.{gate}.weight nor {prefix}.gate_up_proj.weight found"
             )));
         };
@@ -810,17 +847,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .head_dim
             .unwrap_or(self.config.hidden_size / n_heads.max(1));
         if n_heads == 0 || num_kv_heads == 0 || !n_heads.is_multiple_of(num_kv_heads) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "num_attention_heads ({n_heads}) must be a positive multiple of num_key_value_heads ({num_kv_heads})"
             )));
         }
         if head_dim > 128 || !head_dim.is_multiple_of(2) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
             )));
         }
         if self.has(&format!("{prefix}.q_layernorm.weight"))? {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "LFM2 per-head q/k layernorm is not supported yet".into(),
             ));
         }
@@ -835,7 +872,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 RopeFreqs::new(&self.ctx, &scaling.inv_freq(head_dim, rope_theta), head_dim)
             })
             .transpose()
-            .map_err(|e| BuildError(e.to_string()))?;
+            .map_err(|e| BuildError::Other(e.to_string()))?;
 
         let [q_proj, k_proj, v_proj] = if self.has(&format!("{prefix}.{q_name}.weight"))? {
             [
@@ -852,7 +889,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 seed,
             )?
         } else {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "missing attention projections: neither {prefix}.{q_name}.weight nor {prefix}.qkv_proj.weight found"
             )));
         };
@@ -904,13 +941,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self.reject_pre_quantized(prefix)?;
         let (data, shape) = self.read(&format!("{prefix}.weight"))?;
         if shape != [rows, cols] {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{prefix}.weight has shape {shape:?}, expected [{rows}, {cols}] (GPT-2 stores a projection as [in, out])"
             )));
         }
         let (bias, bias_shape) = self.read(&format!("{prefix}.bias"))?;
         if bias_shape != [cols] {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{prefix}.bias has shape {bias_shape:?}, expected [{cols}]"
             )));
         }
@@ -933,13 +970,13 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let inner = self.config.intermediate_size;
         let n_heads = self.config.num_attention_heads;
         if n_heads == 0 || !hidden.is_multiple_of(n_heads) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "n_embd ({hidden}) must be a positive multiple of n_head ({n_heads})"
             )));
         }
         let head_dim = hidden / n_heads;
         if head_dim > 128 || !head_dim.is_multiple_of(2) {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
             )));
         }
@@ -1042,16 +1079,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let (data, shape) = self.read(&name)?;
         let hidden = self.config.hidden_size;
         let [positions, width] = shape[..] else {
-            return Err(BuildError(format!("{name} must be 2-D, got {shape:?}")));
+            return Err(BuildError::Other(format!(
+                "{name} must be 2-D, got {shape:?}"
+            )));
         };
         if width != hidden || positions == 0 {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "{name} has shape {shape:?}, expected [positions, {hidden}]"
             )));
         }
         if let Some(n) = self.config.max_position_embeddings {
             if n != positions {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "{name} has {positions} positions but the config says n_positions is {n}"
                 )));
             }
@@ -1067,7 +1106,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         } else if self.has("wte.weight")? {
             Ok("")
         } else {
-            Err(BuildError(
+            Err(BuildError::Other(
                 "no GPT-2 token embedding (transformer.wte.weight or wte.weight)".into(),
             ))
         }
@@ -1111,33 +1150,34 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// missing or unsupported.
     pub fn build(self) -> Result<Lfm2Model> {
         if self.q4.is_some() && self.trainable_base {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "4-bit base weights (with_q4_weights / --q4-weights) cannot train: \
                  use them with LoRA adapters only, or load the base weights without 4-bit storage"
                     .into(),
             ));
         }
         if self.q8 && self.trainable_base {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "8-bit base weights (with_q8_weights / --q8-weights) cannot train: \
                  use them with LoRA adapters only, or load the base weights without 8-bit storage"
                     .into(),
             ));
         }
         if self.q8 && self.q4.is_some() {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "8-bit and 4-bit base weights cannot be combined: choose one of \
                  with_q8_weights and with_q4_weights"
                     .into(),
             ));
         }
         if self.q8 && !self.engine.q8_available(&self.ctx) {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "8-bit base weights are not available on this device: its shader \
                  compiler refused the 8-bit kernel"
                     .into(),
             ));
         }
+        self.check_not_pre_quantized()?;
         let spec = family_spec(&self.config)?;
         let arch = spec.architecture;
         let n_layers = self.config.num_hidden_layers;
@@ -1175,7 +1215,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .iter()
                 .map(|name| format!("{ckpt_prefix}{name}.weight"))
                 .collect();
-            BuildError(format!("no final norm ({})", tried.join(" or ")))
+            BuildError::Other(format!("no final norm ({})", tried.join(" or ")))
         })?;
 
         let lm_head = if self.has("lm_head.weight")? {
@@ -1198,7 +1238,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 }
             };
             let [vocab, hidden] = shape[..] else {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "{embed_name}.weight must be 2-D, got {shape:?}"
                 )));
             };
@@ -1217,7 +1257,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .values()
                 .any(|t| t.data.dtype == DType::Q4)
             {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "the 4-bit selection (modules {:?}, skip {:?}) matches no linear weight",
                     q4.modules, q4.skip
                 )));
@@ -1229,7 +1269,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .values()
                 .any(|t| t.data.dtype == DType::Q8)
         {
-            return Err(BuildError(
+            return Err(BuildError::Other(
                 "the 8-bit setting matches no linear weight".into(),
             ));
         }
@@ -1273,6 +1313,7 @@ pub fn load_lfm2_model(
     let model_dir = Path::new(model_path);
     let config = ferrotensor_loader::ModelLoader::load_config(model_dir.join("config.json"))
         .map_err(|e| format!("Failed to load config: {}", e))?;
+    family_spec(&config).map_err(|e| e.to_string())?;
 
     let mut weights = WeightsContext::new();
     weights
@@ -1564,5 +1605,64 @@ mod tests {
         assert!(module_matches("layers.0", norm) && !module_matches("layers.1-9", norm));
         // Not a layer range: matched as a name part.
         assert!(module_matches("layers.", norm) && !module_matches("layers.x", norm));
+    }
+
+    /// Parses the model choices offered in `scripts/download_model.sh`'s `case`
+    /// statement and ensures none are unbuildable (`phi2`, `gemma`) and each
+    /// offered model's config passes loader validation and `family_spec`.
+    #[test]
+    fn download_model_script_offers_only_supported_model_configs() {
+        let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scripts")
+            .join("download_model.sh");
+        let script = std::fs::read_to_string(&script_path).expect("read download_model.sh");
+        assert!(
+            !script.contains("phi2") && !script.contains("gemma"),
+            "unbuildable phi2/gemma must not be offered in scripts/download_model.sh"
+        );
+        assert!(
+            script.contains("mkdir -p") && script.contains("DATA_DIR"),
+            "scripts/download_model.sh must create data directory when absent"
+        );
+        let offered: Vec<&str> = script
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                let name = trimmed.strip_suffix(')')?;
+                (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .then_some(name)
+            })
+            .collect();
+        assert!(
+            !offered.is_empty(),
+            "expected at least one model in scripts/download_model.sh"
+        );
+        for model in offered {
+            assert_eq!(
+                model, "tinyllama",
+                "unexpected model offered by scripts/download_model.sh: {model}"
+            );
+            let config_json = serde_json::json!({
+                "model_type": "llama",
+                "hidden_size": 2048,
+                "intermediate_size": 5632,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "num_hidden_layers": 22,
+                "vocab_size": 32000,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "max_position_embeddings": 2048,
+                "tie_word_embeddings": false
+            });
+            let cfg = ferrotensor_loader::ModelLoader::config_from_bytes(
+                std::path::Path::new("config.json"),
+                config_json.to_string().as_bytes(),
+            )
+            .expect("config must load");
+            crate::family::family_spec(&cfg).expect("family_spec must accept offered model");
+        }
     }
 }

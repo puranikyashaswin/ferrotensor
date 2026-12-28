@@ -13,7 +13,7 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
@@ -41,6 +41,15 @@ pub enum LoaderError {
     /// Failure parsing a safetensors file.
     #[error("Safetensors Error: {0}")]
     Safetensors(#[from] safetensors::SafeTensorError),
+    /// A safetensors file (single or sharded) is damaged or truncated.
+    #[error("damaged or truncated safetensors file {}: {source}; download it again", path.display())]
+    CorruptSafetensors {
+        /// Path of the damaged file.
+        path: PathBuf,
+        /// Underlying safetensors parse error.
+        #[source]
+        source: safetensors::SafeTensorError,
+    },
     /// Failure parsing a JSON file.
     #[error("JSON Error: {0}")]
     Json(#[from] serde_json::Error),
@@ -81,7 +90,8 @@ pub struct QuantizationConfig {
     /// Bits per quantized weight.
     pub bits: usize,
     /// Quantization scheme name, e.g. `"affine"`.
-    pub mode: String,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Model hyperparameters read from `config.json` (Llama and LFM2 layouts).
@@ -127,9 +137,13 @@ pub struct Lfm2Config {
     /// RoPE base frequency, if set.
     #[serde(default)]
     pub rope_theta: Option<f64>,
-    /// Quantization settings, present for quantized checkpoints.
+    /// Quantization settings, present for MLX quantized checkpoints.
     #[serde(default)]
     pub quantization: Option<QuantizationConfig>,
+    /// Quantization settings from Hugging Face configs (GPTQ, AWQ,
+    /// bitsandbytes, FP8, and similar pre-quantized checkpoints).
+    #[serde(default)]
+    pub quantization_config: Option<serde_json::Value>,
     /// Beginning-of-sequence token id, if set.
     #[serde(default)]
     pub bos_token_id: Option<u32>,
@@ -192,6 +206,50 @@ pub struct Lfm2Config {
     /// size; `transformers` defaults to `true`, and `false` is not computed.
     #[serde(default)]
     pub scale_attn_weights: Option<bool>,
+}
+
+impl Lfm2Config {
+    /// Short description of a pre-quantized checkpoint's quantization settings
+    /// from `quantization` or `quantization_config`, or `None` for an
+    /// unquantized checkpoint.
+    #[must_use]
+    pub fn pre_quantized_description(&self) -> Option<String> {
+        if let Some(q) = &self.quantization {
+            return Some(match &q.mode {
+                Some(mode) => format!("{}-bit {mode} (group_size {})", q.bits, q.group_size),
+                None => format!("{}-bit (group_size {})", q.bits, q.group_size),
+            });
+        }
+        let qc = self.quantization_config.as_ref().filter(|v| !v.is_null())?;
+        let Some(obj) = qc.as_object() else {
+            return Some("quantization_config".to_string());
+        };
+        let method = obj
+            .get("quant_method")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| obj.get("mode").and_then(serde_json::Value::as_str));
+        let bits = obj
+            .get("bits")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                obj.get("load_in_4bit")
+                    .and_then(serde_json::Value::as_bool)
+                    .filter(|&b| b)
+                    .map(|_| 4)
+            })
+            .or_else(|| {
+                obj.get("load_in_8bit")
+                    .and_then(serde_json::Value::as_bool)
+                    .filter(|&b| b)
+                    .map(|_| 8)
+            });
+        Some(match (method, bits) {
+            (Some(method), Some(bits)) => format!("{method} ({bits}-bit)"),
+            (Some(method), None) => method.to_string(),
+            (None, Some(bits)) => format!("{bits}-bit"),
+            (None, None) => "quantization_config".to_string(),
+        })
+    }
 }
 
 /// `sliding_window` of a config that does not have the key (`transformers`
@@ -657,10 +715,26 @@ impl WeightsContext {
                     format!("{} is not a file path", path.display()),
                 ))
             })?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            LoaderError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {}", path.display(), e),
+            ))
+        })?;
+        if meta.is_file() && meta.len() == 0 {
+            return Err(LoaderError::CorruptSafetensors {
+                path: path.to_path_buf(),
+                source: safetensors::SafeTensorError::HeaderTooSmall,
+            });
+        }
         let mmap = ModelLoader::load_safetensors(path)?;
 
         // Pre-scan to populate weight_map
-        let tensors = SafeTensors::deserialize(&mmap)?;
+        let tensors =
+            SafeTensors::deserialize(&mmap).map_err(|source| LoaderError::CorruptSafetensors {
+                path: path.to_path_buf(),
+                source,
+            })?;
         for name in tensors.names() {
             self.weight_map.insert(name.to_string(), filename.clone());
         }
@@ -1085,7 +1159,16 @@ mod tests {
         ));
 
         let load = WeightsContext::new().load_file(&corrupt);
-        assert!(matches!(load, Err(LoaderError::Safetensors(_))), "{load:?}");
+        let load_err = load.unwrap_err();
+        assert!(
+            matches!(load_err, LoaderError::CorruptSafetensors { .. }),
+            "{load_err:?}"
+        );
+        assert!(
+            load_err.to_string().contains("corrupt.safetensors")
+                && load_err.to_string().contains("download it again"),
+            "{load_err}"
+        );
         // The indexed file is replaced by the corrupt one, as when a
         // checkpoint changes on disk after it was loaded.
         let corrupt_map = ModelLoader::load_safetensors(&corrupt).unwrap();
@@ -1170,5 +1253,89 @@ mod tests {
         let err = le_bytes_to_f32("layer.scales", &[0u8; 6]).unwrap_err();
         assert!(matches!(err, LoaderError::InvalidTensorLength { .. }));
         assert!(err.to_string().contains("layer.scales"), "{err}");
+    }
+
+    #[test]
+    fn a_damaged_shard_names_the_shard_and_suggests_redownloading() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-sharded-corrupt-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        let full = one_tensor_file();
+        std::fs::write(dir.join(shard1), &full).unwrap();
+        std::fs::write(dir.join(shard2), &full[..16]).unwrap();
+        let index = serde_json::json!({
+            "weight_map": {
+                "a": shard1,
+                "b": shard2,
+            }
+        });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+
+        let err = WeightsContext::new().load_model_dir(&dir).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(shard2), "error must name damaged shard: {msg}");
+        assert!(
+            msg.contains("download it again"),
+            "error must suggest downloading again: {msg}"
+        );
+
+        // An empty (0-byte) truncated shard also names the shard.
+        std::fs::write(dir.join(shard2), b"").unwrap();
+        let empty_err = WeightsContext::new().load_model_dir(&dir).unwrap_err();
+        let empty_msg = empty_err.to_string();
+        assert!(empty_msg.contains(shard2), "{empty_msg}");
+        assert!(empty_msg.contains("download it again"), "{empty_msg}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quantization_config_parses_mlx_without_mode_and_hf_formats() {
+        let base = r#""hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 32"#;
+        let cases = [
+            (
+                r#""quantization": {"group_size": 64, "bits": 4}"#,
+                "4-bit (group_size 64)",
+            ),
+            (
+                r#""quantization": {"group_size": 64, "bits": 4, "mode": "affine"}"#,
+                "4-bit affine (group_size 64)",
+            ),
+            (
+                r#""quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": -1}"#,
+                "gptq (4-bit)",
+            ),
+            (
+                r#""quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}"#,
+                "awq (4-bit)",
+            ),
+            (
+                r#""quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true}"#,
+                "bitsandbytes (4-bit)",
+            ),
+        ];
+        for (extra, want) in cases {
+            let text = format!("{{{base}, {extra}}}");
+            let cfg =
+                ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap();
+            assert_eq!(
+                cfg.pre_quantized_description().as_deref(),
+                Some(want),
+                "{extra}"
+            );
+        }
+        let plain = format!("{{{base}}}");
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), plain.as_bytes()).unwrap();
+        assert_eq!(cfg.pre_quantized_description(), None);
     }
 }
