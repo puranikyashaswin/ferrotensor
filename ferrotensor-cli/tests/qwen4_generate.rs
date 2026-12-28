@@ -349,3 +349,23 @@ fn read_ahead_without_a_pack_exits_with_2() {
     );
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+fn generate_raw_explains_unused_ngram_speculation_on_stderr() {
+    let Some(model) = model() else {
+        assert!(
+            std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE").is_none(),
+            "FERROTENSOR_QWEN4_TINY_MODEL must be set in Qwen4 CI"
+        );
+        return;
+    };
+    let out = generate(
+        &model,
+        "2",
+        &["--raw", "--expert-slots", "3", "--speculate", "ngram"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("--speculate ngram"), "stderr: {stderr}");
+}

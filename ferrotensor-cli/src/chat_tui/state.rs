@@ -2,7 +2,7 @@
 //! model thread go in; the state changes and a list of effects comes out. No
 //! drawing and no terminal here, so every rule is a plain unit test.
 
-use super::clean::clean;
+use super::clean::{clean, clean_keep_tabs};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 
@@ -147,6 +147,8 @@ pub enum Event {
     Delta(Who, String),
     /// A reply ended, or was stopped.
     Done(Who, ReplyStats),
+    /// Sets the retained conversation token count after a rolled-back turn.
+    Context(usize),
     /// A grey line.
     Notice(String),
     /// A red line; the turn failed.
@@ -876,7 +878,7 @@ impl App {
                 state: ReplyState::Streaming,
             }),
             Event::Delta(who, delta) => {
-                let delta = clean(&delta);
+                let delta = clean_keep_tabs(&delta);
                 if let Some(text) = self.streaming_text(who) {
                     text.push_str(&delta);
                 } else {
@@ -903,6 +905,7 @@ impl App {
                 self.last_tokens_per_second = stats.tokens_per_second;
                 self.context_tokens = stats.context_tokens;
             }
+            Event::Context(tokens) => self.context_tokens = tokens,
             Event::Notice(text) => self.entries.push(Entry::Notice(clean(&text))),
             Event::Error(text) => {
                 // A reply that failed before its first token leaves no empty block.
@@ -1730,5 +1733,54 @@ mod tests {
             markdown(&header, &entries),
             "# Ferrotensor chat\n\n- model: SmolLM2-135M-Instruct\n- adapter: pirate\n- device: NVIDIA A10G (Vulkan)\n\n## You\n\nhi\n\n## Base model\n\nHello.\n\n## With the adapter (stopped)\n\nAhoy\n"
         );
+    }
+
+    #[test]
+    fn markdown_preserves_tabs_in_replies_while_scrubbing_controls() {
+        let mut app = app();
+        app.on_event(Event::Begin(Who::Model));
+        app.on_event(Event::Delta(Who::Model, "col1\tcol2\x1b[31m\n".to_string()));
+        app.on_event(Event::TurnEnd);
+        let md = markdown(&app.header, &app.entries);
+        assert!(md.contains("col1\tcol2\u{fffd}[31m"), "{md:?}");
+    }
+
+    #[test]
+    fn a_rolled_back_compare_turn_restores_context_tokens_and_shows_notice() {
+        let mut app = app();
+        app.can_compare = true;
+        app.on_event(Event::Compare(true));
+
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Delta(Who::Base, "Hello.".into()));
+        app.on_event(Event::Done(Who::Base, stats(4)));
+        app.on_event(Event::Begin(Who::Adapter));
+        app.on_event(Event::Delta(Who::Adapter, "Yo!".into()));
+        app.on_event(Event::Done(Who::Adapter, stats(6)));
+        app.on_event(Event::TurnEnd);
+        assert_eq!(app.context_tokens, 106);
+
+        type_text(&mut app, "again");
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Delta(Who::Base, "Part".into()));
+        let stopped = ReplyStats {
+            stopped: true,
+            ..stats(50)
+        };
+        app.on_event(Event::Done(Who::Base, stopped));
+        assert_eq!(app.context_tokens, 150);
+
+        let note = "turn left out of the conversation to keep both models on the same messages";
+        app.on_event(Event::Context(106));
+        app.on_event(Event::Notice(note.into()));
+        app.on_event(Event::TurnEnd);
+
+        assert!(!app.busy);
+        assert_eq!(app.context_tokens, 106);
+        assert!(app.stats_text().contains("106 of 8192 tokens"));
+        assert_eq!(app.entries.last(), Some(&Entry::Notice(note.into())));
     }
 }

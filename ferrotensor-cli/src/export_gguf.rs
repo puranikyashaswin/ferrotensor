@@ -37,6 +37,23 @@ pub struct ExportGgufArgs {
 /// Runs the export on the host; no GPU is opened.
 pub fn run(args: ExportGgufArgs, json: bool) -> Result<()> {
     let model_dir = resolve_model(&args.model)?;
+    let config_path = model_dir.join("config.json");
+    let config = ferrotensor_loader::ModelLoader::load_config(&config_path)
+        .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+    if args.adapter_only {
+        if let Some(raw) = config.model_type.as_deref() {
+            ferrotensor_graph::family::validate_model_type(raw)
+                .map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+        }
+        crate::emit_assumed_model_type(
+            ferrotensor_graph::family::assumed_model_type(&config),
+            false,
+        );
+    } else {
+        let spec = ferrotensor_graph::family::family_spec(&config)
+            .map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+        crate::note_assumed_model_type(&spec, false);
+    }
     let adapter = args
         .lora
         .as_deref()

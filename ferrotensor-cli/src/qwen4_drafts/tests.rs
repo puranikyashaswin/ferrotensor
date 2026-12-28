@@ -210,7 +210,7 @@ impl Rig {
                 |ids| {
                     assert!(ids.len() > seen.len() && ids.starts_with(&seen));
                     seen = ids.to_vec();
-                    Ok(())
+                    Ok(true)
                 },
                 |_, n| {
                     kept += n;

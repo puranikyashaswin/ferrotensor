@@ -28,7 +28,7 @@ const MATMUL_TOLERANCE: f32 = 2e-2;
 
 /// Absolute error the coop attention may have against the scalar one on
 /// inputs in [-1, 1]: Q, K, V and P are rounded to f16.
-const FLASH_TOLERANCE: f32 = 3e-2;
+pub(crate) const FLASH_TOLERANCE: f32 = 3e-2;
 
 /// What the check found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,8 +89,8 @@ pub(super) fn load(path: &Path, header: &str) -> Option<Verdict> {
     }
 }
 
-/// Deterministic values in [-1, 1) from `seed`, so the check needs no RNG.
-fn values(n: usize, seed: u64) -> Vec<f32> {
+/// Deterministic values in [-1, 1) from `seed`, so checks and probes need no RNG.
+pub(crate) fn values(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed
         .wrapping_mul(6_364_136_223_846_793_005)
         .wrapping_add(1_442_695_040_888_963_407);
@@ -106,7 +106,7 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
 
 /// The largest |got - want|, infinite when the lengths differ or `got` holds
 /// a NaN, and the largest |want|.
-fn compare(got: &[f32], want: &[f32]) -> (f32, f32) {
+pub(crate) fn compare(got: &[f32], want: &[f32]) -> (f32, f32) {
     if got.len() != want.len() {
         return (f32::INFINITY, 0.0);
     }
@@ -214,12 +214,12 @@ impl ComputeEngine {
         );
         let was_on = self.flash_coop_active();
         let runs = self.flash_coop_runs().0;
-        self.set_flash_coop(true);
+        self.set_flash_coop_unchecked(true);
         self.flash_attention_v2(ctx, &q, &k, &v, &coop, true, 0.0, 0, None);
         let routed = self.flash_coop_runs().0 > runs;
-        self.set_flash_coop(false);
+        self.set_flash_coop_unchecked(false);
         self.flash_attention_v2(ctx, &q, &k, &v, &scalar, true, 0.0, 0, None);
-        self.set_flash_coop(was_on);
+        self.set_flash_coop_unchecked(was_on && !self.coop_refused());
         if !routed {
             return Ok(failed(name));
         }

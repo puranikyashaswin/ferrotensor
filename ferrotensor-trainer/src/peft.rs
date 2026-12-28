@@ -249,6 +249,93 @@ fn alpha_json(alpha: f32) -> serde_json::Value {
     }
 }
 
+fn check_peft_output_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("cannot inspect {}: {e}", dir.display()),
+            )
+            .into());
+        }
+        Ok(meta) => {
+            let is_dir = if meta.file_type().is_symlink() {
+                match std::fs::metadata(dir) {
+                    Ok(target) => target.is_dir(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!("cannot inspect {}: {e}", dir.display()),
+                        )
+                        .into());
+                    }
+                }
+            } else {
+                meta.is_dir()
+            };
+            if !is_dir {
+                return Err(
+                    format!("{} already exists and is not a directory", dir.display()).into(),
+                );
+            }
+        }
+    }
+    let mut entries = std::fs::read_dir(dir).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display()))
+    })?;
+    let has_entry = entries
+        .next()
+        .transpose()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display())))?
+        .is_some();
+    if has_entry {
+        return Err(format!(
+            "{} is not empty; PEFT export writes into a new or empty directory",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn write_exclusive_temp(target: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut raw = target.as_os_str().to_owned();
+        raw.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = std::path::PathBuf::from(raw);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("cannot write {}: {e}", target.display()),
+                ));
+            }
+        }
+    };
+    let res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("cannot write {}: {e}", target.display()),
+        ));
+    }
+    Ok(tmp)
+}
+
 fn write_peft(
     tensors: &HashMap<String, (Vec<usize>, Vec<f32>)>,
     architecture: Architecture,
@@ -317,16 +404,41 @@ fn write_peft(
         "alpha_pattern": {},
     });
 
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let weights_path = dir.join(PEFT_WEIGHTS_FILE);
-    let weights_tmp = weights_path.with_extension("tmp");
-    safetensors::tensor::serialize_to_file(views, &Some(metadata), &weights_tmp)?;
-    std::fs::rename(&weights_tmp, &weights_path)?;
+    let weights_bytes = safetensors::tensor::serialize(views, &Some(metadata))?;
+    let config_text = serde_json::to_string_pretty(&config)?;
 
+    std::fs::create_dir_all(dir).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot create {}: {e}", dir.display()))
+    })?;
+    let weights_path = dir.join(PEFT_WEIGHTS_FILE);
     let config_path = dir.join(PEFT_CONFIG_FILE);
-    let config_tmp = config_path.with_extension("tmp");
-    std::fs::write(&config_tmp, serde_json::to_string_pretty(&config)?)?;
-    std::fs::rename(&config_tmp, &config_path)?;
+
+    let weights_tmp = write_exclusive_temp(&weights_path, &weights_bytes)?;
+    let config_tmp = match write_exclusive_temp(&config_path, config_text.as_bytes()) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            let _ = std::fs::remove_file(&weights_tmp);
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = std::fs::rename(&weights_tmp, &weights_path) {
+        let _ = std::fs::remove_file(&weights_tmp);
+        let _ = std::fs::remove_file(&config_tmp);
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("cannot write {}: {err}", weights_path.display()),
+        )
+        .into());
+    }
+    if let Err(err) = std::fs::rename(&config_tmp, &config_path) {
+        let _ = std::fs::remove_file(&config_tmp);
+        let _ = std::fs::remove_file(&weights_path);
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("cannot write {}: {err}", config_path.display()),
+        )
+        .into());
+    }
     Ok(PeftExport {
         rank,
         alpha,
@@ -346,11 +458,12 @@ and PEFT would add it to the checkpoint's own weights; use merge or export-gguf 
 ///
 /// `base_model` goes into `base_model_name_or_path` (a Hub id or the path
 /// of the base model). Adapters written with the old Llama-block names load
-/// too. Fails, writing nothing, when the model is not Llama-style or its
-/// config is one the builder refuses, the file has no LoRA metadata, or a
-/// tensor is not one PEFT can represent. A PiSSA adapter (`pissa_base` in
-/// its metadata) is refused: PEFT would add it to the checkpoint's own
-/// weights, not to the residual weights it was trained on.
+/// too. Fails, writing nothing, when `dir` already exists as a non-directory
+/// or non-empty directory, when the model is not Llama-style or its config is
+/// one the builder refuses, the file has no LoRA metadata, or a tensor is not
+/// one PEFT can represent. A PiSSA adapter (`pissa_base` in its metadata) is
+/// refused: PEFT would add it to the checkpoint's own weights, not to the
+/// residual weights it was trained on.
 pub fn export_peft_adapter(
     checkpoint: &LoraCheckpoint,
     config: &Lfm2Config,
@@ -382,6 +495,7 @@ fn write_peft_checked(
     dir: &Path,
 ) -> Result<PeftExport> {
     // Validate before anything is written.
+    check_peft_output_dir(dir)?;
     if architecture == Architecture::Llama {
         let (_, rank) = collect_slots(&checkpoint.tensors, n_layers)?;
         if rank != meta.rank {
@@ -428,6 +542,7 @@ pub async fn save_peft_adapter(
     base_model: &str,
     dir: &Path,
 ) -> Result<PeftExport> {
+    check_peft_output_dir(dir)?;
     let mut settings = adapters(model)
         .into_iter()
         .filter_map(|l| l.lora.as_ref().map(|a| (a.rank, a.alpha.to_bits())));
@@ -483,6 +598,8 @@ struct PeftConfig {
     #[serde(default)]
     lora_bias: bool,
     #[serde(default)]
+    init_lora_weights: Option<serde_json::Value>,
+    #[serde(default)]
     modules_to_save: Option<Vec<String>>,
     #[serde(default)]
     layers_to_transform: Option<serde_json::Value>,
@@ -498,10 +615,11 @@ struct PeftConfig {
 /// for building the model.
 ///
 /// Fails on settings Ferrotensor cannot reproduce (DoRA, LoRA bias,
-/// `fan_in_fan_out`, per-module ranks, `modules_to_save`, a subset of
-/// layers) and on tensors other than LoRA on the Llama projections and
-/// `lm_head`. With `use_rslora` the scale `lora_alpha / sqrt(r)` is kept
-/// by storing `alpha = lora_alpha * sqrt(r)`.
+/// `fan_in_fan_out`, `init_lora_weights` methods that alter base weights such
+/// as PiSSA, per-module ranks, `modules_to_save`, a subset of layers) and on
+/// tensors other than LoRA on the Llama projections and `lm_head`. With
+/// `use_rslora` the scale `lora_alpha / sqrt(r)` is kept by storing
+/// `alpha = lora_alpha * sqrt(r)`.
 pub fn load_peft_adapter(dir: &Path) -> Result<LoraCheckpoint> {
     let config_path = dir.join(PEFT_CONFIG_FILE);
     let text = std::fs::read_to_string(&config_path)
@@ -525,6 +643,20 @@ pub fn load_peft_adapter(dir: &Path) -> Result<LoraCheckpoint> {
     }
     if config.fan_in_fan_out {
         return Err(unsupported("fan_in_fan_out"));
+    }
+    match config.init_lora_weights.as_ref() {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(_)) => {}
+        Some(serde_json::Value::String(s)) if matches!(s.as_str(), "gaussian" | "eva") => {}
+        Some(serde_json::Value::String(s)) if s == "pissa" || s.starts_with("pissa_niter_") => {
+            return Err(format!(
+                "{}: init_lora_weights {s:?} is not supported: PiSSA adapters were trained on residual base weights, so applying them to unmodified base weights produces wrong weights",
+                config_path.display()
+            )
+            .into());
+        }
+        Some(other) => {
+            return Err(unsupported(&format!("init_lora_weights {other}")));
+        }
     }
     if config
         .modules_to_save
@@ -810,5 +942,114 @@ mod tests {
             "{error}"
         );
         assert!(!dir.exists(), "nothing is written");
+    }
+
+    #[test]
+    fn peft_init_lora_weights_rejects_pissa_and_residual_inits() {
+        let dir = temp_dir("init_lora_weights");
+        export(&checkpoint(false), Architecture::Llama, &dir).expect("export");
+        let path = dir.join(PEFT_CONFIG_FILE);
+        let original: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        for value in [
+            serde_json::json!("pissa"),
+            serde_json::json!("pissa_niter_4"),
+        ] {
+            let mut config = original.clone();
+            config["init_lora_weights"] = value.clone();
+            std::fs::write(&path, config.to_string()).unwrap();
+            let err = load_peft_adapter(&dir)
+                .expect_err(&format!("init_lora_weights={value} must be rejected"))
+                .to_string();
+            assert!(
+                err.contains("residual base weights"),
+                "expected residual base weights explanation for {value}, got: {err}"
+            );
+        }
+
+        for value in [
+            serde_json::json!("olora"),
+            serde_json::json!("corda"),
+            serde_json::json!("loftq"),
+            serde_json::json!("unknown"),
+            serde_json::json!(42),
+        ] {
+            let mut config = original.clone();
+            config["init_lora_weights"] = value.clone();
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(
+                load_peft_adapter(&dir).is_err(),
+                "init_lora_weights={value} should be rejected"
+            );
+        }
+
+        for value in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!(false)),
+            Some(serde_json::json!("gaussian")),
+            Some(serde_json::json!("eva")),
+        ] {
+            let mut config = original.clone();
+            match value {
+                None => {
+                    config.as_object_mut().unwrap().remove("init_lora_weights");
+                }
+                Some(v) => {
+                    config["init_lora_weights"] = v;
+                }
+            }
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(
+                load_peft_adapter(&dir).is_ok(),
+                "additive init_lora_weights should be accepted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_refuses_a_non_empty_directory_without_overwriting() {
+        let dir = temp_dir("existing_dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        export(&checkpoint(false), Architecture::Llama, &dir).expect("first export");
+        let sentinel = dir.join(PEFT_CONFIG_FILE);
+        let original = std::fs::read(&sentinel).unwrap();
+
+        let err = export(&checkpoint(false), Architecture::Llama, &dir)
+            .expect_err("second export into non-empty dir must fail")
+            .to_string();
+        assert!(err.contains("not empty"), "{err}");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            original,
+            "existing adapter must stay untouched"
+        );
+
+        let file_target = dir.join("already_a_file");
+        std::fs::write(&file_target, b"keep").unwrap();
+        let file_err = export(&checkpoint(false), Architecture::Llama, &file_target)
+            .expect_err("export onto existing file must fail")
+            .to_string();
+        assert!(file_err.contains("not a directory"), "{file_err}");
+        assert_eq!(std::fs::read(&file_target).unwrap(), b"keep");
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling_link");
+            std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+            let link_err = export(&checkpoint(false), Architecture::Llama, &dangling)
+                .expect_err("export onto dangling symlink must fail");
+            assert!(!link_err.is::<std::io::Error>(), "{link_err}");
+            assert!(
+                link_err.to_string().contains("not a directory"),
+                "{link_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

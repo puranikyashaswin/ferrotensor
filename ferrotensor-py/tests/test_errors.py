@@ -31,6 +31,8 @@ from ferrotensor import nn, optim
         (lambda: ft.ones(3).narrow(0, 2, 2), IndexError, "out of range"),
         (lambda: ft.ones(3).index_select(0, [3]), IndexError, "out of bounds"),
         (lambda: ft.ones(2).item(), ValueError, "one-element"),
+        (lambda: bool(ft.ones(2)), ValueError, "one-element"),
+        (lambda: bool(ft.tensor([])), ValueError, "one-element"),
         (lambda: ft.ones(2, requires_grad=True).backward(), ValueError, "one-element"),
         (lambda: ft.ones(2, requires_grad=True).backward(ft.ones(3)), ValueError, "shape"),
         (lambda: ft.ones(2).masked_fill(ft.ones(2), float("-inf")), ValueError, "finite"),

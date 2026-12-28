@@ -16,7 +16,7 @@ use super::{
     PreparedExport, Result,
 };
 use crate::checkpoint::LoraCheckpoint;
-use crate::merge::{adapters_by_target, write_through_temp_file};
+use crate::merge::{adapters_by_target, check_output_parent, write_through_temp_file};
 pub use ferrotensor_loader::pack::{
     read_pack_index, IndexEntry, PackError, PackIndex, PACK_ALIGNMENT,
 };
@@ -226,6 +226,7 @@ pub fn pack(
     if out.exists() {
         return Err(format!("{} exists; pack writes a new file", out.display()).into());
     }
+    check_output_parent(out)?;
     let PreparedExport {
         weights,
         tensors,
@@ -453,6 +454,7 @@ mod tests {
     use super::*;
     use crate::gguf::tests::{parse, rank2_adapter, tiny_values, write_tiny_model, Parsed};
     use crate::gguf::{export_gguf, GgufPrecision};
+    use crate::merge::temp_files_of;
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -940,7 +942,9 @@ mod tests {
             message,
             "model.layers.0.mlp.up_proj.weight has the value 70000, which is above the f16 range; pack stores f16 weights"
         );
-        assert!(!out.exists() && !dir.join("tiny.ft.gguf.tmp").exists());
+        assert!(!out.exists());
+        let left = temp_files_of(&out);
+        assert!(left.is_empty(), "temporary files left: {left:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1209,5 +1213,25 @@ mod tests {
             }
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn pack_into_missing_parent_directory_names_the_output_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-pack-missing-parent-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("no-such-dir").join("model.ft.gguf");
+        let err = pack(&dir, "tiny", None, &out).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&out.display().to_string()),
+            "error must name output path: {msg}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
