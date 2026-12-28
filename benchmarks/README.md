@@ -60,3 +60,6 @@ the best result of each.
 
 See [RESULTS.md](RESULTS.md) for recorded numbers and the hardware they came
 from.
+
+[UPGRADE_REPORT.md](UPGRADE_REPORT.md) holds the before and after numbers of the
+December 2026 engine changes, measured on NVIDIA L4 cards.

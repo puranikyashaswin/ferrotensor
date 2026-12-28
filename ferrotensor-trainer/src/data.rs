@@ -3,6 +3,7 @@
 //! Provides Dataset trait and DataLoader for efficient training data loading.
 //! Supports SFT (response-masked) and pretraining (next-token) sample formats.
 
+use crate::digest::Digest;
 use ferrotensor_backend::par::try_map;
 use ferrotensor_loader::{ChatTemplate, Tokenizer};
 use serde::Deserialize;
@@ -52,6 +53,13 @@ pub struct TrainingExample {
 }
 
 impl TrainingExample {
+    /// Adds the example's inputs, targets and loss mask to `digest`.
+    pub fn digest(&self, digest: &mut Digest) {
+        digest.write_ids(&self.input_ids);
+        digest.write_ids(&self.target_ids);
+        digest.write_long(&self.loss_mask);
+    }
+
     /// Next-token example over a whole sequence: inputs are all but the last
     /// token, targets all but the first, every target supervised.
     pub fn from_next_token(sequence: Vec<u32>) -> Self {
@@ -158,6 +166,20 @@ impl PackedWindows {
             example.loss_mask = mask.iter().map(|&m| u8::from(m != 0)).collect();
         }
         example
+    }
+
+    /// Adds the windows to `digest`.
+    // The stream and the mask are hashed as they are held, once, and not window
+    // by window: the windows follow from them, their length and their starts.
+    fn digest(&self, digest: &mut Digest) {
+        digest.write_u64(self.window as u64);
+        for &start in self.starts.iter().flat_map(|starts| starts.iter()) {
+            digest.write_u64(start as u64);
+        }
+        digest.write_ids(&self.tokens);
+        if let Some(mask) = &self.mask {
+            digest.write_long(mask);
+        }
     }
 
     fn loss_mask(&self, idx: usize) -> Vec<u8> {
@@ -518,6 +540,16 @@ impl TextDataset {
     // It copies them, also from a packed dataset.
     pub fn select(&self, indices: &[usize]) -> Self {
         Self::owned(indices.iter().map(|&i| self.example(i)).collect())
+    }
+
+    /// Adds the data, in the order it is held, to `digest`.
+    // A checkpoint records the result, so that a resume can tell the same data
+    // in the same order from other data with the same counts.
+    pub fn digest(&self, digest: &mut Digest) {
+        match &self.samples {
+            Samples::Owned(examples) => examples.iter().for_each(|e| e.digest(digest)),
+            Samples::Packed(packed) => packed.digest(digest),
+        }
     }
 }
 
@@ -916,7 +948,7 @@ pub fn append_chat_row(
                 // the turn is encoded whole, as `chat` encodes it.
                 let header_len = header.iter().zip(&turn).take_while(|(a, b)| a == b).count();
                 let close = tokenizer.encode_continuation("<|im_end|>\n")?;
-                if close.first() != Some(&tokenizer.eos_token_id) || close.len() != 2 {
+                if close.first() != Some(&tokenizer.chat_stop_token_id()) || close.len() != 2 {
                     return Err(
                         "the tokenizer does not turn <|im_end|> and a line break into two ids"
                             .to_string(),
@@ -974,6 +1006,12 @@ pub struct PreferencePair {
 }
 
 impl PreferencePair {
+    /// Adds both sides of the pair to `digest`.
+    pub fn digest(&self, digest: &mut Digest) {
+        self.chosen.digest(digest);
+        self.rejected.digest(digest);
+    }
+
     /// A pair from token ids: `prompt` followed by each response, with the
     /// loss mask on response targets only and each side cut to `max_len`
     /// input tokens. `None` when either side keeps no supervised token.
@@ -2062,6 +2100,51 @@ mod tests {
         Tokenizer::from_json_text(Path::new("test"), &json.to_string(), None).expect("load")
     }
 
+    #[test]
+    fn chatml_conversation_works_when_eos_token_is_endoftext() {
+        let mut json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+            ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+        )
+        .expect("add the ChatML tokens");
+        json["model"]["vocab"]["<|endoftext|>"] = serde_json::json!(261);
+        json["added_tokens"]
+            .as_array_mut()
+            .expect("added")
+            .push(serde_json::json!({
+                "id": 261, "content": "<|endoftext|>", "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": true
+            }));
+        let tok = Tokenizer::from_json_text(
+            Path::new("qwen-base.json"),
+            &json.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )
+        .expect("load");
+        assert_eq!(tok.eos_token_id, 261);
+        let msgs = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "ok".to_string(),
+            },
+        ];
+        let mut tokens = Vec::new();
+        let mut mask = Vec::new();
+        append_chat_row(
+            &tok,
+            &ChatRow::Conversation(msgs),
+            ChatLoss::Response,
+            &mut tokens,
+            &mut mask,
+        )
+        .expect("conversation row");
+        assert!(!tokens.is_empty());
+        assert_eq!(tokens.len(), mask.len());
+    }
+
     fn byte_ids(text: &str) -> Vec<u32> {
         text.bytes().map(|b| u32::from(b) + 3).collect()
     }
@@ -2743,5 +2826,41 @@ mod tests {
             .err()
             .expect("two bad lines");
         assert!(e.to_string().starts_with("line 150: "), "{e}");
+    }
+
+    /// A checkpoint written by one build is compared by another, so what goes
+    /// into the digest of a data set cannot change unnoticed. The two values
+    /// are FNV-1a over the words, worked out apart from this code.
+    #[test]
+    fn a_data_digest_follows_the_tokens_their_order_and_the_mask() {
+        let of = |data: TextDataset| {
+            let mut digest = Digest::default();
+            data.digest(&mut digest);
+            digest.finish()
+        };
+        let rows = |rows: &[[u32; 3]]| {
+            of(TextDataset::from_sequences(
+                rows.iter().map(|row| row.to_vec()).collect(),
+            ))
+        };
+        let tokens: Vec<u32> = (1..14).collect();
+        let windows = |tokens: Vec<u32>| of(TextDataset::from_packed_tokens(tokens, 4));
+        assert_eq!(rows(&[[1, 2, 3]]), 0x9606_461b_c443_8494);
+        assert_eq!(windows(tokens.clone()), 0xbbdb_a2e4_9ee4_6551);
+
+        assert_ne!(rows(&[[1, 2, 3], [4, 5, 6]]), rows(&[[4, 5, 6], [1, 2, 3]]));
+        let reversed = tokens.iter().rev().copied().collect();
+        assert_ne!(windows(tokens.clone()), windows(reversed));
+
+        let masked = |mask: Vec<u8>| {
+            of(
+                TextDataset::from_packed_tokens_masked(tokens.clone(), mask, 4)
+                    .expect("one byte for each token"),
+            )
+        };
+        let mut mask = vec![1u8; tokens.len()];
+        let every_target = masked(mask.clone());
+        mask[5] = 0;
+        assert_ne!(every_target, masked(mask));
     }
 }

@@ -5,12 +5,13 @@ use crate::{
     adapter_metadata, build_model, loaded_line, restore_adapter, unmet, DataArgs, EvalArgs,
     EvalSummary, Loaded, Result,
 };
-use ferrotensor_graph::family::family_spec;
+use ferrotensor_graph::family::FamilySpec;
 use ferrotensor_loader::{Lfm2Config, Tokenizer};
 use ferrotensor_trainer::data::{
     build_preference_pairs, read_preference_records, shuffled_indices, PreferenceRecord,
 };
-use ferrotensor_trainer::dpo::{eval_dpo, MAX_PAIRS_PER_PASS};
+use ferrotensor_trainer::default_head_memory_limit;
+use ferrotensor_trainer::dpo::{eval_dpo_within, MAX_PAIRS_PER_PASS};
 use ferrotensor_trainer::{Batch, DpoMeans, DpoStats, PreferencePair, StepStats};
 use std::time::Instant;
 
@@ -57,6 +58,11 @@ impl Window {
     /// Adds one pair.
     pub fn push(&mut self, stats: DpoStats) {
         self.0.push(stats);
+    }
+
+    /// The pairs pushed since the last [`take`](Self::take).
+    pub fn pairs(&self) -> &[DpoStats] {
+        &self.0
     }
 
     /// The means over the pairs pushed since the last call, or `None` when
@@ -162,9 +168,10 @@ pub fn build_pairs(
     args: &DataArgs,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
+    family: &FamilySpec,
 ) -> Result<Vec<PreferencePair>> {
-    family_spec(config)
-        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+    family
+        .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
     let pairs = build_preference_pairs(records, tokenizer, !args.no_chat_template, args.seq_len)
         .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
@@ -209,7 +216,16 @@ pub fn eval_means(
     limit: usize,
 ) -> Result<(DpoMeans, usize)> {
     let pairs = &pairs[..limit.min(pairs.len())];
-    let stats = eval_dpo(model, &base.engine, pairs, beta, 0, MAX_PAIRS_PER_PASS)?;
+    let stats = eval_dpo_within(
+        model,
+        &base.engine,
+        pairs,
+        beta,
+        0,
+        MAX_PAIRS_PER_PASS,
+        base.head_memory
+            .unwrap_or_else(|| default_head_memory_limit(model.lm_head.out_features())),
+    )?;
     let tokens = stats.iter().map(|s| s.tokens).sum();
     let means = DpoMeans::of(&stats).ok_or_else(|| unmet("no preference pairs to evaluate"))?;
     Ok((means, tokens))
@@ -223,7 +239,13 @@ pub fn eval_means(
 /// When the pairs or the adapter do not load, or a readback fails.
 pub fn eval(args: &EvalArgs, base: &Loaded, records: &[PreferenceRecord]) -> Result<()> {
     let beta = args.data.dpo_beta;
-    let pairs = build_pairs(records, &args.data, &base.tokenizer, &base.config)?;
+    let pairs = build_pairs(
+        records,
+        &args.data,
+        &base.tokenizer,
+        &base.config,
+        &base.family,
+    )?;
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {

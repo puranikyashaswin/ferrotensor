@@ -63,6 +63,13 @@ jobs:
       - name: Examples (CPU)
         if: matrix.os == 'ubuntu-latest'
         run: scripts/run-examples.sh --cpu
+      - name: Benchmark schema and workload unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -I benchmarks/check_results.py benchmarks/results.json
+          python3 -I benchmarks/render_tables.py benchmarks/results.json >/dev/null
+          python3 -I benchmarks/test_check_results.py
+          python3 -I benchmarks/workloads/test_workloads.py
 
   gpu-vulkan:
     name: GPU tests (software Vulkan)
@@ -158,14 +165,20 @@ jobs:
             --model "$out/model" --adapter "$out/peft" --logits "$out/logits.json" \
             --merged "$out/merged" \
             --pretrained "$out/pretrained" --pretrained-eval "$out/pretrained-eval.json"
+      - name: Held-out judge parity against PyTorch + PEFT
+        env:
+          FERROTENSOR_BIN: ${{ github.workspace }}/target/release/ferrotensor
+          FERROTENSOR_REQUIRE_CLI_PARITY: "1"
+        run: |
+          "$RUNNER_TEMP/peft-venv/bin/python" benchmarks/workloads/test_workloads.py
       - name: Autograd finite-difference checks
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
       - name: Tensor API GPU parity
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
-      - name: Tensor API GPU parity with op fusion on
+      - name: Tensor API GPU parity with op fusion off
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
         env:
-          FERROTENSOR_FUSION: "1"
+          FERROTENSOR_FUSION: "0"
       - name: Examples (GPU)
         run: scripts/run-examples.sh --gpu
       - name: Hardware report (quick)
@@ -294,15 +307,86 @@ jobs:
       - name: generate --fast
         run: cargo test --release -p ferrotensor-cli --test qwen4_fast -- --ignored --test-threads=1
 
-  gpu-other-backends:
-    name: GPU tests (${{ matrix.name }})
-    # The same GPU suites through the other two wgpu backends. macOS arm64
-    # runners expose Metal on a paravirtualised Apple GPU; Windows runners have
-    # no GPU, but DX12 lists WARP, Microsoft's software adapter, and wgpu picks
-    # it when nothing else is there (as Vulkan picks lavapipe above). Neither
-    # is real hardware and neither says anything about speed. The family
-    # fixtures are not generated here, so those tests skip.
-    runs-on: ${{ matrix.os }}
+  # The same GPU suites through the other two wgpu backends. macOS arm64
+  # runners expose Metal on a paravirtualised Apple GPU; Windows runners have
+  # no GPU, but DX12 lists WARP, Microsoft's software adapter, and wgpu picks
+  # it when nothing else is there (as Vulkan picks lavapipe above). Neither
+  # is real hardware and neither says anything about speed. The family
+  # fixtures are not generated here, so those tests skip.
+  #
+  # Both backends split into parallel slices so pull-request wall time stays
+  # around 20 minutes while keeping the exact required check names
+  # ("GPU tests (Metal, Apple silicon runner)" and "GPU tests (DX12, WARP)").
+  # Cargo runs each test binary sequentially in one process (`--test-threads=1`)
+  # so compiled GPU pipelines are shared within each binary.
+
+  gpu-metal-slices:
+    name: GPU tests (Metal ${{ matrix.label }})
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slice: cli
+            label: 1/2, CLI
+          - slice: workspace
+            label: 2/2, workspace
+    env:
+      WGPU_BACKEND: metal
+      FERROTENSOR_RUN_GPU_TESTS: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.slice }}
+          cache-on-failure: true
+      # The JSON names the adapter, backend and device type that ran the tests.
+      - name: Adapter and kernel self-check
+        if: matrix.slice == 'cli'
+        run: cargo run --release -p ferrotensor-cli -- info --check --json --allow-software
+      # Runs even when the self-check fails, and --no-fail-fast goes on past
+      # a failing test binary, so every failing test on Metal shows.
+      - name: GPU suites (CLI)
+        if: ${{ !cancelled() && matrix.slice == 'cli' }}
+        run: cargo test --release -p ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: GPU suites (workspace without CLI)
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Autograd finite-difference checks
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
+      - name: Tensor API GPU parity
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: cargo test --release -p ferrotensor --lib -- --test-threads=1
+      - name: Tensor API GPU parity with op fusion off
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: cargo test --release -p ferrotensor --lib -- --test-threads=1
+        env:
+          FERROTENSOR_FUSION: "0"
+
+  gpu-metal:
+    name: GPU tests (Metal, Apple silicon runner)
+    runs-on: ubuntu-latest
+    needs: [gpu-metal-slices]
+    if: always()
+    steps:
+      - name: Require all Metal slices to pass
+        run: |
+          echo "gpu-metal-slices: ${{ needs.gpu-metal-slices.result }}"
+          if [ "${{ needs.gpu-metal-slices.result }}" != "success" ]; then
+            exit 1
+          fi
+
+  gpu-dx12-slices:
+    name: ${{ matrix.slice == 'full' && 'GPU tests (DX12, WARP)' || format('GPU tests (DX12 {0})', matrix.slice) }}
+    runs-on: windows-latest
     # 360 minutes is the most a hosted runner allows. On WARP with the zeroing
     # of workgroup memory on, the 0.7.2 kernels (the skinny and small-M tests)
     # ran past it. With the zeroing off (see FERROTENSOR_SHADER_CHECKS below)
@@ -310,32 +394,24 @@ jobs:
     timeout-minutes: 360
     # The full DX12 run is not reliably green yet (docs/testing-on-your-gpu.md
     # has the failure): its failures show in the job but do not fail the
-    # workflow on main and develop. The pull-request subset and Metal are blocking.
-    continue-on-error: ${{ matrix.backend == 'dx12' && github.event_name != 'pull_request' }}
+    # workflow on main and develop, weekly runs, or workflow_dispatch. The
+    # pull-request slices are blocking.
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Metal, Apple silicon runner
-            os: macos-latest
-            backend: metal
-            skip_cli: false
-          - name: DX12, WARP
-            os: windows-latest
-            backend: dx12
-            skip_cli: true
+        slice: ${{ fromJSON(github.event_name == 'pull_request' && '["1/4, small-m and tensor API", "2/4, backend and Qwen4 kernels", "3/4, zeroed f32", "4/4, zeroed f16"]' || '["full"]') }}
     env:
-      WGPU_BACKEND: ${{ matrix.backend }}
+      WGPU_BACKEND: dx12
       FERROTENSOR_RUN_GPU_TESTS: "1"
-      FULL_SUITE: ${{ matrix.backend != 'dx12' || github.event_name != 'pull_request' }}
       # On DX12 the kernels are built without wgpu's zeroing of workgroup
       # memory. WARP compiles a pipeline when it first runs, and with the
       # zeroing on that took 6 to 10 minutes for each small-M pipeline and
       # 45 seconds for each skinny one (0.1 to 0.4 seconds without it), which
-      # made the suite take longer than the 360-minute cap. The step after the
-      # sweeps runs one test with the zeroing on, as users get it. The value
-      # keeps `noloop`, the user default, so only the zeroing differs.
-      FERROTENSOR_SHADER_CHECKS: ${{ matrix.backend == 'dx12' && 'noloop,nozeroinit' || '' }}
+      # made the suite take longer than the 360-minute cap. The zeroed step
+      # below runs with the zeroing on, as users get it. The value keeps
+      # `noloop`, the user default, so only the zeroing differs.
+      FERROTENSOR_SHADER_CHECKS: noloop,nozeroinit
     defaults:
       run:
         shell: bash
@@ -347,7 +423,6 @@ jobs:
       # come with the Windows SDK on the runner; wgpu falls back to FXC with
       # a warning in the log if it cannot load them.
       - name: DXC from the Windows SDK
-        if: matrix.backend == 'dx12'
         run: |
           dll=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/dxcompiler.dll | sort -V | tail -n 1)
           dir=$(dirname "$dll")
@@ -357,64 +432,88 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           toolchain: stable
+      # Share one cache key between the full develop run and all pull-request
+      # slices so pull requests reuse compiled dependencies on Windows.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: gpu-dx12
+          cache-on-failure: true
       # The JSON names the adapter, backend and device type that ran the tests.
       - name: Adapter and kernel self-check
+        if: matrix.slice == '1/4, small-m and tensor API' || matrix.slice == 'full'
         run: cargo run --release -p ferrotensor-cli -- info --check --json --allow-software
-      # Runs even when the self-check fails, and --no-fail-fast goes on past
-      # a failing test binary, so every failing test on a backend shows.
       # On WARP, with DXC, a test of a large kernel took far longer than on
       # lavapipe (flash_attention_single_head_matches_cpu 153 s against
       # milliseconds), most trainer test binaries took about 6 minutes, and
       # each ferrotensor-cli end-to-end test, which starts the CLI as a new
       # process, took up to 14 minutes. So on DX12 the CLI's 25 GPU tests are
-      # skipped (they run on Metal and Vulkan), and the rest of the suite, 17
-      # min on WARP without the zeroing, runs only on main and develop, weekly and by
-      # hand; a pull request runs the subset in the next step.
+      # skipped (they run on Metal and Vulkan), and the rest of the suite runs
+      # on main and develop, weekly and by hand; a pull request splits the
+      # kernel subset across slices 1/4 through 4/4 below.
       - name: GPU suites (ignored tests)
-        if: ${{ !cancelled() && env.FULL_SUITE == 'true' }}
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
         run: |
-          exclude=()
-          if [ "${{ matrix.skip_cli }}" = true ]; then
-            echo "skipping the ferrotensor-cli end-to-end tests on this backend (see the comment in ci.yml)"
-            exclude=(--exclude ferrotensor-cli)
-          fi
-          cargo test --release --workspace "${exclude[@]}" --no-fail-fast -- --ignored --test-threads=1
-      # Pull requests on DX12: every backend kernel against its CPU reference
-      # (7 min on WARP); with the zeroing step below and the two Tensor API
-      # steps, which check forward values and gradients against the CPU, the
-      # job took 36 minutes. The PyTorch gradient parity binary alone took 7
-      # more. The GPU counter and kernel timing tests are small and run here
-      # too, and so do the tests of the Qwen4 kernels (3 min).
-      - name: GPU kernels (DX12 pull-request subset)
-        if: ${{ !cancelled() && env.FULL_SUITE != 'true' }}
+          echo "skipping the ferrotensor-cli end-to-end tests on DX12 (see the comment in ci.yml)"
+          cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: GPU kernels (small_m, multirow, split_decode)
+        if: ${{ !cancelled() && matrix.slice == '1/4, small-m and tensor API' }}
         run: |
-          echo "pull request on DX12: running the subset; the full suite runs on main and develop, weekly and by workflow_dispatch"
-          cargo test --release -p ferrotensor-backend --test gpu_kernels --test gpu_counters \
+          cargo test --release -p ferrotensor-backend --test gpu_kernels \
+            --no-fail-fast -- --ignored --test-threads=1 small_m multirow split_decode
+      - name: GPU kernels (remainder of gpu_kernels)
+        if: ${{ !cancelled() && matrix.slice == '2/4, backend and Qwen4 kernels' }}
+        run: |
+          cargo test --release -p ferrotensor-backend --test gpu_kernels \
+            --no-fail-fast -- --ignored --test-threads=1 \
+            --skip small_m --skip multirow --skip split_decode
+      - name: GPU backend and Qwen4 kernel suites
+        if: ${{ !cancelled() && matrix.slice == '2/4, backend and Qwen4 kernels' }}
+        run: |
+          cargo test --release -p ferrotensor-backend --test gpu_counters \
             --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
             --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
             --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one
-      # test runs: one product per kernel (matrix-vector, thin, 64x64 tiles,
-      # skinny, and small-M with one and with three slices of K), in f32 and
-      # f16, with every epilogue. It took 26 minutes.
+      # sweep runs per weight type (matrix-vector, thin, 64x64 tiles, skinny,
+      # and small-M with one and with three slices of K, with every epilogue),
+      # split into f32 and f16 slices on pull requests.
       - name: GPU kernels with workgroup memory zeroed (DX12)
-        if: ${{ !cancelled() && matrix.backend == 'dx12' }}
+        if: ${{ !cancelled() && (matrix.slice == '3/4, zeroed f32' || matrix.slice == '4/4, zeroed f16' || matrix.slice == 'full') }}
         env:
           FERROTENSOR_SHADER_CHECKS: ""
-        run: cargo test --release -p ferrotensor-backend --test gpu_kernels -- --ignored --test-threads=1 matmul_epilogue_matches_cpu_on_every_path
+        run: |
+          case "${{ matrix.slice }}" in
+            "3/4, zeroed f32") filter=matmul_epilogue_matches_cpu_on_every_path_f32 ;;
+            "4/4, zeroed f16") filter=matmul_epilogue_matches_cpu_on_every_path_f16 ;;
+            full) filter=matmul_epilogue_matches_cpu_on_every_path ;;
+          esac
+          cargo test --release -p ferrotensor-backend --test gpu_kernels -- \
+            --ignored --test-threads=1 "$filter"
       - name: Autograd finite-difference checks
-        if: ${{ !cancelled() && env.FULL_SUITE == 'true' }}
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
       - name: Tensor API GPU parity
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (matrix.slice == '1/4, small-m and tensor API' || matrix.slice == 'full') }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
-      - name: Tensor API GPU parity with op fusion on
-        if: ${{ !cancelled() }}
+      - name: Tensor API GPU parity with op fusion off
+        if: ${{ !cancelled() && (matrix.slice == '1/4, small-m and tensor API' || matrix.slice == 'full') }}
         run: cargo test --release -p ferrotensor --lib -- --test-threads=1
         env:
-          FERROTENSOR_FUSION: "1"
+          FERROTENSOR_FUSION: "0"
+
+  gpu-dx12:
+    name: ${{ github.event_name == 'pull_request' && 'GPU tests (DX12, WARP)' || 'DX12 pull-request gate' }}
+    runs-on: ubuntu-latest
+    needs: [gpu-dx12-slices]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    steps:
+      - name: Require all DX12 slices to pass
+        run: |
+          echo "gpu-dx12-slices: ${{ needs.gpu-dx12-slices.result }}"
+          if [ "${{ needs.gpu-dx12-slices.result }}" != "success" ]; then
+            exit 1
+          fi
 
   doc:
     name: Docs

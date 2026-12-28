@@ -18,12 +18,15 @@
 //! ferrotensor-cli pack --model DIR --out model.ft.gguf
 //! ```
 
+mod autotune;
 mod chat;
 mod chat_tui;
+mod checkpointing;
 mod classify;
 mod dpo;
 mod export_gguf;
 mod finetune;
+mod fused_optim;
 mod http;
 mod info;
 mod keep_best;
@@ -43,7 +46,9 @@ mod qwen4_run;
 mod reply_text;
 mod serve;
 mod speculate;
+mod tune;
 
+use checkpointing::{Position, Preempted, Preemption, RunShape, Saver};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ferrotensor_autograd::{no_grad, OptimizerLoad, WarmupCosineScheduler};
 use ferrotensor_backend::q4::Q4Group;
@@ -51,21 +56,25 @@ use ferrotensor_backend::{
     ComputeEngine, ContextError, DType, KernelTiming, MemoryCategory, PendingReadback,
     UnifiedTensor, WgpuContext,
 };
-use ferrotensor_graph::family::family_spec;
+use ferrotensor_graph::family::{family_spec, FamilySpec};
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
-use ferrotensor_graph::model_builder::{module_matches, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
+use ferrotensor_graph::model_builder::{
+    module_matches, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
+};
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
-    apply_checkpoint, load_lora_checkpoint, read_kept_best, save_lora_checkpoint,
-    save_lora_checkpoint_kept, upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint,
-    LoraMetadata, Q4Record, TrainingCheckpoint, TrainingState,
+    apply_checkpoint, load_lora_checkpoint, moments_path, read_kept_best, save_lora_checkpoint,
+    upgrade_optimizer_names, KeepBestState, KeptBest, LoraCheckpoint, LoraMetadata, Q4Record,
+    TrainingCheckpoint, TrainingState,
 };
+use ferrotensor_trainer::digest::Digest;
 use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_peft_adapter};
 use ferrotensor_trainer::pissa;
+use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
-    build_sft_example, chunked_head_loss, head_chunk_rows, masked_cross_entropy_from_logits,
-    DataLoader, Dataset, FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
+    FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -84,7 +93,8 @@ const MIB: u64 = 1024 * 1024;
 /// exit with 2.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Exit {
-    /// The command did what was asked.
+    /// The command did what was asked, or a training run saved and stopped on
+    /// SIGTERM or SIGUSR1.
     Success = 0,
     /// It failed while running: I/O, the GPU, a kernel out of tolerance.
     RuntimeError = 1,
@@ -103,9 +113,15 @@ impl Exit {
             error.downcast_ref::<ContextError>(),
             Some(ContextError::NoAdapter { .. })
         );
-        if error.is::<Interrupted>() {
+        let unsupported_model_type = matches!(
+            error.downcast_ref::<BuildError>(),
+            Some(BuildError::UnsupportedModelType { .. })
+        );
+        if error.is::<checkpointing::Preempted>() {
+            Self::Success
+        } else if error.is::<Interrupted>() {
             Self::Interrupted
-        } else if no_adapter || error.is::<Unmet>() {
+        } else if no_adapter || error.is::<Unmet>() || unsupported_model_type {
             Self::Unmet
         } else {
             Self::RuntimeError
@@ -186,23 +202,56 @@ fn catch_interrupt(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> std:
     Ok(())
 }
 
+/// Writes `text` and flushes `out`, skipping empty chunks.
+fn write_stream_text(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Writes `value` as one pretty JSON object followed by a newline and flushes.
+fn write_json_pretty(out: &mut impl std::io::Write, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Writes `value` as one compact JSON line followed by a newline and flushes.
+fn write_json_line(out: &mut impl std::io::Write, value: &impl serde::Serialize) -> Result<()> {
+    let text = serde_json::to_string(value)?;
+    writeln!(out, "{text}")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Prints `value` as the one JSON object a `--json` run writes to stdout.
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    write_json_pretty(&mut out, value)
+}
+
+/// Prints `value` as one JSON line on stdout (`chat --json`).
+pub(crate) fn print_json_line(value: &impl serde::Serialize) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_json_line(&mut out, value)
 }
 
 /// Writes generated text as it arrives: to stdout, or to stderr when stdout
 /// carries `--json` output.
-fn stream_text(text: &str, json: bool) {
+fn stream_text(text: &str, json: bool) -> std::io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
     if json {
-        eprint!("{text}");
-        return;
+        let mut err = std::io::stderr().lock();
+        let _ = write_stream_text(&mut err, text);
+        return Ok(());
     }
-    let mut stdout = std::io::stdout();
-    if let Err(e) = write!(stdout, "{text}").and_then(|()| stdout.flush()) {
-        log::warn!("cannot write generated text: {e}");
-    }
+    let mut out = std::io::stdout().lock();
+    write_stream_text(&mut out, text)
 }
 
 /// Fine-tune, evaluate and sample from small language models on the GPU
@@ -250,6 +299,8 @@ enum Command {
     Monitor,
     /// Show the GPUs wgpu can use and, with --check, test the kernels on one.
     Info(info::InfoArgs),
+    /// Run the four hardware calibration probes and cache the measured GPU profile.
+    Tune(tune::TuneArgs),
     /// Pick the largest LoRA batch size, sequence length and checkpointing
     /// setting expected to fit this machine's GPU memory.
     Plan(plan::PlanArgs),
@@ -495,15 +546,21 @@ struct TrainArgs {
     /// --keep-best run the adapter and its state files are one checkpoint of
     /// the best step, so the run continues from the best step; to continue an
     /// interrupted run from its last step, resume from the .last file of its
-    /// --save-every or Ctrl-C save. With --keep-best again, the adapter file
-    /// brings back the best step and its held-out loss (it carries them in its
-    /// metadata; the state file adds the count for --patience), so the run keeps
-    /// the best of all its parts (use the same --eval-data and the same output
-    /// folder); an adapter without them starts that record empty and says so.
+    /// --save-every, Ctrl-C, SIGTERM or SIGUSR1 save. With --keep-best again,
+    /// the adapter file brings back the best step and its held-out loss (it
+    /// carries them in its metadata; the state file adds the count for
+    /// --patience), so the run keeps the best of all its parts (use the same
+    /// --eval-data and the same output folder); an adapter without them starts
+    /// that record empty and says so.
     #[arg(long, value_name = "FILE")]
     resume: Option<PathBuf>,
-    /// Peak learning rate.
-    #[arg(long, default_value_t = 2e-4)]
+    /// Peak learning rate. With --optimizer muon it is that of the AdamW side,
+    /// and its default is then 3e-4.
+    #[arg(
+        long,
+        default_value_t = 2e-4,
+        default_value_if("optimizer", "muon", pretrain::MUON_ADAMW_LR)
+    )]
     lr: f32,
     /// Linear warmup steps before cosine decay to lr/10.
     #[arg(long, default_value_t = 10)]
@@ -528,6 +585,8 @@ struct TrainArgs {
     /// Batches per optimizer step.
     #[arg(long, default_value_t = 4)]
     grad_accum: usize,
+    #[command(flatten)]
+    fused: fused_optim::FusedOptimArgs,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -540,13 +599,30 @@ struct TrainArgs {
     /// takes the value saved with the optimizer state.
     #[arg(long, default_value_t = pretrain::DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
     adam_beta2: f32,
-    /// The optimizer; `pretrain` sets it, every other command uses AdamW.
-    #[arg(skip)]
+    /// Optimizer of the trainable weights. `muon` updates the 2-D hidden
+    /// matrices with Muon at --muon-lr and every other parameter with AdamW at
+    /// --lr. A LoRA run has no such matrix (its factors stay with AdamW), so
+    /// `muon` needs --train-modules other than lora, such as all. --resume
+    /// needs the optimizer of the first run.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = pretrain::OptimizerKind::Adamw,
+        visible_alias = "optim"
+    )]
     optimizer: pretrain::OptimizerKind,
+    #[command(flatten)]
+    muon: pretrain::MuonArgs,
     /// The number format of the matmuls; `pretrain` sets it, every other
     /// command trains in f32.
     #[arg(skip)]
     precision: pretrain::Precision,
+    /// Optional fused projection override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) fuse_override: Option<FuseChoice>,
+    /// Optional cooperative flash-attention override supplied by whole-plan search.
+    #[arg(skip)]
+    pub(crate) flash_override: Option<tune::FlashChoice>,
     /// LoRA rank.
     #[arg(long, default_value_t = 8)]
     lora_rank: usize,
@@ -627,15 +703,24 @@ struct TrainArgs {
     /// Generate from this prompt after training (a quick sanity check).
     #[arg(long)]
     sample_prompt: Option<String>,
-    /// Consumer-hardware preset: seq-len 128, rank 4, grad-accum 8 unless set.
+    /// Consumer-hardware preset: seq-len 128, rank 4 (alpha 8), grad-accum 8 unless set.
     #[arg(long)]
     lite: bool,
+    /// Which `--lite`-managed flags were explicitly given on the command line.
+    #[arg(skip)]
+    pub(crate) lite_given: LiteGiven,
     /// Recompute each decoder block during backward instead of keeping its
     /// activations: less GPU memory for a second forward pass through every
     /// block per step. Printed losses and gradient norms are unchanged in the
     /// measured runs.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Most GPU memory for the logits of lm_head and their gradient. A
+    /// micro-batch that needs more runs the head and the loss in chunks, with
+    /// the same loss and gradients. It also bounds the --eval-data loss
+    /// [default: 128, and never less than 256 rows of logits].
+    #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+    head_memory_mib: Option<u64>,
     /// Pad each micro-batch to a multiple of this many tokens (the padding is
     /// left out of the loss) [default: 32 for a micro-batch of up to two
     /// sequences, the longest sequence for a larger one].
@@ -671,6 +756,72 @@ struct TrainArgs {
     json: bool,
 }
 
+/// Which `--lite`-managed `train` flags were explicitly passed on the command
+/// line.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiteGiven {
+    pub(crate) tracked: bool,
+    pub(crate) seq_len: bool,
+    pub(crate) lora_rank: bool,
+    pub(crate) lora_alpha: bool,
+    pub(crate) grad_accum: bool,
+}
+
+impl LiteGiven {
+    fn from_matches(matches: Option<&clap::ArgMatches>) -> Self {
+        use clap::parser::ValueSource;
+        let given = |id: &str| {
+            matches
+                .and_then(|m| m.value_source(id))
+                .is_some_and(|src| src == ValueSource::CommandLine)
+        };
+        Self {
+            tracked: matches.is_some(),
+            seq_len: given("seq_len"),
+            lora_rank: given("lora_rank"),
+            lora_alpha: given("lora_alpha"),
+            grad_accum: given("grad_accum"),
+        }
+    }
+}
+
+impl TrainArgs {
+    /// Applies the `--lite` preset to any setting the user did not explicitly
+    /// pass on the command line.
+    fn apply_lite(&mut self) {
+        if !self.lite {
+            return;
+        }
+        let (seq_set, rank_set, alpha_set, accum_set) = if self.lite_given.tracked {
+            (
+                self.lite_given.seq_len,
+                self.lite_given.lora_rank,
+                self.lite_given.lora_alpha,
+                self.lite_given.grad_accum,
+            )
+        } else {
+            (
+                self.data.seq_len != 256,
+                self.lora_rank != 8,
+                (self.lora_alpha - 16.0).abs() > f32::EPSILON,
+                self.grad_accum != 4,
+            )
+        };
+        if !seq_set {
+            self.data.seq_len = 128;
+        }
+        if !rank_set {
+            self.lora_rank = 4;
+            if !alpha_set {
+                self.lora_alpha = 8.0;
+            }
+        }
+        if !accum_set {
+            self.grad_accum = 8;
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 struct EvalArgs {
     #[command(flatten)]
@@ -682,6 +833,12 @@ struct EvalArgs {
     /// also works; the model then loads in f32.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
+    /// Most GPU memory for the logits of lm_head, counted with a gradient of
+    /// their size as in training. An example that needs more runs the head and
+    /// the loss in chunks, with the same loss [default: 128, and never less
+    /// than 256 rows of logits].
+    #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+    head_memory_mib: Option<u64>,
     /// Print the result as one JSON object.
     #[arg(long)]
     json: bool,
@@ -904,6 +1061,7 @@ fn main() {
         Command::Generate(args) => args.json,
         Command::Chat(args) => args.json,
         Command::Info(args) => args.json,
+        Command::Tune(args) => args.json,
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
         Command::ExportGguf(args) => args.json,
@@ -919,6 +1077,12 @@ fn main() {
     }));
     let code = match outcome.unwrap_or_else(gpu_stall_or_resume) {
         Ok(code) => code,
+        Err(e) if e.is::<checkpointing::Preempted>() => {
+            if let Some(preempted) = e.downcast_ref::<checkpointing::Preempted>() {
+                preempted.report(json);
+            }
+            Exit::for_error(e.as_ref())
+        }
         Err(e) => {
             let interrupted = e.downcast_ref::<Interrupted>();
             if let Some(i) = interrupted {
@@ -931,13 +1095,20 @@ fn main() {
                     error["saved"] = serde_json::json!(i.saved);
                     error["resume"] = serde_json::json!(i.resume);
                 }
-                if one_line {
-                    println!("{error}");
-                } else {
-                    println!("{error:#}");
+                let wrote = {
+                    let mut out = std::io::stdout().lock();
+                    let res = if one_line {
+                        writeln!(out, "{error}")
+                    } else {
+                        writeln!(out, "{error:#}")
+                    };
+                    res.and_then(|()| out.flush())
+                };
+                if wrote.is_err() && interrupted.is_none() {
+                    let _ = writeln!(std::io::stderr(), "error: {e}");
                 }
             } else if interrupted.is_none() {
-                eprintln!("error: {e}");
+                let _ = writeln!(std::io::stderr(), "error: {e}");
             }
             Exit::for_error(e.as_ref())
         }
@@ -953,7 +1124,8 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
                 .map_or_else(finetune::UserSet::default, finetune::UserSet::from_matches);
             finetune::run(*args, user_set)?;
         }
-        Command::Train(args) => {
+        Command::Train(mut args) => {
+            args.lite_given = LiteGiven::from_matches(matches.subcommand_matches("train"));
             let summary = pollster::block_on(train(*args))?;
             if json {
                 print_json(&summary)?;
@@ -962,11 +1134,18 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Eval(args) => pollster::block_on(eval(args))?,
         Command::Generate(args) => pollster::block_on(generate(args))?,
         Command::Chat(args) => pollster::block_on(chat::run(args))?,
-        Command::Serve(args) => pollster::block_on(serve::run(args))?,
+        Command::Serve(mut args) => {
+            args.max_context_set = matches
+                .subcommand_matches("serve")
+                .and_then(|m| m.value_source("max_context"))
+                .is_some_and(|src| src == clap::parser::ValueSource::CommandLine);
+            pollster::block_on(serve::run(args))?;
+        }
         Command::ClassifyTrain(args) => pollster::block_on(classify::classify_train(*args))?,
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
         Command::Info(args) => return info::run(args),
+        Command::Tune(args) => return tune::run_tune(args),
         Command::Plan(args) => {
             let given = plan::given_flags(matches.subcommand_matches("plan"));
             return plan::run(args, &given);
@@ -990,33 +1169,88 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
 // ---------------------------------------------------------------------------
 // Model loading
 
-struct Loaded {
-    ctx: Arc<WgpuContext>,
-    engine: Arc<ComputeEngine>,
-    tokenizer: Tokenizer,
-    config: Lfm2Config,
-    /// The memory-mapped checkpoint, until `build_model` takes it.
-    weights: std::cell::Cell<Option<WeightsContext>>,
-    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
-    /// and `chat` apply when no `--lora` is given.
-    packed_adapter: Option<LoraCheckpoint>,
-    f16_weights: bool,
-    /// The weights `--q4-weights` stores at 4 bits; `None` without it.
-    q4: Option<Q4Selection>,
-    /// Whether `--q8-weights` stores the linear weights at 8 bits.
-    q8: bool,
+/// `--head-memory-mib` in bytes.
+pub(crate) fn head_memory_bytes(mib: u64) -> u64 {
+    mib.saturating_mul(1 << 20)
 }
 
-async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
+pub(crate) struct Loaded {
+    pub(crate) ctx: Arc<WgpuContext>,
+    pub(crate) engine: Arc<ComputeEngine>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) config: Lfm2Config,
+    family: FamilySpec,
+    /// The memory-mapped checkpoint, until `build_model` takes it.
+    pub(crate) weights: std::cell::Cell<Option<WeightsContext>>,
+    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`,
+    /// `chat` and `serve` apply when no `--lora` is given.
+    packed_adapter: Option<LoraCheckpoint>,
+    /// Whether the model was loaded from a `.ft.gguf` FerroPack file.
+    is_pack: bool,
+    pub(crate) f16_weights: bool,
+    /// The weights `--q4-weights` stores at 4 bits; `None` without it.
+    pub(crate) q4: Option<Q4Selection>,
+    /// Whether `--q8-weights` stores the linear weights at 8 bits.
+    pub(crate) q8: bool,
+    /// Most bytes for the logits of `lm_head` and their gradient, from
+    /// `--head-memory-mib`; `None` for the trainer's default.
+    pub(crate) head_memory: Option<u64>,
+}
+
+/// Writes one stderr note when `assumed` is `Some` and `quiet` is false.
+pub(crate) fn emit_assumed_model_type(assumed: Option<&'static str>, quiet: bool) {
+    if !quiet {
+        if let Some(kind) = assumed {
+            eprintln!("note: config.json has no model_type; assuming {kind}");
+        }
+    }
+}
+
+/// Writes one stderr note when `spec` assumed a fallback `model_type` and
+/// `quiet` is false.
+pub(crate) fn note_assumed_model_type(spec: &FamilySpec, quiet: bool) {
+    emit_assumed_model_type(spec.assumed_model_type, quiet);
+}
+
+/// Opens `--model`, parses `config.json`, and checks `model_type` via
+/// [`family_spec`] before reading datasets.
+fn preflight_model_family(args: &ModelArgs) -> Result<()> {
+    let source = open_model(&args.model)?;
+    let config = source.config()?;
+    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    Ok(())
+}
+
+pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
 
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
+    load_base_opts(args, timing, quiet, !quiet).await
+}
+
+/// [`load_base_with`], with separate control over the omitted-`model_type`
+/// stderr note so `finetune` does not emit it twice when calling `train`.
+async fn load_base_opts(
+    args: &ModelArgs,
+    timing: KernelTiming,
+    quiet: bool,
+    note_model_type: bool,
+) -> Result<Loaded> {
     let source = open_model(&args.model)?;
+    let is_pack = matches!(source, model_id::ModelSource::Pack(_));
     let config = source.config()?;
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    if let Some(desc) = config.pre_quantized_description() {
+        return Err(unmet(format!(
+            "{}: this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)",
+            source.config_label().display()
+        )));
+    }
+    let family = family_spec(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    note_assumed_model_type(&family, quiet || !note_model_type);
     let tokenizer = source.tokenizer()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.
@@ -1071,11 +1305,14 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
         engine,
         tokenizer,
         config,
+        family,
         weights: std::cell::Cell::new(Some(weights)),
         packed_adapter,
+        is_pack,
         f16_weights: !args.f32_weights,
         q4,
         q8: args.q8_weights,
+        head_memory: None,
     })
 }
 
@@ -1204,10 +1441,23 @@ fn build_model_sharing(
             "note: the file holds trained base weights, so the model loads them as f32 and --q4-weights is not applied"
         );
     }
+    build_model_from_weights(base, &weights, saved, trainable_base, shared_head)
+}
+
+/// Builds a model from an open [`WeightsContext`] without consuming `base.weights`,
+/// shared by normal loading and `--autotune-plan` trials.
+pub(crate) fn build_model_from_weights(
+    base: &Loaded,
+    weights: &WeightsContext,
+    saved: Option<&LoraMetadata>,
+    trainable_base: bool,
+    shared_head: bool,
+) -> Result<Lfm2Model> {
+    let weights_file = saved.is_some_and(|m| m.trained_modules.is_some());
     let mut builder = Lfm2ModelBuilder::new(
         base.ctx.clone(),
         base.engine.clone(),
-        &weights,
+        weights,
         base.config.clone(),
     )
     .with_trainable_base(trainable_base)
@@ -1224,15 +1474,13 @@ fn build_model_sharing(
             target_modules: meta.target_modules.clone(),
         });
     }
-    // Every build error is a checkpoint this code cannot load: a missing or
-    // misshapen weight, or a feature it does not implement.
     builder.build().map_err(|e| unmet(e.to_string()))
 }
 
-/// Builds the model for `eval`, `generate` and `chat` with the adapter of
-/// `--lora`; without one, with the adapter in the tail of a FerroPack file,
+/// Builds the model for `eval`, `generate`, `chat` and `serve` with the adapter
+/// of `--lora`; without one, with the adapter in the tail of a FerroPack file,
 /// if it holds one.
-fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
+pub(crate) fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
     if let Some(path) = lora {
         let meta = adapter_metadata(path)?;
         let model = build_model(base, Some(&meta), false)?;
@@ -1482,7 +1730,9 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
     let config = source.config()?;
     // The refusal is the builder's, so the exit code is 2 as for every other
     // command; `export_peft_adapter` repeats it for library callers.
-    family_spec(&config).map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    let family = family_spec(&config)
+        .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
+    note_assumed_model_type(&family, false);
     let ckpt = load_lora_checkpoint(&args.lora)?;
     if let Some(modules) = ckpt
         .metadata
@@ -1511,8 +1761,20 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
         .unwrap_or_else(|| args.model.display().to_string());
     match args.format {
         AdapterFormat::Peft => {
-            let export = export_peft_adapter(&ckpt, &config, &base_model, &args.output)
-                .map_err(|e| format!("{}: {e}", args.lora.display()))?;
+            let export =
+                export_peft_adapter(&ckpt, &config, &base_model, &args.output).map_err(|e| {
+                    if e.is::<std::io::Error>() || e.is::<serde_json::Error>() {
+                        e
+                    } else {
+                        let msg = e.to_string();
+                        let out_prefix = args.output.display().to_string();
+                        if msg.starts_with(&out_prefix) {
+                            unmet(msg)
+                        } else {
+                            unmet(format!("{}: {msg}", args.lora.display()))
+                        }
+                    }
+                })?;
             println!(
                 "wrote {} ({} tensors, r {}, lora_alpha {}, targets {})",
                 args.output.display(),
@@ -1529,10 +1791,20 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
-fn load_dataset(
+pub(crate) fn load_dataset(
     args: &DataArgs,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
+) -> Result<TextDataset> {
+    let family = family_spec(config).map_err(|e| unmet(e.to_string()))?;
+    load_dataset_with_family(args, tokenizer, config, &family)
+}
+
+fn load_dataset_with_family(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+    family: &FamilySpec,
 ) -> Result<TextDataset> {
     let path = &args.data;
     if !path.is_file() {
@@ -1544,9 +1816,9 @@ fn load_dataset(
     if args.seq_len < 2 {
         return Err(unmet("--seq-len must be at least 2"));
     }
-    // A model with learned positions (GPT-2) cannot run past its table.
-    family_spec(config)
-        .and_then(|spec| spec.check_positions(config, args.seq_len, "--seq-len"))
+    // A checkpoint with learned positions (GPT-2) cannot run past its table.
+    family
+        .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
     let ext = path
         .extension()
@@ -1784,32 +2056,18 @@ async fn score_example(
     model: &Lfm2Model,
     ex: &ferrotensor_trainer::TrainingExample,
 ) -> Result<Option<(f32, usize)>> {
-    // As in training, a head whose logits and gradient would pass 1 GiB
-    // runs over row chunks, so a long example over a large vocabulary
-    // neither fills the GPU nor reads all its logits to the host.
-    let chunk_rows = head_chunk_rows(ex.input_ids.len(), base.config.vocab_size)
-        .filter(|_| model.supports_head_input());
-    Ok(if let Some(chunk_rows) = chunk_rows {
-        let hidden = no_grad(|| model.forward_head_input(&base.engine, &ex.input_ids, None, None))
-            .ok_or("the model gave no hidden states for the chunked evaluation")?;
-        chunked_head_loss(
-            &model.lm_head,
-            &hidden,
-            &ex.target_ids,
-            &ex.loss_mask,
-            chunk_rows,
-            &base.engine,
-        )?
-    } else {
-        let logits = no_grad(|| model.forward(&base.engine, &ex.input_ids, 0, None, None));
-        let host = logits.data.to_vec(&base.ctx).await?;
-        masked_cross_entropy_from_logits(
-            &host,
-            base.config.vocab_size,
-            &ex.target_ids,
-            &ex.loss_mask,
-        )
-    })
+    // As in training, only the supervised positions reach the head, in chunks
+    // within the head memory bound, so no example holds its whole logits on
+    // the GPU or reads them to the host.
+    Ok(supervised_head_loss(
+        model,
+        &base.engine,
+        &ex.input_ids,
+        &ex.target_ids,
+        &ex.loss_mask,
+        base.head_memory
+            .unwrap_or_else(|| default_head_memory_limit(model.lm_head.out_features())),
+    )?)
 }
 
 /// Scores held-out preference pairs during `train --task dpo`, prints the
@@ -1849,14 +2107,18 @@ fn dpo_eval_line(
 async fn eval(args: EvalArgs) -> Result<()> {
     // A preference file is read before the model loads, so a bad one fails
     // without a GPU.
-    let preferences = (args.data.task == Task::Dpo)
-        .then(|| dpo::read_records(&args.data))
-        .transpose()?;
-    let base = load_base(&args.model, KernelTiming::Off).await?;
+    let preferences = if args.data.task == Task::Dpo {
+        preflight_model_family(&args.model)?;
+        Some(dpo::read_records(&args.data)?)
+    } else {
+        None
+    };
+    let mut base = load_base(&args.model, KernelTiming::Off).await?;
+    base.head_memory = args.head_memory_mib.map(head_memory_bytes);
     if let Some(records) = &preferences {
         return dpo::eval(&args, &base, records);
     }
-    let ds = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+    let ds = load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
     let model = build_with_adapter(&base, args.lora.as_deref())?;
     let t = Instant::now();
     let (loss, tokens, f16_overflows) = evaluate_counted(&base, &model, &ds, usize::MAX).await?;
@@ -1906,7 +2168,7 @@ struct EvalSummary {
 // generate
 
 async fn generate(args: GenerateArgs) -> Result<()> {
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_run::detect(&args.model.model)? {
         return qwen4_run::generate(args, input).await;
     }
     if args.qwen4.read_ahead() != ReadAheadArg::Off {
@@ -1926,7 +2188,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         fuse_for_decode(&base, &mut model)?;
     }
     let mut sampler = args.sampling.sampler()?;
-    let prompt = if args.raw {
+    let mut prompt = if args.raw {
         let ids = base.tokenizer.encode(&args.prompt)?;
         Prompt::raw(&base.tokenizer, &base.config, ids)
     } else {
@@ -1971,6 +2233,9 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         base.ctx.try_synchronize()?;
     }
     let start = profile_report::GpuMark::now(&base.ctx);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    prompt.cancel = Some(Arc::clone(&cancel));
+    let mut write_err: Option<std::io::Error> = None;
     let decoded = generate_tokens(
         &base,
         &model,
@@ -1981,11 +2246,19 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         args.speculate.max_draft(),
         |delta| {
             text.push_str(delta);
-            stream_text(delta, args.json);
+            if write_err.is_none() {
+                if let Err(err) = stream_text(delta, args.json) {
+                    write_err = Some(err);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         },
     )
     .await?;
-    stream_text("\n", args.json);
+    if let Some(err) = write_err {
+        return Err(err.into());
+    }
+    stream_text("\n", args.json)?;
     let mut summary = GenerateSummary::new(text, prompt.ids.len(), &decoded, kv_cache);
     eprintln!("{}", summary.stats_line());
     if args.profile {
@@ -2210,14 +2483,18 @@ impl Prompt {
         prompt
     }
 
+    /// Whether the caller set the cancel flag.
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Whether the reply ends after the text `emitted` so far: it holds a
     /// stop string, or the caller set the cancel flag.
+    #[cfg(test)]
     fn halted(&self, emitted: &str) -> bool {
-        earliest_stop_text(emitted, &self.stop_text).is_some()
-            || self
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        earliest_stop_text(emitted, &self.stop_text).is_some() || self.cancelled()
     }
 }
 
@@ -2290,7 +2567,6 @@ async fn generate_tokens(
     }
     let mut tokens = prompt.ids.clone();
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
     let start = Instant::now();
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
@@ -2388,6 +2664,7 @@ async fn generate_tokens(
             f16_overflows,
         });
     }
+    let mut chars = reply_text::ReplyChars::default();
     let mut decode_steps = 0;
     while generated.len() < max_new {
         if prompt.stop.contains(&next) {
@@ -2396,14 +2673,11 @@ async fn generate_tokens(
         generated.push(next);
         tokens.push(next);
         let text = base.tokenizer.decode(&generated)?;
-        if let Some(delta) = text.strip_prefix(printed.as_str()) {
-            emit(delta);
-            printed = text;
-        }
+        let halted = chars.step(&text, prompt, &mut emit);
         // Nothing would sample from the logits after the last token, or
         // after a stop string or a cancel: the token is not fed, as at
         // `max_new`.
-        if generated.len() == max_new || prompt.halted(&printed) {
+        if generated.len() == max_new || halted {
             break;
         }
         let logits = no_grad(|| match cache.as_deref_mut() {
@@ -2413,6 +2687,7 @@ async fn generate_tokens(
         next = sample_last_row(base, sampler, &logits.data).await?;
         decode_steps += 1;
     }
+    chars.finish(&mut emit);
     Ok(Decoded {
         new_tokens: generated.len(),
         cached_tokens,
@@ -2481,7 +2756,7 @@ fn decode_ahead(
     // Steps recorded so far; the next one writes position `held + issued`.
     let mut issued = 0;
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
+    let mut chars = reply_text::ReplyChars::default();
     let mut decode_steps = 0;
     let mut recorded: Option<AheadStep> = None;
     let mut stopped = false;
@@ -2492,15 +2767,12 @@ fn decode_ahead(
         }
         generated.push(next);
         let text = base.tokenizer.decode(&generated)?;
-        if let Some(delta) = text.strip_prefix(printed.as_str()) {
-            emit(delta);
-            printed = text;
-        }
+        let halted = chars.step(&text, prompt, emit);
         // Nothing would pick a token after the last one, or after a stop
         // string or a cancel. The loop ends as at `max_new`: the step that
         // fed this token wrote a slot past the cache ids, which the next
         // step writes again.
-        if generated.len() == max_new || prompt.halted(&printed) {
+        if generated.len() == max_new || halted {
             break;
         }
         // The step that picks the token after `next`: recorded by the last
@@ -2524,6 +2796,7 @@ fn decode_ahead(
         token = step.picks;
         decode_steps += 1;
     }
+    chars.finish(emit);
     // The tokens a step fed: all of them after a stop token, which the loop
     // that reads first feeds before it samples the stop, and all but the last
     // at `max_new`.
@@ -2582,7 +2855,7 @@ const EMBED_TOKENS: &str = "model.embed_tokens.weight";
 /// Parameter name of the output head's weight.
 const LM_HEAD: &str = "lm_head.weight";
 
-fn select_train_params(
+pub(crate) fn select_train_params(
     model: &Lfm2Model,
     modules: &str,
 ) -> Result<HashMap<String, ferrotensor_autograd::Tensor>> {
@@ -2720,38 +2993,178 @@ struct LossScalerRecord {
 /// Whether the batches of an SFT run are cut from examples sorted by length.
 /// Other tasks keep the plain shuffle: packed pretraining rows have one
 /// length, and a run of several processes does not shuffle.
-fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
+pub(crate) fn length_buckets_on(args: &TrainArgs, distributed: bool) -> bool {
     !args.no_length_buckets && args.data.task == Task::Sft && !distributed
+}
+
+/// Selects trainable parameters, freezes unselected base weights, sorts them
+/// in deterministic legacy order, and tags them in the memory tracker.
+pub(crate) fn prepare_train_params(
+    model: Lfm2Model,
+    train_modules: &str,
+    lora_on: bool,
+) -> Result<(
+    Lfm2Model,
+    HashMap<String, ferrotensor_autograd::Tensor>,
+    Vec<ferrotensor_autograd::Tensor>,
+)> {
+    let named_params = select_train_params(&model, train_modules)?;
+    let model = if lora_on {
+        model
+    } else {
+        model.with_trainable_base_weights(|name| named_params.contains_key(name))?
+    };
+    let train_params: Vec<_> = {
+        let mut names: Vec<&String> = named_params.keys().collect();
+        names.sort_by_cached_key(|n| legacy_llama_name(n).unwrap_or_else(|| n.to_string()));
+        names.into_iter().map(|n| named_params[n].clone()).collect()
+    };
+    ferrotensor_trainer::memory::tag_trainable(&train_params);
+    Ok((model, named_params, train_params))
+}
+
+/// Builds the configured optimizer (including LoRA+ scaling when requested),
+/// shared between `train_with_flag` and `--autotune-plan` trials.
+pub(crate) fn build_training_optimizer(
+    args: &TrainArgs,
+    engine: Arc<ComputeEngine>,
+    named_params: &HashMap<String, ferrotensor_autograd::Tensor>,
+    quiet: bool,
+) -> Result<Box<dyn ferrotensor_autograd::Optimizer>> {
+    if let Some(ratio) = args.lora_plus_ratio {
+        if args.optimizer != pretrain::OptimizerKind::Adamw {
+            return Err(unmet(format!(
+                "--lora-plus-ratio needs the adamw optimizer, not {}",
+                args.optimizer.state_kind()
+            )));
+        }
+        let b_params: Vec<_> = named_params
+            .iter()
+            .filter(|(name, _)| lora_variants::is_lora_b(name))
+            .map(|(_, t)| t.clone())
+            .collect();
+        if b_params.is_empty() {
+            return Err(unmet(
+                "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
+                 (check --lora-targets)",
+            ));
+        }
+        let mut adamw = ferrotensor_autograd::AdamW::new(engine, args.lr);
+        adamw.weight_decay = args.weight_decay;
+        adamw.beta2 = args.adam_beta2;
+        adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
+        if !quiet {
+            eprintln!(
+                "lora+:  {} B matrices train at {ratio} x the learning rate",
+                b_params.len()
+            );
+        }
+        Ok(Box::new(adamw))
+    } else {
+        pretrain::build_optimizer(
+            args.optimizer,
+            engine,
+            args.lr,
+            &args.muon,
+            args.weight_decay,
+            args.adam_beta2,
+            named_params,
+        )
+    }
+}
+
+/// Builds the SFT [`DataLoader`] with the exact shuffle, seed, and
+/// length-bucketing configuration used by training.
+pub(crate) fn build_sft_loader(
+    dataset: TextDataset,
+    batch_size: usize,
+    pad_token_id: u32,
+    args: &TrainArgs,
+    distributed: bool,
+) -> DataLoader<TextDataset> {
+    let mut loader =
+        DataLoader::new_with_pad_token(dataset, batch_size, !distributed, pad_token_id)
+            .with_seed(args.seed);
+    if length_buckets_on(args, distributed) {
+        loader = loader.with_length_buckets();
+    }
+    loader
+}
+
+/// Configures a [`Trainer`] with the scheduler, clipping, length-bucket padding,
+/// deferred loss readback, dynamic loss scaler, and dropout seed used by training.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Trainer constructor ensuring exact parity between train_with_flag and autotune trials"
+)]
+pub(crate) fn configure_trainer(
+    model: Lfm2Model,
+    optimizer: Box<dyn ferrotensor_autograd::Optimizer>,
+    ctx: Arc<WgpuContext>,
+    engine: Arc<ComputeEngine>,
+    args: &TrainArgs,
+    grad_accum: usize,
+    micro_per_step: usize,
+    total_steps: usize,
+    mixed: bool,
+    head_memory: Option<u64>,
+) -> Trainer {
+    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
+    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
+    let mut trainer = Trainer::new(model, optimizer, ctx, engine.clone())
+        .with_grad_accum_steps(micro_per_step)
+        .with_fused_optim(args.fused.enabled(grad_accum))
+        .with_clip_grad_norm(args.grad_clip)
+        .with_lr_scheduler(Box::new(scheduler))
+        .with_deferred_loss_readback();
+    trainer.head_memory_limit = head_memory;
+    if let Some(tokens) = args.length_bucket {
+        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
+    }
+    if mixed || engine.coop_matmul_active() {
+        trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    trainer.dropout_seed = args.seed;
+    trainer
 }
 
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_flag(args, &interrupted, true).await
+    train_with_options(args, &interrupted, true, &Preemption::default(), true).await
+}
+
+/// Runs `train` after the caller (`finetune`) has already emitted any
+/// omitted-`model_type` note.
+pub(crate) async fn train_without_family_note(args: TrainArgs) -> Result<TrainSummary> {
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    train_with_options(args, &interrupted, true, &Preemption::default(), false).await
 }
 
 /// [`train`] with the flag its loop reads after every optimizer step: when it
 /// is set, the loop saves as `--save-every` does and ends with
-/// [`Interrupted`]. `catch_sigint` makes a SIGINT set it, once the model is
-/// loaded and the loop is about to start.
+/// [`Interrupted`]. `catch_signals` makes a SIGINT set it, once the model is
+/// loaded and the loop is about to start, and SIGTERM and SIGUSR1 set
+/// `preemption`, after which the loop saves at the end of the next
+/// micro-batch and ends with [`Preempted`].
+#[cfg(test)]
 async fn train_with_flag(
+    args: TrainArgs,
+    interrupted: &Arc<std::sync::atomic::AtomicBool>,
+    catch_signals: bool,
+    preemption: &Preemption,
+) -> Result<TrainSummary> {
+    train_with_options(args, interrupted, catch_signals, preemption, true).await
+}
+
+async fn train_with_options(
     mut args: TrainArgs,
     interrupted: &Arc<std::sync::atomic::AtomicBool>,
-    catch_sigint: bool,
+    catch_signals: bool,
+    preemption: &Preemption,
+    note_model_type: bool,
 ) -> Result<TrainSummary> {
-    if args.lite {
-        // Explicit flags win; only defaults are replaced.
-        if args.data.seq_len == 256 {
-            args.data.seq_len = 128;
-        }
-        if args.lora_rank == 8 {
-            args.lora_rank = 4;
-            args.lora_alpha = 8.0;
-        }
-        if args.grad_accum == 4 {
-            args.grad_accum = 8;
-        }
-    }
+    args.apply_lite();
     keep_best::validate(
         args.keep_best,
         args.patience,
@@ -2765,6 +3178,7 @@ async fn train_with_flag(
         ));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
+    pretrain::check_muon(args.optimizer, &args.muon, args.lr)?;
     lora_variants::validate(
         args.rslora,
         args.lora_plus_ratio,
@@ -2792,6 +3206,12 @@ async fn train_with_flag(
         return Err(unmet("--resume is not supported with --world-size > 1 yet"));
     }
     let is_root = args.rank == 0;
+    // Taken over before the model loads, so that a preemption during the load
+    // stops the run after its first micro-batch instead of killing it.
+    // Several processes cannot resume, so they keep the default.
+    if catch_signals && !distributed {
+        preemption.listen()?;
+    }
 
     // Preference files are read before the model loads, so a bad file or an
     // unsupported flag fails without a GPU.
@@ -2807,6 +3227,7 @@ async fn train_with_flag(
             args.train_modules.eq_ignore_ascii_case("lora"),
             args.world_size,
         )?;
+        preflight_model_family(&args.model)?;
         let eval_records = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
@@ -2821,10 +3242,23 @@ async fn train_with_flag(
         (None, None)
     };
 
-    let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    let mut base = load_base_opts(
+        &args.model,
+        profile_report::kernel_timing(args.profile),
+        false,
+        note_model_type,
+    )
+    .await?;
+    base.head_memory = args.head_memory_mib.map(head_memory_bytes);
     let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
-            Some(records) => dpo::build_pairs(records, &args.data, &base.tokenizer, &base.config)?,
+            Some(records) => dpo::build_pairs(
+                records,
+                &args.data,
+                &base.tokenizer,
+                &base.config,
+                &base.family,
+            )?,
             None => Vec::new(),
         };
         let eval_pairs = match &dpo_eval_records {
@@ -2839,19 +3273,26 @@ async fn train_with_flag(
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
+                    &base.family,
                 )?)
             }
             None => None,
         };
         (TextDataset::new(), pairs, None, eval_pairs)
     } else {
-        let dataset = load_dataset(&args.data, &base.tokenizer, &base.config)?;
+        let dataset =
+            load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(load_dataset(&eval_args, &base.tokenizer, &base.config)?)
+                Some(load_dataset_with_family(
+                    &eval_args,
+                    &base.tokenizer,
+                    &base.config,
+                    &base.family,
+                )?)
             }
             None => None,
         };
@@ -2871,6 +3312,9 @@ async fn train_with_flag(
     let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
     // The file to resume is read now: a PiSSA adapter says which residual
     // base weights it was trained on, and the model must be built on them.
+    if let Some(path) = &args.resume {
+        checkpointing::finish_save(path)?;
+    }
     let resume_file = match &args.resume {
         Some(path) => Some(read_adapter(path)?),
         None => None,
@@ -2946,6 +3390,15 @@ async fn train_with_flag(
         if let Some(saved) = &resumed_pissa_base {
             copy_residual(saved, residual)?;
         } else {
+            // The state of an earlier run in the same place goes first: a
+            // resume of this run must not load it over the new residual.
+            let state = state_path_for(&adapter_path);
+            for stale in [moments_path(&state), state] {
+                if stale.is_file() {
+                    fs::remove_file(&stale)
+                        .map_err(|e| format!("cannot remove {}: {e}", stale.display()))?;
+                }
+            }
             let started = Instant::now();
             let prepared = with_weights(&base, |weights| {
                 pissa::prepare(
@@ -3010,23 +3463,8 @@ async fn train_with_flag(
     };
     let q4_weights = q4_record(&base, &model);
     let q8_weights = q8_record(&base, &model);
-    let named_params = select_train_params(&model, &args.train_modules)?;
-    // Base weights outside the selection are frozen, so backward neither
-    // computes nor keeps a gradient the optimizer would never use.
-    let model = if lora_on {
-        model
-    } else {
-        model.with_trainable_base_weights(|name| named_params.contains_key(name))?
-    };
-    let train_params: Vec<_> = {
-        let mut names: Vec<&String> = named_params.keys().collect();
-        // Sorted by the names Llama blocks had before they took Hugging Face
-        // names, so the parameter order (and the gradient-norm sum) is the
-        // same as in earlier releases.
-        names.sort_by_cached_key(|n| legacy_llama_name(n).unwrap_or_else(|| n.to_string()));
-        names.into_iter().map(|n| named_params[n].clone()).collect()
-    };
-    ferrotensor_trainer::memory::tag_trainable(&train_params);
+    let (model, named_params, train_params) =
+        prepare_train_params(model, &args.train_modules, lora_on)?;
 
     if let Some(m) = memory.as_mut() {
         m.after_load()?;
@@ -3072,13 +3510,24 @@ async fn train_with_flag(
         );
         f16_tensors = Some(made);
     }
+    let cached_cal = ferrotensor_backend::load_default_calibration_cache(&base.ctx);
+    if let Some(flash) = args.flash_override.as_ref() {
+        tune::apply_flash_choice(&base.engine, flash);
+    } else {
+        tune::apply_calibrated_flash(&base.engine, cached_cal.as_ref());
+    }
     if lora_on {
-        // The switches are read here, once, for the whole run.
+        // The switches are read here, once, for the whole run, honoring explicit
+        // env overrides first and calibrated Probe 4 rules when unset.
         let rows = args.batch_size * args.data.seq_len;
+        let gate_up_width = 2 * base.config.intermediate_size;
+        let fuse_choice = args
+            .fuse_override
+            .unwrap_or_else(|| tune::default_fuse_choice(rows, gate_up_width, cached_cal.as_ref()));
         let (qkv, gate_up) = model.enable_fused_projections_with(
             &base.engine,
             FusedMode::Auto,
-            FuseChoice::from_env(),
+            fuse_choice,
             rows,
         )?;
         if qkv + gate_up > 0 {
@@ -3088,45 +3537,7 @@ async fn train_with_flag(
             );
         }
     }
-    let optimizer: Box<dyn ferrotensor_autograd::Optimizer> =
-        if let Some(ratio) = args.lora_plus_ratio {
-            // LoRA+ gives the B matrices their own rate, which only AdamW does.
-            if args.optimizer != pretrain::OptimizerKind::Adamw {
-                return Err(unmet(format!(
-                    "--lora-plus-ratio needs the adamw optimizer, not {}",
-                    args.optimizer.state_kind()
-                )));
-            }
-            let b_params: Vec<_> = named_params
-                .iter()
-                .filter(|(name, _)| lora_variants::is_lora_b(name))
-                .map(|(_, t)| t.clone())
-                .collect();
-            if b_params.is_empty() {
-                return Err(unmet(
-                "--lora-plus-ratio is set, but no lora_B matrix is among the parameters that train \
-                 (check --lora-targets)",
-            ));
-            }
-            let mut adamw = ferrotensor_autograd::AdamW::new(base.engine.clone(), args.lr);
-            adamw.weight_decay = args.weight_decay;
-            adamw.beta2 = args.adam_beta2;
-            adamw.set_lr_scale(&b_params, ratio).map_err(unmet)?;
-            eprintln!(
-                "lora+:  {} B matrices train at {ratio} x the learning rate",
-                b_params.len()
-            );
-            Box::new(adamw)
-        } else {
-            pretrain::build_optimizer(
-                args.optimizer,
-                base.engine.clone(),
-                args.lr,
-                args.weight_decay,
-                args.adam_beta2,
-                &named_params,
-            )?
-        };
+    let optimizer = build_training_optimizer(&args, base.engine.clone(), &named_params, false)?;
     if args.rslora {
         eprintln!(
             "rslora: scale alpha / sqrt(rank) = {} (stored alpha {})",
@@ -3134,15 +3545,18 @@ async fn train_with_flag(
             meta.alpha
         );
     }
-    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
-    let mut trainer = Trainer::new(model, optimizer, base.ctx.clone(), base.engine.clone())
-        .with_grad_accum_steps(micro_per_step)
-        .with_clip_grad_norm(args.grad_clip)
-        .with_lr_scheduler(Box::new(scheduler))
-        .with_deferred_loss_readback();
-    if let Some(tokens) = args.length_bucket {
-        trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
-    }
+    let mut trainer = configure_trainer(
+        model,
+        optimizer,
+        base.ctx.clone(),
+        base.engine.clone(),
+        &args,
+        args.grad_accum,
+        micro_per_step,
+        total_steps,
+        mixed,
+        base.head_memory,
+    );
     if base.engine.coop_matmul_active() {
         // The matmuls round activations and gradients to f16, so small
         // gradients need the loss scaled up to stay representable.
@@ -3150,9 +3564,6 @@ async fn train_with_flag(
             "matmuls: f16 cooperative matrices ({}=0 turns them off), dynamic loss scaling on",
             ferrotensor_backend::adapters::EXPERIMENTAL_ENV
         );
-    }
-    if mixed || base.engine.coop_matmul_active() {
-        trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     if distributed {
         let sync_dir = args
@@ -3164,8 +3575,45 @@ async fn train_with_flag(
         trainer = trainer.with_file_grad_sync(cfg);
     }
 
-    // Resume: adapter or trained base weights, optimizer moments, step counter.
+    let sup = if dpo_task {
+        pairs
+            .iter()
+            .map(PreferencePair::supervised_tokens)
+            .sum::<usize>()
+    } else {
+        dataset.supervised_tokens()
+    };
+    // What fixes the micro-batches and their order: a checkpoint's position in
+    // the data is taken up only by a run with the same one.
+    let mut data_digest = Digest::default();
+    if dpo_task {
+        pairs.iter().for_each(|pair| pair.digest(&mut data_digest));
+    } else {
+        dataset.digest(&mut data_digest);
+    }
+    let shape = RunShape {
+        task: args.data.task.as_str().to_string(),
+        batch_size: args.batch_size,
+        sequences_per_step: micro_per_step,
+        length_buckets: length_buckets_on(&args, distributed),
+        examples,
+        supervised_tokens: sup,
+        data_digest: data_digest.finish(),
+    };
+    // The tensors a checkpoint holds: the adapters of a LoRA run, or exactly
+    // the base weights that train.
+    let saved_params = |trainer: &Trainer| {
+        if lora_on {
+            trainer.model.named_lora_params()
+        } else {
+            named_params.clone()
+        }
+    };
+
+    // Resume: adapter or trained base weights, optimizer moments, step counter,
+    // position in the data and open accumulation window.
     let mut start_step = 0usize;
+    let mut resumed_position: Option<Position> = None;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
     if let (Some(resume), Some(file)) = (&args.resume, &resume_file) {
@@ -3243,6 +3691,26 @@ async fn train_with_flag(
             start_step = ckpt.training_state.step;
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
+            let run = read_state(&resume_state)?;
+            let position = match &run {
+                Some(run) => serde_json::from_value::<Option<Position>>(run.position.clone())
+                    .map_err(|e| format!("position in {}: {e}", resume_state.display()))?,
+                None => None,
+            };
+            match (run, position) {
+                (Some(run), Some(position)) if position.shape == shape => {
+                    let params = saved_params(&trainer);
+                    trainer.restore(&run.trainer, &run.gradients, &params)?;
+                    resumed_position = Some(position);
+                }
+                _ => eprintln!(
+                    "warning: {} has no position in the data that this run can use (it was saved \
+                     by 0.7.6 or earlier, or with other data or batch settings), so the run goes on \
+                     at step {start_step} by skipping the data of those steps, not bit for bit like \
+                     an uninterrupted run",
+                    resume.display()
+                ),
+            }
         } else if trainer.model.layers.iter().any(|l| {
             matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
         }) {
@@ -3262,14 +3730,6 @@ async fn train_with_flag(
     // Attention-dropout masks follow the run seed (restored on resume).
     trainer.dropout_seed = args.seed;
 
-    let sup = if dpo_task {
-        pairs
-            .iter()
-            .map(PreferencePair::supervised_tokens)
-            .sum::<usize>()
-    } else {
-        dataset.supervised_tokens()
-    };
     if dpo_task {
         eprintln!("dpo:    beta {dpo_beta}, the reference is the base model with the adapter off");
     }
@@ -3343,68 +3803,62 @@ async fn train_with_flag(
         lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         precision: args.precision.as_str().to_string(),
     };
-    // Writes the adapter (or trained weights) to `adapter` with its state
-    // files, and the progress record. `adapter` is the adapter path, or with
-    // --keep-best the `.last` path when the adapter path holds the best step.
-    let save = |trainer: &Trainer,
-                step: usize,
-                best: Option<f32>,
-                adapter: &Path,
-                keep: Option<KeepBestState>,
-                kept: Option<KeptBest>|
-     -> Result<()> {
-        if !is_root {
-            return Ok(());
-        }
-        // LoRA runs save the adapters; runs that train base weights save
-        // exactly the tensors that train.
-        let saved_params = if lora_on {
-            trainer.model.named_lora_params()
-        } else {
-            named_params.clone()
-        };
-        pollster::block_on(save_lora_checkpoint_kept(
-            &base.ctx,
-            adapter,
-            &saved_params,
-            Some(&saved_meta),
+    // The files of one checkpoint: the adapter (or trained weights) at
+    // `adapter` with its state files, and the progress record.
+    let target = |adapter: &Path,
+                  step: usize,
+                  best: Option<f32>,
+                  keep: Option<KeepBestState>,
+                  kept: Option<KeptBest>,
+                  position: &Option<Position>|
+     -> Result<CheckpointTarget> {
+        Ok(CheckpointTarget {
+            adapter: adapter.to_path_buf(),
+            state: state_path_for(adapter),
+            metadata: saved_meta.clone(),
             kept,
-        ))?;
-        let state = training_state(step, best);
-        state.save(args.out.join("training_state.json"))?;
-        TrainingCheckpoint {
-            training_state: state,
-            optimizer_state: trainer.optimizer.save_state(&base.ctx, &named_params),
-            grad_scaler_state: trainer.scaler.as_ref().map(GradScaler::checkpoint),
+            training_state: training_state(step, best),
             keep_best: keep,
-        }
-        .save(state_path_for(adapter))?;
-        Ok(())
+            position: serde_json::to_value(position)?,
+            progress: Some(args.out.join("training_state.json")),
+        })
     };
+    let mut saver = Saver::new(preemption, args.save_every);
 
     // A run of several processes cannot resume, so it keeps Ctrl-C as it was.
-    if catch_sigint && !distributed {
+    if catch_signals && !distributed {
         catch_interrupt(interrupted)?;
     }
 
     eprintln!("  step |   loss | grad norm |       lr | tok/s | s/step");
-    let mut loader = DataLoader::new_with_pad_token(
+    let mut loader = build_sft_loader(
         dataset.clone(),
         args.batch_size,
-        !distributed,
         base.tokenizer.pad_token_id,
-    )
-    .with_seed(args.seed);
-    if length_buckets_on(&args, distributed) {
-        loader = loader.with_length_buckets();
-    }
+        &args,
+        distributed,
+    );
     let mut step = start_step;
-    let skip_micro = start_step * micro_per_step;
+    // With a position, the data goes on where the run stopped; without one the
+    // sequences of the steps done are skipped again.
+    let resumed = resumed_position.as_ref();
+    let (first_epoch, taken) = resumed.map_or((0, 0), |p| (p.epoch, p.batches));
+    let skip_micro = if resumed.is_some() {
+        0
+    } else {
+        start_step * micro_per_step
+    };
     let mut micro_seen = 0usize;
-    let (mut win_loss, mut win_tok, mut win_seq) = (0.0f64, 0usize, 0usize);
+    // The epoch and the micro-batches of it taken, for the next checkpoint. A
+    // resume without a position knows them once it has taken a micro-batch.
+    let mut cursor = match resumed {
+        Some(p) => Some((p.epoch, p.batches)),
+        None => args.resume.is_none().then_some((0, 0)),
+    };
+    let (mut win_loss, mut win_tok, mut win_seq) = resumed.map_or((0.0f64, 0, 0), Position::window);
     let mut win_start = Instant::now();
     let run_start = Instant::now();
-    let mut best: Option<f32> = None;
+    let mut best: Option<f32> = resumed.and_then(Position::best);
     // --keep-best: the tracker of held-out losses; the adapter path holds the
     // best step, so --save-every and Ctrl-C write the last step beside it.
     let mut keep = if args.keep_best {
@@ -3438,6 +3892,9 @@ async fn train_with_flag(
     let mut first_loss: Option<f32> = None;
     let mut last_loss = f32::NAN;
     let mut dpo_window = dpo::Window::default();
+    if let Some(p) = resumed {
+        p.pairs().for_each(|pair| dpo_window.push(pair));
+    }
     let mut last_dpo: Option<dpo::DpoRecord> = None;
     let mut last_norm = 0.0f32;
     let mut last_lr = 0.0f32;
@@ -3448,9 +3905,12 @@ async fn train_with_flag(
         .profile
         .then(|| profile_report::ProfileRun::start(&base.ctx));
 
-    'outer: for epoch in 0.. {
-        // A resume at or past --max-steps trains nothing and only saves.
-        if step >= total_steps {
+    #[cfg(test)]
+    let mut trained = 0;
+    'outer: for epoch in first_epoch.. {
+        // A resume at or past --max-steps, or past the last epoch, trains
+        // nothing and only saves.
+        if step >= total_steps || (args.max_steps.is_none() && epoch >= args.epochs.max(1)) {
             break;
         }
         loader.set_epoch(epoch as u64);
@@ -3464,8 +3924,12 @@ async fn train_with_flag(
         } else {
             Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
         };
-        for micro in micro_batches {
+        for (index, micro) in micro_batches.enumerate() {
             any = true;
+            cursor = Some((epoch, index + 1));
+            if epoch == first_epoch && index < taken {
+                continue;
+            }
             let size = match &micro {
                 dpo::Micro::Text(batch) => batch.batch_size,
                 dpo::Micro::Pairs(chunk) => chunk.len(),
@@ -3485,6 +3949,12 @@ async fn train_with_flag(
                     stats.iter().map(dpo::step_stats).collect()
                 }
             };
+            // What this micro-batch made due; it is saved from one copy of
+            // the state once its last sequence is counted.
+            let mut best_save = None;
+            let mut periodic = false;
+            let mut stepped = false;
+            let mut done = false;
             for s in stats {
                 win_loss += s.loss as f64 * s.tokens as f64;
                 win_tok += s.tokens;
@@ -3499,6 +3969,7 @@ async fn train_with_flag(
                     continue;
                 }
                 step += 1;
+                stepped = true;
                 if let Some(p) = profile.as_mut() {
                     p.after_step();
                 }
@@ -3575,56 +4046,86 @@ async fn train_with_flag(
                 if let (Some(tracker), Some(loss)) = (keep.as_mut(), eval_now) {
                     last_eval = Some((step, loss));
                     if tracker.observe(step, loss) {
-                        save(
-                            &trainer,
+                        let kept = KeptBest {
                             step,
-                            best,
-                            &adapter_path,
-                            Some(tracker.state()),
-                            Some(KeptBest {
-                                step,
-                                eval_loss: loss,
-                            }),
-                        )?;
-                        eprintln!("best:   step {step}, eval loss {loss:.4}, saved");
+                            eval_loss: loss,
+                        };
+                        best_save = Some((tracker.state(), kept));
                     }
                 }
                 // After the evaluation, so that the state file of this step
                 // carries the record of this step.
-                if args.save_every > 0 && step.is_multiple_of(args.save_every) && step < total_steps
-                {
-                    save(
-                        &trainer,
-                        step,
-                        best,
-                        periodic_path,
-                        keep.as_ref().map(keep_best::Tracker::state),
-                        None,
-                    )?;
-                }
-                if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                    save(
-                        &trainer,
-                        step,
-                        best,
-                        periodic_path,
-                        keep.as_ref().map(keep_best::Tracker::state),
-                        None,
-                    )?;
-                    return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
-                }
+                periodic |= args.save_every > 0
+                    && step.is_multiple_of(args.save_every)
+                    && step < total_steps;
                 if let Some(tracker) = keep.as_ref().filter(|t| t.should_stop()) {
                     stopped_early = true;
+                    done = true;
                     eprintln!(
                         "stop:   {} evaluations in a row without a new best (step {}); ended at step {step}",
                         args.patience.unwrap_or(0),
                         tracker.best().map_or(0, |(s, _)| s)
                     );
-                    break 'outer;
                 }
-                if step >= total_steps {
-                    break 'outer;
+                done |= step >= total_steps;
+            }
+            #[cfg(test)]
+            {
+                trained += 1;
+                preemption.micro_batch_done(trained);
+            }
+            // A write that failed in the background ends the run here.
+            saver.poll()?;
+            let stop_for_sigint = stepped && interrupted.load(std::sync::atomic::Ordering::SeqCst);
+            // A run that is done anyway ends as it would have.
+            let signal = preemption.requested().filter(|_| !done);
+            let save_due = periodic || stop_for_sigint || signal.is_some();
+            if is_root && (best_save.is_some() || save_due) {
+                let position = cursor.map(|at| {
+                    let window = (win_loss, win_tok, win_seq);
+                    Position::new(&shape, at, window, dpo_window.pairs(), best)
+                });
+                let mut targets = Vec::new();
+                if let Some((state, kept)) = best_save {
+                    targets.push(target(
+                        &adapter_path,
+                        step,
+                        best,
+                        Some(state),
+                        Some(kept),
+                        &position,
+                    )?);
                 }
+                if save_due {
+                    let keep = keep.as_ref().map(keep_best::Tracker::state);
+                    targets.push(target(periodic_path, step, best, keep, None, &position)?);
+                }
+                let params = saved_params(&trainer);
+                saver.save(&trainer, &params, targets)?;
+            }
+            if let Some((_, kept)) = best_save {
+                eprintln!(
+                    "best:   step {}, eval loss {:.4}, saving",
+                    kept.step, kept.eval_loss
+                );
+            }
+            if stop_for_sigint {
+                saver.wait()?;
+                return Err(Box::new(Interrupted::new(step, periodic_path.clone())));
+            }
+            if let Some(signal) = signal {
+                saver.wait()?;
+                return Err(Box::new(Preempted {
+                    signal,
+                    step,
+                    sequences: trainer.step_in_accum,
+                    window: micro_per_step,
+                    saved: periodic_path.clone(),
+                    resume: format!("--resume {}", periodic_path.display()),
+                }));
+            }
+            if done {
+                break 'outer;
             }
         }
         if !any || epoch + 1 >= args.epochs.max(1) && args.max_steps.is_none() {
@@ -3644,6 +4145,11 @@ async fn train_with_flag(
         let json = is_root.then(|| args.out.join(profile_report::FILE_NAME));
         p.finish(json.as_deref())?;
     }
+    // Where a later resume of this run would go on.
+    let position = cursor.map(|at| {
+        let window = (win_loss, win_tok, win_seq);
+        Position::new(&shape, at, window, dpo_window.pairs(), best)
+    });
     // --keep-best: the last step is the last candidate. The adapter path keeps
     // the best step; the last step is saved there only when it is the best, or
     // when no evaluation gave a finite loss.
@@ -3663,42 +4169,41 @@ async fn train_with_flag(
                 )
                 .await?;
                 if let Some(loss) = loss {
-                    if tracker.observe(step, loss) {
-                        save(
-                            &trainer,
+                    if tracker.observe(step, loss) && is_root {
+                        let kept = KeptBest {
                             step,
-                            best,
-                            &adapter_path,
-                            Some(tracker.state()),
-                            Some(KeptBest {
-                                step,
-                                eval_loss: loss,
-                            }),
-                        )?;
+                            eval_loss: loss,
+                        };
+                        let keep = Some(tracker.state());
+                        let file = target(&adapter_path, step, best, keep, Some(kept), &position)?;
+                        let params = saved_params(&trainer);
+                        saver.save(&trainer, &params, vec![file])?;
                     }
                 }
                 loss
             }
         };
         if tracker.best().is_none() {
-            save(
-                &trainer,
-                step,
-                best,
-                &adapter_path,
-                Some(tracker.state()),
-                None,
-            )?;
+            if is_root {
+                let keep = Some(tracker.state());
+                let file = target(&adapter_path, step, best, keep, None, &position)?;
+                let params = saved_params(&trainer);
+                saver.save(&trainer, &params, vec![file])?;
+            }
             eprintln!("warning: no evaluation gave a finite held-out loss, so the adapter of the last step is saved");
         }
         // The progress record follows the run to its last step.
         if is_root {
+            saver.wait()?;
             training_state(step, best).save(args.out.join("training_state.json"))?;
         }
         kept_eval_after = Some(loss);
-    } else {
-        save(&trainer, step, best, &adapter_path, None, None)?;
+    } else if is_root {
+        let file = target(&adapter_path, step, best, None, None, &position)?;
+        let params = saved_params(&trainer);
+        saver.save(&trainer, &params, vec![file])?;
     }
+    saver.wait()?;
     eprintln!(
         "done:   {step} steps in {:.1}s; train loss {} -> {last_loss:.4}",
         elapsed.as_secs_f32(),
@@ -3753,7 +4258,9 @@ async fn train_with_flag(
         let ids = base
             .tokenizer
             .encode_conversation_with(template, None, &[prompt])?;
-        let sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+        let mut sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
         eprintln!("sample ({prompt:?}):");
         let mut cache = DecodeCache::new(
@@ -3762,6 +4269,7 @@ async fn train_with_flag(
             sample_prompt.ids.len() + 96,
             args.kv_cache.dtype(),
         );
+        let mut write_err: Option<std::io::Error> = None;
         generate_tokens(
             &base,
             &trainer.model,
@@ -3770,20 +4278,33 @@ async fn train_with_flag(
             &mut sampler,
             cache.as_mut(),
             0,
-            |t| stream_text(t, args.json),
+            |t| {
+                if write_err.is_none() {
+                    if let Err(err) = stream_text(t, args.json) {
+                        write_err = Some(err);
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            },
         )
         .await?;
-        stream_text("\n", args.json);
+        if let Some(err) = write_err {
+            return Err(err.into());
+        }
+        stream_text("\n", args.json)?;
     }
     if is_root && lora_on && !args.json {
-        let model = args.model.model.display();
-        let adapter = adapter_path.display();
-        eprintln!("next:");
-        eprintln!("  ferrotensor chat --model {model} --lora {adapter}");
-        eprintln!(
-            "  ferrotensor merge --model {model} --lora {adapter} --out {}-merged",
-            args.out.display()
+        let hints = next_hints(
+            &args.model.model,
+            &adapter_path,
+            &args.out,
+            base.is_pack,
+            base.tokenizer.chat_template().is_some(),
         );
+        eprintln!("next:");
+        for line in hints {
+            eprintln!("  {line}");
+        }
     }
     let mut loss_scaler = None;
     if let Some(scaler) = trainer.scaler.as_ref() {
@@ -3856,6 +4377,38 @@ async fn eval_after(
     }
 }
 
+/// Post-training `next:` command hints for a LoRA run.
+///
+/// Omits `merge` for `.ft.gguf` inputs (which `merge` refuses) and omits
+/// `chat` when the tokenizer has no supported chat template.
+fn next_hints(
+    model: &Path,
+    adapter: &Path,
+    out: &Path,
+    is_pack: bool,
+    has_chat_template: bool,
+) -> Vec<String> {
+    let model_display = model.display();
+    let adapter_display = adapter.display();
+    let mut lines = Vec::new();
+    if has_chat_template {
+        lines.push(format!(
+            "ferrotensor chat --model {model_display} --lora {adapter_display}"
+        ));
+    } else {
+        lines.push(format!(
+            "ferrotensor generate --model {model_display} --lora {adapter_display} --raw --prompt \"Hello\""
+        ));
+    }
+    if !is_pack {
+        lines.push(format!(
+            "ferrotensor merge --model {model_display} --lora {adapter_display} --out {}-merged",
+            out.display()
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -3865,6 +4418,47 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("ferrotensor-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn post_training_next_hints_skip_unsupported_commands() {
+        let dir = Path::new("models/smol");
+        let pack = Path::new("models/smol.ft.gguf");
+        let adapter = Path::new("outputs/run/lora_adapters.safetensors");
+        let out = Path::new("outputs/run");
+
+        let both = next_hints(dir, adapter, out, false, true);
+        assert_eq!(both.len(), 2);
+        assert!(both[0].starts_with("ferrotensor chat "));
+        assert!(both[1].starts_with("ferrotensor merge "));
+
+        let pack_with_chat = next_hints(pack, adapter, out, true, true);
+        assert!(pack_with_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor chat ")));
+        assert!(
+            !pack_with_chat.iter().any(|l| l.contains(" merge ")),
+            "pack must not suggest merge: {pack_with_chat:?}"
+        );
+
+        let dir_no_chat = next_hints(dir, adapter, out, false, false);
+        assert!(
+            !dir_no_chat.iter().any(|l| l.contains(" chat ")),
+            "tokenizer without chat template must not suggest chat: {dir_no_chat:?}"
+        );
+        assert!(dir_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor generate ")));
+        assert!(dir_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor merge ")));
+
+        let pack_no_chat = next_hints(pack, adapter, out, true, false);
+        assert!(!pack_no_chat.iter().any(|l| l.contains(" chat ")));
+        assert!(!pack_no_chat.iter().any(|l| l.contains(" merge ")));
+        assert!(pack_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor generate ")));
     }
 
     #[test]
@@ -4504,6 +5098,10 @@ mod tests {
             force_fallback_adapter: false,
         });
         assert_eq!(Exit::for_error(no_adapter.as_ref()), Exit::Unmet);
+        let unsupported: Box<dyn std::error::Error> = Box::new(BuildError::UnsupportedModelType {
+            model_type: "made_up_type".to_string(),
+        });
+        assert_eq!(Exit::for_error(unsupported.as_ref()), Exit::Unmet);
     }
 
     /// What `load_dataset` needs to read an SFT file: the byte-level
@@ -4629,8 +5227,9 @@ mod tests {
             panic!("not a train command");
         };
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let error = pollster::block_on(train_with_flag(*args, &flag, false))
-            .expect_err("the flag is set, so the run stops");
+        let error =
+            pollster::block_on(train_with_flag(*args, &flag, false, &Preemption::default()))
+                .expect_err("the flag is set, so the run stops");
         let interrupted = error.downcast_ref::<Interrupted>().expect("Interrupted");
         let adapter = out.join("lora_adapters.safetensors");
         assert_eq!(interrupted.step, 1);
@@ -4819,6 +5418,35 @@ mod tests {
         assert_eq!(
             Prompt::chatml(&tokenizer, &config, vec![2]).stop,
             [1, 1, 4, 4, 3]
+        );
+    }
+
+    #[test]
+    fn prompt_raw_for_gpt2_style_tokenizer_does_not_stop_at_token_2() {
+        let vocab = serde_json::json!({"!": 0, "\"": 1, "#": 2, "Notes:": 3, "<|endoftext|>": 4});
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<|endoftext|>" },
+        });
+        let tokenizer = Tokenizer::from_json_text(
+            Path::new("gpt2.json"),
+            &tokenizer_json.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )
+        .unwrap();
+        let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 5, "eos_token_id": 4,
+        }))
+        .unwrap();
+        let prompt = Prompt::raw(&tokenizer, &config, vec![3]);
+        assert!(prompt.stop.contains(&4));
+        assert!(
+            !prompt.stop.contains(&2),
+            "token 2 is '#' in GPT-2, not an end token: {:?}",
+            prompt.stop
         );
     }
 
@@ -6352,5 +6980,136 @@ mod tests {
         let (_, off) = run_with_drafts(&base, &model, &prompt, 12, cache.as_mut(), 0);
         assert_eq!((off.draft_proposed, off.draft_accepted), (0, 0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_stream_and_json_propagate_storage_full_as_runtime_error() {
+        struct FailWriter {
+            fail_on_flush: bool,
+        }
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "no space left on device",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "no space left on device",
+                ))
+            }
+        }
+
+        let mut on_write = FailWriter {
+            fail_on_flush: false,
+        };
+        assert!(write_stream_text(&mut on_write, "").is_ok());
+        let err = write_stream_text(&mut on_write, "hi").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(Exit::for_error(&err), Exit::RuntimeError);
+
+        let mut on_flush = FailWriter {
+            fail_on_flush: true,
+        };
+        let flush_err = write_stream_text(&mut on_flush, "hi").unwrap_err();
+        assert_eq!(flush_err.kind(), std::io::ErrorKind::StorageFull);
+
+        let payload = serde_json::json!({ "ok": true });
+        let pretty_err = write_json_pretty(&mut on_write, &payload).unwrap_err();
+        assert_eq!(Exit::for_error(pretty_err.as_ref()), Exit::RuntimeError);
+        let line_err = write_json_line(&mut on_flush, &payload).unwrap_err();
+        assert_eq!(Exit::for_error(line_err.as_ref()), Exit::RuntimeError);
+    }
+
+    #[test]
+    fn lite_preset_respects_explicit_flags_even_when_matching_defaults() {
+        let parse_train = |extra: &[&str]| {
+            let mut argv = vec!["ferrotensor", "train", "--model", "m", "--data", "d"];
+            argv.extend_from_slice(extra);
+            let matches = Cli::command().try_get_matches_from(argv).unwrap();
+            let cli = Cli::from_arg_matches(&matches).unwrap();
+            let Command::Train(mut args) = cli.command else {
+                panic!("expected train command");
+            };
+            args.lite_given = LiteGiven::from_matches(matches.subcommand_matches("train"));
+            args.apply_lite();
+            args
+        };
+
+        let plain = parse_train(&["--lite"]);
+        assert_eq!(
+            (
+                plain.data.seq_len,
+                plain.lora_rank,
+                plain.lora_alpha,
+                plain.grad_accum
+            ),
+            (128, 4, 8.0, 8)
+        );
+
+        let rank8 = parse_train(&["--lite", "--lora-rank", "8"]);
+        assert_eq!(
+            (
+                rank8.data.seq_len,
+                rank8.lora_rank,
+                rank8.lora_alpha,
+                rank8.grad_accum
+            ),
+            (128, 8, 16.0, 8)
+        );
+
+        let rank16 = parse_train(&["--lite", "--lora-rank", "16"]);
+        assert_eq!((rank16.lora_rank, rank16.lora_alpha), (16, 16.0));
+
+        let alpha32 = parse_train(&["--lite", "--lora-alpha", "32"]);
+        assert_eq!((alpha32.lora_rank, alpha32.lora_alpha), (4, 32.0));
+
+        let alpha16 = parse_train(&["--lite", "--lora-alpha", "16"]);
+        assert_eq!((alpha16.lora_rank, alpha16.lora_alpha), (4, 16.0));
+
+        let explicit_defaults = parse_train(&[
+            "--lite",
+            "--seq-len",
+            "256",
+            "--lora-rank",
+            "8",
+            "--lora-alpha",
+            "16",
+            "--grad-accum",
+            "4",
+        ]);
+        assert_eq!(
+            (
+                explicit_defaults.data.seq_len,
+                explicit_defaults.lora_rank,
+                explicit_defaults.lora_alpha,
+                explicit_defaults.grad_accum
+            ),
+            (256, 8, 16.0, 4)
+        );
+
+        // Untracked fallback when TrainArgs is built without ArgMatches.
+        let cli = parse(&[
+            "train",
+            "--model",
+            "m",
+            "--data",
+            "d",
+            "--lite",
+            "--lora-alpha",
+            "32",
+        ])
+        .unwrap();
+        let Command::Train(mut untracked) = cli.command else {
+            panic!("expected train command");
+        };
+        untracked.apply_lite();
+        assert_eq!((untracked.lora_rank, untracked.lora_alpha), (4, 32.0));
     }
 }

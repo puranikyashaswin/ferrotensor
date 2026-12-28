@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{util::DeviceExt, Buffer};
 
+mod adamw_fused;
 mod attention;
 mod coop;
 mod decode_matvec;
@@ -34,6 +35,7 @@ mod moe_late;
 mod moe_route_gpu;
 mod moe_rows;
 mod multirow;
+mod muon;
 mod norm;
 mod q4_lanes;
 mod q8;
@@ -43,13 +45,15 @@ mod qwen4_index;
 mod qwen4_step;
 mod skinny;
 mod small_m;
+mod sram_loop;
 mod training;
 
+pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::{autotune_requested, coop_check_failed};
+pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
 pub use elementwise::ExpGateError;
-pub use flash_coop::FLASH_COOP_ENV;
+pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
 pub use linear_attn::{DeltaDims, GateAct, LinearAttnError};
 pub use lora_group::{LoraGrad, LoraMirror, LoraProj, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK};
@@ -67,6 +71,7 @@ pub use moe_route_gpu::{
     MAX_ROUTED_EXPERTS, RESIDENT_TOP_K_MAX,
 };
 pub use moe_rows::{RowBatch, RowEntry};
+pub use muon::{MuonKernels, MuonLimitError};
 pub use norm::LayerNormError;
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
@@ -79,6 +84,7 @@ pub use qwen4_step::{
 };
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
+pub use sram_loop::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
@@ -99,8 +105,9 @@ fn shader_source() -> String {
     let thin_src = &include_str!("../shaders/matmul_thin.wgsl").replace("\r\n", "\n");
     let thin_h_src = half_w_thin_matmul(thin_src);
     let split_reduce_src = include_str!("../shaders/matmul_split_reduce.wgsl");
+    let adamw_fused_src = include_str!("../shaders/adamw_fused_step.wgsl");
     format!(
-        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}"
+        "{kernels_src}\n{matmul_src}\n{matmul_h_src}\n{matmul_q4_src}\n{matvec_src}\n{matvec_h_src}\n{matvec_q4_src}\n{thin_src}\n{thin_h_src}\n{split_reduce_src}\n{flash_v2_src}\n{flash_v2_bw_src}\n{adamw_fused_src}"
     )
 }
 
@@ -368,14 +375,15 @@ impl ComputeEngine {
                 relu_bw softmax_bw dequant top_k argmax_rows affine_dequant conv1d conv1d_bw
                 ce_loss ce_loss_bw grad_norm silu_gate silu_gate_bw rms_residual grad_accum
                 grad_scale masked_ce sum_squares flash_attn_v2 flash_attn_decode
-                flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce;
+                flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce adamw_fused;
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
-                decode_mode decode_metal multirow multirow_mode decode_nk decode_split
-                decode_split_half kv_half embedding_half linear_attn qwen4_step q4_lanes q8
-                fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
-                lora_group immediates stub_read stub_rw_a stub_rw_b
+                decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
+                decode_split decode_split_half kv_half embedding_half linear_attn qwen4_step
+                q4_lanes q8 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny
+                fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
+                fused_adamw_exact
         )
     }
 
@@ -581,6 +589,10 @@ pub struct ComputeEngine {
     silu_bw: LazyKernel,
     sgd: LazyKernel,
     adamw: LazyKernel,
+    adamw_fused: LazyKernel,
+    /// Whether that kernel gives the bits of the two dispatches it replaces,
+    /// measured on the first call that asks.
+    fused_adamw_exact: OnceLock<bool>,
     mse_loss: LazyKernel,
     mse_loss_bw: LazyKernel,
     relu: LazyKernel,
@@ -628,9 +640,12 @@ pub struct ComputeEngine {
     /// The wide decode matvec kernels, compiled the first time a variant runs;
     /// `None` inside is a variant this device refused.
     decode_wide: decode_matvec_wide::DecodeWide,
-    /// The decode matvec kernel `Auto` runs, read once from
+    /// The decode matvec kernel `Auto` runs for f32 weights, read once from
     /// `FERROTENSOR_DECODE_MATVEC` when the engine is built.
     decode_mode: decode_matvec_wide::DecodeMode,
+    /// The decode matvec kernel `Auto` runs for `M=1` f16 weights: from env
+    /// override when set, else from cached hardware calibration when present.
+    decode_mode_f16: decode_matvec_wide::DecodeMode,
     /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
     decode_metal: bool,
     /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
@@ -691,6 +706,8 @@ pub struct ComputeEngine {
     /// Grouped LoRA kernels, compiled the first time a kernel, group size and
     /// rank run.
     lora_group: Mutex<HashMap<lora_group::Key, Arc<Kernel>>>,
+    /// Persistent loop kernels, compiled the first time a shape runs.
+    sram_loop: sram_loop::Cache,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
     /// Reusable 4-byte storage stubs bound where a kernel declares an optional
@@ -751,9 +768,22 @@ impl ComputeEngine {
         engine
     }
 
+    /// Creates a compute engine for `ctx`'s device without loading any
+    /// cached hardware calibration, for running calibration probes cleanly.
+    #[must_use]
+    pub fn new_uncalibrated(ctx: &WgpuContext) -> Self {
+        let engine = Self::build_with_calibration(ctx, false);
+        engine.coop_first_use_check(ctx);
+        engine
+    }
+
     /// The engine with its shader module validated, its pipelines deferred
     /// until first use and no check run.
     pub(crate) fn build(ctx: &WgpuContext) -> Self {
+        Self::build_with_calibration(ctx, true)
+    }
+
+    fn build_with_calibration(ctx: &WgpuContext, use_calibration: bool) -> Self {
         let immediates = ctx.uses_immediates();
         let combined_src = if immediates {
             immediate_params(&shader_source())
@@ -764,6 +794,11 @@ impl ComputeEngine {
             .shader_checks()
             .module(&ctx.device, "Kernels", combined_src);
         let profile = ctx.profile();
+        let calibration = if use_calibration {
+            crate::calibrate::load_default_calibration_cache(ctx)
+        } else {
+            None
+        };
 
         Self {
             module,
@@ -806,6 +841,8 @@ impl ComputeEngine {
             silu_bw: LazyKernel::new("silu_backward_real"),
             sgd: LazyKernel::new("sgd_update"),
             adamw: LazyKernel::new("adamw_update"),
+            adamw_fused: LazyKernel::new("adamw_fused_step"),
+            fused_adamw_exact: OnceLock::new(),
             mse_loss: LazyKernel::new("mse_loss"),
             mse_loss_bw: LazyKernel::new("mse_loss_backward"),
             relu: LazyKernel::new("relu"),
@@ -851,6 +888,9 @@ impl ComputeEngine {
             q4_fast: matvec_q4_fast::Q4Fast::new(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
+            decode_mode_f16: decode_matvec_wide::DecodeMode::from_env_and_calibration(
+                calibration.as_ref(),
+            ),
             decode_metal: profile.is_metal(),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
@@ -869,10 +909,11 @@ impl ComputeEngine {
             moe: std::sync::OnceLock::new(),
             moe_late: moe_late::LateKernels::default(),
             moe_route: std::sync::OnceLock::new(),
-            coop: coop::Coop::new(ctx, profile.fill_target_workgroups()),
+            coop: coop::Coop::new(ctx, profile.fill_target_workgroups(), calibration.as_ref()),
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
+            sram_loop: sram_loop::Cache::default(),
             immediates,
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),
@@ -884,6 +925,13 @@ impl ComputeEngine {
     /// a uniform buffer per dispatch.
     pub fn uses_immediates(&self) -> bool {
         self.immediates
+    }
+
+    /// Active `M=1` FP16 decode matvec mode (`"wide"` or `"single"`),
+    /// reflecting environment overrides or cached hardware calibration.
+    #[must_use]
+    pub fn m1_f16_decode_mode(&self) -> &'static str {
+        self.decode_mode_f16.as_str()
     }
 
     /// Binds `entries` (binding index, buffer or parameters) to `kernel` and

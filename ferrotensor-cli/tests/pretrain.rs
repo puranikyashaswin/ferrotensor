@@ -6,9 +6,17 @@
 
 mod common;
 
+use ferrotensor_autograd::{Optimizer, Tensor, WarmupCosineScheduler};
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
+use ferrotensor_graph::lfm::Lfm2Model;
+use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_loader::{ModelLoader, WeightsContext};
+use ferrotensor_trainer::{Dataset, GradScaler, TextDataset, Trainer};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 fn ferrotensor(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
@@ -393,6 +401,128 @@ fn an_unknown_optimizer_exits_with_2() {
     );
 }
 
+/// `--muon-lr` needs `--optimizer muon` (spelled `--optim` too) and a rate
+/// above 0; anything else exits with 2 before anything is written.
+#[test]
+fn a_muon_lr_without_muon_or_not_above_zero_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-lr");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    // One step, so that a lost refusal fails here and does not train for long.
+    let alone = pretrain(&corpus, &out, &["--max-steps", "1", "--muon-lr", "0.02"]);
+    assert_eq!(alone.status.code(), Some(2), "{}", text(&alone.stderr));
+    let error = json_error(&alone);
+    assert!(
+        error.contains("--muon-lr needs --optimizer muon"),
+        "{error}"
+    );
+    for value in ["0", "-0.5", "NaN", "inf"] {
+        let extra = ["--max-steps", "1", "--optim", "muon", "--muon-lr", value];
+        let run = pretrain(&corpus, &out, &extra);
+        assert_eq!(run.status.code(), Some(2), "{value}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--muon-lr must be above 0"),
+            "{value}: {error}"
+        );
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
+/// Muon's momentum, its Nesterov form and the decay of the matrices need
+/// `--optimizer muon` and values in their ranges: anything else exits with 2
+/// before anything is written.
+#[test]
+fn other_muon_settings_without_muon_or_out_of_range_exit_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-settings");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let cases: [(&[&str], &str); 7] = [
+        (
+            &["--muon-momentum", "0.9"],
+            "--muon-momentum needs --optimizer muon",
+        ),
+        (
+            &["--no-muon-nesterov"],
+            "--no-muon-nesterov needs --optimizer muon",
+        ),
+        (
+            &["--muon-weight-decay", "0.1"],
+            "--muon-weight-decay needs --optimizer muon",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-momentum", "1"],
+            "--muon-momentum must be at least 0 and below 1",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-momentum=-0.5"],
+            "--muon-momentum must be at least 0 and below 1",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-weight-decay=-0.1"],
+            "--muon-weight-decay must be 0 or more",
+        ),
+        (
+            &["--optimizer", "muon", "--muon-weight-decay", "NaN"],
+            "--muon-weight-decay must be 0 or more",
+        ),
+    ];
+    for (flags, message) in cases {
+        let extra = [&["--max-steps", "1"], flags].concat();
+        let run = pretrain(&corpus, &out, &extra);
+        assert_eq!(run.status.code(), Some(2), "{}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(error.contains(message), "{flags:?}: {error}");
+    }
+    assert!(!out.exists(), "a usage error writes nothing");
+}
+
+/// With `--optimizer muon`, `--lr` is the AdamW rate and the rate against which
+/// the schedule of `--muon-lr` is read, so it must be above 0: anything else
+/// exits with 2 before anything is read or written.
+#[test]
+fn muon_with_an_lr_not_above_zero_exits_with_2() {
+    let dir = common::TempDir::new("pretrain-muon-zero-lr");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(4)).expect("write corpus");
+    let out = dir.path().join("model");
+    let refused = |run: Output, what: &str| {
+        assert_eq!(run.status.code(), Some(2), "{what}: {}", text(&run.stderr));
+        let error = json_error(&run);
+        assert!(
+            error.contains("--lr") && error.contains("--muon-lr") && error.contains("above 0"),
+            "{what}: {error}"
+        );
+    };
+    for value in ["0", "-0.5", "NaN", "inf"] {
+        let lr = format!("--lr={value}");
+        // One step, so that a lost refusal fails here and does not train for long.
+        let extra = ["--max-steps", "1", "--optimizer", "muon", &lr];
+        refused(pretrain(&corpus, &out, &extra), value);
+    }
+    // `train` and `finetune` refuse it before they look for the model.
+    let missing = dir.path().join("no-model");
+    for command in ["train", "finetune"] {
+        let run = ferrotensor(&[
+            command,
+            "--model",
+            s(&missing),
+            "--data",
+            s(&corpus),
+            "--train-modules",
+            "all",
+            "--optimizer",
+            "muon",
+            "--lr=0",
+            "--json",
+        ]);
+        refused(run, command);
+    }
+    assert!(!out.exists(), "nothing is written for invalid input");
+}
+
 /// The 350m shape has 5,320 MiB of weights and optimizer state, so a budget of
 /// 6,000 MiB passes the floor check, and no micro-batch fits it: the plan
 /// refuses with exit code 2 and says what would fit.
@@ -485,7 +615,7 @@ fn plan_pretrain(params: &str, memory_mib: &str) -> Output {
 
 /// `plan --task pretrain` reports what `pretrain` would choose, without a GPU
 /// run. The 100m preset with tied embeddings is 11 layers of 832, one more
-/// than without, and its estimate at batch 8 is 4,633 MiB.
+/// than without, and its estimate at batch 8 is 4,505 MiB.
 #[test]
 fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
     for budget in ["23028", "8192"] {
@@ -502,9 +632,10 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
         assert_eq!(plan["grad_accum"], 1);
         // In bytes at batch 8 of 512 tokens: 16 x 98,794,176 for weights,
         // gradients and moments; 1.05 x 11 x 4096 x (28 x 832 + 12 x 2240)
-        // kept; 8 x 8192 x 4096 of logits; 1 per parameter of scratch. That
-        // is 4,121.5 MiB, and 512 MiB of pool on top.
-        assert_eq!(plan["estimated_peak_mib"], 4633);
+        // kept; 8 x 8192 x 2048 of logits, the rows the head memory bound
+        // holds of the 4,096; 1 per parameter of scratch. That is 3,993.5
+        // MiB, and 512 MiB of pool on top.
+        assert_eq!(plan["estimated_peak_mib"], 4505);
         assert_eq!(plan["fits"], true);
         assert_eq!(plan["budget_mib"].to_string(), budget);
         assert_eq!(
@@ -518,8 +649,8 @@ fn plan_task_pretrain_reports_the_100m_preset_at_two_budgets() {
 
 /// With `--no-tie-embeddings` the plan is the one of a model with a head of
 /// its own: 10 layers of 832, two tables, 97,248,320 parameters. 16 bytes
-/// each, 1.05 x 10 x 4096 x 50,176 kept, 8 x 8192 x 4096 of logits and 1 of
-/// scratch are 3,890.6 MiB, 4,403 with the pool.
+/// each, 1.05 x 10 x 4096 x 50,176 kept, 8 x 8192 x 2048 of logits and 1 of
+/// scratch are 3,762.6 MiB, 4,275 with the pool.
 #[test]
 fn plan_with_no_tie_embeddings_counts_a_head_of_its_own() {
     let out = ferrotensor(&[
@@ -542,7 +673,7 @@ fn plan_with_no_tie_embeddings_counts_a_head_of_its_own() {
     let plan = json_of(&out);
     assert_eq!(plan["parameters"], 97_248_320);
     assert_eq!(plan["shape"]["layers"], 10);
-    assert_eq!(plan["estimated_peak_mib"], 4403);
+    assert_eq!(plan["estimated_peak_mib"], 4275);
     let command = plan["train_command"].as_str().expect("a command");
     assert!(command.ends_with("--no-tie-embeddings --json"), "{command}");
 }
@@ -1281,6 +1412,346 @@ fn resume_needs_the_same_optimizer() {
     assert!(stderr.contains("continuing at step 2"), "{stderr}");
 }
 
+/// The default rates of `pretrain --optimizer muon`, and the weight decay of
+/// the run that is compared with them: large, so that a lost decay shows.
+const HOST_ADAMW_LR: f64 = 3e-4;
+const HOST_MUON_LR: f64 = 0.02;
+const HOST_DECAY: f64 = 1.0;
+
+/// The Muon settings of one comparison: the flags the run takes on top of the
+/// defaults, and the momentum, its form and the decay of the matrices that the
+/// host takes for them.
+#[derive(Clone, Copy)]
+struct HostSettings {
+    flags: &'static [&'static str],
+    beta: f64,
+    nesterov: bool,
+    decay: f64,
+}
+
+/// The reference's momentum of 0.95 with Nesterov, and the matrices decayed
+/// as everything else is.
+const DEFAULT_SETTINGS: HostSettings = HostSettings {
+    flags: &[],
+    beta: 0.95,
+    nesterov: true,
+    decay: HOST_DECAY,
+};
+
+/// Muon and AdamW in f64 on the host, as their references write them, for a
+/// trainer that hands over clipped gradients and the scheduled rate. The test
+/// names the matrices, so neither the rule nor the split comes from the code
+/// under test.
+struct HostMuon {
+    ctx: Arc<WgpuContext>,
+    settings: HostSettings,
+    /// The weights that take Muon, by the address of their data.
+    matrices: HashSet<usize>,
+    /// The AdamW rate in force.
+    lr: f32,
+    steps: i32,
+    momentum: HashMap<usize, Vec<f64>>,
+    moments: HashMap<usize, (Vec<f64>, Vec<f64>)>,
+}
+
+fn host(ctx: &Arc<WgpuContext>, tensor: &UnifiedTensor) -> Vec<f64> {
+    let values = pollster::block_on(tensor.to_vec(ctx)).expect("readback");
+    values.into_iter().map(f64::from).collect()
+}
+
+/// `a` (m x k) times `b` (k x n).
+fn host_matmul(a: &[f64], b: &[f64], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for p in 0..k {
+            for j in 0..n {
+                out[i * n + j] += a[i * k + p] * b[p * n + j];
+            }
+        }
+    }
+    out
+}
+
+/// Muon's five quintic Newton-Schulz iterations on `u` (rows x cols) divided
+/// by its norm, worked with the short side first.
+fn host_newton_schulz(u: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    let (r, c) = (rows.min(cols), rows.max(cols));
+    let at = |i: usize, j: usize| {
+        if rows > cols {
+            j * cols + i
+        } else {
+            i * cols + j
+        }
+    };
+    let norm = u.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut x: Vec<f64> = (0..r * c)
+        .map(|k| u[at(k / c, k % c)] / (norm + 1e-7))
+        .collect();
+    for _ in 0..5 {
+        let transposed: Vec<f64> = (0..c * r).map(|k| x[(k % r) * c + k / r]).collect();
+        let gram = host_matmul(&x, &transposed, (r, c, r));
+        let squared = host_matmul(&gram, &gram, (r, r, r));
+        let poly: Vec<f64> = gram
+            .iter()
+            .zip(&squared)
+            .map(|(g, g2)| -4.775 * g + 2.0315 * g2)
+            .collect();
+        let step = host_matmul(&poly, &x, (r, r, c));
+        x = x.iter().zip(&step).map(|(x, s)| 3.4445 * x + s).collect();
+    }
+    let mut out = vec![0.0; u.len()];
+    for i in 0..r {
+        for j in 0..c {
+            out[at(i, j)] = x[i * c + j];
+        }
+    }
+    out
+}
+
+impl Optimizer for HostMuon {
+    fn step(&mut self, params: &[Tensor]) {
+        self.steps += 1;
+        let lr = f64::from(self.lr);
+        for param in params {
+            let Some(grad) = param.grad.borrow().clone() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&param.data) as usize;
+            let mut w = host(&self.ctx, &param.data);
+            let g = host(&self.ctx, &grad);
+            if self.matrices.contains(&key) {
+                // Weights are [inputs, outputs]; the iteration gives the same
+                // result either way round, the shape factor does not.
+                let (rows, cols) = (param.data.shape[0], param.data.shape[1]);
+                let m = self
+                    .momentum
+                    .entry(key)
+                    .or_insert_with(|| vec![0.0; g.len()]);
+                let HostSettings {
+                    beta,
+                    nesterov,
+                    decay,
+                    ..
+                } = self.settings;
+                for (m, g) in m.iter_mut().zip(&g) {
+                    *m = beta * *m + (1.0 - beta) * g;
+                }
+                let update: Vec<f64> = g
+                    .iter()
+                    .zip(m.iter())
+                    .map(|(g, m)| {
+                        if nesterov {
+                            (1.0 - beta) * g + beta * m
+                        } else {
+                            *m
+                        }
+                    })
+                    .collect();
+                let rate = HOST_MUON_LR * lr / HOST_ADAMW_LR;
+                let scaled = rate * (cols as f64 / rows as f64).max(1.0).sqrt();
+                for (w, o) in w.iter_mut().zip(host_newton_schulz(&update, rows, cols)) {
+                    *w = *w * (1.0 - rate * decay) - scaled * o;
+                }
+            } else {
+                let decay = if param.data.shape.len() >= 2 {
+                    HOST_DECAY
+                } else {
+                    0.0
+                };
+                let (m, v) = self
+                    .moments
+                    .entry(key)
+                    .or_insert_with(|| (vec![0.0; g.len()], vec![0.0; g.len()]));
+                let c1 = 1.0 - 0.9f64.powi(self.steps);
+                let c2 = 1.0 - 0.999f64.powi(self.steps);
+                for (((w, g), m), v) in w.iter_mut().zip(&g).zip(m).zip(v) {
+                    *m = 0.9 * *m + 0.1 * g;
+                    *v = 0.999 * *v + 0.001 * g * g;
+                    *w -= lr * (*m / c1 / ((*v / c2).sqrt() + 1e-8) + decay * *w);
+                }
+            }
+            let bytes: Vec<u8> = w.iter().flat_map(|&w| (w as f32).to_le_bytes()).collect();
+            param.data.write_data(&self.ctx, &bytes);
+        }
+    }
+
+    fn zero_grad(&mut self, params: &[Tensor]) {
+        params.iter().for_each(Tensor::zero_grad);
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.lr = lr;
+    }
+}
+
+/// The model in `dir` in f32 with every weight trainable, as `pretrain`
+/// trains it.
+fn full_model(ctx: &Arc<WgpuContext>, engine: &Arc<ComputeEngine>, dir: &Path) -> Lfm2Model {
+    let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).expect("weights");
+    // A tied checkpoint holds no head of its own; a checkpoint with one keeps it.
+    Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config)
+        .with_shared_head(true)
+        .with_trainable_base(true)
+        .with_f16_weights(false)
+        .build()
+        .expect("build")
+        .with_trainable_base_weights(|_| true)
+        .expect("train every weight")
+}
+
+/// Three optimizer steps of `pretrain --optimizer muon` at its default rates
+/// against the same three steps with `HostMuon` as the optimizer. Another
+/// step size, another share of the schedule or another split between the two
+/// optimizers moves the weights. The embedding table is tied to the head (the
+/// default), and stays one of AdamW's.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_takes_the_steps_of_the_host_reference() {
+    assert_muon_steps_match_the_host("pretrain-muon-reference", true, DEFAULT_SETTINGS);
+}
+
+/// The same with another momentum, without Nesterov and with a decay of the
+/// matrices of its own, which the three flags hand to the run.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_settings_takes_the_steps_of_the_host_reference() {
+    let settings = HostSettings {
+        flags: &[
+            "--muon-momentum",
+            "0.8",
+            "--no-muon-nesterov",
+            "--muon-weight-decay",
+            "0.5",
+        ],
+        beta: 0.8,
+        nesterov: false,
+        decay: 0.5,
+    };
+    assert_muon_steps_match_the_host("pretrain-muon-reference-settings", true, settings);
+}
+
+/// The same with `--no-tie-embeddings`, where the head is a tensor of its own.
+#[test]
+#[ignore = "needs a GPU"]
+fn untied_pretrain_with_muon_takes_the_steps_of_the_host_reference() {
+    assert_muon_steps_match_the_host("pretrain-muon-reference-untied", false, DEFAULT_SETTINGS);
+}
+
+fn assert_muon_steps_match_the_host(run_name: &str, tied: bool, settings: HostSettings) {
+    let dir = common::TempDir::new(run_name);
+    // 46 bytes with a period of 15: three windows of 16 tokens, all alike, so
+    // the order in which the run takes them does not matter.
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, "abcdefghijklmno".repeat(3) + "a").expect("write corpus");
+    let model = dir.path().join("model");
+    let mut flags = vec![
+        "--optimizer",
+        "muon",
+        "--max-steps",
+        "3",
+        "--warmup-steps",
+        "0",
+        "--weight-decay",
+        "1",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "1",
+        "--seq-len",
+        "16",
+    ];
+    if !tied {
+        flags.push("--no-tie-embeddings");
+    }
+    flags.extend_from_slice(settings.flags);
+    let run = pretrain(&corpus, &model, &flags);
+    assert_eq!(json_of(&run)["steps"], 3);
+    // AdamW keeps the table, the five norm scales and, untied, the head.
+    let split = format!(
+        "optimizer: muon on 14 projection matrices, adamw on {} other tensors",
+        if tied { 6 } else { 7 }
+    );
+    assert!(text(&run.stderr).contains(&split), "{}", text(&run.stderr));
+
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let windows = TextDataset::from_token_bin(model.join("tokens.bin"), 16).expect("tokens");
+    assert_eq!(windows.len(), 3);
+    let (inputs, targets) = windows.get(0);
+    for i in 1..windows.len() {
+        assert_eq!(windows.get(i), (inputs.clone(), targets.clone()));
+    }
+
+    let reference = full_model(&ctx, &engine, &model.join("init"));
+    let named = reference.named_params();
+    assert_eq!(named.contains_key("lm_head.weight"), !tied);
+    let initial_table = host(&ctx, &named["model.embed_tokens.weight"].data);
+    let mut names: Vec<&String> = named.keys().collect();
+    names.sort();
+    let params: Vec<Tensor> = names.iter().map(|&name| named[name].clone()).collect();
+    let matrices: HashSet<usize> = (0..2)
+        .flat_map(|layer| {
+            [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ]
+            .map(|part| format!("model.layers.{layer}.{part}.weight"))
+        })
+        .map(|name| Arc::as_ptr(&named[&name].data) as usize)
+        .collect();
+    let optimizer = HostMuon {
+        ctx: ctx.clone(),
+        settings,
+        matrices,
+        lr: HOST_ADAMW_LR as f32,
+        steps: 0,
+        momentum: HashMap::new(),
+        moments: HashMap::new(),
+    };
+    let schedule = WarmupCosineScheduler::new(3e-4, 3e-5, 0, 3);
+    let mut trainer = Trainer::new(reference, Box::new(optimizer), ctx.clone(), engine.clone())
+        .with_clip_grad_norm(1.0)
+        .with_lr_scheduler(Box::new(schedule));
+    if engine.coop_matmul_active() {
+        trainer = trainer.with_grad_scaler(GradScaler::new());
+    }
+    for _ in 0..3 {
+        trainer
+            .train_step(&inputs, &targets, &params)
+            .expect("reference step");
+    }
+
+    let trained = full_model(&ctx, &engine, &model).named_params();
+    assert_eq!(trained.len(), named.len());
+    // The table trains: a step of AdamW moves an element by about its rate.
+    let table = host(&ctx, &trained["model.embed_tokens.weight"].data);
+    assert!(table
+        .iter()
+        .zip(&initial_table)
+        .any(|(a, b)| (a - b).abs() > 1e-4));
+    for name in names {
+        let got = host(&ctx, &trained[name].data);
+        let want = host(&ctx, &named[name].data);
+        assert_eq!(got.len(), want.len(), "{name}");
+        // A NaN would drop out of the maximum below and pass.
+        assert!(got.iter().all(|v| v.is_finite()), "{name}: not finite");
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        // A step moves a weight by some 1e-3; f32 rounding is under 1e-6.
+        assert!(worst <= 1e-5, "{name}: off by {worst:e}");
+    }
+}
+
 /// An unknown `--precision` is a usage error: exit code 2, the accepted
 /// names on stderr, nothing written.
 #[test]
@@ -1376,11 +1847,159 @@ fn pretrain_with_muon_and_f16_mixed_lowers_the_loss() {
     let summary = json_of(&run);
     assert_eq!(summary["optimizer"], "muon");
     assert_eq!(summary["precision"], "f16-mixed");
+    assert_eq!(summary["f16_tensors"], 15);
     let first = summary["first_loss"].as_f64().expect("first loss");
     let last = summary["final_loss"].as_f64().expect("final loss");
     eprintln!("muon f16-mixed loss: first logged {first:.4}, final {last:.4}");
     assert!(first > 1.0, "first logged loss {first}");
     assert!(last < 0.5 * first, "first {first}, final {last}");
+}
+
+/// 250 Muon steps in each precision: every step's loss and every saved weight
+/// is finite.
+#[test]
+#[ignore = "needs a GPU"]
+fn pretrain_with_muon_stays_finite_for_250_steps_in_f32_and_f16_mixed() {
+    let dir = common::TempDir::new("pretrain-muon-finite");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    for precision in ["f32", "f16-mixed"] {
+        let model = dir.path().join(precision);
+        let summary = json_of(&pretrain(
+            &corpus,
+            &model,
+            &[
+                "--optimizer",
+                "muon",
+                "--precision",
+                precision,
+                "--max-steps",
+                "250",
+                "--warmup-steps",
+                "20",
+                "--lr",
+                "3e-3",
+                "--log-every",
+                "1",
+            ],
+        ));
+        assert_eq!(summary["optimizer"], "muon", "{precision}");
+        // Under f16-mixed the matmuls did read f16 copies of the weights.
+        let copies = summary["f16_tensors"].as_u64();
+        assert_eq!(
+            copies,
+            (precision == "f16-mixed").then_some(15),
+            "{precision}"
+        );
+        let metrics = std::fs::read_to_string(model.join("metrics.jsonl")).expect("metrics");
+        let losses: Vec<Option<f64>> = metrics
+            .lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).expect("a metrics row");
+                // JSON has no NaN or infinity: such a loss is written null.
+                row["loss"].as_f64()
+            })
+            .collect();
+        assert_eq!(losses.len(), 250, "{precision}");
+        assert!(
+            losses.iter().all(|l| l.is_some_and(f64::is_finite)),
+            "{precision}: {losses:?}"
+        );
+        // The loss scaler skips a step whose gradient is not finite, which the
+        // losses and weights would not show. Only its first fit may skip.
+        if precision == "f16-mixed" {
+            let skipped = summary["loss_scaler"]["skipped_steps"].as_u64();
+            assert!(
+                skipped.is_some_and(|n| n <= 10),
+                "{}",
+                summary["loss_scaler"]
+            );
+        }
+        let bytes = std::fs::read(model.join("model.safetensors")).expect("weights");
+        let weights = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        for (name, view) in weights.tensors() {
+            assert_eq!(view.dtype(), safetensors::Dtype::F32, "{name}");
+            assert!(
+                view.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|b| f32::from_le_bytes(*b).is_finite()),
+                "{precision}: {name} holds a value that is not finite"
+            );
+        }
+        eprintln!(
+            "muon {precision}: loss {:?} after 250 steps, loss scaler {}",
+            losses.last(),
+            summary["loss_scaler"]
+        );
+    }
+}
+
+/// `train` and `finetune` with `--optim muon` on a model that `pretrain` wrote.
+/// The LoRA factors stay with AdamW, so a LoRA run has no matrix for Muon and
+/// is refused; with --train-modules all the projections step with Muon at its
+/// default rate and the rest with AdamW at the reference's 3e-4.
+#[test]
+#[ignore = "needs a GPU"]
+fn train_and_finetune_with_muon_take_the_projections_and_refuse_a_lora_run() {
+    let dir = common::TempDir::new("train-muon");
+    let corpus = dir.path().join("corpus.txt");
+    std::fs::write(&corpus, SENTENCE.repeat(100)).expect("write corpus");
+    let model = dir.path().join("model");
+    json_of(&pretrain(
+        &corpus,
+        &model,
+        &["--max-steps", "2", "--warmup-steps", "1"],
+    ));
+    let data = dir.path().join("sft.jsonl");
+    let row = "{\"prompt\": \"the quick\", \"response\": \" brown fox\"}\n";
+    std::fs::write(&data, row.repeat(4)).expect("write data");
+    let train = |command: &str, out: &Path, extra: &[&str]| {
+        let mut args = vec![
+            command,
+            "--model",
+            s(&model),
+            "--data",
+            s(&data),
+            "--out",
+            s(out),
+            "--no-chat-template",
+            "--optim",
+            "muon",
+            "--seq-len",
+            "64",
+            "--max-steps",
+            "3",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        ferrotensor(&args)
+    };
+
+    for command in ["train", "finetune"] {
+        let lora = train(command, &dir.path().join(format!("{command}-lora")), &[]);
+        assert_eq!(lora.status.code(), Some(2), "{}", text(&lora.stderr));
+        let error = json_error(&lora);
+        assert!(error.contains("--train-modules all"), "{command}: {error}");
+
+        let out = dir.path().join(format!("{command}-all"));
+        let run = train(command, &out, &["--train-modules", "all"]);
+        let stderr = text(&run.stderr);
+        let summary = json_of(&run);
+        // 14 projections in 2 blocks; the output head, two norms per block and
+        // the final norm stay with AdamW. `all` leaves the embedding frozen.
+        assert!(
+            stderr.contains(
+                "optimizer: muon on 14 projection matrices, adamw on 6 other tensors \
+                 (muon lr 0.02, adamw lr 0.0003)"
+            ),
+            "{command}: {stderr}"
+        );
+        let last = summary["final_loss"].as_f64().expect("final loss");
+        assert!(last.is_finite(), "{command}: {summary}");
+        assert!(out.join("trained_weights.safetensors").is_file());
+    }
 }
 
 /// A resume keeps the precision of the first run: the other one is refused
@@ -2178,8 +2797,9 @@ fn without_tying_the_losses_are_those_of_before_the_tie() {
     }
 }
 
-/// One table is saved, config.json says so, the optimizer holds one state for
-/// it, and the exported directory gives the loss of the trained weights.
+/// One table is saved, config.json says so, the checkpoint holds one copy and
+/// one optimizer state of it, and the exported directory gives the loss of the
+/// trained weights.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_tied_run_saves_one_table_and_one_optimizer_state_for_it() {
@@ -2212,15 +2832,18 @@ fn a_tied_run_saves_one_table_and_one_optimizer_state_for_it() {
             trained[TABLE]
         );
         let bytes = std::fs::read(run.join("trained_weights.safetensors.state.safetensors"))
-            .expect("optimizer moments");
-        let moments = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
-        let names: Vec<&str> = moments.names().into_iter().map(String::as_str).collect();
-        // Two moments for each saved tensor.
-        assert_eq!(names.len(), 2 * trained.len());
-        assert_eq!(names.iter().filter(|n| n.ends_with(TABLE)).count(), 2);
+            .expect("training state");
+        let state = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        let names: Vec<&str> = state.names().into_iter().map(String::as_str).collect();
+        // Each saved tensor is there once as a weight and twice as a moment.
+        let under = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
+        assert_eq!(under("w/"), trained.len());
+        assert_eq!(under("m/") + under("v/"), 2 * trained.len());
+        assert_eq!(names.len(), 3 * trained.len());
+        assert_eq!(names.iter().filter(|n| n.ends_with(TABLE)).count(), 3);
         assert_eq!(
             names.iter().filter(|n| n.ends_with(HEAD)).count(),
-            if tied { 0 } else { 2 }
+            if tied { 0 } else { 3 }
         );
 
         let tokens = run.join("tokens.bin");

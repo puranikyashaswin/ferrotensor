@@ -31,11 +31,13 @@ pub use wgpu; // Re-export wgpu for downstream crates
 pub mod adapters;
 mod allocator_view;
 mod bind_cache;
+pub mod calibrate;
 mod clock_hold;
 mod context;
 pub mod device_profile;
 mod engine;
 mod kernel_timing;
+pub mod machine;
 pub mod memory;
 #[cfg(target_vendor = "apple")]
 mod metal;
@@ -58,34 +60,50 @@ mod tensor;
 pub use allocator_view::{
     AllocatorBlock, AllocatorLabel, AllocatorView, LISTED_BLOCKS, LISTED_LABELS, MEMORY_HINT_ENV,
 };
+pub use calibrate::{
+    calibrate_hardware, default_calibration_cache_path, detect_spoilt_buckets,
+    load_calibration_cache, load_default_calibration_cache, probe_attention_and_fusion,
+    probe_decode_skinny, probe_matrix_cores, probe_memory_roofline, save_calibration_cache,
+    select_interleaved_medians, AttentionFusionBucket, AttentionFusionCalibration, CalibrateMode,
+    CalibrateOptions, CalibrationError, CalibrationKey, CalibrationOutcome, DecodeBucketResult,
+    DecodeKernelTiming, DecodeSkinnyCalibration, HardwareCalibration, MatmulBucketResult,
+    MatmulParityResult, MatrixCoresCalibration, MemoryRoofline, CALIBRATE_CACHE_ENV, CALIBRATE_ENV,
+    CALIBRATION_SCHEMA_VERSION, INTERLEAVED_ROUNDS,
+};
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
     PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
+pub use engine::with_fused_adamw;
 pub use engine::{
     moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
     AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims, DeltaList,
     Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout, FusedA, FusedOut,
     FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights, LateExpert, LateInputs,
     LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj, MoeBlock, MoeRouting,
-    PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs, Qwen4AttnPath,
-    Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks, ResidentTable,
-    ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch, RowBuffers, RowEntry,
-    TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS, HYPER_MIX_ROWS,
-    LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP,
-    MAX_ROUTED_EXPERTS, QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
+    MuonKernels, MuonLimitError, PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs,
+    Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks,
+    ResidentTable, ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch,
+    RowBuffers, RowEntry, TableChange, AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS,
+    FLAT_MAX_ELEMS, HYPER_MIX_ROWS, LATE_ENTRIES_MAX, LATE_PLACES_MAX, LORA_GROUP_MAX,
+    LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, QWEN4_MAX_HEAD_DIM,
+    RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
 };
 #[doc(hidden)]
 pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
-    SmallMTile, FLASH_COOP_ENV,
+    SmallMTile, FLASH_COOP_ENV, FLASH_ROWS_ENV,
 };
+pub use engine::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
+pub use machine::{machine_state, MachineState, PowerMode, PowerSource, Thermal};
 pub use memory::{MemoryCategory, MemorySnapshot, MemoryTracker};
 pub use pin::{PinHold, PinOptions, PinnedBytes, PIN_ENV};
 pub use profile::GpuCounterSnapshot;
 pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
 pub use slot_memory::SlotMemory;
 pub use staging::MAX_UPLOADS_AHEAD;
-pub use tensor::{DType, PendingReadback, ReadbackError, UnifiedTensor};
+pub use tensor::{
+    DType, PendingReadback, PendingReadbacks, ReadbackError, StagingPool, UnifiedTensor,
+};

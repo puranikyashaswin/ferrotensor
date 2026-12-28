@@ -506,8 +506,9 @@ fn q8_with_a_trainable_base_or_q4_is_an_error() {
         .build()
         .err()
         .expect("8-bit with a trainable base must fail");
-    assert!(err.0.contains("cannot train"), "{err}");
-    assert!(err.0.contains("8-bit"), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("cannot train"), "{err}");
+    assert!(msg.contains("8-bit"), "{err}");
     let weights = load_weights(dir.path());
     let err = builder(&gpu, &weights, dir.path())
         .with_q4_weights(true)
@@ -515,7 +516,7 @@ fn q8_with_a_trainable_base_or_q4_is_an_error() {
         .build()
         .err()
         .expect("8-bit with 4-bit must fail");
-    assert!(err.0.contains("cannot be combined"), "{err}");
+    assert!(err.to_string().contains("cannot be combined"), "{err}");
 }
 
 /// One forward and backward pass: logits, loss and the gradient of every

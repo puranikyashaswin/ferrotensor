@@ -1,7 +1,13 @@
 //! `ferrotensor finetune`: `train` with the memory settings `plan` picks for
 //! this machine, for each setting not given on the command line.
 
-use crate::plan::{self, BudgetArgs, Checkpointing, LengthProfile, Pinned, Precision, TrainConfig};
+use crate::autotune::{
+    apply_winner_overrides, search_finetune_plan, PlanSearchReport, MAX_PLAN_SEARCH_BUDGET_SECS,
+};
+use crate::plan::{
+    self, BudgetArgs, Checkpointing, LengthProfile, ModelShape, Pinned, Precision, TrainConfig,
+};
+use crate::tune::calibration_json;
 use crate::{unmet, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
@@ -20,6 +26,15 @@ pub struct FinetuneArgs {
     /// smallest one.
     #[arg(long)]
     force: bool,
+    /// Search candidate batch size, gradient accumulation, block checkpointing,
+    /// and calibrated fusion/tile overrides with short GPU trial steps before
+    /// training, replacing the default plan only when a candidate is > 3% faster
+    /// within the memory budget.
+    #[arg(long)]
+    autotune_plan: bool,
+    /// Maximum wall-clock seconds allowed for `--autotune-plan` search (at most 300 s).
+    #[arg(long, value_name = "SECONDS", default_value_t = MAX_PLAN_SEARCH_BUDGET_SECS)]
+    autotune_budget_secs: f64,
 }
 
 /// Which planner-owned `train` flags were given on the command line.
@@ -57,7 +72,12 @@ fn pinned(args: &TrainArgs, user_set: UserSet) -> Result<Pinned> {
             .batch_size
             .then(|| positive(args.batch_size, "--batch-size"))
             .transpose()?,
+        grad_accum: user_set
+            .grad_accum
+            .then(|| positive(args.grad_accum, "--grad-accum"))
+            .transpose()?,
         checkpointing: args.checkpoint_blocks.then_some(Checkpointing::Blocks),
+        head_bytes: args.head_memory_mib.map(crate::head_memory_bytes),
     })
 }
 
@@ -107,12 +127,14 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
 ///
 /// # Errors
 ///
-/// When the model has no readable tokenizer or the dataset does not load.
-fn measure_lengths(args: &TrainArgs) -> Result<Option<LengthProfile>> {
-    let source = crate::model_id::open_model(&args.model.model)?;
-    let tokenizer = source.tokenizer()?;
-    let config = source.config()?;
-    let dataset = crate::load_dataset(&args.data, &tokenizer, &config)?;
+/// When the checkpoint has no readable tokenizer or the dataset does not load.
+fn measure_lengths(
+    args: &TrainArgs,
+    ckpt: &plan::ValidatedCheckpoint,
+) -> Result<Option<LengthProfile>> {
+    let tokenizer = ckpt.source.tokenizer()?;
+    let dataset =
+        crate::load_dataset_with_family(&args.data, &tokenizer, &ckpt.config, &ckpt.family)?;
     Ok(LengthProfile::new(dataset.input_lengths()))
 }
 
@@ -125,6 +147,12 @@ struct FinetuneSummary {
     estimated_peak_mib: u64,
     /// False only when `--force` trained a configuration that does not fit.
     fits: bool,
+    /// Trial-step whole-plan search result; present only with `--autotune-plan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_plan: Option<PlanSearchReport>,
+    /// Hardware calibration used by `--autotune-plan`; present only with `--autotune-plan`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calibration: Option<serde_json::Value>,
     #[serde(flatten)]
     train: TrainSummary,
 }
@@ -140,7 +168,18 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train: mut train_args,
         budget,
         force,
+        autotune_plan,
+        autotune_budget_secs,
     } = args;
+    if autotune_plan
+        && (!autotune_budget_secs.is_finite()
+            || autotune_budget_secs <= 0.0
+            || autotune_budget_secs > MAX_PLAN_SEARCH_BUDGET_SECS)
+    {
+        return Err(unmet(format!(
+            "--autotune-budget-secs must be greater than 0 and at most {MAX_PLAN_SEARCH_BUDGET_SECS}"
+        )));
+    }
     crate::keep_best::validate(
         train_args.keep_best,
         train_args.patience,
@@ -161,6 +200,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         ));
     }
     crate::pretrain::check_adam_beta2(train_args.adam_beta2)?;
+    crate::pretrain::check_muon(train_args.optimizer, &train_args.muon, train_args.lr)?;
     crate::lora_variants::validate(
         train_args.rslora,
         train_args.lora_plus_ratio,
@@ -184,10 +224,12 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         (_, _, true) => (Precision::F32, "user"),
         _ => (Precision::F16, "default"),
     };
+    let validated = plan::load_validated_checkpoint(&train_args.model.model)?;
+    crate::note_assumed_model_type(&validated.family, false);
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len. A dataset that cannot be read here is
     // reported by `train` below; the plan then assumes full-length rows.
-    let lengths = match measure_lengths(&train_args) {
+    let lengths = match measure_lengths(&train_args, &validated) {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!(
@@ -196,12 +238,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
             None
         }
     };
-    let planned = plan::plan_training(
+    let pins = pinned(&train_args, user_set)?;
+    let planned = plan::plan_training_validated(
         &budget,
-        &train_args.model.model,
+        &validated,
         precision,
         train_args.lora_rank,
-        pinned(&train_args, user_set)?,
+        pins,
         lengths.as_ref(),
     )?;
     for line in &planned.lines {
@@ -214,7 +257,16 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     ));
     eprintln!("finetune: {}", settings.join(", "));
 
-    let estimated_mib = planned.plan.estimate.peak_mib;
+    let mut chosen_config = planned.plan.config;
+    chosen_config.batch_size = train_args.batch_size;
+    chosen_config.grad_accum = train_args.grad_accum;
+    chosen_config.seq_len = train_args.data.seq_len;
+    chosen_config.checkpointing = if train_args.checkpoint_blocks {
+        Checkpointing::Blocks
+    } else {
+        Checkpointing::Off
+    };
+    let mut estimated_mib = planned.plan.estimate.peak_mib;
     if !planned.plan.fits {
         let shortfall = format!(
             "no configuration fits the {} MiB budget; the smallest needs {estimated_mib} MiB, \
@@ -227,9 +279,47 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         eprintln!("finetune: {shortfall}; training anyway (--force)");
     }
 
+    let (selected_plan, calibration) = if autotune_plan {
+        let source = crate::model_id::open_model(&train_args.model.model)?;
+        let cfg = source.config()?;
+        let model_name = train_args.model.model.file_name().map_or_else(
+            || train_args.model.model.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let shape = ModelShape::from_config(model_name, &cfg);
+        let (report, cal) = search_finetune_plan(
+            &train_args,
+            &shape,
+            &chosen_config,
+            planned.budget_mib,
+            pins,
+            lengths.as_ref(),
+            autotune_budget_secs,
+            force,
+        )?;
+        if !report
+            .selected_plan
+            .same_execution_config(&report.default_plan)
+        {
+            let winner = &report.selected_plan;
+            apply_winner_overrides(&mut train_args, winner);
+            chosen_config.batch_size = winner.batch_size;
+            chosen_config.grad_accum = winner.grad_accum;
+            chosen_config.checkpointing = if winner.checkpoint_blocks {
+                Checkpointing::Blocks
+            } else {
+                Checkpointing::Off
+            };
+            estimated_mib = winner.estimated_peak_mib;
+        }
+        (Some(report), cal.as_ref().map(calibration_json))
+    } else {
+        (None, None)
+    };
+
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
-    let train = pollster::block_on(crate::train(train_args))?;
+    let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
     eprintln!(
         "memory: estimated peak {estimated_mib} MiB, measured {measured_mib} MiB ({:+.1}%); \
@@ -238,11 +328,13 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     );
     if json {
         crate::print_json(&FinetuneSummary {
-            chosen: plan::chosen_json(&planned.plan.config),
+            chosen: plan::chosen_json(&chosen_config),
             grad_accum,
             budget_mib: planned.budget_mib,
             estimated_peak_mib: estimated_mib,
             fits: planned.plan.fits,
+            selected_plan,
+            calibration,
             train,
         })?;
     }
@@ -290,6 +382,7 @@ mod tests {
             lora_rank: 8,
             precision: Precision::F16,
             checkpointing,
+            head_bytes: ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES,
         }
     }
 
@@ -397,9 +490,29 @@ mod tests {
             Pinned {
                 seq_len: NonZeroUsize::new(128),
                 batch_size: NonZeroUsize::new(2),
+                grad_accum: None,
                 checkpointing: None,
+                head_bytes: None,
             }
         );
+        let (args_ga, user_set_ga) = parse(&["--grad-accum", "2"]);
+        let pins_ga = pinned(&args_ga, user_set_ga).expect("pinned grad_accum");
+        assert_eq!(
+            pins_ga,
+            Pinned {
+                grad_accum: NonZeroUsize::new(2),
+                ..Pinned::default()
+            }
+        );
+        // A head bound of the user's own reaches the estimate.
+        let (args, user_set) = parse(&["--head-memory-mib", "64"]);
+        let bound = pinned(&args, user_set).expect("pinned").head_bytes;
+        assert_eq!(bound, Some(64 << 20));
+        // 128 typed out is the user's bound too: without the flag a head of a
+        // large vocabulary gets more.
+        let (args, user_set) = parse(&["--head-memory-mib", "128"]);
+        let bound = pinned(&args, user_set).expect("pinned").head_bytes;
+        assert_eq!(bound, Some(128 << 20));
         // SmolLM2-135M on 100,000 MiB would get seq 256 and batch 8 unpinned.
         let shape = plan::ModelShape::documented()[0].clone();
         let chosen = plan::choose(&shape, 100_000, Precision::F16, 8, pins).config;
@@ -430,6 +543,8 @@ mod tests {
             budget_mib: 4096,
             estimated_peak_mib: 3000,
             fits: true,
+            selected_plan: None,
+            calibration: None,
             train: TrainSummary {
                 steps: 2,
                 first_loss: Some(4.5),

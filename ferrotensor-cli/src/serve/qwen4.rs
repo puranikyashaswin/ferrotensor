@@ -58,11 +58,28 @@ struct Body {
 pub(super) fn prompt(body: &[u8]) -> ApiResult<(String, Schemas)> {
     let parsed: Body = serde_json::from_slice(body)
         .map_err(|e| ApiError::invalid(format!("the messages or tools are not valid: {e}")))?;
-    let none = matches!(&parsed.tool_choice, Some(Json::String(choice)) if choice == "none");
-    let tools = if none {
-        Vec::new()
-    } else {
-        parsed.tools.unwrap_or_default()
+    let choice = match &parsed.tool_choice {
+        None | Some(Json::Null) => "auto",
+        Some(Json::String(choice)) => choice.as_str(),
+        Some(Json::Object(_)) => {
+            return Err(ApiError::invalid(
+                "tool_choice object is not supported: the model cannot be held to a call; use \"auto\" or \"none\"",
+            ));
+        }
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "tool_choice must be \"auto\" or \"none\"",
+            ));
+        }
+    };
+    let tools = match choice {
+        "none" => Vec::new(),
+        "auto" => parsed.tools.unwrap_or_default(),
+        other => {
+            return Err(ApiError::invalid(format!(
+                "tool_choice {other:?} is not supported: the model cannot be held to a call; use \"auto\" or \"none\""
+            )));
+        }
     };
     let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
     Ok((text, Schemas::from_tools(&tools)))
@@ -161,15 +178,27 @@ struct CallTags {
     close: u32,
 }
 
+/// Rejects `serve` flags that `qwen4_moe` models do not support.
+pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
+    if args.lora.is_some() {
+        return Err(unmet("--lora is not supported for qwen4_moe models"));
+    }
+    qwen4_run::reject_unsupported_model_flags(&args.model, &args.kv_cache)?;
+    if args.max_context_set || args.max_context != 4096 {
+        return Err(unmet(
+            "--max-context is not supported for qwen4_moe models; use --context",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the server for a Qwen4 model until the process ends.
 ///
 /// # Errors
 /// [`crate::Unmet`] for a flag the model does not support; the usual loading errors
 /// otherwise.
 pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
-    if args.lora.is_some() {
-        return Err(unmet("--lora is not supported for qwen4_moe models"));
-    }
+    validate_args(&args)?;
     let config = qwen4_run::load_config(&input)?;
     let tokenizer = qwen4_run::load_tokenizer(&input)?;
     let chat = qwen4_run::chat_ids(&tokenizer)?;
@@ -753,5 +782,79 @@ mod tests {
         let error = ChatRequest::parse(body, &defaults()).unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("Unexpected message role bot"));
+    }
+
+    #[test]
+    fn qwen4_rejects_forced_tool_choice_and_non_text_response_format_with_400() {
+        let user = r#""messages":[{"role":"user","content":"x"}]"#;
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#;
+        let rejected_cases = [
+            (
+                format!(r#"{{{user},"tools":[{tool}],"tool_choice":"required"}}"#),
+                "tool_choice",
+            ),
+            (
+                format!(r#"{{{user},"tools":[{tool}],"tool_choice":"any"}}"#),
+                "tool_choice",
+            ),
+            (
+                format!(
+                    r#"{{{user},"tools":[{tool}],"tool_choice":{{"type":"function","function":{{"name":"f"}}}}}}"#
+                ),
+                "tool_choice",
+            ),
+            (format!(r#"{{{user},"tool_choice":123}}"#), "tool_choice"),
+            (
+                format!(r#"{{{user},"response_format":{{"type":"json_object"}}}}"#),
+                "response_format",
+            ),
+            (
+                format!(r#"{{{user},"frequency_penalty":0.2}}"#),
+                "frequency_penalty",
+            ),
+            (
+                format!(r#"{{{user},"presence_penalty":0.2}}"#),
+                "presence_penalty",
+            ),
+            (
+                format!(r#"{{{user},"logit_bias":{{"1":1}}}}"#),
+                "logit_bias",
+            ),
+            (format!(r#"{{{user},"logprobs":true}}"#), "logprobs"),
+            (format!(r#"{{{user},"top_logprobs":0}}"#), "top_logprobs"),
+            (
+                format!(r#"{{{user},"functions":[{{"name":"f"}}]}}"#),
+                "functions",
+            ),
+            (
+                format!(r#"{{{user},"function_call":"auto"}}"#),
+                "function_call",
+            ),
+        ];
+        for (body, field_name) in rejected_cases {
+            let error = ChatRequest::parse(body.as_bytes(), &defaults()).expect_err(&body);
+            assert_eq!(error.status, 400, "{body}");
+            assert!(
+                error.message.contains(field_name),
+                "{body}: {}",
+                error.message
+            );
+        }
+
+        for body in [
+            format!(
+                r#"{{{user},"tools":[{tool}],"tool_choice":"auto","response_format":{{"type":"text"}}}}"#
+            ),
+            format!(r#"{{{user},"tools":[{tool}],"tool_choice":"none"}}"#),
+            format!(
+                r#"{{{user},"frequency_penalty":0,"presence_penalty":0.0,"logit_bias":{{}},"logprobs":false,"top_logprobs":null,"tools":[],"tool_choice":null}}"#
+            ),
+            format!(r#"{{{user},"tool_choice":"auto"}}"#),
+        ] {
+            assert!(
+                ChatRequest::parse(body.as_bytes(), &defaults()).is_ok(),
+                "{body}"
+            );
+        }
     }
 }

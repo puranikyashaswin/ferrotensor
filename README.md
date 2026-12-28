@@ -21,7 +21,9 @@ wgpu on Vulkan, Metal and DX12, the graphics APIs of NVIDIA, AMD, Apple and
 Intel GPUs. It has run on an 8 GB MacBook Air and on a 24 GB A10G. There is no
 Python at runtime: `cargo build` is the whole toolchain.
 
-- Gradients match PyTorch autograd to within 1e-6, checked on every pull request.
+- Gradients are checked against PyTorch autograd on every pull request
+  (tolerance `1e-4 + 1e-3 * |expected|`; largest observed difference below
+  `1e-6`).
 - `ferrotensor plan` picks the batch size, sequence length and checkpointing
   that fit the memory of the GPU in your machine.
 - Every number in this README comes from a run on a named machine. NVIDIA and
@@ -33,8 +35,10 @@ Python at runtime: `cargo build` is the whole toolchain.
 
 ## Results on three machines
 
-Each row is one machine and one run. The last column links to the recipe, the
-software versions and the commit.
+Each row is one machine and one run, except the M2 decode row where
+Ferrotensor's 182 tokens/s came from a separate session and MLX-LM and Ollama
+were not rerun (see the linked notes). The last column links to the recipe,
+the software versions and the commit.
 
 | Machine | Task | Ferrotensor | Compared with | Source |
 |---|---|---|---|---|
@@ -141,7 +145,7 @@ sequences per optimizer step.
   only appear at scale.
 - **Speed and held-out loss against PyTorch + PEFT on the same GPU.** On one NVIDIA
   A10G with the same recipe (SmolLM2, LoRA rank 8, batch 1 × 8, 250 steps,
-  median of three repeats), the code in this release trains 1.87× as fast
+  median of three repeats), release 0.7.1 trains 1.87× as fast
   as eager PyTorch + PEFT for SmolLM2-135M, 1.83× for 360M and 1.13× for
   1.7B. Its held-out loss is within 0.004 of PyTorch's at all three sizes.
   PyTorch with `torch.compile` and graph capture is still faster: for 135M at
@@ -174,6 +178,11 @@ sequences per optimizer step.
   up to about 70 MiB.
   `train --memory-report` prints where the memory goes
   ([CLI docs](ferrotensor-cli/README.md#where-gpu-memory-goes---memory-report)).
+  On `main`, training also keeps the logits of the output head and their
+  gradient within 128 MiB, or 256 rows of logits where those take more, in
+  chunks with the same loss and gradients
+  ([`--head-memory-mib`](ferrotensor-cli/README.md#the-head-and-the-loss---head-memory-mib));
+  the table above is older than that and was not measured with it.
 - **Adapters for PyTorch.** `ferrotensor export-adapter` writes a standard
   PEFT adapter; CI loads it in PyTorch + PEFT and checks that the logits
   match Ferrotensor's within 1e-3 ([how](docs/examples/peft-export.md)).
@@ -351,7 +360,7 @@ weights as f16 by default to save memory (`--f32-weights` keeps them f32).
 | LoRA fine-tuning of Llama-style models (`ferrotensor-cli`) | **Experimental** | Measured with SmolLM2-135M, 360M and 1.7B on an NVIDIA A10G (24 GB), Qwen2.5-0.5B-Instruct on the A10G (one 30-step run), and SmolLM2-135M on an Apple M2 (8 GB) with a 0.4 build; see the [LoRA walkthrough](docs/examples/lora-sft.md). Larger models are untested |
 | Llama / LFM2-style blocks (`ferrotensor-graph`) | **Experimental** | Attention with RoPE, SwiGLU MLP, RMSNorm, KV cache. Qwen2 checkpoints (biased query, key and value projections, tied embeddings) load: a tiny random `Qwen2ForCausalLM` gives the logits and LoRA gradients of Hugging Face transformers in CI; the real Qwen2.5-0.5B-Instruct checkpoint loads on an A10G (held-out loss 1.3359, and greedy `generate` answers "The capital of France is Paris."; one run, [results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)). Llama 3 RoPE scaling (`rope_type: "llama3"`) is supported: on an NVIDIA A10G (24 GB), Llama-3.2-1B (the `unsloth/Llama-3.2-1B` mirror) gives f32 logits within 4.4e-5 (largest absolute difference over 8 prompts) of transformers 5.23.0 in float32, and a 250-step `finetune --no-chat-template` (batch 1 x 8, sequence length 256, rank 8) took the held-out loss from 1.8367 to 1.3300, against 1.3221 for the PyTorch + PEFT twin (one run each). Llama 3 tokenizers get the Llama 3 chat template (without the date lines that the 3.1 and 3.2 templates add to the system header). Qwen3-style per-head q/k norms are implemented and checked on a small synthetic model against a CPU reference; real Qwen3 checkpoints are not measured yet |
 | Flash attention kernels (`ferrotensor-backend`) | **Experimental** | Forward v2 and a backward kernel; see the `flash_attention_*` cases in `ferrotensor-autograd/tests/grad_check.rs` |
-| Checkpoint/resume (`ferrotensor-trainer`) | **Experimental** | |
+| Checkpoint/resume (`ferrotensor-trainer`) | **Experimental** | Saved on a second thread while training goes on; SIGTERM and SIGUSR1 save and exit with 0; `--resume` continues bit for bit with the same data and flags on the same machine, tested on a software GPU ([details](ferrotensor-cli/README.md#stopping-a-run-and-resuming-it)) |
 | Loss scaler (`GradScaler` in `ferrotensor-trainer`) | **Experimental** | `Trainer::with_grad_scaler` attaches it; `pretrain --precision f16-mixed` turns it on. Gradients are f32, so there is no f16 underflow for it to guard against; it skips a step whose gradients overflow |
 | Mixed-precision training (`pretrain --precision f16-mixed`) | **Experimental** | f32 master weights and optimizer state, an f16 copy of each linear weight for the matmuls, f32 sums, dynamic loss scale; activations and gradients stay f32 ([details](ferrotensor-cli/README.md#mixed-precision---precision-f16-mixed)). No run has measured speed, memory or loss against f32. Frozen LoRA base weights are stored in f16 by default (4-bit with `--q4-weights`, experimental, [changes the results](ferrotensor-cli/README.md#frozen-base-weights-f16-f32-or-4-bit-experimental)); f16 activations and gradients are Planned |
 | Terminal monitor, Hugging Face cache helpers | **Experimental** | `ferrotensor-monitor`, `ferrotensor-hub` |
@@ -359,8 +368,8 @@ weights as f16 by default to save memory (`--f32-weights` keeps them f32).
 | Convolutions, sort/top-k, cumsum in the `ferrotensor` API | Planned | |
 | Batched GPU dispatch in the `ferrotensor` API | **Stable** | Ops submit together at each read back; `char_transformer` trains faster on the GPU than the CPU, but chains of tiny ops are still faster on the CPU ([numbers](benchmarks/RESULTS.md#ferrotensor-tensor-api-cpu-and-gpu-devices)) |
 | Python bindings (`ferrotensor-py`) | **Experimental** | Tensors, autograd, `nn`, `optim`, safetensors; wheels for macOS arm64 and Linux x86_64 on PyPI |
-| GPU report and kernel self-check (`ferrotensor info`) | **Experimental** | Lists adapters and checks matmul, softmax and RMSNorm against the CPU; passes on an Apple M2 (Metal), an NVIDIA A10G and a Tesla T4 (Vulkan; the T4 at the commit in [benchmarks/RESULTS.md](benchmarks/RESULTS.md#nvidia-gpus-through-vulkan)), and software Vulkan in CI; also passes in CI through Metal on a virtualised Apple GPU and through DX12 on the software adapter WARP. AMD and Intel GPUs, and DX12 on real hardware, are untested ([help test it](docs/testing-on-your-gpu.md)) |
-| Op fusion in the `ferrotensor` API | **Experimental** | Off by default; `FERROTENSOR_FUSION=1` runs chains of same-size element-wise ops as one dispatch, bit-identical to unfused ([design](docs/design/op-fusion.md)) |
+| GPU report and kernel self-check (`ferrotensor info`) | **Experimental** | Lists adapters and checks matmul, softmax and RMSNorm against the CPU; passes on an Apple M2 (Metal), an NVIDIA A10G and a Tesla T4 (Vulkan; the T4 at the commit in [benchmarks/RESULTS.md](benchmarks/RESULTS.md#nvidia-gpus-through-vulkan)), and software Vulkan in CI; also passes in CI through Metal on a virtualised Apple GPU and through DX12 on the software adapter WARP. One AMD integrated GPU (Radeon 880M, Vulkan RADV) passed `info --check` on 0.7.4 (3 of 3 checks); other AMD GPUs, Intel GPUs, and DX12 on real hardware are untested ([help test it](docs/testing-on-your-gpu.md)) |
+| Op fusion in the `ferrotensor` API | **Experimental** | On by default: chains of same-size element-wise ops run as one dispatch, bit-identical to unfused in the GPU tests; `FERROTENSOR_FUSION=0` turns it off ([design](docs/design/op-fusion.md)). Large and repeated chains get a compiled kernel of their own, compared with unfused results on software Vulkan only so far |
 | Multi-GPU / distributed training | Planned | `ferrotensor-cli` has a file-based gradient sync flag (`--world-size`) that is a prototype |
 
 ## Architecture
@@ -508,7 +517,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - Batched GPU dispatch for many small ops ([before/after numbers](benchmarks/RESULTS.md#ferrotensor-tensor-api-cpu-and-gpu-devices))
 - Python bindings (`ferrotensor-py`)
 - Python wheels on PyPI
-- Fuse element-wise op chains into one kernel (opt-in with `FERROTENSOR_FUSION=1`)
+- Fuse element-wise op chains into one kernel (on by default; `FERROTENSOR_FUSION=0` turns it off)
 - Tested on NVIDIA GPUs through Vulkan, and the GPU suites run in CI on software Vulkan, on Metal (a virtualised Apple GPU) and on DX12 (WARP, without the CLI end-to-end tests) ([results](benchmarks/RESULTS.md))
 - LoRA measured up to SmolLM2-1.7B, with the backward passes and the loss on the GPU ([walkthrough](docs/examples/lora-sft.md#on-an-nvidia-gpu-three-model-sizes))
 - Lower host memory when loading models (SmolLM2-1.7B LoRA peak host memory 5,087 MiB before, 1,575 MiB after)
@@ -526,9 +535,9 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - The GPU test suite every night on real GPUs through Vulkan (NVIDIA T4, A10G, L4 and T4G on Arm64, and AMD Radeon Pro V520) and on pull requests that change kernels, with results kept per commit
 - DX12 on real GPUs (NVIDIA T4 and AMD Radeon Pro V520)
 - The cause of the `Buffer is not mapped` failure in the full DX12 run on WARP
-- Op fusion on by default, once it has been measured on each of these GPUs
+- Op fusion measured on each of these GPUs as it is now, on by default with a compiled kernel per chain shape (the A10G and T4 figures are from before both)
 - Release benchmarks on four GPU types (A10G, L4, L40S and V520), against PyTorch + PEFT on the NVIDIA GPUs, with a matched memory comparison
-- More model families: Llama, Mistral, Qwen2, Qwen3, GPT-2, LFM2 and Qwen4 load today; OPT, GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
+- More model families: Llama, Mistral, Qwen2, Qwen3, GPT-2 and Qwen4 load today (released LFM2 checkpoints are rejected because per-head q/k layernorm and conv B/C gating are not wired up yet); OPT, GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
 - LoRA measured on models larger than 1.7B on a 48 GB GPU
 - `f16`/`bf16` tensors in the `ferrotensor` API and f16/bf16 training, convolutions, sort/top-k
 - Linux arm64 wheels and CLI, tested on Arm64 with an NVIDIA GPU
