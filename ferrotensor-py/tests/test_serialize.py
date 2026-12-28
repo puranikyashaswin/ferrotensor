@@ -236,3 +236,15 @@ def test_loaded_tensors_are_independent_of_the_file_and_each_other(tmp_path):
     first, second = ft.load(path), ft.load(path)
     first["a"].copy_(ft.zeros(2))
     assert second["a"].tolist() == [1.0, 1.0] and ft.load(path)["a"].tolist() == [1.0, 1.0]
+
+
+def test_save_replaces_atomically_keeping_hard_link(tmp_path):
+    import os
+
+    path = tmp_path / "model.safetensors"
+    link = tmp_path / "model-old.safetensors"
+    ft.save({"a": ft.tensor([1.0, 2.0])}, path)
+    os.link(path, link)
+    ft.save({"a": ft.tensor([9.0, 8.0])}, path)
+    assert ft.load(link)["a"].tolist() == [1.0, 2.0]
+    assert ft.load(path)["a"].tolist() == [9.0, 8.0]

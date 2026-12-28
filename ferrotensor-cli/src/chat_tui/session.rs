@@ -29,14 +29,60 @@ pub(super) enum Job {
     Compare(bool),
 }
 
+/// Conversation turns and context-drop notice state of one [`Lane`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct History {
+    turns: Vec<String>,
+    said_dropped: bool,
+    context_tokens: usize,
+}
+
+/// Outcome of one reply pass on a lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplyOutcome {
+    /// The model pass finished without an error.
+    ok: bool,
+    /// Non-empty reply text was pushed onto the lane's history alongside the user turn.
+    kept: bool,
+    /// Generation stopped because cancellation was requested.
+    stopped: bool,
+}
+
+/// Notice posted when an incomplete `/compare` turn is rolled back so both lanes stay aligned.
+const OMITTED_TURN_NOTE: &str =
+    "turn left out of the conversation to keep both models on the same messages";
+
+/// Keeps both `/compare` lanes on the same turns after an exchange.
+/// Returns `true` when history was rolled back.
+fn reconcile_compare(
+    base: &mut History,
+    primary: &mut History,
+    base_saved: History,
+    primary_saved: History,
+    first: ReplyOutcome,
+    second: Option<ReplyOutcome>,
+) -> bool {
+    match second {
+        Some(second) if first.kept && second.kept => false,
+        Some(_) => {
+            *base = base_saved;
+            *primary = primary_saved;
+            true
+        }
+        None => {
+            *base = base_saved;
+            true
+        }
+    }
+}
+
 /// One model with its own conversation and KV cache.
 pub(super) struct Lane {
     base: Loaded,
     model: Lfm2Model,
     sampler: Sampler,
     cache: Option<DecodeCache>,
-    turns: Vec<String>,
-    said_dropped: bool,
+    history: History,
 }
 
 impl Lane {
@@ -47,15 +93,13 @@ impl Lane {
             model,
             sampler,
             cache: None,
-            turns: Vec::new(),
-            said_dropped: false,
+            history: History::default(),
         }
     }
 
     fn reset(&mut self) {
-        self.turns.clear();
+        self.history = History::default();
         self.cache = None;
-        self.said_dropped = false;
     }
 
     /// Runs one reply to `text`, streaming the text to `emit`.
@@ -68,11 +112,11 @@ impl Lane {
         cancel: &Arc<AtomicBool>,
         notice: impl FnMut(String),
         emit: impl FnMut(&str),
-    ) -> Result<ReplyStats> {
-        self.turns.push(text);
+    ) -> Result<(ReplyStats, bool)> {
+        self.history.turns.push(text);
         let stats = self.generate(args, system, cancel, notice, emit).await;
         if stats.is_err() {
-            self.turns.pop();
+            self.history.turns.pop();
             self.cache = None;
         }
         stats
@@ -85,13 +129,14 @@ impl Lane {
         cancel: &Arc<AtomicBool>,
         mut notice: impl FnMut(String),
         mut emit: impl FnMut(&str),
-    ) -> Result<ReplyStats> {
+    ) -> Result<(ReplyStats, bool)> {
         let max_new = args
             .sampling
             .chat_max_new(self.base.config.max_position_embeddings);
-        let (ids, dropped) = fit_conversation(&self.base, system, &mut self.turns, max_new)?;
-        if dropped && !self.said_dropped {
-            self.said_dropped = true;
+        let (ids, dropped) =
+            fit_conversation(&self.base, system, &mut self.history.turns, max_new)?;
+        if dropped && !self.history.said_dropped {
+            self.history.said_dropped = true;
             if let Some(limit) = self.base.config.max_position_embeddings {
                 notice(format!(
                     "dropped the oldest turns to fit the model's {limit} positions"
@@ -121,12 +166,25 @@ impl Lane {
             self.cache.as_mut(),
             args.speculate.max_draft(),
             |delta| {
-                reply.push_str(delta);
-                emit(delta);
+                if !delta.is_empty() {
+                    reply.push_str(delta);
+                    emit(delta);
+                }
             },
         )
         .await?;
         let summary = GenerateSummary::new(reply, prompt.ids.len(), &decoded, self.cache.is_some());
+        let kept = !summary.text.is_empty();
+        let context_tokens = if kept {
+            let total = summary.prompt_tokens + summary.new_tokens;
+            self.history.turns.push(summary.text);
+            self.history.context_tokens = total;
+            total
+        } else {
+            // Nothing was said: the conversation goes on as if it was not asked.
+            self.history.turns.pop();
+            self.history.context_tokens
+        };
         let stats = ReplyStats {
             new_tokens: summary.new_tokens,
             tokens_per_second: (!summary.tokens_per_second.is_nan())
@@ -134,16 +192,10 @@ impl Lane {
             decode_steps: decoded.decode_steps,
             decode_seconds: decoded.decode.as_secs_f32(),
             seconds: started.elapsed().as_secs_f32(),
-            context_tokens: summary.prompt_tokens + summary.new_tokens,
+            context_tokens,
             stopped: cancel.load(Ordering::Relaxed),
         };
-        if summary.text.is_empty() {
-            // Nothing was said: the conversation goes on as if it was not asked.
-            self.turns.pop();
-        } else {
-            self.turns.push(summary.text);
-        }
-        Ok(stats)
+        Ok((stats, kept))
     }
 }
 
@@ -190,24 +242,41 @@ async fn load_plain_lane(args: &ChatArgs) -> Result<Lane> {
     Ok(Lane::new(base, model, args.sampling.sampler()?))
 }
 
+/// Sink for events sent from the model thread to the screen.
+trait EventSink {
+    fn send_event(&self, event: Event) -> bool;
+}
+
+impl EventSink for Sender<Event> {
+    fn send_event(&self, event: Event) -> bool {
+        self.send(event).is_ok()
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn(Event) -> bool> EventSink for F {
+    fn send_event(&self, event: Event) -> bool {
+        self(event)
+    }
+}
+
 /// Sends `event` to the screen.
 // When the screen has gone, the reply that runs is stopped.
-fn send(events: &Sender<Event>, cancel: &AtomicBool, event: Event) {
-    if events.send(event).is_err() {
+fn send(events: &dyn EventSink, cancel: &AtomicBool, event: Event) {
+    if !events.send_event(event) {
         cancel.store(true, Ordering::Relaxed);
     }
 }
 
 /// One reply of `lane`, shown as `who`.
-// Returns whether it went well.
 async fn reply(
     lane: &mut Lane,
     who: Who,
     args: &ChatArgs,
     system: Option<&str>,
     text: String,
-    link: (&Sender<Event>, &Arc<AtomicBool>),
-) -> bool {
+    link: (&dyn EventSink, &Arc<AtomicBool>),
+) -> ReplyOutcome {
     let (events, cancel) = link;
     send(events, cancel, Event::Begin(who));
     let answer = lane
@@ -221,13 +290,62 @@ async fn reply(
         )
         .await;
     match answer {
-        Ok(stats) => {
+        Ok((stats, kept)) => {
+            let stopped = stats.stopped;
             send(events, cancel, Event::Done(who, stats));
-            true
+            ReplyOutcome {
+                ok: true,
+                kept,
+                stopped,
+            }
         }
         Err(e) => {
             send(events, cancel, Event::Error(e.to_string()));
-            false
+            ReplyOutcome {
+                ok: false,
+                kept: false,
+                stopped: false,
+            }
+        }
+    }
+}
+
+/// Runs one `/compare` exchange across `base` and `primary`, keeping both lanes
+/// on the same conversation turns if either side stops early, fails, or stays
+/// empty.
+async fn compare_ask(
+    base: &mut Lane,
+    primary: &mut Lane,
+    args: &ChatArgs,
+    system: Option<&str>,
+    text: String,
+    link: (&dyn EventSink, &Arc<AtomicBool>),
+) {
+    let base_saved = base.history.clone();
+    let primary_saved = primary.history.clone();
+    let (events, cancel) = link;
+    let first = reply(base, Who::Base, args, system, text.clone(), link).await;
+    let second = if first.ok && !first.stopped && !cancel.load(Ordering::Relaxed) {
+        Some(reply(primary, Who::Adapter, args, system, text, link).await)
+    } else {
+        None
+    };
+    let rolled_back = reconcile_compare(
+        &mut base.history,
+        &mut primary.history,
+        base_saved,
+        primary_saved,
+        first,
+        second,
+    );
+    if rolled_back {
+        send(
+            events,
+            cancel,
+            Event::Context(primary.history.context_tokens),
+        );
+        if first.kept || second.is_some_and(|s| s.kept) {
+            send(events, cancel, Event::Notice(OMITTED_TURN_NOTE.to_string()));
         }
     }
 }
@@ -243,27 +361,14 @@ pub(super) async fn serve(
     let mut base_lane: Option<Lane> = None;
     let mut compare = false;
     let mut system = args.system.clone();
-    let link = (&events, &cancel);
+    let link: (&dyn EventSink, &Arc<AtomicBool>) = (&events, &cancel);
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Ask(text) => {
                 cancel.store(false, Ordering::Relaxed);
                 match base_lane.as_mut().filter(|_| compare) {
                     Some(base) => {
-                        let first =
-                            reply(base, Who::Base, args, system.as_deref(), text.clone(), link)
-                                .await;
-                        if first && !cancel.load(Ordering::Relaxed) {
-                            reply(
-                                &mut primary,
-                                Who::Adapter,
-                                args,
-                                system.as_deref(),
-                                text,
-                                link,
-                            )
-                            .await;
-                        }
+                        compare_ask(base, &mut primary, args, system.as_deref(), text, link).await;
                     }
                     None => {
                         reply(
@@ -324,7 +429,7 @@ pub(super) async fn serve(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -371,5 +476,403 @@ mod tests {
             compare_refusal(&shape(), &budget(1, BudgetSource::Assumed)),
             None
         );
+    }
+
+    #[test]
+    fn a_stopped_or_failed_compare_turn_keeps_both_sides_on_the_same_turns() {
+        let initial_base = History {
+            turns: vec!["q1".into(), "base1".into()],
+            said_dropped: false,
+            context_tokens: 24,
+        };
+        let initial_primary = History {
+            turns: vec!["q1".into(), "adapter1".into()],
+            said_dropped: false,
+            context_tokens: 26,
+        };
+
+        // 1. Stopped during Base after partial text: Adapter never ran -> Base rolls back.
+        let mut base = History {
+            turns: vec!["q1".into(), "base1".into(), "q2".into(), "partial".into()],
+            said_dropped: true,
+            context_tokens: 40,
+        };
+        let mut primary = initial_primary.clone();
+        assert!(reconcile_compare(
+            &mut base,
+            &mut primary,
+            initial_base.clone(),
+            initial_primary.clone(),
+            ReplyOutcome {
+                ok: true,
+                kept: true,
+                stopped: true,
+            },
+            None,
+        ));
+        assert_eq!(base, initial_base);
+        assert_eq!(primary, initial_primary);
+
+        // 2. Stopped during Adapter after partial text: both kept a reply -> both keep the turn.
+        let mut base = History {
+            turns: vec!["q1".into(), "base1".into(), "q2".into(), "base2".into()],
+            said_dropped: false,
+            context_tokens: 48,
+        };
+        let mut primary = History {
+            turns: vec!["q1".into(), "adapter1".into(), "q2".into(), "part".into()],
+            said_dropped: false,
+            context_tokens: 45,
+        };
+        assert!(!reconcile_compare(
+            &mut base,
+            &mut primary,
+            initial_base.clone(),
+            initial_primary.clone(),
+            ReplyOutcome {
+                ok: true,
+                kept: true,
+                stopped: false,
+            },
+            Some(ReplyOutcome {
+                ok: true,
+                kept: true,
+                stopped: true,
+            }),
+        ));
+        assert_eq!(base.turns.len(), 4);
+        assert_eq!(primary.turns.len(), 4);
+        assert_eq!(base.turns[2], "q2");
+        assert_eq!(primary.turns[2], "q2");
+        assert_eq!(base.context_tokens, 48);
+        assert_eq!(primary.context_tokens, 45);
+
+        // 3. Base finished, Adapter errored or stopped before first token -> both roll back.
+        for second in [
+            ReplyOutcome {
+                ok: true,
+                kept: false,
+                stopped: true,
+            },
+            ReplyOutcome {
+                ok: false,
+                kept: false,
+                stopped: false,
+            },
+        ] {
+            let mut base = History {
+                turns: vec!["q1".into(), "base1".into(), "q2".into(), "base2".into()],
+                said_dropped: true,
+                context_tokens: 48,
+            };
+            let mut primary = initial_primary.clone();
+            assert!(reconcile_compare(
+                &mut base,
+                &mut primary,
+                initial_base.clone(),
+                initial_primary.clone(),
+                ReplyOutcome {
+                    ok: true,
+                    kept: true,
+                    stopped: false,
+                },
+                Some(second),
+            ));
+            assert_eq!(base, initial_base, "{second:?}");
+            assert_eq!(primary, initial_primary, "{second:?}");
+        }
+
+        // 4. Base emitted empty text without cancel, Adapter replied -> Adapter rolls back.
+        let mut base = initial_base.clone();
+        let mut primary = History {
+            turns: vec![
+                "q1".into(),
+                "adapter1".into(),
+                "q2".into(),
+                "adapter2".into(),
+            ],
+            said_dropped: false,
+            context_tokens: 50,
+        };
+        assert!(reconcile_compare(
+            &mut base,
+            &mut primary,
+            initial_base.clone(),
+            initial_primary.clone(),
+            ReplyOutcome {
+                ok: true,
+                kept: false,
+                stopped: false,
+            },
+            Some(ReplyOutcome {
+                ok: true,
+                kept: true,
+                stopped: false,
+            }),
+        ));
+        assert_eq!(base, initial_base);
+        assert_eq!(primary, initial_primary);
+
+        // 5. Base errored -> Adapter never ran and Base rolls back.
+        let mut base = History {
+            turns: vec!["q1".into(), "base1".into()],
+            said_dropped: true,
+            context_tokens: 24,
+        };
+        let mut primary = initial_primary.clone();
+        assert!(reconcile_compare(
+            &mut base,
+            &mut primary,
+            initial_base.clone(),
+            initial_primary.clone(),
+            ReplyOutcome {
+                ok: false,
+                kept: false,
+                stopped: false,
+            },
+            None,
+        ));
+        assert_eq!(base, initial_base);
+        assert_eq!(primary, initial_primary);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn stopping_base_in_compare_leaves_base_and_adapter_histories_aligned() {
+        use clap::Parser as _;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        const VOCAB: usize = 64;
+        const HIDDEN: usize = 32;
+        const FFN: usize = 64;
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+
+        let guard = TempDir(
+            std::env::temp_dir().join(format!("ferrotensor-compare-stop-{}", std::process::id())),
+        );
+        let dir = &guard.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("create temp dir");
+
+        let config = serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": HIDDEN,
+            "intermediate_size": FFN,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "num_hidden_layers": 1,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+        let kv = HIDDEN / HEADS * KV_HEADS;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        // Non-EOS word token w4 gets the highest logit so replies never hit EOS early.
+        let mut embed = vec![0.01f32; VOCAB * HIDDEN];
+        for c in 0..HIDDEN {
+            embed[4 * HIDDEN + c] = 1.0;
+        }
+        tensors.push((
+            "model.embed_tokens.weight".to_owned(),
+            vec![VOCAB, HIDDEN],
+            embed,
+        ));
+        let mut add = |name: &str, shape: Vec<usize>, val: f32| {
+            let n = shape.iter().product();
+            tensors.push((name.to_owned(), shape, vec![val; n]));
+        };
+        add(
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![HIDDEN, HIDDEN],
+            0.0,
+        );
+        add(
+            "model.layers.0.self_attn.k_proj.weight",
+            vec![kv, HIDDEN],
+            0.0,
+        );
+        add(
+            "model.layers.0.self_attn.v_proj.weight",
+            vec![kv, HIDDEN],
+            0.0,
+        );
+        add(
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![HIDDEN, HIDDEN],
+            0.0,
+        );
+        add(
+            "model.layers.0.mlp.gate_proj.weight",
+            vec![FFN, HIDDEN],
+            0.0,
+        );
+        add("model.layers.0.mlp.up_proj.weight", vec![FFN, HIDDEN], 0.0);
+        add(
+            "model.layers.0.mlp.down_proj.weight",
+            vec![HIDDEN, FFN],
+            0.0,
+        );
+        add("model.layers.0.input_layernorm.weight", vec![HIDDEN], 1.0);
+        add(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![HIDDEN],
+            1.0,
+        );
+        add("model.norm.weight", vec![HIDDEN], 1.0);
+
+        let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+            .into_iter()
+            .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+            .collect();
+        let views: HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+            .iter()
+            .map(|(n, s, b)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                        .expect("view"),
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.join("model.safetensors"),
+            safetensors::tensor::serialize(views, &None).expect("serialize"),
+        )
+        .expect("write weights");
+
+        let mut vocab = serde_json::Map::new();
+        for (id, tok) in ["<pad>", "<s>", "</s>", "<unk>"].iter().enumerate() {
+            vocab.insert((*tok).to_owned(), serde_json::json!(id));
+        }
+        for id in 4..62 {
+            vocab.insert(format!("w{id}"), serde_json::json!(id));
+        }
+        vocab.insert("<|im_start|>".to_owned(), serde_json::json!(62));
+        vocab.insert("<|im_end|>".to_owned(), serde_json::json!(63));
+        let tok = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 62, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 63, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+        });
+        std::fs::write(dir.join("tokenizer.json"), tok.to_string()).expect("write tokenizer");
+
+        let cli = crate::Cli::try_parse_from([
+            "ferrotensor",
+            "chat",
+            "--model",
+            dir.to_str().expect("utf8"),
+            "--temperature",
+            "0",
+            "--max-new-tokens",
+            "4",
+        ])
+        .expect("parse chat args");
+        let crate::Command::Chat(args) = cli.command else {
+            panic!("expected chat command");
+        };
+
+        let mut base = pollster::block_on(load_plain_lane(&args)).expect("load base lane");
+        let mut primary = pollster::block_on(load_plain_lane(&args)).expect("load primary lane");
+
+        // Turn 1: cancel synchronously on Who::Base's first delta.
+        let seen1 = RefCell::new(Vec::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink1 = |ev: Event| {
+            if matches!(ev, Event::Delta(Who::Base, _)) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            seen1.borrow_mut().push(ev);
+            true
+        };
+        pollster::block_on(compare_ask(
+            &mut base,
+            &mut primary,
+            &args,
+            None,
+            "w5".to_owned(),
+            (&sink1, &cancel),
+        ));
+        let seen1 = seen1.into_inner();
+        assert!(
+            seen1
+                .iter()
+                .any(|e| matches!(e, Event::Done(Who::Base, s) if s.stopped)),
+            "expected stopped base reply: {seen1:?}"
+        );
+        assert!(
+            !seen1
+                .iter()
+                .any(|e| matches!(e, Event::Begin(Who::Adapter))),
+            "adapter must not run after base was stopped: {seen1:?}"
+        );
+        assert!(
+            seen1.contains(&Event::Context(0)),
+            "expected context rollback to 0: {seen1:?}"
+        );
+        assert!(
+            seen1.contains(&Event::Notice(OMITTED_TURN_NOTE.to_string())),
+            "expected omitted-turn notice: {seen1:?}"
+        );
+        assert_eq!(base.history, primary.history);
+        assert!(
+            base.history.turns.is_empty(),
+            "stopped base turn must not stay in history: {:?}",
+            base.history.turns
+        );
+
+        // Turn 2: runs to completion on both sides with matching history and context.
+        let seen2 = RefCell::new(Vec::new());
+        cancel.store(false, Ordering::Relaxed);
+        let sink2 = |ev: Event| {
+            seen2.borrow_mut().push(ev);
+            true
+        };
+        pollster::block_on(compare_ask(
+            &mut base,
+            &mut primary,
+            &args,
+            None,
+            "w6".to_owned(),
+            (&sink2, &cancel),
+        ));
+        let seen2 = seen2.into_inner();
+        assert!(seen2.iter().any(|e| matches!(e, Event::Done(Who::Base, _))));
+        assert!(seen2
+            .iter()
+            .any(|e| matches!(e, Event::Done(Who::Adapter, _))));
+        assert!(
+            !seen2.iter().any(|e| matches!(e, Event::Context(_))),
+            "completed turn must not emit a context rollback: {seen2:?}"
+        );
+        assert!(
+            !seen2
+                .iter()
+                .any(|e| matches!(e, Event::Notice(n) if n == OMITTED_TURN_NOTE)),
+            "completed turn must not emit an omitted-turn notice: {seen2:?}"
+        );
+        assert_eq!(base.history.turns.len(), 2);
+        assert_eq!(base.history.turns[0], "w6");
+        assert_eq!(base.history, primary.history);
     }
 }

@@ -16,7 +16,7 @@ use super::{
     PreparedExport, Result,
 };
 use crate::checkpoint::LoraCheckpoint;
-use crate::merge::{adapters_by_target, write_through_temp_file};
+use crate::merge::{adapters_by_target, check_output_parent, write_through_temp_file};
 pub use ferrotensor_loader::pack::{
     read_pack_index, IndexEntry, PackError, PackIndex, PACK_ALIGNMENT,
 };
@@ -226,6 +226,7 @@ pub fn pack(
     if out.exists() {
         return Err(format!("{} exists; pack writes a new file", out.display()).into());
     }
+    check_output_parent(out)?;
     let PreparedExport {
         weights,
         tensors,
@@ -1205,5 +1206,25 @@ mod tests {
             }
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn pack_into_missing_parent_directory_names_the_output_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-pack-missing-parent-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("no-such-dir").join("model.ft.gguf");
+        let err = pack(&dir, "tiny", None, &out).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&out.display().to_string()),
+            "error must name output path: {msg}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

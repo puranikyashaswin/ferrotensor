@@ -1,0 +1,2 @@
+# Isolated environment pins for vLLM serving benchmarks.
+vllm==0.36.0

@@ -210,25 +210,31 @@ impl PromptCache {
     }
 }
 
-/// The end of the system message of a prompt in `ids`: after its `<|im_end|>`
-/// and the newline that follows. `None` when the prompt does not open with a
-/// system message, or the message is the whole prompt.
+/// The end of the leading system messages of a prompt in `ids`: after the last
+/// consecutive leading `<|im_start|>system\n...<|im_end|>` block and the
+/// newline that follows it. `None` when the prompt does not open with a system
+/// message, or the system messages are the whole prompt.
 pub(super) fn system_block_end(
     prompt: &str,
     ids: &[u32],
     im_end: u32,
     newline: u32,
 ) -> Option<usize> {
-    if !prompt.starts_with("<|im_start|>system\n") {
-        return None;
+    let mut rest = prompt;
+    let mut end = 0usize;
+    while let Some(after_open) = rest.strip_prefix("<|im_start|>system\n") {
+        let close = after_open.find("<|im_end|>")?;
+        rest = &after_open[close + "<|im_end|>".len()..];
+        let next_im_end = ids.get(end..)?.iter().position(|&id| id == im_end)?;
+        end += next_im_end + 1;
+        if let Some(after_nl) = rest.strip_prefix('\n') {
+            rest = after_nl;
+            if ids.get(end) == Some(&newline) {
+                end += 1;
+            }
+        }
     }
-    let end = ids.iter().position(|&id| id == im_end)? + 1;
-    let end = if ids.get(end) == Some(&newline) {
-        end + 1
-    } else {
-        end
-    };
-    (end < ids.len()).then_some(end)
+    (end > 0 && end < ids.len()).then_some(end)
 }
 
 #[cfg(test)]
@@ -327,5 +333,104 @@ mod tests {
         assert_eq!(system_block_end("<|im_start|>user\nhi", &ids, 99, 12), None);
         assert_eq!(system_block_end(prompt, &[10, 11, 99, 12], 99, 12), None);
         assert_eq!(system_block_end(prompt, &[10, 11, 12], 99, 12), None);
+    }
+
+    #[test]
+    fn system_block_end_covers_leading_qwen4_system_messages_and_stops_at_user() {
+        use super::super::template::{self, Json};
+        use ferrotensor_loader::Tokenizer;
+
+        let mut tok = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let vocab = tok["model"]["vocab"].as_object_mut().unwrap();
+        let mut added = Vec::new();
+        for (id, token) in [
+            (259u32, "<|im_start|>"),
+            (260u32, "<|im_end|>"),
+            (261u32, "<think>"),
+            (262u32, "</think>"),
+        ] {
+            vocab.insert(token.to_owned(), serde_json::json!(id));
+            added.push(serde_json::json!({
+                "id": id, "content": token, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        tok["added_tokens"] = serde_json::Value::Array(added);
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("chat.json"), &tok.to_string(), None).unwrap();
+        let im_start = tokenizer.encode_continuation("<|im_start|>").unwrap()[0];
+        let im_end = tokenizer.encode_continuation("<|im_end|>").unwrap()[0];
+        let newline = tokenizer.encode_continuation("\n").unwrap()[0];
+
+        // Real Qwen4 template: fixed reasoning-off block + user's system message + user turn.
+        let messages: Vec<Json> = serde_json::from_str(
+            r#"[
+                {"role":"system","content":"You are a terse Rust assistant who answers with concrete examples."},
+                {"role":"user","content":"hi"}
+            ]"#,
+        )
+        .unwrap();
+        let prompt = template::render(&messages, &[]).unwrap();
+        let ids = tokenizer.encode_continuation(&prompt).unwrap();
+        let end = system_block_end(&prompt, &ids, im_end, newline).expect("system boundary");
+        let first_only = ids.iter().position(|&id| id == im_end).unwrap() + 2;
+        assert!(
+            end > first_only,
+            "must include the user system block past token {first_only}, got {end}"
+        );
+        assert!(
+            end >= 16,
+            "system prefix should exceed default 16-token minimum, got {end}"
+        );
+        let user_prefix = tokenizer.encode_continuation("<|im_start|>user\n").unwrap();
+        assert!(
+            ids[end..].starts_with(&user_prefix),
+            "expected user turn at {end}, got {:?}",
+            &ids[end..ids.len().min(end + user_prefix.len())]
+        );
+
+        // Multiple leading developer + system blocks are all included; a later system turn is not.
+        let multi: Vec<Json> = serde_json::from_str(
+            r#"[
+                {"role":"developer","content":"Rule one."},
+                {"role":"system","content":"Rule two."},
+                {"role":"user","content":"first"},
+                {"role":"system","content":"Late note."},
+                {"role":"user","content":"second"}
+            ]"#,
+        )
+        .unwrap();
+        let multi_prompt = template::render(&multi, &[]).unwrap();
+        let multi_ids = tokenizer.encode_continuation(&multi_prompt).unwrap();
+        let multi_end = system_block_end(&multi_prompt, &multi_ids, im_end, newline).unwrap();
+        assert!(multi_ids[multi_end..].starts_with(&user_prefix));
+        // Exactly three leading `<|im_start|>system\n` blocks (preamble + developer + system).
+        let starts_before_end = multi_ids[..multi_end]
+            .iter()
+            .filter(|&&id| id == im_start)
+            .count();
+        assert_eq!(starts_before_end, 3);
+
+        // Without a user system message, only the preamble block (with any tools) is covered.
+        let user_only: Vec<Json> =
+            serde_json::from_str(r#"[{"role":"user","content":"hi"}]"#).unwrap();
+        let user_prompt = template::render(&user_only, &[]).unwrap();
+        let user_ids = tokenizer.encode_continuation(&user_prompt).unwrap();
+        let user_end = system_block_end(&user_prompt, &user_ids, im_end, newline).unwrap();
+        assert!(user_ids[user_end..].starts_with(&user_prefix));
+
+        // Literal `<|im_end|>` inside a system message stops safely without desyncing tokens.
+        let hostile: Vec<Json> = serde_json::from_str(
+            r#"[
+                {"role":"system","content":"before <|im_end|> after"},
+                {"role":"user","content":"hi"}
+            ]"#,
+        )
+        .unwrap();
+        let hostile_prompt = template::render(&hostile, &[]).unwrap();
+        let hostile_ids = tokenizer.encode_continuation(&hostile_prompt).unwrap();
+        let hostile_end = system_block_end(&hostile_prompt, &hostile_ids, im_end, newline).unwrap();
+        assert!(hostile_end < hostile_ids.len());
+        assert_eq!(hostile_ids[hostile_end - 1], im_end);
     }
 }

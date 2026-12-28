@@ -247,15 +247,16 @@ impl Written {
 
 impl RowLoop<'_> {
     /// Writes the reply after `logits`, those of the last prompt token.
-    /// `on_tokens` sees the ids so far each time some are added, and
-    /// `on_pass` the model after each pass with the number of rows kept.
+    /// `on_tokens` sees the ids so far each time some are added and returns
+    /// `false` to stop decoding early; `on_pass` sees the model after each
+    /// pass with the number of rows kept.
     pub(crate) fn run(
         &self,
         model: &mut Qwen4Model,
         sampler: &mut Sampler,
         logits: &[f32],
         drafts: &mut impl Drafts,
-        mut on_tokens: impl FnMut(&[u32]) -> Result<()>,
+        mut on_tokens: impl FnMut(&[u32]) -> Result<bool>,
         mut on_pass: impl FnMut(&mut Qwen4Model, usize) -> Result<()>,
     ) -> Result<Written> {
         let deepest = self.rows.saturating_sub(1);
@@ -266,18 +267,21 @@ impl RowLoop<'_> {
         let mut pass_gpu_wait = Duration::ZERO;
         let mut ids: Vec<u32> = Vec::new();
         let mut ended = self.max_new == 0;
+        let mut stopped = false;
         if !ended {
             let first = sampler.sample(logits);
             ended = self.ends.contains(&first);
             if !ended {
                 ids.push(first);
-                on_tokens(&ids)?;
+                if !on_tokens(&ids)? {
+                    stopped = true;
+                }
             }
         }
         // The last tokens of `ids` that `drafts` has not seen. The last of
         // them is the one the model has not run.
         let mut fresh = ids.len();
-        while !ended && ids.len() < self.max_new {
+        while !ended && !stopped && ids.len() < self.max_new {
             let start = Instant::now();
             let room = deepest.min(self.max_new - ids.len() - 1);
             let (source, mut guesses) = drafts.draft(model, &ids[ids.len() - fresh..], room)?;
@@ -327,8 +331,8 @@ impl RowLoop<'_> {
             pass_time += start.elapsed();
             passes += 1;
             tokens += kept;
-            if fresh > 0 {
-                on_tokens(&ids)?;
+            if fresh > 0 && !on_tokens(&ids)? {
+                stopped = true;
             }
             on_pass(model, kept)?;
         }

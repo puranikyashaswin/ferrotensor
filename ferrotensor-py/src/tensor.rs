@@ -842,6 +842,11 @@ impl PyTensor {
         self.item()
     }
 
+    fn __bool__(&self) -> PyResult<bool> {
+        check_one_element(&self.inner, "bool()")?;
+        Ok(guard(|| self.inner.item())? != 0.0)
+    }
+
     /// Copy to `device` (differentiable).
     fn to(&self, device: &Bound<'_, PyAny>) -> PyResult<Self> {
         let device = resolve_device(Some(device))?;

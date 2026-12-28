@@ -1,6 +1,9 @@
-//! Terminal dashboard for Ferrotensor training runs (`ferrotensor-cli monitor`): GPU
-//! and system stats, loss charts read from a run's `training_state.json`,
-//! and a small model/chat panel.
+//! Terminal dashboard for Ferrotensor training runs (`ferrotensor-cli monitor`):
+//! live host CPU and RAM stats, measured training progress read from a run's
+//! `training_state.json`, and measured GPU peak memory read from a sibling
+//! `memory_report.json` when available.
+
+mod memory_report;
 
 use anyhow::Result;
 use crossterm::{
@@ -14,9 +17,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 
-// ═══════════════════════════════════════════════════════════════════════════════
-//                              FERROTENSOR MONITOR - PREMIUM TUI
-// ═══════════════════════════════════════════════════════════════════════════════
+pub use memory_report::MEMORY_REPORT_FILE_NAME;
+
+const NOT_MEASURED: &str = "not measured";
+const NO_CHECKPOINT: &str = "no checkpoint";
 
 const LOGO: &str = r#"
 ██████╗ ██╗   ██╗███████╗████████╗██╗   ██╗
@@ -32,20 +36,20 @@ const LOGO: &str = r#"
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Tabs of the terminal UI.
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CurrentTab {
     /// System overview with CPU, memory and GPU.
     Dashboard,
-    /// Training progress and settings.
+    /// Training progress read from `training_state.json`.
     Training,
-    /// Chat with a loaded model.
+    /// Informational chat panel.
     Chat,
-    /// List of available models.
+    /// Observed model details from the active training state.
     Models,
 }
 
 /// Whether keystrokes navigate or edit a text field.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum InputMode {
     /// Keys act as commands.
     Normal,
@@ -53,38 +57,44 @@ pub enum InputMode {
     Editing,
 }
 
-/// Training settings entered by the user, kept as raw text.
-#[derive(Clone)]
+/// Training settings mirrored from `training_state.json` when available.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrainingConfig {
-    /// Name of the model to train.
+    /// Path or name of the model from `training_state.json`, if present.
     pub model_name: String,
-    /// Number of epochs.
+    /// Epochs text mirrored from `training_state.json`, if present.
     pub epochs: String,
-    /// Batch size.
+    /// Batch size text mirrored from `training_state.json`, if present.
     pub batch_size: String,
-    /// Learning rate.
+    /// Learning rate text mirrored from `training_state.json`, if present.
     pub learning_rate: String,
 }
 
-/// Latest training progress numbers.
-#[derive(Clone)]
+/// Latest measured training progress read from `training_state.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrainingStats {
-    /// Current epoch, starting at 1.
-    pub current_epoch: usize,
-    /// Total number of epochs.
-    pub total_epochs: usize,
-    /// Current step within the run.
-    pub current_step: usize,
-    /// Total number of steps.
-    pub total_steps: usize,
-    /// Latest loss value.
-    pub loss: f64,
-    /// Latest accuracy value.
-    pub accuracy: f64,
-    /// Estimated seconds until training finishes.
-    pub eta_seconds: f64,
-    /// Throughput in tokens per second.
-    pub tokens_per_sec: f64,
+    /// Completed epochs reported in `training_state.json`.
+    pub epoch: Option<usize>,
+    /// Current optimizer step reported in `training_state.json`.
+    pub current_step: Option<usize>,
+    /// Total planned optimizer steps reported in `training_state.json`.
+    pub total_steps: Option<usize>,
+    /// Lowest logged training loss (`best_loss`) reported in `training_state.json`.
+    pub best_loss: Option<f64>,
+    /// Sequences per batch reported in `training_state.json`.
+    pub batch_size: Option<usize>,
+    /// Peak learning rate reported in `training_state.json`.
+    pub lr: Option<f32>,
+    /// Trained module selection (`train_modules`) reported in `training_state.json`.
+    pub train_modules: Option<String>,
+    /// Training task (`task`) reported in `training_state.json`.
+    pub task: Option<String>,
+    /// Measured accuracy percentage, if available (`TrainingState` does not carry it).
+    pub accuracy: Option<f64>,
+    /// Measured ETA in seconds, if available (`TrainingState` does not carry it).
+    pub eta_seconds: Option<f64>,
+    /// Measured throughput in tokens/sec, if available (`TrainingState` does not carry it).
+    pub tokens_per_sec: Option<f64>,
 }
 
 /// State of the terminal UI.
@@ -103,10 +113,14 @@ pub struct App {
     pub cpu_history: Vec<u64>,
     /// Recent memory usage samples for the sparkline.
     pub ram_history: Vec<u64>,
-    /// GPU usage percentage (simulated).
-    pub gpu_usage: f64, // Simulated GPU
-    /// GPU memory as (used, total) in GB.
-    pub gpu_memory: (f64, f64), // (used, total) in GB
+
+    // Measured GPU metrics (never simulated)
+    /// Measured GPU utilization percentage, if available.
+    pub gpu_usage: Option<f64>,
+    /// Measured tracked GPU peak memory as `(used_gib, capacity_gib)`, if available.
+    pub gpu_memory_gib: Option<(f64, Option<f64>)>,
+    /// Measured tracked GPU peak memory in MiB from `memory_report.json`, if available.
+    pub gpu_memory_peak_mib: Option<f64>,
 
     // Chat state
     /// Text currently typed in the chat box.
@@ -117,53 +131,56 @@ pub struct App {
     pub chat_scroll: usize,
 
     // Training state
-    /// Training settings being edited.
+    /// Training settings mirrored from `training_state.json`.
     pub training_config: TrainingConfig,
     /// Description of where training state is read from.
     pub state_source: String,
-    /// Index of the training field being edited.
+    /// Index of the focused training field.
     pub active_input: usize,
     /// Current input mode.
     pub input_mode: InputMode,
-    /// Whether a training run is active.
+    /// Whether a real training run reported in `training_state.json` is active.
     pub is_training: bool,
-    /// Whether the active run is paused.
+    /// Whether display updates for an active run are paused.
     pub training_paused: bool,
-    /// Loss values as (step, loss) points for the chart.
+    /// Measured `(step, best_loss)` points read from `training_state.json`.
     pub loss_history: Vec<(f64, f64)>,
-    /// Accuracy values as (step, accuracy) points for the chart.
+    /// Measured `(step, accuracy)` points, if ever provided by a real source.
     pub accuracy_history: Vec<(f64, f64)>,
-    /// Latest training progress numbers.
+    /// Latest measured training progress numbers.
     pub training_stats: TrainingStats,
-    /// Current step as a float, used as the chart x value.
-    pub training_step: f64,
 
     // Models
-    /// Models listed in the models tab.
+    /// Observed models from the active training state.
     pub available_models: Vec<ModelInfo>,
     /// Index of the selected model.
     pub selected_model: usize,
     /// Path of the training state JSON file that is polled for progress.
     pub state_path: PathBuf,
+    /// Optional explicit path to `memory_report.json`; when `None`, the
+    /// sibling `memory_report.json` beside `state_path` is checked.
+    pub memory_report_path: Option<PathBuf>,
+
+    last_recorded_step: Option<usize>,
 }
 
 /// One message in the chat tab.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     /// Name of the sender.
     pub sender: String,
     /// Message text.
     pub content: String,
-    /// Time the message was created, formatted `HH:MM`.
+    /// Time the message was created, formatted `HH:MM UTC`.
     pub timestamp: String,
     /// Whether the sender is still typing.
     pub is_typing: bool,
 }
 
 /// A model entry shown in the models tab.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInfo {
-    /// Model name.
+    /// Model name or path.
     pub name: String,
     /// Model size as display text.
     pub size: String,
@@ -178,7 +195,7 @@ impl Default for App {
 }
 
 impl App {
-    /// Creates the app state with system readings and default values.
+    /// Creates the app state with live host system readings and unmeasured GPU/training fields.
     pub fn new() -> Self {
         let mut sys = System::new_all();
         sys.refresh_all();
@@ -193,91 +210,93 @@ impl App {
 
             cpu_history: vec![0; 60],
             ram_history: vec![0; 60],
-            gpu_usage: 0.0,
-            gpu_memory: (0.0, 8.0),
+            gpu_usage: None,
+            gpu_memory_gib: None,
+            gpu_memory_peak_mib: None,
 
             chat_input: String::new(),
-            chat_history: vec![
-                ChatMessage {
-                    sender: "System".to_string(),
-                    content: "Ferrotensor Monitor initialized. GPU backend: Metal".to_string(),
-                    timestamp: now.clone(),
-                    is_typing: false,
-                },
-                ChatMessage {
-                    sender: "Llama".to_string(),
-                    content: "Ready for inference. Type your prompt below.".to_string(),
-                    timestamp: now,
-                    is_typing: false,
-                },
-            ],
+            chat_history: vec![ChatMessage {
+                sender: "System".to_string(),
+                content: "Ferrotensor Monitor initialized. Inference is not attached in monitor mode; run `ferrotensor chat --model DIR` for interactive chat.".to_string(),
+                timestamp: now,
+                is_typing: false,
+            }],
             chat_scroll: 0,
 
-            training_config: TrainingConfig {
-                model_name: "Llama-3-8B".to_string(),
-                epochs: "3".to_string(),
-                batch_size: "4".to_string(),
-                learning_rate: "1e-4".to_string(),
-            },
-            state_source: "simulated".to_string(),
+            training_config: TrainingConfig::default(),
+            state_source: NO_CHECKPOINT.to_string(),
             active_input: 0,
             input_mode: InputMode::Normal,
             is_training: false,
             training_paused: false,
-            loss_history: vec![],
-            accuracy_history: vec![],
-            training_stats: TrainingStats {
-                current_epoch: 0,
-                total_epochs: 3,
-                current_step: 0,
-                total_steps: 1000,
-                loss: 0.0,
-                accuracy: 0.0,
-                eta_seconds: 0.0,
-                tokens_per_sec: 0.0,
-            },
-            training_step: 0.0,
+            loss_history: Vec::new(),
+            accuracy_history: Vec::new(),
+            training_stats: TrainingStats::default(),
 
-            available_models: vec![
-                ModelInfo {
-                    name: "Llama-3-8B".to_string(),
-                    size: "16 GB".to_string(),
-                    status: "Ready".to_string(),
-                },
-                ModelInfo {
-                    name: "Llama-3-70B".to_string(),
-                    size: "140 GB".to_string(),
-                    status: "Not Loaded".to_string(),
-                },
-                ModelInfo {
-                    name: "Mistral-7B".to_string(),
-                    size: "14 GB".to_string(),
-                    status: "Ready".to_string(),
-                },
-                ModelInfo {
-                    name: "Phi-3-mini".to_string(),
-                    size: "4 GB".to_string(),
-                    status: "Ready".to_string(),
-                },
-                ModelInfo {
-                    name: "TinyLlama-1.1B".to_string(),
-                    size: "2 GB".to_string(),
-                    status: "Ready".to_string(),
-                },
-            ],
+            available_models: Vec::new(),
             selected_model: 0,
             state_path: std::env::var("FERROTENSOR_MONITOR_STATE_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("outputs/training_state.json")),
+            memory_report_path: match std::env::var("FERROTENSOR_MONITOR_MEMORY_REPORT_PATH") {
+                Ok(s) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                Ok(_) | Err(_) => None,
+            },
+            last_recorded_step: None,
         }
     }
 
-    /// Refreshes system readings and training progress; called on every tick.
+    /// Resolves the `memory_report.json` path to poll: explicit override if set,
+    /// otherwise the sibling `memory_report.json` beside `state_path`.
+    fn effective_memory_report_path(&self) -> Option<(PathBuf, bool)> {
+        if let Some(path) = &self.memory_report_path {
+            return Some((path.clone(), true));
+        }
+        self.state_path
+            .parent()
+            .map(|dir| (dir.join(MEMORY_REPORT_FILE_NAME), false))
+    }
+
+    /// Refreshes measured tracked GPU peak memory from `memory_report.json`.
+    /// A sibling report beside `training_state.json` is shown only when a state
+    /// is loaded and the report is not older than that state file.
+    fn refresh_memory_report(&mut self, state_loaded: bool) {
+        self.gpu_usage = None;
+        self.gpu_memory_gib = None;
+        self.gpu_memory_peak_mib = None;
+
+        let Some((path, is_explicit)) = self.effective_memory_report_path() else {
+            return;
+        };
+        if !is_explicit {
+            if !state_loaded {
+                return;
+            }
+            let state_mtime = match std::fs::metadata(&self.state_path).and_then(|m| m.modified()) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            let report_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            if report_mtime < state_mtime {
+                return;
+            }
+        }
+        if let Some(report) = memory_report::load_memory_report(&path) {
+            let peak_mib = report.peak_bytes as f64 / (1024.0 * 1024.0);
+            let peak_gib = report.peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            self.gpu_memory_peak_mib = Some(peak_mib);
+            self.gpu_memory_gib = Some((peak_gib, None));
+        }
+    }
+
+    /// Refreshes host CPU/RAM readings, `training_state.json`, and `memory_report.json`.
     pub fn on_tick(&mut self) {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
 
-        // Update CPU history
         let cpus = self.sys.cpus();
         let cpu_avg = if !cpus.is_empty() {
             cpus.iter().map(|c| c.cpu_usage()).sum::<f32>() / cpus.len() as f32
@@ -289,99 +308,107 @@ impl App {
             self.cpu_history.remove(0);
         }
 
-        // Update RAM history
-        let ram_pct =
-            (self.sys.used_memory() as f64 / self.sys.total_memory() as f64 * 100.0) as u64;
+        let total_mem = self.sys.total_memory();
+        let ram_pct = if total_mem > 0 {
+            (self.sys.used_memory() as f64 / total_mem as f64 * 100.0) as u64
+        } else {
+            0
+        };
         self.ram_history.push(ram_pct);
         if self.ram_history.len() > 60 {
             self.ram_history.remove(0);
         }
 
-        if let Ok(state) = ferrotensor_trainer::checkpoint::TrainingState::load(&self.state_path) {
-            self.state_source = "real checkpoint".to_string();
-            self.is_training = state.step < state.total_steps;
-            self.training_stats.current_step = state.step;
-            self.training_stats.total_steps = state.total_steps.max(1);
-            self.training_stats.current_epoch = state.epoch.max(1);
-            self.training_stats.total_epochs = self
-                .training_config
-                .epochs
-                .parse()
-                .unwrap_or(state.epoch.max(1));
-            // best_loss is Option<f32>; training_stats.loss is f64.
-            self.training_stats.loss = state
-                .best_loss
-                .map(|v| v as f64)
-                .unwrap_or(self.training_stats.loss);
-            self.training_stats.eta_seconds = 0.0;
-            self.training_stats.tokens_per_sec = 0.0;
-            self.training_config.batch_size = state.batch_size.to_string();
-            self.training_config.learning_rate = state.lr.to_string();
-            self.loss_history
-                .push((state.step as f64, self.training_stats.loss));
-            if self.loss_history.len() > 200 {
-                self.loss_history.remove(0);
-            }
-        } else {
-            self.state_source = "simulated fallback".to_string();
-        }
+        let state_loaded =
+            match ferrotensor_trainer::checkpoint::TrainingState::load(&self.state_path) {
+                Ok(state) => {
+                    self.state_source = "training_state.json".to_string();
+                    self.is_training = state.total_steps > 0 && state.step < state.total_steps;
+                    self.training_paused = false;
 
-        // Simulate GPU stats
-        if self.is_training && !self.training_paused {
-            self.gpu_usage = 85.0 + (rand::random::<f64>() - 0.5) * 20.0;
-            self.gpu_memory.0 = 6.5 + (rand::random::<f64>() - 0.5) * 1.0;
-        } else {
-            self.gpu_usage = (self.gpu_usage * 0.9).max(5.0);
-            self.gpu_memory.0 = (self.gpu_memory.0 * 0.95).max(0.5);
-        }
+                    let best_loss = state
+                        .best_loss
+                        .map(f64::from)
+                        .filter(|loss| loss.is_finite());
 
-        // Training simulation fallback when no real state file exists
-        if self.is_training && !self.training_paused && !self.state_path.exists() {
-            self.training_step += 1.0;
+                    self.training_stats = TrainingStats {
+                        epoch: Some(state.epoch),
+                        current_step: Some(state.step),
+                        total_steps: Some(state.total_steps),
+                        best_loss,
+                        batch_size: Some(state.batch_size),
+                        lr: Some(state.lr),
+                        train_modules: (!state.train_modules.is_empty())
+                            .then(|| state.train_modules.clone()),
+                        task: (!state.task.is_empty()).then(|| state.task.clone()),
+                        accuracy: None,
+                        eta_seconds: None,
+                        tokens_per_sec: None,
+                    };
 
-            let total_epochs: usize = self.training_config.epochs.parse().unwrap_or(3);
-            let steps_per_epoch = 100;
-            let total_steps = total_epochs * steps_per_epoch;
+                    self.training_config = TrainingConfig {
+                        model_name: state.model_path.clone(),
+                        epochs: state.epoch.to_string(),
+                        batch_size: state.batch_size.to_string(),
+                        learning_rate: state.lr.to_string(),
+                    };
 
-            let current_step = self.training_step as usize;
-            let current_epoch = current_step / steps_per_epoch;
+                    // Reset chart history when a new run starts from a smaller step.
+                    if self
+                        .last_recorded_step
+                        .is_some_and(|prev| state.step < prev)
+                    {
+                        self.loss_history.clear();
+                        self.last_recorded_step = None;
+                    }
 
-            // Simulated loss: exponential decay with noise
-            let base_loss = 2.5 * (-self.training_step * 0.02).exp();
-            let noise = (rand::random::<f64>() - 0.5) * 0.2;
-            let loss = (base_loss + noise).max(0.05);
+                    if let Some(loss) = best_loss {
+                        if self.last_recorded_step != Some(state.step) {
+                            self.loss_history.push((state.step as f64, loss));
+                            if self.loss_history.len() > 200 {
+                                self.loss_history.remove(0);
+                            }
+                            self.last_recorded_step = Some(state.step);
+                        }
+                    }
 
-            // Simulated accuracy: inverse of loss
-            let accuracy = ((1.0 - loss / 3.0) * 100.0).clamp(0.0, 99.9);
-
-            self.loss_history.push((self.training_step, loss));
-            self.accuracy_history.push((self.training_step, accuracy));
-
-            // Keep history bounded
-            if self.loss_history.len() > 200 {
-                self.loss_history.remove(0);
-            }
-            if self.accuracy_history.len() > 200 {
-                self.accuracy_history.remove(0);
-            }
-
-            // Update stats
-            self.training_stats = TrainingStats {
-                current_epoch: current_epoch + 1,
-                total_epochs,
-                current_step,
-                total_steps,
-                loss,
-                accuracy,
-                eta_seconds: ((total_steps - current_step) as f64 * 0.1).max(0.0),
-                tokens_per_sec: 1200.0 + (rand::random::<f64>() - 0.5) * 200.0,
+                    if !state.model_path.is_empty() {
+                        let status = if self.is_training {
+                            format!("Active ({}, {})", state.task, state.train_modules)
+                        } else {
+                            format!("Observed ({}, {})", state.task, state.train_modules)
+                        };
+                        self.available_models = vec![ModelInfo {
+                            name: state.model_path,
+                            size: NOT_MEASURED.to_string(),
+                            status,
+                        }];
+                        self.selected_model = 0;
+                    } else {
+                        self.available_models.clear();
+                        self.selected_model = 0;
+                    }
+                    true
+                }
+                Err(_) if self.state_path.exists() => {
+                    // Keep the last good values across a transient mid-write read.
+                    self.state_source == "training_state.json"
+                }
+                Err(_) => {
+                    self.state_source = NO_CHECKPOINT.to_string();
+                    self.is_training = false;
+                    self.training_paused = false;
+                    self.training_stats = TrainingStats::default();
+                    self.training_config = TrainingConfig::default();
+                    self.loss_history.clear();
+                    self.last_recorded_step = None;
+                    self.available_models.clear();
+                    self.selected_model = 0;
+                    false
+                }
             };
 
-            // Auto-stop when done
-            if current_step >= total_steps {
-                self.is_training = false;
-            }
-        }
+        self.refresh_memory_report(state_loaded);
     }
 
     /// Moves focus to the next training field, wrapping after four.
@@ -389,20 +416,14 @@ impl App {
         self.active_input = (self.active_input + 1) % 4;
     }
 
-    /// Starts a run, or toggles pause if one is active.
+    /// Toggles pause only when a real training run is active; never starts simulated training.
     pub fn toggle_training(&mut self) {
         if self.is_training {
             self.training_paused = !self.training_paused;
-        } else {
-            self.is_training = true;
-            self.training_paused = false;
-            self.loss_history.clear();
-            self.accuracy_history.clear();
-            self.training_step = 0.0;
         }
     }
 
-    /// Stops the active run and clears the paused flag.
+    /// Clears the active and paused flags.
     pub fn stop_training(&mut self) {
         self.is_training = false;
         self.training_paused = false;
@@ -422,6 +443,7 @@ pub fn run() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
+    app.on_tick();
     let tick_rate = Duration::from_millis(100);
     let mut last_tick = std::time::Instant::now();
 
@@ -435,7 +457,6 @@ pub fn run() -> Result<()> {
         if crossterm::event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    // Global keys
                     match key.code {
                         KeyCode::Char('?') => {
                             app.show_help = !app.show_help;
@@ -462,51 +483,14 @@ pub fn run() -> Result<()> {
                             KeyCode::Char('4') => app.active_tab = CurrentTab::Models,
                             _ => {}
                         },
-                        CurrentTab::Training => match app.input_mode {
-                            InputMode::Normal => match key.code {
-                                KeyCode::Char('q') => app.running = false,
-                                KeyCode::Tab => app.active_tab = CurrentTab::Chat,
-                                KeyCode::Char('1') => app.active_tab = CurrentTab::Dashboard,
-                                KeyCode::Char('2') => app.active_tab = CurrentTab::Training,
-                                KeyCode::Char('3') => app.active_tab = CurrentTab::Chat,
-                                KeyCode::Char('4') => app.active_tab = CurrentTab::Models,
-                                KeyCode::Down | KeyCode::Char('j') => app.next_input(),
-                                KeyCode::Up | KeyCode::Char('k') => {
-                                    app.active_input = if app.active_input > 0 {
-                                        app.active_input - 1
-                                    } else {
-                                        3
-                                    };
-                                }
-                                KeyCode::Enter => app.input_mode = InputMode::Editing,
-                                KeyCode::Char('s') => app.toggle_training(),
-                                KeyCode::Char('x') => app.stop_training(),
-                                _ => {}
-                            },
-                            InputMode::Editing => match key.code {
-                                KeyCode::Enter | KeyCode::Esc => app.input_mode = InputMode::Normal,
-                                KeyCode::Backspace => {
-                                    let val = match app.active_input {
-                                        0 => &mut app.training_config.model_name,
-                                        1 => &mut app.training_config.epochs,
-                                        2 => &mut app.training_config.batch_size,
-                                        3 => &mut app.training_config.learning_rate,
-                                        _ => unreachable!(),
-                                    };
-                                    val.pop();
-                                }
-                                KeyCode::Char(c) => {
-                                    let val = match app.active_input {
-                                        0 => &mut app.training_config.model_name,
-                                        1 => &mut app.training_config.epochs,
-                                        2 => &mut app.training_config.batch_size,
-                                        3 => &mut app.training_config.learning_rate,
-                                        _ => unreachable!(),
-                                    };
-                                    val.push(c);
-                                }
-                                _ => {}
-                            },
+                        CurrentTab::Training => match key.code {
+                            KeyCode::Char('q') => app.running = false,
+                            KeyCode::Tab => app.active_tab = CurrentTab::Chat,
+                            KeyCode::Char('1') => app.active_tab = CurrentTab::Dashboard,
+                            KeyCode::Char('2') => app.active_tab = CurrentTab::Training,
+                            KeyCode::Char('3') => app.active_tab = CurrentTab::Chat,
+                            KeyCode::Char('4') => app.active_tab = CurrentTab::Models,
+                            _ => {}
                         },
                         CurrentTab::Chat => match key.code {
                             KeyCode::Char('q') if app.chat_input.is_empty() => app.running = false,
@@ -536,12 +520,11 @@ pub fn run() -> Result<()> {
                                     timestamp: now.clone(),
                                     is_typing: false,
                                 });
-                                // Simulate AI response
                                 app.chat_history.push(ChatMessage {
-                                    sender: "Llama".to_string(),
-                                    content: "Processing your request...".to_string(),
+                                    sender: "System".to_string(),
+                                    content: "No inference model is attached in monitor mode. Run `ferrotensor chat --model DIR`.".to_string(),
                                     timestamp: now,
-                                    is_typing: true,
+                                    is_typing: false,
                                 });
                             }
                             KeyCode::Up => {
@@ -559,21 +542,20 @@ pub fn run() -> Result<()> {
                             KeyCode::Char('2') => app.active_tab = CurrentTab::Training,
                             KeyCode::Char('3') => app.active_tab = CurrentTab::Chat,
                             KeyCode::Char('4') => app.active_tab = CurrentTab::Models,
-                            KeyCode::Down | KeyCode::Char('j') => {
+                            KeyCode::Down | KeyCode::Char('j')
+                                if !app.available_models.is_empty() =>
+                            {
                                 app.selected_model =
                                     (app.selected_model + 1) % app.available_models.len();
                             }
-                            KeyCode::Up | KeyCode::Char('k') => {
+                            KeyCode::Up | KeyCode::Char('k')
+                                if !app.available_models.is_empty() =>
+                            {
                                 app.selected_model = if app.selected_model > 0 {
                                     app.selected_model - 1
                                 } else {
                                     app.available_models.len() - 1
                                 };
-                            }
-                            KeyCode::Enter => {
-                                // "Load" the selected model
-                                let model = &mut app.available_models[app.selected_model];
-                                model.status = "Ready".to_string();
                             }
                             _ => {}
                         },
@@ -603,7 +585,6 @@ pub fn run() -> Result<()> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn ui(f: &mut Frame<'_>, app: &App) {
-    // Main layout
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -613,10 +594,8 @@ fn ui(f: &mut Frame<'_>, app: &App) {
         ])
         .split(f.area());
 
-    // Header with tabs
     draw_header(f, main_chunks[0], app);
 
-    // Main content
     match app.active_tab {
         CurrentTab::Dashboard => draw_dashboard(f, main_chunks[1], app),
         CurrentTab::Training => draw_training(f, main_chunks[1], app),
@@ -624,10 +603,8 @@ fn ui(f: &mut Frame<'_>, app: &App) {
         CurrentTab::Models => draw_models(f, main_chunks[1], app),
     }
 
-    // Footer
     draw_footer(f, main_chunks[2], app);
 
-    // Help overlay
     if app.show_help {
         draw_help_overlay(f);
     }
@@ -661,26 +638,76 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
     f.render_widget(tabs, area);
 }
 
+fn format_gpu_memory(gpu_memory_gib: Option<(f64, Option<f64>)>) -> String {
+    match gpu_memory_gib {
+        None => NOT_MEASURED.to_string(),
+        Some((used_gib, Some(total_gib))) => {
+            let used_mib = used_gib * 1024.0;
+            format!(
+                "{used_mib:.1} MiB ({used_gib:.2} / {total_gib:.2} GiB tracked peak, first steps)"
+            )
+        }
+        Some((used_gib, None)) => {
+            let used_mib = used_gib * 1024.0;
+            format!("{used_mib:.1} MiB ({used_gib:.2} GiB tracked peak, first steps)")
+        }
+    }
+}
+
+fn format_gpu_memory_compact(gpu_memory_gib: Option<(f64, Option<f64>)>) -> String {
+    match gpu_memory_gib {
+        None => NOT_MEASURED.to_string(),
+        Some((used_gib, Some(total_gib))) => {
+            let used_mib = used_gib * 1024.0;
+            format!("{used_mib:.1} MiB ({used_gib:.2}/{total_gib:.2} GiB)")
+        }
+        Some((used_gib, None)) => {
+            let used_mib = used_gib * 1024.0;
+            format!("{used_mib:.1} MiB ({used_gib:.2} GiB)")
+        }
+    }
+}
+
 fn draw_footer(f: &mut Frame<'_>, area: Rect, app: &App) {
     let status = if app.is_training {
-        let eta = format_duration(app.training_stats.eta_seconds);
-        format!(
-            " TRAINING | Epoch {}/{} | Step {}/{} | Loss: {:.4} | Acc: {:.1}% | ETA: {} | {:.0} tok/s ",
-            app.training_stats.current_epoch,
-            app.training_stats.total_epochs,
+        let step_str = match (
             app.training_stats.current_step,
             app.training_stats.total_steps,
-            app.training_stats.loss,
-            app.training_stats.accuracy,
-            eta,
-            app.training_stats.tokens_per_sec
+        ) {
+            (Some(step), Some(total)) => format!("{step}/{total}"),
+            (Some(step), None) => step.to_string(),
+            _ => NOT_MEASURED.to_string(),
+        };
+        let epoch_str = app
+            .training_stats
+            .epoch
+            .map_or_else(|| NOT_MEASURED.to_string(), |e| e.to_string());
+        let loss_str = app
+            .training_stats
+            .best_loss
+            .map_or_else(|| NOT_MEASURED.to_string(), |l| format!("{l:.4}"));
+        let acc_str = app
+            .training_stats
+            .accuracy
+            .map_or_else(|| NOT_MEASURED.to_string(), |a| format!("{a:.1}%"));
+        let eta_str = app
+            .training_stats
+            .eta_seconds
+            .map_or_else(|| NOT_MEASURED.to_string(), format_duration);
+        let tps_str = app
+            .training_stats
+            .tokens_per_sec
+            .map_or_else(|| NOT_MEASURED.to_string(), |t| format!("{t:.0} tok/s"));
+        format!(
+            " TRAINING | Step {step_str} | Epoch {epoch_str} | Loss: {loss_str} | Acc: {acc_str} | ETA: {eta_str} | Tok/s: {tps_str} "
         )
     } else {
+        let gpu_usage_str = app
+            .gpu_usage
+            .map_or_else(|| NOT_MEASURED.to_string(), |u| format!("{u:.0}%"));
+        let gpu_mem_str = format_gpu_memory_compact(app.gpu_memory_gib);
         format!(
-            " GPU: {:.0}% | VRAM: {:.1}/{:.1} GB | RAM: {:.1}/{:.1} GB | [?] Help | [q] Quit ",
-            app.gpu_usage,
-            app.gpu_memory.0,
-            app.gpu_memory.1,
+            " GPU: {gpu_usage_str} | GPU mem: {gpu_mem_str} | RAM: {:.1}/{:.1} GiB | [?] Help | [q] Quit ",
             app.sys.used_memory() as f64 / 1024.0 / 1024.0 / 1024.0,
             app.sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0
         )
@@ -717,13 +744,11 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         ])
         .split(area);
 
-    // Top section: Logo + GPU
     let top_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[0]);
 
-    // ASCII Logo
     let logo = Paragraph::new(LOGO.trim())
         .style(Style::default().fg(Color::Rgb(255, 0, 128)))
         .block(
@@ -733,29 +758,25 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         );
     f.render_widget(logo, top_chunks[0]);
 
-    // GPU Stats
+    let backend_label = NOT_MEASURED;
+    let usage_label = app
+        .gpu_usage
+        .map_or_else(|| NOT_MEASURED.to_string(), |u| format!("{u:.0}%"));
+    let memory_label = format_gpu_memory(app.gpu_memory_gib);
+
     let gpu_text = vec![
         Line::from(vec![
-            Span::styled("GPU: ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                "Apple M2 Metal",
-                Style::default().fg(Color::Rgb(0, 255, 255)),
-            ),
+            Span::styled("GPU:   ", Style::default().fg(Color::Gray)),
+            Span::styled(backend_label, Style::default().fg(Color::Rgb(0, 255, 255))),
         ]),
         Line::from(""),
         Line::from(vec![
             Span::styled("Usage: ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!("{:.0}%", app.gpu_usage),
-                Style::default().fg(Color::Rgb(0, 255, 128)),
-            ),
+            Span::styled(usage_label, Style::default().fg(Color::Rgb(0, 255, 128))),
         ]),
         Line::from(vec![
             Span::styled("VRAM:  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!("{:.1} / {:.1} GB", app.gpu_memory.0, app.gpu_memory.1),
-                Style::default().fg(Color::Rgb(255, 215, 0)),
-            ),
+            Span::styled(memory_label, Style::default().fg(Color::Rgb(255, 215, 0))),
         ]),
     ];
     let gpu_block = Paragraph::new(gpu_text).block(
@@ -766,18 +787,16 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
     );
     f.render_widget(gpu_block, top_chunks[1]);
 
-    // Bottom: CPU and RAM sparklines
     let bottom_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[1]);
 
-    // CPU Sparkline
     let cpu_avg = app.cpu_history.last().copied().unwrap_or(0);
     let cpu_spark = Sparkline::default()
         .block(
             Block::default()
-                .title(format!(" CPU ({:>3}%) ", cpu_avg))
+                .title(format!(" CPU ({cpu_avg:>3}%) "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
         )
@@ -786,12 +805,11 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         .style(Style::default().fg(Color::Rgb(0, 255, 128)));
     f.render_widget(cpu_spark, bottom_chunks[0]);
 
-    // RAM Sparkline
     let ram_pct = app.ram_history.last().copied().unwrap_or(0);
     let ram_spark = Sparkline::default()
         .block(
             Block::default()
-                .title(format!(" RAM ({:>3}%) ", ram_pct))
+                .title(format!(" RAM ({ram_pct:>3}%) "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
         )
@@ -804,74 +822,17 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_training(f: &mut Frame<'_>, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(32), Constraint::Min(0)])
+        .constraints([Constraint::Length(38), Constraint::Min(0)])
         .split(area);
 
-    // Left: Config Form
-    let form_chunks = Layout::default()
+    let left_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(5), // Controls
             Constraint::Length(3), // Metrics source
-            Constraint::Min(0),    // Progress
+            Constraint::Min(12),   // Measured training state fields
+            Constraint::Length(3), // Progress
         ])
         .split(chunks[0]);
-
-    let fields = [
-        ("Model", &app.training_config.model_name),
-        ("Epochs", &app.training_config.epochs),
-        ("Batch Size", &app.training_config.batch_size),
-        ("Learning Rate", &app.training_config.learning_rate),
-    ];
-
-    for (i, (label, value)) in fields.iter().enumerate() {
-        let is_sel = app.active_input == i;
-        let is_edit = is_sel && app.input_mode == InputMode::Editing;
-        let style = if is_edit {
-            Style::default().fg(Color::Rgb(0, 255, 128))
-        } else if is_sel {
-            Style::default().fg(Color::Rgb(0, 255, 255))
-        } else {
-            Style::default().fg(Color::White)
-        };
-        let title = if is_edit {
-            format!("{} (editing)", label)
-        } else {
-            label.to_string()
-        };
-        let input = Paragraph::new(value.as_str()).style(style).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
-        );
-        f.render_widget(input, form_chunks[i]);
-    }
-
-    // Controls
-    let ctrl_text = if app.is_training {
-        if app.training_paused {
-            "[s] Resume | [x] Stop"
-        } else {
-            "[s] Pause | [x] Stop"
-        }
-    } else {
-        "[s] Start Training"
-    };
-    let controls = Paragraph::new(ctrl_text)
-        .style(Style::default().fg(Color::Rgb(255, 215, 0)))
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .title(" Controls ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
-        );
-    f.render_widget(controls, form_chunks[4]);
 
     let source = Paragraph::new(app.state_source.as_str()).block(
         Block::default()
@@ -879,91 +840,209 @@ fn draw_training(f: &mut Frame<'_>, area: Rect, app: &App) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
     );
-    f.render_widget(source, form_chunks[5]);
+    f.render_widget(source, left_chunks[0]);
 
-    // Progress
-    if app.is_training {
-        let progress =
-            app.training_stats.current_step as f64 / app.training_stats.total_steps as f64;
-        let gauge = Gauge::default()
+    let stats = &app.training_stats;
+    let step_val = match (stats.current_step, stats.total_steps) {
+        (Some(step), Some(total)) => format!("{step} / {total}"),
+        (Some(step), None) => step.to_string(),
+        _ => NOT_MEASURED.to_string(),
+    };
+    let epoch_val = stats
+        .epoch
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| v.to_string());
+    let loss_val = stats
+        .best_loss
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| format!("{v:.4}"));
+    let batch_val = stats
+        .batch_size
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| v.to_string());
+    let lr_val = stats
+        .lr
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| v.to_string());
+    let modules_val = stats
+        .train_modules
+        .as_deref()
+        .unwrap_or(NOT_MEASURED)
+        .to_string();
+    let task_val = stats.task.as_deref().unwrap_or(NOT_MEASURED).to_string();
+    let acc_val = stats
+        .accuracy
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| format!("{v:.1}%"));
+    let tps_val = stats
+        .tokens_per_sec
+        .map_or_else(|| NOT_MEASURED.to_string(), |v| format!("{v:.1} tok/s"));
+    let eta_val = stats
+        .eta_seconds
+        .map_or_else(|| NOT_MEASURED.to_string(), format_duration);
+
+    let stat_rows = [
+        ("Step:       ", step_val),
+        ("Epoch:      ", epoch_val),
+        ("Best Loss:  ", loss_val),
+        ("Batch Size: ", batch_val),
+        ("LR:         ", lr_val),
+        ("Modules:    ", modules_val),
+        ("Task:       ", task_val),
+        ("Accuracy:   ", acc_val),
+        ("Throughput: ", tps_val),
+        ("ETA:        ", eta_val),
+    ];
+
+    let state_lines: Vec<Line<'_>> = stat_rows
+        .into_iter()
+        .map(|(label, value)| {
+            let value_color = if value == NOT_MEASURED {
+                Color::DarkGray
+            } else {
+                Color::Rgb(0, 255, 255)
+            };
+            Line::from(vec![
+                Span::styled(label, Style::default().fg(Color::Gray)),
+                Span::styled(value, Style::default().fg(value_color)),
+            ])
+        })
+        .collect();
+
+    let state_panel = Paragraph::new(state_lines).block(
+        Block::default()
+            .title(" Training State ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+    );
+    f.render_widget(state_panel, left_chunks[1]);
+
+    if let (Some(step), Some(total)) = (stats.current_step, stats.total_steps) {
+        if total > 0 {
+            let progress = (step as f64 / total as f64).clamp(0.0, 1.0);
+            let gauge = Gauge::default()
+                .block(
+                    Block::default()
+                        .title(" Progress ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+                )
+                .gauge_style(Style::default().fg(Color::Rgb(0, 255, 128)))
+                .ratio(progress)
+                .label(format!("{:.1}% ({step}/{total})", progress * 100.0));
+            f.render_widget(gauge, left_chunks[2]);
+        } else {
+            let unmeasured = Paragraph::new(NOT_MEASURED)
+                .style(Style::default().fg(Color::DarkGray))
+                .block(
+                    Block::default()
+                        .title(" Progress ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+                );
+            f.render_widget(unmeasured, left_chunks[2]);
+        }
+    } else {
+        let unmeasured = Paragraph::new(NOT_MEASURED)
+            .style(Style::default().fg(Color::DarkGray))
             .block(
                 Block::default()
                     .title(" Progress ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
-            )
-            .gauge_style(Style::default().fg(Color::Rgb(0, 255, 128)))
-            .ratio(progress.clamp(0.0, 1.0))
-            .label(format!("{:.1}%", progress * 100.0));
-        f.render_widget(gauge, form_chunks[6]);
+            );
+        f.render_widget(unmeasured, left_chunks[2]);
     }
 
-    // Right: Charts
     let chart_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(chunks[1]);
 
-    // Loss Chart
-    let loss_data: Vec<(f64, f64)> = app.loss_history.clone();
-    let loss_dataset = Dataset::default()
-        .name("Loss")
-        .marker(symbols::Marker::Braille)
-        .style(Style::default().fg(Color::Rgb(255, 0, 128)))
-        .data(&loss_data);
+    if app.loss_history.is_empty() {
+        let empty_loss = Paragraph::new(NOT_MEASURED)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .title(" Training Loss ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+            );
+        f.render_widget(empty_loss, chart_chunks[0]);
+    } else {
+        let loss_dataset = Dataset::default()
+            .name("Best Loss")
+            .marker(symbols::Marker::Braille)
+            .style(Style::default().fg(Color::Rgb(255, 0, 128)))
+            .data(&app.loss_history);
 
-    let x_max = loss_data.last().map(|d| d.0).unwrap_or(100.0).max(100.0);
-    let y_max = loss_data
-        .iter()
-        .map(|d| d.1)
-        .fold(0.0_f64, f64::max)
-        .max(3.0);
+        let x_max = app
+            .loss_history
+            .iter()
+            .map(|d| d.0)
+            .fold(1.0_f64, f64::max)
+            .max(1.0);
+        let max_loss = app.loss_history.iter().map(|d| d.1).fold(0.0_f64, f64::max);
+        let y_max = if max_loss > 0.0 { max_loss * 1.1 } else { 1.0 };
 
-    let loss_chart = Chart::new(vec![loss_dataset])
-        .block(
-            Block::default()
-                .title(" Training Loss ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
-        )
-        .x_axis(
-            Axis::default()
-                .bounds([0.0, x_max])
-                .labels(vec![Span::raw("0"), Span::raw(format!("{:.0}", x_max))]),
-        )
-        .y_axis(
-            Axis::default()
-                .bounds([0.0, y_max])
-                .labels(vec![Span::raw("0"), Span::raw(format!("{:.1}", y_max))]),
-        );
-    f.render_widget(loss_chart, chart_chunks[0]);
+        let loss_chart = Chart::new(vec![loss_dataset])
+            .block(
+                Block::default()
+                    .title(" Training Loss ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+            )
+            .x_axis(
+                Axis::default()
+                    .bounds([0.0, x_max])
+                    .labels(vec![Span::raw("0"), Span::raw(format!("{x_max:.0}"))]),
+            )
+            .y_axis(
+                Axis::default()
+                    .bounds([0.0, y_max])
+                    .labels(vec![Span::raw("0"), Span::raw(format!("{y_max:.2}"))]),
+            );
+        f.render_widget(loss_chart, chart_chunks[0]);
+    }
 
-    // Accuracy Chart
-    let acc_data: Vec<(f64, f64)> = app.accuracy_history.clone();
-    let acc_dataset = Dataset::default()
-        .name("Accuracy")
-        .marker(symbols::Marker::Braille)
-        .style(Style::default().fg(Color::Rgb(0, 255, 128)))
-        .data(&acc_data);
+    if app.accuracy_history.is_empty() {
+        let empty_acc = Paragraph::new(NOT_MEASURED)
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .title(" Accuracy ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+            );
+        f.render_widget(empty_acc, chart_chunks[1]);
+    } else {
+        let acc_dataset = Dataset::default()
+            .name("Accuracy")
+            .marker(symbols::Marker::Braille)
+            .style(Style::default().fg(Color::Rgb(0, 255, 128)))
+            .data(&app.accuracy_history);
 
-    let acc_chart = Chart::new(vec![acc_dataset])
-        .block(
-            Block::default()
-                .title(" Accuracy (%) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
-        )
-        .x_axis(
-            Axis::default()
-                .bounds([0.0, x_max])
-                .labels(vec![Span::raw("0"), Span::raw(format!("{:.0}", x_max))]),
-        )
-        .y_axis(
-            Axis::default()
-                .bounds([0.0, 100.0])
-                .labels(vec![Span::raw("0"), Span::raw("100")]),
-        );
-    f.render_widget(acc_chart, chart_chunks[1]);
+        let x_max = app
+            .accuracy_history
+            .iter()
+            .map(|d| d.0)
+            .fold(1.0_f64, f64::max)
+            .max(1.0);
+
+        let acc_chart = Chart::new(vec![acc_dataset])
+            .block(
+                Block::default()
+                    .title(" Accuracy (%) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+            )
+            .x_axis(
+                Axis::default()
+                    .bounds([0.0, x_max])
+                    .labels(vec![Span::raw("0"), Span::raw(format!("{x_max:.0}"))]),
+            )
+            .y_axis(
+                Axis::default()
+                    .bounds([0.0, 100.0])
+                    .labels(vec![Span::raw("0"), Span::raw("100")]),
+            );
+        f.render_widget(acc_chart, chart_chunks[1]);
+    }
 }
 
 fn draw_chat(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -972,7 +1051,6 @@ fn draw_chat(f: &mut Frame<'_>, area: Rect, app: &App) {
         .constraints([Constraint::Min(0), Constraint::Length(3)])
         .split(area);
 
-    // Messages
     let messages: Vec<ListItem<'_>> = app
         .chat_history
         .iter()
@@ -1003,12 +1081,11 @@ fn draw_chat(f: &mut Frame<'_>, area: Rect, app: &App) {
     );
     f.render_widget(list, chunks[0]);
 
-    // Input
     let input = Paragraph::new(app.chat_input.as_str())
         .style(Style::default().fg(Color::Rgb(255, 215, 0)))
         .block(
             Block::default()
-                .title(" Message (Enter to send) ")
+                .title(" Message (monitor mode is read-only) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
         );
@@ -1021,7 +1098,41 @@ fn draw_models(f: &mut Frame<'_>, area: Rect, app: &App) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    // Model list
+    if app.available_models.is_empty() {
+        let empty_list = Paragraph::new("No model observed (no checkpoint loaded).")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .title(" Observed Models ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+            );
+        f.render_widget(empty_list, chunks[0]);
+
+        let details = vec![
+            Line::from(vec![
+                Span::styled("Model:  ", Style::default().fg(Color::Gray)),
+                Span::styled(NOT_MEASURED, Style::default().fg(Color::DarkGray)),
+            ]),
+            Line::from(vec![
+                Span::styled("Size:   ", Style::default().fg(Color::Gray)),
+                Span::styled(NOT_MEASURED, Style::default().fg(Color::DarkGray)),
+            ]),
+            Line::from(vec![
+                Span::styled("Status: ", Style::default().fg(Color::Gray)),
+                Span::styled(NO_CHECKPOINT, Style::default().fg(Color::DarkGray)),
+            ]),
+        ];
+        let detail_block = Paragraph::new(details).block(
+            Block::default()
+                .title(" Model Details ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
+        );
+        f.render_widget(detail_block, chunks[1]);
+        return;
+    }
+
     let items: Vec<ListItem<'_>> = app
         .available_models
         .iter()
@@ -1034,16 +1145,11 @@ fn draw_models(f: &mut Frame<'_>, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            let status_color = if m.status == "Ready" {
-                Color::Rgb(0, 255, 128)
-            } else {
-                Color::Rgb(128, 128, 128)
-            };
             let line = Line::from(vec![
                 Span::styled(if i == app.selected_model { "> " } else { "  " }, style),
                 Span::styled(&m.name, style),
                 Span::styled(format!(" ({}) ", m.size), Style::default().fg(Color::Gray)),
-                Span::styled(&m.status, Style::default().fg(status_color)),
+                Span::styled(&m.status, Style::default().fg(Color::Rgb(0, 255, 128))),
             ]);
             ListItem::new(line)
         })
@@ -1051,43 +1157,37 @@ fn draw_models(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let list = List::new(items).block(
         Block::default()
-            .title(" Available Models ")
+            .title(" Observed Models ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Rgb(64, 64, 64))),
     );
     f.render_widget(list, chunks[0]);
 
-    // Model details
-    let model = &app.available_models[app.selected_model];
-    let details = vec![
-        Line::from(vec![Span::styled(
-            &model.name,
-            Style::default()
-                .fg(Color::Rgb(255, 215, 0))
-                .add_modifier(Modifier::BOLD),
-        )]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Size: ", Style::default().fg(Color::Gray)),
-            Span::raw(&model.size),
-        ]),
-        Line::from(vec![
-            Span::styled("Status: ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                &model.status,
-                Style::default().fg(if model.status == "Ready" {
-                    Color::Rgb(0, 255, 128)
-                } else {
-                    Color::Gray
-                }),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "[Enter] Load Model",
-            Style::default().fg(Color::Rgb(0, 255, 255)),
-        )]),
-    ];
+    let selected = app
+        .available_models
+        .get(app.selected_model)
+        .or_else(|| app.available_models.first());
+
+    let details = match selected {
+        Some(model) => vec![
+            Line::from(vec![Span::styled(
+                &model.name,
+                Style::default()
+                    .fg(Color::Rgb(255, 215, 0))
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Size:   ", Style::default().fg(Color::Gray)),
+                Span::raw(&model.size),
+            ]),
+            Line::from(vec![
+                Span::styled("Status: ", Style::default().fg(Color::Gray)),
+                Span::styled(&model.status, Style::default().fg(Color::Rgb(0, 255, 128))),
+            ]),
+        ],
+        None => Vec::new(),
+    };
     let detail_block = Paragraph::new(details).block(
         Block::default()
             .title(" Model Details ")
@@ -1125,46 +1225,23 @@ fn draw_help_overlay(f: &mut Frame<'_>) {
         ]),
         Line::from(""),
         Line::from(vec![Span::styled(
-            "Training:",
+            "Data Sources:",
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )]),
         Line::from(vec![
-            Span::styled("  [s]    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Start/Pause training"),
+            Span::styled("  State  ", Style::default().fg(Color::Cyan)),
+            Span::raw("FERROTENSOR_MONITOR_STATE_PATH"),
         ]),
         Line::from(vec![
-            Span::styled("  [x]    ", Style::default().fg(Color::Cyan)),
-            Span::raw("Stop training"),
-        ]),
-        Line::from(vec![
-            Span::styled("  [j/k]  ", Style::default().fg(Color::Cyan)),
-            Span::raw("Navigate fields"),
-        ]),
-        Line::from(vec![
-            Span::styled("  [Enter]", Style::default().fg(Color::Cyan)),
-            Span::raw("Edit field"),
-        ]),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "Chat:",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )]),
-        Line::from(vec![
-            Span::styled("  Type   ", Style::default().fg(Color::Cyan)),
-            Span::raw("Enter message"),
-        ]),
-        Line::from(vec![
-            Span::styled("  [Enter]", Style::default().fg(Color::Cyan)),
-            Span::raw("Send message"),
+            Span::styled("  Memory ", Style::default().fg(Color::Cyan)),
+            Span::raw("FERROTENSOR_MONITOR_MEMORY_REPORT_PATH"),
         ]),
         Line::from(""),
     ];
 
-    let popup_area = centered_rect(50, 60, area);
+    let popup_area = centered_rect(54, 55, area);
     f.render_widget(Clear, popup_area);
     let help = Paragraph::new(help_text).block(block);
     f.render_widget(help, popup_area);
@@ -1190,9 +1267,10 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 }
 
 fn format_duration(seconds: f64) -> String {
-    let mins = (seconds / 60.0) as u64;
-    let secs = (seconds % 60.0) as u64;
-    format!("{}:{:02}", mins, secs)
+    let clamped = seconds.max(0.0);
+    let mins = (clamped / 60.0) as u64;
+    let secs = (clamped % 60.0) as u64;
+    format!("{mins}:{secs:02}")
 }
 
 /// The current UTC time of day as `HH:MM UTC`. A system clock set before the Unix
@@ -1212,8 +1290,80 @@ fn format_utc_clock(epoch_secs: u64) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::format_utc_clock;
+    use super::*;
+    use ferrotensor_trainer::checkpoint::TrainingState;
+    use ratatui::backend::TestBackend;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ferrotensor-monitor-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("cleanup {} failed: {err}", self.path.display());
+                }
+            }
+        }
+    }
+
+    fn test_app(state_path: PathBuf) -> App {
+        let mut app = App::new();
+        app.state_path = state_path;
+        app.memory_report_path = None;
+        app
+    }
+
+    fn render_lines(app: &App, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal.draw(|f| ui(f, app)).expect("draw frame");
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut row = String::with_capacity(usize::from(width));
+                for x in 0..width {
+                    row.push_str(buf[(x, y)].symbol());
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn find_line<'a>(lines: &'a [String], needle: &str) -> &'a str {
+        lines
+            .iter()
+            .find(|line| line.contains(needle))
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected rendered UI to contain {needle:?}, got:\n{}",
+                    lines.join("\n")
+                )
+            })
+    }
 
     #[test]
     fn utc_clock_formats_fixed_inputs() {
@@ -1230,5 +1380,357 @@ mod tests {
             format_utc_clock(3 * 86_400 + 13 * 3600 + 7 * 60),
             "13:07 UTC"
         );
+    }
+
+    #[test]
+    fn unmeasured_ui_shows_not_measured_and_never_fabricates_gpu_or_metal() {
+        let dir = TempDir::new("unmeasured");
+        let mut app = test_app(dir.join("training_state.json"));
+
+        for _ in 0..5 {
+            app.on_tick();
+        }
+
+        assert_eq!(app.state_source, "no checkpoint");
+        assert!(!app.is_training);
+        assert!(app.gpu_usage.is_none());
+        assert!(app.gpu_memory_gib.is_none());
+        assert!(app.gpu_memory_peak_mib.is_none());
+        assert!(app.loss_history.is_empty());
+        assert!(app.accuracy_history.is_empty());
+        assert_eq!(app.training_stats, TrainingStats::default());
+
+        // Dashboard tab
+        app.active_tab = CurrentTab::Dashboard;
+        let dash_lines = render_lines(&app, 120, 32);
+        let dash_text = dash_lines.join("\n");
+        assert!(!dash_text.contains("Metal"), "found Metal:\n{dash_text}");
+        assert!(!dash_text.contains("Apple"), "found Apple:\n{dash_text}");
+
+        for label in ["GPU:   ", "Usage: ", "VRAM:  "] {
+            let line = find_line(&dash_lines, label);
+            let after_label = line.split_once(label).map_or("", |(_, rest)| rest);
+            let field_val = after_label.split('│').next().unwrap_or("");
+            assert!(
+                field_val.contains("not measured"),
+                "{label} should show not measured: {line}"
+            );
+            assert!(
+                !field_val.chars().any(|c| c.is_ascii_digit()),
+                "{label} must not contain fabricated digits: {line}"
+            );
+        }
+
+        let footer = find_line(&dash_lines, "GPU mem:");
+        assert!(
+            footer.contains("GPU: not measured | GPU mem: not measured"),
+            "footer must report unmeasured GPU metrics: {footer}"
+        );
+
+        // Training tab
+        app.active_tab = CurrentTab::Training;
+        let train_lines = render_lines(&app, 120, 32);
+        let train_text = train_lines.join("\n");
+        assert!(train_text.contains("no checkpoint"));
+        assert!(!train_text.contains("simulated"));
+        assert!(!train_text.contains("Metal"));
+
+        for label in [
+            "Step:       ",
+            "Epoch:      ",
+            "Best Loss:  ",
+            "Batch Size: ",
+            "LR:         ",
+            "Modules:    ",
+            "Task:       ",
+            "Accuracy:   ",
+            "Throughput: ",
+            "ETA:        ",
+        ] {
+            let line = find_line(&train_lines, label);
+            let after_label = line.split_once(label).map_or("", |(_, rest)| rest);
+            let field_val = after_label.split('│').next().unwrap_or("");
+            assert!(
+                field_val.contains("not measured"),
+                "{label} should show not measured: {line}"
+            );
+            assert!(
+                !field_val.chars().any(|c| c.is_ascii_digit()),
+                "{label} must not contain fabricated digits: {line}"
+            );
+        }
+
+        // Chat tab
+        app.active_tab = CurrentTab::Chat;
+        let chat_text = render_lines(&app, 120, 32).join("\n");
+        assert!(
+            !chat_text.contains("Metal"),
+            "found Metal in chat:\n{chat_text}"
+        );
+        assert!(
+            !chat_text.contains("Ready for inference"),
+            "chat must not claim fake loaded inference:\n{chat_text}"
+        );
+
+        // Models tab
+        app.active_tab = CurrentTab::Models;
+        let models_text = render_lines(&app, 120, 32).join("\n");
+        assert!(!models_text.contains("Metal"));
+        assert!(!models_text.contains("Llama-3-8B"));
+        assert!(!models_text.contains("Ready"));
+        assert!(models_text.contains("not measured"));
+    }
+
+    #[test]
+    fn ticking_with_is_training_and_no_state_file_never_fabricates_metrics() {
+        let dir = TempDir::new("no-sim-fallback");
+        let mut app = test_app(dir.join("missing_training_state.json"));
+
+        for _ in 0..25 {
+            app.is_training = true;
+            app.training_paused = false;
+            app.on_tick();
+
+            assert_eq!(app.state_source, "no checkpoint");
+            assert!(!app.is_training);
+            assert!(app.loss_history.is_empty());
+            assert!(app.accuracy_history.is_empty());
+            assert_eq!(app.training_stats, TrainingStats::default());
+            assert!(app.gpu_usage.is_none());
+            assert!(app.gpu_memory_gib.is_none());
+            assert!(app.gpu_memory_peak_mib.is_none());
+        }
+
+        // Even if is_training is forced true before drawing with empty stats,
+        // rendering must still show "not measured" and never fabricate numbers.
+        app.is_training = true;
+        app.active_tab = CurrentTab::Training;
+        let lines = render_lines(&app, 160, 32);
+        let footer = find_line(&lines, "TRAINING |");
+        assert!(footer.contains("Step not measured"));
+        assert!(footer.contains("Epoch not measured"));
+        assert!(footer.contains("Loss: not measured"));
+        assert!(footer.contains("Acc: not measured"));
+        assert!(footer.contains("ETA: not measured"));
+        assert!(footer.contains("Tok/s: not measured"));
+        assert!(!footer.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn real_training_state_loads_renders_accurately_and_deduplicates_steps() {
+        let dir = TempDir::new("real-state");
+        let state_path = dir.join("training_state.json");
+
+        let mut state = TrainingState::new(100);
+        state.step = 12;
+        state.epoch = 2;
+        state.best_loss = Some(1.4321);
+        state.batch_size = 4;
+        state.lr = 0.0002;
+        state.train_modules = "lora".to_string();
+        state.task = "sft".to_string();
+        state.model_path = "/models/smollm2-135m".to_string();
+        state.save(&state_path).expect("save training state");
+
+        let mut app = test_app(state_path.clone());
+        for _ in 0..5 {
+            app.on_tick();
+        }
+
+        assert_eq!(app.state_source, "training_state.json");
+        assert!(app.is_training);
+        assert_eq!(app.training_stats.current_step, Some(12));
+        assert_eq!(app.training_stats.total_steps, Some(100));
+        assert_eq!(app.training_stats.epoch, Some(2));
+        assert_eq!(app.training_stats.batch_size, Some(4));
+        assert_eq!(app.training_stats.lr, Some(0.0002));
+        assert_eq!(app.training_stats.train_modules.as_deref(), Some("lora"));
+        assert_eq!(app.training_stats.task.as_deref(), Some("sft"));
+        assert!(app.training_stats.accuracy.is_none());
+        assert!(app.training_stats.eta_seconds.is_none());
+        assert!(app.training_stats.tokens_per_sec.is_none());
+        let recorded_loss = app.training_stats.best_loss.expect("best_loss present");
+        assert!((recorded_loss - 1.4321).abs() < 1e-4);
+
+        // Repeated ticks without advancing `step` must not duplicate points.
+        assert_eq!(app.loss_history.len(), 1);
+        assert_eq!(app.loss_history[0].0, 12.0);
+
+        app.active_tab = CurrentTab::Training;
+        let lines = render_lines(&app, 130, 32);
+        let text = lines.join("\n");
+        assert!(text.contains("training_state.json"));
+        let field_val = |label: &str| -> String {
+            let line = find_line(&lines, label);
+            let after = line.split_once(label).map_or("", |(_, rest)| rest);
+            after.split('│').next().unwrap_or("").trim().to_string()
+        };
+        assert_eq!(field_val("Step:       "), "12 / 100");
+        assert_eq!(field_val("Epoch:      "), "2");
+        assert_eq!(field_val("Best Loss:  "), "1.4321");
+        assert_eq!(field_val("Batch Size: "), "4");
+        assert_eq!(field_val("LR:         "), "0.0002");
+        assert_eq!(field_val("Modules:    "), "lora");
+        assert_eq!(field_val("Task:       "), "sft");
+        assert_eq!(field_val("Accuracy:   "), "not measured");
+        assert_eq!(field_val("Throughput: "), "not measured");
+        assert_eq!(field_val("ETA:        "), "not measured");
+        assert!(text.contains("12.0% (12/100)"));
+
+        // Models tab should display the real model_path from training_state.json.
+        app.active_tab = CurrentTab::Models;
+        let models_text = render_lines(&app, 120, 32).join("\n");
+        assert!(models_text.contains("/models/smollm2-135m"));
+        assert!(models_text.contains("not measured"));
+
+        // Advancing step appends exactly one new point even across multiple ticks.
+        state.step = 13;
+        state.best_loss = Some(1.25);
+        state.save(&state_path).expect("save advanced state");
+        for _ in 0..4 {
+            app.on_tick();
+        }
+        assert_eq!(app.loss_history.len(), 2);
+        assert_eq!(app.loss_history[1].0, 13.0);
+        assert!((app.loss_history[1].1 - 1.25).abs() < 1e-4);
+
+        // Transient truncated write keeps last good values until the file disappears.
+        std::fs::write(&state_path, "{ truncated").expect("write truncated state");
+        app.on_tick();
+        assert_eq!(app.state_source, "training_state.json");
+        assert_eq!(app.training_stats.current_step, Some(13));
+        assert_eq!(app.loss_history.len(), 2);
+
+        // Removing training_state.json resets both stats and loss history cleanly.
+        std::fs::remove_file(&state_path).expect("remove training state");
+        app.on_tick();
+        assert_eq!(app.state_source, "no checkpoint");
+        assert!(!app.is_training);
+        assert!(app.loss_history.is_empty());
+        assert_eq!(app.training_stats, TrainingStats::default());
+        app.active_tab = CurrentTab::Training;
+        let gone_lines = render_lines(&app, 130, 32);
+        assert!(find_line(&gone_lines, "Step:       ").contains("not measured"));
+        assert!(find_line(&gone_lines, "Best Loss:  ").contains("not measured"));
+
+        // Restarting a run from an earlier step resets the loss history cleanly.
+        state.step = 1;
+        state.best_loss = Some(2.1);
+        state.save(&state_path).expect("save restarted state");
+        app.on_tick();
+        assert_eq!(app.loss_history.len(), 1);
+        assert_eq!(app.loss_history[0].0, 1.0);
+    }
+
+    #[test]
+    fn reads_sibling_memory_report_and_recovers_when_absent_or_malformed() {
+        let dir = TempDir::new("memory-report");
+        let state_path = dir.join("training_state.json");
+        let report_path = dir.join(MEMORY_REPORT_FILE_NAME);
+
+        // Payload matching MemoryRecorder::to_json() output.
+        let report_json = r#"{
+  "note": "Counts the buffers Ferrotensor allocated through wgpu.",
+  "sync_note": "The report waits for the GPU at each sample point.",
+  "reports": [
+    {
+      "label": "after model load",
+      "peak": { "live_bytes": 134217728, "logical_bytes": 134217728, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "overall_peak": { "live_bytes": 134217728, "logical_bytes": 134217728, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "live": { "live_bytes": 134217728, "logical_bytes": 134217728, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "peak_held_bytes": 134217728,
+      "overall_peak_held_bytes": 134217728,
+      "peak_awaiting_gpu_bytes": 0,
+      "overall_peak_awaiting_gpu_bytes": 0,
+      "peak_total_bytes": 134217728,
+      "overall_peak_total_bytes": 134217728,
+      "pool_cap_bytes": 1073741824
+    },
+    {
+      "label": "optimizer step 1",
+      "peak": { "live_bytes": 536870912, "logical_bytes": 536870912, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "overall_peak": { "live_bytes": 536870912, "logical_bytes": 536870912, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "live": { "live_bytes": 268435456, "logical_bytes": 268435456, "pool_slack_bytes": 0, "pool_idle_bytes": 0, "awaiting_gpu_bytes": 0, "categories": {}, "largest": [] },
+      "peak_held_bytes": 536870912,
+      "overall_peak_held_bytes": 536870912,
+      "peak_awaiting_gpu_bytes": 0,
+      "overall_peak_awaiting_gpu_bytes": 0,
+      "peak_total_bytes": 536870912,
+      "overall_peak_total_bytes": 536870912,
+      "pool_cap_bytes": 1073741824
+    }
+  ]
+}"#;
+        std::fs::write(&report_path, report_json).expect("write memory_report.json");
+
+        // Without training_state.json, a sibling memory_report.json is ignored so
+        // an older run's report is never shown as live data.
+        let mut app = test_app(state_path.clone());
+        app.on_tick();
+        assert!(app.gpu_memory_peak_mib.is_none());
+        assert!(app.gpu_memory_gib.is_none());
+
+        // Write training_state.json, then refresh report so report mtime >= state mtime.
+        let mut state = TrainingState::new(10);
+        state.step = 2;
+        state.save(&state_path).expect("save training state");
+        std::fs::write(&report_path, report_json).expect("rewrite memory_report.json");
+        app.on_tick();
+
+        assert!(app.gpu_usage.is_none());
+        assert_eq!(app.gpu_memory_peak_mib, Some(512.0));
+        assert_eq!(app.gpu_memory_gib, Some((0.5, None)));
+
+        app.active_tab = CurrentTab::Dashboard;
+        let lines = render_lines(&app, 140, 32);
+        assert!(find_line(&lines, "GPU:   ").contains("not measured"));
+        assert!(find_line(&lines, "Usage: ").contains("not measured"));
+        assert!(
+            find_line(&lines, "VRAM:  ").contains("512.0 MiB (0.50 GiB tracked peak, first steps)")
+        );
+        assert!(find_line(&lines, "TRAINING |").contains("Step 2/10"));
+        assert!(!lines.join("\n").contains("Metal"));
+
+        // Malformed JSON resets GPU metrics cleanly to "not measured".
+        std::fs::write(&report_path, "{ malformed json").expect("write malformed report");
+        app.on_tick();
+        assert!(app.gpu_memory_gib.is_none());
+        assert!(app.gpu_memory_peak_mib.is_none());
+        let lines = render_lines(&app, 120, 32);
+        assert!(find_line(&lines, "GPU:   ").contains("not measured"));
+        assert!(find_line(&lines, "VRAM:  ").contains("not measured"));
+
+        // Oversized (> 1 MiB) report is rejected without unbounded parsing.
+        let huge = format!("{{\"reports\": [{}]}}", "0,".repeat(600_000));
+        std::fs::write(&report_path, huge).expect("write oversized report");
+        app.on_tick();
+        assert!(app.gpu_memory_gib.is_none());
+
+        // Empty reports array stays unmeasured.
+        std::fs::write(&report_path, r#"{"reports": []}"#).expect("write empty reports");
+        app.on_tick();
+        assert!(app.gpu_memory_gib.is_none());
+
+        // Absent report and state stay unmeasured.
+        std::fs::remove_file(&report_path).expect("remove report");
+        std::fs::remove_file(&state_path).expect("remove state");
+        app.on_tick();
+        assert!(!app.is_training);
+        assert!(app.gpu_memory_gib.is_none());
+
+        // Explicit memory_report_path override works independently of state_path
+        // and renders compact peak memory in the idle footer.
+        let custom_path = dir.join("custom_memory_report.json");
+        std::fs::write(
+            &custom_path,
+            r#"{"reports": [{"label": "step 1", "overall_peak_total_bytes": 1073741824}]}"#,
+        )
+        .expect("write custom memory report");
+        app.memory_report_path = Some(custom_path);
+        app.on_tick();
+        assert_eq!(app.gpu_memory_peak_mib, Some(1024.0));
+        assert_eq!(app.gpu_memory_gib, Some((1.0, None)));
+        let idle_lines = render_lines(&app, 140, 32);
+        assert!(find_line(&idle_lines, "GPU mem:").contains("1024.0 MiB (1.00 GiB)"));
     }
 }

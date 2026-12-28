@@ -460,6 +460,8 @@ no result.
 Kernel timestamps were off in these runs: `--profile` turns them on, and its
 timing is of a different mode than the one measured here.
 
+### Pretraining from random weights
+
 The corpus is a 1 MB English text file built from the Alpaca training
 examples.
 

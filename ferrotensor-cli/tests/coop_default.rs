@@ -408,3 +408,94 @@ fn an_f16_overflow_in_a_speculative_verify_pass_reruns_it_on_the_f32_kernels() {
         "the rerun gives the f32 result"
     );
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn refused_self_check_overrules_calibration_in_tune_and_train() {
+    let cache = common::TempDir::new("coop-refused-cal");
+    if !runs_by_default(
+        "refused_self_check_overrules_calibration_in_tune_and_train",
+        cache.path(),
+    ) {
+        return;
+    }
+    let cal_pass = cache.path().join("calibrate_pass.txt");
+    let cal_refused = cache.path().join("calibrate_refused.txt");
+    let first = json(&ferrotensor(
+        &["tune", "--cache", s(&cal_pass), "--json"],
+        None,
+        cache.path(),
+    ));
+    assert_eq!(first["matrix_cores"]["coop_available"], true, "{first}");
+    let check_file = cache.path().join("coop-check.txt");
+    let stored = std::fs::read_to_string(&check_file).expect("coop-check.txt written");
+    let header = stored.lines().next().expect("header line");
+    std::fs::write(
+        &check_file,
+        format!("{header}\nresult=fail\tinjected by test\n"),
+    )
+    .expect("write failed self-check");
+
+    let refused_tune = json(&ferrotensor(
+        &["tune", "--retune", "--cache", s(&cal_refused), "--json"],
+        None,
+        cache.path(),
+    ));
+    assert_eq!(
+        refused_tune["matrix_cores"]["coop_available"], false,
+        "{refused_tune}"
+    );
+    assert!(
+        refused_tune["attention_fusion"]["flash_coop_preferred"].is_null(),
+        "{refused_tune}"
+    );
+    for b in refused_tune["attention_fusion"]["buckets"]
+        .as_array()
+        .expect("buckets")
+    {
+        assert!(b["flash_coop_32_us"].is_null(), "{b}");
+        assert!(b["flash_coop_64_us"].is_null(), "{b}");
+    }
+
+    let model = model_dir("coop-refused-train-model", 1.0);
+    let out = common::TempDir::new("coop-refused-train-out");
+    let data = out.path().join("tokens.bin");
+    common::write_token_bin(&data, 512);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+    cmd.args([
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "64",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1",
+        "--grad-accum",
+        "1",
+        "--batch-size",
+        "1",
+        "--log-every",
+        "1",
+        "--lora-rank",
+        "4",
+        "--json",
+    ])
+    .env(
+        "FERROTENSOR_AUTOTUNE_CACHE",
+        cache.path().join("autotune.txt"),
+    )
+    .env("FERROTENSOR_CALIBRATE_CACHE", &cal_pass)
+    .env_remove(EXPERIMENTAL);
+    let train_out = cmd.output().expect("run train");
+    let summary = json(&train_out);
+    assert!(
+        summary.get("loss_scaler").is_none(),
+        "refused self-check must keep coop kernels off despite cached calibration: {summary}"
+    );
+}
