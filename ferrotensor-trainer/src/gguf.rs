@@ -1142,6 +1142,7 @@ pub fn export_gguf_adapter(
 mod tests {
     use super::*;
     use crate::checkpoint::LoraMetadata;
+    use crate::merge::temp_files_of;
     use std::path::PathBuf;
 
     /// Reads GGUF bytes back: metadata, tensor infos (name, dims, ggml type,
@@ -1969,7 +1970,8 @@ mod tests {
         let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
         assert!(!err.is::<std::io::Error>(), "{err}");
         assert!(!out.exists() || std::fs::read(&out).unwrap() == b"keep");
-        assert!(!dir.join("refused.gguf.tmp").exists());
+        let left = temp_files_of(&out);
+        assert!(left.is_empty(), "temporary files left: {left:?}");
         std::fs::remove_dir_all(dir).unwrap();
         err.to_string()
     }
