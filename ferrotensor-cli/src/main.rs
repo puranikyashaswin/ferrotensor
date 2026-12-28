@@ -2925,6 +2925,9 @@ async fn train_with_flag(
     // base weights it was trained on, and the model must be built on them.
     if let Some(path) = &args.resume {
         checkpointing::finish_save(path)?;
+        if args.keep_best && path != &adapter_path {
+            checkpointing::finish_save(&adapter_path)?;
+        }
     }
     let resume_file = match &args.resume {
         Some(path) => Some(read_adapter(path)?),
@@ -3369,6 +3372,9 @@ async fn train_with_flag(
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
+    if args.resume.is_some() && metrics_path.is_file() {
+        rollback_metrics_jsonl(&metrics_path, start_step)?;
+    }
     let mut metrics = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -3982,6 +3988,69 @@ async fn eval_after(
     }
 }
 
+/// Keeps every `\n`-terminated JSON object line in `path` whose `"step"` is
+/// absent or at most `start_step`, dropping trailing partial or unparseable
+/// lines and rows past `start_step`, and replaces `path` atomically when
+/// anything is removed.
+///
+/// # Errors
+/// An I/O error reading `path` or replacing it via a sibling temporary file.
+fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let bytes = fs::read(path)?;
+    let max_step = start_step as u64;
+    let mut kept = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let keep = match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(serde_json::Value::Object(obj)) => match obj.get("step") {
+                None => true,
+                Some(value) => value.as_u64().is_some_and(|step| step <= max_step),
+            },
+            _ => false,
+        };
+        if keep {
+            kept.extend_from_slice(line);
+        }
+    }
+    if kept == bytes {
+        return Ok(());
+    }
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("metrics.jsonl.{}.{seq}.tmp", std::process::id()));
+    let write_and_rename = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&kept)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
+        match fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {left}", tmp.display());
+            }
+            _ => {}
+        }
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(e) = fs::File::open(parent).and_then(|d| d.sync_all()) {
+            log::warn!("cannot sync the directory {}: {e}", parent.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -3991,6 +4060,72 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("ferrotensor-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn metrics_jsonl_rollback_drops_steps_past_start_and_truncated_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-metrics-rollback-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+
+        // Case 1: valid rows up to step 4, rows past step 4, a row without a
+        // step key, and a mid-line truncated JSON fragment with no newline.
+        let initial = concat!(
+            "{\"event\":\"start\"}\n",
+            "{\"step\":0,\"eval_loss\":4.0}\n",
+            "{\"step\":2,\"loss\":3.1}\n",
+            "{\"step\":4,\"loss\":2.8}\n",
+            "{\"step\":5,\"loss\":2.6}\n",
+            "{\"step\":6,\"eval_loss\":2.9}\n",
+            "{\"step\":7,\"lo",
+        );
+        fs::write(&path, initial).unwrap();
+        rollback_metrics_jsonl(&path, 4).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            concat!(
+                "{\"event\":\"start\"}\n",
+                "{\"step\":0,\"eval_loss\":4.0}\n",
+                "{\"step\":2,\"loss\":3.1}\n",
+                "{\"step\":4,\"loss\":2.8}\n",
+            )
+        );
+        // No temporary file left behind.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("metrics.jsonl")]);
+
+        // Case 2: malformed step values and trailing unparseable `\n`-terminated
+        // lines at EOF are dropped while valid rows at or below start_step stay.
+        let with_broken_line = concat!(
+            "{\"step\":1,\"loss\":3.5}\n",
+            "{\"step\":\"bad\",\"loss\":3.2}\n",
+            "{\"step\":2,\"loss\":3.0}\n",
+            "{\"step\":2,\"broken\n",
+        );
+        fs::write(&path, with_broken_line).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            concat!("{\"step\":1,\"loss\":3.5}\n", "{\"step\":2,\"loss\":3.0}\n",)
+        );
+
+        // Case 3: already clean file is unchanged.
+        let clean = "{\"step\":1,\"loss\":3.5}\n{\"step\":2,\"loss\":3.0}\n";
+        fs::write(&path, clean).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), clean);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
