@@ -1219,3 +1219,47 @@ fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
     );
     assert_eq!(actual_rows, expected_rows);
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn resume_without_state_file_preserves_metrics_history_and_trims_partial_tail() {
+    let fixture = Fixture::new("resume-no-state-metrics");
+    let mut run1 = fixture.args("train", "run", &["--save-every", "3"]);
+    set_flag(&mut run1, "--max-steps", "3");
+    run_to_the_end(&refs(&run1));
+
+    let out = fixture.dir.path().join("run");
+    let adapter = out.join("lora_adapters.safetensors");
+    assert!(adapter.is_file());
+    for sidecar in [
+        out.join("lora_adapters.safetensors.state.json"),
+        out.join("lora_adapters.safetensors.state.safetensors"),
+    ] {
+        let _ = std::fs::remove_file(sidecar);
+    }
+
+    let metrics_path = out.join("metrics.jsonl");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&metrics_path)
+            .expect("open metrics.jsonl");
+        f.write_all(b"{\"step\":99,\"partial")
+            .expect("write partial tail");
+    }
+
+    let mut run2 = fixture.args("train", "run", &["--save-every", "2"]);
+    set_flag(&mut run2, "--max-steps", "2");
+    run2.extend(["--resume".to_string(), text(&adapter).to_string()]);
+    run_to_the_end(&refs(&run2));
+
+    let steps: Vec<u64> = rows(&out)
+        .iter()
+        .map(|r| r["step"].as_u64().expect("step"))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![1, 2, 3, 1, 2],
+        "weights-only resume without .state.json must preserve earlier metrics rows and trim only the partial tail"
+    );
+}

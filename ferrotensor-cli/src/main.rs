@@ -3609,6 +3609,7 @@ async fn train_with_options(
     // Resume: adapter or trained base weights, optimizer moments, step counter,
     // position in the data and open accumulation window.
     let mut start_step = 0usize;
+    let mut resumed_state_step: Option<usize> = None;
     let mut resumed_position: Option<Position> = None;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
@@ -3685,6 +3686,7 @@ async fn train_with_options(
             }
             resumed_keep = ckpt.keep_best;
             start_step = ckpt.training_state.step;
+            resumed_state_step = Some(start_step);
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
             let run = read_state(&resume_state)?;
@@ -3747,21 +3749,8 @@ async fn train_with_options(
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
-    let mut metrics = if args.resume.is_some() {
-        if metrics_path.is_file() {
-            rollback_metrics_jsonl(&metrics_path, start_step)?;
-        }
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&metrics_path)?
-    } else {
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&metrics_path)?
-    };
+    let mut metrics =
+        open_training_metrics(&metrics_path, args.resume.is_some(), resumed_state_step)?;
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
@@ -4442,6 +4431,86 @@ fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn replace_metrics_jsonl(path: &Path, kept: &[u8]) -> Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("metrics.jsonl.{}.{seq}.tmp", std::process::id()));
+    let write_and_rename = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(kept)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
+        match fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {left}", tmp.display());
+            }
+            _ => {}
+        }
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(e) = fs::File::open(parent).and_then(|d| d.sync_all()) {
+            log::warn!("cannot sync the directory {}: {e}", parent.display());
+        }
+    }
+    Ok(())
+}
+
+/// Trims only a trailing partial line (bytes after the last `\n`, or the whole
+/// file when it holds no `\n`) from `path`, keeping every complete line intact.
+///
+/// # Errors
+/// An I/O error reading `path` or replacing it via a sibling temporary file.
+fn trim_partial_last_line_jsonl(path: &Path) -> Result<()> {
+    let bytes = fs::read(path)?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let keep_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    replace_metrics_jsonl(path, &bytes[..keep_len])
+}
+
+/// Prepares and opens `metrics_path` for a training run.
+///
+/// A fresh run (`!resuming`) truncates `metrics_path`. When resuming, rows are
+/// rolled back to `start_step` only if a `.state.json` file was loaded
+/// (`resumed_state_step` is `Some(start_step)`); in every other resume case
+/// only a trailing partial line without `\n` is trimmed.
+fn open_training_metrics(
+    metrics_path: &Path,
+    resuming: bool,
+    resumed_state_step: Option<usize>,
+) -> Result<fs::File> {
+    if resuming {
+        if metrics_path.is_file() {
+            match resumed_state_step {
+                Some(start_step) => rollback_metrics_jsonl(metrics_path, start_step)?,
+                None => trim_partial_last_line_jsonl(metrics_path)?,
+            }
+        }
+        Ok(fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(metrics_path)?)
+    } else {
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(metrics_path)?)
+    }
+}
+
 /// Keeps every `\n`-terminated JSON object line in `path` whose `"step"` is
 /// absent or at most `start_step`, keeping training steps strictly increasing
 /// (dropping superseded attempts and duplicate killed-resume eval lines),
@@ -4451,8 +4520,6 @@ fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
 /// # Errors
 /// An I/O error reading `path` or replacing it via a sibling temporary file.
 fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
-    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
     let bytes = fs::read(path)?;
     let max_step = start_step as u64;
     let mut kept_rows: Vec<(Option<u64>, &[u8])> = Vec::new();
@@ -4522,36 +4589,7 @@ fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
     if kept == bytes {
         return Ok(());
     }
-    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("metrics.jsonl.{}.{seq}.tmp", std::process::id()));
-    let write_and_rename = || -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&kept)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    };
-    if let Err(e) = write_and_rename() {
-        match fs::remove_file(&tmp) {
-            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
-                log::warn!("cannot remove {}: {left}", tmp.display());
-            }
-            _ => {}
-        }
-        return Err(e.into());
-    }
-    #[cfg(unix)]
-    {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        if let Err(e) = fs::File::open(parent).and_then(|d| d.sync_all()) {
-            log::warn!("cannot sync the directory {}: {e}", parent.display());
-        }
-    }
-    Ok(())
+    replace_metrics_jsonl(path, &kept)
 }
 
 /// Post-training `next:` command hints for a LoRA run.
@@ -4684,6 +4722,119 @@ mod tests {
                 "{\"step\":1,\"loss\":3.5}\n",
                 "{\"step\":2,\"loss\":3.2}\n",
                 "{\"step\":2,\"eval_loss\":3.3}\n",
+            )
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_without_state_file_keeps_earlier_metrics_and_trims_only_partial_last_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-metrics-weights-only-resume-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write a weights-only adapter with no sibling `.state.json`.
+        let adapter_path = dir.join("lora_adapters.safetensors");
+        let data = [0.25f32, -0.5, 1.0, 0.0];
+        let raw_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 2], &raw_bytes)
+                .unwrap();
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("lora_rank".to_string(), "2".to_string());
+        meta.insert("lora_alpha".to_string(), "4".to_string());
+        meta.insert("target_modules".to_string(), "q_proj".to_string());
+        safetensors::serialize_to_file(
+            [("layers.0.attn.q_proj.lora_A.weight", tensor)],
+            &Some(meta),
+            &adapter_path,
+        )
+        .unwrap();
+        assert!(read_adapter(&adapter_path).is_ok());
+        assert!(!state_path_for(&adapter_path).is_file());
+
+        let metrics_path = dir.join("metrics.jsonl");
+        let loaded_state_step = state_path_for(&adapter_path).is_file().then_some(2);
+        assert_eq!(loaded_state_step, None);
+
+        // Case 1: earlier step rows and a non-JSON middle line stay byte for byte;
+        // only the trailing partial line without `\n` is trimmed before appending.
+        let initial = concat!(
+            "{\"step\":1,\"loss\":3.8}\n",
+            "not-json-in-middle\n",
+            "{\"step\":5,\"loss\":3.1}\n",
+            "{\"step\":6,\"lo",
+        );
+        fs::write(&metrics_path, initial).unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, loaded_state_step).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":2.9}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "not-json-in-middle\n",
+                "{\"step\":5,\"loss\":3.1}\n",
+                "{\"step\":1,\"loss\":2.9}\n",
+            )
+        );
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["lora_adapters.safetensors", "metrics.jsonl"]);
+
+        // Case 2: a clean `\n`-terminated file is preserved verbatim before appending.
+        let clean = "{\"step\":1,\"loss\":3.8}\n{\"step\":2,\"loss\":3.4}\n";
+        fs::write(&metrics_path, clean).unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":3.0}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "{\"step\":2,\"loss\":3.4}\n",
+                "{\"step\":1,\"loss\":3.0}\n",
+            )
+        );
+
+        // Case 3: a single partial line with no `\n` is trimmed to empty before appending.
+        fs::write(&metrics_path, "{\"step\":1,\"partial").unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":2.5}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            "{\"step\":1,\"loss\":2.5}\n"
+        );
+
+        // Contrast: when a state file WAS loaded (`Some(2)`), steps past 2 roll back.
+        fs::write(
+            &metrics_path,
+            "{\"step\":1,\"loss\":3.8}\n{\"step\":2,\"loss\":3.4}\n{\"step\":5,\"loss\":2.9}\n",
+        )
+        .unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, Some(2)).unwrap();
+            writeln!(f, "{{\"step\":3,\"loss\":2.7}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "{\"step\":2,\"loss\":3.4}\n",
+                "{\"step\":3,\"loss\":2.7}\n",
             )
         );
 
