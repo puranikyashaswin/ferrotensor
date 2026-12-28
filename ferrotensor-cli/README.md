@@ -144,7 +144,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   `training_state.json` (read by `ferrotensor monitor`). A first Ctrl-C during
   `train`, `finetune` or `pretrain` finishes the current optimizer step, saves
   the adapter and its state, prints the step and the `--resume FILE` to pass,
-  and exits with 130; a second Ctrl-C ends the process at once.
+  and exits with 130; a second Ctrl-C ends the process at once. SIGTERM and
+  SIGUSR1 save and exit with 0 (see
+  [Stopping a run and resuming it](#stopping-a-run-and-resuming-it)).
 - `--train-modules` picks what trains: `lora` (the default), or base weights
   by group: `attn`, `mlp`, `norm`, `head`, `all` (every base weight but the
   token embedding), `embed` (only the token embedding) and `full` (`all`
@@ -153,6 +155,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   read back to the host for every forward pass while it trains. With tied
   embeddings `lm_head` is a separate copy, so training the embedding does
   not change `lm_head` and training `head` does not change the embedding.
+- When base weights train, `--optimizer muon` updates the hidden matrices
+  with Muon and every other trained tensor with AdamW; see
+  [Muon](#muon---optimizer-muon).
 - `classify-train` fine-tunes the model with LoRA as a text classifier from
   JSONL `{"text", "label"}` lines and `classify-predict` writes per-line
   class probabilities; see
@@ -248,7 +253,9 @@ invalid or this machine cannot meet the request: a missing model or data file,
 a flag value out of range, no GPU adapter, or no configuration that fits.
 clap's usage errors also exit with 2. A training run that a first Ctrl-C stopped after saving
 exits with 130; with `--json` its error object also has `step`, `saved` and
-`resume`.
+`resume`. A training run that SIGTERM or SIGUSR1 stopped after saving exits
+with 0; with `--json` stdout carries
+`{"preempted", "step", "saved", "resume"}`.
 
 ## Frozen base weights: f16, f32 or 4-bit (experimental)
 
@@ -427,6 +434,49 @@ run of the one-command path on SmolLM2-1.7B (`--lr 5e-4 --warmup-steps 20`)
 took the held-out loss from 2.6474 to 1.0612. The full table is in
 [benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
 
+## Stopping a run and resuming it
+
+`train`, `finetune` and `pretrain` write checkpoints on a second thread. A
+save asks the GPU for one copy of the values and training goes on at once: the
+second thread waits for the copy and writes the files, one write at a time. The
+copy shares the GPU's one queue with training, so the step after a save takes
+longer: about 0.29 s for the 1.2 GB of a 100 million parameter model on one
+NVIDIA L4. A save that comes due while one is still being written waits for it.
+A save holds the values in host memory until it has written them: up to 16 bytes
+for each trained value (the weight, its two optimizer moments and the gradient
+of an open accumulation window, in f32), and up to 24 for a moment while they
+are read back. With `--save-every` of 100 or less, the buffers the copy goes
+into stay from one save to the next, so that they are not made anew. Each file
+is written under a temporary name, synced and renamed.
+`<adapter>.state.safetensors` is renamed first and holds the whole checkpoint
+(weights, optimizer moments, the gradients of an open accumulation window and
+the position in the data), so a kill during a write leaves the checkpoint
+before it, and `--resume` rewrites the adapter
+from the state file when a kill came between the renames. It rewrites only the
+files that save was replacing. When it finds others beside the state file
+(another run's, or an older adapter copied back), it changes nothing and names
+them: with a `.state.json` among them it exits with code 2, and without one it
+goes on from the weights in the adapter alone. The weights are therefore on
+disk twice.
+
+- SIGTERM or SIGUSR1 (Unix: what a preempted SLURM job or cloud spot instance
+  gets) finishes the micro-batch that is running and any save in flight, saves,
+  prints one line with the `--resume` to pass and exits with 0. A second SIGTERM
+  or SIGUSR1 changes nothing. A signal during an evaluation is honoured once it
+  has finished.
+  A signal that arrives before training starts (while `pretrain` tokenizes
+  its data or `finetune` plans) ends the process as before, and so do the
+  signals with `--world-size` above 1.
+- A first Ctrl-C (SIGINT) finishes the optimizer step, saves and exits with
+  130; a second one ends the process at once.
+- `--resume` with the same data and flags on the same machine continues bit for
+  bit: the next steps log the losses and train the weights of a run that never
+  stopped. The tests check this with real signals on a software GPU. A resume
+  with another batch size, accumulation, task or data, and a checkpoint from
+  0.7.6 or earlier, instead skips the data of the trained steps and says on
+  stderr that it is not bit for bit. `FERROTENSOR_AUTOTUNE` can pick other
+  kernels after a resume, which changes the rounding.
+
 ## Keep the best adapter: `--keep-best` and `--patience`
 
 On a small data set the held-out loss reaches its lowest value long before
@@ -462,11 +512,12 @@ ferrotensor finetune --model ./data/models/SmolLM2-135M-Instruct \
 `--resume` after a `--keep-best` run continues from the file you give it.
 The adapter file and its `.state.json` and `.state.safetensors` are one
 checkpoint of the kept step, so resuming from the adapter file continues from
-that step and drops the later ones. `--save-every` and the Ctrl-C save of a
-`--keep-best` run go to a second checkpoint, the adapter path with `.last`
-before the extension (`lora_adapters.last.safetensors`), because the adapter
-path holds the best step. To continue an interrupted run from the step where
-it stopped, use `--resume` with the `.last` file.
+that step and drops the later ones. `--save-every` and the Ctrl-C, SIGTERM
+and SIGUSR1 saves of a `--keep-best` run go to a second checkpoint, the
+adapter path with `.last` before the extension
+(`lora_adapters.last.safetensors`), because the adapter path holds the best
+step. To continue an interrupted run from the step where it stopped, use
+`--resume` with the `.last` file.
 
 The adapter file of the best step also carries that step and its held-out
 loss in its own metadata (`keep_best_step` and `keep_best_eval_loss`), and every
@@ -543,14 +594,13 @@ on an A10G (24 GB) and 9 on a T4 (16 GB) (SmolLM2 135M, 360M and 1.7B and
 Qwen2.5-0.5B, f16 weights, sequence length 256 and 128). The estimate is at
 most 4.6% below each of them and at most 12% above the 250-step and
 single-pass peaks; it is up to 35% above 30-step runs that accumulate
-passes, which have not reached their peak. When the logits and their
-gradient would take more than 1 GiB (rows x vocabulary x 8 bytes, for more
-than 512 rows), the trainer runs `lm_head` and the loss over 512 rows at a
-time. It counts the rows of the head, which are the response rows, so the
-estimate counts the most rows it still forms whole (883 for Qwen's 151,936
-classes, at least 512); the two Qwen2.5-0.5B peaks above were measured
-before that and are not a check on it. Other GPUs, f32 and 4-bit weights and
-LFM2 models are not calibrated.
+passes, which have not reached their peak. The trainer keeps the logits of
+`lm_head` and their gradient within a bound (see
+[`--head-memory-mib`](#the-head-and-the-loss---head-memory-mib)) and the
+estimate counts one chunk of them at most. The peaks above were measured
+before the bound was lowered from 1 GiB to its present default, so they do not
+check that term. Other GPUs, f32 and 4-bit weights and LFM2 models are not
+calibrated.
 
 ### Planning a pretraining run: `plan --task pretrain`
 
@@ -559,7 +609,7 @@ budget, with no GPU run and no `--data`. It takes the shape flags of
 `pretrain` (`--params`, or `--layers`, `--hidden`, `--heads` and
 `--mlp-hidden`; `--context`, `--seq-len`, `--tokenizer`, `--vocab-size`),
 `--batch-size`, `--grad-accum`, `--checkpoint-blocks`, `--precision`,
-`--optimizer` and the budget flags of `plan`. Without `--task pretrain`,
+`--optimizer`, `--no-tie-embeddings` and the budget flags of `plan`. Without `--task pretrain`,
 `plan` is unchanged. A flag of the other task (`--model`, `--weights` and
 `--lora-rank` for pretraining; the pretraining flags above for `--task sft`)
 exits with code 2 and names the flag and the task, and a `--batch-size` or
@@ -605,6 +655,22 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   so does a run of several processes (`--world-size` above 1).
 - `eval` scores one example at a time and has no padding to save.
 
+## One dispatch per tensor: `--fused-optim`
+
+With `--grad-accum 1`, `train`, `finetune` and `pretrain` run the AdamW step
+fused: one dispatch per trained tensor reads the gradient, applies the
+`--grad-clip` factor and updates the weight and both moments in place. It makes
+no packed copy of the gradients and no copy of the weights. The weights are
+those of the standard step, up to rounding. The scaled gradient is rounded in
+memory before the moments use it, as the standard step rounds it; on a device
+where a probe at the start still finds other bits, the fused step keeps two
+dispatches per tensor.
+
+`--no-fused-optim` takes the standard step, and `--fused-optim` asks for the
+fused one at a larger `--grad-accum` too. `train` defaults to `--grad-accum 4`
+and `pretrain` to 1, which its memory plan can raise; `finetune` takes it from
+its memory plan. `--optimizer muon` keeps its own step.
+
 ## Less GPU memory: `--checkpoint-blocks`
 
 `train --checkpoint-blocks` (off by default) keeps only each decoder
@@ -627,13 +693,33 @@ held-out loss were identical with the flag on and off. The unit tests in
 relative 1e-5) and the gradients (to 1e-6 plus a relative 1e-4) with and
 without checkpointing.
 
+## The head and the loss: `--head-memory-mib`
+
+`lm_head` turns each position into one value for every token of the
+vocabulary. For 8 sequences of 256 tokens over 49,152 classes those logits
+take 384 MiB, and their gradient takes as much again. `train`, `finetune` and
+`pretrain` keep the two within a bound: `--head-memory-mib` when you give it,
+and else 128 MiB, or what 256 rows take where that is more (297 MiB at 151,936
+classes), because narrower chunks made steps slower. The bound is never less
+than one row. When the positions that carry a loss need more, the head and the
+loss run over chunks of rows, and only one chunk's logits are alive at a time.
+A chunk has at most 512 rows. Where at least 128 fit, the number is rounded
+down to a multiple of 64, because a matmul computes 64 rows of output at a
+time: by default 320 rows at 49,152 classes and 256 at 151,936, and 110 there
+with `--head-memory-mib 128`. Positions without a loss, the prompt of an
+example and the padding, do not reach the head at all. The loss and the
+gradients are those of the whole computation.
+The flag also bounds the `--eval-data` loss, and `eval` takes it too. A larger
+value means fewer, larger chunks and more memory. A bound above what the GPU
+can bind is lowered to it, the default included.
+
 ## Where GPU memory goes: `--memory-report`
 
 `train --memory-report` prints a table of GPU memory by category after the
 model loads and after each of the first 3 optimizer steps
 (`--memory-report=N` for N steps), and writes the same numbers in bytes to
 `OUT/memory_report.json`. Without the flag nothing is printed and training
-is unchanged.
+is unchanged. `pretrain` takes this flag and `--profile` too.
 
 ```bash
 cargo run -p ferrotensor-cli --release -- train \
@@ -649,7 +735,7 @@ sequences) and at the highest point seen so far in the run. The rows:
 |---|---|
 | base weights (frozen) | Model weights uploaded when the model is built, split into f16 (linear layers and the frozen embedding table with the default f16 weights), 4-bit (the weights `--q4-weights` selects, by default the decoder-block projections) and f32 (norms, or every weight with `--f32-weights`; the embedding too when it trains) |
 | trainable parameters | The LoRA adapters, or the base weights `--train-modules` selects |
-| optimizer state | The AdamW moments, two f32 tensors per trainable tensor |
+| optimizer state | The AdamW moments, two f32 tensors per trainable tensor; with `--optimizer muon`, one momentum buffer for each hidden matrix in place of its two moments |
 | activations | Forward outputs and intermediates, kept by the autograd graph until the step's backward is done |
 | parameter gradients | Gradients of the trainable parameters |
 | backward scratch | Everything else created during backward: gradients of activations and kernel temporaries |
@@ -658,14 +744,17 @@ sequences) and at the highest point seen so far in the run. The rows:
 | other | Buffers created outside these phases (e.g. gradient-norm partial sums) |
 | pool slack (larger buffers) | Bytes a pooled buffer has beyond what its tensor asked for: the rounding up to a size class, or an idle buffer of a larger class (up to four times) that served the request. The rows above count what the tensors asked for |
 | total (live tensors) | The sum of the rows above, which is the bytes of the live buffers |
-| pool idle (cap 512 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
+| pool idle (cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
 | total held (live + pool idle) | The highest live plus pool-idle bytes of the phase, and of the run so far |
 | freed, awaiting GPU | Buffers Ferrotensor has dropped but wgpu may not have destroyed yet (see below); the highest of the phase and of the run |
 | total incl. awaiting GPU | The highest live plus pool-idle plus awaiting-GPU bytes of the phase and of the run: the closest figure to what the GPU holds |
 
 The rows down to pool idle are taken at the moment the live tensors peaked.
 The last three are the highest each value reached, so they can come from
-other moments and need not add up with the rows above.
+other moments and need not add up with the rows above. A second block below
+the table splits the moment the total incl. awaiting GPU was highest (its
+rows add up), which shows what fills that peak when it is not the moment the
+live tensors peaked (`at_total_peak` in the JSON).
 
 A buffer Ferrotensor drops stays on the GPU until wgpu destroys it, which
 it does only after the work using it has run and the device is maintained
@@ -1110,7 +1199,7 @@ disagree with the `config.json` in the tail.
 `pretrain` trains a small Llama-style model from random weights on a text
 file, with a byte-level tokenizer or a BPE tokenizer learned from the same
 file, and leaves a model directory that `generate --raw` loads. It
-is meant for learning and experiments: f32 weights, untied embeddings,
+is meant for learning and experiments: f32 weights, tied embeddings,
 training defaults that are conservative and not tuned, and no claim about
 speed or about quality beyond the CI test and the measured runs below.
 
@@ -1149,13 +1238,17 @@ In order, it
    drawn from a normal distribution with standard deviation 0.02 by a
    generator seeded with `--seed`, so a seed always gives the same model.
    The head size `--hidden / --heads` must be even and at most 128. The
-   defaults give 1,116,032 parameters. `--params SIZE` replaces those four
+   embedding table is also the output head: it is trained as one tensor on
+   the sum of both gradients and saved once, and `config.json` says
+   `tie_word_embeddings`. `--no-tie-embeddings` gives the head weights of
+   its own, as earlier versions did. The defaults give 1,082,880 parameters
+   (1,116,032 with `--no-tie-embeddings`). `--params SIZE` replaces those four
    flags: it takes `100m`, `1b`, `350M`, `1.5b` or a whole number (`k`, `m`
    and `b` in either case), from 1 million to 2 billion, and conflicts with
    `--layers`, `--hidden`, `--heads` and `--mlp-hidden`; another value, or
-   a conflict, exits with 2. The count includes the embedding and the output
-   head, 2 x vocabulary x width weights (untied, as for `init/`), so the
-   vocabulary changes the shape. The widths are the multiples of 64 from 128
+   a conflict, exits with 2. The count includes the embedding table, vocabulary
+   x width weights, once (twice with `--no-tie-embeddings`), so the vocabulary
+   changes the shape. The widths are the multiples of 64 from 128
    to 2048, tried from the one nearest to the cube root of SIZE / 0.1875
    outwards. At each width the head size is 64, the MLP is 8/3 of the width
    rounded to a multiple of 64, and the layer count (at least 2) is the one
@@ -1164,7 +1257,7 @@ In order, it
    with 2 and the message names the nearest count and the smallest count
    that can be built at that vocabulary; a smaller `--vocab-size` lowers it.
    Before training it prints one line,
-   for example `97,248,320 parameters: 10 layers, hidden 832, 13 heads, MLP 2240`
+   for example `98,794,176 parameters: 11 layers, hidden 832, 13 heads, MLP 2240`
    for `--params 100m --vocab-size 8192`;
 3. writes `--data` as token ids in `tokens.bin` (little-endian u32,
    newlines kept, the file read once; the BPE tokenizer encodes it line by
@@ -1178,6 +1271,10 @@ In order, it
    back to `[out, in]`. `trained_weights.safetensors` and the training state
    stay in `--out` for `--resume`.
 
+`--resume` keeps the embeddings of the run it continues tied or not, as its
+`config.json` says, whatever `--no-tie-embeddings` asks for; a run made before
+they were tied goes on with a head of its own.
+
 `--resume` continues a run in the same `--out` from its
 `trained_weights.safetensors` and training state; pass the flags of the
 first run, with `--max-steps` counting the steps before the resume. A resume
@@ -1185,7 +1282,7 @@ reuses the saved `tokenizer.json` and never learns it again; when its size
 differs from what `--tokenizer` and `--vocab-size` ask for, it exits with 2.
 Without
 `--resume`, an `--out` that already holds `model.safetensors` or `init/` is
-refused. A run that stops early (Ctrl-C, a crash) leaves no
+refused. A run that stops early (Ctrl-C, SIGTERM, a crash) leaves no
 `model.safetensors`, so `generate` refuses the directory and names
 `pretrain --resume`; a resume with `--max-steps` at or below the step in
 `training_state.json` trains nothing and exports the weights saved at that
@@ -1195,9 +1292,10 @@ step.
 `precision` (see [Mixed precision](#mixed-precision---precision-f16-mixed))
 and `shape` (`layers`, `hidden`, `heads`, `mlp_hidden` and `context` of the
 model that was built, also when the four size flags chose it).
-`--device`, `--checkpoint-blocks`, `--grad-clip`, `--weight-decay`,
-`--adam-beta2` and `--log-every` work as in `train`, and `--seed` also seeds
-the initial weights; `pretrain --help` lists every flag and default.
+`--device`, `--checkpoint-blocks`, `--head-memory-mib`, `--grad-clip`,
+`--weight-decay`, `--adam-beta2` and `--log-every` work as in `train`, and
+`--seed` also seeds the initial weights; `pretrain --help` lists every flag
+and default.
 
 Weight decay applies only to tensors of two or more dimensions: weight
 matrices, the embedding table and LoRA matrices. A tensor of one dimension
@@ -1288,8 +1386,21 @@ reading and counting 105.2 s, learning the merges 3.1 s, encoding 177.8 s,
 
 ### Which `--params` presets have run
 
-Only the 100m preset has run. The shapes are the ones `--params` picks at
-vocabulary 8192, with the parameter counts the model builder gives.
+Only `100m` has run, with each head. The run with a head of its own was made
+before embeddings were tied; `--no-tie-embeddings` picks its shape. The shapes
+are the ones `--params` picks at vocabulary 8192.
+
+Default (tied):
+
+| `--params` | Shape | Parameters | Run |
+|---|---|---:|---|
+| 10m | 4 layers, hidden 384, 6 heads, MLP 1024 | 10,227,072 | not yet run |
+| 100m | 11 layers, hidden 832, 13 heads, MLP 2240 | 98,794,176 | 20 steps on one NVIDIA L4 (23,034 MiB, Vulkan): f32, batch size 8, sequence length 512, a 22 MB text file with `--tokenizer bpe --vocab-size 8192`; measured peak 4,369 MiB, loss 9.16 to 5.90 |
+| 350m | 19 layers, hidden 1216, 19 heads, MLP 3264 | 348,621,120 | not yet run |
+| 1b | 28 layers, hidden 1728, 27 heads, MLP 4608 | 1,017,544,896 | not yet run |
+| 2b | 40 layers, hidden 2048, 32 heads, MLP 5440 | 2,024,966,144 | not yet run |
+
+With `--no-tie-embeddings`:
 
 | `--params` | Shape | Parameters | Run |
 |---|---|---:|---|
@@ -1299,7 +1410,7 @@ vocabulary 8192, with the parameter counts the model builder gives.
 | 1b | 27 layers, hidden 1728, 27 heads, MLP 4608 | 995,865,408 | not yet run |
 | 2b | 39 layers, hidden 2048, 32 heads, MLP 5440 | 1,991,538,688 | not yet run; refused on a 24 GB card (see below) |
 
-Two shapes near the 350m and 1b sizes ran on one A10G of an AWS g5.4xlarge, in
+Two shapes near the 350m and 1b sizes, each with a head of its own, ran on one A10G of an AWS g5.4xlarge, in
 f32 at sequence length 512 for 50 steps on the same kind of text file. They are
 not the presets. A shape of 369,685,440 parameters (32 layers, hidden 960,
 batch size 4) had a measured peak of 10,652 MiB. A shape of 1,031,700,672
@@ -1308,6 +1419,10 @@ size 1. At batch size 2 it stopped after 24 steps with a wgpu Out of Memory
 panic and exit code 101; with `--checkpoint-blocks` batch size 2 ran, with a
 measured peak of 17,946 MiB.
 
+A tied shape that is not a preset (10 layers, hidden 832, vocabulary 16,384,
+97,248,320 parameters) ran 300 steps at sequence length 256 on the L4, with
+measured peaks of 3,024 MiB in f32 and 3,273 MiB with `--precision f16-mixed`.
+
 ### The memory check
 
 Before it reads `--data`, `pretrain` counts the least GPU memory the model
@@ -1315,12 +1430,14 @@ needs: four f32 copies of every weight (the weight, its gradient and the two
 AdamW moments, 16 bytes per weight). `--optimizer muon` keeps one moment for
 each decoder projection, which is 12 bytes for those weights.
 `--precision f16-mixed` adds an f16 copy, 2 bytes, of each decoder
-projection and of the output head. Activations, the batch and temporary
+projection and of the output head. With tied embeddings the table is the
+head: it is counted once, and its f16 copy is the head's. Activations, the batch and temporary
 buffers come on top, so a run that passes the check can still run out of
 memory. When the count is larger than a known memory budget (a flag, the
 `nvidia-smi` total or the share of system RAM of a GPU that shares it),
 `pretrain` exits with 2 and the message names the needed MiB, the budget,
-where the budget came from and the largest `--params` preset that fits. The budget is read as in `plan` and `finetune`:
+where the budget came from and the largest `--params` preset that fits. The
+budget is read as in `plan` and `finetune`:
 `--memory-mib`, else `--vram-mib`, else 60% of the system RAM on a GPU that
 shares it, else the `nvidia-smi` total on an NVIDIA GPU, else an assumed
 4,096 MiB. An assumed budget never refuses and never changes a run: `pretrain` keeps
@@ -1362,7 +1479,9 @@ over 512 MiB.
   the largest `--params` preset that fits, and a shorter `--seq-len` when one
   fits. When a given `--batch-size` or `--grad-accum` is the reason, because
   the run fits without it, the message names the flag and the settings that
-  fit. `plan --task pretrain` prints the same text. `--force` trains the
+  fit. When a new run is tied and the same `--params` fits with
+  `--no-tie-embeddings`, the message says so, with the count and the budget it
+  needs. `plan --task pretrain` prints the same text. `--force` trains the
   smallest configuration anyway.
 - One stderr line says what was chosen, and after the run another line gives
   the estimated and the measured peak. With `--json` the object gains
@@ -1371,10 +1490,18 @@ over 512 MiB.
 The estimate is fitted to 13 runs of five shapes at 512 tokens on one NVIDIA
 A10G, ten without checkpointing for the fit and three with it as a check. On
 those runs it is at most 5% below and at most 10% above the measured peak.
-Other sequence lengths, other GPUs and Muon are not measured.
+Other sequence lengths, other GPUs and Muon are not in the fit. Those runs had
+an output head of their own; for tied embeddings the estimate takes the head's
+weights out. No tied run is in the fit; one was checked against it, the tied
+`100m` preset in f32 on an NVIDIA L4, where the estimate was 6.0% above the
+measured peak. At vocabulary 8192 the tied
+`--params 1b` shape has 28 layers to the untied shape's 27, and with
+`--precision f16-mixed` it needs a budget of 23,375 MiB, more than the 23,028
+MiB of an A10G, where the untied one needs 22,868 MiB.
 
 Measured on one NVIDIA A10G (23,028 MiB, Vulkan), 10 December 2026, corpus of
-2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`:
+2.1 MB, byte-level BPE of 8,192 tokens, `--context 512 --seq-len 512`, with a
+head of its own (add `--no-tie-embeddings` to repeat a row):
 
 | Command | Result |
 |---|---|
@@ -1400,7 +1527,9 @@ any adapter that offers 16x16 f16 matrices with 32-wide subgroups, DX12
 included, runs it as well; Metal uses 8x8 matrices, so it stays f32. After every
 optimizer step the copies are written again from the masters on the GPU, and
 a resume or a weight load does the same. Products and sums in every matmul,
-attention and norm are f32. The embedding, the norm scales and the
+attention and norm are f32. With tied embeddings the head's copy is a copy of
+the embedding table, written again after every step like the others; the
+lookup reads the f32 table. The norm scales and the
 activations stay f32, so the activation memory does not shrink.
 
 The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
@@ -1440,36 +1569,61 @@ memory or the loss curve against `f32` on a real GPU.
 
 ### Muon: `--optimizer muon`
 
-`--optimizer adamw` (the default) updates every weight with AdamW.
-`--optimizer muon` updates the 2-D projection weights of the decoder blocks
-(`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and
-`down_proj`) with Muon, and the embedding, the output head and the norm
-scales with AdamW (which does not decay the norm scales). The rule is the one in Keller Jordan's post
-["Muon: An optimizer for hidden layers in neural networks"](https://kellerjordan.github.io/posts/muon/)
-(2024), with the step size of Moonshot AI's
-["Muon is Scalable for LLM Training"](https://arxiv.org/abs/2502.16982):
+`--optimizer adamw` (the default) updates every trained tensor with AdamW.
+`--optimizer muon` (also written `--optim muon`) updates the 2-D hidden weight
+matrices with Muon and every other trained tensor with AdamW: the embedding
+table, the output head (the same tensor when tied), the norm scales and every
+other tensor of one dimension (AdamW does not decay those). In a Llama-style
+model the matrices are `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
+`up_proj` and `down_proj` of each block. The split reads the shape and the parts
+of the parameter's name (embedding, norm, router, gate, head, classifier,
+convolution or LoRA factor stay with AdamW), never the model's name. `pretrain`
+takes it, and so do `train` and `finetune` when they train base weights
+(`--train-modules` other than `lora`). A run that trains no hidden matrix, as a
+LoRA run does, exits with code 2.
 
-1. the momentum is `m = 0.95 * m + g`, and the update is the Nesterov one,
-   `u = g + 0.95 * m`;
+The step is that of Keller Jordan's implementation,
+[`muon.py`](https://github.com/KellerJordan/Muon/blob/f98f1cacc0263b04290753e32be8d498c1efc806/muon.py)
+(commit `f98f1ca`), for each matrix:
+
+1. the momentum is `m = 0.95 * m + g` (his is 1 - 0.95 times this one, which
+   the norm below removes), and the update is the Nesterov one,
+   `u = g + 0.95 * m`. 0.95 is `--muon-momentum` (at least 0, below 1), and
+   with `--no-muon-nesterov` the update is `m` itself;
 2. `u` is divided by its Frobenius norm plus 1e-7 and passed through five
    Newton-Schulz iterations, `X = a X + (b A + c A A) X` with `A = X X^T`
-   (`A = X^T X` and the product on the other side for a matrix with more
-   rows than columns) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. This runs on
-   the GPU in f32 with the same matmul kernels as the model, and no
-   transpose is written;
-3. the weight is multiplied by `1 - lr * weight_decay` when `--weight-decay`
-   is above 0, then changes by `-lr * 0.2 * sqrt(max(rows, cols)) * O`, where
-   `O` is the orthogonalised update.
+   (or `A = X^T X` and the product on the other side, whichever `A` is
+   smaller) and `(a, b, c) = (3.4445, -4.7750, 2.0315)`. It runs on the GPU in
+   f32 with kernels of its own: matrices of one shape go through it together,
+   up to 64 MiB of scratch at a time, no transpose is written, and Muon reads
+   nothing back from the GPU. A matrix at least twice as long as it is wide
+   goes through the same iterations on the Gram matrix `A` of its shorter side
+   and is multiplied by the collected factor after the third and the fifth;
+3. the weight is multiplied by `1 - rate * weight_decay` when the decay of the
+   matrices (`--muon-weight-decay`, else `--weight-decay`) is above 0, then
+   changes by `-rate * sqrt(max(1, out / in)) * O`, where `O`
+   is the orthogonalised update and `in` and `out` are the two sides of the
+   matrix.
 
-The factor `0.2 * sqrt(max(rows, cols))` gives the update the root-mean-square
-size an AdamW update has, whatever the shape of the matrix, so `--lr` and
-`--weight-decay` mean the same for both optimizers and there is no separate
-Muon learning rate. The momentum, the five iterations and the coefficients are
-fixed. The run prints how many matrices Muon took and how many tensors stayed
-with AdamW. The matrices keep one momentum buffer each instead of two AdamW
-moments, plus scratch buffers for the iteration. Muon has no flat step, so
-the gradient is clipped one tensor at a time. `--resume` needs the optimizer
-of the first run: the state of the other one exits with 2.
+`rate` is `--muon-lr`, 0.02 by default as in the reference. With `--optimizer
+muon`, `--lr` is the rate of the AdamW side and defaults to 3e-4; the schedule
+scales both rates by the same factor, which is read against `--lr`, so `--lr`
+must be above 0 (else exit code 2). 0.02 is the reference's rate for training
+from random weights. Both rates matter: compare a few values of `--muon-lr` and
+`--lr` on a held-out set, above all when fine-tuning trained weights. The
+iteration count and the coefficients are fixed. The run prints how many matrices
+Muon took and how many tensors stayed with AdamW.
+
+A matrix keeps one momentum buffer (4 bytes per weight) where AdamW keeps two
+moments (8 bytes). The iteration's scratch buffers are released after the step.
+All of Muon is f32 (WGSL has no bf16); with `--precision f16-mixed` it updates
+the f32 weights and the f16 copies follow. Muon has no flat step, so the
+global-norm clip is applied to one tensor at a time. `--resume` needs the optimizer of the
+first run (the state of the other one exits with 2) and continues the momentum
+buffers and the AdamW moments bit for bit, with the saved value of
+`--muon-momentum`. The rates, the Nesterov form and the decay come from the
+flags, so pass the same `--lr`, `--muon-lr`, `--no-muon-nesterov` and
+`--muon-weight-decay` again.
 
 The samples hold 4.0 bytes of host memory per token of the corpus: the token
 ids once, shared by every copy of the data set, plus one byte per token of
@@ -1478,19 +1632,20 @@ structures by a unit test on an NVIDIA A10G machine, not timed; the model, the
 tokenizer and the batches come on top). GPU memory is the f32 weights, their gradients
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
-momentum buffer and Newton-Schulz scratch instead. `plan` does
-not cover `pretrain`. Not included: tied embeddings and
-document boundaries (the corpus is one stream).
+momentum buffer instead (12 bytes per parameter of those matrices), and the
+Newton-Schulz scratch during the step. `plan` does
+not cover `pretrain`. Not included: document boundaries (the corpus is one
+stream).
 
-The CI test trains a tiny model (2 layers, hidden 64, 4 heads, context 64,
-164,544 parameters) on one sentence repeated 100 times, on software Vulkan
+The CI test trains a tiny tied model (2 layers, hidden 64, 4 heads, context 64,
+147,968 parameters) on one sentence repeated 100 times, on software Vulkan
 (llvmpipe): with `--lr 3e-3`, `--warmup-steps 20` and 150 steps the logged
-training loss fell from 3.91 at step 25 to 0.0114 at step 150 (uniform
-guessing is ln 259 = 5.56), and greedy `generate --raw` continues "the quick
-brown" with " fox jumps". This shows the path learns; it says nothing about
-quality on real text. The exported directory gives the same eval loss as
-the trained weights it came from, and loads in Transformers with the same
-loss within 1e-3.
+training loss was 4.06 at step 25 and 0.0149 at step 150 (uniform guessing is
+ln 259 = 5.56), and greedy `generate --raw` continued "the quick brown" with
+" fox jumps". This shows the path learns; it says nothing about quality on real
+text. The exported directory gives the same eval loss as the trained weights it
+came from. CI also checks that a `pretrain` export loads in Transformers with
+the loss `eval` reports, within 1e-3.
 
 On one NVIDIA A10G (16 November 2026, byte-level tokenizer, a 1 MB English text
 file built from the Alpaca training examples) the defaults (1,116,032

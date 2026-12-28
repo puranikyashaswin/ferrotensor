@@ -412,6 +412,49 @@ fn eval_reports_a_finite_loss_with_the_adapter() {
     );
     let perplexity = json["perplexity"].as_f64().expect("perplexity");
     assert!((perplexity - json_loss.exp()).abs() < 1e-3, "{json}");
+
+    // The bound changes how much of the logits is alive at once, not the loss.
+    let run = ferrotensor(&[
+        "eval",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--seq-len",
+        "16",
+        "--lora",
+        s(&adapter),
+        "--head-memory-mib",
+        "1",
+        "--json",
+    ]);
+    assert_success(&run);
+    let bounded: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("eval json");
+    let bounded = bounded["loss"].as_f64().expect("loss");
+    assert!(
+        (bounded - json_loss).abs() < 1e-4,
+        "{bounded} vs {json_loss}"
+    );
+}
+
+/// `eval` takes `--head-memory-mib` as the training commands do, and refuses
+/// a bound of 0 before the model loads.
+#[test]
+fn eval_refuses_a_head_memory_bound_of_0() {
+    let out = ferrotensor(&[
+        "eval",
+        "--model",
+        "m",
+        "--data",
+        "d",
+        "--head-memory-mib",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("0 is not in 1.."), "{stderr}");
 }
 
 #[test]
@@ -1113,11 +1156,11 @@ fn plan_without_a_model_lists_the_documented_sizes() {
     assert_eq!(names, ["SmolLM2-135M", "SmolLM2-360M", "SmolLM2-1.7B"]);
     assert_eq!(models[0]["chosen"]["batch_size"], 8);
     assert_eq!(models[0]["chosen"]["seq_len"], 256);
-    assert_eq!(models[0]["estimated_peak_mib"], 6462);
-    assert_eq!(models[2]["chosen"]["batch_size"], 4);
+    assert_eq!(models[0]["estimated_peak_mib"], 5822);
+    assert_eq!(models[2]["chosen"]["batch_size"], 8);
     assert_eq!(models[2]["chosen"]["seq_len"], 256);
     assert_eq!(models[2]["chosen"]["checkpoint_blocks"], true);
-    assert_eq!(models[2]["estimated_peak_mib"], 6133);
+    assert_eq!(models[2]["estimated_peak_mib"], 6307);
     assert_eq!(models[2]["fits"], true);
 }
 
@@ -3173,6 +3216,23 @@ fn lowest_after_a_step(rows: &[(u64, f64)]) -> (u64, f64) {
         }
     }
     best
+}
+
+/// The line of a new best step is printed while its adapter is still being
+/// written, so it must not call the adapter saved: here the write fails.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_best_step_that_cannot_be_written_is_not_called_saved() {
+    let run = KeepBestRun::new("keep-best-blocked");
+    // The state file is written under this name first; a directory of the name
+    // makes that write fail.
+    let blocked = "lora_adapters.safetensors.state.safetensors.tmp";
+    std::fs::create_dir(run.out.path().join(blocked)).expect("a directory in the way");
+    let failed = run.train(24, &["--keep-best", "--eval-every", "2"]);
+    let stderr = text(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("best:   step 2, eval loss "), "{stderr}");
+    assert!(!stderr.contains(", saved"), "{stderr}");
 }
 
 /// `--keep-best` makes the saved adapter the one with the lowest held-out

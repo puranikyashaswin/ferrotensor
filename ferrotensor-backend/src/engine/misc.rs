@@ -37,6 +37,7 @@ impl ComputeEngine {
     /// Depthwise 1-D convolution with kernel size 3 and padding 1:
     /// `out[d, s] = bias[d] + sum_k weight[d, k] * input[d, s + k - 1]`, with
     /// `input`/`out` `[dim, seq_len]`, `weight` `[dim, 3]` and `bias` `[dim]`.
+    /// An input with fewer rows than `weight` gets its own rows only.
     pub fn conv1d(
         &self,
         ctx: &WgpuContext,
@@ -45,9 +46,10 @@ impl ComputeEngine {
         bias: &UnifiedTensor,
         out: &UnifiedTensor,
     ) {
-        let dim = weight.shape[0];
-        let seq_len = input.shape[input.shape.len() - 1];
-        let params = uniform(ctx, bytemuck::cast_slice(&[dim as u32, seq_len as u32]));
+        let Some((rows, seq_len)) = conv_rows(input, weight) else {
+            return;
+        };
+        let params = uniform(ctx, bytemuck::cast_slice(&[rows as u32, seq_len as u32]));
         self.run(
             ctx,
             &self.conv1d,
@@ -58,14 +60,15 @@ impl ComputeEngine {
                 (3, bias.buffer()),
                 (4, &params),
             ],
-            groups64(dim * seq_len),
+            groups64(rows * seq_len),
         );
     }
 
     /// Gradients of [`conv1d`](Self::conv1d) with respect to `input`,
     /// `weight` and `bias`, given the output gradient `grad_out`. Each
     /// gradient has the shape of the tensor it belongs to. Writes only the
-    /// first `dim * seq_len` elements of `grad_input`.
+    /// first `dim * seq_len` elements of `grad_input`, and of `grad_weight`
+    /// and `grad_bias` only the rows that `input` holds.
     #[allow(clippy::too_many_arguments)]
     pub fn conv1d_backward(
         &self,
@@ -77,9 +80,10 @@ impl ComputeEngine {
         grad_weight: &UnifiedTensor,
         grad_bias: &UnifiedTensor,
     ) {
-        let dim = weight.shape[0];
-        let seq_len = input.shape[input.shape.len() - 1];
-        let params = uniform(ctx, bytemuck::cast_slice(&[dim as u32, seq_len as u32]));
+        let Some((rows, seq_len)) = conv_rows(input, weight) else {
+            return;
+        };
+        let params = uniform(ctx, bytemuck::cast_slice(&[rows as u32, seq_len as u32]));
         self.run(
             ctx,
             &self.conv1d_bw,
@@ -92,7 +96,7 @@ impl ComputeEngine {
                 (5, grad_bias.buffer()),
                 (6, &params),
             ],
-            grid(dim as u32),
+            grid(rows as u32),
         );
     }
 
@@ -317,4 +321,16 @@ impl ComputeEngine {
         }
         (index, slots)
     }
+}
+
+/// The rows and the row length that the convolution kernels work on: the
+/// rows that `input` holds, at most one per row of `weight`. `None` when
+/// there is nothing to do. A kernel that ran over more rows than the input
+/// has would index past its buffers, and a backend that clamps such an index
+/// writes into the last element of the input's own data.
+fn conv_rows(input: &UnifiedTensor, weight: &UnifiedTensor) -> Option<(usize, usize)> {
+    let seq_len = input.shape.last().copied().filter(|&len| len > 0)?;
+    let held = input.shape.iter().product::<usize>() / seq_len;
+    let rows = weight.shape.first().copied()?.min(held);
+    (rows > 0).then_some((rows, seq_len))
 }

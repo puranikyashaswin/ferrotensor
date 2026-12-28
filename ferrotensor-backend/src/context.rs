@@ -514,6 +514,7 @@ impl WgpuContext {
                 // bindings), which are too small for model weights.
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
+                memory_hints: crate::allocator_view::memory_hint_from_env(),
                 ..Default::default()
             })
             .await
@@ -735,6 +736,7 @@ impl WgpuContext {
     }
 
     fn count_op(&self, pending: &mut Pending) {
+        self.memory().note_op();
         pending.ops += 1;
         if pending.ops >= self.max_pending_ops && !pending.held {
             self.submit(pending);
@@ -997,6 +999,18 @@ impl WgpuContext {
             _ => {}
         }
         result
+    }
+
+    /// [`poll_until_done`](Self::poll_until_done) for a thread that waits
+    /// while another one records: it looks about once a millisecond, so as
+    /// not to contend with that one, and its wait is not counted as the
+    /// host's GPU wait.
+    pub(crate) fn poll_beside(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
+        let poll = || {
+            std::thread::sleep(Duration::from_millis(1));
+            self.poll()
+        };
+        wait_until(self.gpu_timeout, &self.gpu_stalled, poll, done)
     }
 
     /// Submits the recorded work and returns the number of the last

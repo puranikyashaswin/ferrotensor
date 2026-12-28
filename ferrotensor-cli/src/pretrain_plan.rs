@@ -12,11 +12,11 @@
 
 use crate::plan::{shares_system_memory, Budget, BudgetSource};
 use crate::pretrain::{
-    shape_for_params, training_floor_bytes, with_commas, OptimizerKind, Precision,
+    parameter_count, shape_for, training_floor_bytes, with_commas, OptimizerKind, Precision,
 };
 use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_trainer::pretrain::LlamaSize;
-use ferrotensor_trainer::{max_whole_head_rows, HEAD_LOGIT_BYTES_PER_VALUE};
+use ferrotensor_trainer::{max_whole_head_rows_within, HEAD_LOGIT_BYTES_PER_VALUE};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const MIB_BYTES: u64 = 1024 * 1024;
@@ -29,8 +29,9 @@ const KEPT_SCALE: f64 = 1.05;
 // Fitted with `KEPT_SCALE`. The likely sources are one matrix's gradient before it is added
 // and the rounding of buffers to size classes; neither is proven.
 const PER_PARAM_BYTES: f64 = 1.0;
-/// Idle bytes the buffer pool keeps, its default cap.
-// `ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES` holds the same number.
+/// Idle bytes counted for the buffer pool: its default cap in the measured runs.
+// The default is now `ferrotensor_backend::pool::DEFAULT_MAX_POOLED_BYTES`, 128 MiB. The
+// estimate has not been fitted again, so it keeps 512.
 const POOL_MIB: f64 = 512.0;
 /// MiB of driver and allocator memory that Ferrotensor does not count, at the least.
 // The measured gap of every flat run up to 370M parameters was 260 to 409 MiB.
@@ -41,12 +42,13 @@ pub(crate) const MARGIN: f64 = 0.15;
 /// The margin on a backend or a GPU the estimate was not measured on:
 /// Metal and DX12, or a GPU that shares system memory.
 pub(crate) const UNMEASURED_MARGIN: f64 = 0.25;
-/// Share of the gradient bytes added to the allowance once they are larger than the pool cap.
+/// Share of the gradient bytes added to the allowance once they are larger than
+/// [`POOL_CAP_BYTES`].
 // Before the pool kept the gradients, the peak of a 1B run grew over 50 steps by 1,527 MiB of
 // untracked memory. This stays until a run on the final build shows the peak flat for a
 // second shape.
 pub(crate) const GRADIENT_ALLOWANCE: f64 = 0.25;
-/// The pool cap in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
+/// The pool cap of the measured runs in bytes; gradients above it add [`GRADIENT_ALLOWANCE`].
 const POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// Tokens per sequence the estimate is calibrated for; no other length was
 /// measured.
@@ -64,19 +66,27 @@ const PRESETS: [(&str, usize); 5] = [
 ];
 
 /// Estimated tracked GPU memory in MiB of training `size` at micro-batch `batch` and sequence
-/// length `seq`, with every weight trained.
+/// length `seq`, with every weight trained. With `tied` the embedding table is also the output
+/// head.
 // Weights, gradients and optimizer state are [`training_floor_bytes`]. Activations kept for
 // backward are `layers x tokens x (28 h + 12 f)` bytes (`tokens = batch x seq`), or with
 // `checkpoint` the input of every block plus one block: `tokens x (4 layers h + 28 h + 12 f)`.
-// The logits and their gradient are 8 bytes per value over at most the rows the head forms
-// whole. The pool adds its idle cap and each parameter [`PER_PARAM_BYTES`].
-pub(crate) fn estimate_pretrain(
+// The logits and their gradient are 8 bytes per value over at most the rows that
+// `head_bytes` holds (`--head-memory-mib`). The pool adds [`POOL_MIB`] and each parameter
+// [`PER_PARAM_BYTES`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the model and the settings of one run, each a plain value"
+)]
+pub(crate) fn estimate_pretrain_within(
     size: &LlamaSize,
+    tied: bool,
     batch: usize,
     seq: usize,
     precision: Precision,
     optimizer: OptimizerKind,
     checkpoint: bool,
+    head_bytes: u64,
 ) -> u64 {
     let (layers, h, f) = (
         size.layers as f64,
@@ -90,24 +100,29 @@ pub(crate) fn estimate_pretrain(
     } else {
         layers * tokens * per_block
     };
-    let rows = (batch * seq).min(max_whole_head_rows(size.vocab)) as f64;
+    let rows = (batch * seq).min(max_whole_head_rows_within(size.vocab, head_bytes)) as f64;
     let logits = HEAD_LOGIT_BYTES_PER_VALUE as f64 * size.vocab as f64 * rows;
-    let fixed = training_floor_bytes(size, optimizer, precision) as f64;
-    let scratch = PER_PARAM_BYTES * size.parameters() as f64;
+    let fixed = training_floor_bytes(size, tied, optimizer, precision) as f64;
+    let scratch = PER_PARAM_BYTES * parameter_count(size, tied) as f64;
     let bytes = fixed + KEPT_SCALE * kept + logits + scratch;
     (bytes / MIB + POOL_MIB).round() as u64
 }
 
 /// Bytes of f32 gradients of `size`.
-fn gradient_bytes(size: &LlamaSize) -> u64 {
-    4 * size.parameters() as u64
+fn gradient_bytes(size: &LlamaSize, tied: bool) -> u64 {
+    4 * parameter_count(size, tied) as u64
 }
 
 /// The smallest budget in MiB on which an estimate of `estimate_mib` fits.
 // It is the estimate times `1 + margin`, plus [`UNTRACKED_MIB`], plus a quarter of the gradient
-// bytes when they are larger than the pool cap.
-pub(crate) fn needed_budget_mib(estimate_mib: u64, size: &LlamaSize, margin: f64) -> u64 {
-    let gradients = gradient_bytes(size);
+// bytes when they are larger than [`POOL_CAP_BYTES`].
+pub(crate) fn needed_budget_mib(
+    estimate_mib: u64,
+    size: &LlamaSize,
+    tied: bool,
+    margin: f64,
+) -> u64 {
+    let gradients = gradient_bytes(size, tied);
     let allowance = if gradients > POOL_CAP_BYTES {
         GRADIENT_ALLOWANCE * gradients as f64 / MIB
     } else {
@@ -133,9 +148,15 @@ pub(crate) struct Pinned {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PretrainRun<'a> {
     pub(crate) size: &'a LlamaSize,
+    /// Whether the embedding table is also the output head.
+    pub(crate) tied: bool,
+    /// The `--params` that picked `size`, when one did and the tie can still be chosen.
+    pub(crate) params: Option<usize>,
     pub(crate) seq_len: usize,
     pub(crate) precision: Precision,
     pub(crate) optimizer: OptimizerKind,
+    /// Most bytes for the logits of lm_head and their gradient.
+    pub(crate) head_bytes: u64,
     /// Sequences per optimizer step: micro-batch times accumulation.
     pub(crate) sequences_per_step: usize,
     pub(crate) budget_mib: u64,
@@ -150,7 +171,7 @@ pub(crate) struct PretrainPlan {
     pub(crate) batch_size: usize,
     pub(crate) grad_accum: usize,
     pub(crate) checkpoint_blocks: bool,
-    /// [`estimate_pretrain`] of it.
+    /// What [`estimate_pretrain_within`] gives for it.
     pub(crate) estimate_mib: u64,
     /// [`needed_budget_mib`] of it.
     pub(crate) needed_budget_mib: u64,
@@ -188,15 +209,17 @@ pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
         &[false, true]
     };
     let plan_of = |batch: usize, checkpoint: bool| {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             run.size,
+            run.tied,
             batch,
             run.seq_len,
             run.precision,
             run.optimizer,
             checkpoint,
+            run.head_bytes,
         );
-        let needed = needed_budget_mib(estimate, run.size, run.margin);
+        let needed = needed_budget_mib(estimate, run.size, run.tied, run.margin);
         PretrainPlan {
             batch_size: batch,
             grad_accum: (sequences / batch).max(1),
@@ -222,13 +245,22 @@ pub(crate) fn plan_pretrain(run: &PretrainRun<'_>) -> PretrainPlan {
 // be built at this vocabulary is not offered.
 pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static str, usize)> {
     PRESETS.iter().find_map(|&(name, target)| {
-        let Ok(shape) = shape_for_params(target, run.size.vocab) else {
+        let Ok(shape) = shape_for(target, run.size.vocab, run.tied) else {
             return None;
         };
         let size = shape.size(run.size.context, run.size.vocab);
-        let estimate = estimate_pretrain(&size, 1, run.seq_len, run.precision, run.optimizer, true);
-        (needed_budget_mib(estimate, &size, run.margin) <= run.budget_mib)
-            .then(|| (name, size.parameters()))
+        let estimate = estimate_pretrain_within(
+            &size,
+            run.tied,
+            1,
+            run.seq_len,
+            run.precision,
+            run.optimizer,
+            true,
+            run.head_bytes,
+        );
+        (needed_budget_mib(estimate, &size, run.tied, run.margin) <= run.budget_mib)
+            .then(|| (name, parameter_count(&size, run.tied)))
     })
 }
 
@@ -237,15 +269,17 @@ pub(crate) fn largest_fitting_preset(run: &PretrainRun<'_>) -> Option<(&'static 
 pub(crate) fn largest_fitting_seq_len(run: &PretrainRun<'_>, plan: &PretrainPlan) -> Option<usize> {
     let mut seq = run.seq_len / 2;
     while seq >= MIN_SEQ_LEN {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             run.size,
+            run.tied,
             plan.batch_size,
             seq,
             run.precision,
             run.optimizer,
             plan.checkpoint_blocks,
+            run.head_bytes,
         );
-        if needed_budget_mib(estimate, run.size, run.margin) <= run.budget_mib {
+        if needed_budget_mib(estimate, run.size, run.tied, run.margin) <= run.budget_mib {
             return Some(seq);
         }
         seq /= 2;
@@ -282,13 +316,44 @@ fn released_plan(run: &PretrainRun<'_>) -> Option<PretrainPlan> {
     released.fits.then_some(released)
 }
 
+/// The model that the same `--params` builds with a head of its own, as its parameter count and
+/// plan, when `run` is tied, `--params` picked its shape and that model fits the same flags.
+// A tied `--params` shape can have one block more than the untied one (1b at vocabulary 8192:
+// 28 against 27), and then it needs more memory.
+fn untied_fit(run: &PretrainRun<'_>) -> Option<(usize, PretrainPlan)> {
+    if !run.tied {
+        return None;
+    }
+    let size = shape_for(run.params?, run.size.vocab, false)
+        .ok()?
+        .size(run.size.context, run.size.vocab);
+    let plan = plan_pretrain(&PretrainRun {
+        size: &size,
+        tied: false,
+        ..*run
+    });
+    plan.fits.then_some((parameter_count(&size, false), plan))
+}
+
 /// The text of the exit-code-2 refusal of `pretrain` and of `plan`.
-// It gives the cause, the flag that is the reason when one is, the largest `--params` that fits,
-// and a shorter `--seq-len` when one fits.
+// It gives the cause, the flag that is the reason when one is, `--no-tie-embeddings` when the
+// same `--params` fits with it, the largest `--params` that fits, and a shorter `--seq-len` when
+// one fits.
 pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> String {
+    let untied = match untied_fit(run) {
+        Some((parameters, plan)) => format!(
+            "; with --no-tie-embeddings the same --params builds a model of {} parameters that \
+             fits this budget ({} MiB needed)",
+            with_commas(parameters),
+            with_commas(plan.needed_budget_mib as usize),
+        ),
+        None => String::new(),
+    };
+    // Beside that model, the largest preset below is the largest tied one.
+    let kind = if untied.is_empty() { "" } else { "tied " };
     let shape = match largest_fitting_preset(run) {
         Some((name, parameters)) => format!(
-            "; the largest shape that fits is --params {name} ({} parameters)",
+            "; the largest {kind}shape that fits is --params {name} ({} parameters)",
             with_commas(parameters)
         ),
         None => String::new(),
@@ -300,7 +365,7 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> Strin
             budget,
         } => format!(
             "a model of {} parameters needs at least {} MiB on the GPU for its weights, \
-             gradients and optimizer state alone, and the memory budget is {budget}{shape}; \
+             gradients and optimizer state alone, and the memory budget is {budget}{untied}{shape}; \
              pass --force to train anyway, or --memory-mib to set the budget",
             with_commas(*parameters),
             with_commas(*floor_mib as usize),
@@ -351,7 +416,7 @@ pub(crate) fn refusal_message(run: &PretrainRun<'_>, cause: &Cause<'_>) -> Strin
             };
             format!(
                 "no configuration fits the {} MiB budget; the smallest (--batch-size {}{checkpointing}) \
-                 needs {} MiB, which fits a budget of {} MiB or more{released}{shape}{seq}; \
+                 needs {} MiB, which fits a budget of {} MiB or more{released}{untied}{shape}{seq}; \
                  pass --force to train anyway",
                 with_commas(run.budget_mib as usize),
                 plan.batch_size,
@@ -404,11 +469,17 @@ pub(crate) struct Request {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Setup<'a> {
     pub(crate) size: &'a LlamaSize,
+    /// Whether the embedding table is also the output head.
+    pub(crate) tied: bool,
+    /// The `--params` that picked `size`, when one did and the tie can still be chosen.
+    pub(crate) params: Option<usize>,
     pub(crate) seq_len: usize,
     pub(crate) precision: Precision,
     pub(crate) optimizer: OptimizerKind,
     pub(crate) budget: &'a Budget,
     pub(crate) margin: f64,
+    /// Most bytes for the logits of lm_head and their gradient.
+    pub(crate) head_bytes: u64,
 }
 
 impl<'a> Setup<'a> {
@@ -419,9 +490,12 @@ impl<'a> Setup<'a> {
         let given = request.batch_given || request.accum_given;
         PretrainRun {
             size: self.size,
+            tied: self.tied,
+            params: self.params,
             seq_len: self.seq_len,
             precision: self.precision,
             optimizer: self.optimizer,
+            head_bytes: self.head_bytes,
             sequences_per_step: request.batch_size.max(1) * request.grad_accum.max(1),
             budget_mib: self.budget.mib,
             margin: self.margin,
@@ -473,12 +547,12 @@ impl<'a> Setup<'a> {
         if self.budget.source == BudgetSource::Assumed {
             return None;
         }
-        let floor = training_floor_bytes(self.size, self.optimizer, self.precision);
+        let floor = training_floor_bytes(self.size, self.tied, self.optimizer, self.precision);
         if floor <= self.budget.mib.saturating_mul(MIB_BYTES) {
             return None;
         }
         let cause = Cause::Floor {
-            parameters: self.size.parameters(),
+            parameters: parameter_count(self.size, self.tied),
             floor_mib: floor.div_ceil(MIB_BYTES),
             budget: format!(
                 "{} MiB ({}: {})",
@@ -493,15 +567,17 @@ impl<'a> Setup<'a> {
     /// The request as it is, with the estimate and the budget it needs.
     fn asked_plan(&self, request: &Request) -> PretrainPlan {
         let batch = request.batch_size.max(1);
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             self.size,
+            self.tied,
             batch,
             self.seq_len,
             self.precision,
             self.optimizer,
             request.checkpoint_blocks,
+            self.head_bytes,
         );
-        let needed = needed_budget_mib(estimate, self.size, self.margin);
+        let needed = needed_budget_mib(estimate, self.size, self.tied, self.margin);
         PretrainPlan {
             batch_size: batch,
             grad_accum: request.grad_accum.max(1),
@@ -519,15 +595,17 @@ impl<'a> Setup<'a> {
 
     /// The budget in MiB that the request as given needs.
     pub(crate) fn needed_for(&self, request: &Request) -> u64 {
-        let estimate = estimate_pretrain(
+        let estimate = estimate_pretrain_within(
             self.size,
+            self.tied,
             request.batch_size.max(1),
             self.seq_len,
             self.precision,
             self.optimizer,
             request.checkpoint_blocks,
+            self.head_bytes,
         );
-        needed_budget_mib(estimate, self.size, self.margin)
+        needed_budget_mib(estimate, self.size, self.tied, self.margin)
     }
 }
 
@@ -601,6 +679,34 @@ pub(crate) fn settings_line(
 #[allow(clippy::panic, clippy::expect_used)]
 mod tests {
     use super::*;
+    use ferrotensor_trainer::HEAD_CHUNK_MIN_BYTES;
+
+    /// The head bound of the measured runs, which formed up to 1 GiB of
+    /// logits and gradient whole.
+    const MEASURED_HEAD_BYTES: u64 = 1 << 30;
+
+    /// [`estimate_pretrain_within`] the bound of the measured runs, which the
+    /// peaks and the design table below were taken at.
+    fn estimate_pretrain(
+        size: &LlamaSize,
+        tied: bool,
+        batch: usize,
+        seq: usize,
+        precision: Precision,
+        optimizer: OptimizerKind,
+        checkpoint: bool,
+    ) -> u64 {
+        estimate_pretrain_within(
+            size,
+            tied,
+            batch,
+            seq,
+            precision,
+            optimizer,
+            checkpoint,
+            MEASURED_HEAD_BYTES,
+        )
+    }
 
     /// A shape of the measured runs: 8,192 tokens, 512 positions, kv heads as
     /// many as query heads (the only model `pretrain` builds).
@@ -640,6 +746,11 @@ mod tests {
         shape_for_params(2_000_000_000, 8192)
             .expect("2b has a shape")
             .size(512, 8192)
+    }
+
+    /// [`shape_for`] for a model with a head of its own.
+    fn shape_for_params(target: usize, vocab: usize) -> Result<crate::pretrain::Shape, String> {
+        shape_for(target, vocab, false)
     }
 
     use OptimizerKind::Adamw;
@@ -699,8 +810,15 @@ mod tests {
     #[test]
     fn every_measured_peak_is_within_ten_percent_over_and_five_under() {
         for m in measured() {
-            let estimate =
-                estimate_pretrain(&m.size, m.batch, 512, m.precision, Adamw, m.checkpoint);
+            let estimate = estimate_pretrain(
+                &m.size,
+                false,
+                m.batch,
+                512,
+                m.precision,
+                Adamw,
+                m.checkpoint,
+            );
             let error = estimate as f64 / m.peak as f64 - 1.0;
             assert!(
                 (-0.05..=0.10).contains(&error),
@@ -715,8 +833,15 @@ mod tests {
     #[test]
     fn the_estimate_equals_the_design_table_to_one_mib() {
         for m in measured() {
-            let estimate =
-                estimate_pretrain(&m.size, m.batch, 512, m.precision, Adamw, m.checkpoint);
+            let estimate = estimate_pretrain(
+                &m.size,
+                false,
+                m.batch,
+                512,
+                m.precision,
+                Adamw,
+                m.checkpoint,
+            );
             assert!(
                 estimate.abs_diff(m.table) <= 1,
                 "{}: estimate {estimate}, table {}",
@@ -726,7 +851,7 @@ mod tests {
         }
         // The five values the design names.
         let value = |size: &LlamaSize, batch, precision, checkpoint| {
-            estimate_pretrain(size, batch, 512, precision, Adamw, checkpoint)
+            estimate_pretrain(size, false, batch, 512, precision, Adamw, checkpoint)
         };
         assert_eq!(value(&a(), 8, F32, false), 4921);
         assert_eq!(value(&c(), 4, F32, false), 10414);
@@ -741,8 +866,8 @@ mod tests {
     /// gives 20,279, and that run ran out of memory (smi 22,577 at step 24).
     #[test]
     fn d_at_batch_two_without_checkpointing_is_over_one_gigabyte_above_batch_one() {
-        let b1 = estimate_pretrain(&d(), 1, 512, F32, Adamw, false);
-        let b2 = estimate_pretrain(&d(), 2, 512, F32, Adamw, false);
+        let b1 = estimate_pretrain(&d(), false, 1, 512, F32, Adamw, false);
+        let b2 = estimate_pretrain(&d(), false, 2, 512, F32, Adamw, false);
         assert_eq!(b2, 20279);
         // L x 512 tokens x (28 x 1728 + 12 x 4608) bytes x 1.05, plus the
         // logits of 512 more rows (8 x 8192 x 512 bytes = 32 MiB).
@@ -757,8 +882,16 @@ mod tests {
     fn muon_takes_four_bytes_less_per_block_projection_value() {
         // 1B shape: floor of 11,506 MiB against 15,196 MiB with AdamW
         // (FIX-C.md); the other terms are the same.
-        let adamw = estimate_pretrain(&one_billion(), 1, 512, F32, Adamw, false);
-        let muon = estimate_pretrain(&one_billion(), 1, 512, F32, OptimizerKind::Muon, false);
+        let adamw = estimate_pretrain(&one_billion(), false, 1, 512, F32, Adamw, false);
+        let muon = estimate_pretrain(
+            &one_billion(),
+            false,
+            1,
+            512,
+            F32,
+            OptimizerKind::Muon,
+            false,
+        );
         assert!(
             (adamw - muon).abs_diff(15_196 - 11_506) <= 1,
             "{adamw} {muon}"
@@ -767,24 +900,39 @@ mod tests {
 
     #[test]
     fn the_logits_stop_growing_at_the_rows_the_head_forms_whole() {
-        // 8 x 8192 x 16,384 rows = 1 GiB: past 32 sequences of 512 tokens
-        // the head works in chunks and the logits no longer grow.
-        let at = |batch| estimate_pretrain(&e(), batch, 512, F32, Adamw, true);
-        let step_32_to_64 = at(64) - at(32);
+        // 8 x 8192 x 2,048 rows = 128 MiB, the default bound: past 4
+        // sequences of 512 tokens the head works in chunks and the logits no
+        // longer grow.
+        let at = |batch| {
+            estimate_pretrain_within(
+                &e(),
+                false,
+                batch,
+                512,
+                F32,
+                Adamw,
+                true,
+                HEAD_CHUNK_MIN_BYTES,
+            )
+        };
+        let step_4_to_8 = at(8) - at(4);
         let kept_per_sequence = 512.0 * (4.0 * 10.0 * 832.0 + 28.0 * 832.0 + 12.0 * 2240.0) * 1.05;
-        let expected = (32.0 * kept_per_sequence / MIB).round() as u64;
+        let expected = (4.0 * kept_per_sequence / MIB).round() as u64;
         assert!(
-            step_32_to_64.abs_diff(expected) <= 1,
-            "{step_32_to_64} {expected}"
+            step_4_to_8.abs_diff(expected) <= 1,
+            "{step_4_to_8} {expected}"
         );
     }
 
     fn run<'a>(size: &'a LlamaSize, precision: Precision, budget_mib: u64) -> PretrainRun<'a> {
         PretrainRun {
             size,
+            tied: false,
+            params: None,
             seq_len: 512,
             precision,
             optimizer: Adamw,
+            head_bytes: MEASURED_HEAD_BYTES,
             sequences_per_step: 8,
             budget_mib,
             margin: MARGIN,
@@ -796,11 +944,14 @@ mod tests {
     fn the_budget_needed_is_the_estimate_plus_fifteen_percent_plus_the_allowance() {
         // D at batch 1: 18,759 x 1.15 + 400 = 21,972.85, and a quarter of the
         // 3,935.5 MiB of gradients: 983.9.
-        assert_eq!(needed_budget_mib(18_759, &d(), MARGIN), 22_957);
-        // 100M: gradients (371 MiB) are under the pool cap, no allowance.
-        assert_eq!(needed_budget_mib(4403, &e(), MARGIN), 5_464);
+        assert_eq!(needed_budget_mib(18_759, &d(), false, MARGIN), 22_957);
+        // 100M: gradients (371 MiB) are under `POOL_CAP_BYTES`, no allowance.
+        assert_eq!(needed_budget_mib(4403, &e(), false, MARGIN), 5_464);
         // The wider margin of an unmeasured backend.
-        assert_eq!(needed_budget_mib(4403, &e(), UNMEASURED_MARGIN), 5_904);
+        assert_eq!(
+            needed_budget_mib(4403, &e(), false, UNMEASURED_MARGIN),
+            5_904
+        );
     }
 
     #[test]
@@ -842,8 +993,11 @@ mod tests {
         r.pinned.batch_size = Some(2);
         let plan = plan_pretrain(&r);
         // Without checkpointing it needs 20,279 x 1.15 + 400 + 984 = 24,705.
-        assert_eq!(estimate_pretrain(&size, 2, 512, F32, Adamw, false), 20_279);
-        assert_eq!(needed_budget_mib(20_279, &size, MARGIN), 24_705);
+        assert_eq!(
+            estimate_pretrain(&size, false, 2, 512, F32, Adamw, false),
+            20_279
+        );
+        assert_eq!(needed_budget_mib(20_279, &size, false, MARGIN), 24_705);
         assert_eq!(
             plan,
             PretrainPlan {
@@ -875,8 +1029,9 @@ mod tests {
         // Without checkpointing it is 19,997 MiB, needing 24,347.
         assert_eq!(
             needed_budget_mib(
-                estimate_pretrain(&size, 1, 512, F16Mixed, Adamw, false),
+                estimate_pretrain(&size, false, 1, 512, F16Mixed, Adamw, false),
                 &size,
+                false,
                 MARGIN
             ),
             24_347
@@ -1106,6 +1261,9 @@ mod tests {
             optimizer: Adamw,
             budget,
             margin: MARGIN,
+            tied: false,
+            params: None,
+            head_bytes: MEASURED_HEAD_BYTES,
         }
     }
 
@@ -1453,7 +1611,7 @@ mod tests {
     #[test]
     fn the_floor_refusal_is_exact_at_the_budget_in_bytes() {
         let size = e();
-        let floor = training_floor_bytes(&size, Adamw, F32);
+        let floor = training_floor_bytes(&size, false, Adamw, F32);
         let mib = floor.div_ceil(MIB_BYTES);
         let fits = budget(mib, BudgetSource::User);
         assert_eq!(setup(&size, 512, &fits).floor_refusal(&DEFAULTS), None);
@@ -1495,6 +1653,135 @@ mod tests {
                 plan.fits
             ),
             (1, 8, true, false)
+        );
+    }
+
+    /// The tied `--params` shape at vocabulary 8192, as the flag builds it.
+    fn tied_preset(target: usize) -> LlamaSize {
+        shape_for(target, 8192, true)
+            .expect("the preset has a shape")
+            .size(512, 8192)
+    }
+
+    // Tied 100m: 11 layers of 832, MLP 2240. One layer is 4 x 832^2 +
+    // 3 x 832 x 2240 + 2 x 832 = 8,361,600, so the model is 11 layers, one
+    // table of 8192 x 832 = 6,815,744 and the norm of 832: 98,794,176.
+    // At batch 8 of 512 tokens (4,096), in bytes:
+    //   weights, gradients, moments   16 x 98,794,176            1,580,706,816
+    //   kept   1.05 x 11 x 4096 x (28 x 832 + 12 x 2240)         2,373,766,349
+    //   logits 8 x 8192 x 4096                                     268,435,456
+    //   scratch 1 per parameter                                     98,794,176
+    // 4,321,702,797 bytes are 4,121.5 MiB; with the 512 MiB pool, 4,633.
+    // The gradients (377 MiB) are under `POOL_CAP_BYTES`, so the budget needed is
+    // 4,633 x 1.15 + 400 = 5,727.95, or x 1.25 + 400 = 6,191.25.
+    #[test]
+    fn a_tied_100m_shape_is_estimated_without_a_head() {
+        let size = tied_preset(100_000_000);
+        assert_eq!((size.layers, size.hidden, size.mlp_hidden), (11, 832, 2240));
+        assert_eq!(parameter_count(&size, true), 98_794_176);
+        assert_eq!(
+            estimate_pretrain(&size, true, 8, 512, F32, Adamw, false),
+            4_633
+        );
+        assert_eq!(needed_budget_mib(4_633, &size, true, MARGIN), 5_728);
+        assert_eq!(
+            needed_budget_mib(4_633, &size, true, UNMEASURED_MARGIN),
+            6_192
+        );
+    }
+
+    // Tied 1b: 28 layers of 1728, MLP 4608, 1,017,544,896 parameters. At
+    // batch 1 (512 tokens): weights 16,280,718,336; kept 1.05 x 28 x 512 x
+    // 103,680 = 1,560,674,304; logits 33,554,432; scratch 1,017,544,896.
+    // 18,892,491,968 bytes are 18,017.3 MiB, with the pool 18,529. A quarter
+    // of the 3,881.6 MiB of gradients is 970.4: 18,529 x 1.15 + 400 + 970.4 =
+    // 22,678.8. At batch 2 the kept and logit bytes double: 20,050 MiB,
+    // needing 24,428, over 23,028.
+    #[test]
+    fn a_tied_1b_shape_on_a_23028_mib_budget_runs_batch_one() {
+        let size = tied_preset(1_000_000_000);
+        let mut r = run(&size, F32, 23_028);
+        r.tied = true;
+        assert_eq!(
+            plan_pretrain(&r),
+            PretrainPlan {
+                batch_size: 1,
+                grad_accum: 8,
+                checkpoint_blocks: false,
+                estimate_mib: 18_529,
+                needed_budget_mib: 22_679,
+                fits: true,
+            }
+        );
+        assert_eq!(
+            estimate_pretrain(&size, true, 2, 512, F32, Adamw, false),
+            20_050
+        );
+        assert_eq!(needed_budget_mib(20_050, &size, true, MARGIN), 24_428);
+    }
+
+    // f16-mixed adds the copies of the projections and of the table,
+    // 2,034,892,800 bytes (1,940.6 MiB). With checkpointing at batch 1 the
+    // kept bytes are 1.05 x 512 x (4 x 28 x 1728 + 103,680) = 159,783,322, so
+    // the f32 estimate is 17,193.3 MiB and the f16 one 19,134. It needs
+    // 19,134 x 1.15 + 400 + 970.4 = 23,374.5 MiB: more than 23,028.
+    #[test]
+    fn a_tied_1b_shape_in_f16_mixed_does_not_fit_23028_mib() {
+        let size = tied_preset(1_000_000_000);
+        let mut r = run(&size, F16Mixed, 23_028);
+        r.tied = true;
+        r.params = Some(1_000_000_000);
+        let plan = plan_pretrain(&r);
+        assert_eq!(
+            (plan.estimate_mib, plan.needed_budget_mib, plan.fits),
+            (19_134, 23_375, false)
+        );
+        // With a head of its own `--params 1b` is 27 layers, 995,865,408
+        // parameters. At batch 1 with checkpointing its estimate is 18,711 and
+        // it needs 18,711 x 1.15 + 400 + 949.7 = 22,867.4 (23,075 at batch 2).
+        assert_eq!(
+            refusal_message(&r, &Cause::Plan(&plan)),
+            "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
+             --checkpoint-blocks) needs 19,134 MiB, which fits a budget of 23,375 MiB or more; \
+             with --no-tie-embeddings the same --params builds a model of 995,865,408 \
+             parameters that fits this budget (22,868 MiB needed); the largest tied shape that \
+             fits is --params 350m (348,621,120 parameters); pass --force to train anyway"
+        );
+        // A shape given by its own sizes has no other shape to offer.
+        r.params = None;
+        let message = refusal_message(&r, &Cause::Plan(&plan));
+        assert!(!message.contains("--no-tie-embeddings"), "{message}");
+    }
+
+    // Tied 2b: 40 layers of 2048, MLP 5440. One layer is 50,204,672, the
+    // model 40 x 50,204,672 + 8192 x 2048 + 2048 = 2,024,966,144. The
+    // smallest configuration (batch 1, checkpointing): weights
+    // 32,399,458,304; kept 1.05 x 512 x (4 x 40 x 2048 + 122,624) =
+    // 242,083,430; logits 33,554,432; scratch 2,024,966,144. That is
+    // 33,092.6 MiB, with the pool 33,605. A quarter of the 7,724.6 MiB of
+    // gradients is 1,931.2: 33,605 x 1.15 + 400 + 1,931.2 = 40,976.9. The
+    // weights alone are 32,399,458,304 bytes, 30,899 MiB rounded up.
+    #[test]
+    fn a_tied_2b_refusal_counts_the_table_once() {
+        let size = tied_preset(2_000_000_000);
+        assert_eq!(parameter_count(&size, true), 2_024_966_144);
+        let mut r = run(&size, F32, 23_028);
+        r.tied = true;
+        let plan = plan_pretrain(&r);
+        assert_eq!(
+            refusal_message(&r, &Cause::Plan(&plan)),
+            "no configuration fits the 23,028 MiB budget; the smallest (--batch-size 1 with \
+             --checkpoint-blocks) needs 33,605 MiB, which fits a budget of 40,977 MiB or more; \
+             the largest shape that fits is --params 1b (1,017,544,896 parameters); pass --force \
+             to train anyway"
+        );
+        let budget = budget(23_028, BudgetSource::User);
+        let mut setup = setup(&size, 512, &budget);
+        setup.tied = true;
+        let floor = setup.floor_refusal(&DEFAULTS).expect("over the floor");
+        assert!(
+            floor.starts_with("a model of 2,024,966,144 parameters needs at least 30,899 MiB"),
+            "{floor}"
         );
     }
 }
