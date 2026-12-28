@@ -110,8 +110,14 @@ pub(crate) struct ReplyThread {
     thread: Option<JoinHandle<Written>>,
 }
 
-/// The text of the whole reply, or what kept a token from being decoded.
-type Written = std::result::Result<String, String>;
+/// Why [`ReplyThread`] stopped before finishing a reply.
+enum ReplyError {
+    Decode(String),
+    Io(std::io::Error),
+}
+
+/// The text of the whole reply, or what stopped it from being decoded or written.
+type Written = std::result::Result<String, ReplyError>;
 
 impl ReplyThread {
     /// # Errors
@@ -126,15 +132,16 @@ impl ReplyThread {
                 reply.push(id);
                 let grown = stream
                     .text(&reply, |ids| Ok(tokenizer.decode(ids)?))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ReplyError::Decode(e.to_string()))?;
                 if let Some(new) = stable_tail(&grown, sent) {
-                    crate::stream_text(new, json);
+                    crate::stream_text(new, json).map_err(ReplyError::Io)?;
                     sent += new.len();
                 }
                 text = grown;
             }
             // A reply can end in the middle of a character.
-            crate::stream_text(text.get(sent..).unwrap_or_default(), json);
+            crate::stream_text(text.get(sent..).unwrap_or_default(), json)
+                .map_err(ReplyError::Io)?;
             Ok(text)
         };
         let thread = std::thread::Builder::new()
@@ -155,12 +162,18 @@ impl ReplyThread {
     /// Waits until the reply is written and returns its text.
     ///
     /// # Errors
-    /// When a token could not be decoded.
+    /// When a token could not be decoded or stdout failed.
     pub(crate) fn finish(mut self) -> Result<String> {
-        self.end()
-            .and_then(std::result::Result::ok)
-            .ok_or_else(|| unmet("the thread that writes the reply panicked"))?
-            .map_err(unmet)
+        Self::finish_outcome(self.end())
+    }
+
+    fn finish_outcome(outcome: Option<std::thread::Result<Written>>) -> Result<String> {
+        match outcome {
+            Some(Ok(Ok(text))) => Ok(text),
+            Some(Ok(Err(ReplyError::Decode(msg)))) => Err(unmet(msg)),
+            Some(Ok(Err(ReplyError::Io(err)))) => Err(err.into()),
+            Some(Err(_)) | None => Err(unmet("the thread that writes the reply panicked")),
+        }
     }
 
     /// Waits for the thread, once.
@@ -381,5 +394,25 @@ mod tests {
         );
         stopped.finish(&mut |d| stop_out.push_str(d));
         assert_eq!(stop_out, "a😊END");
+    }
+
+    #[test]
+    fn finish_outcome_maps_decode_to_unmet_and_io_to_runtime_error() {
+        let decode_err =
+            ReplyThread::finish_outcome(Some(Ok(Err(ReplyError::Decode("bad id".to_owned())))))
+                .unwrap_err();
+        assert_eq!(
+            crate::Exit::for_error(decode_err.as_ref()),
+            crate::Exit::Unmet
+        );
+
+        let io_err = ReplyThread::finish_outcome(Some(Ok(Err(ReplyError::Io(
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"),
+        )))))
+        .unwrap_err();
+        assert_eq!(
+            crate::Exit::for_error(io_err.as_ref()),
+            crate::Exit::RuntimeError
+        );
     }
 }

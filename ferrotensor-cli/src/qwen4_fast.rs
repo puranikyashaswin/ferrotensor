@@ -251,12 +251,16 @@ impl FastReply<'_> {
             logits,
             &mut drafts,
             |ids| {
-                // When the thread has ended, its `finish` returns the error.
+                // Stop decoding as soon as the thread ends; its `finish` returns the error.
+                let mut open = true;
                 for &id in ids.iter().skip(sent) {
-                    text.push(id);
+                    if !text.push(id) {
+                        open = false;
+                        break;
+                    }
                 }
                 sent = ids.len();
-                Ok(())
+                Ok(open)
             },
             |model, kept| {
                 counters.extend(model.resident_token());
