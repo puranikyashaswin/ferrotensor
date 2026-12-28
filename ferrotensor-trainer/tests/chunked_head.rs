@@ -16,9 +16,9 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::UnifiedTensor;
 use ferrotensor_graph::{Linear, LoRAAdapter};
 use ferrotensor_trainer::{
-    chunked_head_cross_entropy, chunked_head_loss, head_chunk_rows, masked_cross_entropy_batch,
-    masked_cross_entropy_from_logits, max_whole_head_rows, HEAD_CHUNK_MIN_BYTES, HEAD_CHUNK_ROWS,
-    HEAD_LOGIT_BYTES_PER_VALUE,
+    chunked_head_cross_entropy, chunked_head_loss, head_chunk_rows, head_chunk_rows_within,
+    masked_cross_entropy_batch, masked_cross_entropy_from_logits, max_whole_head_rows,
+    max_whole_head_rows_within, HEAD_CHUNK_MIN_BYTES, HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
 };
 
 const WIDTH: usize = 16;
@@ -41,7 +41,7 @@ fn leaf(gpu: &Gpu, data: &[f32], shape: &[usize], trainable: bool) -> Tensor {
 /// What the head has: a trainable weight, a bias and a LoRA adapter whose
 /// two matrices are both non-zero, a trainable weight and bias, or a frozen
 /// weight alone (the usual `lm_head` of a LoRA run).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Head {
     Everything,
     FrozenWeight,
@@ -51,6 +51,15 @@ enum Head {
     /// The head of a tied model that trains: the `[CLASSES, WIDTH]` table
     /// itself, read transposed.
     Shared,
+    /// A frozen weight stored as f16 with a trainable LoRA adapter.
+    HalfWeight,
+    /// The head of a tied model whose table is frozen and stored as f16.
+    TiedHalf,
+    /// The head under `--precision f16-mixed`: a trainable f32 weight that
+    /// the forward reads through its f16 copy.
+    Mixed,
+    /// A tied head that trains under `--precision f16-mixed`.
+    SharedMixed,
 }
 
 /// The head and the hidden states it projects: `[SEQUENCES, SEQ_LEN, WIDTH]`.
@@ -68,8 +77,47 @@ impl Case {
             &[SEQUENCES, SEQ_LEN, WIDTH],
             true,
         );
+        let adapter = || LoRAAdapter {
+            a: leaf(
+                gpu,
+                &pseudo_random(WIDTH * RANK, 4, 0.5),
+                &[WIDTH, RANK],
+                true,
+            ),
+            b: leaf(
+                gpu,
+                &pseudo_random(RANK * CLASSES, 5, 0.5),
+                &[RANK, CLASSES],
+                true,
+            ),
+            alpha: ALPHA,
+            rank: RANK,
+        };
+        let half = |shape: &[usize]| {
+            let data = UnifiedTensor::from_f32_as_f16(&gpu.ctx, &weight, shape);
+            Tensor::frozen(gpu.ctx.clone(), data)
+        };
         let head = match kind {
             Head::FrozenWeight => Linear::new(leaf(gpu, &weight, &[WIDTH, CLASSES], false)),
+            Head::HalfWeight => {
+                let mut head = Linear::new(half(&[WIDTH, CLASSES]));
+                head.lora = Some(adapter());
+                head
+            }
+            Head::TiedHalf => Linear::tied(&half(&[CLASSES, WIDTH])).expect("a frozen f16 table"),
+            Head::Mixed => {
+                let shape = [WIDTH, CLASSES];
+                let mut head = Linear::new(leaf(gpu, &weight, &shape, true));
+                head.half = Some(UnifiedTensor::from_f32_as_f16(&gpu.ctx, &weight, &shape));
+                head
+            }
+            Head::SharedMixed => {
+                let shape = [CLASSES, WIDTH];
+                let table = leaf(gpu, &weight, &shape, true);
+                let mut head = Linear::shared(&table).expect("a 2-D f32 table");
+                head.half = Some(UnifiedTensor::from_f32_as_f16(&gpu.ctx, &weight, &shape));
+                head
+            }
             Head::WeightAndBias => {
                 let mut head = Linear::new(leaf(gpu, &weight, &[WIDTH, CLASSES], true));
                 head.bias = Some(leaf(gpu, &pseudo_random(CLASSES, 3, 0.2), &[CLASSES], true));
@@ -80,22 +128,7 @@ impl Case {
             Head::Everything => {
                 let mut head = Linear::new(leaf(gpu, &weight, &[WIDTH, CLASSES], true));
                 head.bias = Some(leaf(gpu, &pseudo_random(CLASSES, 3, 0.2), &[CLASSES], true));
-                head.lora = Some(LoRAAdapter {
-                    a: leaf(
-                        gpu,
-                        &pseudo_random(WIDTH * RANK, 4, 0.5),
-                        &[WIDTH, RANK],
-                        true,
-                    ),
-                    b: leaf(
-                        gpu,
-                        &pseudo_random(RANK * CLASSES, 5, 0.5),
-                        &[RANK, CLASSES],
-                        true,
-                    ),
-                    alpha: ALPHA,
-                    rank: RANK,
-                });
+                head.lora = Some(adapter());
                 head
             }
         };
@@ -256,6 +289,112 @@ fn every_chunk_size_gives_the_same_loss_and_gradients() {
     for rows in [1, 5, 13, 26, 38, 39, 100] {
         let chunked = run(&gpu, Head::Everything, &mask, Some(rows));
         assert_same(&chunked, &whole, &format!("chunks of {rows}"));
+    }
+}
+
+/// [`assert_same`] at 1e-6 of each value: every loss relative to itself and
+/// every gradient relative to its largest entry.
+fn assert_within_1e_6(got: &Outcome, want: &Outcome, what: &str) {
+    const RELATIVE: f32 = 1e-6;
+    let close = |got: f32, want: f32| (got - want).abs() <= RELATIVE * want.abs();
+    assert!(
+        close(got.total, want.total),
+        "{what}: total loss {} vs {}",
+        got.total,
+        want.total
+    );
+    assert_eq!(got.per_sequence.len(), want.per_sequence.len(), "{what}");
+    for (s, (g, w)) in got.per_sequence.iter().zip(&want.per_sequence).enumerate() {
+        assert_eq!(g.1, w.1, "{what}: tokens of sequence {s}");
+        assert!(
+            close(g.0, w.0),
+            "{what}: loss of sequence {s}: {} vs {}",
+            g.0,
+            w.0
+        );
+    }
+    assert_eq!(got.grads.len(), want.grads.len(), "{what}: tensors");
+    for ((name, g), (_, w)) in got.grads.iter().zip(&want.grads) {
+        assert_eq!(g.len(), w.len(), "{what}: {name} gradient size");
+        if w.is_empty() {
+            continue;
+        }
+        let largest = w.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let worst = g
+            .iter()
+            .zip(w)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(largest > 0.0, "{what}: {name} gradient is all zero");
+        assert!(
+            worst <= RELATIVE * largest,
+            "{what}: {name} gradient differs by {worst}, its largest entry is {largest}"
+        );
+    }
+}
+
+/// Chunks of 1 row, of 7 and of all 39, with no row supervised, some of them
+/// and every one, for heads that train and frozen ones, f32 and f16, tied and
+/// not.
+///
+/// The cooperative-matrix kernels round their inputs to f16. A product takes
+/// them from 2 rows up and a weight gradient from 16, so chunks of 1 and 7
+/// take f32 kernels in places where the whole head takes cooperative ones:
+/// those sizes are compared with the cooperative kernels off. Chunks of 20
+/// and 19 rows take the same kernels as the whole head and are compared on
+/// the device's own.
+#[test]
+#[ignore = "needs a GPU"]
+fn chunks_of_1_7_and_all_rows_equal_the_whole_head_to_1e_6() {
+    let gpu = gpu();
+    let device_coop = gpu.engine.coop_matmul_active();
+    let kinds = [
+        Head::Everything,
+        Head::FrozenWeight,
+        Head::WeightAndBias,
+        Head::Shared,
+        Head::HalfWeight,
+        Head::TiedHalf,
+        Head::Mixed,
+        Head::SharedMixed,
+    ];
+    for kind in kinds {
+        for mask in [mixed_mask(), one_empty_sequence_mask(), vec![1; ROWS]] {
+            let supervised = mask.iter().filter(|&&m| m != 0).count();
+            for (coop, sizes) in [(false, &[1, 7, ROWS][..]), (device_coop, &[20][..])] {
+                gpu.engine.set_coop_routed(coop);
+                let whole = run(&gpu, kind, &mask, None);
+                for &rows in sizes {
+                    let chunked = run(&gpu, kind, &mask, Some(rows));
+                    let what = format!("{kind:?}, {supervised} rows supervised, chunks of {rows}");
+                    assert_within_1e_6(&chunked, &whole, &what);
+                }
+            }
+        }
+        // No row supervised: neither path has a loss, and nothing gets a
+        // gradient.
+        let case = Case::new(&gpu, kind);
+        let none = [0u8; ROWS];
+        let logits = case.head.forward(&gpu.engine, &case.hidden);
+        assert!(
+            masked_cross_entropy_batch(&logits, &targets(), &none, SEQUENCES, &gpu.engine)
+                .is_none()
+        );
+        for rows in [1, 7, ROWS] {
+            let loss = chunked_head_cross_entropy(
+                &case.head,
+                &case.hidden,
+                &targets(),
+                &none,
+                SEQUENCES,
+                rows,
+                &gpu.engine,
+            )
+            .expect("valid arguments");
+            assert!(loss.is_none(), "{kind:?}, chunks of {rows}");
+        }
+        for (name, t) in case.tensors() {
+            assert!(t.grad.borrow().is_none(), "{kind:?}: {name} has a gradient");
+        }
     }
 }
 
@@ -541,44 +680,73 @@ fn a_chunked_head_holds_one_chunk_of_logits() {
 
 /// No GPU: the condition that turns chunking on.
 #[test]
-fn chunking_starts_above_one_gib_of_logits_and_gradient() {
-    assert_eq!(HEAD_CHUNK_MIN_BYTES, 1 << 30);
+fn a_head_chunks_past_128_mib_and_never_in_fewer_than_256_rows_by_default() {
+    assert_eq!(HEAD_CHUNK_MIN_BYTES, 128 << 20);
     assert_eq!(HEAD_LOGIT_BYTES_PER_VALUE, 8);
-    // SmolLM2 at the speed gate: 8 x 256 rows over 49,152 classes is
-    // 0.75 GiB, and 1 x 256 rows is 96 MiB.
-    assert_eq!(head_chunk_rows(8 * 256, 49_152), None);
+    // Exactly 128 MiB (2,048 x 8,192 x 8) stays whole, one more row does not.
+    assert_eq!(head_chunk_rows(2048, 8192), None);
+    assert_eq!(head_chunk_rows(2049, 8192), Some(HEAD_CHUNK_ROWS));
+    // SmolLM2 (49,152 classes): 256 rows fit, 8 x 256 rows go 320 at a time
+    // (341 fit, and a matmul computes its output 64 rows at a time).
     assert_eq!(head_chunk_rows(256, 49_152), None);
-    // Exactly 1 GiB (2,048 x 65,536 x 8) does not chunk, one more class does.
-    assert_eq!(head_chunk_rows(2048, 65_536), None);
-    assert_eq!(head_chunk_rows(2048, 65_537), Some(HEAD_CHUNK_ROWS));
-    // Qwen (151,936 classes), Llama 3 (128,256) and Gemma (262,208).
-    assert_eq!(head_chunk_rows(2048, 151_936), Some(512));
-    assert_eq!(head_chunk_rows(2048, 128_256), Some(512));
-    assert_eq!(head_chunk_rows(1024, 262_208), Some(512));
-    // 512 rows are one chunk already, however large the vocabulary.
-    assert_eq!(head_chunk_rows(512, 1_000_000), None);
-    assert_eq!(head_chunk_rows(513, 1_000_000), Some(512));
-    // A product that overflows u64 still chunks.
-    assert_eq!(head_chunk_rows(usize::MAX, usize::MAX), Some(512));
+    assert_eq!(head_chunk_rows(8 * 256, 49_152), Some(320));
+    // Qwen (151,936), Llama 3 (128,256), Gemma (262,208) and a larger one:
+    // 128 MiB hold fewer than 256 rows there, and the default holds 256.
+    for vocab in [128_256, 151_936, 262_208, 1_000_000] {
+        assert_eq!(head_chunk_rows(256, vocab), None, "{vocab} classes");
+        assert_eq!(head_chunk_rows(257, vocab), Some(256), "{vocab} classes");
+    }
+    // A bound the caller sets holds what fits it, under 256 rows too.
+    assert_eq!(head_chunk_rows_within(2048, 151_936, 128 << 20), Some(110));
+    assert_eq!(head_chunk_rows_within(513, 1_000_000, 128 << 20), Some(16));
+    // A row that passes the bound alone goes on its own, and a product that
+    // overflows u64 still chunks.
+    assert_eq!(head_chunk_rows(1, usize::MAX), None);
+    assert_eq!(head_chunk_rows(2, usize::MAX), Some(1));
+    assert_eq!(head_chunk_rows(usize::MAX, usize::MAX), Some(1));
+    // A larger bound keeps more rows whole; a chunk has 512 rows at most.
+    assert_eq!(head_chunk_rows_within(2048, 49_152, 1 << 30), None);
+    assert_eq!(
+        head_chunk_rows_within(2048, 151_936, 1 << 30),
+        Some(HEAD_CHUNK_ROWS)
+    );
 }
 
 /// No GPU: the most rows the head can hold whole is the largest row count
 /// `head_chunk_rows` leaves alone, so a planner can count on it.
 #[test]
 fn the_most_whole_rows_are_the_last_ones_that_do_not_chunk() {
-    for vocab in [1, 49_152, 65_536, 128_256, 151_936, 262_208, 1_000_000] {
+    for (vocab, chunk) in [
+        (1, HEAD_CHUNK_ROWS),
+        (49_152, 320),
+        (65_536, 256),
+        (130_000, 256),
+        (151_936, 256),
+        (262_208, 256),
+    ] {
         let most = max_whole_head_rows(vocab);
         assert_eq!(head_chunk_rows(most, vocab), None, "{vocab} classes");
-        // One more row chunks, unless the chunk is no smaller than the rows.
         assert_eq!(
-            head_chunk_rows(most + 1, vocab).is_none(),
-            most < HEAD_CHUNK_ROWS,
+            head_chunk_rows(most + 1, vocab),
+            Some(chunk),
             "{vocab} classes"
         );
     }
-    assert_eq!(max_whole_head_rows(151_936), 883);
-    assert_eq!(max_whole_head_rows(262_208), HEAD_CHUNK_ROWS);
-    assert_eq!(max_whole_head_rows(usize::MAX), HEAD_CHUNK_ROWS);
+    assert_eq!(max_whole_head_rows(49_152), 341);
+    assert_eq!(max_whole_head_rows(151_936), 256);
+    assert_eq!(max_whole_head_rows(usize::MAX), 1);
+    // Under a bound of the caller's own the rows are those that fit, rounded
+    // down to a multiple of 64 from two tiles (128 rows) up.
+    for (vocab, chunk) in [(130_000, 128), (132_000, 127), (262_208, 63)] {
+        let most = max_whole_head_rows_within(vocab, 128 << 20);
+        assert_eq!(head_chunk_rows_within(most, vocab, 128 << 20), None);
+        assert_eq!(
+            head_chunk_rows_within(most + 1, vocab, 128 << 20),
+            Some(chunk),
+            "{vocab} classes"
+        );
+    }
+    assert_eq!(max_whole_head_rows_within(151_936, 1 << 30), 883);
 }
 
 /// Arguments the chunked head cannot run are errors; only "nothing

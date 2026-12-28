@@ -1,7 +1,8 @@
-//! The persistent loop (`engine.sram_loop_forward` and `_backward`): the
-//! forward against the same steps as ordinary ops and against an f64 host
-//! reference, finite-difference gradient checks of the backward, the widest
-//! rows a workgroup holds, and the calls the kernels refuse.
+//! The persistent loop (`engine.sram_loop_forward` and `_backward`, and the
+//! `_train` pair that saves its steps): the forward against the same steps as
+//! ordinary ops and against an f64 host reference, finite-difference gradient
+//! checks of both backwards, the widest rows a workgroup holds, what a
+//! training step allocates, and the calls the kernels refuse.
 //!
 //! These need a GPU, so they are `#[ignore]`d by default. Run them with:
 //!
@@ -12,8 +13,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use ferrotensor_backend::{
-    ComputeEngine, DType, LoopAct, LoopGrads, LoopSpec, LoopWeights, SramLoopError, UnifiedTensor,
-    WgpuContext,
+    ComputeEngine, DType, LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError,
+    UnifiedTensor, WgpuContext,
 };
 
 #[path = "common/gpu_lock.rs"]
@@ -369,6 +370,27 @@ fn gpu_backward(
     read_gradients(ctx, t, grads)
 }
 
+/// The pair the tape runs: a forward that saves its steps and the backward of
+/// what it saved. Returns the last state and the gradients, in the order of
+/// `Case::values`.
+fn gpu_train(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    t: &[UnifiedTensor],
+    cotangent: &UnifiedTensor,
+    spec: LoopSpec,
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let out = UnifiedTensor::empty(ctx, &t[H].shape);
+    let saved = engine
+        .sram_loop_forward_train(ctx, &t[H], &weights(t), spec, &out)
+        .unwrap();
+    assert_eq!(saved.reads_saved_steps(), spec.steps <= 8, "{spec:?}");
+    let grads = engine
+        .sram_loop_backward_train(ctx, &t[H], cotangent, &weights(t), &saved)
+        .unwrap();
+    (host(ctx, &out), read_gradients(ctx, t, grads))
+}
+
 fn read_gradients(ctx: &WgpuContext, t: &[UnifiedTensor], grads: LoopGrads) -> Vec<Vec<f32>> {
     let mut out = vec![grads.hidden, grads.norm, grads.linear, grads.bias];
     if let Some((gate, gate_bias)) = grads.gate {
@@ -457,8 +479,8 @@ fn assert_within(what: &str, got: &[f32], want: &[f64], tol: f64) -> f64 {
     error
 }
 
-/// Forward and gradients of one case against the f64 reference; returns the
-/// largest error of each.
+/// Forward and gradients of one case, from both backwards, against the f64
+/// reference; returns the largest error of each.
 #[track_caller]
 fn check_against_reference(
     ctx: &WgpuContext,
@@ -480,12 +502,24 @@ fn check_against_reference(
 
     let cotangent = UnifiedTensor::new(ctx, &case.cotangent, &[case.rows, case.hidden]);
     let got = gpu_backward(ctx, engine, &t, &cotangent, spec);
+    let (trained_out, trained) = gpu_train(ctx, engine, &t, &cotangent, spec);
+    let want_out = reference_forward(&p, case.hidden, spec);
+    let forward = forward.max(assert_within(
+        &format!("{what}: the saving forward"),
+        &trained_out,
+        &want_out,
+        FORWARD_TOL,
+    ));
     let want = reference_backward(&p, &case.cotangent_f64(), case.hidden, spec);
     assert_eq!(got.len(), want.len(), "{what}");
+    assert_eq!(trained.len(), want.len(), "{what}");
     let mut backward = 0.0f64;
-    for ((got, want), name) in got.iter().zip(&want).zip(NAMES) {
+    for (((got, trained), want), name) in got.iter().zip(&trained).zip(&want).zip(NAMES) {
         let error = assert_within(&format!("{what}: grad of {name}"), got, want, GRAD_TOL);
-        backward = backward.max(error);
+        let what = format!("{what}: grad of {name}, training pair");
+        backward = backward
+            .max(error)
+            .max(assert_within(&what, trained, want, GRAD_TOL));
     }
     (forward, backward)
 }
@@ -544,7 +578,7 @@ fn gradients_match_finite_differences() {
     let _guard = gpu_lock::lock();
     let (ctx, engine) = setup();
     for steps in [1, 4, 8] {
-        let (mut gpu, mut oracle) = (0.0f64, 0.0f64);
+        let (mut gpu, mut saved, mut oracle) = (0.0f64, 0.0f64, 0.0f64);
         for (gated, residual) in [(false, false), (false, true), (true, false), (true, true)] {
             let case = Case::new(2, 8, gated, 23);
             let t = case.upload(&ctx);
@@ -553,13 +587,17 @@ fn gradients_match_finite_differences() {
             for act in ACTS {
                 let spec = spec(steps, act, residual);
                 let got = gpu_backward(&ctx, &engine, &t, &cotangent, spec);
+                let (_, trained) = gpu_train(&ctx, &engine, &t, &cotangent, spec);
                 let mut p = case.reference();
                 let analytic = reference_backward(&p, &c, case.hidden, spec);
                 assert_eq!(got.len(), p.len());
-                for (at, got) in got.iter().enumerate() {
+                assert_eq!(trained.len(), p.len());
+                for (at, (got, trained)) in got.iter().zip(&trained).enumerate() {
                     let fd = finite_difference(&mut p, at, &c, case.hidden, spec);
                     let what = format!("gated {gated} {spec:?}: grad of {}", NAMES[at]);
                     gpu = gpu.max(assert_within(&what, got, &fd, GRAD_TOL));
+                    let from = format!("{what}, from saved steps");
+                    saved = saved.max(assert_within(&from, trained, &fd, GRAD_TOL));
                     // The reference backward the larger tests compare with.
                     for (a, f) in analytic[at].iter().zip(&fd) {
                         let error = (a - f).abs() / f.abs().max(1.0);
@@ -570,8 +608,8 @@ fn gradients_match_finite_differences() {
             }
         }
         eprintln!(
-            "K={steps}: worst kernel vs finite difference {gpu:e}, \
-             f64 backward vs finite difference {oracle:e}"
+            "K={steps}: worst vs finite difference: replaying kernel {gpu:e}, \
+             saved-step kernel {saved:e}, f64 backward {oracle:e}"
         );
     }
 }
@@ -723,8 +761,8 @@ fn the_forward_is_one_dispatch_and_a_long_backward_splits() {
     let (whole, dispatches) = part(0, rows);
     let (first, _) = part(0, half);
     let (second, _) = part(half, rows);
-    // Five sums of the slices, after at least two dispatches of the loop.
-    assert!(dispatches >= 7, "{dispatches} dispatches");
+    // One dispatch of sums, after at least two of the loop.
+    assert!(dispatches >= 3, "{dispatches} dispatches");
 
     let dh: Vec<f64> = first[H]
         .iter()
@@ -757,11 +795,12 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
     let (ctx, engine) = setup();
     // 20 rows of 1024 are 20 chunks for 7 slices, so the windows of the split
     // backward start at many places of the slices; a row is 2 products of the
-    // matrix going forward and 7 going back, three rows a dispatch. 100 rows of
-    // 16 are 7 chunks, the last of 4 rows, one a dispatch.
-    for (rows, hidden, gated, steps, forward, backward) in [
-        (20, 1024, false, 2, 6 << 20, 21 << 20),
-        (100, 16, true, 3, 1, 1),
+    // matrix going forward and 7 going back, three rows a dispatch, and 4 from
+    // saved steps, five rows a dispatch. 100 rows of 16 are 7 chunks, the last
+    // of 4 rows, one a dispatch.
+    for (rows, hidden, gated, steps, forward, backward, saved_loops) in [
+        (20, 1024, false, 2, 6 << 20, 21 << 20, 4),
+        (100, 16, true, 3, 1, 1, 7),
     ] {
         let case = Case::new(rows, hidden, gated, 67);
         let spec = spec(steps, LoopAct::Silu, true);
@@ -771,9 +810,6 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
             .sram_loop_check(&ctx, &t[H], &weights(&t), spec, true)
             .unwrap();
         let what = format!("{rows} rows of {hidden}");
-        // The sums of the slices, one for each gradient of a weight.
-        let sums = if gated { 5 } else { 3 };
-
         let out = UnifiedTensor::empty(&ctx, &t[H].shape);
         let (_, dispatches, _) = counted(&ctx, || {
             engine.sram_loop_forward(&ctx, &t[H], &weights(&t), spec, &out)
@@ -792,17 +828,100 @@ fn a_bound_on_the_work_of_a_dispatch_splits_it_without_changing_a_bit() {
         let (grads, dispatches, _) = counted(&ctx, || {
             engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
         });
-        assert_eq!(dispatches, 1 + sums, "{what}: whole backward");
+        // One dispatch of the loop and one that adds up its slices.
+        assert_eq!(dispatches, 2, "{what}: whole backward");
         let whole = read_gradients(&ctx, &t, grads.unwrap());
         let (grads, dispatches, submits) = counted(&ctx, || {
             engine.sram_loop_backward_split(&ctx, &t[H], &cotangent, &weights(&t), spec, backward)
         });
-        assert_eq!(dispatches, 7 + sums, "{what}: split backward");
+        assert_eq!(dispatches, 7 + 1, "{what}: split backward");
         assert!(submits >= 7, "{what}: {submits} submissions going back");
         let split = read_gradients(&ctx, &t, grads.unwrap());
         for ((split, whole), name) in split.iter().zip(&whole).zip(NAMES) {
             assert_eq!(split, whole, "{what}: grad of {name}");
         }
+
+        // The pair the tape runs splits the same way.
+        let train = |bound: u64| {
+            let out = UnifiedTensor::empty(&ctx, &t[H].shape);
+            let (saved, ahead, _) = counted(&ctx, || {
+                engine.sram_loop_forward_train_split(&ctx, &t[H], &weights(&t), spec, &out, bound)
+            });
+            (saved.unwrap(), host(&ctx, &out), ahead)
+        };
+        let back = |saved: &LoopSaved, bound: u64| {
+            let (grads, made, _) = counted(&ctx, || {
+                engine.sram_loop_backward_train_split(
+                    &ctx,
+                    &t[H],
+                    &cotangent,
+                    &weights(&t),
+                    saved,
+                    bound,
+                )
+            });
+            (read_gradients(&ctx, &t, grads.unwrap()), made)
+        };
+        let unbounded = u64::MAX;
+        let (saved, out_whole, dispatches) = train(unbounded);
+        assert!(saved.reads_saved_steps(), "{what}");
+        assert_eq!(dispatches, 1, "{what}: whole training forward");
+        let (whole, dispatches) = back(&saved, unbounded);
+        assert_eq!(dispatches, 2, "{what}: whole training backward");
+        let (saved, out_split, dispatches) = train(forward);
+        assert_eq!(dispatches, 7, "{what}: split training forward");
+        assert_eq!(out_split, out_whole, "{what}: training forward");
+        let (split, dispatches) = back(&saved, backward);
+        assert_eq!(
+            dispatches,
+            saved_loops + 1,
+            "{what}: split training backward"
+        );
+        for ((split, whole), name) in split.iter().zip(&whole).zip(NAMES) {
+            assert_eq!(split, whole, "{what}: grad of {name}, training pair");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_training_step_allocates_the_same_however_many_steps_run() {
+    let _guard = gpu_lock::lock();
+    let (ctx, engine) = setup();
+    let (rows, hidden) = (64, 64);
+    let case = Case::new(rows, hidden, true, 79);
+    let t = case.upload(&ctx);
+    let cotangent = UnifiedTensor::new(&ctx, &case.cotangent, &[rows, hidden]);
+    // h, a and g of eight steps: 384 KiB.
+    let saved_bytes = 8 * 3 * 4 * (rows * hidden) as u64;
+    let mut first: Option<(Vec<u64>, u64)> = None;
+    for steps in [1, 4, 8, 16, 64] {
+        let spec = spec(steps, LoopAct::Silu, true);
+        let out = UnifiedTensor::empty(&ctx, &t[H].shape);
+        ctx.memory().record_lifetimes();
+        let saved = engine
+            .sram_loop_forward_train(&ctx, &t[H], &weights(&t), spec, &out)
+            .unwrap();
+        let grads = engine
+            .sram_loop_backward_train(&ctx, &t[H], &cotangent, &weights(&t), &saved)
+            .unwrap();
+        let log = ctx.memory().take_lifetimes().expect("a recording");
+        assert_eq!(saved.reads_saved_steps(), steps <= 8, "K={steps}");
+        let mut sizes: Vec<u64> = log.buffers.iter().map(|b| b.requested_bytes).collect();
+        sizes.sort_unstable();
+        eprintln!(
+            "K={steps}: {sizes:?} bytes asked, {} at once",
+            log.peak_requested_bytes
+        );
+        assert!(sizes.contains(&saved_bytes), "K={steps}: {sizes:?}");
+        match &first {
+            Some((want, peak)) => {
+                assert_eq!(&sizes, want, "K={steps}");
+                assert_eq!(log.peak_requested_bytes, *peak, "K={steps}");
+            }
+            None => first = Some((sizes, log.peak_requested_bytes)),
+        }
+        drop((saved, grads));
     }
 }
 
@@ -826,7 +945,7 @@ fn a_call_above_the_bound_of_a_dispatch_takes_two() {
                 engine.sram_loop_backward(&ctx, &t[H], &cotangent, &weights(&t), spec)
             });
             grads.unwrap();
-            assert_eq!(dispatches, 2 + 3, "{rows} rows back");
+            assert_eq!(dispatches, 2 + 1, "{rows} rows back");
         } else {
             let out = UnifiedTensor::empty(&ctx, &t[H].shape);
             let (ran, dispatches, _) = counted(&ctx, || {

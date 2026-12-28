@@ -3101,6 +3101,71 @@ fn conv1d_backward_matches_cpu() {
     }
 }
 
+/// An input with fewer rows than the weight has: the kernels work on the
+/// rows the input holds and touch nothing past them. A backend that clamps
+/// an index past the end of a buffer would otherwise write into the last
+/// element of the input's own data.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn conv1d_stays_inside_an_input_with_fewer_rows_than_the_weight() {
+    let (_lock, g) = gpu();
+    let (dim, seq) = (32usize, 32usize);
+    for rows in [1usize, 5, 9, 11, 16, 31] {
+        let x = rand_vec(rows * seq, 910 + rows as u64);
+        let w = rand_vec(dim * 3, 920 + rows as u64);
+        let bias = rand_vec(dim, 930 + rows as u64);
+        let go = rand_vec(rows * seq, 940 + rows as u64);
+        let (xt, wt) = (upload(&x, &[rows, seq]), upload(&w, &[dim, 3]));
+
+        let out = zeros(&[rows, seq]);
+        g.engine
+            .conv1d(&g.ctx, &xt, &wt, &upload(&bias, &[dim]), &out);
+        let gx = zeros(&[rows, seq]);
+        let gw = zeros(&[dim, 3]);
+        let gb = zeros(&[dim]);
+        g.engine
+            .conv1d_backward(&g.ctx, &xt, &wt, &upload(&go, &[rows, seq]), &gx, &gw, &gb);
+
+        // Rows past the input keep the zeros of their gradients.
+        let mut want = vec![0.0f32; rows * seq];
+        let mut want_gx = vec![0.0f32; rows * seq];
+        let mut want_gw = vec![0.0f32; dim * 3];
+        let mut want_gb = vec![0.0f32; dim];
+        for d in 0..rows {
+            let mut b_acc = 0.0f64;
+            let mut w_acc = [0.0f64; 3];
+            for s in 0..seq {
+                let gv = go[d * seq + s] as f64;
+                b_acc += gv;
+                let mut acc = bias[d];
+                let mut x_acc = 0.0f64;
+                for kk in 0..3 {
+                    let i = s as isize + kk as isize - 1;
+                    if i >= 0 && (i as usize) < seq {
+                        acc += w[d * 3 + kk] * x[d * seq + i as usize];
+                        w_acc[kk] += gv * x[d * seq + i as usize] as f64;
+                    }
+                    let j = s as isize + 1 - kk as isize;
+                    if j >= 0 && (j as usize) < seq {
+                        x_acc += go[d * seq + j as usize] as f64 * w[d * 3 + kk] as f64;
+                    }
+                }
+                want[d * seq + s] = acc;
+                want_gx[d * seq + s] = x_acc as f32;
+            }
+            for kk in 0..3 {
+                want_gw[d * 3 + kk] = w_acc[kk] as f32;
+            }
+            want_gb[d] = b_acc as f32;
+        }
+        let name = |part: &str| format!("conv1d {part}, {rows} rows");
+        assert_close(&name("out"), &read(&out), &want, 1e-5, 1e-5);
+        assert_close(&name("gx"), &read(&gx), &want_gx, 1e-4, 1e-4);
+        assert_close(&name("gw"), &read(&gw), &want_gw, 1e-4, 1e-4);
+        assert_close(&name("gb"), &read(&gb), &want_gb, 1e-4, 1e-4);
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn optimizers_match_cpu() {

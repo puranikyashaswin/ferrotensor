@@ -1,6 +1,8 @@
 //! `ferrotensor plan` for fine-tuning prints what the build before
 //! `--task pretrain` printed, apart from the lines that name the GPU, which
-//! differ from machine to machine.
+//! differ from machine to machine, and what the head memory bound changed
+//! since: the logits term of the estimates, the choices that follow from it
+//! and the note that describes it.
 
 #![allow(clippy::expect_used, clippy::panic)]
 

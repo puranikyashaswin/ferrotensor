@@ -1,5 +1,6 @@
 //! Losses, optimisers and gradient utilities.
 
+use super::adamw_fused::claim_update;
 use super::{grid, groups64, uniform, ComputeEngine};
 use crate::{UnifiedTensor, WgpuContext};
 
@@ -113,7 +114,7 @@ fn kernel_word(what: &str, x: usize) -> Result<u32, String> {
 }
 
 /// The WGSL uniform of the AdamW kernel: hyper-parameters with host-precomputed
-/// bias-correction reciprocals and the element range.
+/// bias-correction reciprocals, the element range and `1 - beta`.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct AdamKernelParams {
@@ -126,11 +127,13 @@ struct AdamKernelParams {
     inv_bc2: f32,
     start: u32,
     end: u32,
-    _pad: [u32; 3],
+    one_minus_beta1: f32,
+    one_minus_beta2: f32,
+    _pad: u32,
 }
 
 /// Host-precomputed AdamW bias-correction reciprocals `1 / (1 - beta^t)` in f64.
-fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
+pub(super) fn bias_correction_reciprocals(beta1: f32, beta2: f32, t: f32) -> (f32, f32) {
     let step = f64::from(t);
     let inv_bc1 = (1.0 / (1.0 - f64::from(beta1).powf(step))) as f32;
     let inv_bc2 = (1.0 / (1.0 - f64::from(beta2).powf(step))) as f32;
@@ -208,7 +211,9 @@ impl ComputeEngine {
 
     /// Runs the AdamW kernel on the elements from `bounds.0` up to `bounds.1`
     /// (the kernel also stops at the end of the weight buffer) with a grid
-    /// for `elements` threads.
+    /// for `elements` threads. Inside [`with_fused_adamw`](crate::with_fused_adamw)
+    /// the fused kernel does it, or, where that does not give the standard
+    /// bits, this kernel on a scaled copy of the gradient.
     fn adamw_dispatch(
         &self,
         ctx: &WgpuContext,
@@ -217,6 +222,20 @@ impl ComputeEngine {
         bounds: (u32, u32),
         elements: usize,
     ) {
+        let scaled;
+        let mut grad = grad;
+        if let Some(grad_scale) = claim_update() {
+            if self.fused_adamw_is_exact(ctx) {
+                let buffers = [weight, grad, m, v];
+                self.dispatch_adamw_fused(ctx, buffers, params, grad_scale, bounds, elements);
+                return;
+            }
+            // A factor of 1 is not applied, as in the standard step.
+            if grad_scale != 1.0 {
+                scaled = self.scaled_gradient(ctx, grad, grad_scale);
+                grad = &scaled;
+            }
+        }
         let (inv_bc1, inv_bc2) = bias_correction_reciprocals(params.beta1, params.beta2, params.t);
         let kernel_params = AdamKernelParams {
             lr: params.lr,
@@ -228,7 +247,9 @@ impl ComputeEngine {
             inv_bc2,
             start: bounds.0,
             end: bounds.1,
-            _pad: [0; 3],
+            one_minus_beta1: 1.0 - params.beta1,
+            one_minus_beta2: 1.0 - params.beta2,
+            _pad: 0,
         };
         let params_buf = uniform(ctx, bytemuck::bytes_of(&kernel_params));
         self.run(

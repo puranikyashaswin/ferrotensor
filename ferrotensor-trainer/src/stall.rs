@@ -13,6 +13,19 @@ use crate::TrainError;
 /// stop, and no healthy run reaches it.
 pub const DEFAULT_STALL_LIMIT: u32 = 32;
 
+/// What a [`StallGuard`] has counted, as a checkpoint keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StallCounts {
+    /// Optimizer steps skipped in a row.
+    pub skipped_in_a_row: u32,
+    /// Optimizer steps with a non-finite loss in a row.
+    pub bad_loss_in_a_row: u32,
+    /// Optimizer steps skipped.
+    pub skipped: u64,
+    /// Optimizer steps taken and skipped.
+    pub windows: u64,
+}
+
 /// Counts skipped optimizer steps and non-finite losses.
 #[derive(Clone, Debug)]
 pub struct StallGuard {
@@ -80,6 +93,23 @@ impl StallGuard {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn counts(&self) -> StallCounts {
+        StallCounts {
+            skipped_in_a_row: self.skipped_in_a_row,
+            bad_loss_in_a_row: self.bad_loss_in_a_row,
+            skipped: self.skipped,
+            windows: self.windows,
+        }
+    }
+
+    /// Continues the counts of a resumed run; the limit stays this guard's.
+    pub(crate) fn restore(&mut self, counts: StallCounts) {
+        self.skipped_in_a_row = counts.skipped_in_a_row;
+        self.bad_loss_in_a_row = counts.bad_loss_in_a_row;
+        self.skipped = counts.skipped;
+        self.windows = counts.windows;
     }
 
     /// Windows whose optimizer step was skipped.

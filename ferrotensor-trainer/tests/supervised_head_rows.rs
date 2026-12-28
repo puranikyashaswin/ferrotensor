@@ -14,7 +14,10 @@ mod common;
 
 use common::*;
 use ferrotensor_graph::lfm::Lfm2Model;
-use ferrotensor_trainer::{Batch, GradScaler, StepStats};
+use ferrotensor_trainer::{
+    masked_cross_entropy_from_logits, supervised_head_loss, Batch, GradScaler, StepStats,
+    HEAD_LOGIT_BYTES_PER_VALUE,
+};
 use std::path::Path;
 
 /// A batch of `(input, target, supervised from)` sequences: the loss mask is
@@ -400,4 +403,38 @@ fn head_rows_logits_are_rows_of_the_full_logits() {
     let full = logits_of(&gpu, &model, &rows, None);
     let gathered = logits_of(&gpu, &model, &rows, Some(&positions));
     assert_rows_match(&full, &gathered, &positions, "batch of three");
+}
+
+/// The evaluation loss runs `lm_head` on the supervised positions alone, a
+/// few rows at a time, and must give the mean of the whole logits.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_eval_loss_of_supervised_rows_equals_that_of_the_whole_logits() {
+    let dir = TempDir::new("eval-rows");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = build_model(&gpu, dir.path());
+    // Three rows of logits and gradient at a time.
+    let limit = 3 * VOCAB as u64 * HEAD_LOGIT_BYTES_PER_VALUE;
+    let mut scored = 0;
+    for (input, target, from) in sequences() {
+        let mask: Vec<u8> = (0..input.len()).map(|i| u8::from(i >= from)).collect();
+        let logits = logits_of(&gpu, &model, &[&input], None);
+        let want = masked_cross_entropy_from_logits(&logits, VOCAB, &target, &mask);
+        let got = supervised_head_loss(&model, &gpu.engine, &input, &target, &mask, limit)
+            .expect("a loss");
+        match (got, want) {
+            (Some((got, got_rows)), Some((want, want_rows))) => {
+                assert_eq!(got_rows, want_rows, "supervised from {from}");
+                assert!(
+                    (got - want).abs() <= 1e-5 * want,
+                    "supervised from {from}: {got} vs {want}"
+                );
+                scored += 1;
+            }
+            (None, None) => assert!(from >= input.len(), "nothing from {from}"),
+            (got, want) => panic!("supervised from {from}: {got:?} vs {want:?}"),
+        }
+    }
+    assert_eq!(scored, 4);
 }

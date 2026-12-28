@@ -16,14 +16,17 @@ mod common;
 
 use common::*;
 use ferrotensor_autograd::{adapters_enabled, no_grad, without_adapters, Tensor};
-use ferrotensor_graph::lfm::Lfm2Model;
+use ferrotensor_backend::UnifiedTensor;
+use ferrotensor_graph::lfm::{Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
-use ferrotensor_graph::FusedMode;
+use ferrotensor_graph::{FusedMode, Linear};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::dpo::{
     dpo_loss, eval_dpo, policy_log_probs, reference_log_probs, ScoredRows, MAX_PAIRS_PER_PASS,
 };
-use ferrotensor_trainer::{masked_cross_entropy, DpoMeans, PreferencePair, TrainingExample};
+use ferrotensor_trainer::{
+    masked_cross_entropy, DpoMeans, PreferencePair, TrainingExample, HEAD_LOGIT_BYTES_PER_VALUE,
+};
 use std::path::Path;
 
 /// The tiny model with rank-4 adapters on the seven projections of every
@@ -371,6 +374,138 @@ fn the_gradient_is_the_sft_gradients_combined_by_the_dpo_formula() {
     }
     assert!(checked > 0);
     assert!(largest > 1e-4, "the gradients are all near zero: {largest}");
+}
+
+/// A convolution in place of the first block's attention, which leaves a
+/// model that cannot batch: each sequence is a forward pass of its own. The
+/// kernel takes sequences of up to `HIDDEN` tokens at this width.
+fn swap_in_a_convolution(gpu: &Gpu, model: &mut Lfm2Model) {
+    let frozen = |shape: &[usize], seed: u64| {
+        let values = pseudo_random(shape.iter().product(), seed, 0.3);
+        Tensor::frozen(
+            gpu.ctx.clone(),
+            UnifiedTensor::new(&gpu.ctx, &values, shape),
+        )
+    };
+    model.layers[0].op = Lfm2LayerOp::Conv(Lfm2Conv {
+        in_proj: Linear::new(frozen(&[HIDDEN, HIDDEN], 1)),
+        conv_weight: frozen(&[HIDDEN, 3], 2),
+        conv_bias: frozen(&[HIDDEN], 3),
+        out_proj: Linear::new(frozen(&[HIDDEN, HIDDEN], 4)),
+    });
+}
+
+/// `train_dpo` runs `lm_head` on the response positions alone, a few rows at
+/// a time, and accumulates the gradient the whole logits of the same pairs
+/// give: with a frozen head (weights f32 or f16), with one that trains (an
+/// adapter on `lm_head` too), and when every sequence is a pass of its own.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_chunked_dpo_step_has_the_gradient_of_the_whole_logits() {
+    let dir = TempDir::new("dpo-chunk");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let pairs = [equal_pair(3), uneven_pair(9)];
+    let sides: Vec<&TrainingExample> = pairs
+        .iter()
+        .flat_map(|p| [&p.chosen, &p.rejected])
+        .collect();
+    let beta = 0.5f32;
+    // The cooperative-matrix kernels round their inputs to f16, and one pass
+    // over every side does not round the same numbers as a pass per side. So
+    // the cases held to 1e-5 run on the f32 kernels, and the last case runs on
+    // the device's own routing, held to 1e-2.
+    let device_coop = gpu.engine.coop_matmul_active();
+    let cases = [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, false, device_coop),
+    ];
+    for (f16, head_adapter, conv, coop) in cases {
+        gpu.engine.set_coop_routed(coop);
+        let tolerance = if coop { 1e-2 } else { 1e-5 };
+        let what =
+            format!("f16: {f16}, adapter on lm_head: {head_adapter}, conv: {conv}, coop: {coop}");
+        let mut model = if head_adapter {
+            let mut lora = lora_config();
+            lora.target_modules.push("lm_head".into());
+            build_model_with_lora(&gpu, dir.path(), lora)
+        } else {
+            build_all(&gpu, dir.path(), f16)
+        };
+        if conv {
+            swap_in_a_convolution(&gpu, &mut model);
+        }
+        assert_eq!(model.supports_batching(), !conv, "{what}");
+        set_lora_b(&gpu, &model, 0.2);
+        let (names, params) = sorted_lora_params(&model);
+        assert_eq!(
+            names.iter().any(|n| n.starts_with("lm_head")),
+            head_adapter,
+            "{what}: {names:?}"
+        );
+
+        // The whole logits of each side, in forward passes of their own.
+        let reference: Vec<f64> = without_adapters(|| {
+            sides
+                .iter()
+                .map(|e| model_log_prob(&gpu, &model, e))
+                .collect()
+        });
+        let logits: Vec<Tensor> = sides
+            .iter()
+            .map(|e| model.forward(&gpu.engine, &e.input_ids, 0, None, None))
+            .collect();
+        let rows: Vec<ScoredRows<'_>> = sides
+            .iter()
+            .zip(&logits)
+            .map(|(e, logits)| ScoredRows {
+                logits,
+                target_ids: &e.target_ids,
+                loss_mask: &e.loss_mask,
+                sequences: 1,
+            })
+            .collect();
+        let whole = dpo_loss(&rows, &reference, beta, &gpu.engine).expect("loss");
+        whole.tensor.backward(&gpu.engine);
+        let want = read_grads(&gpu, &params);
+        clear_grads(&params);
+
+        // Both pairs in one pass, three rows of logits at a time. The window
+        // of 4 pairs does not end, so the gradients stay and are half the
+        // mean over these 2 pairs.
+        let mut trainer = trainer(&gpu, model, 1e-3)
+            .with_grad_accum_steps(4)
+            .with_head_memory_limit(3 * VOCAB as u64 * HEAD_LOGIT_BYTES_PER_VALUE);
+        let stats = trainer.train_dpo(&pairs, beta, &params).expect("dpo");
+        let got = read_grads(&gpu, &params);
+        clear_grads(&params);
+
+        assert_eq!(stats.len(), whole.pairs.len(), "{what}");
+        for (got, want) in stats.iter().zip(&whole.pairs) {
+            assert!(!got.optimizer_step, "{what}");
+            assert_eq!(got.tokens, want.tokens, "{what}");
+            let (got, want) = (f64::from(got.loss), want.loss.loss);
+            assert!(
+                (got - want).abs() <= f64::from(tolerance) * want,
+                "{what}: {got} vs {want}"
+            );
+        }
+        for ((name, got), want) in names.iter().zip(&got).zip(&want) {
+            let largest = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
+            let worst = got
+                .iter()
+                .zip(want)
+                .fold(0.0f32, |m, (g, w)| m.max((2.0 * g - w).abs()));
+            assert!(largest > 0.0, "{what}: {name} gradient is all zero");
+            assert!(
+                worst <= tolerance * largest,
+                "{what}: {name} differs by {worst}, its largest entry is {largest}"
+            );
+        }
+    }
 }
 
 #[test]
