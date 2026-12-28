@@ -189,7 +189,7 @@ pub(crate) async fn decode_speculative(
     emit: &mut impl FnMut(&str),
 ) -> Result<Speculated> {
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed = String::new();
+    let mut chars = crate::reply_text::ReplyChars::default();
     let mut inputs: Vec<u32> = Vec::new();
     let mut run = Speculated {
         new_tokens: 0,
@@ -206,11 +206,11 @@ pub(crate) async fn decode_speculative(
         if prompt.stop.contains(&next) {
             break;
         }
-        stream_token(base, &mut generated, &mut printed, next, emit)?;
+        let halted = stream_token(base, &mut generated, &mut chars, prompt, next, emit)?;
         drafter.push(next);
         // Nothing would pick a token after a stop string or a cancel; the
         // token is not fed, as in the other loops.
-        if prompt.halted(&printed) {
+        if halted {
             break;
         }
         // Nothing would pick a token after the last one.
@@ -234,11 +234,11 @@ pub(crate) async fn decode_speculative(
                 stopped = true;
                 break;
             }
-            stream_token(base, &mut generated, &mut printed, token, emit)?;
+            let halted = stream_token(base, &mut generated, &mut chars, prompt, token, emit)?;
             drafter.push(token);
             // A stop string or a cancel ends the run at this token, which is
             // not fed, so the cache ends as in the other loops.
-            if prompt.halted(&printed) {
+            if halted {
                 stopped = true;
                 break;
             }
@@ -252,6 +252,7 @@ pub(crate) async fn decode_speculative(
             .copied()
             .ok_or("a pass returned fewer ids than it had rows")?;
     }
+    chars.finish(emit);
     run.new_tokens = generated.len();
     run.decode_steps = picked.saturating_sub(1);
     Ok(run)
@@ -261,17 +262,14 @@ pub(crate) async fn decode_speculative(
 fn stream_token(
     base: &Loaded,
     generated: &mut Vec<u32>,
-    printed: &mut String,
+    chars: &mut crate::reply_text::ReplyChars,
+    prompt: &Prompt,
     token: u32,
     emit: &mut impl FnMut(&str),
-) -> Result<()> {
+) -> Result<bool> {
     generated.push(token);
     let text = base.tokenizer.decode(generated.as_slice())?;
-    if let Some(delta) = text.strip_prefix(printed.as_str()) {
-        emit(delta);
-        *printed = text;
-    }
-    Ok(())
+    Ok(chars.step(&text, prompt, emit))
 }
 
 /// Runs `inputs` after the ids `cache` holds, in one pass that writes their
