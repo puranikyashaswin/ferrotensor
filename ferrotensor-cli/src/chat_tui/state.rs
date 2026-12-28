@@ -147,6 +147,8 @@ pub enum Event {
     Delta(Who, String),
     /// A reply ended, or was stopped.
     Done(Who, ReplyStats),
+    /// Sets the retained conversation token count after a rolled-back turn.
+    Context(usize),
     /// A grey line.
     Notice(String),
     /// A red line; the turn failed.
@@ -903,6 +905,7 @@ impl App {
                 self.last_tokens_per_second = stats.tokens_per_second;
                 self.context_tokens = stats.context_tokens;
             }
+            Event::Context(tokens) => self.context_tokens = tokens,
             Event::Notice(text) => self.entries.push(Entry::Notice(clean(&text))),
             Event::Error(text) => {
                 // A reply that failed before its first token leaves no empty block.
@@ -1740,5 +1743,44 @@ mod tests {
         app.on_event(Event::TurnEnd);
         let md = markdown(&app.header, &app.entries);
         assert!(md.contains("col1\tcol2\u{fffd}[31m"), "{md:?}");
+    }
+
+    #[test]
+    fn a_rolled_back_compare_turn_restores_context_tokens_and_shows_notice() {
+        let mut app = app();
+        app.can_compare = true;
+        app.on_event(Event::Compare(true));
+
+        type_text(&mut app, "hi");
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Delta(Who::Base, "Hello.".into()));
+        app.on_event(Event::Done(Who::Base, stats(4)));
+        app.on_event(Event::Begin(Who::Adapter));
+        app.on_event(Event::Delta(Who::Adapter, "Yo!".into()));
+        app.on_event(Event::Done(Who::Adapter, stats(6)));
+        app.on_event(Event::TurnEnd);
+        assert_eq!(app.context_tokens, 106);
+
+        type_text(&mut app, "again");
+        press(&mut app, KeyCode::Enter);
+        app.on_event(Event::Begin(Who::Base));
+        app.on_event(Event::Delta(Who::Base, "Part".into()));
+        let stopped = ReplyStats {
+            stopped: true,
+            ..stats(50)
+        };
+        app.on_event(Event::Done(Who::Base, stopped));
+        assert_eq!(app.context_tokens, 150);
+
+        let note = "turn left out of the conversation to keep both models on the same messages";
+        app.on_event(Event::Context(106));
+        app.on_event(Event::Notice(note.into()));
+        app.on_event(Event::TurnEnd);
+
+        assert!(!app.busy);
+        assert_eq!(app.context_tokens, 106);
+        assert!(app.stats_text().contains("106 of 8192 tokens"));
+        assert_eq!(app.entries.last(), Some(&Entry::Notice(note.into())));
     }
 }
