@@ -595,7 +595,7 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
         None => fail(format!("the test {name} needs an argument")),
     };
     let divided = |by: i64, left: i64| match value.integer() {
-        Some(n) if by != 0 => Ok(n.rem_euclid(by) == left),
+        Some(n) if by != 0 => Ok(n.checked_rem_euclid(by).unwrap_or(0) == left),
         _ => fail(format!("the test {name} takes a whole number")),
     };
     Ok(match name {

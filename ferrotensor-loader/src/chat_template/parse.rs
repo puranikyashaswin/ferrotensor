@@ -10,6 +10,93 @@ type Result<T> = std::result::Result<T, TemplateError>;
 
 /// How deep expressions and blocks may nest, which bounds the parser's stack.
 const MAX_DEPTH: usize = 60;
+/// Maximum flat operator/postfix/filter chain length and total expression AST height,
+/// bounding both recursive evaluation and `Drop` stack usage.
+const MAX_CHAIN: usize = 256;
+
+fn check_expr_depth(expr: &Expr, depth: usize, line: usize) -> Result<()> {
+    if depth > MAX_CHAIN {
+        return error(line, "an expression nests too deeply");
+    }
+    let next = depth + 1;
+    match expr {
+        Expr::Const(_) | Expr::Name(_) => Ok(()),
+        Expr::List(items) | Expr::Tuple(items) => {
+            for item in items {
+                check_expr_depth(item, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                check_expr_depth(k, next, line)?;
+                check_expr_depth(v, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Attr(base, _) | Expr::Not(base) | Expr::Neg(base) | Expr::Plus(base) => {
+            check_expr_depth(base, next, line)
+        }
+        Expr::Item(base, key)
+        | Expr::Binary(_, base, key)
+        | Expr::And(base, key)
+        | Expr::Or(base, key) => {
+            check_expr_depth(base, next, line)?;
+            check_expr_depth(key, next, line)
+        }
+        Expr::Slice(base, parts) => {
+            check_expr_depth(base, next, line)?;
+            for part in parts.iter().flatten() {
+                check_expr_depth(part, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Call(callee, args) => {
+            check_expr_depth(callee, next, line)?;
+            for arg in &args.positional {
+                check_expr_depth(arg, next, line)?;
+            }
+            for (_, arg) in &args.named {
+                check_expr_depth(arg, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Filter(value, _, args) => {
+            if let Some(value) = value {
+                check_expr_depth(value, next, line)?;
+            }
+            for arg in &args.positional {
+                check_expr_depth(arg, next, line)?;
+            }
+            for (_, arg) in &args.named {
+                check_expr_depth(arg, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Test(value, _, args) => {
+            check_expr_depth(value, next, line)?;
+            for arg in args {
+                check_expr_depth(arg, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::If(then, test, otherwise) => {
+            check_expr_depth(then, next, line)?;
+            check_expr_depth(test, next, line)?;
+            if let Some(otherwise) = otherwise {
+                check_expr_depth(otherwise, next, line)?;
+            }
+            Ok(())
+        }
+        Expr::Compare(first, rest) => {
+            check_expr_depth(first, next, line)?;
+            for (_, rhs) in rest {
+                check_expr_depth(rhs, next, line)?;
+            }
+            Ok(())
+        }
+    }
+}
 
 /// An expression.
 #[derive(Clone, Debug)]
@@ -40,6 +127,90 @@ pub(super) enum Expr {
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// `a < b <= c`
     Compare(Box<Expr>, Vec<(Compare, Expr)>),
+}
+
+impl Expr {
+    fn take_children(&mut self, stack: &mut Vec<Self>) {
+        let take_box = |b: &mut Box<Self>, stack: &mut Vec<Self>| {
+            if !matches!(b.as_ref(), Self::Const(_) | Self::Name(_)) {
+                stack.push(std::mem::replace(b.as_mut(), Self::Const(Value::None)));
+            }
+        };
+        match self {
+            Self::Const(_) | Self::Name(_) => {}
+            Self::List(items) | Self::Tuple(items) => {
+                stack.append(items);
+            }
+            Self::Dict(pairs) => {
+                for (k, v) in std::mem::take(pairs) {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            Self::Attr(base, _) | Self::Not(base) | Self::Neg(base) | Self::Plus(base) => {
+                take_box(base, stack);
+            }
+            Self::Item(base, key)
+            | Self::Binary(_, base, key)
+            | Self::And(base, key)
+            | Self::Or(base, key) => {
+                take_box(base, stack);
+                take_box(key, stack);
+            }
+            Self::Slice(base, parts) => {
+                take_box(base, stack);
+                for part in parts.iter_mut().flatten() {
+                    take_box(part, stack);
+                }
+            }
+            Self::Call(callee, args) => {
+                take_box(callee, stack);
+                stack.append(&mut args.positional);
+                for (_, arg) in std::mem::take(&mut args.named) {
+                    stack.push(arg);
+                }
+            }
+            Self::Filter(value, _, args) => {
+                if let Some(v) = value.as_mut() {
+                    take_box(v, stack);
+                }
+                stack.append(&mut args.positional);
+                for (_, arg) in std::mem::take(&mut args.named) {
+                    stack.push(arg);
+                }
+            }
+            Self::Test(value, _, args) => {
+                take_box(value, stack);
+                stack.append(args);
+            }
+            Self::If(then, test, otherwise) => {
+                take_box(then, stack);
+                take_box(test, stack);
+                if let Some(alt) = otherwise.as_mut() {
+                    take_box(alt, stack);
+                }
+            }
+            Self::Compare(first, rest) => {
+                take_box(first, stack);
+                for (_, rhs) in std::mem::take(rest) {
+                    stack.push(rhs);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if matches!(self, Self::Const(_) | Self::Name(_)) {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_children(&mut stack);
+        while let Some(mut child) = stack.pop() {
+            child.take_children(&mut stack);
+        }
+    }
 }
 
 /// An operator between two values.
@@ -610,6 +781,7 @@ struct Tokens {
     tokens: VecDeque<Token>,
     line: usize,
     depth: usize,
+    chains: usize,
 }
 
 impl Tokens {
@@ -618,7 +790,16 @@ impl Tokens {
             tokens: tokens.into(),
             line,
             depth: 0,
+            chains: 0,
         }
+    }
+
+    fn step_chain(&mut self) -> Result<()> {
+        self.chains += 1;
+        if self.chains > MAX_CHAIN {
+            return error(self.line, "an operator chain is too long");
+        }
+        Ok(())
     }
 
     fn put_back(&mut self, token: Token) {
@@ -733,9 +914,13 @@ impl Tokens {
     fn block_filter(&mut self) -> Result<Option<Expr>> {
         let mut filter: Option<Expr> = None;
         while self.skip("|") {
+            self.step_chain()?;
             let name = self.name()?.into();
             let args = self.optional_args()?;
             filter = Some(Expr::Filter(filter.map(Box::new), name, args));
+        }
+        if let Some(expr) = &filter {
+            check_expr_depth(expr, 0, self.line)?;
         }
         Ok(filter)
     }
@@ -743,12 +928,20 @@ impl Tokens {
     /// An expression, or several with commas between them as a tuple.
     fn tuple(&mut self) -> Result<Expr> {
         let first = self.expression()?;
-        self.rest_of_tuple(first, Self::expression)
+        let expr = self.rest_of_tuple(first, Self::expression)?;
+        if self.depth == 0 {
+            check_expr_depth(&expr, 0, self.line)?;
+        }
+        Ok(expr)
     }
 
     fn tuple_without_condition(&mut self) -> Result<Expr> {
         let first = self.or()?;
-        self.rest_of_tuple(first, Self::or)
+        let expr = self.rest_of_tuple(first, Self::or)?;
+        if self.depth == 0 {
+            check_expr_depth(&expr, 0, self.line)?;
+        }
+        Ok(expr)
     }
 
     fn rest_of_tuple(&mut self, first: Expr, next: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
@@ -772,6 +965,7 @@ impl Tokens {
         }
         let mut value = self.or()?;
         while self.skip_name("if") {
+            self.step_chain()?;
             let test = self.or()?;
             let otherwise = if self.skip_name("else") {
                 Some(Box::new(self.expression()?))
@@ -781,12 +975,16 @@ impl Tokens {
             value = Expr::If(Box::new(value), Box::new(test), otherwise);
         }
         self.depth -= 1;
+        if self.depth == 0 {
+            check_expr_depth(&value, 0, self.line)?;
+        }
         Ok(value)
     }
 
     fn or(&mut self) -> Result<Expr> {
         let mut left = self.and()?;
         while self.skip_name("or") {
+            self.step_chain()?;
             left = Expr::Or(Box::new(left), Box::new(self.and()?));
         }
         Ok(left)
@@ -795,6 +993,7 @@ impl Tokens {
     fn and(&mut self) -> Result<Expr> {
         let mut left = self.not()?;
         while self.skip_name("and") {
+            self.step_chain()?;
             left = Expr::And(Box::new(left), Box::new(self.not()?));
         }
         Ok(left)
@@ -803,6 +1002,7 @@ impl Tokens {
     fn not(&mut self) -> Result<Expr> {
         let mut times = 0_usize;
         while self.skip_name("not") {
+            self.step_chain()?;
             times += 1;
         }
         let mut value = self.compare()?;
@@ -833,6 +1033,7 @@ impl Tokens {
                 }
                 _ => break,
             };
+            self.step_chain()?;
             self.tokens.pop_front();
             rest.push((op, self.sum()?));
         }
@@ -851,6 +1052,7 @@ impl Tokens {
     ) -> Result<Expr> {
         let mut left = next(self)?;
         while let Some(&(_, op)) = ops.iter().find(|(op, _)| self.is_op(op)) {
+            self.step_chain()?;
             self.tokens.pop_front();
             left = Expr::Binary(op, Box::new(left), Box::new(next(self)?));
         }
@@ -895,12 +1097,15 @@ impl Tokens {
         if filters {
             loop {
                 if self.skip("|") {
+                    self.step_chain()?;
                     let name = self.name()?.into();
                     let args = self.optional_args()?;
                     value = Expr::Filter(Some(Box::new(value)), name, args);
                 } else if self.skip_name("is") {
+                    self.step_chain()?;
                     value = self.test(value)?;
                 } else if self.is_op("(") {
+                    self.step_chain()?;
                     value = Expr::Call(Box::new(value), self.args()?);
                 } else {
                     break;
@@ -945,6 +1150,7 @@ impl Tokens {
     fn postfix(&mut self, mut value: Expr) -> Result<Expr> {
         loop {
             if self.skip(".") {
+                self.step_chain()?;
                 value = match self.tokens.pop_front() {
                     Some(Token::Name(name)) => Expr::Attr(Box::new(value), name.into()),
                     Some(Token::Int(n)) => {
@@ -953,8 +1159,10 @@ impl Tokens {
                     _ => return error(self.line, "a name must follow the point"),
                 };
             } else if self.skip("[") {
+                self.step_chain()?;
                 value = self.subscript(value)?;
             } else if self.is_op("(") {
+                self.step_chain()?;
                 value = Expr::Call(Box::new(value), self.args()?);
             } else {
                 return Ok(value);

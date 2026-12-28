@@ -175,6 +175,69 @@ fn hostile_templates_hit_bounds_without_overflow_or_panic() {
     for bad in ["{{ '\\x4' }}", "{{ '\\u12' }}", "{{ '\\U0001' }}"] {
         assert!(ChatTemplate::parse(bad).is_err(), "{bad}");
     }
+
+    // Long flat left-associative operator, boolean, conditional, comparison,
+    // unary, filter, block filter, and postfix chains hit parser bounds cleanly
+    // without overflowing the evaluator or Drop stack.
+    let long_binary = format!("{{{{ 1{} }}}}", " + 1".repeat(5_000));
+    assert!(render(&long_binary).is_err());
+    let long_or = format!("{{{{ 0{} }}}}", " or 0".repeat(5_000));
+    assert!(render(&long_or).is_err());
+    let long_and = format!("{{{{ 1{} }}}}", " and 1".repeat(5_000));
+    assert!(render(&long_and).is_err());
+    let long_not = format!("{{{{ {}1 }}}}", "not ".repeat(5_000));
+    assert!(render(&long_not).is_err());
+    let long_if = format!("{{{{ 1{} }}}}", " if true".repeat(5_000));
+    assert!(render(&long_if).is_err());
+    let long_compare = format!("{{{{ 1{} }}}}", " == 1".repeat(5_000));
+    assert!(render(&long_compare).is_err());
+    let long_filter = format!("{{{{ 1{} }}}}", " | int".repeat(5_000));
+    assert!(render(&long_filter).is_err());
+    let long_block_filter = format!(
+        "{{% filter int{} %}}1{{% endfilter %}}",
+        " | int".repeat(5_000)
+    );
+    assert!(render(&long_block_filter).is_err());
+    let long_postfix = format!("{{{{ x{} }}}}", ".a".repeat(5_000));
+    assert!(render(&long_postfix).is_err());
+
+    // Nested parenthesized operator chains also hit the tag-wide chain and
+    // expression depth caps without stack overflow during parsing or Drop.
+    let mut nested_chains = String::from("1");
+    for _ in 0..20 {
+        nested_chains = format!("({nested_chains}{})", " + 1".repeat(30));
+    }
+    assert!(render(&format!("{{{{ {nested_chains} }}}}")).is_err());
+
+    let mut deep_nested_chains = String::from("1");
+    for _ in 0..29 {
+        deep_nested_chains = format!("({deep_nested_chains}{})", " + 1".repeat(256));
+    }
+    let deep_tpl = format!("{{{{ {deep_nested_chains} }}}}");
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            assert!(ChatTemplate::parse(&deep_tpl).is_err());
+        })
+        .expect("spawn 2 MiB stack thread")
+        .join()
+        .expect("2 MiB stack parse and drop must not overflow");
+
+    // i64::MIN with divisor -1 must not panic under overflow checks.
+    assert_eq!(
+        render("{{ (-9223372036854775807 - 1) is divisibleby(-1) }}")
+            .expect("i64::MIN divisibleby -1"),
+        "True"
+    );
+    assert_eq!(
+        render("{{ (-9223372036854775807 - 1) is even }}").expect("i64::MIN even"),
+        "True"
+    );
+    assert_eq!(
+        render("{{ (-9223372036854775807 - 1) is odd }}").expect("i64::MIN odd"),
+        "False"
+    );
+    assert!(render("{{ (-9223372036854775807 - 1) is divisibleby(0) }}").is_err());
 }
 
 #[test]
