@@ -1285,7 +1285,7 @@ fn finetune_on_a_model_id_announces_it_once_and_prints_the_next_commands() {
     assert_eq!(stderr.matches("model: org/name (").count(), 1, "{stderr}");
     let adapter = out.path().join("lora_adapters.safetensors");
     let next = format!(
-        "next:\n  ferrotensor chat --model org/name --lora {adapter}\n  \
+        "next:\n  ferrotensor generate --model org/name --lora {adapter} --raw --prompt \"Hello\"\n  \
          ferrotensor merge --model org/name --lora {adapter} --out {out}-merged\n",
         adapter = adapter.display(),
         out = out.path().display()

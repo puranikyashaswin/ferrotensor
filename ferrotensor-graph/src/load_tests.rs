@@ -1084,8 +1084,9 @@ fn pre_quantized_checkpoints_are_rejected_early_with_clear_message() {
             .build()
             .err()
             .expect("pre-quantized config must fail");
-        assert!(err.0.contains("already quantized"), "{extra}: {err}");
-        assert!(err.0.contains("F16 or BF16"), "{extra}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("already quantized"), "{extra}: {msg}");
+        assert!(msg.contains("F16 or BF16"), "{extra}: {msg}");
     }
 }
 

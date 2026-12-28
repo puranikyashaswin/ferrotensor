@@ -48,27 +48,36 @@ pub fn detect(arg: &Path) -> Result<Option<Qwen4Input>> {
     if arg.is_file() {
         return match Q4Pack::open(arg) {
             Ok(_) => Ok(Some(Qwen4Input::Pack(arg.to_path_buf()))),
-            Err(q4_err) => {
-                if ferrotensor_loader::pack::PackFile::open(arg).is_ok() {
-                    return Ok(None);
-                }
-                if ferrotensor_loader::pack::PackFile::looks_like_gguf(arg)
-                    || crate::model_id::has_gguf_extension(arg)
+            Err(q4_err) => match ferrotensor_loader::pack::PackFile::open(arg) {
+                Ok(_) => Ok(None),
+                Err(pack_err)
+                    if ferrotensor_loader::pack::PackFile::looks_like_gguf(arg)
+                        || crate::model_id::has_gguf_extension(arg) =>
                 {
-                    let detail = q4_err.to_string();
+                    let q4_msg = q4_err.to_string();
+                    let pack_msg = pack_err.to_string();
+                    let detail = if (q4_msg.contains("is not a Qwen4 pack")
+                        || q4_msg.contains("which a Qwen4 pack does not use")
+                        || q4_msg.contains("layout f16_kn"))
+                        && !pack_msg.contains("this is a Qwen4 pack")
+                    {
+                        pack_msg
+                    } else {
+                        q4_msg
+                    };
                     let path_text = arg.display().to_string();
                     let message = if detail.contains(&path_text) {
                         format!("cannot open {detail}")
                     } else {
                         format!("cannot open {path_text}: {detail}")
                     };
-                    return Err(unmet(message));
+                    Err(unmet(message))
                 }
-                Err(unmet(format!(
+                Err(_) => Err(unmet(format!(
                     "{} is not a model directory or FerroPack file",
                     arg.display()
-                )))
-            }
+                ))),
+            },
         };
     }
     let dir = crate::resolve_model(arg)?;
