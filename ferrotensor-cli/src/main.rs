@@ -1791,8 +1791,7 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
-#[cfg(test)]
-fn load_dataset(
+pub(crate) fn load_dataset(
     args: &DataArgs,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
