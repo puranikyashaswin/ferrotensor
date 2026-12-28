@@ -1,0 +1,2 @@
+# Isolated environment pin for lm-eval accuracy benchmarks.
+lm-eval==0.4.13

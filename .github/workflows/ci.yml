@@ -63,6 +63,13 @@ jobs:
       - name: Examples (CPU)
         if: matrix.os == 'ubuntu-latest'
         run: scripts/run-examples.sh --cpu
+      - name: Benchmark schema and workload unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -I benchmarks/check_results.py benchmarks/results.json
+          python3 -I benchmarks/render_tables.py benchmarks/results.json >/dev/null
+          python3 -I benchmarks/test_check_results.py
+          python3 -I benchmarks/workloads/test_workloads.py
 
   gpu-vulkan:
     name: GPU tests (software Vulkan)
@@ -158,6 +165,12 @@ jobs:
             --model "$out/model" --adapter "$out/peft" --logits "$out/logits.json" \
             --merged "$out/merged" \
             --pretrained "$out/pretrained" --pretrained-eval "$out/pretrained-eval.json"
+      - name: Held-out judge parity against PyTorch + PEFT
+        env:
+          FERROTENSOR_BIN: ${{ github.workspace }}/target/release/ferrotensor
+          FERROTENSOR_REQUIRE_CLI_PARITY: "1"
+        run: |
+          "$RUNNER_TEMP/peft-venv/bin/python" benchmarks/workloads/test_workloads.py
       - name: Autograd finite-difference checks
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
       - name: Tensor API GPU parity
