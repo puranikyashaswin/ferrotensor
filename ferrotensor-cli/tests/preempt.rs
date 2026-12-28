@@ -943,3 +943,279 @@ fn a_sigkill_mid_keep_best_save_repairs_best_when_resuming_from_last() {
         "best checkpoint after resuming from .last differed from uninterrupted run"
     );
 }
+
+/// SIGKILL before the first checkpoint is saved leaves partial/uncheckpointed
+/// rows in `metrics.jsonl` and no checkpoint file yet. Restarting into the
+/// same `--out` directory both without `--resume` and with `--resume` (and
+/// under `--keep-best --resume lora_adapters.last.safetensors` both before any
+/// save and when only `lora_adapters.safetensors` exists) must finish cleanly
+/// with matching weights and every training step once and in order.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_sigkill_before_the_first_save_restarts_cleanly_with_and_without_resume() {
+    let fixture = Fixture::new("sigkill-pre-save");
+    let extra = ["--save-every", "4"];
+    let mut whole_args = fixture.args("train", "whole", &extra);
+    set_flag(&mut whole_args, "--max-steps", "6");
+    run_to_the_end(&refs(&whole_args));
+    let whole = fixture.dir.path().join("whole");
+    let expected_rows = rows(&whole);
+
+    // (a) Kill after step 2 (before step 4's first save), then restart WITHOUT --resume.
+    let mut no_resume_args = fixture.args("train", "no-resume", &extra);
+    set_flag(&mut no_resume_args, "--max-steps", "6");
+    let mut running = Running::start(&refs(&no_resume_args));
+    running.wait_for_step(2);
+    running.child.kill().expect("SIGKILL");
+    let killed = running.finish();
+    assert_eq!(killed.status.signal(), Some(9), "{}", killed.stderr);
+
+    let no_resume_dir = fixture.dir.path().join("no-resume");
+    assert!(
+        !no_resume_dir.join("lora_adapters.safetensors").exists(),
+        "no checkpoint should exist before step 4"
+    );
+    assert!(
+        no_resume_dir.join("metrics.jsonl").is_file(),
+        "metrics.jsonl should hold uncheckpointed steps before SIGKILL"
+    );
+    run_to_the_end(&refs(&no_resume_args));
+    assert_eq!(
+        checkpoint(&no_resume_dir, "lora_adapters.safetensors"),
+        checkpoint(&whole, "lora_adapters.safetensors")
+    );
+    assert_eq!(
+        rows(&no_resume_dir),
+        expected_rows,
+        "non-resume restart after pre-save SIGKILL must not duplicate steps in metrics.jsonl"
+    );
+
+    // (b) Kill after step 2 (before step 4's first save), then restart WITH --resume.
+    let mut with_resume_args = fixture.args("train", "with-resume", &extra);
+    set_flag(&mut with_resume_args, "--max-steps", "6");
+    let mut running = Running::start(&refs(&with_resume_args));
+    running.wait_for_step(2);
+    running.child.kill().expect("SIGKILL");
+    let killed = running.finish();
+    assert_eq!(killed.status.signal(), Some(9), "{}", killed.stderr);
+
+    let with_resume_dir = fixture.dir.path().join("with-resume");
+    let adapter = with_resume_dir.join("lora_adapters.safetensors");
+    assert!(
+        !adapter.exists(),
+        "no checkpoint should exist before step 4"
+    );
+    let mut resumed = with_resume_args.clone();
+    resumed.extend(["--resume".to_string(), text(&adapter).to_string()]);
+    run_to_the_end(&refs(&resumed));
+    assert_eq!(
+        checkpoint(&with_resume_dir, "lora_adapters.safetensors"),
+        checkpoint(&whole, "lora_adapters.safetensors")
+    );
+    assert_eq!(
+        rows(&with_resume_dir),
+        expected_rows,
+        "--resume restart after pre-save SIGKILL must keep every step once and in order"
+    );
+
+    // (c) --keep-best with --resume lora_adapters.last.safetensors:
+    //     (i) after a pre-save SIGKILL before any checkpoint exists, and
+    //     (ii) after a 1-step run that wrote lora_adapters.safetensors without .last.
+    let rising_path = fixture.dir.path().join("rising.bin");
+    std::fs::write(&rising_path, 3u32.to_le_bytes().repeat(121)).expect("write rising.bin");
+    let eval_data = text(&rising_path).to_string();
+    let kb_extra = [
+        "--eval-data",
+        eval_data.as_str(),
+        "--eval-every",
+        "2",
+        "--keep-best",
+        "--save-every",
+        "4",
+    ];
+    let mut whole_kb_args = fixture.args("train", "whole-kb", &kb_extra);
+    set_flag(&mut whole_kb_args, "--max-steps", "6");
+    run_to_the_end(&refs(&whole_kb_args));
+    let whole_kb = fixture.dir.path().join("whole-kb");
+    let whole_kb_rows = rows(&whole_kb);
+    let whole_kb_best =
+        ferrotensor_trainer::checkpoint::read_kept_best(whole_kb.join("lora_adapters.safetensors"))
+            .expect("read whole_kb best")
+            .expect("whole_kb kept best");
+
+    // (c-i) Pre-save SIGKILL under --keep-best, then --resume .last.
+    let mut kb_kill_args = fixture.args("train", "kb-pre-save", &kb_extra);
+    set_flag(&mut kb_kill_args, "--max-steps", "6");
+    let mut running = Running::start(&refs(&kb_kill_args));
+    running.wait_for_step(1);
+    running.child.kill().expect("SIGKILL");
+    let killed = running.finish();
+    assert_eq!(killed.status.signal(), Some(9), "{}", killed.stderr);
+
+    let kb_kill_dir = fixture.dir.path().join("kb-pre-save");
+    let kb_last = kb_kill_dir.join("lora_adapters.last.safetensors");
+    assert!(!kb_last.exists(), "no .last checkpoint before step 4");
+    let mut kb_resumed = kb_kill_args.clone();
+    kb_resumed.extend(["--resume".to_string(), text(&kb_last).to_string()]);
+    run_to_the_end(&refs(&kb_resumed));
+    assert_eq!(
+        ferrotensor_trainer::checkpoint::read_kept_best(
+            kb_kill_dir.join("lora_adapters.safetensors")
+        )
+        .expect("read kb_kill best"),
+        Some(whole_kb_best)
+    );
+    assert_eq!(
+        checkpoint(&kb_kill_dir, "lora_adapters.safetensors"),
+        checkpoint(&whole_kb, "lora_adapters.safetensors")
+    );
+    assert_eq!(rows(&kb_kill_dir), whole_kb_rows);
+
+    // (c-ii) 1-step --keep-best run writes lora_adapters.safetensors without .last;
+    //        restarting to step 6 with --resume lora_adapters.last.safetensors continues cleanly.
+    let mut kb_seed_args = fixture.args("train", "kb-seed1", &kb_extra);
+    set_flag(&mut kb_seed_args, "--max-steps", "1");
+    run_to_the_end(&refs(&kb_seed_args));
+    let kb_seed_dir = fixture.dir.path().join("kb-seed1");
+    let kb_seed_last = kb_seed_dir.join("lora_adapters.last.safetensors");
+    assert!(
+        kb_seed_dir.join("lora_adapters.safetensors").is_file(),
+        "1-step --keep-best run writes lora_adapters.safetensors"
+    );
+    assert!(
+        !kb_seed_last.exists(),
+        "1-step --keep-best run does not write .last.safetensors"
+    );
+    let mut kb_seed_resume = fixture.args("train", "kb-seed1", &kb_extra);
+    set_flag(&mut kb_seed_resume, "--max-steps", "6");
+    kb_seed_resume.extend(["--resume".to_string(), text(&kb_seed_last).to_string()]);
+    run_to_the_end(&refs(&kb_seed_resume));
+    let seed_steps: Vec<u64> = rows(&kb_seed_dir)
+        .iter()
+        .map(|r| r["step"].as_u64().expect("step"))
+        .collect();
+    assert_eq!(seed_steps, (1..=6).collect::<Vec<u64>>());
+}
+
+/// Twenty-two consecutive real SIGKILL interruptions across pre-first-save
+/// (restarting both without `--resume` and with `--resume`) and post-save
+/// `--keep-best` steps must recover the exact reference best checkpoint and
+/// leave every training step once and in strictly increasing order in
+/// `metrics.jsonl`.
+#[test]
+#[ignore = "needs a GPU"]
+fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
+    let fixture = Fixture::new("sigkill-22x-ordered");
+    let rising_path = fixture.dir.path().join("rising.bin");
+    std::fs::write(&rising_path, 3u32.to_le_bytes().repeat(121)).expect("write rising.bin");
+    let eval_data = text(&rising_path).to_string();
+
+    let extra_every1 = [
+        "--eval-data",
+        eval_data.as_str(),
+        "--eval-every",
+        "2",
+        "--keep-best",
+        "--save-every",
+        "1",
+    ];
+    let extra_every4 = [
+        "--eval-data",
+        eval_data.as_str(),
+        "--eval-every",
+        "2",
+        "--keep-best",
+        "--save-every",
+        "4",
+    ];
+    let max_steps = 26usize;
+    let max_steps_s = max_steps.to_string();
+
+    let mut whole_args = fixture.args("train", "whole", &extra_every1);
+    set_flag(&mut whole_args, "--max-steps", &max_steps_s);
+    run_to_the_end(&refs(&whole_args));
+    let whole = fixture.dir.path().join("whole");
+    let whole_best =
+        ferrotensor_trainer::checkpoint::read_kept_best(whole.join("lora_adapters.safetensors"))
+            .expect("read whole best")
+            .expect("whole kept best");
+    let expected_rows = rows(&whole);
+    assert_eq!(expected_rows.len(), max_steps);
+
+    let parts = fixture.dir.path().join("parts");
+    let last_ckpt = parts.join("lora_adapters.last.safetensors");
+    let mut kills_done = 0usize;
+
+    for k in 0..22usize {
+        // Kills 0..=2 happen before any checkpoint exists (--save-every 4):
+        // k=0 initial run, k=1 restart without --resume, k=2 restart with --resume .last.
+        // Kills 3..22 run with --save-every 1 and --resume .last across step, eval, and best moments.
+        let mut cmd = if k < 3 {
+            fixture.args("train", "parts", &extra_every4)
+        } else {
+            fixture.args("train", "parts", &extra_every1)
+        };
+        set_flag(&mut cmd, "--max-steps", &max_steps_s);
+        if k >= 2 {
+            cmd.extend(["--resume".to_string(), text(&last_ckpt).to_string()]);
+        }
+
+        let mut running = Running::start(&refs(&cmd));
+        let mut steps_seen = 0usize;
+        let delay = Duration::from_millis(((k * 17) % 35) as u64);
+        while let Some(line) = running.line() {
+            if logged_step(&line).is_some() {
+                steps_seen += 1;
+                if k < 3 || k % 3 == 0 || steps_seen >= 2 {
+                    if k >= 3 {
+                        std::thread::sleep(delay);
+                    }
+                    break;
+                }
+            } else if k >= 3
+                && (k % 3 == 1 && line.contains("eval @") || k % 3 == 2 && line.contains("best:"))
+            {
+                std::thread::sleep(delay);
+                break;
+            }
+        }
+        let _ = running.child.kill();
+        let done = running.finish();
+        if done.status.signal() == Some(9) {
+            kills_done += 1;
+        }
+    }
+    assert_eq!(
+        kills_done, 22,
+        "expected all 22 SIGKILL interruptions to land"
+    );
+
+    let mut finish_args = fixture.args("train", "parts", &extra_every1);
+    set_flag(&mut finish_args, "--max-steps", &max_steps_s);
+    finish_args.extend(["--resume".to_string(), text(&last_ckpt).to_string()]);
+    run_to_the_end(&refs(&finish_args));
+
+    assert_eq!(
+        ferrotensor_trainer::checkpoint::read_kept_best(parts.join("lora_adapters.safetensors"))
+            .expect("read parts best"),
+        Some(whole_best),
+        "kept best metadata diverged after 22 SIGKILL interruptions"
+    );
+    assert_eq!(
+        checkpoint(&parts, "lora_adapters.safetensors"),
+        checkpoint(&whole, "lora_adapters.safetensors"),
+        "best checkpoint tensors diverged after 22 SIGKILL interruptions"
+    );
+
+    let actual_rows = rows(&parts);
+    let actual_steps: Vec<u64> = actual_rows
+        .iter()
+        .map(|r| r["step"].as_u64().expect("step"))
+        .collect();
+    let expected_steps: Vec<u64> = (1..=(max_steps as u64)).collect();
+    assert_eq!(
+        actual_steps, expected_steps,
+        "metrics.jsonl must list every step 1..={max_steps} once and in order"
+    );
+    assert_eq!(actual_rows, expected_rows);
+}
