@@ -1047,8 +1047,8 @@ struct Loaded {
     config: Lfm2Config,
     /// The memory-mapped checkpoint, until `build_model` takes it.
     weights: std::cell::Cell<Option<WeightsContext>>,
-    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`
-    /// and `chat` apply when no `--lora` is given.
+    /// The adapter in the tail of a FerroPack file, which `eval`, `generate`,
+    /// `chat` and `serve` apply when no `--lora` is given.
     packed_adapter: Option<LoraCheckpoint>,
     f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
@@ -1283,10 +1283,10 @@ fn build_model_sharing(
     builder.build().map_err(|e| unmet(e.to_string()))
 }
 
-/// Builds the model for `eval`, `generate` and `chat` with the adapter of
-/// `--lora`; without one, with the adapter in the tail of a FerroPack file,
+/// Builds the model for `eval`, `generate`, `chat` and `serve` with the adapter
+/// of `--lora`; without one, with the adapter in the tail of a FerroPack file,
 /// if it holds one.
-fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
+pub(crate) fn build_with_adapter(base: &Loaded, lora: Option<&Path>) -> Result<Lfm2Model> {
     if let Some(path) = lora {
         let meta = adapter_metadata(path)?;
         let model = build_model(base, Some(&meta), false)?;
