@@ -65,9 +65,17 @@ struct MoParams {
     up_words: u32,
     down_words: u32,
     // The rows kernels only (zero for the others): the word of mo_tab where
-    // the section the kernel reads starts, and the first tile of the call.
+    // the section the kernel reads starts, and the first tile of the call, or
+    // for the combine the row of mo_out that its first row goes to.
     table_off: u32,
     tile0: u32,
+    // With a positive value, the up product is clamped to -swiglu_limit ..=
+    // swiglu_limit and the gate product to at most swiglu_limit before
+    // silu(gate) * up, as DeepSeek-V4's experts do; 0 clamps nothing.
+    swiglu_limit: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(0) var<uniform> mo_params: MoParams;
 
@@ -94,20 +102,22 @@ fn mo_load(i: u32) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
 }
 
-// The dot product of x (eight values, two vec4, with precomputed sum `x_sum`)
-// with the eight codes of word `w`, decoded with the scale and minimum word `sm`.
-fn mo_q4_dot(w: u32, sm: u32, x0: vec4<f32>, x1: vec4<f32>, x_sum: f32) -> f32 {
-    let sc = unpack2x16float(sm);
-    let q0 = vec4<f32>(
-        f32(w & 15u), f32((w >> 4u) & 15u), f32((w >> 8u) & 15u), f32((w >> 12u) & 15u));
-    let q1 = vec4<f32>(
-        f32((w >> 16u) & 15u), f32((w >> 20u) & 15u), f32((w >> 24u) & 15u), f32(w >> 28u));
-    return (dot(x0, q0) + dot(x1, q1)) * sc.x + x_sum * sc.y;
-}
+// mo_4bit_scale and mo_4bit_dot, for the format of the slots: moe_q4_format.wgsl or
+// moe_fp4_format.wgsl.
+%MO_4BIT%
 
 // silu(g) = g / (1 + exp(-g)), with the exponent held to +-40.
 fn mo_silu(g: f32) -> f32 {
     return g / (1.0 + exp(-clamp(g, -40.0, 40.0)));
+}
+
+// silu(gate) * up, with the clamp of swiglu_limit when it is positive.
+fn mo_swiglu(g: f32, u: f32) -> f32 {
+    let lim = mo_params.swiglu_limit;
+    if (lim > 0.0) {
+        return mo_silu(min(g, lim)) * clamp(u, -lim, lim);
+    }
+    return mo_silu(g) * u;
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -146,7 +156,7 @@ fn moe_gate_up(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
@@ -210,9 +220,9 @@ fn moe_gate_up_q4(
             let x0 = mo_x[p.x_off / 4u + 2u * c];
             let x1 = mo_x[p.x_off / 4u + 2u * c + 1u];
             let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-            g_sum += mo_q4_dot(mo_qw[base + word], mo_qw[base + codes + group], x0, x1, x_sum);
+            g_sum += mo_4bit_dot(mo_qw[base + word], mo_4bit_scale(base + codes, group), x0, x1, x_sum);
             let up = base + p.up_words;
-            u_sum += mo_q4_dot(mo_qw[up + word], mo_qw[up + codes + group], x0, x1, x_sum);
+            u_sum += mo_4bit_dot(mo_qw[up + word], mo_4bit_scale(up + codes, group), x0, x1, x_sum);
         }
     }
     mo_gred[lid] = g_sum;
@@ -226,7 +236,7 @@ fn moe_gate_up_q4(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
@@ -252,8 +262,8 @@ fn moe_down_q4(
                 let x0 = mo_act_r[j * i4 + 2u * c];
                 let x1 = mo_act_r[j * i4 + 2u * c + 1u];
                 let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-                part += mo_q4_dot(
-                    mo_qw[base + word], mo_qw[base + codes + word * 8u / p.group], x0, x1, x_sum);
+                part += mo_4bit_dot(
+                    mo_qw[base + word], mo_4bit_scale(base + codes, word * 8u / p.group), x0, x1, x_sum);
             }
             sum += mo_wt[j] * part;
         }
@@ -313,8 +323,8 @@ fn moe_scalar_gate(@builtin(local_invocation_index) lid: u32) {
 // mo_params.table_off is the word where the section a kernel reads begins
 // (entry_row for the products, row_off for the combine) and mo_params.tile0 the
 // first tile of the wave; the grid is (output rows / 8, tiles of the wave).
-// A tile always has an entry, so no workgroup returns early: the barriers are
-// reached by every thread.
+// A table that was made on the device may end with tiles without entries, whose
+// workgroups return at once.
 //
 // The rows of a tile are summed in the lanes and the tree of the one-row
 // kernels, each row on its own, so a row gets the sums of moe_gate_up and
@@ -353,6 +363,8 @@ fn moe_gate_up_rows(
     let slot_base = mo_tab[tile] * (3u * p.inter * h4);
     let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
+    // The same for all threads, so none waits at a barrier alone.
+    if (n == 0u) { return; }
     var xo: array<u32, MO_R>;
     for (var r = 0u; r < MO_R; r++) {
         xo[r] = mo_tab[p.table_off + start + min(r, n - 1u)] * h4;
@@ -392,7 +404,7 @@ fn moe_gate_up_rows(
         for (var r = 0u; r < MO_R; r++) {
             if (r < n) {
                 mo_act_w[(start + r) * p.inter + i] =
-                    mo_silu(mo_gred_r[r * 256u + lid]) * mo_ured_r[r * 256u + lid];
+                    mo_swiglu(mo_gred_r[r * 256u + lid], mo_ured_r[r * 256u + lid]);
             }
         }
     }
@@ -411,6 +423,8 @@ fn moe_down_rows(
     let tile = (p.tile0 + wg.y) * 3u;
     let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
+    // The same for all threads, so none waits at a barrier alone.
+    if (n == 0u) { return; }
     var sum: array<f32, MO_R>;
     if (o < p.hidden) {
         // The down matrix follows the 2 * inter rows of gate_up.
@@ -450,6 +464,8 @@ fn moe_gate_up_q4_rows(
     let base = mo_tab[tile] * p.slot_words;
     let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
+    // The same for all threads, so none waits at a barrier alone.
+    if (n == 0u) { return; }
     // Code words of a row, and of a whole section (where its scales start).
     let row_words = p.hidden / 8u;
     let codes = p.inter * row_words;
@@ -510,7 +526,7 @@ fn moe_gate_up_q4_rows(
         for (var r = 0u; r < MO_R; r++) {
             if (r < n) {
                 mo_act_w[(start + r) * p.inter + i] =
-                    mo_silu(mo_gred_r[r * 256u + lid]) * mo_ured_r[r * 256u + lid];
+                    mo_swiglu(mo_gred_r[r * 256u + lid], mo_ured_r[r * 256u + lid]);
             }
         }
     }
@@ -529,6 +545,8 @@ fn moe_down_q4_rows(
     let base = mo_tab[tile] * p.slot_words + p.down_words;
     let start = mo_tab[tile + 1u];
     let n = mo_tab[tile + 2u];
+    // The same for all threads, so none waits at a barrier alone.
+    if (n == 0u) { return; }
     let row_words = p.inter / 8u;
     let codes = p.hidden * row_words;
     var sum: array<f32, MO_R>;
@@ -584,7 +602,8 @@ fn moe_combine_rows(
             let e = mo_tab[k];
             sum += mo_wt[e] * mo_part[e * p.hidden + i];
         }
-        if (p.accumulate == 1u) { sum += mo_out[row * p.hidden + i]; }
-        mo_out[row * p.hidden + i] = sum;
+        let at = (p.tile0 + row) * p.hidden + i;
+        if (p.accumulate == 1u) { sum += mo_out[at]; }
+        mo_out[at] = sum;
     }
 }

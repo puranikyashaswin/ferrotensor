@@ -13,16 +13,23 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub mod admission;
+pub mod chat_template;
+pub mod deepseek_config;
+pub mod draft_config;
+pub mod engram_vocab;
 pub mod expert_store;
+pub mod muse_config;
+pub mod mx_checkpoint;
 pub mod nocache;
 pub mod pack;
 pub mod q4pack;
 pub mod q8side;
+pub mod qwen35_config;
 pub mod qwen4_config;
 pub mod qwen4_names;
 mod release;
@@ -46,6 +53,9 @@ pub enum LoaderError {
     /// A FerroPack file that is damaged, changed or not understood.
     #[error("{0}")]
     Pack(#[from] pack::PackError),
+    /// A chat template that cannot be read.
+    #[error("the chat template of the model: {0}")]
+    Template(#[from] chat_template::TemplateError),
     /// A requested tensor name is not present in any loaded file.
     #[error("Weight not found: {0}")]
     MissingWeight(String),
@@ -570,6 +580,56 @@ struct SafetensorIndex {
     weight_map: HashMap<String, String>,
 }
 
+/// The safetensors files of a model directory: those its index names, else
+/// `model.safetensors`, else `consolidated.safetensors`.
+fn shard_paths(model_dir: &Path) -> Result<Vec<PathBuf>, LoaderError> {
+    let index_path = model_dir.join("model.safetensors.index.json");
+    if index_path.exists() {
+        let index: SafetensorIndex = read_json(&index_path)?;
+        let mut shard_files: Vec<String> = index.weight_map.values().cloned().collect();
+        shard_files.sort();
+        shard_files.dedup();
+        if shard_files.is_empty() {
+            return Err(json_error(&index_path, "weight_map lists no weights"));
+        }
+
+        // Shard names come from a file the user downloaded: they must stay
+        // inside the model directory.
+        for shard in &shard_files {
+            let relative = Path::new(shard);
+            let inside = relative.components().next().is_some()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)));
+            if !inside {
+                return Err(json_error(
+                    &index_path,
+                    format!(
+                        "shard path {shard:?} is not a relative path inside the model directory"
+                    ),
+                ));
+            }
+        }
+
+        return Ok(shard_files.iter().map(|s| model_dir.join(s)).collect());
+    }
+
+    let primary = model_dir.join("model.safetensors");
+    if primary.exists() {
+        return Ok(vec![primary]);
+    }
+
+    let consolidated = model_dir.join("consolidated.safetensors");
+    if consolidated.exists() {
+        return Ok(vec![consolidated]);
+    }
+
+    Err(LoaderError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no model.safetensors, consolidated.safetensors, or model.safetensors.index.json found",
+    )))
+}
+
 /// Shape and dtype of a stored tensor.
 #[derive(Debug, Clone)]
 pub struct TensorMetadata {
@@ -668,54 +728,10 @@ impl WeightsContext {
     /// Loads a model directory: sharded files via the index, else `model.safetensors`, else `consolidated.safetensors`.
     pub fn load_model_dir<P: AsRef<Path>>(&mut self, model_dir: P) -> Result<(), LoaderError> {
         let model_dir = model_dir.as_ref();
-        let index_path = model_dir.join("model.safetensors.index.json");
-        if index_path.exists() {
-            let index: SafetensorIndex = read_json(&index_path)?;
-            let mut shard_files: Vec<String> = index.weight_map.values().cloned().collect();
-            shard_files.sort();
-            shard_files.dedup();
-            if shard_files.is_empty() {
-                return Err(json_error(&index_path, "weight_map lists no weights"));
-            }
-
-            // Shard names come from a file the user downloaded: they must stay
-            // inside the model directory.
-            for shard in &shard_files {
-                let relative = Path::new(shard);
-                let inside = relative.components().next().is_some()
-                    && relative
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_)));
-                if !inside {
-                    return Err(json_error(
-                        &index_path,
-                        format!(
-                            "shard path {shard:?} is not a relative path inside the model directory"
-                        ),
-                    ));
-                }
-            }
-
-            for shard in shard_files {
-                self.load_file(model_dir.join(&shard))?;
-            }
-            return Ok(());
+        for path in shard_paths(model_dir)? {
+            self.load_file(path)?;
         }
-
-        let primary = model_dir.join("model.safetensors");
-        if primary.exists() {
-            return self.load_file(primary);
-        }
-
-        let consolidated = model_dir.join("consolidated.safetensors");
-        if consolidated.exists() {
-            return self.load_file(consolidated);
-        }
-
-        Err(LoaderError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no model.safetensors, consolidated.safetensors, or model.safetensors.index.json found",
-        )))
+        Ok(())
     }
 
     /// Names of every tensor in the loaded files, in no particular order.

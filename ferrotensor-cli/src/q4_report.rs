@@ -14,7 +14,7 @@ pub struct Q4ReportArgs {
     /// Model directory or cached Hugging Face model id.
     #[arg(long, value_name = "DIR_OR_ID")]
     model: PathBuf,
-    /// Weights per scale and minimum, as for --q4-weights: 16, 32, 64 or 128.
+    /// Weights per scale and minimum, as for --q4-weights: 16, 32, 64, 128 or 256.
     #[arg(long, value_name = "N", default_value = "64", value_parser = crate::parse_q4_group)]
     q4_group: Q4Group,
     /// Print one JSON object with a `tensors` list.

@@ -1,0 +1,523 @@
+//! The values a chat template works with, and how Python prints them.
+
+use super::parse::Macro;
+use super::TemplateError;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::fmt::{self, Write as _};
+use std::sync::{Arc, Mutex};
+
+/// A value of a template: what a request or a configuration gives it, or what
+/// the template computes.
+///
+/// Objects keep the order of their keys, as Python dicts do, because templates
+/// print tool specifications in that order. A request is read into it with
+/// `serde`, which keeps the order of the text.
+#[derive(Clone, Debug, Default)]
+pub enum Value {
+    /// A name or a key that does not exist. It prints as nothing.
+    #[default]
+    Undefined,
+    /// `none`
+    None,
+    /// `true` or `false`
+    Bool(bool),
+    /// A whole number.
+    Int(i64),
+    /// A number with a fraction, or one beyond 64 bits.
+    Float(f64),
+    /// Text.
+    Str(Arc<str>),
+    /// A list.
+    List(Arc<Vec<Value>>),
+    /// A tuple, a list that prints with round brackets.
+    Tuple(Arc<Vec<Value>>),
+    /// An object, in the order of its keys.
+    Dict(Arc<Pairs>),
+    /// A `namespace(...)`, whose attributes a template sets.
+    #[doc(hidden)]
+    Namespace(Namespace),
+    /// A macro, or a function of the environment.
+    #[doc(hidden)]
+    Callable(Callable),
+}
+
+/// Values by name, in the order they were added.
+pub(super) type Pairs = Vec<(Arc<str>, Value)>;
+
+/// The attributes of a `namespace(...)`, shared by every copy of the value.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct Namespace(pub(super) Arc<Mutex<Pairs>>);
+
+/// What a template can call.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum Callable {
+    /// A macro of the template.
+    Macro(Arc<Macro>),
+    /// A function of the environment, by name.
+    Function(&'static str),
+    /// A method of a value, such as `items` of an object.
+    Method(Arc<Value>, Arc<str>),
+}
+
+impl Value {
+    /// Text.
+    #[must_use]
+    pub fn str(text: impl AsRef<str>) -> Self {
+        Self::Str(Arc::from(text.as_ref()))
+    }
+
+    /// A list.
+    #[must_use]
+    pub fn list(items: Vec<Value>) -> Self {
+        Self::List(Arc::new(items))
+    }
+
+    /// An object with `pairs` in their order; a later value of a key replaces an
+    /// earlier one, in the earlier one's place.
+    #[must_use]
+    pub fn dict<K: AsRef<str>>(pairs: impl IntoIterator<Item = (K, Value)>) -> Self {
+        let mut out = Pairs::new();
+        for (key, value) in pairs {
+            let key = key.as_ref();
+            match out.iter_mut().find(|(k, _)| &**k == key) {
+                Some(slot) => slot.1 = value,
+                None => out.push((Arc::from(key), value)),
+            }
+        }
+        Self::Dict(Arc::new(out))
+    }
+
+    /// The value of `key` when this is an object that has it.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Self::Dict(pairs) => pairs.iter().find(|(k, _)| &**k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The text of a string.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A tuple.
+    pub(super) fn tuple(items: Vec<Value>) -> Self {
+        Self::Tuple(Arc::new(items))
+    }
+
+    /// The items of a list or a tuple.
+    #[must_use]
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Self::List(items) | Self::Tuple(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Whether an `if` takes the value for true.
+    #[must_use]
+    pub fn truthy(&self) -> bool {
+        match self {
+            Self::Undefined | Self::None => false,
+            Self::Bool(b) => *b,
+            Self::Int(n) => *n != 0,
+            Self::Float(x) => *x != 0.0,
+            Self::Str(s) => !s.is_empty(),
+            Self::List(items) | Self::Tuple(items) => !items.is_empty(),
+            Self::Dict(pairs) => !pairs.is_empty(),
+            Self::Namespace(_) | Self::Callable(_) => true,
+        }
+    }
+
+    /// The name of the value's type in a message.
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Undefined => "an undefined value",
+            Self::None => "none",
+            Self::Bool(_) => "a boolean",
+            Self::Int(_) | Self::Float(_) => "a number",
+            Self::Str(_) => "a string",
+            Self::List(_) => "a list",
+            Self::Tuple(_) => "a tuple",
+            Self::Dict(_) => "a mapping",
+            Self::Namespace(_) => "a namespace",
+            Self::Callable(_) => "a function",
+        }
+    }
+
+    /// The number of a value, with a boolean as 0 or 1.
+    pub(super) fn number(&self) -> Option<f64> {
+        match self {
+            Self::Bool(b) => Some(f64::from(u8::from(*b))),
+            Self::Int(n) => Some(*n as f64),
+            Self::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// The whole number of a value, with a boolean as 0 or 1.
+    pub(super) fn integer(&self) -> Option<i64> {
+        match self {
+            Self::Bool(b) => Some(i64::from(*b)),
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Whether the two are equal, as `==` of Python says.
+    pub(super) fn equals(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Self::Undefined, Self::Undefined) | (Self::None, Self::None) => true,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| a.equals(b))
+            }
+            (Self::Dict(a), Self::Dict(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| other.get(k).is_some_and(|w| v.equals(w)))
+            }
+            (Self::Namespace(a), Self::Namespace(b)) => Arc::ptr_eq(&a.0, &b.0),
+            _ => match (self.integer(), other.integer()) {
+                (Some(a), Some(b)) => a == b,
+                _ => matches!((self.number(), other.number()), (Some(a), Some(b)) if a == b),
+            },
+        }
+    }
+
+    /// The items a loop runs over: those of a list, the keys of an object, the
+    /// characters of a string, and none of an undefined value.
+    pub(super) fn items(&self) -> Result<Vec<Value>, TemplateError> {
+        match self {
+            Self::Undefined => Ok(Vec::new()),
+            Self::List(items) | Self::Tuple(items) => Ok(items.to_vec()),
+            Self::Dict(pairs) => Ok(pairs.iter().map(|(k, _)| Self::Str(k.clone())).collect()),
+            Self::Str(s) => {
+                let mut one = [0_u8; 4];
+                Ok(s.chars()
+                    .map(|c| Self::str(c.encode_utf8(&mut one)))
+                    .collect())
+            }
+            other => Err(TemplateError::new(format!(
+                "{} cannot be iterated over",
+                other.kind()
+            ))),
+        }
+    }
+
+    /// The text of `{{ value }}`, which is Python's `str(value)`.
+    #[must_use]
+    pub fn display(&self) -> String {
+        match self {
+            Self::Str(s) => s.to_string(),
+            other => {
+                let mut out = String::new();
+                other.repr(&mut out);
+                out
+            }
+        }
+    }
+
+    /// Appends what Python's `repr` gives.
+    fn repr(&self, out: &mut String) {
+        match self {
+            Self::Undefined => {}
+            Self::None => out.push_str("None"),
+            Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(x) => out.push_str(&python_float(*x)),
+            Self::Str(s) => repr_str(s, out),
+            Self::List(items) | Self::Tuple(items) => {
+                let tuple = matches!(self, Self::Tuple(_));
+                out.push(if tuple { '(' } else { '[' });
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.repr(out);
+                }
+                out.push_str(match (tuple, items.len()) {
+                    (true, 1) => ",)",
+                    (true, _) => ")",
+                    (false, _) => "]",
+                });
+            }
+            Self::Dict(pairs) => {
+                out.push('{');
+                for (i, (key, value)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    repr_str(key, out);
+                    out.push_str(": ");
+                    value.repr(out);
+                }
+                out.push('}');
+            }
+            Self::Namespace(_) => out.push_str("<Namespace>"),
+            Self::Callable(_) => out.push_str("<function>"),
+        }
+    }
+
+    /// The JSON text of the value, as `json.dumps` of Python writes it.
+    ///
+    /// # Errors
+    /// A [`TemplateError`] for a value JSON does not have, such as an undefined
+    /// one.
+    pub fn to_json(&self, style: &JsonStyle) -> Result<String, TemplateError> {
+        let mut out = String::new();
+        self.write_json(style, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn write_json(
+        &self,
+        style: &JsonStyle,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), TemplateError> {
+        let line = |out: &mut String, depth: usize| {
+            if let Some(indent) = &style.indent {
+                out.push('\n');
+                for _ in 0..depth {
+                    out.push_str(indent);
+                }
+            }
+        };
+        match self {
+            Self::None => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float(x) if x.is_nan() => out.push_str("NaN"),
+            Self::Float(x) if x.is_infinite() => {
+                out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
+            }
+            Self::Float(x) => out.push_str(&python_float(*x)),
+            Self::Str(s) => write_json_str(s, style.ascii, out),
+            Self::List(items) | Self::Tuple(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&style.item);
+                    }
+                    line(out, depth + 1);
+                    item.write_json(style, depth + 1, out)?;
+                }
+                if !items.is_empty() {
+                    line(out, depth);
+                }
+                out.push(']');
+            }
+            Self::Dict(pairs) => {
+                out.push('{');
+                let mut order: Vec<&(Arc<str>, Value)> = pairs.iter().collect();
+                if style.sort_keys {
+                    order.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                for (i, (key, value)) in order.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&style.item);
+                    }
+                    line(out, depth + 1);
+                    write_json_str(key, style.ascii, out);
+                    out.push_str(&style.key);
+                    value.write_json(style, depth + 1, out)?;
+                }
+                if !pairs.is_empty() {
+                    line(out, depth);
+                }
+                out.push('}');
+            }
+            Self::Undefined | Self::Namespace(_) | Self::Callable(_) => {
+                return Err(TemplateError::new(format!(
+                    "{} has no JSON form",
+                    self.kind()
+                )))
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<&str> for Value {
+    fn from(text: &str) -> Self {
+        Self::str(text)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Self::Bool(b)
+    }
+}
+
+/// How [`Value::to_json`] writes: the arguments of `json.dumps`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonStyle {
+    /// Between two items.
+    pub item: String,
+    /// Between a key and its value.
+    pub key: String,
+    /// What a level of depth is indented by, on lines of their own; `None` for
+    /// one line.
+    pub indent: Option<String>,
+    /// Whether the keys of an object are sorted.
+    pub sort_keys: bool,
+    /// Whether characters beyond ASCII are escaped.
+    pub ascii: bool,
+}
+
+impl Default for JsonStyle {
+    /// `json.dumps(value, ensure_ascii=False)`.
+    fn default() -> Self {
+        Self {
+            item: ", ".into(),
+            key: ": ".into(),
+            indent: None,
+            sort_keys: false,
+            ascii: false,
+        }
+    }
+}
+
+fn write_json_str(text: &str, ascii: bool, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if u32::from(c) < 0x20 || (ascii && !c.is_ascii()) => {
+                let mut units = [0_u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Python's `repr` of a string: single quotes, or double ones around a text that
+/// has single quotes and no double ones.
+fn repr_str(text: &str, out: &mut String) {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+}
+
+/// A float as Python's `repr` writes it: the shortest digits that read back as
+/// the same number, with an exponent below 1e-4 and from 1e16 on.
+pub(super) fn python_float(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    let scientific = format!("{x:e}");
+    let (digits, power) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    if (-4..16).contains(&power) || x == 0.0 {
+        let text = format!("{x}");
+        return if text.contains('.') {
+            text
+        } else {
+            text + ".0"
+        };
+    }
+    let sign = if power < 0 { '-' } else { '+' };
+    format!("{digits}e{sign}{:02}", power.abs())
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::None)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Int(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+        Ok(i64::try_from(v).map_or(Value::Float(v as f64), Value::Int))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::Float(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::str(v))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::list(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut pairs: Vec<(String, Value)> = Vec::new();
+        while let Some(pair) = map.next_entry()? {
+            pairs.push(pair);
+        }
+        Ok(Value::dict(pairs))
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
