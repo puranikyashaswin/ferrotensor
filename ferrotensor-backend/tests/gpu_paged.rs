@@ -506,9 +506,24 @@ fn rows_that_share_pages_attend_as_they_would_one_by_one() {
         let q = UnifiedTensor::new(&g.ctx, &values(shape[0] * shape[1], 33), &shape);
         let run = |most: Option<u32>| {
             let out = UnifiedTensor::zeros(&g.ctx, &shape);
-            g.engine
-                .paged_attention_in_parts(&g.ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
-                .unwrap();
+            match most {
+                None => g.engine.paged_attention_with_blocks(
+                    &g.ctx,
+                    &rows,
+                    &q,
+                    (&k, &v, kv_heads),
+                    &out,
+                ),
+                Some(_) => g.engine.paged_attention_in_parts(
+                    &g.ctx,
+                    &rows,
+                    &q,
+                    (&k, &v, kv_heads),
+                    &out,
+                    most,
+                ),
+            }
+            .unwrap();
             read(&g.ctx, &out)
         };
         let (got, want) = (run(None), run(Some(16)));

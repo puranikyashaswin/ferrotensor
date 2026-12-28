@@ -859,8 +859,12 @@ mod tests {
     /// together.
     fn read(source: &str, more: &str, reply: &str) -> Vec<Piece> {
         let (format, tokenizer) = format(source);
-        let body =
-            format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], {TOOLS}{more}}}"#);
+        let tools = if format.tools {
+            format!(", {TOOLS}")
+        } else {
+            String::new()
+        };
+        let body = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}]{tools}{more}}}"#);
         let prompt = format.prompt(body.as_bytes()).expect("a prompt");
         let mut reader = format.reader(&prompt, &tokenizer);
         let ids = tokenizer.encode_continuation(reply).expect("ids");

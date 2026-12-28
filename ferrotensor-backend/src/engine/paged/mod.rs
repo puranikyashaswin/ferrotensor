@@ -410,6 +410,13 @@ pub(super) struct PagedKernels {
     selected: [OnceLock<Built<SelectedKernels>>; 2],
 }
 
+fn paged_blocks_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
 impl ComputeEngine {
     fn paged_attention_kernels(&self, ctx: &WgpuContext, v: Variant) -> Built<AttentionKernels> {
         let mut cache = self
@@ -445,21 +452,26 @@ impl ComputeEngine {
 
     /// The kernel for rows that share their pages, and the rows it takes at once: on a
     /// device whose cooperative matrices the products run on, for a cache in f16.
+    /// Opt-in via `FERROTENSOR_PAGED_BLOCKS=1|on|true` while hardware shape validation
+    /// is completed.
     fn paged_block_kernel(
+        &self,
+        ctx: &WgpuContext,
+        shape: (usize, usize, usize),
+        half: bool,
+    ) -> Option<(Arc<Kernel>, u32)> {
+        if !paged_blocks_enabled(std::env::var("FERROTENSOR_PAGED_BLOCKS").ok().as_deref()) {
+            return None;
+        }
+        self.paged_block_kernel_for_shape(ctx, shape, half)
+    }
+
+    fn paged_block_kernel_for_shape(
         &self,
         ctx: &WgpuContext,
         (heads, kv_heads, head_dim): (usize, usize, usize),
         half: bool,
     ) -> Option<(Arc<Kernel>, u32)> {
-        if std::env::var("FERROTENSOR_PAGED_BLOCKS")
-            .ok()
-            .is_some_and(|v| {
-                let s = v.trim();
-                s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
-            })
-        {
-            return None;
-        }
         let shape = BlockShape::of(heads / kv_heads.max(1), head_dim)?;
         let routed = self.coop_matmul_active() && self.coop_sixteen();
         if !half || !routed || shape.workgroup_bytes() > self.small_m_max_bytes {
@@ -602,6 +614,37 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         most: Option<u32>,
     ) -> Result<(), String> {
+        self.paged_attention_impl(ctx, rows, q, (k, v, kv_heads), out, most, false)
+    }
+
+    /// Like [`paged_attention`](Self::paged_attention), forcing the cooperative block
+    /// kernel when the device and shape support it, for shader tests.
+    ///
+    /// # Errors
+    /// As [`paged_attention`](Self::paged_attention).
+    #[doc(hidden)]
+    pub fn paged_attention_with_blocks(
+        &self,
+        ctx: &WgpuContext,
+        rows: &PagedRows,
+        q: &UnifiedTensor,
+        (k, v, kv_heads): (&UnifiedTensor, &UnifiedTensor, usize),
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        self.paged_attention_impl(ctx, rows, q, (k, v, kv_heads), out, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_impl(
+        &self,
+        ctx: &WgpuContext,
+        rows: &PagedRows,
+        q: &UnifiedTensor,
+        (k, v, kv_heads): (&UnifiedTensor, &UnifiedTensor, usize),
+        out: &UnifiedTensor,
+        most: Option<u32>,
+        force_blocks: bool,
+    ) -> Result<(), String> {
         let (heads, head_dim) = (rows.heads, rows.head_dim);
         rows.holds("the queries", q, heads * head_dim)?;
         rows.holds("the attention's output", out, heads * head_dim)?;
@@ -614,6 +657,7 @@ impl ComputeEngine {
             .ok_or_else(refused)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let blocks = match most {
+            None if force_blocks => self.paged_block_kernel_for_shape(ctx, shape, half),
             None => self.paged_block_kernel(ctx, shape, half),
             Some(_) => None,
         };
@@ -1180,6 +1224,33 @@ mod tests {
     }
 
     #[test]
+    fn paged_blocks_flag_is_opt_in() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("yes"),
+        ] {
+            assert!(
+                !super::paged_blocks_enabled(off),
+                "expected off for {off:?}"
+            );
+        }
+        for on in [
+            Some("1"),
+            Some(" 1 "),
+            Some("on"),
+            Some("ON"),
+            Some("true"),
+            Some(" True "),
+        ] {
+            assert!(super::paged_blocks_enabled(on), "expected on for {on:?}");
+        }
+    }
+
+    #[test]
     #[ignore = "needs a GPU"]
     fn rows_that_share_pages_match_on_coop_sixteen_or_emulated() {
         let ctx = pollster::block_on(crate::WgpuContext::new());
@@ -1203,12 +1274,21 @@ mod tests {
             (32, 2, 128, None),
             (32, 8, 128, Some(16)),
         ] {
+            if !super::paged_blocks_enabled(
+                std::env::var("FERROTENSOR_PAGED_BLOCKS").ok().as_deref(),
+            ) {
+                assert!(
+                    engine
+                        .paged_block_kernel(&ctx, (heads, kv_heads, head_dim), true)
+                        .is_none(),
+                    "paged_block_kernel must stay opt-in unless FERROTENSOR_PAGED_BLOCKS enables it"
+                );
+            }
             assert!(
                 engine
-                    .paged_block_kernel(&ctx, (heads, kv_heads, head_dim), true)
+                    .paged_block_kernel_for_shape(&ctx, (heads, kv_heads, head_dim), true)
                     .is_some(),
-                "paged_block_kernel must be active for ({heads}, {kv_heads}, {head_dim}) \
-                 (check FERROTENSOR_PAGED_BLOCKS)"
+                "paged_block_kernel_for_shape must be active for ({heads}, {kv_heads}, {head_dim})"
             );
             let kv_shape = [4, kv_heads, PAGE, head_dim];
             // Pre-populate every slot (0..128) with non-zero values to simulate reused pages.
@@ -1247,7 +1327,15 @@ mod tests {
                 let run = |most: Option<u32>| {
                     let out = crate::UnifiedTensor::zeros(&ctx, &q_shape);
                     engine
-                        .paged_attention_in_parts(&ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
+                        .paged_attention_impl(
+                            &ctx,
+                            &rows,
+                            &q,
+                            (&k, &v, kv_heads),
+                            &out,
+                            most,
+                            most.is_none(),
+                        )
                         .expect("paged attention");
                     pollster::block_on(out.to_vec_widened(&ctx)).expect("readback")
                 };

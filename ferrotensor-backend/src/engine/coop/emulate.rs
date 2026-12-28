@@ -626,9 +626,24 @@ mod tests {
             let q = UnifiedTensor::new(&ctx, &q, &shape);
             let run = |most: Option<u32>| {
                 let out = UnifiedTensor::zeros(&ctx, &shape);
-                engine
-                    .paged_attention_in_parts(&ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
-                    .expect("the kernels run");
+                match most {
+                    None => engine.paged_attention_with_blocks(
+                        &ctx,
+                        &rows,
+                        &q,
+                        (&k, &v, kv_heads),
+                        &out,
+                    ),
+                    Some(_) => engine.paged_attention_in_parts(
+                        &ctx,
+                        &rows,
+                        &q,
+                        (&k, &v, kv_heads),
+                        &out,
+                        most,
+                    ),
+                }
+                .expect("the kernels run");
                 pollster::block_on(out.to_vec(&ctx)).expect("a readback")
             };
             let one_by_one: Vec<f64> = run(Some(16)).iter().map(|v| f64::from(*v)).collect();
