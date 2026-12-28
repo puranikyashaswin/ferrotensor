@@ -1,6 +1,7 @@
-//! A pass of several rows with resident routing on the GPU, and its undo: the
-//! last accepted token and the drafts after it go through the layers together,
-//! and the rows that turn out wrong are taken back.
+//! A pass of several rows with GPU routing (either resident routing or exact
+//! all-resident routing), and its undo: the last accepted token and the drafts
+//! after it go through the layers together, and the rows that turn out wrong
+//! are taken back.
 //!
 //! Every operator of a layer is one function here over `[rows, width]`
 //! tensors. With 2 to 4 rows the projections of the mixers and the head read
@@ -582,17 +583,28 @@ impl Qwen4Model {
     /// Runs `tokens` in one pass with one readback and returns the logits
     /// after each of them: the last accepted token, then up to 7 drafts of the
     /// tokens after it. Call [`keep_rows`](Self::keep_rows) before anything
-    /// else runs. All rows of a layer choose among the experts that were in
-    /// its slots before the pass, and they share the late ones
+    /// else runs.
+    ///
+    /// When every layer has all its routed experts resident in identity slot
+    /// order and exact GPU routing is active (full `top_k`, no expert
+    /// skipping, no resident routing, no [`Trace`](super::Trace), and the
+    /// device supports the routed-rows kernels), every row runs its exact
+    /// experts on the GPU in full `f32` precision without router readbacks.
+    /// Otherwise active resident routing is required: all rows of a layer
+    /// choose among the experts that were in its slots before the pass, and
+    /// they share the late ones
     /// ([`ResidentOptions::late`](super::ResidentOptions::late)): which of
     /// those come follows from the drafts too, unless every missing expert is
-    /// read.
+    /// read. Attaching a [`Trace`](super::Trace) disables exact GPU routing
+    /// (because exact GPU routing does not read per-token expert picks back to
+    /// the host), so a traced `wide_step` requires active resident routing.
     ///
     /// # Errors
-    /// Returns a [`Qwen4Error`] when resident routing is not on, for no
-    /// tokens or more than [`WIDE_ROWS`], for a token outside the vocabulary,
-    /// when the sequence has no room for them, when the pass before still
-    /// waits, or when a kernel or a read fails.
+    /// Returns a [`Qwen4Error`] when neither active resident routing nor exact
+    /// all-resident GPU routing is available, for no tokens or more than
+    /// [`WIDE_ROWS`], for a token outside the vocabulary, when the sequence
+    /// has no room for them, when the pass before still waits, or when a
+    /// kernel or a read fails.
     /// After a failed kernel or read the state is unknown: call
     /// [`reset`](Self::reset).
     pub fn wide_step(
@@ -617,6 +629,9 @@ impl Qwen4Model {
         engine: &ComputeEngine,
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, Qwen4Error> {
+        if self.all_layers_gpu_routed(ctx, engine) {
+            return self.run_exact_pass(ctx, engine, tokens);
+        }
         let rows = tokens.len();
         let options = self.resident.as_ref().and_then(Resident::active_options);
         let Some(options) = options else {
@@ -720,6 +735,7 @@ impl Qwen4Model {
         let tensors: Vec<&UnifiedTensor> = parts.iter().collect();
         let logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &tensors))
             .map_err(|e| Qwen4Error(e.to_string()))?;
+        super::reject_nan_logits(&logits)?;
         let mut routes: Vec<Vec<Judged>> = (0..rows).map(|_| Vec::new()).collect();
         for (i, route) in routed.into_iter().enumerate() {
             routes[i % rows].push(route);
@@ -728,6 +744,84 @@ impl Qwen4Model {
             tokens: tokens.to_vec(),
             layers: undo,
             routes,
+        });
+        let widths: Vec<usize> = parts.iter().map(|part| values_of(part) / rows).collect();
+        Ok(joined_rows(&logits, &widths, rows))
+    }
+
+    /// [`wide_step`](Self::wide_step) when every layer has all its routed experts
+    /// resident on the GPU and exact full routing is active: zero router readbacks,
+    /// one readback at the end for all `[rows, vocab]` head logits, and full f32
+    /// precision without approximate 11-bit input rounding.
+    fn run_exact_pass(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, Qwen4Error> {
+        let rows = tokens.len();
+        let hidden = self.config.hidden;
+        let streams = self.token_rows(tokens, self.config.hc_streams)?;
+        let width = streams.len() / rows;
+        let mut x = Streams::new(vector(ctx, &streams).reshaped(&[rows, width]));
+        let shape = Qwen4AttnShape {
+            heads: self.config.heads,
+            kv_heads: self.config.kv_heads,
+            head_dim: self.config.head_dim,
+            rot_dim: self.config.rot_dim,
+        };
+        let at = (self.pos, rows);
+        let mut undo = begin_undo(ctx, engine, &mut self.undo_buffers, &self.layers, at)?;
+        let routing = (self.route_k, self.config.norm_topk_prob, 0.0);
+        for (l, undo) in undo.iter_mut().enumerate() {
+            let layer = &mut self.layers[l];
+            if let (Some(ple), Some(undo)) = (&mut layer.ple, &undo.ngram) {
+                let settled = x.settled(ctx, engine)?;
+                x = Streams::new(ngram_rows(ctx, engine, ple, settled, tokens, undo)?);
+            }
+            let mixed = layer.attn_hc.mix_streams(ctx, engine, &mut x)?;
+            let input = &mixed.block_input;
+            let block = match (&layer.mixer, &mut undo.mixer) {
+                (Mixer::Linear(gdn), MixerUndo::Linear(undo)) => {
+                    delta_rows(ctx, engine, gdn, input, (rows, false), undo)?
+                }
+                (Mixer::Attention(a), MixerUndo::Attention(undo)) => {
+                    let sizes = (&self.config, shape);
+                    attention_rows(ctx, engine, a, sizes, input, (at, false), undo.as_ref())?
+                }
+                _ => return Err(Qwen4Error(format!("layer {l} has the undo of another"))),
+            };
+            layer
+                .attn_hc
+                .combine_streams(ctx, engine, &mut x, &block, &mixed)?;
+            let mixed = layer.mlp_hc.mix_streams(ctx, engine, &mut x)?;
+            let moe = moe_block(layer, routing);
+            let out = UnifiedTensor::empty(ctx, &[rows, hidden]);
+            engine
+                .moe_block_routed_rows(ctx, &moe, &mixed.block_input, &out)
+                .map_err(Qwen4Error)?;
+            layer
+                .mlp_hc
+                .combine_streams(ctx, engine, &mut x, &out, &mixed)?;
+        }
+        self.wide_streams = match self.mtp {
+            Some(_) => Some(x.settled(ctx, engine)?.clone()),
+            None => None,
+        };
+        let last = self.mixer_hc.mix_streams(ctx, engine, &mut x)?.block_input;
+        let mut parts = Vec::with_capacity(self.head.len());
+        for (proj, _) in &self.head {
+            let of_row = |_, row: &UnifiedTensor| Ok(proj.forward(ctx, engine, row));
+            parts.push(each_row(ctx, engine, &last, (rows, proj.out_dim), of_row)?);
+        }
+        let tensors: Vec<&UnifiedTensor> = parts.iter().collect();
+        let logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &tensors))
+            .map_err(|e| Qwen4Error(e.to_string()))?;
+        super::reject_nan_logits(&logits)?;
+        self.wide = Some(WidePass {
+            tokens: tokens.to_vec(),
+            layers: undo,
+            routes: Vec::new(),
         });
         let widths: Vec<usize> = parts.iter().map(|part| values_of(part) / rows).collect();
         Ok(joined_rows(&logits, &widths, rows))
@@ -816,10 +910,17 @@ impl Qwen4Model {
             row_of(ctx, engine, all, last, width)
         });
         self.pos = start + n;
-        self.late_stats.tokens += n as u32;
         self.layer_tokens += (n * self.layers.len()) as u64;
+        if self.resident.is_none() {
+            let hits = (n * self.config.top_k) as u64;
+            for layer in &mut self.layers {
+                layer.moe.table.hits += hits;
+                layer.moe.table.tick += n as u64;
+            }
+        }
         if let Some(resident) = &mut self.resident {
             if resident.is_active() {
+                self.late_stats.tokens += n as u32;
                 let span = self.wide_span.take().unwrap_or_else(|| Span::start(ctx));
                 let share = |ns: u64| ns / n as u64;
                 let wall_ns = share(elapsed_ns(span.started));

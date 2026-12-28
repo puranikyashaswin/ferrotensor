@@ -14,7 +14,8 @@
 use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
 use crate::adapters::CheckResult;
-use crate::engine::{ComputeEngine, Epilogue, MatmulPath};
+use crate::engine::{ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, MatmulPath, RowPicks};
+use crate::q4::Q4Group;
 use crate::{ReadbackError, UnifiedTensor, WgpuContext};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -231,10 +232,144 @@ impl ComputeEngine {
         })
     }
 
-    /// Checks the cooperative-matrix kernels against the scalar ones: a
-    /// matmul on the one-pass route (`a @ b` and `a @ b^T`), one with K split, flash attention at
-    /// head size 64 (where the device has the kernels), and that none of them
-    /// counted an f16 overflow. Empty on a device without the kernels.
+    /// Runs a coop matmul against a 4-bit or 8-bit weight and compares it
+    /// with the scalar kernel on the same quantized tensor.
+    async fn coop_quant_matmul_check(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (usize, usize, usize),
+        b: &UnifiedTensor,
+        label: &str,
+    ) -> Result<CheckResult, ReadbackError> {
+        let name = format!("coop matmul {label} {m}x{k} @ {k}x{n}");
+        let a = UnifiedTensor::new(ctx, &values(m * k, 11), &[m, k]);
+        let (coop, scalar) = (
+            UnifiedTensor::empty(ctx, &[m, n]),
+            UnifiedTensor::empty(ctx, &[m, n]),
+        );
+        let ran = self.matmul_coop_config_into(ctx, false, [&a, b, &coop], None, Epilogue::STORE);
+        let scalar_ran = self.matmul_with_path_into(
+            ctx,
+            false,
+            [&a, b, &scalar],
+            MatmulPath::Previous,
+            Epilogue::STORE,
+        );
+        if ran.is_err() || scalar_ran.is_err() {
+            return Ok(failed(name));
+        }
+        let (err, peak) = compare(&coop.to_vec(ctx).await?, &scalar.to_vec(ctx).await?);
+        Ok(CheckResult {
+            name,
+            max_abs_err: err,
+            tolerance: MATMUL_TOLERANCE * peak.max(1e-3),
+        })
+    }
+
+    /// Runs the 16x16 cooperative-matrix 4-bit MoE expert rows kernels across a
+    /// full and partial tile (`[17, 3]` rows over 2 experts) and compares with
+    /// the scalar 4-bit MoE rows kernels.
+    async fn coop_moe_q4_check(&self, ctx: &WgpuContext) -> Result<CheckResult, ReadbackError> {
+        let (rows, hidden, inter, experts) = (20usize, 128usize, 64usize, 2usize);
+        let name = format!("coop moe q4 rows {rows}x{hidden}x{inter}");
+        let Ok(group) = Q4Group::new(32) else {
+            return Ok(failed(name));
+        };
+        let enc = ExpertEncoding::Q4 {
+            group: group.size() as u32,
+        };
+        let Ok(slots) = ExpertSlots::with_encoding(ctx, experts, hidden, inter, enc) else {
+            return Ok(failed(name));
+        };
+        let sec_bytes = ExpertEncoding::q4_section_bytes(hidden, inter, group.size());
+        for e in 0..experts {
+            let mut buf = vec![0u8; 3 * sec_bytes];
+            let scale = |v: Vec<f32>| v.into_iter().map(|x| x * 0.08).collect::<Vec<f32>>();
+            let seed = 30 + e as u64 * 10;
+            let Ok(g) = crate::q4::quantize_rows(
+                &scale(values(inter * hidden, seed)),
+                inter,
+                hidden,
+                group,
+            ) else {
+                return Ok(failed(name));
+            };
+            let Ok(u) = crate::q4::quantize_rows(
+                &scale(values(inter * hidden, seed + 1)),
+                inter,
+                hidden,
+                group,
+            ) else {
+                return Ok(failed(name));
+            };
+            let Ok(d) = crate::q4::quantize_rows(
+                &scale(values(hidden * inter, seed + 2)),
+                hidden,
+                inter,
+                group,
+            ) else {
+                return Ok(failed(name));
+            };
+            for (idx, words) in [&g, &u, &d].iter().enumerate() {
+                let bytes: &[u8] = bytemuck::cast_slice(words);
+                buf[idx * sec_bytes..idx * sec_bytes + bytes.len()].copy_from_slice(bytes);
+            }
+            if slots.write_slot_bytes(ctx, e, &buf).is_err() {
+                return Ok(failed(name));
+            }
+        }
+        let x_vals: Vec<f32> = values(rows * hidden, 51)
+            .into_iter()
+            .map(|v| v * 0.5)
+            .collect();
+        let mut logits_vals = vec![-6.0f32; rows * experts];
+        for r in 0..rows {
+            let e = usize::from(r >= 17);
+            logits_vals[r * experts + e] = 4.0;
+        }
+        let x = UnifiedTensor::new(ctx, &x_vals, &[rows, hidden]);
+        let logits = UnifiedTensor::new(ctx, &logits_vals, &[rows, experts]);
+        let (coop_out, scalar_out) = (
+            UnifiedTensor::zeros(ctx, &[rows, hidden]),
+            UnifiedTensor::zeros(ctx, &[rows, hidden]),
+        );
+        let picks = RowPicks {
+            experts,
+            top_k: 1,
+            shared: false,
+        };
+        let Some(coop) = self.coop.as_ref() else {
+            return Ok(failed(name));
+        };
+        let was_routed = coop.routed.swap(true, Relaxed);
+        let was_quant = coop.quant.swap(true, Relaxed);
+        let has_kernels = self.moe_coop_rows_kernels(ctx).is_some();
+        let coop_ran = if has_kernels {
+            self.moe_routed_rows(ctx, &slots, picks, (&logits, &x), &coop_out)
+        } else {
+            Err("coop moe rows kernels unavailable".to_owned())
+        };
+        coop.quant.store(false, Relaxed);
+        let scalar_ran = self.moe_routed_rows(ctx, &slots, picks, (&logits, &x), &scalar_out);
+        coop.routed.store(was_routed, Relaxed);
+        coop.quant.store(was_quant, Relaxed);
+        if coop_ran.is_err() || scalar_ran.is_err() {
+            return Ok(failed(name));
+        }
+        let (err, peak) = compare(&coop_out.to_vec(ctx).await?, &scalar_out.to_vec(ctx).await?);
+        Ok(CheckResult {
+            name,
+            max_abs_err: err,
+            tolerance: MATMUL_TOLERANCE * peak.max(1e-3),
+        })
+    }
+
+    /// Checks the cooperative-matrix kernels against the scalar ones: f16
+    /// matmuls on the one-pass route (`a @ b` and `a @ b^T`), one with K split,
+    /// 4-bit and 8-bit quantized matmuls, 16x16 4-bit MoE expert rows (where
+    /// the adapter supports them), flash attention at head size 64 (where the
+    /// device has the kernels), and that none of them counted an f16 overflow.
+    /// Empty on a device without the kernels.
     ///
     /// # Errors
     ///
@@ -252,6 +387,29 @@ impl ComputeEngine {
             self.coop_matmul_check(ctx, (32, 1024, 64), (Some(4), false), "split-K")
                 .await?,
         ];
+        if let Ok(group) = Q4Group::new(32) {
+            if let Ok(b_q4) =
+                UnifiedTensor::from_f32_as_q4(ctx, &values(128 * 96, 6), &[128, 96], group)
+            {
+                results.push(
+                    self.coop_quant_matmul_check(ctx, (64, 128, 96), &b_q4, "q4")
+                        .await?,
+                );
+            } else {
+                results.push(failed("coop matmul q4 64x128 @ 128x96".into()));
+            }
+        }
+        if let Ok(b_q8) = UnifiedTensor::from_f32_as_q8(ctx, &values(128 * 96, 7), &[128, 96]) {
+            results.push(
+                self.coop_quant_matmul_check(ctx, (64, 128, 96), &b_q8, "q8")
+                    .await?,
+            );
+        } else {
+            results.push(failed("coop matmul q8 64x128 @ 128x96".into()));
+        }
+        if self.moe_coop_rows_supported() {
+            results.push(self.coop_moe_q4_check(ctx).await?);
+        }
         // Both fragment sizes have attention kernels.
         if self.flash_coop_available() {
             results.push(self.coop_flash_check(ctx).await?);
@@ -405,5 +563,30 @@ mod tests {
         write_atomic(&path, &render(&header(), &Verdict::Fail("x".into()))).expect("write");
         assert_eq!(load(&path, &header()), Some(Verdict::Fail("x".into())));
         std::fs::remove_dir_all(&dir).expect("remove the test directory");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn coop_check_exercises_f16_q4_q8_and_moe_expert_products() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            return;
+        };
+        let results = pollster::block_on(engine.coop_check(&ctx)).expect("coop_check");
+        for needle in [
+            "coop matmul routed",
+            "coop matmul split-K",
+            "coop matmul q4",
+            "coop matmul q8",
+            "coop moe q4 rows",
+        ] {
+            assert!(
+                results.iter().any(|r| r.name.contains(needle)),
+                "missing {needle} in {results:?}"
+            );
+        }
+        for r in &results {
+            assert!(r.passed(), "self-check failed: {r:?}");
+        }
     }
 }

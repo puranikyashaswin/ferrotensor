@@ -515,20 +515,25 @@ overflow) and reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
-splits K, and the attention forward pass, on tiny shapes. The verdict is
+splits K, 4-bit and 8-bit quantized matmuls, 16x16 4-bit expert rows (where
+available), and the attention forward pass, on tiny shapes. The verdict is
 stored in `coop-check.txt` next to the autotune cache file. A failure turns the
 kernels off with one warning on stderr, and later runs on that driver skip them
 without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
 `off`, `forced`, or `refused by self-check`), and `info --check` runs the same
 checks and reports each one.
 
-Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
-too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
-built, sends them there where those kernels run; any other value counts as
-off. Off, they run on the kernels that decode the weight in f32. On, the
-weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
-the sums are f32; a value past the f16 range is clamped, counted as above and
-marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
+Matmuls against 4-bit and 8-bit base weights (and 16x16 4-bit MoE expert rows)
+have cooperative-matrix kernels too, controlled by `FERROTENSOR_COOP_QUANT`
+(read once when the engine is built): unset or empty leaves them off in
+training, `eval`, `--fast`, `--speculate mtp`, and on 8x8 adapters (Apple
+Metal), while enabling them on measured 16x16 adapters in overflow-guarded
+`serve`, `generate`, and `chat` paths with automatic `f32` step repeat; `=1`
+forces them on everywhere; any other non-empty value (such as `=0`) forces them
+off everywhere. Off, they run on the kernels that decode the weight in f32. On,
+the weight is decoded in f32 and rounded to f16, the input is rounded to f16
+and the sums are f32; a value past the f16 range is clamped, counted as above
+and marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
 `ferrotensor-backend/src/engine/coop/mod.rs` states the error bound that
 `tests/gpu_coop.rs` checks. Those tests skip on an adapter without the
 matrices.

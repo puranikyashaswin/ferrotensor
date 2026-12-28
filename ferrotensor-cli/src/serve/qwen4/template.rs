@@ -435,6 +435,10 @@ fn order_tool_results(messages: &[Json]) -> Vec<&Json> {
 pub(in crate::serve) struct Schemas(HashMap<String, HashMap<String, String>>);
 
 impl Schemas {
+    pub(in crate::serve) fn into_map(self) -> HashMap<String, HashMap<String, String>> {
+        self.0
+    }
+
     pub(super) fn from_tools(tools: &[Json]) -> Self {
         let mut functions = HashMap::new();
         for tool in tools {

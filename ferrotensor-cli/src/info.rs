@@ -179,10 +179,10 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
         if adapters.is_empty() {
             println!("\nNo GPU adapter found. Ferrotensor's CPU device still works.");
         }
-        for a in &adapters {
+        for (number, a) in adapters.iter().enumerate() {
             let mark = if a.selected { "* " } else { "  " };
             println!(
-                "\n{mark}{} ({}, {}, {})",
+                "\n{mark}{number}: {} ({}, {}, {})",
                 a.name, a.vendor, a.device_type, a.backend
             );
             if !a.driver.is_empty() {
@@ -214,7 +214,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             );
         }
         if adapters.iter().any(|a| a.selected) {
-            println!("\n* = the adapter Ferrotensor uses");
+            println!("\n* = the adapter Ferrotensor uses, unless --gpu names another number");
             println!("cooperative matrices: {}", coop_default.as_str());
         }
         if software {

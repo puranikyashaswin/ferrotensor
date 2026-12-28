@@ -19,13 +19,24 @@ const SLOTS: usize = 3;
 const STEPS: usize = 40;
 
 fn tiny() -> Option<(Qwen4Config, PathBuf)> {
+    let required = matches!(
+        std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref(),
+        Ok("parity" | "fast")
+    );
     let (Ok(dir), Ok(pack)) = (
         std::env::var("FERROTENSOR_QWEN4_TINY_FIXTURE"),
         std::env::var("FERROTENSOR_QWEN4_TINY_PACK"),
     ) else {
+        if required {
+            panic!("CI requires FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK");
+        }
         eprintln!("skipping: set FERROTENSOR_QWEN4_TINY_FIXTURE and FERROTENSOR_QWEN4_TINY_PACK");
         return None;
     };
+    assert!(
+        std::path::Path::new(&dir).exists() && std::path::Path::new(&pack).exists(),
+        "missing fixture path: dir={dir} pack={pack}"
+    );
     let text = std::fs::read_to_string(PathBuf::from(dir).join("config.json")).expect("config");
     let mut cfg = Qwen4Config::from_json(&text).expect("config");
     // A budget of four groups: the indexer selects from the twentieth token.

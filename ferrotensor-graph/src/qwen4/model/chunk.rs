@@ -11,10 +11,25 @@ use super::{
     StepTally, TokenEvent,
 };
 use ferrotensor_backend::{
-    moe_route_skipping, ComputeEngine, RowBatch, RowBuffers, RowEntry, UnifiedTensor, WgpuContext,
+    moe_route_skipping, ComputeEngine, MoeBlock, RowBatch, RowBuffers, RowEntry, UnifiedTensor,
+    WgpuContext,
 };
 use std::collections::HashMap;
 use std::time::Instant;
+
+/// Recurrent state snapshot taken on-device before a multi-token chunked call
+/// so an `f16` staging overflow can disable cooperative matrices and repeat cleanly.
+enum RecurrentBackup {
+    Empty,
+    Saved {
+        pos: usize,
+        layer_tokens: u64,
+        table_stats: Vec<(u64, u64, u64)>,
+        ple_histories: Vec<Vec<u32>>,
+        gdn_waiting: Vec<Option<usize>>,
+        tensors: Vec<UnifiedTensor>,
+    },
+}
 
 /// The experts of one token that a wave runs.
 #[derive(Debug, PartialEq, Eq)]
@@ -316,13 +331,19 @@ impl ChunkMoe<'_> {
         // The reads of the first wave start before the shared expert is
         // recorded, so the reader threads work from the first moment.
         self.issue(waves.first());
-        // The shared expert is added to zeros: `0 + shared` has the bits of
-        // `shared`, which the one-token path writes first.
         let out = UnifiedTensor::zeros(ctx, &[rows, hidden]);
-        for t in 0..rows {
+        if rows > 1 {
             engine
-                .moe_shared_expert(ctx, &moe.shared, &moe.shared_gate, &x, t, &out)
+                .moe_shared_rows(ctx, &moe.shared, &moe.shared_gate, &x, &out)
                 .map_err(Qwen4Error)?;
+        } else {
+            // The shared expert is added to zeros: `0 + shared` has the bits of
+            // `shared`, which the one-token path writes first.
+            for t in 0..rows {
+                engine
+                    .moe_shared_expert(ctx, &moe.shared, &moe.shared_gate, &x, t, &out)
+                    .map_err(Qwen4Error)?;
+            }
         }
         for (w, wave) in waves.iter().enumerate() {
             // The reads of the next wave land while this one runs. No more
@@ -370,7 +391,117 @@ impl ChunkMoe<'_> {
     }
 }
 
+/// What [`Qwen4Model::run_chunk`] computes from the final layer's streams.
+enum ChunkHead<'a> {
+    None,
+    Last,
+    Nll {
+        targets: &'a [u32],
+        out: &'a mut Vec<(f64, u32)>,
+    },
+}
+
+/// Computes `f64` cross-entropy NLL and argmax token for `targets.len()` rows split
+/// across head output chunks `parts` (`(flat_f32_rows, chunk_vocab_width)`).
+pub(in crate::qwen4) fn score_chunked_logits_nll(
+    parts: &[(Vec<f32>, usize)],
+    targets: &[u32],
+    out: &mut Vec<(f64, u32)>,
+) -> Result<(), Qwen4Error> {
+    for (r, &target_u32) in targets.iter().enumerate() {
+        let target = target_u32 as usize;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut best_id = 0u32;
+        let mut target_v = f64::NEG_INFINITY;
+        let mut col_base = 0usize;
+        for (pv, w) in parts {
+            let row = &pv[r * *w..(r + 1) * *w];
+            for (j, &val) in row.iter().enumerate() {
+                let vf = f64::from(val);
+                if vf > max_v {
+                    max_v = vf;
+                    best_id = u32::try_from(col_base + j).unwrap_or(u32::MAX);
+                }
+            }
+            if target >= col_base && target < col_base + *w {
+                target_v = f64::from(row[target - col_base]);
+            }
+            col_base += *w;
+        }
+        let mut sum_exp = 0.0f64;
+        for (pv, w) in parts {
+            let row = &pv[r * *w..(r + 1) * *w];
+            for &val in row {
+                sum_exp += (f64::from(val) - max_v).exp();
+            }
+        }
+        let nll = -(target_v - (max_v + sum_exp.ln()));
+        if !nll.is_finite() {
+            return Err(Qwen4Error(format!(
+                "non-finite NLL ({nll}) at target token {target_u32}"
+            )));
+        }
+        out.push((nll, best_id));
+    }
+    Ok(())
+}
+
+/// Notification passed to the per-chunk callback of chunked Qwen4 prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkEvent {
+    /// `usize` prompt tokens just finished on the device.
+    Ran(usize),
+    /// A cooperative-matrix `f16` overflow was detected; device state has been
+    /// restored to the start of the call and chunks will replay on `f32`.
+    Rollback,
+}
+
+/// Whether chunked prefill should continue to the next chunk or stop early
+/// (for example on a request timeout or disconnected client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkStep {
+    /// Run remaining chunks.
+    Continue,
+    /// Stop after the chunks already run.
+    Stop,
+}
+
 impl Qwen4Model {
+    /// Runs `tokens` in order, `chunk` of them at a time, and returns `(nll, top1_id)`
+    /// in `f64` for every position `0..tokens.len() - 1` predicting `tokens[pos + 1]`.
+    ///
+    /// # Errors
+    /// As [`prefill_chunked`](Self::prefill_chunked), or if any logit is non-finite.
+    pub fn prefill_nll(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+    ) -> Result<Vec<(f64, u32)>, Qwen4Error> {
+        if tokens.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let step = chunk.max(1);
+        let mut out = Vec::with_capacity(tokens.len() - 1);
+        let mut base = 0usize;
+        for part in tokens.chunks(step) {
+            let end = (base + part.len() + 1).min(tokens.len());
+            let targets = &tokens[base + 1..end];
+            self.run_chunk(
+                ctx,
+                engine,
+                part,
+                ChunkHead::Nll {
+                    targets,
+                    out: &mut out,
+                },
+            )?;
+            base += part.len();
+        }
+        Ok(out)
+    }
+
     /// Runs `tokens` in order, `chunk` of them at a time, and returns the
     /// logits after the last. The result is that of
     /// [`prefill`](Self::prefill) up to rounding: the sums of a chunk are
@@ -387,18 +518,46 @@ impl Qwen4Model {
         tokens: &[u32],
         chunk: usize,
     ) -> Result<Vec<f32>, Qwen4Error> {
-        if chunk <= 1 {
-            return self.prefill(ctx, engine, tokens);
-        }
+        self.prefill_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(ChunkStep::Continue))
+    }
+
+    /// As [`prefill_chunked`](Self::prefill_chunked), calling `on_chunk` after
+    /// each chunk of tokens (and on overflow rollback before replaying on `f32`)
+    /// so callers can inspect memory, check deadlines, or stop early while
+    /// keeping one overflow guard over the whole prompt.
+    ///
+    /// # Errors
+    /// As [`prefill_chunked`](Self::prefill_chunked) or when `on_chunk` fails.
+    pub fn prefill_chunked_with<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        mut on_chunk: F,
+    ) -> Result<Vec<f32>, Qwen4Error>
+    where
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
+    {
         if tokens.is_empty() {
             return Err(Qwen4Error("no tokens to run".to_string()));
         }
-        let mut logits = Vec::new();
-        let last = tokens.len().div_ceil(chunk) - 1;
-        for (i, part) in tokens.chunks(chunk).enumerate() {
-            logits = self.run_chunk(ctx, engine, part, i == last)?;
+        if chunk <= 1 {
+            let mut logits = Vec::new();
+            let last = tokens.len() - 1;
+            for (i, &token) in tokens.iter().enumerate() {
+                if i == last {
+                    logits = self.step(ctx, engine, token)?;
+                } else {
+                    self.advance(ctx, engine, token)?;
+                }
+                if matches!(on_chunk(self, ChunkEvent::Ran(1))?, ChunkStep::Stop) {
+                    break;
+                }
+            }
+            return Ok(logits);
         }
-        Ok(logits)
+        self.run_chunked(ctx, engine, tokens, chunk, true, on_chunk)
     }
 
     /// Runs `tokens` in order, `chunk` of them at a time, for the state only,
@@ -413,25 +572,290 @@ impl Qwen4Model {
         tokens: &[u32],
         chunk: usize,
     ) -> Result<(), Qwen4Error> {
+        self.advance_chunked_with(ctx, engine, tokens, chunk, |_, _| Ok(ChunkStep::Continue))
+    }
+
+    /// As [`advance_chunked`](Self::advance_chunked), calling `on_chunk` after
+    /// each chunk of tokens (and on overflow rollback before replaying on `f32`).
+    ///
+    /// # Errors
+    /// As [`advance_chunked`](Self::advance_chunked) or when `on_chunk` fails.
+    pub fn advance_chunked_with<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        mut on_chunk: F,
+    ) -> Result<(), Qwen4Error>
+    where
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
+    {
+        if tokens.is_empty() {
+            return Ok(());
+        }
         if chunk <= 1 {
             for &token in tokens {
                 self.advance(ctx, engine, token)?;
+                if matches!(on_chunk(self, ChunkEvent::Ran(1))?, ChunkStep::Stop) {
+                    break;
+                }
             }
             return Ok(());
         }
-        for part in tokens.chunks(chunk) {
-            self.run_chunk(ctx, engine, part, false)?;
-        }
+        self.run_chunked(ctx, engine, tokens, chunk, false, on_chunk)?;
         Ok(())
     }
 
-    /// One chunk through the layers; without `head` the logits are empty.
+    fn run_chunked<F>(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        tokens: &[u32],
+        chunk: usize,
+        want_last_logits: bool,
+        mut on_chunk: F,
+    ) -> Result<Vec<f32>, Qwen4Error>
+    where
+        F: FnMut(&mut Self, ChunkEvent) -> Result<ChunkStep, Qwen4Error>,
+    {
+        let guard = tokens.len() > 1
+            && (engine.coop_quant_active() || (self.f16_weights && engine.coop_matmul_active()));
+        let ov_before = if guard {
+            pollster::block_on(engine.coop_f16_overflows(ctx)).map_err(|e| {
+                Qwen4Error(format!(
+                    "cannot read cooperative-matrix overflow counter: {e}"
+                ))
+            })?
+        } else {
+            0
+        };
+        let backup = guard.then(|| self.capture_recurrent_backup(ctx, engine));
+        let mut retried = false;
+        let mut active = tokens;
+        let mut need_logits = want_last_logits;
+        loop {
+            let mut logits = Vec::new();
+            let mut chunk_err: Option<Qwen4Error> = None;
+            let mut cb_err: Option<Qwen4Error> = None;
+            let mut stopped_early = false;
+            let mut ran_tokens = 0usize;
+            let last = active.len().div_ceil(chunk) - 1;
+            for (i, part) in active.chunks(chunk).enumerate() {
+                let mode = if need_logits && i == last {
+                    ChunkHead::Last
+                } else {
+                    ChunkHead::None
+                };
+                match self.run_chunk(ctx, engine, part, mode) {
+                    Ok(v) => {
+                        logits = v;
+                        ran_tokens += part.len();
+                        match on_chunk(self, ChunkEvent::Ran(part.len())) {
+                            Ok(ChunkStep::Continue) => {}
+                            Ok(ChunkStep::Stop) => {
+                                stopped_early = true;
+                                break;
+                            }
+                            Err(e) => {
+                                cb_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        chunk_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if guard && !retried && engine.coop_matmul_active() {
+                let ov_after = pollster::block_on(engine.coop_f16_overflows(ctx)).map_err(|e| {
+                    Qwen4Error(format!(
+                        "cannot read cooperative-matrix overflow counter: {e}"
+                    ))
+                })?;
+                if ov_after > ov_before {
+                    let grown = ov_after - ov_before;
+                    self.last_coop_overflows += grown;
+                    engine.disable_coop();
+                    if let Some(ref snap) = backup {
+                        self.restore_recurrent_backup(ctx, engine, snap)?;
+                    }
+                    let rollback_res = on_chunk(self, ChunkEvent::Rollback);
+                    if let Some(e) = cb_err {
+                        return Err(e);
+                    }
+                    rollback_res?;
+                    if stopped_early {
+                        if ran_tokens == 0 {
+                            return Ok(Vec::new());
+                        }
+                        if ran_tokens < active.len() {
+                            active = &active[..ran_tokens];
+                            need_logits = false;
+                        }
+                    }
+                    retried = true;
+                    continue;
+                }
+            }
+            if let Some(e) = chunk_err {
+                return Err(e);
+            }
+            if let Some(e) = cb_err {
+                return Err(e);
+            }
+            return Ok(logits);
+        }
+    }
+
+    fn capture_recurrent_backup(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+    ) -> RecurrentBackup {
+        if self.pos == 0 {
+            return RecurrentBackup::Empty;
+        }
+        let mut ple_histories = Vec::new();
+        let mut tensors = Vec::new();
+        let mut gdn_waiting = Vec::new();
+        let mut table_stats = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            table_stats.push((
+                layer.moe.table.hits,
+                layer.moe.table.misses,
+                layer.moe.table.tick,
+            ));
+            if let Some(ple) = &layer.ple {
+                ple_histories.push(ple.hasher().history().to_vec());
+                let src = ple.conv_state();
+                let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                engine.copy_tensor(ctx, src, &copy, 0);
+                tensors.push(copy);
+            }
+            match &layer.mixer {
+                Mixer::Linear(gdn) => {
+                    for src in gdn.state_tensors() {
+                        let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                        engine.copy_tensor(ctx, src, &copy, 0);
+                        tensors.push(copy);
+                    }
+                    if let Some(list) = gdn.updates() {
+                        let pending = list.pending();
+                        gdn_waiting.push(Some(pending));
+                        if pending > 0 {
+                            let src = list.tensor();
+                            let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                            engine.copy_tensor(ctx, src, &copy, 0);
+                            tensors.push(copy);
+                        }
+                    } else {
+                        gdn_waiting.push(None);
+                    }
+                }
+                Mixer::Attention(a) => {
+                    if let Some(ix) = &a.indexer {
+                        let src = &ix.krows;
+                        let copy = UnifiedTensor::empty_shared(ctx, &src.shape, src.dtype);
+                        engine.copy_tensor(ctx, src, &copy, 0);
+                        tensors.push(copy);
+                    }
+                }
+            }
+        }
+        RecurrentBackup::Saved {
+            pos: self.pos,
+            layer_tokens: self.layer_tokens,
+            table_stats,
+            ple_histories,
+            gdn_waiting,
+            tensors,
+        }
+    }
+
+    fn restore_recurrent_backup(
+        &mut self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        backup: &RecurrentBackup,
+    ) -> Result<(), Qwen4Error> {
+        match backup {
+            RecurrentBackup::Empty => {
+                let saved_ov = self.last_coop_overflows;
+                self.reset(ctx);
+                self.last_coop_overflows = saved_ov;
+                self.layer_tokens = 0;
+                for layer in &mut self.layers {
+                    layer.moe.table.hits = 0;
+                    layer.moe.table.misses = 0;
+                    layer.moe.table.tick = 0;
+                }
+                Ok(())
+            }
+            RecurrentBackup::Saved {
+                pos,
+                layer_tokens,
+                table_stats,
+                ple_histories,
+                gdn_waiting,
+                tensors,
+            } => {
+                let mut h_idx = 0usize;
+                let mut t_idx = 0usize;
+                let mut g_idx = 0usize;
+                for (layer, &(hits, misses, tick)) in self.layers.iter_mut().zip(table_stats) {
+                    layer.moe.table.hits = hits;
+                    layer.moe.table.misses = misses;
+                    layer.moe.table.tick = tick;
+                    if let Some(ple) = &mut layer.ple {
+                        ple.hasher_mut().set_history(&ple_histories[h_idx])?;
+                        h_idx += 1;
+                        engine.copy_tensor(ctx, &tensors[t_idx], ple.conv_state(), 0);
+                        t_idx += 1;
+                    }
+                    match &mut layer.mixer {
+                        Mixer::Linear(gdn) => {
+                            for dst in gdn.state_tensors() {
+                                engine.copy_tensor(ctx, &tensors[t_idx], dst, 0);
+                                t_idx += 1;
+                            }
+                            let pending = gdn_waiting[g_idx];
+                            g_idx += 1;
+                            if let (Some(list), Some(n)) = (gdn.updates(), pending) {
+                                if n > 0 {
+                                    engine.copy_tensor(ctx, &tensors[t_idx], list.tensor(), 0);
+                                    t_idx += 1;
+                                }
+                                list.restore(n)?;
+                            }
+                        }
+                        Mixer::Attention(a) => {
+                            if let Some(ix) = &a.indexer {
+                                engine.copy_tensor(ctx, &tensors[t_idx], &ix.krows, 0);
+                                t_idx += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.waiting = None;
+                }
+                self.pos = *pos;
+                self.layer_tokens = *layer_tokens;
+                Ok(())
+            }
+        }
+    }
+
+    /// One chunk through the layers; without `ChunkHead::Last` the returned logits are empty.
     fn run_chunk(
         &mut self,
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         tokens: &[u32],
-        head: bool,
+        head: ChunkHead<'_>,
     ) -> Result<Vec<f32>, Qwen4Error> {
         let Qwen4Config {
             hidden,
@@ -491,21 +915,23 @@ impl Qwen4Model {
             head_dim: self.config.head_dim,
             rot_dim: self.config.rot_dim,
         };
-        // The buffers of the batched expert calls, made at the first chunk
-        // and again only for a larger one.
-        let entries = rows * self.route_k.max(top_k);
-        if self
-            .row_buffers
-            .as_ref()
-            .is_none_or(|(have, _)| *have < rows)
-        {
-            let made = RowBuffers::with_capacity(ctx, &self.layers[0].moe.experts, rows, entries)
-                .map_err(Qwen4Error)?;
-            self.row_buffers = Some((rows, made));
+        let all_gpu = self.all_layers_gpu_routed(ctx, engine);
+        // The buffers of the batched expert calls, made at the first host-routed
+        // chunk and again only for a larger one.
+        if !all_gpu {
+            let entries = rows * self.route_k.max(top_k);
+            if self
+                .row_buffers
+                .as_ref()
+                .is_none_or(|(have, _)| *have < rows)
+            {
+                let made =
+                    RowBuffers::with_capacity(ctx, &self.layers[0].moe.experts, rows, entries)
+                        .map_err(Qwen4Error)?;
+                self.row_buffers = Some((rows, made));
+            }
         }
-        let Some((_, buffers)) = self.row_buffers.as_ref() else {
-            return Err(Qwen4Error("the row buffers are missing".to_string()));
-        };
+        let gpu_route = self.exact_gpu_routing();
         for l in 0..layers {
             let layer = &mut self.layers[l];
             if let Some(ple) = &mut layer.ple {
@@ -530,8 +956,11 @@ impl Qwen4Model {
             // The expert block of the last layer feeds only the head, and
             // the head reads only the last token (a trace wants the picks
             // of every token, the draft head the streams).
-            let tail = l + 1 == layers && trace.is_none() && self.mtp.is_none();
-            if tail && !head {
+            let tail = l + 1 == layers
+                && trace.is_none()
+                && self.mtp.is_none()
+                && !matches!(head, ChunkHead::Nll { .. });
+            if tail && matches!(head, ChunkHead::None) {
                 break;
             }
             x = layer.attn_hc.combine(ctx, engine, &x, &block, &mixed)?;
@@ -539,38 +968,68 @@ impl Qwen4Model {
                 x = row_of(ctx, engine, &x, rows - 1, total);
             }
             let mixed = layer.mlp_hc.mix(ctx, engine, &x)?;
-            let chunk = ChunkMoe {
-                config: &self.config,
-                source: self.source.as_ref(),
-                pool: self.read_ahead.as_ref(),
-                layer: l,
-                route_k: self.route_k,
-                skip_beta: self.skip_experts,
-                buffers,
-            };
-            let (moe_out, picks) = chunk.forward(
-                ctx,
-                engine,
-                &mut layer.moe,
-                &mixed.block_input,
-                &mut tally,
-                self.resident.as_mut(),
-            )?;
-            self.layer_tokens += picks.len() as u64;
-            if trace.is_some() {
-                for (t, token_picks) in picks.iter().enumerate() {
-                    // As in a step: the unused entries of a token that
-                    // skipped experts repeat its last pick.
-                    let mut last = 0;
-                    let at = (t * layers + l) * top_k;
-                    for (i, id) in routes[at..at + top_k].iter_mut().enumerate() {
-                        if let Some(&pick) = token_picks.get(i) {
-                            last = u16::try_from(pick).unwrap_or(u16::MAX);
+            let moe_out = if gpu_route
+                && layer
+                    .moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            {
+                let moe_rows = mixed.block_input.shape.iter().product::<usize>() / hidden;
+                let out = UnifiedTensor::empty(ctx, &[moe_rows, hidden]);
+                let moe = &mut layer.moe;
+                let block = MoeBlock {
+                    router: &moe.router,
+                    experts: &moe.experts,
+                    shared: &moe.shared,
+                    shared_gate: &moe.shared_gate,
+                    top_k: self.route_k,
+                    norm_topk_prob: self.config.norm_topk_prob,
+                    skip_beta: 0.0,
+                };
+                engine
+                    .moe_block_routed_rows(ctx, &block, &mixed.block_input, &out)
+                    .map_err(Qwen4Error)?;
+                moe.table.hits += (moe_rows * top_k) as u64;
+                moe.table.tick += moe_rows as u64;
+                self.layer_tokens += moe_rows as u64;
+                out
+            } else {
+                let Some((_, buffers)) = self.row_buffers.as_ref() else {
+                    return Err(Qwen4Error("the row buffers are missing".to_string()));
+                };
+                let chunk = ChunkMoe {
+                    config: &self.config,
+                    source: self.source.as_ref(),
+                    pool: self.read_ahead.as_ref(),
+                    layer: l,
+                    route_k: self.route_k,
+                    skip_beta: self.skip_experts,
+                    buffers,
+                };
+                let (moe_out, picks) = chunk.forward(
+                    ctx,
+                    engine,
+                    &mut layer.moe,
+                    &mixed.block_input,
+                    &mut tally,
+                    self.resident.as_mut(),
+                )?;
+                self.layer_tokens += picks.len() as u64;
+                if trace.is_some() {
+                    for (t, token_picks) in picks.iter().enumerate() {
+                        // As in a step: the unused entries of a token that
+                        // skipped experts repeat its last pick.
+                        let mut last = 0;
+                        let at = (t * layers + l) * top_k;
+                        for (i, id) in routes[at..at + top_k].iter_mut().enumerate() {
+                            if let Some(&pick) = token_picks.get(i) {
+                                last = u16::try_from(pick).unwrap_or(u16::MAX);
+                            }
+                            *id = last;
                         }
-                        *id = last;
                     }
                 }
-            }
+                moe_out
+            };
             x = layer.mlp_hc.combine(ctx, engine, &x, &moe_out, &mixed)?;
         }
         if let Some(mtp) = self.mtp.as_mut() {
@@ -578,20 +1037,54 @@ impl Qwen4Model {
             self.last_streams = Some(row_of(ctx, engine, &x, rows - 1, total));
         }
         let mut logits = Vec::new();
-        if head {
-            let x = row_of(ctx, engine, &x, rows - 1, total);
-            let last = self.mixer_hc.mix(ctx, engine, &x)?;
-            logits.reserve(vocab);
-            for (proj, _) in &self.head {
-                let part = proj.forward(ctx, engine, &last.block_input);
-                logits.extend(
-                    pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?,
-                );
+        match head {
+            ChunkHead::Last => {
+                let x = row_of(ctx, engine, &x, rows - 1, total);
+                let last = self.mixer_hc.mix(ctx, engine, &x)?;
+                let parts: Vec<UnifiedTensor> = self
+                    .head
+                    .iter()
+                    .map(|(proj, _)| proj.forward(ctx, engine, &last.block_input))
+                    .collect();
+                let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+                logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &refs))
+                    .map_err(|e| Qwen4Error(e.to_string()))?;
+                super::reject_nan_logits(&logits)?;
             }
-        } else {
-            // No readback ends this chunk, so its kernels are handed to the
-            // GPU here and run while the host prepares the next one.
-            ctx.flush();
+            ChunkHead::Nll { targets, out } => {
+                for start in (0..targets.len()).step_by(16) {
+                    let sub = (targets.len() - start).min(16);
+                    let x_sub = UnifiedTensor::empty(ctx, &[sub, total]);
+                    engine.copy_tensor_slice(
+                        ctx,
+                        &x,
+                        start * total * 4,
+                        &x_sub,
+                        0,
+                        sub * total * 4,
+                    );
+                    let mixed = self.mixer_hc.mix(ctx, engine, &x_sub)?;
+                    let parts: Vec<UnifiedTensor> = self
+                        .head
+                        .iter()
+                        .map(|(proj, _)| proj.forward_rows(ctx, engine, &mixed.block_input, sub))
+                        .collect();
+                    let refs: Vec<&UnifiedTensor> = parts.iter().collect();
+                    let raw = pollster::block_on(UnifiedTensor::read_many(ctx, &refs))
+                        .map_err(|e| Qwen4Error(e.to_string()))?;
+                    let mut part_vecs = Vec::with_capacity(parts.len());
+                    for (t, v) in parts.iter().zip(raw) {
+                        super::reject_nan_logits(&v)?;
+                        part_vecs.push((v, t.shape[1]));
+                    }
+                    score_chunked_logits_nll(&part_vecs, &targets[start..start + sub], out)?;
+                }
+            }
+            ChunkHead::None => {
+                // No readback ends this chunk, so its kernels are handed to the
+                // GPU here and run while the host prepares the next one.
+                ctx.flush();
+            }
         }
         if let (Some(trace), Some((started, gpu_wait))) = (trace, started) {
             // The clocks and the reads belong to the chunk as a whole: each

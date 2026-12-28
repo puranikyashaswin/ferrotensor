@@ -333,6 +333,16 @@ struct ModelArgs {
     /// Compute device.
     #[arg(long, value_enum, default_value_t = Device::Auto)]
     device: Device,
+    /// The GPU to run on, by its number in `ferrotensor info` (default: the one marked
+    /// there). `serve` takes several for Muse Glimmer, as `0,1`, and gives each a part of
+    /// the layers: room for a model that does not fit on one GPU, not more speed.
+    #[arg(
+        long,
+        value_name = "N",
+        value_delimiter = ',',
+        conflicts_with = "device"
+    )]
+    gpu: Vec<usize>,
     /// Store frozen base weights as f32 instead of the default f16. f16 halves
     /// their memory and computation stays f32; on SmolLM2-1.7B the held-out
     /// loss after LoRA differs by under 0.002. Weights that train are always f32.
@@ -416,7 +426,7 @@ struct Q4Args {
         requires = "q4_weights"
     )]
     q4_skip: Vec<String>,
-    /// With --q4-weights: weights per scale and minimum: 16, 32, 64 or 128
+    /// With --q4-weights: weights per scale and minimum: 16, 32, 64, 128 or 256
     /// (4 + 32 / N bits per weight). Default 64.
     #[arg(long, value_name = "N", value_parser = parse_q4_group, requires = "q4_weights")]
     q4_group: Option<Q4Group>,
@@ -1064,6 +1074,30 @@ async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<Loaded> {
     load_base_with(args, timing, false).await
 }
 
+/// The device `--device` asks for and an engine on it.
+async fn open_device(
+    args: &ModelArgs,
+    timing: KernelTiming,
+) -> Result<(Arc<WgpuContext>, Arc<ComputeEngine>)> {
+    let (power, fallback) = match args.device {
+        Device::Auto | Device::Gpu => (
+            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
+            false,
+        ),
+        Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
+    };
+    let ctx = match args.gpu[..] {
+        [] => WgpuContext::try_new_with_timing(power, fallback, timing).await?,
+        [number] => WgpuContext::try_new_at(number, timing).await?,
+        _ => return Err(unmet(
+            "one GPU runs this: only `serve` divides a model over several, and only Muse Glimmer",
+        )),
+    };
+    let ctx = Arc::new(ctx);
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    Ok((ctx, engine))
+}
+
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
@@ -1082,15 +1116,7 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
     let dir = &source.path().to_path_buf();
     let weights = source.into_weights()?;
 
-    let (power, fallback) = match args.device {
-        Device::Auto | Device::Gpu => (
-            ferrotensor_backend::wgpu::PowerPreference::HighPerformance,
-            false,
-        ),
-        Device::Cpu => (ferrotensor_backend::wgpu::PowerPreference::LowPower, true),
-    };
-    let ctx = Arc::new(WgpuContext::try_new_with_timing(power, fallback, timing).await?);
-    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let (ctx, engine) = open_device(args, timing).await?;
     if !quiet {
         eprintln!("device: {}", ctx.adapter_info());
         eprintln!(
@@ -1740,7 +1766,7 @@ async fn evaluate(
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
 /// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
-/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
+/// 8-bit ones when quantized cooperative routing is active.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -1752,7 +1778,8 @@ const FLASH_COOP_MIN_ROWS: usize = 32;
 /// the f32 kernels and needs no check or counter readback.
 fn coop_may_run(base: &Loaded, rows: usize) -> bool {
     rows >= FLASH_COOP_MIN_ROWS
-        || (rows >= COOP_MIN_ROWS && (base.f16_weights || base.engine.coop_quant_active()))
+        || (rows >= COOP_MIN_ROWS
+            && ((base.f16_weights && !base.q8) || base.engine.coop_quant_active()))
 }
 
 /// Whether a coop-fallback warning has been printed in this process.
@@ -1788,16 +1815,24 @@ async fn coop_overflow_fallback(base: &Loaded, before: Option<u64>) -> Result<Op
     if grown == 0 {
         return Ok(None);
     }
-    base.engine.disable_coop();
+    coop_overflowed(&base.engine, grown);
+    Ok(Some(grown))
+}
+
+/// Turns the cooperative-matrix kernels off for the rest of the process after `grown`
+/// values left the f16 range in them, and says so once on stderr. The caller runs the
+/// forward again.
+fn coop_overflowed(engine: &ComputeEngine, grown: u64) {
+    engine.disable_coop();
     if !COOP_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
             "warning: {grown} values went past the f16 range in the cooperative-matrix \
-             kernels; they are off for the rest of this run and the forward pass is \
-             run again on the f32 kernels (set FERROTENSOR_EXPERIMENTAL=0 to start \
-             without them)"
+             kernels; they are off for the rest of this process, which runs slower from \
+             here on, and the forward pass is run again on the f32 kernels (set \
+             FERROTENSOR_COOP_QUANT=0 to keep 4-bit and 8-bit products on f32, or \
+             FERROTENSOR_EXPERIMENTAL=0 to start without cooperative-matrix kernels)"
         );
     }
-    Ok(Some(grown))
 }
 
 /// The loss and token count of [`evaluate`], and how many f16 overflows made
@@ -1948,6 +1983,7 @@ struct EvalSummary {
 
 async fn generate(args: GenerateArgs) -> Result<()> {
     if let Some(input) = qwen4_run::detect(&args.model.model) {
+        qwen4_run::refuse_gpu_number(&args.model)?;
         return qwen4_run::generate(args, input).await;
     }
     if args.qwen4.read_ahead() != ReadAheadArg::Off {
@@ -1962,6 +1998,7 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         ));
     }
     let base = load_base(&args.model, profile_report::kernel_timing(args.profile)).await?;
+    base.engine.enable_inference_coop_quant();
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     if !args.no_kv_cache {
         fuse_for_decode(&base, &mut model)?;
@@ -2195,12 +2232,11 @@ impl DecodeCache {
 struct Prompt {
     ids: Vec<u32>,
     stop: Vec<u32>,
-    /// Strings that end the reply once the text streamed so far holds one,
-    /// as the stop sequences of `serve` do. The token that completes the
+    /// Strings that end the reply once the text streamed so far holds one. The token that completes the
     /// string is the last one decoded, and the caller drops the string.
     stop_text: Vec<String>,
-    /// A flag the caller sets to end the reply early, as `serve` does when
-    /// the client goes away.
+    /// A flag the caller sets to end the reply early, as the full-screen chat
+    /// does on Esc.
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -2356,8 +2392,10 @@ async fn generate_tokens(
     let mut f16_overflows = 0u64;
     // The prompt's pass is the one that can run on the cooperative-matrix
     // kernels (one-token passes are too short for them). When their f16
-    // staging overflowed, the pass runs again on the f32 kernels.
+    // staging overflowed, the pass runs again on the f32 kernels with the
+    // sampler generator restored to its state before the step.
     let (mut next, first_picks) = loop {
+        let saved_sampler = sampler.clone();
         let logits = no_grad(|| match cache.as_deref_mut() {
             Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
             None => last_row_logits(base, model, &tokens),
@@ -2372,6 +2410,7 @@ async fn generate_tokens(
         match coop_overflow_fallback(base, coop_before).await? {
             Some(grown) => {
                 f16_overflows += grown;
+                *sampler = saved_sampler;
                 if let Some(c) = cache.as_deref_mut() {
                     // The keys and values of the rerun overwrite the same positions.
                     c.ids.truncate(cached_tokens);
@@ -2447,11 +2486,26 @@ async fn generate_tokens(
         if generated.len() == max_new || prompt.halted(&printed) {
             break;
         }
-        let logits = no_grad(|| match cache.as_deref_mut() {
-            Some(c) => c.feed(base, model, &[next]),
-            None => last_row_logits(base, model, &tokens),
-        });
-        next = sample_last_row(base, sampler, &logits.data).await?;
+        let step_before = if cache.is_none() && coop_may_run(base, tokens.len()) {
+            coop_overflows_before(base).await?
+        } else {
+            None
+        };
+        next = loop {
+            let saved_sampler = sampler.clone();
+            let logits = no_grad(|| match cache.as_deref_mut() {
+                Some(c) => c.feed(base, model, &[next]),
+                None => last_row_logits(base, model, &tokens),
+            });
+            let picked = sample_last_row(base, sampler, &logits.data).await?;
+            match coop_overflow_fallback(base, step_before).await? {
+                Some(grown) => {
+                    f16_overflows += grown;
+                    *sampler = saved_sampler;
+                }
+                None => break picked,
+            }
+        };
         decode_steps += 1;
     }
     Ok(Decoded {
@@ -4457,7 +4511,7 @@ mod tests {
             for alone in [&flags[1..3], &flags[3..5], &flags[5..]] {
                 assert!(parse(&with(alone)).is_err(), "{alone:?} needs --q4-weights");
             }
-            for bad in ["48", "256", "x"] {
+            for bad in ["48", "512", "x"] {
                 let err = parse(&with(&["--q4-weights", "--q4-group", bad]))
                     .unwrap_err()
                     .to_string();
@@ -5048,6 +5102,7 @@ mod tests {
             &ModelArgs {
                 model: dir.to_path_buf(),
                 device: Device::Auto,
+                gpu: Vec::new(),
                 f32_weights,
                 f16_weights: false,
                 q4_weights: false,
