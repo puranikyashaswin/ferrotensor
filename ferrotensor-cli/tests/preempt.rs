@@ -787,3 +787,159 @@ fn a_resume_on_reordered_data_does_not_take_up_the_position() {
         done.stderr
     );
 }
+
+fn set_flag(args: &mut [String], flag: &str, value: &str) {
+    let at = args
+        .iter()
+        .position(|a| a == flag)
+        .expect("flag present in Fixture::args");
+    args[at + 1] = value.to_string();
+}
+
+/// Real-process SIGKILL after a periodic save (steps logged past the last
+/// checkpoint) followed by `--resume` without touching any files in `--out`.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_sigkill_after_a_periodic_save_resumes_cleanly_without_manual_cleanup() {
+    let fixture = Fixture::new("sigkill-train-metrics");
+    let extra = ["--save-every", "4"];
+    let mut whole_args = fixture.args("train", "whole", &extra);
+    set_flag(&mut whole_args, "--max-steps", "10");
+    run_to_the_end(&refs(&whole_args));
+
+    let mut parts_args = fixture.args("train", "parts", &extra);
+    set_flag(&mut parts_args, "--max-steps", "10");
+    let mut running = Running::start(&refs(&parts_args));
+    // Wait until step 7 is logged (steps 5 and 6 are already flushed past the
+    // step 4 periodic checkpoint).
+    running.wait_for_step(7);
+    running.child.kill().expect("SIGKILL");
+    let killed = running.finish();
+    assert_eq!(killed.status.signal(), Some(9), "{}", killed.stderr);
+
+    let (whole, parts) = (
+        fixture.dir.path().join("whole"),
+        fixture.dir.path().join("parts"),
+    );
+    let adapter = parts.join("lora_adapters.safetensors");
+    assert!(
+        adapter.is_file(),
+        "expected periodic checkpoint at step 4 before step 7"
+    );
+
+    // Resume directly as a user would after SIGKILL: delete nothing in `parts`.
+    let mut resumed = parts_args.clone();
+    resumed.extend(["--resume".to_string(), text(&adapter).to_string()]);
+    let done = run_to_the_end(&refs(&resumed));
+    assert_position_taken_up(&done);
+
+    // Check 1: final checkpoint tensors and state match an uninterrupted run.
+    let file = "lora_adapters.safetensors";
+    assert_eq!(
+        checkpoint(&parts, file),
+        checkpoint(&whole, file),
+        "checkpoint after SIGKILL + resume diverged from uninterrupted run"
+    );
+
+    // Check 2: metrics.jsonl matches an uninterrupted run (no duplicate steps
+    // from steps logged between the last saved checkpoint and SIGKILL).
+    let expected_rows = rows(&whole);
+    let actual_rows = rows(&parts);
+    assert_eq!(
+        actual_rows,
+        expected_rows,
+        "metrics.jsonl after SIGKILL + resume has {} rows (expected {}): steps={:?}",
+        actual_rows.len(),
+        expected_rows.len(),
+        actual_rows
+            .iter()
+            .map(|r| r["step"].as_u64())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// SIGKILL right after `lora_adapters.safetensors.state.safetensors` is
+/// renamed for the `--keep-best` step, before `lora_adapters.safetensors` and
+/// `.state.json` are renamed, followed by resuming from
+/// `lora_adapters.last.safetensors` when no later step beats it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_sigkill_mid_keep_best_save_repairs_best_when_resuming_from_last() {
+    let fixture = Fixture::new("sigkill-keep-best");
+    // Construct a rising-loss eval file (different token stream from tokens.bin)
+    // so step 2 is the unique best checkpoint and steps 4 and 6 do not overwrite it.
+    let rising_path = fixture.dir.path().join("rising.bin");
+    std::fs::write(&rising_path, 3u32.to_le_bytes().repeat(121)).expect("write rising.bin");
+    let eval_data = text(&rising_path).to_string();
+
+    let extra = [
+        "--eval-data",
+        eval_data.as_str(),
+        "--eval-every",
+        "2",
+        "--keep-best",
+        "--save-every",
+        "1",
+    ];
+    let mut whole_args = fixture.args("train", "whole", &extra);
+    set_flag(&mut whole_args, "--max-steps", "6");
+    run_to_the_end(&refs(&whole_args));
+    let whole = fixture.dir.path().join("whole");
+    let whole_best =
+        ferrotensor_trainer::checkpoint::read_kept_best(whole.join("lora_adapters.safetensors"))
+            .expect("read whole best")
+            .expect("whole kept best");
+    assert_eq!(
+        whole_best.step, 2,
+        "expected step 2 to be the unique best step on rising.bin"
+    );
+
+    // Run `parts` with the exact same --max-steps 6 and stop via SIGTERM after
+    // step 3 so step 2's best (`lora_adapters.safetensors`) and step 3's
+    // periodic (`lora_adapters.last.safetensors`) both exist.
+    let mut parts_args = fixture.args("train", "parts", &extra);
+    set_flag(&mut parts_args, "--max-steps", "6");
+    let stopped = preempt(&refs(&parts_args), 3, &["TERM"]);
+    let saved_last = stopped["saved"].as_str().expect("saved").to_string();
+    assert!(
+        saved_last.ends_with("lora_adapters.last.safetensors"),
+        "{saved_last}"
+    );
+
+    let parts = fixture.dir.path().join("parts");
+    let best = parts.join("lora_adapters.safetensors");
+    let best_state = parts.join("lora_adapters.safetensors.state.json");
+    assert!(best.is_file(), "step 2 best adapter should exist");
+    assert!(
+        parts
+            .join("lora_adapters.safetensors.state.safetensors")
+            .is_file(),
+        "step 2 best state file should exist"
+    );
+
+    // Simulate SIGKILL right after `lora_adapters.safetensors.state.safetensors`
+    // was renamed into place for the first best step (step 2), before
+    // `lora_adapters.safetensors` and `lora_adapters.safetensors.state.json`
+    // were written.
+    std::fs::remove_file(&best).expect("remove best adapter to simulate mid-save SIGKILL");
+    std::fs::remove_file(&best_state).expect("remove best state json to simulate mid-save SIGKILL");
+
+    // Resume from `lora_adapters.last.safetensors` to step 6.
+    let mut resumed = parts_args.clone();
+    resumed.extend(["--resume".to_string(), saved_last]);
+    let done = run_to_the_end(&refs(&resumed));
+    assert_position_taken_up(&done);
+
+    // `lora_adapters.safetensors` should have been repaired from its intact
+    // `.state.safetensors` file (matching `whole`).
+    assert!(
+        best.is_file(),
+        "best checkpoint {} stayed missing after resuming from .last even though its .state.safetensors was intact",
+        best.display()
+    );
+    assert_eq!(
+        checkpoint(&parts, "lora_adapters.safetensors"),
+        checkpoint(&whole, "lora_adapters.safetensors"),
+        "best checkpoint after resuming from .last differed from uninterrupted run"
+    );
+}
