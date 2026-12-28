@@ -54,7 +54,7 @@ fn opens_screen(args: &ChatArgs, stdin_is_terminal: bool, stdout_is_terminal: bo
 /// Runs the conversation until end of input, `/exit` or `/quit`; in a
 /// terminal, until the window is closed.
 pub async fn run(args: ChatArgs) -> Result<()> {
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_run::detect(&args.model.model)? {
         return qwen4_run::chat(args, input).await;
     }
     if args.qwen4.read_ahead() != ReadAheadArg::Off {

@@ -178,7 +178,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_run::detect(&args.model.model)? {
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {

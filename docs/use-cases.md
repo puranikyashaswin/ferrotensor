@@ -270,6 +270,7 @@ TrainingCheckpoint {
     training_state: state,
     optimizer_state: trainer.optimizer.save_state(&ctx, &named),
     grad_scaler_state: None,
+    keep_best: None,
 }
 .save(&state_path)?;
 

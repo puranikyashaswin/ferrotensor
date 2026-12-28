@@ -1064,3 +1064,60 @@ fn geglu_gated_mlp_forward_and_backward_match_f64_reference() {
         assert!(vals.iter().any(|v| v.abs() > 1e-7), "{label} all-zero grad");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn pre_quantized_checkpoints_are_rejected_early_with_clear_message() {
+    let gpu = gpu();
+    let weights = WeightsContext::new();
+    let base = r#""model_type":"llama","hidden_size":8,"intermediate_size":12,"num_attention_heads":2,"num_hidden_layers":1,"vocab_size":13"#;
+    for extra in [
+        r#""quantization":{"group_size":64,"bits":4}"#,
+        r#""quantization_config":{"quant_method":"gptq","bits":4,"group_size":-1}"#,
+        r#""quantization_config":{"quant_method":"awq","bits":4,"group_size":128}"#,
+        r#""quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true}"#,
+    ] {
+        let json = format!("{{{base},{extra}}}");
+        let cfg = ModelLoader::config_from_bytes(Path::new("config.json"), json.as_bytes())
+            .expect("parse pre-quantized config");
+        let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, cfg)
+            .build()
+            .err()
+            .expect("pre-quantized config must fail");
+        assert!(err.0.contains("already quantized"), "{extra}: {err}");
+        assert!(err.0.contains("F16 or BF16"), "{extra}: {err}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn every_model_offered_by_download_model_script_passes_model_builder() {
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("scripts")
+        .join("download_model.sh");
+    let script = std::fs::read_to_string(&script_path).expect("read download_model.sh");
+    let offered: Vec<&str> = script
+        .lines()
+        .filter_map(|line| {
+            let name = line.trim().strip_suffix(')')?;
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())).then_some(name)
+        })
+        .collect();
+    assert!(!offered.is_empty());
+
+    let gpu = gpu();
+    for model in offered {
+        let dir = TempDir::new(&format!("download-script-{model}"));
+        match model {
+            "tinyllama" => write_checkpoint(&dir.0, Dtype::F16, false),
+            other => panic!("unhandled model in scripts/download_model.sh: {other}"),
+        }
+        let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("config");
+        let mut w = WeightsContext::new();
+        w.load_model_dir(&dir.0).expect("weights");
+        let _built = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+            .build()
+            .expect("offered model must build");
+    }
+}

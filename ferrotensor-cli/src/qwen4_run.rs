@@ -37,16 +37,42 @@ pub enum Qwen4Input {
 }
 
 /// Whether `arg` is a Qwen4 checkpoint directory (or cached model id) or a
-/// Qwen4 FerroPack; `None` for any other model, which the Llama-style path
-/// handles.
-pub fn detect(arg: &Path) -> Option<Qwen4Input> {
+/// Qwen4 FerroPack; `Ok(None)` for any other valid model directory or
+/// FerroPack, which the Llama-style path handles.
+///
+/// # Errors
+/// [`crate::Unmet`] when `arg` does not exist or is a damaged or unreadable GGUF or
+/// FerroPack file, so missing or cut-short paths report the file error before
+/// Qwen4-only flag checks run.
+pub fn detect(arg: &Path) -> Result<Option<Qwen4Input>> {
     if arg.is_file() {
-        return Q4Pack::open(arg)
-            .ok()
-            .map(|_| Qwen4Input::Pack(arg.to_path_buf()));
+        return match Q4Pack::open(arg) {
+            Ok(_) => Ok(Some(Qwen4Input::Pack(arg.to_path_buf()))),
+            Err(q4_err) => {
+                if ferrotensor_loader::pack::PackFile::open(arg).is_ok() {
+                    return Ok(None);
+                }
+                if ferrotensor_loader::pack::PackFile::looks_like_gguf(arg)
+                    || crate::model_id::has_gguf_extension(arg)
+                {
+                    let detail = q4_err.to_string();
+                    let path_text = arg.display().to_string();
+                    let message = if detail.contains(&path_text) {
+                        format!("cannot open {detail}")
+                    } else {
+                        format!("cannot open {path_text}: {detail}")
+                    };
+                    return Err(unmet(message));
+                }
+                Err(unmet(format!(
+                    "{} is not a model directory or FerroPack file",
+                    arg.display()
+                )))
+            }
+        };
     }
-    let dir = crate::resolve_model(arg).ok()?;
-    is_qwen4_model(&dir).then_some(Qwen4Input::Dir(dir))
+    let dir = crate::resolve_model(arg)?;
+    Ok(is_qwen4_model(&dir).then_some(Qwen4Input::Dir(dir)))
 }
 
 /// What `generate --json` prints for a Qwen4 model.
@@ -2413,5 +2439,40 @@ mod tests {
             user_turn("hi"),
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
+    }
+
+    #[test]
+    fn detect_reports_missing_and_truncated_gguf_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-qwen4-detect-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        for missing in [
+            PathBuf::from("none.ft.gguf"),
+            PathBuf::from("qwen4/typo.ft.gguf"),
+        ] {
+            let err = detect(&missing).err().expect("missing file must error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&missing.display().to_string()),
+                "missing path not named: {msg}"
+            );
+            assert!(msg.contains("does not exist"), "{msg}");
+        }
+
+        let truncated = dir.join("cut.ft.gguf");
+        std::fs::write(&truncated, b"GGUF\x03\x00\x00\x00").expect("write truncated");
+        let err = detect(&truncated).err().expect("truncated pack must error");
+        let msg = err.to_string();
+        assert!(msg.contains("cut.ft.gguf"), "damaged path not named: {msg}");
+        assert!(
+            !msg.contains("qwen4_moe models only"),
+            "unexpected flag error: {msg}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("remove dir");
     }
 }

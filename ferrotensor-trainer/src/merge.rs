@@ -382,10 +382,28 @@ pub(crate) fn safetensors_header<'a>(
     Ok(header)
 }
 
+/// Fails early when the parent directory of `path` does not exist, naming
+/// `path` in the error.
+pub(crate) fn check_output_parent(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "cannot create {}: parent directory {} does not exist",
+                    path.display(),
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `path` through `<path>.tmp`: `write` fills the temporary file,
 /// which is synced and renamed to `path`. On an error the temporary file is
 /// removed, `path` is left as it was, and the error keeps its kind and names
-/// the temporary file.
+/// the path.
 pub(crate) fn write_through_temp_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
@@ -393,7 +411,12 @@ pub(crate) fn write_through_temp_file(
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut file = BufWriter::new(File::create(&tmp)?);
+    let mut file = BufWriter::new(File::create(&tmp).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("cannot create {}: {err}", path.display()),
+        )
+    })?);
     let finished = write(&mut file)
         .and_then(|()| file.into_inner().map_err(|e| e.into_error()))
         .and_then(|file| file.sync_all())

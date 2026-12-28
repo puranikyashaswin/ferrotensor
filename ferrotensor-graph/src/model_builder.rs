@@ -415,7 +415,28 @@ impl<'a> Lfm2ModelBuilder<'a> {
     fn reject_pre_quantized(&self, name: &str) -> Result<()> {
         if self.has(&format!("{name}.scales"))? {
             return Err(BuildError(format!(
-                "{name} is pre-quantized ({name}.scales found); pre-quantized checkpoints are not supported. Load the f16/f32 checkpoint and use 4-bit base weights (with_q4_weights / --q4-weights) instead"
+                "this model is already quantized ({name}.scales found); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rejects checkpoints that declare quantization metadata or carry
+    /// pre-quantized weight tensors before looking up layer projections.
+    fn check_not_pre_quantized(&self) -> Result<()> {
+        if let Some(desc) = self.config.pre_quantized_description() {
+            return Err(BuildError(format!(
+                "this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
+            )));
+        }
+        if let Some(tensor) = self.weights.tensor_names().find(|name| {
+            name.ends_with(".scales")
+                || name.ends_with(".qweight")
+                || name.ends_with(".absmax")
+                || name.contains(".quant_state.bitsandbytes")
+        }) {
+            return Err(BuildError(format!(
+                "this model is already quantized ({tensor} found); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)"
             )));
         }
         Ok(())
@@ -1138,6 +1159,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     .into(),
             ));
         }
+        self.check_not_pre_quantized()?;
         let spec = family_spec(&self.config)?;
         let arch = spec.architecture;
         let n_layers = self.config.num_hidden_layers;
@@ -1564,5 +1586,64 @@ mod tests {
         assert!(module_matches("layers.0", norm) && !module_matches("layers.1-9", norm));
         // Not a layer range: matched as a name part.
         assert!(module_matches("layers.", norm) && !module_matches("layers.x", norm));
+    }
+
+    /// Parses the model choices offered in `scripts/download_model.sh`'s `case`
+    /// statement and ensures none are unbuildable (`phi2`, `gemma`) and each
+    /// offered model's config passes loader validation and `family_spec`.
+    #[test]
+    fn download_model_script_offers_only_supported_model_configs() {
+        let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scripts")
+            .join("download_model.sh");
+        let script = std::fs::read_to_string(&script_path).expect("read download_model.sh");
+        assert!(
+            !script.contains("phi2") && !script.contains("gemma"),
+            "unbuildable phi2/gemma must not be offered in scripts/download_model.sh"
+        );
+        assert!(
+            script.contains("mkdir -p") && script.contains("DATA_DIR"),
+            "scripts/download_model.sh must create data directory when absent"
+        );
+        let offered: Vec<&str> = script
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                let name = trimmed.strip_suffix(')')?;
+                (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+                    .then_some(name)
+            })
+            .collect();
+        assert!(
+            !offered.is_empty(),
+            "expected at least one model in scripts/download_model.sh"
+        );
+        for model in offered {
+            assert_eq!(
+                model, "tinyllama",
+                "unexpected model offered by scripts/download_model.sh: {model}"
+            );
+            let config_json = serde_json::json!({
+                "model_type": "llama",
+                "hidden_size": 2048,
+                "intermediate_size": 5632,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "num_hidden_layers": 22,
+                "vocab_size": 32000,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "max_position_embeddings": 2048,
+                "tie_word_embeddings": false
+            });
+            let cfg = ferrotensor_loader::ModelLoader::config_from_bytes(
+                std::path::Path::new("config.json"),
+                config_json.to_string().as_bytes(),
+            )
+            .expect("config must load");
+            crate::family::family_spec(&cfg).expect("family_spec must accept offered model");
+        }
     }
 }

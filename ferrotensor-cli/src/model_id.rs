@@ -31,6 +31,12 @@ fn is_gguf_file(arg: &Path) -> bool {
     arg.is_file() && PackFile::looks_like_gguf(arg)
 }
 
+/// Whether `arg` has a `.gguf` file extension (such as `.gguf` or `.ft.gguf`).
+pub fn has_gguf_extension(arg: &Path) -> bool {
+    arg.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
 /// What `--model` names for a command that loads a model: a directory, or a
 /// FerroPack file, which holds the weights, the config and the tokenizer.
 pub enum ModelSource {
@@ -194,25 +200,44 @@ fn resolve_in(arg: &Path, hub: &FerrotensorHub) -> Result<PathBuf> {
     if arg.is_dir() {
         return Ok(arg.to_path_buf());
     }
-    let Some(id) = arg.to_str().filter(|text| is_model_id(text)) else {
+    if has_gguf_extension(arg) {
         return Err(unmet(format!(
-            "model directory {} does not exist",
+            "model file {} does not exist",
             arg.display()
         )));
-    };
-    match hub.find_latest_snapshot(id) {
-        Ok(snapshot) if !snapshot.join("config.json").is_file() => Err(unmet(format!(
+    }
+    if let Some(id) = arg.to_str().filter(|text| is_model_id(text)) {
+        return resolve_cached_id(id, hub, true);
+    }
+    if let Some(id) = arg.to_str().filter(|text| is_single_segment_id(text)) {
+        if let Some(snapshot) = resolve_cached_optional(id, hub)? {
+            return Ok(snapshot);
+        }
+    }
+    Err(unmet(format!(
+        "model directory {} does not exist",
+        arg.display()
+    )))
+}
+
+fn finish_snapshot(id: &str, snapshot: PathBuf) -> Result<PathBuf> {
+    if !snapshot.join("config.json").is_file() {
+        return Err(unmet(format!(
             "snapshot {} of {id} has no config.json, so the download looks incomplete; \
              run `hf download {id}` again",
             snapshot.display()
-        ))),
-        Ok(snapshot) => {
-            // `finetune` resolves the model to plan and again to load it.
-            static ANNOUNCED: Once = Once::new();
-            ANNOUNCED.call_once(|| eprintln!("model: {id} ({})", snapshot.display()));
-            Ok(snapshot)
-        }
-        Err(HubError::ModelNotFound(_)) => Err(unmet(format!(
+        )));
+    }
+    // `finetune` resolves the model to plan and again to load it.
+    static ANNOUNCED: Once = Once::new();
+    ANNOUNCED.call_once(|| eprintln!("model: {id} ({})", snapshot.display()));
+    Ok(snapshot)
+}
+
+fn resolve_cached_id(id: &str, hub: &FerrotensorHub, require_cached: bool) -> Result<PathBuf> {
+    match hub.find_latest_snapshot(id) {
+        Ok(snapshot) => finish_snapshot(id, snapshot),
+        Err(HubError::ModelNotFound(_)) if require_cached => Err(unmet(format!(
             "model {id} is not in the Hugging Face cache {}; download it with \
              `hf download {id}` (older installs: `huggingface-cli download {id}`)",
             hub.cache_dir().display()
@@ -221,15 +246,34 @@ fn resolve_in(arg: &Path, hub: &FerrotensorHub) -> Result<PathBuf> {
     }
 }
 
+fn resolve_cached_optional(id: &str, hub: &FerrotensorHub) -> Result<Option<PathBuf>> {
+    match hub.find_latest_snapshot(id) {
+        Ok(snapshot) => finish_snapshot(id, snapshot).map(Some),
+        Err(HubError::ModelNotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `part` is made of the characters Hugging Face allows in one segment
+/// of a repository name.
+fn is_id_segment(part: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !part.is_empty() && part.chars().all(allowed)
+}
+
 /// Whether `arg` is `org/name`, each part made of the characters Hugging Face
 /// allows in a repository name.
 fn is_model_id(arg: &str) -> bool {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let part_ok = |part: &str| !part.is_empty() && part.chars().all(allowed);
     !arg.starts_with('.')
         && arg
             .split_once('/')
-            .is_some_and(|(org, name)| part_ok(org) && part_ok(name))
+            .is_some_and(|(org, name)| is_id_segment(org) && is_id_segment(name))
+}
+
+/// Whether `arg` is a single-segment Hugging Face repository name such as
+/// `gpt2` (stored in the cache as `models--gpt2`).
+fn is_single_segment_id(arg: &str) -> bool {
+    !arg.starts_with('.') && !arg.contains('/') && is_id_segment(arg)
 }
 
 #[cfg(test)]
@@ -280,5 +324,41 @@ mod tests {
             err.map(|e| e.to_string()).as_deref(),
             Some("model directory ./a/b does not exist")
         );
+    }
+
+    #[test]
+    fn single_segment_cached_id_resolves_via_models_folder() -> Result<()> {
+        let cache = std::env::temp_dir().join(format!(
+            "ferrotensor-model-id-single-{}",
+            std::process::id()
+        ));
+        if cache.exists() {
+            std::fs::remove_dir_all(&cache)?;
+        }
+        let snap = cache.join("models--gpt2").join("snapshots").join("rev1");
+        std::fs::create_dir_all(&snap)?;
+        std::fs::write(snap.join("config.json"), "{}")?;
+
+        let hub = FerrotensorHub::with_cache_dir(cache.clone());
+        assert_eq!(resolve_in(Path::new("gpt2"), &hub)?, snap);
+
+        // An uncached single-segment name still reports a missing directory.
+        let err = resolve_in(Path::new("not-cached-model"), &hub).err();
+        assert_eq!(
+            err.map(|e| e.to_string()).as_deref(),
+            Some("model directory not-cached-model does not exist")
+        );
+
+        // Missing .gguf paths report a missing model file, not a cache miss.
+        for missing in ["none.ft.gguf", "qwen4/typo.ft.gguf"] {
+            let err = resolve_in(Path::new(missing), &hub).err();
+            assert_eq!(
+                err.map(|e| e.to_string()),
+                Some(format!("model file {missing} does not exist"))
+            );
+        }
+
+        std::fs::remove_dir_all(&cache)?;
+        Ok(())
     }
 }
