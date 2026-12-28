@@ -270,9 +270,10 @@ impl Tokenizer {
     /// ids found by name.
     fn from_hf_tokenizer(
         path: &Path,
-        hf_tokenizer: tokenizers::Tokenizer,
+        mut hf_tokenizer: tokenizers::Tokenizer,
         declared_bos: Option<&str>,
     ) -> Result<Self, String> {
+        let _ = hf_tokenizer.with_truncation(None);
         let vocab = hf_tokenizer.get_vocab(true);
         if vocab.is_empty() {
             return Err(format!("{}: tokenizer vocabulary is empty", path.display()));
@@ -2198,6 +2199,30 @@ mod tests {
         let plain = r#"{"model":{"vocab":{"<s>":1,"</s>":2,"[INST]":3,"[/INST]":4,"u":5}}}"#;
         let tokenizer = Tokenizer::from_json_text(Path::new("tokenizer.json"), plain, None)?;
         assert_eq!(tokenizer.chat_template(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_truncation_in_tokenizer_json_is_disabled_on_load() -> TestResult {
+        let mut json = byte_level_tokenizer_json();
+        json["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 4,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        let tok = Tokenizer::from_json_text(Path::new("trunc.json"), &json.to_string(), None)?;
+        assert_eq!(tok.encode("abcdefgh")?.len(), 8);
+        assert_eq!(tok.encode_continuation("abcdefgh")?.len(), 8);
+
+        // Also check the pair-merges compatibility path (Qwen3-style merges).
+        let mut pair_json = json;
+        pair_json["model"]["vocab"]["ab"] = serde_json::json!(259);
+        pair_json["model"]["merges"] = serde_json::json!([["a", "b"]]);
+        let pair_tok =
+            Tokenizer::from_json_text(Path::new("pair_trunc.json"), &pair_json.to_string(), None)?;
+        assert_eq!(pair_tok.encode("abcdefgh")?.len(), 7);
+        assert_eq!(pair_tok.encode_continuation("abcdefgh")?.len(), 7);
         Ok(())
     }
 }
