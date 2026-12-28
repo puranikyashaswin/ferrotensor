@@ -2920,13 +2920,48 @@ async fn train_with_flag(
             "trained_weights.safetensors"
         })
     });
+    let last_path = keep_best::last_path_for(&adapter_path);
     let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
     // The file to resume is read now: a PiSSA adapter says which residual
     // base weights it was trained on, and the model must be built on them.
-    if let Some(path) = &args.resume {
-        checkpointing::finish_save(path)?;
-        if args.keep_best && path != &adapter_path {
-            checkpointing::finish_save(&adapter_path)?;
+    if let Some(asked) = args.resume.clone() {
+        checkpointing::finish_save(&asked)?;
+        if args.keep_best {
+            if !same_checkpoint_path(&asked, &adapter_path) {
+                checkpointing::finish_save(&adapter_path)?;
+            }
+            if !same_checkpoint_path(&asked, &last_path) {
+                checkpointing::finish_save(&last_path)?;
+            }
+        }
+        if !asked.exists() {
+            if args.keep_best && same_checkpoint_path(&asked, &last_path) && adapter_path.is_file()
+            {
+                eprintln!(
+                    "note:   {} was not saved yet; continuing from {}",
+                    asked.display(),
+                    adapter_path.display()
+                );
+                args.resume = Some(adapter_path.clone());
+            } else if args.keep_best
+                && same_checkpoint_path(&asked, &adapter_path)
+                && last_path.is_file()
+            {
+                eprintln!(
+                    "note:   {} was not saved yet; continuing from {}",
+                    asked.display(),
+                    last_path.display()
+                );
+                args.resume = Some(last_path.clone());
+            } else if same_checkpoint_path(&asked, &adapter_path)
+                || (args.keep_best && same_checkpoint_path(&asked, &last_path))
+            {
+                eprintln!(
+                    "note:   {} was not saved yet; starting from step 0",
+                    asked.display()
+                );
+                args.resume = None;
+            }
         }
     }
     let resume_file = match &args.resume {
@@ -3372,13 +3407,21 @@ async fn train_with_flag(
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
-    if args.resume.is_some() && metrics_path.is_file() {
-        rollback_metrics_jsonl(&metrics_path, start_step)?;
-    }
-    let mut metrics = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&metrics_path)?;
+    let mut metrics = if args.resume.is_some() {
+        if metrics_path.is_file() {
+            rollback_metrics_jsonl(&metrics_path, start_step)?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&metrics_path)?
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&metrics_path)?
+    };
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
@@ -3508,7 +3551,6 @@ async fn train_with_flag(
     } else {
         None
     };
-    let last_path = keep_best::last_path_for(&adapter_path);
     let periodic_path = if keep.is_some() {
         &last_path
     } else {
@@ -3988,10 +4030,45 @@ async fn eval_after(
     }
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    let mut out = PathBuf::new();
+    for comp in base.join(path).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.parent(), b.parent(), a.file_name(), b.file_name()) {
+        (Some(pa), Some(pb), Some(fa), Some(fb)) if fa == fb => {
+            if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb)) {
+                return ca == cb;
+            }
+            normalize_lexical_path(a) == normalize_lexical_path(b)
+        }
+        _ => normalize_lexical_path(a) == normalize_lexical_path(b),
+    }
+}
+
 /// Keeps every `\n`-terminated JSON object line in `path` whose `"step"` is
-/// absent or at most `start_step`, dropping trailing partial or unparseable
-/// lines and rows past `start_step`, and replaces `path` atomically when
-/// anything is removed.
+/// absent or at most `start_step`, keeping training steps strictly increasing
+/// (dropping superseded attempts and duplicate killed-resume eval lines),
+/// dropping trailing partial or unparseable lines and rows past `start_step`,
+/// and replacing `path` atomically when anything is removed.
 ///
 /// # Errors
 /// An I/O error reading `path` or replacing it via a sibling temporary file.
@@ -4000,21 +4077,68 @@ fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
 
     let bytes = fs::read(path)?;
     let max_step = start_step as u64;
-    let mut kept = Vec::with_capacity(bytes.len());
+    let mut kept_rows: Vec<(Option<u64>, &[u8])> = Vec::new();
+    let mut last_train_step: Option<u64> = None;
+    let mut last_eval_step: Option<u64> = None;
+
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         if !line.ends_with(b"\n") {
             break;
         }
-        let keep = match serde_json::from_slice::<serde_json::Value>(line) {
-            Ok(serde_json::Value::Object(obj)) => match obj.get("step") {
-                None => true,
-                Some(value) => value.as_u64().is_some_and(|step| step <= max_step),
-            },
-            _ => false,
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice::<serde_json::Value>(line)
+        else {
+            continue;
         };
-        if keep {
-            kept.extend_from_slice(line);
+        match obj.get("step") {
+            None => kept_rows.push((None, line)),
+            Some(value) => {
+                let Some(step) = value.as_u64().filter(|&s| s <= max_step) else {
+                    continue;
+                };
+                let is_train = obj.contains_key("loss");
+                let is_eval = obj.contains_key("eval_loss") || obj.contains_key("dpo_eval_loss");
+                if is_train {
+                    if step == 0 {
+                        continue;
+                    }
+                    if last_train_step.is_some_and(|prev| step <= prev) {
+                        kept_rows.retain(|&(s, _)| match s {
+                            None | Some(0) => step > 1,
+                            Some(prev_s) => prev_s < step,
+                        });
+                        last_eval_step = if step <= 1 {
+                            None
+                        } else {
+                            last_eval_step.filter(|&e| e < step)
+                        };
+                    }
+                    last_train_step = Some(step);
+                    kept_rows.push((Some(step), line));
+                } else if is_eval {
+                    if step == 0 && last_train_step.is_some() {
+                        kept_rows.clear();
+                        last_train_step = None;
+                        last_eval_step = Some(0);
+                        kept_rows.push((Some(0), line));
+                    } else if last_eval_step.is_some_and(|prev| step <= prev) {
+                        if step == 0 {
+                            kept_rows.retain(|&(s, _)| s != Some(0));
+                            kept_rows.push((Some(0), line));
+                        }
+                    } else {
+                        last_eval_step = Some(step);
+                        kept_rows.push((Some(step), line));
+                    }
+                } else {
+                    kept_rows.push((Some(step), line));
+                }
+            }
         }
+    }
+    let total_len: usize = kept_rows.iter().map(|(_, line)| line.len()).sum();
+    let mut kept = Vec::with_capacity(total_len);
+    for (_, line) in kept_rows {
+        kept.extend_from_slice(line);
     }
     if kept == bytes {
         return Ok(());
@@ -4125,7 +4249,47 @@ mod tests {
         rollback_metrics_jsonl(&path, 2).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), clean);
 
+        // Case 4: restarted pre-save duplicate steps and repeated killed-resume
+        // eval rows at start_step collapse to the active strictly increasing lineage.
+        let restarted = concat!(
+            "{\"step\":0,\"eval_loss\":4.2}\n",
+            "{\"step\":1,\"loss\":3.9}\n",
+            "{\"step\":0,\"eval_loss\":4.1}\n",
+            "{\"step\":1,\"loss\":3.5}\n",
+            "{\"step\":2,\"loss\":3.2}\n",
+            "{\"step\":2,\"eval_loss\":3.3}\n",
+            "{\"step\":2,\"eval_loss\":3.3}\n",
+            "{\"step\":3,\"loss\":2.9}\n",
+        );
+        fs::write(&path, restarted).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            concat!(
+                "{\"step\":0,\"eval_loss\":4.1}\n",
+                "{\"step\":1,\"loss\":3.5}\n",
+                "{\"step\":2,\"loss\":3.2}\n",
+                "{\"step\":2,\"eval_loss\":3.3}\n",
+            )
+        );
+
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn same_checkpoint_path_matches_normalized_relative_and_absolute_paths() {
+        assert!(same_checkpoint_path(
+            Path::new("./parts/lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
+        assert!(same_checkpoint_path(
+            Path::new("parts/sub/../lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
+        assert!(!same_checkpoint_path(
+            Path::new("other/lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
     }
 
     #[test]
