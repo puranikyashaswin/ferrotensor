@@ -482,6 +482,8 @@ struct PeftConfig {
     #[serde(default)]
     lora_bias: bool,
     #[serde(default)]
+    init_lora_weights: Option<serde_json::Value>,
+    #[serde(default)]
     modules_to_save: Option<Vec<String>>,
     #[serde(default)]
     layers_to_transform: Option<serde_json::Value>,
@@ -497,10 +499,11 @@ struct PeftConfig {
 /// for building the model.
 ///
 /// Fails on settings Ferrotensor cannot reproduce (DoRA, LoRA bias,
-/// `fan_in_fan_out`, per-module ranks, `modules_to_save`, a subset of
-/// layers) and on tensors other than LoRA on the Llama projections and
-/// `lm_head`. With `use_rslora` the scale `lora_alpha / sqrt(r)` is kept
-/// by storing `alpha = lora_alpha * sqrt(r)`.
+/// `fan_in_fan_out`, `init_lora_weights` methods that alter base weights such
+/// as PiSSA, per-module ranks, `modules_to_save`, a subset of layers) and on
+/// tensors other than LoRA on the Llama projections and `lm_head`. With
+/// `use_rslora` the scale `lora_alpha / sqrt(r)` is kept by storing
+/// `alpha = lora_alpha * sqrt(r)`.
 pub fn load_peft_adapter(dir: &Path) -> Result<LoraCheckpoint> {
     let config_path = dir.join(PEFT_CONFIG_FILE);
     let text = std::fs::read_to_string(&config_path)
@@ -524,6 +527,20 @@ pub fn load_peft_adapter(dir: &Path) -> Result<LoraCheckpoint> {
     }
     if config.fan_in_fan_out {
         return Err(unsupported("fan_in_fan_out"));
+    }
+    match config.init_lora_weights.as_ref() {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(_)) => {}
+        Some(serde_json::Value::String(s)) if matches!(s.as_str(), "gaussian" | "eva") => {}
+        Some(serde_json::Value::String(s)) if s == "pissa" || s.starts_with("pissa_niter_") => {
+            return Err(format!(
+                "{}: init_lora_weights {s:?} is not supported: PiSSA adapters were trained on residual base weights, so applying them to unmodified base weights produces wrong weights",
+                config_path.display()
+            )
+            .into());
+        }
+        Some(other) => {
+            return Err(unsupported(&format!("init_lora_weights {other}")));
+        }
     }
     if config
         .modules_to_save
@@ -807,5 +824,72 @@ mod tests {
             "{error}"
         );
         assert!(!dir.exists(), "nothing is written");
+    }
+
+    #[test]
+    fn peft_init_lora_weights_rejects_pissa_and_residual_inits() {
+        let dir = temp_dir("init_lora_weights");
+        export(&checkpoint(false), Architecture::Llama, &dir).expect("export");
+        let path = dir.join(PEFT_CONFIG_FILE);
+        let original: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        for value in [
+            serde_json::json!("pissa"),
+            serde_json::json!("pissa_niter_4"),
+        ] {
+            let mut config = original.clone();
+            config["init_lora_weights"] = value.clone();
+            std::fs::write(&path, config.to_string()).unwrap();
+            let err = load_peft_adapter(&dir)
+                .expect_err(&format!("init_lora_weights={value} must be rejected"))
+                .to_string();
+            assert!(
+                err.contains("residual base weights"),
+                "expected residual base weights explanation for {value}, got: {err}"
+            );
+        }
+
+        for value in [
+            serde_json::json!("olora"),
+            serde_json::json!("corda"),
+            serde_json::json!("loftq"),
+            serde_json::json!("unknown"),
+            serde_json::json!(42),
+        ] {
+            let mut config = original.clone();
+            config["init_lora_weights"] = value.clone();
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(
+                load_peft_adapter(&dir).is_err(),
+                "init_lora_weights={value} should be rejected"
+            );
+        }
+
+        for value in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!(false)),
+            Some(serde_json::json!("gaussian")),
+            Some(serde_json::json!("eva")),
+        ] {
+            let mut config = original.clone();
+            match value {
+                None => {
+                    config.as_object_mut().unwrap().remove("init_lora_weights");
+                }
+                Some(v) => {
+                    config["init_lora_weights"] = v;
+                }
+            }
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(
+                load_peft_adapter(&dir).is_ok(),
+                "additive init_lora_weights should be accepted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
