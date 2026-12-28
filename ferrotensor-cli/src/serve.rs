@@ -77,6 +77,9 @@ pub struct ServeArgs {
     /// Context length in tokens for a model whose config.json has none.
     #[arg(long, default_value_t = 4096, value_name = "N")]
     max_context: usize,
+    /// Whether `--max-context` was explicitly passed on the command line.
+    #[arg(skip)]
+    pub(crate) max_context_set: bool,
     /// The most tokens one reply may have, whatever the request asks for.
     #[arg(long, default_value_t = 2048, value_name = "N")]
     max_tokens_cap: usize,
@@ -154,6 +157,15 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if args.sampling.max_new() == 0 {
         return Err(unmet("--max-new-tokens must be at least 1"));
     }
+    if args.qwen4.fast {
+        return Err(unmet(
+            "--fast is for `generate` and `chat`: the server runs the exact model only",
+        ));
+    }
+    let qwen4_input = qwen4_run::detect(&args.model.model);
+    if qwen4_input.is_some() {
+        qwen4::validate_args(&args)?;
+    }
     for (name, value) in [
         ("--max-context", args.max_context as u64),
         ("--max-tokens-cap", args.max_tokens_cap as u64),
@@ -162,11 +174,6 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         if value == 0 {
             return Err(unmet(format!("{name} must be at least 1")));
         }
-    }
-    if args.qwen4.fast {
-        return Err(unmet(
-            "--fast is for `generate` and `chat`: the server runs the exact model only",
-        ));
     }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
@@ -177,7 +184,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "warning: listening on {addr}, which is not a loopback address. The server has no authentication: everyone who can reach it can use the model."
         );
     }
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_input {
         return qwen4::run(args, input, listener).await;
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {

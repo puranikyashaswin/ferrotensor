@@ -73,7 +73,8 @@ pub async fn run(args: ChatArgs) -> Result<()> {
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
     fuse_for_decode(&base, &mut model)?;
     let mut sampler = args.sampling.sampler()?;
-    args.speculate.explain_unused(sampler.is_greedy(), true);
+    args.speculate
+        .explain_unused(sampler.is_greedy(), model.supports_kv_cache());
     if opens_screen(
         &args,
         std::io::stdin().is_terminal(),

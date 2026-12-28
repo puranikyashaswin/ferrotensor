@@ -75,6 +75,20 @@ impl SpeculateArgs {
             eprintln!("--speculate needs the KV cache; decoding without it");
         }
     }
+
+    fn unused_qwen4_message(&self) -> Option<&'static str> {
+        (self.speculate == Some(Speculate::Ngram)).then_some(
+            "--speculate ngram is not supported for qwen4_moe models (use --speculate mtp); decoding without it",
+        )
+    }
+
+    /// Says on stderr when `--speculate` is set to a drafter `qwen4_moe`
+    /// `generate` does not use.
+    pub(crate) fn explain_unused_qwen4(&self) {
+        if let Some(message) = self.unused_qwen4_message() {
+            eprintln!("{message}");
+        }
+    }
 }
 
 /// Guesses the tokens that follow the text it has been given.
@@ -429,5 +443,26 @@ mod tests {
             0
         );
         assert!(parse(&["--speculate", "other"]).is_err());
+    }
+
+    #[test]
+    fn qwen4_unused_speculation_message_flags_ngram_only() {
+        let none = SpeculateArgs {
+            speculate: None,
+            draft_tokens: 8,
+        };
+        let mtp = SpeculateArgs {
+            speculate: Some(Speculate::Mtp),
+            draft_tokens: 8,
+        };
+        let ngram = SpeculateArgs {
+            speculate: Some(Speculate::Ngram),
+            draft_tokens: 8,
+        };
+        assert_eq!(none.unused_qwen4_message(), None);
+        assert_eq!(mtp.unused_qwen4_message(), None);
+        let msg = ngram.unused_qwen4_message().expect("ngram notice");
+        assert!(msg.contains("--speculate ngram"), "{msg}");
+        assert!(msg.contains("decoding without it"), "{msg}");
     }
 }

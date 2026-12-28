@@ -4644,3 +4644,318 @@ fn generate_and_chat_to_full_disk_exit_with_1_without_panicking() {
         assert!(stderr.contains("error:"), "{args:?}: stderr: {stderr}");
     }
 }
+
+/// A 1-layer LFM2 model with a single convolution block and a ChatML tokenizer,
+/// which cannot use a KV cache (`supports_kv_cache() == false`).
+fn lfm2_conv_chatml_model_dir(tag: &str) -> common::TempDir {
+    use std::collections::HashMap;
+    let dir = common::TempDir::new(tag);
+    let config = serde_json::json!({
+        "model_type": "lfm2",
+        "layer_types": ["conv"],
+        "hidden_size": common::HIDDEN,
+        "intermediate_size": common::FFN,
+        "num_attention_heads": common::HEADS,
+        "num_key_value_heads": common::KV_HEADS,
+        "num_hidden_layers": 1,
+        "vocab_size": common::VOCAB,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": true,
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("write config");
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut seed = 101u64;
+    let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
+        let n = shape.iter().product();
+        seed += 1;
+        let values = if scale == 0.0 {
+            vec![1.0; n]
+        } else {
+            common::pseudo_random(n, seed, scale)
+        };
+        tensors.push((name.to_string(), shape, values));
+    };
+    add(
+        "model.embed_tokens.weight",
+        vec![common::VOCAB, common::HIDDEN],
+        0.5,
+    );
+    add(
+        "model.layers.0.operator_norm.weight",
+        vec![common::HIDDEN],
+        0.0,
+    );
+    add(
+        "model.layers.0.conv.in_proj.weight",
+        vec![common::HIDDEN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.conv.conv.weight",
+        vec![common::HIDDEN, 3],
+        0.2,
+    );
+    add(
+        "model.layers.0.conv.out_proj.weight",
+        vec![common::HIDDEN, common::HIDDEN],
+        0.2,
+    );
+    add("model.layers.0.ffn_norm.weight", vec![common::HIDDEN], 0.0);
+    add(
+        "model.layers.0.feed_forward.w1.weight",
+        vec![common::FFN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.feed_forward.w3.weight",
+        vec![common::FFN, common::HIDDEN],
+        0.2,
+    );
+    add(
+        "model.layers.0.feed_forward.w2.weight",
+        vec![common::HIDDEN, common::FFN],
+        0.2,
+    );
+    add("model.norm.weight", vec![common::HIDDEN], 0.0);
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+        .iter()
+        .map(|(n, s, b)| {
+            (
+                n.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(dir.path().join("model.safetensors"), data).expect("write weights");
+    common::write_tiny_chatml_tokenizer(dir.path());
+    dir
+}
+
+#[test]
+fn qwen4_commands_refuse_ignored_flags_with_2() {
+    let model = qwen4_model("qwen4-refused-flags");
+    let pack = model.path().join("qwen4.ft.gguf");
+    assert_success(&ferrotensor(&[
+        "pack",
+        "--model",
+        s(model.path()),
+        "--out",
+        s(&pack),
+    ]));
+    let pack_str = s(&pack);
+
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["generate", "--model", pack_str, "--raw", "--prompt", "Hi"],
+            &["--no-kv-cache"],
+            "--no-kv-cache",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["chat", "--model", pack_str, "--plain"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--device", "cpu"],
+            "--device cpu",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--q8-weights"],
+            "--q8-weights",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--q4-weights"],
+            "--q4-weights",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--f32-kv-cache"],
+            "--f32-kv-cache",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "8192"],
+            "--max-context",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "4096"],
+            "--max-context",
+        ),
+        (
+            &["serve", "--model", pack_str, "--port", "0"],
+            &["--max-context", "0"],
+            "--max-context is not supported",
+        ),
+    ];
+
+    for (base, extra, flag_name) in cases {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: stderr={stderr}");
+        assert!(
+            stderr.contains(flag_name),
+            "{args:?}: expected {flag_name:?} in stderr={stderr}"
+        );
+    }
+
+    let spec = ferrotensor(&[
+        "generate",
+        "--model",
+        pack_str,
+        "--raw",
+        "--prompt",
+        "Hi",
+        "--speculate",
+        "ngram",
+    ]);
+    let spec_err = text(&spec.stderr);
+    assert!(
+        spec_err.contains("--speculate ngram"),
+        "expected unused --speculate ngram notice on stderr, got: {spec_err}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn chat_on_lfm2_conv_model_explains_unused_speculate_on_stderr() {
+    let model = lfm2_conv_chatml_model_dir("chat-lfm2-speculate");
+    let run = ferrotensor_with_input(
+        &[
+            "chat",
+            "--model",
+            s(model.path()),
+            "--plain",
+            "--temperature",
+            "0",
+            "--speculate",
+            "ngram",
+            "--max-new-tokens",
+            "2",
+            "--json",
+        ],
+        "w5\n/exit\n",
+    );
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("--speculate needs the KV cache; decoding without it"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn train_lite_keeps_explicit_user_settings() {
+    let model = model_dir("train-lite-explicit");
+    let work = common::TempDir::new("train-lite-out");
+    let data = work.path().join("tokens.bin");
+    common::write_token_bin(&data, 300);
+
+    let out1 = work.path().join("rank8");
+    let run1 = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--out",
+        s(&out1),
+        "--max-steps",
+        "1",
+        "--grad-accum",
+        "1",
+        "--lite",
+        "--lora-rank",
+        "8",
+    ]);
+    assert_success(&run1);
+    let bytes1 = std::fs::read(out1.join("lora_adapters.safetensors")).expect("read adapter 1");
+    let (_, meta1) = safetensors::SafeTensors::read_metadata(&bytes1).expect("read metadata 1");
+    let map1 = meta1.metadata().as_ref().expect("metadata map 1");
+    assert_eq!(map1.get("rank").map(String::as_str), Some("8"), "{map1:?}");
+    assert_eq!(
+        map1.get("alpha").map(String::as_str),
+        Some("16"),
+        "{map1:?}"
+    );
+
+    let out2 = work.path().join("alpha32");
+    let run2 = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--task",
+        "pretrain",
+        "--out",
+        s(&out2),
+        "--max-steps",
+        "1",
+        "--grad-accum",
+        "1",
+        "--lite",
+        "--lora-alpha",
+        "32",
+    ]);
+    assert_success(&run2);
+    let bytes2 = std::fs::read(out2.join("lora_adapters.safetensors")).expect("read adapter 2");
+    let (_, meta2) = safetensors::SafeTensors::read_metadata(&bytes2).expect("read metadata 2");
+    let map2 = meta2.metadata().as_ref().expect("metadata map 2");
+    assert_eq!(map2.get("rank").map(String::as_str), Some("4"), "{map2:?}");
+    assert_eq!(
+        map2.get("alpha").map(String::as_str),
+        Some("32"),
+        "{map2:?}"
+    );
+}
