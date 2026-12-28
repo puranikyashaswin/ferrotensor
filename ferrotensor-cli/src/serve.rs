@@ -162,7 +162,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             "--fast is for `generate` and `chat`: the server runs the exact model only",
         ));
     }
-    let qwen4_input = qwen4_run::detect(&args.model.model);
+    let qwen4_input = qwen4_run::detect(&args.model.model)?;
     if qwen4_input.is_some() {
         qwen4::validate_args(&args)?;
     }

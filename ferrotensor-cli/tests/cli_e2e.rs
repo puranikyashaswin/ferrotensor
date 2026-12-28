@@ -1381,7 +1381,7 @@ fn finetune_on_a_model_id_announces_it_once_and_prints_the_next_commands() {
     assert_eq!(stderr.matches("model: org/name (").count(), 1, "{stderr}");
     let adapter = out.path().join("lora_adapters.safetensors");
     let next = format!(
-        "next:\n  ferrotensor chat --model org/name --lora {adapter}\n  \
+        "next:\n  ferrotensor generate --model org/name --lora {adapter} --raw --prompt \"Hello\"\n  \
          ferrotensor merge --model org/name --lora {adapter} --out {out}-merged\n",
         adapter = adapter.display(),
         out = out.path().display()
@@ -4958,4 +4958,88 @@ fn train_lite_keeps_explicit_user_settings() {
         Some("32"),
         "{map2:?}"
     );
+}
+
+#[test]
+fn qwen4_flags_report_missing_or_truncated_pack_before_family_check() {
+    let dir = common::TempDir::new("qwen4-missing-pack");
+    let missing = dir.path().join("none.ft.gguf");
+    let truncated = dir.path().join("cut.ft.gguf");
+    std::fs::write(&truncated, b"GGUF\x03\x00\x00\x00").expect("write truncated");
+
+    for (args, expected_name) in [
+        (
+            vec!["chat", "--model", s(&missing), "--fast"],
+            "none.ft.gguf",
+        ),
+        (
+            vec!["chat", "--model", s(&truncated), "--fast"],
+            "cut.ft.gguf",
+        ),
+        (
+            vec![
+                "generate",
+                "--model",
+                s(&missing),
+                "--read-ahead",
+                "layer",
+                "--raw",
+                "--prompt",
+                "hi",
+            ],
+            "none.ft.gguf",
+        ),
+        (
+            vec![
+                "serve",
+                "--model",
+                s(&missing),
+                "--read-ahead",
+                "layer",
+                "--port",
+                "0",
+            ],
+            "none.ft.gguf",
+        ),
+    ] {
+        let run = ferrotensor(&args);
+        let stderr = text(&run.stderr);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(expected_name),
+            "{args:?} must name {expected_name}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("qwen4_moe models only"),
+            "{args:?} must not blame model family: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn pre_quantized_checkpoint_is_refused_early_with_f16_bf16_message() {
+    let dir = common::TempDir::new("pre-quant-mlx");
+    let config = serde_json::json!({
+        "model_type": "llama",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 1,
+        "vocab_size": 64,
+        "quantization": {"group_size": 64, "bits": 4}
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).expect("config");
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(dir.path()),
+        "--raw",
+        "--prompt",
+        "hi",
+    ]);
+    let stderr = text(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("already quantized"), "stderr: {stderr}");
+    assert!(stderr.contains("F16 or BF16"), "stderr: {stderr}");
 }

@@ -1185,6 +1185,8 @@ pub(crate) struct Loaded {
     /// The adapter in the tail of a FerroPack file, which `eval`, `generate`,
     /// `chat` and `serve` apply when no `--lora` is given.
     packed_adapter: Option<LoraCheckpoint>,
+    /// Whether the model was loaded from a `.ft.gguf` FerroPack file.
+    is_pack: bool,
     pub(crate) f16_weights: bool,
     /// The weights `--q4-weights` stores at 4 bits; `None` without it.
     pub(crate) q4: Option<Q4Selection>,
@@ -1238,7 +1240,14 @@ async fn load_base_opts(
     note_model_type: bool,
 ) -> Result<Loaded> {
     let source = open_model(&args.model)?;
+    let is_pack = matches!(source, model_id::ModelSource::Pack(_));
     let config = source.config()?;
+    if let Some(desc) = config.pre_quantized_description() {
+        return Err(unmet(format!(
+            "{}: this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)",
+            source.config_label().display()
+        )));
+    }
     let family = family_spec(&config)
         .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     note_assumed_model_type(&family, quiet || !note_model_type);
@@ -1299,6 +1308,7 @@ async fn load_base_opts(
         family,
         weights: std::cell::Cell::new(Some(weights)),
         packed_adapter,
+        is_pack,
         f16_weights: !args.f32_weights,
         q4,
         q8: args.q8_weights,
@@ -2159,7 +2169,7 @@ struct EvalSummary {
 // generate
 
 async fn generate(args: GenerateArgs) -> Result<()> {
-    if let Some(input) = qwen4_run::detect(&args.model.model) {
+    if let Some(input) = qwen4_run::detect(&args.model.model)? {
         return qwen4_run::generate(args, input).await;
     }
     if args.qwen4.read_ahead() != ReadAheadArg::Off {
@@ -4247,14 +4257,17 @@ async fn train_with_options(
         stream_text("\n", args.json)?;
     }
     if is_root && lora_on && !args.json {
-        let model = args.model.model.display();
-        let adapter = adapter_path.display();
-        eprintln!("next:");
-        eprintln!("  ferrotensor chat --model {model} --lora {adapter}");
-        eprintln!(
-            "  ferrotensor merge --model {model} --lora {adapter} --out {}-merged",
-            args.out.display()
+        let hints = next_hints(
+            &args.model.model,
+            &adapter_path,
+            &args.out,
+            base.is_pack,
+            base.tokenizer.chat_template().is_some(),
         );
+        eprintln!("next:");
+        for line in hints {
+            eprintln!("  {line}");
+        }
     }
     let mut loss_scaler = None;
     if let Some(scaler) = trainer.scaler.as_ref() {
@@ -4327,6 +4340,38 @@ async fn eval_after(
     }
 }
 
+/// Post-training `next:` command hints for a LoRA run.
+///
+/// Omits `merge` for `.ft.gguf` inputs (which `merge` refuses) and omits
+/// `chat` when the tokenizer has no supported chat template.
+fn next_hints(
+    model: &Path,
+    adapter: &Path,
+    out: &Path,
+    is_pack: bool,
+    has_chat_template: bool,
+) -> Vec<String> {
+    let model_display = model.display();
+    let adapter_display = adapter.display();
+    let mut lines = Vec::new();
+    if has_chat_template {
+        lines.push(format!(
+            "ferrotensor chat --model {model_display} --lora {adapter_display}"
+        ));
+    } else {
+        lines.push(format!(
+            "ferrotensor generate --model {model_display} --lora {adapter_display} --raw --prompt \"Hello\""
+        ));
+    }
+    if !is_pack {
+        lines.push(format!(
+            "ferrotensor merge --model {model_display} --lora {adapter_display} --out {}-merged",
+            out.display()
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -4336,6 +4381,47 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("ferrotensor-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn post_training_next_hints_skip_unsupported_commands() {
+        let dir = Path::new("models/smol");
+        let pack = Path::new("models/smol.ft.gguf");
+        let adapter = Path::new("outputs/run/lora_adapters.safetensors");
+        let out = Path::new("outputs/run");
+
+        let both = next_hints(dir, adapter, out, false, true);
+        assert_eq!(both.len(), 2);
+        assert!(both[0].starts_with("ferrotensor chat "));
+        assert!(both[1].starts_with("ferrotensor merge "));
+
+        let pack_with_chat = next_hints(pack, adapter, out, true, true);
+        assert!(pack_with_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor chat ")));
+        assert!(
+            !pack_with_chat.iter().any(|l| l.contains(" merge ")),
+            "pack must not suggest merge: {pack_with_chat:?}"
+        );
+
+        let dir_no_chat = next_hints(dir, adapter, out, false, false);
+        assert!(
+            !dir_no_chat.iter().any(|l| l.contains(" chat ")),
+            "tokenizer without chat template must not suggest chat: {dir_no_chat:?}"
+        );
+        assert!(dir_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor generate ")));
+        assert!(dir_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor merge ")));
+
+        let pack_no_chat = next_hints(pack, adapter, out, true, false);
+        assert!(!pack_no_chat.iter().any(|l| l.contains(" chat ")));
+        assert!(!pack_no_chat.iter().any(|l| l.contains(" merge ")));
+        assert!(pack_no_chat
+            .iter()
+            .any(|l| l.starts_with("ferrotensor generate ")));
     }
 
     #[test]

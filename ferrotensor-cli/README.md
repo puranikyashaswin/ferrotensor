@@ -1656,9 +1656,9 @@ tokenizer and the batches come on top). GPU memory is the f32 weights, their gra
 and the optimizer state plus activations: with AdamW two moments (16 bytes
 per parameter in all); with `--optimizer muon` the hidden matrices keep one
 momentum buffer instead (12 bytes per parameter of those matrices), and the
-Newton-Schulz scratch during the step. `plan` does
-not cover `pretrain`. Not included: document boundaries (the corpus is one
-stream).
+Newton-Schulz scratch during the step. `plan --task pretrain` estimates memory
+for `pretrain` (see [Planning a pretraining run](#planning-a-pretraining-run-plan---task-pretrain)).
+Not included: document boundaries (the corpus is one stream).
 
 The CI test trains a tiny tied model (2 layers, hidden 64, 4 heads, context 64,
 147,968 parameters) on one sentence repeated 100 times, on software Vulkan

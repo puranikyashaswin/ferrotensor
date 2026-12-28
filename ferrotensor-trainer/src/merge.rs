@@ -417,6 +417,24 @@ pub(crate) fn safetensors_header<'a>(
     Ok(header)
 }
 
+/// Fails early when the parent directory of `path` does not exist, naming
+/// `path` in the error.
+pub(crate) fn check_output_parent(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "cannot create {}: parent directory {} does not exist",
+                    path.display(),
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `path` through an exclusive temporary file `<path>.tmp.<pid>.<seq>`:
 /// `write` fills the temporary file, which is synced and renamed to `path`.
 /// On an error the temporary file is removed, `path` is left as it was, and
@@ -442,7 +460,7 @@ pub(crate) fn write_through_temp_file(
             Err(err) => {
                 return Err(std::io::Error::new(
                     err.kind(),
-                    format!("cannot write {}: {err}", path.display()),
+                    format!("cannot create {}: {err}", path.display()),
                 ));
             }
         }

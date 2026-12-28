@@ -17,7 +17,9 @@
 //! `convert_lora_to_gguf.py` does, for `llama.cpp --lora` over the model's GGUF.
 
 use crate::checkpoint::LoraCheckpoint;
-use crate::merge::{adapters_by_target, write_through_temp_file, Float, LowRank};
+use crate::merge::{
+    adapters_by_target, check_output_parent, write_through_temp_file, Float, LowRank,
+};
 use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
 use ferrotensor_graph::rope::rope_scaling;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, WeightsContext};
@@ -787,6 +789,13 @@ fn prepare_export<'a>(
         )
         .into());
     }
+    if let Some(desc) = config.pre_quantized_description() {
+        return Err(format!(
+            "{} is already quantized (pre-quantized {desc}); export-gguf needs an F32, F16 or BF16 checkpoint",
+            config_path.display()
+        )
+        .into());
+    }
     let context_length = config
         .max_position_embeddings
         .ok_or_else(|| format!("{} has no max_position_embeddings", config_path.display()))?;
@@ -933,6 +942,7 @@ pub fn export_gguf(
     if out.exists() {
         return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
     }
+    check_output_parent(out)?;
     let PreparedExport {
         weights,
         tensors,
@@ -981,6 +991,7 @@ pub fn export_gguf_adapter(
     if out.exists() {
         return Err(format!("{} exists; export-gguf writes a new file", out.display()).into());
     }
+    check_output_parent(out)?;
     let config_path = model_dir.join("config.json");
     let config = ModelLoader::load_config(&config_path)?;
     if let Some(raw) = config.model_type.as_deref() {
@@ -2729,5 +2740,25 @@ mod tests {
             steps.remove(0);
         });
         assert!(err.ends_with(tail), "{err}");
+    }
+
+    #[test]
+    fn export_gguf_into_missing_parent_directory_names_the_output_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-gguf-missing-parent-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("missing").join("nested").join("model.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&out.display().to_string()),
+            "error must name output path: {msg}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
