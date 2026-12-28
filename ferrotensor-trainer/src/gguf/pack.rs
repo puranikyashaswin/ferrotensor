@@ -451,6 +451,7 @@ mod tests {
     use super::*;
     use crate::gguf::tests::{parse, rank2_adapter, tiny_values, write_tiny_model, Parsed};
     use crate::gguf::{export_gguf, GgufPrecision};
+    use crate::merge::temp_files_of;
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -938,7 +939,9 @@ mod tests {
             message,
             "model.layers.0.mlp.up_proj.weight has the value 70000, which is above the f16 range; pack stores f16 weights"
         );
-        assert!(!out.exists() && !dir.join("tiny.ft.gguf.tmp").exists());
+        assert!(!out.exists());
+        let left = temp_files_of(&out);
+        assert!(left.is_empty(), "temporary files left: {left:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
