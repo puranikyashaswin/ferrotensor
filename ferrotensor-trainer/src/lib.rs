@@ -12,23 +12,25 @@
 //! writes a model as a GGUF file for llama.cpp,
 //! [`pissa`] starts an adapter from the top singular triplets of its weight,
 //! [`pretrain`] writes a randomly initialised model and exports trained
-//! weights as a Hugging Face checkpoint, and [`classify`] fine-tunes a decoder with LoRA as a sequence
-//! classifier ([`ClassifierTrainer`]).
+//! weights as a Hugging Face checkpoint, [`classify`] fine-tunes a decoder with LoRA as a sequence
+//! classifier ([`ClassifierTrainer`]), and [`snapshot`] saves a run while it
+//! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
 use ferrotensor_backend::{
-    ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext, MASKED_CE_SKIP,
-    SUM_SQUARES_CHUNK,
+    with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
+    MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
 use std::sync::Arc;
 
-use head_loss::{check_row_split, run_chunked_head};
+use head_loss::{check_row_split, head_bytes_bound, no_head_input, run_chunked_head};
 
 pub mod checkpoint;
 pub mod classify;
 pub mod data;
 pub mod demo;
+pub mod digest;
 pub mod distributed;
 pub mod dpo;
 pub mod gguf;
@@ -39,6 +41,7 @@ pub mod peft;
 pub mod pissa;
 pub mod pretrain;
 pub mod scaler;
+pub mod snapshot;
 pub mod stall;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
@@ -53,8 +56,10 @@ pub use stall::{StallGuard, DEFAULT_STALL_LIMIT};
 
 pub use distributed::FileGradSyncConfig;
 pub use head_loss::{
-    chunked_head_cross_entropy, chunked_head_loss, head_chunk_rows, max_whole_head_rows,
-    HEAD_CHUNK_MIN_BYTES, HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
+    chunked_head_cross_entropy, chunked_head_loss, default_head_memory_limit,
+    head_bytes_within_binding, head_chunk_rows, head_chunk_rows_within, max_whole_head_rows,
+    max_whole_head_rows_within, supervised_head_loss, HEAD_CHUNK_FLOOR_ROWS, HEAD_CHUNK_MIN_BYTES,
+    HEAD_CHUNK_ROWS, HEAD_LOGIT_BYTES_PER_VALUE,
 };
 
 /// Result of one [`Trainer::train_step_masked`] call.
@@ -130,10 +135,15 @@ pub struct Trainer {
     /// [`with_supervised_head_rows`](Self::with_supervised_head_rows)).
     pub head_on_supervised_rows: bool,
     /// Rows per chunk when `lm_head` and the loss run over row chunks:
-    /// `Some(rows)` always chunks, `None` (the default) chunks by
-    /// [`head_chunk_rows`] only when the logits would be large (see
+    /// `Some(rows)` always chunks, `None` (the default) chunks only when the
+    /// logits would pass [`head_memory_limit`](Self::head_memory_limit) (see
     /// [`with_head_chunk_rows`](Self::with_head_chunk_rows)).
     pub head_chunk_rows: Option<usize>,
+    /// Most bytes of GPU memory the logits of `lm_head` and their gradient
+    /// may take, or `None` (the default) for
+    /// [`default_head_memory_limit`] of the head's vocabulary (see
+    /// [`with_head_memory_limit`](Self::with_head_memory_limit)).
+    pub head_memory_limit: Option<u64>,
     /// Run seed for attention dropout. Each forward pass draws its masks
     /// from this seed, the rank, the optimizer step and the position in the
     /// accumulation window (see
@@ -152,6 +162,8 @@ pub struct Trainer {
     pub stall_guard: StallGuard,
     /// Optimizer steps skipped in a row for a non-finite gradient norm.
     skipped_in_a_row: u32,
+    /// Whether those skips turned the cooperative-matrix kernels off.
+    coop_disabled: bool,
     /// Per-row loss buffers of the current window, not yet read back.
     pending_rows: Vec<UnifiedTensor>,
     /// Stats of the sequences trained so far and not yet returned, in order.
@@ -159,15 +171,31 @@ pub struct Trainer {
     /// With deferred readback, the submission that ended the previous
     /// micro-batch's backward pass; the next backward waits for it.
     backward_mark: Option<u64>,
+    /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
+    /// follows the accumulation window.
+    fused_optim: Option<bool>,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
 /// is read.
+#[derive(Clone)]
 struct DeferredStats {
     stats: StepStats,
     /// The index of the sequence's per-row losses in
     /// `Trainer::pending_rows`, and its rows there.
     rows: Option<(usize, std::ops::Range<usize>)>,
+}
+
+/// An optimizer step whose gradient norm is still on the GPU.
+struct PendingStep {
+    grads: Vec<UnifiedTensor>,
+    /// The gradients in one buffer, when the optimizer steps from one.
+    packed: Option<FlatGrads>,
+    /// The norm's partial sums until they are read; `None` also when there is
+    /// no element to sum.
+    partials: Option<UnifiedTensor>,
+    /// Whether the fused kernel does the updates.
+    fused: bool,
 }
 
 /// Optimizer steps skipped in a row after which the cooperative-matrix
@@ -192,6 +220,13 @@ pub fn padded_length(longest: usize, sequences: usize, length_bucket: usize) -> 
         bucket => bucket,
     };
     longest.div_ceil(bucket) * bucket
+}
+
+/// A sequence's mean loss over its `tokens` supervised positions, summed in
+/// f64 as [`masked_cross_entropy`] does.
+fn mean_loss(per_row: &[f32], tokens: usize) -> f32 {
+    let sum: f64 = per_row.iter().map(|&l| l as f64).sum();
+    (sum / tokens.max(1) as f64) as f32
 }
 
 /// Stats of a step with no supervised tokens.
@@ -262,11 +297,14 @@ impl Trainer {
             length_bucket: 0,
             head_on_supervised_rows: true,
             head_chunk_rows: None,
+            head_memory_limit: None,
             dropout_seed: 0,
             defer_loss_readback: false,
+            fused_optim: None,
             optimizer_step_count: 0,
             stall_guard: StallGuard::default(),
             skipped_in_a_row: 0,
+            coop_disabled: false,
             pending_rows: Vec::new(),
             deferred: Vec::new(),
             backward_mark: None,
@@ -307,10 +345,24 @@ impl Trainer {
     /// gradient exist at a time. The loss and every gradient are those of
     /// the unchunked computation; only the memory and the number of
     /// vocab-sized kernel launches change. 0 restores the default, which
-    /// chunks by [`head_chunk_rows`] when the logits and their gradient
-    /// would take more than [`HEAD_CHUNK_MIN_BYTES`].
+    /// chunks by the memory bound of
+    /// [`with_head_memory_limit`](Self::with_head_memory_limit).
     pub fn with_head_chunk_rows(mut self, rows: usize) -> Self {
         self.head_chunk_rows = (rows > 0).then_some(rows);
+        self
+    }
+
+    /// Bound the logits of `lm_head` and their gradient to `bytes` of GPU
+    /// memory. A micro-batch whose rows would take more runs the head and the
+    /// loss over chunks of rows (at most [`HEAD_CHUNK_ROWS`], at least one),
+    /// with one chunk's logits alive at a time; the loss and every gradient
+    /// are those of the unchunked computation. A bound above what the device
+    /// can bind is lowered to it. Without one the bound is
+    /// [`default_head_memory_limit`]: 128 MiB, and never less than 256 rows.
+    /// [`with_head_chunk_rows`](Self::with_head_chunk_rows) sets the rows per
+    /// chunk instead.
+    pub fn with_head_memory_limit(mut self, bytes: u64) -> Self {
+        self.head_memory_limit = Some(bytes);
         self
     }
 
@@ -326,6 +378,26 @@ impl Trainer {
     pub fn with_grad_accum_steps(mut self, steps: usize) -> Self {
         self.grad_accum_steps = steps.max(1);
         self
+    }
+
+    /// Choose whether AdamW updates run as the fused step
+    /// ([`with_fused_adamw`]): one dispatch per parameter tensor, which
+    /// unscales and clips the gradient as it reads it, with no packed copy of
+    /// the gradients or weights, and the gradients released after the step.
+    /// The default is on when [`grad_accum_steps`](Self::grad_accum_steps)
+    /// is 1. It runs at the steps where the optimizer
+    /// [`supports_fused_step`](Optimizer::supports_fused_step), as `AdamW`
+    /// does; any other gets its gradients unscaled and clipped as with this
+    /// off.
+    pub fn with_fused_optim(mut self, on: bool) -> Self {
+        self.fused_optim = Some(on);
+        self
+    }
+
+    /// Whether the fused step is on (see
+    /// [`with_fused_optim`](Self::with_fused_optim)).
+    pub fn uses_fused_optim(&self) -> bool {
+        self.fused_optim.unwrap_or(self.grad_accum_steps == 1)
     }
 
     /// Scale the loss before backward and skip steps whose gradients overflow.
@@ -489,8 +561,19 @@ impl Trainer {
     fn head_chunk(&self, rows: usize, vocab: usize) -> Option<usize> {
         match self.head_chunk_rows {
             Some(chunk) => (rows > chunk).then_some(chunk),
-            None => head_chunk_rows(rows, vocab),
+            None => head_chunk_rows_within(
+                rows,
+                vocab,
+                head_bytes_bound(&self.ctx, self.head_limit(vocab)),
+            ),
         }
+    }
+
+    /// The head memory bound for `vocab` classes: the one set, else the
+    /// default.
+    fn head_limit(&self, vocab: usize) -> u64 {
+        self.head_memory_limit
+            .unwrap_or_else(|| default_head_memory_limit(vocab))
     }
 
     /// The forward pass up to the loss: the logits, or, when the head runs
@@ -539,9 +622,7 @@ impl Trainer {
                         )
                     }),
             };
-            let hidden = hidden.ok_or_else(|| {
-                TrainError("the model gave no hidden states for the chunked head".into())
-            })?;
+            let hidden = hidden.ok_or_else(no_head_input)?;
             return Ok(HeadOut::Hidden { hidden, chunk_rows });
         }
         let logits = match (tokens, head_rows) {
@@ -665,9 +746,19 @@ impl Trainer {
         self.step_in_accum += sequences;
         if self.step_in_accum >= self.grad_accum_steps {
             self.step_in_accum = 0;
-            self.read_pending_losses();
+            // The norm is dispatched before the losses are read, so one
+            // readback brings both and the step waits for the GPU once.
+            let mut pending = self.dispatch_grad_norm(train_params);
+            let partials = match &mut pending {
+                Ok(Some(step)) => step.partials.take(),
+                _ => None,
+            };
+            let scaled_norm = self.read_losses_and_norm(partials);
             let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
-            let applied = self.apply_gradients(train_params, &mut stats);
+            let applied = pending.and_then(|pending| match pending {
+                Some(pending) => self.apply_update(train_params, pending, scaled_norm, &mut stats),
+                None => Ok(()),
+            });
             self.optimizer.zero_grad(train_params);
             self.deferred.push(DeferredStats { stats, rows: None });
             applied?;
@@ -675,27 +766,38 @@ impl Trainer {
         Ok(())
     }
 
-    /// Reads every per-row loss buffer of the window in one readback and
-    /// fills in the deferred sequences' mean losses, summed in f64 as
-    /// [`masked_cross_entropy`] does.
+    /// Reads the losses still on the GPU into their deferred stats.
+    fn read_pending_losses(&mut self) {
+        self.read_losses_and_norm(None);
+    }
+
+    /// Reads every per-row loss buffer of the window, and the `partials` of a
+    /// pending step's gradient norm, in one readback. Fills in the deferred
+    /// sequences' mean losses, summed in f64 as [`masked_cross_entropy`] does,
+    /// and returns the norm, 0 without partial sums.
     #[expect(
         clippy::expect_used,
         reason = "a readback fails only on device loss, and the caller has no error path"
     )]
-    fn read_pending_losses(&mut self) {
-        if self.pending_rows.is_empty() {
-            return;
+    fn read_losses_and_norm(&mut self, partials: Option<UnifiedTensor>) -> f32 {
+        let mut buffers: Vec<&UnifiedTensor> = self.pending_rows.iter().collect();
+        buffers.extend(&partials);
+        if buffers.is_empty() {
+            return 0.0;
         }
-        let buffers: Vec<&UnifiedTensor> = self.pending_rows.iter().collect();
-        let losses = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
+        let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        // The partial sums came last.
+        let norm = partials
+            .and_then(|_| read.pop())
+            .map_or(0.0, |sums| norm_of_partials(&sums));
         for d in &mut self.deferred {
             if let Some((index, rows)) = d.rows.take() {
-                let sum: f64 = losses[index][rows].iter().map(|&l| l as f64).sum();
-                d.stats.loss = (sum / d.stats.tokens.max(1) as f64) as f32;
+                d.stats.loss = mean_loss(&read[index][rows], d.stats.tokens);
             }
         }
         self.pending_rows.clear();
+        norm
     }
 
     /// The stats of every sequence trained and not yet returned, with their
@@ -753,6 +855,7 @@ impl Trainer {
             .is_some_and(|s| s.scale_factor() <= 1.0);
         if self.skipped_in_a_row >= COOP_FALLBACK_SKIPS || at_floor {
             self.engine.disable_coop();
+            self.coop_disabled = true;
             log::warn!(
                 "{} optimizer steps in a row were skipped for a non-finite gradient; \
                  the f16 cooperative-matrix kernels are off from now on and training \
@@ -764,18 +867,41 @@ impl Trainer {
         }
     }
 
+    /// Steps the optimizer with its AdamW updates done by the fused kernel,
+    /// which multiplies each gradient by `scale`, then releases the gradients.
+    fn step_fused(&mut self, train_params: &[Tensor], scale: f32) -> Result<(), TrainError> {
+        let (stepped, _) = with_fused_adamw(scale, || self.optimizer.try_step(train_params));
+        stepped.map_err(TrainError)?;
+        release_updated_gradients(train_params);
+        Ok(())
+    }
+
     /// Sync, unscale, clip and apply the accumulated gradients.
     fn apply_gradients(
         &mut self,
         train_params: &[Tensor],
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
+        let Some(mut pending) = self.dispatch_grad_norm(train_params)? else {
+            return Ok(());
+        };
+        let scaled_norm = self.read_losses_and_norm(pending.partials.take());
+        self.apply_update(train_params, pending, scaled_norm, stats)
+    }
+
+    /// Collects the accumulated gradients, averages them across processes when
+    /// that is set, and dispatches the partial sums of their norm. `None` when
+    /// no parameter has a gradient.
+    fn dispatch_grad_norm(
+        &self,
+        train_params: &[Tensor],
+    ) -> Result<Option<PendingStep>, TrainError> {
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
             .filter_map(|p| p.grad.borrow().clone())
             .collect();
         if grads.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         if let Some(cfg) = self.distributed_grad_sync.as_ref() {
@@ -790,13 +916,44 @@ impl Trainer {
             }
         }
 
-        // One readback serves the scaler and the clip: the scaled norm tells
-        // whether anything overflowed, and the norm over S is the true norm.
-        let packed = self.pack_flat_grads(&grads);
-        let scaled_norm = match &packed {
-            Some(packed) => flat_grad_norm(packed, &self.ctx, &self.engine),
-            None => global_grad_norm(&grads, &self.ctx, &self.engine),
+        // The fused step reads each gradient where it lies and scales it
+        // there, so it needs no packed copy. It is for an optimizer that says
+        // so at this step; it may have been replaced since the last one.
+        let fused = self.uses_fused_optim() && self.optimizer.supports_fused_step();
+        let packed = if fused {
+            None
+        } else {
+            self.pack_flat_grads(&grads)
         };
+        let partials = match &packed {
+            Some(packed) => flat_norm_partials(packed, &self.ctx, &self.engine),
+            None => grad_norm_partials(&grads, &self.ctx, &self.engine),
+        };
+        Ok(Some(PendingStep {
+            grads,
+            packed,
+            partials,
+            fused,
+        }))
+    }
+
+    /// Unscales, clips and applies a `pending` step whose gradient norm was
+    /// read back as `scaled_norm`.
+    fn apply_update(
+        &mut self,
+        train_params: &[Tensor],
+        pending: PendingStep,
+        scaled_norm: f32,
+        stats: &mut StepStats,
+    ) -> Result<(), TrainError> {
+        let PendingStep {
+            grads,
+            packed,
+            fused,
+            ..
+        } = pending;
+        // One norm serves the scaler and the clip: the scaled norm tells
+        // whether anything overflowed, and the norm over S is the true norm.
         let unscale = match self.scaler.as_mut() {
             Some(scaler) => scaler.unscale_factor(scaled_norm),
             None => scaled_norm.is_finite().then_some(1.0),
@@ -818,7 +975,7 @@ impl Trainer {
             _ => 1.0,
         };
         let factor = unscale * clip;
-        if factor != 1.0 {
+        if factor != 1.0 && !fused {
             match &packed {
                 Some(packed) => {
                     self.engine
@@ -841,12 +998,19 @@ impl Trainer {
             stats.lr = Some(lr);
         }
         {
-            let _tag = self.ctx.memory().scope(MemoryCategory::OptimizerState);
-            let stepped = match &packed {
-                Some(packed) => self.optimizer.step_flat(train_params, packed),
-                None => self.optimizer.try_step(train_params),
-            };
-            stepped.map_err(TrainError)?;
+            let ctx = Arc::clone(&self.ctx);
+            let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            if fused {
+                // The step releases them; these clones would keep them alive.
+                drop(grads);
+                self.step_fused(train_params, factor)?;
+            } else {
+                let stepped = match &packed {
+                    Some(packed) => self.optimizer.step_flat(train_params, packed),
+                    None => self.optimizer.try_step(train_params),
+                };
+                stepped.map_err(TrainError)?;
+            }
         }
         // A fused projection reads an f16 copy of each LoRA `A`; it must
         // follow the step. A model without fused groups does nothing here.
@@ -969,6 +1133,15 @@ impl Trainer {
     }
 }
 
+/// Releases the gradients of an optimizer step whose updates have all been
+/// recorded. The one place the fused step frees them: a release per parameter,
+/// as each update is recorded, replaces this call.
+fn release_updated_gradients(train_params: &[Tensor]) {
+    for param in train_params {
+        param.zero_grad();
+    }
+}
+
 /// L2 norm over all gradient tensors: partial sums of squares on the GPU,
 /// read back once and added up on the host in f64.
 #[expect(
@@ -980,6 +1153,20 @@ pub(crate) fn global_grad_norm(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
 ) -> f32 {
+    grad_norm_partials(grads, ctx, engine).map_or(0.0, |partials| {
+        let sums =
+            pollster::block_on(partials.to_vec(ctx)).expect("GPU device lost during readback");
+        norm_of_partials(&sums)
+    })
+}
+
+/// Dispatches the partial sums of squares of all gradient tensors, one value
+/// per chunk; `None` when there is no element to sum.
+fn grad_norm_partials(
+    grads: &[UnifiedTensor],
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+) -> Option<UnifiedTensor> {
     let chunks: usize = grads
         .iter()
         .map(|g| {
@@ -990,44 +1177,36 @@ pub(crate) fn global_grad_norm(
         })
         .sum();
     if chunks == 0 {
-        return 0.0;
+        return None;
     }
     let partials = UnifiedTensor::empty(ctx, &[chunks]);
     let mut offset = 0;
     for grad in grads {
         offset += engine.sum_squares_partial(ctx, grad, &partials, offset);
     }
-    let sum_sq: f64 = pollster::block_on(partials.to_vec(ctx))
-        .expect("GPU device lost during readback")
-        .iter()
-        .map(|&x| x as f64)
-        .sum();
-    sum_sq.sqrt() as f32
+    Some(partials)
 }
 
-/// [`global_grad_norm`] over gradients packed into one buffer: one dispatch.
+/// [`grad_norm_partials`] over gradients packed into one buffer: one dispatch.
 /// Each gradient starts on a chunk boundary, so the partial sums are the same
 /// as the per-tensor ones and so is the norm.
-#[expect(
-    clippy::expect_used,
-    reason = "a readback fails only on device loss, and the caller has no error path"
-)]
-pub(crate) fn flat_grad_norm(
+fn flat_norm_partials(
     packed_grads: &FlatGrads,
     ctx: &WgpuContext,
     engine: &ComputeEngine,
-) -> f32 {
+) -> Option<UnifiedTensor> {
     let chunks = packed_grads.layout.total() / SUM_SQUARES_CHUNK;
     if chunks == 0 {
-        return 0.0;
+        return None;
     }
     let partials = UnifiedTensor::empty(ctx, &[chunks]);
     engine.sum_squares_partial(ctx, &packed_grads.data, &partials, 0);
-    let sum_sq: f64 = pollster::block_on(partials.to_vec(ctx))
-        .expect("GPU device lost during readback")
-        .iter()
-        .map(|&x| x as f64)
-        .sum();
+    Some(partials)
+}
+
+/// The norm from partial sums of squares, added up in f64.
+fn norm_of_partials(sums: &[f32]) -> f32 {
+    let sum_sq: f64 = sums.iter().map(|&x| f64::from(x)).sum();
     sum_sq.sqrt() as f32
 }
 
@@ -1198,11 +1377,19 @@ struct HeadRows {
 }
 
 impl HeadRows {
+    /// [`scored`](Self::scored), or `None` when there is no supervised
+    /// position, or when all positions are supervised and a gather would save
+    /// nothing.
+    fn select(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
+        let total = targets.len().min(masks.len());
+        let rows = Self::scored(targets, masks, sequences, vocab)?;
+        (!rows.positions.is_empty() && rows.positions.len() != total).then_some(rows)
+    }
+
     /// The supervised positions of `sequences` equally long sequences, with a
     /// target below `vocab` and a non-zero mask as in [`masked_ce_on_gpu`].
-    /// `None` when there are none, or when all positions are supervised and
-    /// a gather would save nothing.
-    fn select(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
+    /// `None` when the positions do not split into `sequences`.
+    fn scored(targets: &[u32], masks: &[u8], sequences: usize, vocab: usize) -> Option<Self> {
         let total = targets.len().min(masks.len());
         if sequences == 0 || total == 0 || !total.is_multiple_of(sequences) {
             return None;
@@ -1221,9 +1408,6 @@ impl HeadRows {
             }
             ranges.push(start..positions.len());
         }
-        if positions.is_empty() || positions.len() == total {
-            return None;
-        }
         Some(Self {
             positions,
             targets: picked,
@@ -1238,17 +1422,22 @@ impl HeadRows {
         if rows != self.positions.len() {
             return None;
         }
-        let tokens: Vec<usize> = self.ranges.iter().map(|r| r.len()).collect();
-        let mut weights = Vec::with_capacity(rows);
-        for (range, &t) in self.ranges.iter().zip(&tokens) {
-            weights.extend(range.clone().map(|_| seed / t as f32));
+        Some(self.weighted(|s| seed / self.ranges[s].len() as f32))
+    }
+
+    /// These rows for the kernel, each gradient weighted by `weight` of its
+    /// sequence.
+    fn weighted(&self, weight: impl Fn(usize) -> f32) -> CeRows {
+        let mut weights = Vec::with_capacity(self.positions.len());
+        for (s, range) in self.ranges.iter().enumerate() {
+            weights.extend(range.clone().map(|_| weight(s)));
         }
-        Some(CeRows {
+        CeRows {
             targets: self.targets.clone(),
             weights,
             ranges: self.ranges.clone(),
-            tokens,
-        })
+            tokens: self.ranges.iter().map(|r| r.len()).collect(),
+        }
     }
 
     /// The cross-entropy kernel over the gathered `logits`

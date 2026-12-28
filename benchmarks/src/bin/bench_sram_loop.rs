@@ -5,17 +5,21 @@
 //! SiLU and a residual add. For each width, batch and K, the forward and the
 //! backward are each run three ways:
 //!
-//! - `loop`: one `sram_loop_forward` or `sram_loop_backward` of K steps;
+//! - `loop`: one `sram_loop_forward` of K steps; back, the tape's pair: the
+//!   `sram_loop_forward_train` that saves the steps and its
+//!   `sram_loop_backward_train`;
 //! - `K x 1 step`: K calls of the same kernel with one step each, so the state
 //!   and its gradient go through storage between the steps, and the weight
 //!   gradients of the calls are added up;
 //! - `ops`: K steps of the ordinary kernels, the loop's fallback.
 //!
 //! The backwards of `K x 1 step` and of `ops` read the values their forwards
-//! left behind, made once and not timed. The backward of the loop recomputes
-//! its states, and its time includes that. The first table is the forward, the
-//! second the backward; its `both` column is the time of the ops forward and
-//! back over that of the loop forward and back.
+//! left behind, made once and not timed. The backward of the loop reads what
+//! its training forward saved, up to eight steps, and above that recomputes its
+//! states, which its time includes. The first table is the forward, the second
+//! the backward; there `train fwd` is the training forward and the `both`
+//! column is the time of the ops forward and back over that of the training
+//! forward and backward.
 //!
 //! The third table is the tape: `Tensor::sram_loop` against the same K steps
 //! written as ordinary ops on the tape, forward only inside `no_grad`, and
@@ -50,9 +54,9 @@ const EPS: f32 = 1e-5;
 /// Largest accepted difference between the three results.
 const TOL: f32 = 1e-3;
 
-/// Whether the forwards of a row agree, and the times of the loop and of the
-/// ops when the loop ran.
-type Forward = (bool, Option<[Duration; 2]>);
+/// Whether the forwards of a row agree, and the time of the ops when the loop
+/// ran.
+type Forward = (bool, Option<Duration>);
 
 struct Bench {
     ctx: Arc<WgpuContext>,
@@ -471,28 +475,36 @@ impl Bench {
             ratio(single_time),
             ratio(ops_time),
         );
-        Ok((diff <= TOL, Some([whole_time, ops_time])))
+        Ok((diff <= TOL, Some(ops_time)))
     }
 
-    /// One row of the backward table, given the forward times of the loop and
-    /// of the ops, and whether the three results agree.
+    /// One row of the backward table, given the forward time of the ops, and
+    /// whether the three results agree.
     fn backward(
         &self,
         inputs: &Inputs,
         steps: u32,
-        [loop_forward, ops_forward]: [Duration; 2],
+        ops_forward: Duration,
     ) -> Result<(bool, String), Box<dyn Error>> {
         let (ctx, engine) = (&self.ctx, &self.engine);
         let weights = inputs.weights();
         let (rows, width) = (inputs.rows, inputs.width);
         let (h, cotangent) = (&inputs.h, &inputs.cotangent);
         if let Err(why) = engine.sram_loop_check(ctx, h, &weights, spec(steps), true) {
-            let row = format!("| {width} | {rows} | {steps} | not run: {why} | | | | | | |");
+            let row = format!("| {width} | {rows} | {steps} | not run: {why} | | | | | | | |");
             return Ok((true, row));
         }
 
+        let out = inputs.empty(ctx);
+        let forward = || engine.sram_loop_forward_train(ctx, h, &weights, spec(steps), &out);
+        let train_time = self.time(|| {
+            forward()?;
+            Ok(())
+        })?;
+        let saved = forward()?;
+        let back = || engine.sram_loop_backward_train(ctx, h, cotangent, &weights, &saved);
         let whole_time = self.time(|| {
-            engine.sram_loop_backward(ctx, h, cotangent, &weights, spec(steps))?;
+            back()?;
             Ok(())
         })?;
 
@@ -509,7 +521,7 @@ impl Bench {
             Ok(())
         })?;
 
-        let want = list(engine.sram_loop_backward(ctx, h, cotangent, &weights, spec(steps))?);
+        let want = list(back()?);
         let single = single_back(self, inputs, &states)?;
         let mut diff = 0.0;
         for ((want, single), ops) in want.iter().zip(&single).zip(ops.run(self, inputs)) {
@@ -518,10 +530,11 @@ impl Bench {
         }
         let ratio = |d: Duration| d.as_secs_f64() / whole_time.as_secs_f64();
         let both = (ops_forward + ops_time).as_secs_f64();
-        let both = both / (loop_forward + whole_time).as_secs_f64();
+        let both = both / (train_time + whole_time).as_secs_f64();
         let row = format!(
-            "| {width} | {rows} | {steps} | {:.4} | {:.4} | {:.4} | {:.2}x | {:.2}x | {both:.2}x \
-             | {diff:.1e} |",
+            "| {width} | {rows} | {steps} | {:.4} | {:.4} | {:.4} | {:.4} | {:.2}x | {:.2}x \
+             | {both:.2}x | {diff:.1e} |",
+            ms(train_time),
             ms(whole_time),
             ms(single_time),
             ms(ops_time),
@@ -688,8 +701,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             for steps in STEPS {
                 let (same, forward) = bench.forward(&inputs, steps)?;
                 agree &= same;
-                if let Some(forward) = forward {
-                    let (same, row) = bench.backward(&inputs, steps, forward)?;
+                if let Some(ops_forward) = forward {
+                    let (same, row) = bench.backward(&inputs, steps, ops_forward)?;
                     agree &= same;
                     back.push(row);
                 }
@@ -697,10 +710,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     println!(
-        "\n| width | rows | K | loop back ms | K x 1 step back ms | ops back ms \
-         | K x 1 step / loop | ops / loop | both: ops / loop | max diff |"
+        "\n| width | rows | K | loop train fwd ms | loop back ms | K x 1 step back ms \
+         | ops back ms | K x 1 step / loop | ops / loop | both: ops / loop | max diff |"
     );
-    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for row in back {
         println!("{row}");
     }
