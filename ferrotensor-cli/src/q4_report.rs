@@ -5,6 +5,7 @@ use crate::{print_json, resolve_model, unmet, Result};
 use clap::Args;
 use ferrotensor_backend::q4::{self, Q4Group, RoundTripError};
 use ferrotensor_loader::WeightsContext;
+use ferrotensor_trainer::merge::validate_config_model_type;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -80,6 +81,16 @@ fn report_json(dir: &Path, group: Q4Group, rows: &[TensorError]) -> Value {
 /// Runs the report on the host; no GPU is opened.
 pub fn run(args: Q4ReportArgs, json: bool) -> Result<()> {
     let dir = resolve_model(&args.model)?;
+    let config_path = dir.join("config.json");
+    if config_path.exists() {
+        let config_text = std::fs::read_to_string(&config_path)
+            .map_err(|e| unmet(format!("cannot read {}: {e}", config_path.display())))?;
+        let config: Value = serde_json::from_str(&config_text)
+            .map_err(|e| unmet(format!("{}: {e}", config_path.display())))?;
+        let assumed =
+            validate_config_model_type(&config, &config_path).map_err(|e| unmet(e.to_string()))?;
+        crate::emit_assumed_model_type(assumed, false);
+    }
     let rows = measure(&dir, args.q4_group)?;
     if json {
         return print_json(&report_json(&dir, args.q4_group, &rows));

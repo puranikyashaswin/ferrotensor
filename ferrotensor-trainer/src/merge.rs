@@ -25,6 +25,41 @@ use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Validates the `model_type` field of a parsed `config.json` value.
+///
+/// Returns `Ok(Some(assumed))` when `model_type` is absent or `null`
+/// (`"lfm2"` when `layer_types` is a non-empty array, else `"llama"`), or
+/// `Ok(None)` when `model_type` is a supported string.
+///
+/// # Errors
+/// Returns an error naming `config_path` when `model_type` is neither a string
+/// nor null/absent, or when its string value is not in
+/// [`ferrotensor_graph::family::SUPPORTED_MODEL_TYPES`].
+pub fn validate_config_model_type(
+    config: &serde_json::Value,
+    config_path: &Path,
+) -> Result<Option<&'static str>> {
+    match config.get("model_type") {
+        None | Some(serde_json::Value::Null) => {
+            let has_layer_types = config
+                .get("layer_types")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|layers| !layers.is_empty());
+            Ok(Some(if has_layer_types { "lfm2" } else { "llama" }))
+        }
+        Some(serde_json::Value::String(raw)) => {
+            ferrotensor_graph::family::validate_model_type(raw)
+                .map_err(|e| format!("{}: {e}", config_path.display()))?;
+            Ok(None)
+        }
+        Some(other) => Err(format!(
+            "{}: model_type must be a string, got {other}",
+            config_path.display()
+        )
+        .into()),
+    }
+}
+
 /// Name of the weights file [`merge_adapter`] writes.
 pub const MERGED_WEIGHTS_FILE: &str = "model.safetensors";
 
@@ -382,20 +417,57 @@ pub(crate) fn safetensors_header<'a>(
     Ok(header)
 }
 
-/// Writes `path` through `<path>.tmp`: `write` fills the temporary file,
-/// which is synced and renamed to `path`. On an error the temporary file is
-/// removed, `path` is left as it was, and the error keeps its kind and names
-/// the temporary file.
+/// Fails early when the parent directory of `path` does not exist, naming
+/// `path` in the error.
+pub(crate) fn check_output_parent(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "cannot create {}: parent directory {} does not exist",
+                    path.display(),
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `path` through an exclusive temporary file `<path>.tmp.<pid>.<seq>`:
+/// `write` fills the temporary file, which is synced and renamed to `path`.
+/// On an error the temporary file is removed, `path` is left as it was, and
+/// the error keeps its kind and names the path.
 pub(crate) fn write_through_temp_file(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = BufWriter::new(File::create(&tmp)?);
-    let finished = write(&mut file)
-        .and_then(|()| file.into_inner().map_err(|e| e.into_error()))
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, file) = loop {
+        let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut raw = path.as_os_str().to_owned();
+        raw.push(format!(".tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(raw);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("cannot create {}: {err}", path.display()),
+                ));
+            }
+        }
+    };
+    let mut writer = BufWriter::new(file);
+    let finished = write(&mut writer)
+        .and_then(|()| writer.into_inner().map_err(|e| e.into_error()))
         .and_then(|file| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(err) = finished {
@@ -408,6 +480,27 @@ pub(crate) fn write_through_temp_file(
         ));
     }
     Ok(())
+}
+
+/// The entries beside `path` whose file name starts with `<file name>.tmp`,
+/// sorted: the temporary files a writer of `path` left behind.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn temp_files_of(path: &Path) -> Vec<PathBuf> {
+    let mut prefix = path.file_name().unwrap().to_owned();
+    prefix.push(".tmp");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.as_encoded_bytes()
+                .starts_with(prefix.as_encoded_bytes())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
 }
 
 /// Writes the safetensors file: the header length, the header, then the
@@ -491,6 +584,7 @@ pub fn merge_adapter(
             .into());
         }
     }
+    validate_config_model_type(&config, &config_path)?;
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -751,5 +845,59 @@ mod tests {
             };
             assert_eq!(decoded, want_vals, "decode {float:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_write_through_temp_file_calls_do_not_share_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_tmp_overlap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("model.gguf");
+
+        // Start a second write inside the first write's callback and abort it mid-way.
+        write_through_temp_file(&out, |outer| {
+            outer.write_all(b"FIRST-HALF-")?;
+            outer.flush()?;
+            let inner_err = write_through_temp_file(&out, |inner| {
+                inner.write_all(b"CORRUPT")?;
+                inner.flush()?;
+                Err(std::io::Error::other("simulated interrupt"))
+            });
+            assert!(inner_err.is_err());
+            outer.write_all(b"SECOND-HALF")?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"FIRST-HALF-SECOND-HALF",
+            "aborted overlapping writer must not truncate or remove the first writer's temp file"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("model.gguf")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_files_of_reports_a_temporary_file_and_nothing_else() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_tmp_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("model.gguf");
+        std::fs::write(&out, b"done").unwrap();
+        assert_eq!(temp_files_of(&out), Vec::<PathBuf>::new());
+
+        let left = dir.join("model.gguf.tmp.1.0");
+        std::fs::write(&left, b"half").unwrap();
+        assert_eq!(temp_files_of(&out), vec![left]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

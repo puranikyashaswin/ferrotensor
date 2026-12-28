@@ -553,7 +553,15 @@ fn conversation_lines(app: &App, theme: &Theme, width: usize) -> Vec<Line<'stati
             }
             Entry::Reply { who, text, state } => {
                 let stats = app.metas.get(&i);
-                lines.extend(reply_lines(*who, text, *state, stats, app, theme, width));
+                lines.extend(reply_lines(
+                    *who,
+                    &clean(text),
+                    *state,
+                    stats,
+                    app,
+                    theme,
+                    width,
+                ));
                 lines.push(blank.clone());
             }
             Entry::Notice(text) => {

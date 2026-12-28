@@ -221,6 +221,7 @@ fn standard_normal(rng: &mut SplitMix64) -> f32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::merge::temp_files_of;
     use ferrotensor_loader::{ModelLoader, WeightsContext};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -409,7 +410,8 @@ mod tests {
             (vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], vec![3, 2])
         );
         assert_eq!(read("model.norm.weight"), (vec![0.5, 2.0], vec![2]));
-        assert!(!path.with_extension("safetensors.tmp").exists());
+        let left = temp_files_of(&path);
+        assert!(left.is_empty(), "temporary files left: {left:?}");
         drop(weights);
         std::fs::remove_dir_all(dir).unwrap();
     }

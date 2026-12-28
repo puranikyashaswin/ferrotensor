@@ -53,6 +53,50 @@ pub(crate) fn stable_tail(text: &str, emitted: usize) -> Option<&str> {
     }
 }
 
+/// Streams whole UTF-8 characters decoded from the growing token list of a
+/// reply while holding back trailing incomplete byte sequences (`U+FFFD`).
+#[derive(Default)]
+pub(crate) struct ReplyChars {
+    emitted: usize,
+    incomplete: bool,
+    stopped_by_text: bool,
+}
+
+impl ReplyChars {
+    /// Emits any newly completed characters from `text` (the full decoded
+    /// reply so far), calling `emit` once per token even when no new
+    /// character is ready (`""`) so per-token timeout, disconnect, and stop
+    /// checks still run. Returns `true` when `prompt` has halted.
+    pub(crate) fn step(
+        &mut self,
+        text: &str,
+        prompt: &crate::Prompt,
+        emit: &mut impl FnMut(&str),
+    ) -> bool {
+        let stable = text.trim_end_matches('\u{FFFD}');
+        let delta = if stable.len() > self.emitted && stable.is_char_boundary(self.emitted) {
+            &stable[self.emitted..]
+        } else {
+            ""
+        };
+        self.emitted += delta.len();
+        self.incomplete = text.len() > stable.len();
+        emit(delta);
+        self.stopped_by_text = crate::earliest_stop_text(stable, &prompt.stop_text).is_some();
+        self.stopped_by_text || prompt.cancelled()
+    }
+
+    /// Flushes a single trailing replacement character at the end of a reply
+    /// that stopped in the middle of a multi-byte character, unless a stop
+    /// string already ended the reply at an earlier boundary.
+    pub(crate) fn finish(&mut self, emit: &mut impl FnMut(&str)) {
+        if self.incomplete && !self.stopped_by_text {
+            self.incomplete = false;
+            emit("\u{FFFD}");
+        }
+    }
+}
+
 /// Writes a reply as it grows, on a thread of its own. The tables of the
 /// tokenizer are touched once per token, and when the memory is short the
 /// system has paged them out, so the text of a token takes milliseconds that
@@ -66,8 +110,14 @@ pub(crate) struct ReplyThread {
     thread: Option<JoinHandle<Written>>,
 }
 
-/// The text of the whole reply, or what kept a token from being decoded.
-type Written = std::result::Result<String, String>;
+/// Why [`ReplyThread`] stopped before finishing a reply.
+enum ReplyError {
+    Decode(String),
+    Io(std::io::Error),
+}
+
+/// The text of the whole reply, or what stopped it from being decoded or written.
+type Written = std::result::Result<String, ReplyError>;
 
 impl ReplyThread {
     /// # Errors
@@ -82,15 +132,16 @@ impl ReplyThread {
                 reply.push(id);
                 let grown = stream
                     .text(&reply, |ids| Ok(tokenizer.decode(ids)?))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ReplyError::Decode(e.to_string()))?;
                 if let Some(new) = stable_tail(&grown, sent) {
-                    crate::stream_text(new, json);
+                    crate::stream_text(new, json).map_err(ReplyError::Io)?;
                     sent += new.len();
                 }
                 text = grown;
             }
             // A reply can end in the middle of a character.
-            crate::stream_text(text.get(sent..).unwrap_or_default(), json);
+            crate::stream_text(text.get(sent..).unwrap_or_default(), json)
+                .map_err(ReplyError::Io)?;
             Ok(text)
         };
         let thread = std::thread::Builder::new()
@@ -111,12 +162,18 @@ impl ReplyThread {
     /// Waits until the reply is written and returns its text.
     ///
     /// # Errors
-    /// When a token could not be decoded.
+    /// When a token could not be decoded or stdout failed.
     pub(crate) fn finish(mut self) -> Result<String> {
-        self.end()
-            .and_then(std::result::Result::ok)
-            .ok_or_else(|| unmet("the thread that writes the reply panicked"))?
-            .map_err(unmet)
+        Self::finish_outcome(self.end())
+    }
+
+    fn finish_outcome(outcome: Option<std::thread::Result<Written>>) -> Result<String> {
+        match outcome {
+            Some(Ok(Ok(text))) => Ok(text),
+            Some(Ok(Err(ReplyError::Decode(msg)))) => Err(unmet(msg)),
+            Some(Ok(Err(ReplyError::Io(err)))) => Err(err.into()),
+            Some(Err(_)) | None => Err(unmet("the thread that writes the reply panicked")),
+        }
     }
 
     /// Waits for the thread, once.
@@ -219,5 +276,143 @@ mod tests {
         let reply = ReplyThread::start(Arc::new(tokenizer), true).unwrap();
         assert!(ids.iter().all(|&id| reply.push(id)));
         assert_eq!(reply.finish().unwrap(), text);
+    }
+
+    fn prompt_with_stops(stops: &[&str]) -> crate::Prompt {
+        crate::Prompt {
+            ids: vec![1],
+            stop: Vec::new(),
+            stop_text: stops.iter().map(|s| (*s).to_owned()).collect(),
+            cancel: None,
+        }
+    }
+
+    #[test]
+    fn reply_chars_streams_real_split_utf8_tokens_whole() {
+        let json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json().to_string();
+        let tokenizer = Tokenizer::from_json_text(Path::new("t.json"), &json, None).unwrap();
+        let prompt = prompt_with_stops(&[]);
+
+        for target in ["aéb", "a😊b", "中文"] {
+            let ids = tokenizer.encode_continuation(target).unwrap();
+            assert!(ids.len() > target.chars().count(), "expected split bytes");
+            let mut chars = ReplyChars::default();
+            let mut out = String::new();
+            let mut calls = 0usize;
+            for n in 1..=ids.len() {
+                let text = tokenizer.decode(&ids[..n]).unwrap();
+                let halted = chars.step(&text, &prompt, &mut |delta| {
+                    assert!(!delta.contains('\u{FFFD}'), "partial leak in {target:?}");
+                    out.push_str(delta);
+                    calls += 1;
+                });
+                assert!(!halted);
+            }
+            chars.finish(&mut |delta| out.push_str(delta));
+            assert_eq!(out, target);
+            assert_eq!(calls, ids.len(), "emit must run once per token");
+        }
+    }
+
+    #[test]
+    fn reply_chars_handles_two_token_bpe_emoji_and_stop_word() {
+        let mut json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let tokenizer_base =
+            Tokenizer::from_json_text(Path::new("t.json"), &json.to_string(), None).unwrap();
+        let emoji_ids = tokenizer_base.encode_continuation("😊").unwrap();
+        assert_eq!(emoji_ids.len(), 4);
+        let tok_name = |id: u32| tokenizer_base.id_to_token[&id].clone();
+        let left_pair = format!("{} {}", tok_name(emoji_ids[0]), tok_name(emoji_ids[1]));
+        let right_pair = format!("{} {}", tok_name(emoji_ids[2]), tok_name(emoji_ids[3]));
+        let left_merged = format!("{}{}", tok_name(emoji_ids[0]), tok_name(emoji_ids[1]));
+        let right_merged = format!("{}{}", tok_name(emoji_ids[2]), tok_name(emoji_ids[3]));
+        let vocab = json["model"]["vocab"].as_object_mut().unwrap();
+        let next = vocab.len() as u64;
+        vocab.insert(left_merged, next.into());
+        vocab.insert(right_merged, (next + 1).into());
+        json["model"]["merges"] = serde_json::json!([left_pair, right_pair]);
+
+        let tokenizer =
+            Tokenizer::from_json_text(Path::new("t.json"), &json.to_string(), None).unwrap();
+        let ids = tokenizer.encode_continuation("a😊END!").unwrap();
+        assert_eq!(tokenizer.encode_continuation("😊").unwrap().len(), 2);
+
+        let prompt = prompt_with_stops(&["END"]);
+        let mut chars = ReplyChars::default();
+        let mut out = String::new();
+        let mut stopped_at = None;
+        for n in 1..=ids.len() {
+            let text = tokenizer.decode(&ids[..n]).unwrap();
+            let halted = chars.step(&text, &prompt, &mut |delta| out.push_str(delta));
+            if halted {
+                stopped_at = Some(n);
+                break;
+            }
+        }
+        chars.finish(&mut |delta| out.push_str(delta));
+        assert_eq!(stopped_at, Some(ids.len() - 1));
+        assert_eq!(out, "a😊END");
+    }
+
+    #[test]
+    fn reply_chars_emits_single_replacement_on_truncation_and_handles_mid_stream_invalid() {
+        let prompt = prompt_with_stops(&[]);
+
+        // Multiple trailing replacement chars (as ByteFallback emits) collapse to one at finish.
+        let mut cut = ReplyChars::default();
+        let mut out = String::new();
+        for text in [
+            "a",
+            "a\u{FFFD}",
+            "a\u{FFFD}\u{FFFD}",
+            "a\u{FFFD}\u{FFFD}\u{FFFD}",
+        ] {
+            assert!(!cut.step(text, &prompt, &mut |d| out.push_str(d)));
+        }
+        assert_eq!(out, "a");
+        cut.finish(&mut |d| out.push_str(d));
+        assert_eq!(out, "a\u{FFFD}");
+
+        // A literal or abandoned replacement followed by a valid character emits once settled.
+        let mut mid = ReplyChars::default();
+        let mut mid_out = String::new();
+        assert!(!mid.step("a\u{FFFD}", &prompt, &mut |d| mid_out.push_str(d)));
+        assert_eq!(mid_out, "a");
+        assert!(!mid.step("a\u{FFFD}b", &prompt, &mut |d| mid_out.push_str(d)));
+        mid.finish(&mut |d| mid_out.push_str(d));
+        assert_eq!(mid_out, "a\u{FFFD}b");
+
+        // A stop string split across tokens with a trailing partial byte emits no U+FFFD.
+        let stop_prompt = prompt_with_stops(&["END"]);
+        let mut stopped = ReplyChars::default();
+        let mut stop_out = String::new();
+        assert!(!stopped.step("a😊", &stop_prompt, &mut |d| stop_out.push_str(d)));
+        assert!(!stopped.step("a😊EN", &stop_prompt, &mut |d| stop_out.push_str(d)));
+        assert!(
+            stopped.step("a😊END\u{FFFD}", &stop_prompt, &mut |d| stop_out
+                .push_str(d))
+        );
+        stopped.finish(&mut |d| stop_out.push_str(d));
+        assert_eq!(stop_out, "a😊END");
+    }
+
+    #[test]
+    fn finish_outcome_maps_decode_to_unmet_and_io_to_runtime_error() {
+        let decode_err =
+            ReplyThread::finish_outcome(Some(Ok(Err(ReplyError::Decode("bad id".to_owned())))))
+                .unwrap_err();
+        assert_eq!(
+            crate::Exit::for_error(decode_err.as_ref()),
+            crate::Exit::Unmet
+        );
+
+        let io_err = ReplyThread::finish_outcome(Some(Ok(Err(ReplyError::Io(
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"),
+        )))))
+        .unwrap_err();
+        assert_eq!(
+            crate::Exit::for_error(io_err.as_ref()),
+            crate::Exit::RuntimeError
+        );
     }
 }

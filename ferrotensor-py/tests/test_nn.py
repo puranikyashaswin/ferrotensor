@@ -280,3 +280,79 @@ def test_activation_modules_match_functional():
         assert module(x).tolist() == fn(x).tolist(), module
     assert nn.Flatten(0)(ft.ones(2, 3)).shape == (6,)
     assert nn.Flatten(1, 2)(ft.ones(2, 3, 4, 5)).shape == (2, 12, 5)
+
+
+def test_freezing_and_unfreezing_layer_parameters():
+    from ferrotensor import optim
+
+    # Linear: freeze weight while keeping bias and input trainable.
+    linear = nn.Linear(3, 2)
+    assert linear.weight is linear.weight
+    assert linear.bias is linear.bias
+    linear.weight.requires_grad_(False)
+    assert not linear.weight.requires_grad
+    assert linear.bias.requires_grad
+    assert list(linear.state_dict()) == ["weight", "bias"]
+
+    x = ft.tensor([[1.0, 2.0, 3.0]], requires_grad=True)
+    linear(x).sum().backward()
+    assert linear.weight.grad is None
+    assert linear.bias.grad.tolist() == [1.0, 1.0]
+    assert x.grad is not None
+
+    # Unfreezing restores gradients on the same parameter object.
+    linear.weight.requires_grad_(True)
+    assert linear.weight.requires_grad
+    linear.zero_grad()
+    linear(ft.tensor([[1.0, 2.0, 3.0]])).sum().backward()
+    assert linear.weight.grad.tolist() == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+
+    # Optimizer updates only unfrozen layers in a multi-layer model.
+    ft.manual_seed(0)
+    model = nn.Sequential(nn.Linear(2, 4), nn.ReLU(), nn.Linear(4, 1))
+    for p in model[0].parameters():
+        p.requires_grad_(False)
+    frozen_w = model[0].weight.tolist()
+    frozen_b = model[0].bias.tolist()
+    trainable_w = model[2].weight.tolist()
+    opt = optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=0.2)
+    model(ft.tensor([[1.0, -1.0], [0.5, 2.0]])).sum().backward()
+    opt.step()
+    assert model[0].weight.grad is None and model[0].bias.grad is None
+    assert model[0].weight.tolist() == frozen_w
+    assert model[0].bias.tolist() == frozen_b
+    assert model[2].weight.tolist() != trainable_w
+
+    # Embedding, LayerNorm, RMSNorm, and MultiHeadAttention all honor freezing.
+    emb = nn.Embedding(6, 4)
+    emb.weight.requires_grad_(False)
+    assert not emb.weight.requires_grad
+    emb_out = emb([1, 2]).sum()
+    assert not emb_out.requires_grad
+    probe = ft.tensor([1.0], requires_grad=True)
+    (emb_out + probe).sum().backward()
+    assert emb.weight.grad is None
+    assert probe.grad.tolist() == [1.0]
+
+    ln = nn.LayerNorm(4)
+    ln.weight.requires_grad_(False)
+    assert not ln.weight.requires_grad
+    ln(ft.tensor([[1.0, 2.0, 3.0, 4.0]])).sum().backward()
+    assert ln.weight.grad is None
+    assert ln.bias.grad is not None
+
+    rms = nn.RMSNorm(4)
+    rms.weight.requires_grad_(False)
+    assert not rms.weight.requires_grad
+    rms_in = ft.tensor([[1.0, 2.0, 3.0, 4.0]], requires_grad=True)
+    rms(rms_in).sum().backward()
+    assert rms.weight.grad is None
+    assert rms_in.grad is not None
+
+    mha = nn.MultiHeadAttention(4, 2)
+    mha_params = dict(mha.named_parameters())
+    mha_params["q_proj.weight"].requires_grad_(False)
+    assert not dict(mha.named_parameters())["q_proj.weight"].requires_grad
+    mha(ft.randn(2, 4)).sum().backward()
+    assert mha_params["q_proj.weight"].grad is None
+    assert mha_params["v_proj.weight"].grad is not None

@@ -22,6 +22,32 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::ComputeEngine;
 use ferrotensor_loader::Lfm2Config;
 
+/// Every Hugging Face `model_type` value supported by [`family_spec`], sorted
+/// alphabetically.
+///
+/// Any other explicit `model_type` in `config.json` is refused before any
+/// weight tensor is read, rather than silently loaded as Llama-style.
+/// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
+pub const SUPPORTED_MODEL_TYPES: &[&str] =
+    &["gpt2", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3"];
+
+/// Checks whether `raw` is an accepted `model_type` value.
+///
+/// Matches `"lfm2"` case-insensitively and every other entry of
+/// [`SUPPORTED_MODEL_TYPES`] by exact lowercase equality.
+///
+/// # Errors
+/// [`BuildError::UnsupportedModelType`] when `raw` is not accepted.
+pub fn validate_model_type(raw: &str) -> Result<(), BuildError> {
+    if raw.eq_ignore_ascii_case("lfm2") || SUPPORTED_MODEL_TYPES.contains(&raw) {
+        Ok(())
+    } else {
+        Err(BuildError::UnsupportedModelType {
+            model_type: raw.to_string(),
+        })
+    }
+}
+
 /// Weight-naming family of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Architecture {
@@ -196,6 +222,9 @@ pub struct FamilySpec {
     pub rope: Option<Llama3Scaling>,
     /// RoPE base frequency.
     pub rope_theta: f64,
+    /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
+    /// `"llama"`), or `None` when `model_type` was explicitly set.
+    pub assumed_model_type: Option<&'static str>,
     /// The `layer_types` of the config, one per layer, or empty.
     layer_types: Vec<String>,
     /// The attention window of each layer, in tokens; empty when no layer has
@@ -222,7 +251,7 @@ impl FamilySpec {
                     Some("sliding_attention") if self.window(index).is_some() => {
                         Ok(LayerKind::Attention)
                     }
-                    Some(t) => Err(BuildError(format!(
+                    Some(t) => Err(BuildError::Other(format!(
                         "layer {index} is {t:?}; only full attention is supported"
                     ))),
                 }
@@ -230,7 +259,7 @@ impl FamilySpec {
             Architecture::Lfm2 => match layer_type.unwrap_or("full_attention") {
                 "conv" => Ok(LayerKind::Conv),
                 "full_attention" | "attention" => Ok(LayerKind::Attention),
-                other => Err(BuildError(format!(
+                other => Err(BuildError::Other(format!(
                     "unknown layer type {other:?} at layer {index}"
                 ))),
             },
@@ -272,7 +301,7 @@ impl FamilySpec {
         what: &str,
     ) -> Result<(), BuildError> {
         match self.position_limit(config) {
-            Some(limit) if tokens > limit => Err(BuildError(format!(
+            Some(limit) if tokens > limit => Err(BuildError::Other(format!(
                 "{what} {tokens} is longer than the {limit} learned position embeddings of the model (n_positions)"
             ))),
             _ => Ok(()),
@@ -301,7 +330,7 @@ fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
     let window = match u32::try_from(window) {
         Ok(window) if window > 0 => window,
         _ => {
-            return Err(BuildError(format!(
+            return Err(BuildError::Other(format!(
                 "sliding_window {window} is not supported: it must be between 1 and {}",
                 u32::MAX
             )))
@@ -327,7 +356,7 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
         return Ok((window, (0..layers).map(|i| i >= first).collect()));
     }
     if config.layer_types.len() != layers {
-        return Err(BuildError(format!(
+        return Err(BuildError::Other(format!(
             "layer_types has {} entries for {layers} layers",
             config.layer_types.len()
         )));
@@ -338,13 +367,13 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
             "full_attention" => false,
             "sliding_attention" if window.is_some() => true,
             "sliding_attention" => {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "layer {index} is \"sliding_attention\" but the config has no window: \
                      use_sliding_window is not true or sliding_window is null"
                 )))
             }
             other => {
-                return Err(BuildError(format!(
+                return Err(BuildError::Other(format!(
                     "layer {index} is {other:?}; only full and sliding attention are supported"
                 )))
             }
@@ -356,25 +385,49 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
 /// `max_window_layers` of a Qwen2 config that does not set it.
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
 
+/// Returns the fallback `model_type` (`"lfm2"` or `"llama"`) when `config`
+/// omits `model_type`, or `None` when `config.model_type` is explicitly set.
+#[must_use]
+pub fn assumed_model_type(config: &Lfm2Config) -> Option<&'static str> {
+    config
+        .model_type
+        .is_none()
+        .then_some(if config.layer_types.is_empty() {
+            "llama"
+        } else {
+            "lfm2"
+        })
+}
+
 /// Reads the family of `config` and refuses what the forward pass does not
-/// compute: an unknown MLP activation (any family supports `silu`/`swish`,
+/// compute: an unlisted `model_type` (only [`SUPPORTED_MODEL_TYPES`] are
+/// accepted), an unknown MLP activation (any family supports `silu`/`swish`,
 /// `gelu_new`/`gelu_pytorch_tanh`/`gelu_fast`, `gelu` and `relu`), a RoPE
 /// scheme other than `default` and `llama3`, a window for a family other than
 /// Mistral, Phi-3 and Qwen2, and the GPT-2 options
 /// `scale_attn_by_inverse_layer_idx`, `reorder_and_upcast_attn` and
 /// `scale_attn_weights: false`.
 ///
-/// `model_type: gpt2` means GPT-2. `model_type: lfm2`, a `conv` entry in
-/// `layer_types`, or `layer_types` without a `model_type` mean LFM2;
-/// everything else is Llama-style.
-/// `layer_types` alone does not mean LFM2: recent `transformers` versions
-/// also write it (`full_attention` / `sliding_attention`) into Qwen3 and
-/// other configs.
+/// `model_type: gpt2` selects GPT-2; `model_type: lfm2` (case-insensitive), a
+/// `conv` entry in `layer_types`, or `layer_types` without a `model_type`
+/// selects LFM2; the remaining entries of [`SUPPORTED_MODEL_TYPES`] select
+/// Llama-style blocks. When `model_type` is omitted, LFM2 is assumed if
+/// `layer_types` is non-empty and Llama otherwise, recorded in
+/// [`FamilySpec::assumed_model_type`] so callers can emit one stderr note.
+/// `layer_types` alone does not mean LFM2 when `model_type` is set:
+/// recent `transformers` versions also write `full_attention` and
+/// `sliding_attention` into Qwen3 and other configs.
 ///
 /// # Errors
-/// A [`BuildError`] naming the config field and its value.
+/// [`BuildError::UnsupportedModelType`] when `config.model_type` is set to an
+/// unlisted value, or [`BuildError::Other`] naming any other unsupported field
+/// and its value.
 pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let model_type = config.model_type.as_deref();
+    if let Some(raw) = model_type {
+        validate_model_type(raw)?;
+    }
+
     let gpt2 = model_type == Some("gpt2");
     let lfm2 = !gpt2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
@@ -401,7 +454,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         refuse_gpt2_attention_options(config)?;
     }
 
-    let rope = rope_scaling(config).map_err(BuildError)?;
+    let rope = rope_scaling(config).map_err(BuildError::Other)?;
     let rope_theta = config
         .rope_theta
         .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
@@ -418,7 +471,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2"));
     if config.use_sliding_window == Some(true) && !reads_window {
         let family = model_type.map_or_else(|| "(none)".to_owned(), |t| format!("{t:?}"));
-        return Err(BuildError(format!(
+        return Err(BuildError::Other(format!(
             "use_sliding_window is not supported for model_type {family}: \
              only mistral, phi3 and qwen2 apply a window"
         )));
@@ -437,6 +490,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         gated_mlp: !gpt2,
         rope,
         rope_theta,
+        assumed_model_type: assumed_model_type(config),
         layer_types: config.layer_types.clone(),
         windows,
     })
@@ -451,7 +505,7 @@ fn parse_act(name: Option<&str>, default: Act, field: &str) -> Result<Act, Build
         Some("gelu") => Ok(Act::GeluErf),
         Some("relu") => Ok(Act::Relu),
         Some("silu" | "swish") => Ok(Act::Silu),
-        Some(other) => Err(BuildError(format!(
+        Some(other) => Err(BuildError::Other(format!(
             "{field} {other:?} is not supported: the MLP computes gelu_new, \
              gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
         ))),
@@ -462,21 +516,21 @@ fn parse_act(name: Option<&str>, default: Act, field: &str) -> Result<Act, Build
 /// attention kernels do not compute: they would run, and give wrong logits.
 fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> {
     if config.scale_attn_by_inverse_layer_idx == Some(true) {
-        return Err(BuildError(
+        return Err(BuildError::Other(
             "scale_attn_by_inverse_layer_idx is not supported: \
              the attention scores would also be divided by the layer index plus one"
                 .into(),
         ));
     }
     if config.reorder_and_upcast_attn == Some(true) {
-        return Err(BuildError(
+        return Err(BuildError::Other(
             "reorder_and_upcast_attn is not supported: \
              attention computes its scores the usual way, not upcast to f32 and reordered"
                 .into(),
         ));
     }
     if config.scale_attn_weights == Some(false) {
-        return Err(BuildError(
+        return Err(BuildError::Other(
             "scale_attn_weights false is not supported: \
              attention divides its scores by the square root of the head size"
                 .into(),
@@ -743,7 +797,7 @@ mod tests {
         assert_eq!(sliding.layer(0), Ok(LayerKind::Attention));
         assert_eq!(
             sliding.layer(1),
-            Err(BuildError(
+            Err(BuildError::Other(
                 "layer 1 is \"sliding_attention\"; only full attention is supported".into()
             ))
         );
@@ -946,7 +1000,9 @@ mod tests {
         assert_eq!(named.layer(0), Ok(LayerKind::Attention));
         assert_eq!(
             named.layer(1),
-            Err(BuildError("unknown layer type \"mamba\" at layer 1".into()))
+            Err(BuildError::Other(
+                "unknown layer type \"mamba\" at layer 1".into()
+            ))
         );
     }
 
@@ -1069,7 +1125,7 @@ mod tests {
         for (changes, message) in cases {
             assert_eq!(
                 refused(changes.clone()),
-                Err(BuildError(message.into())),
+                Err(BuildError::Other(message.into())),
                 "{changes}"
             );
         }
@@ -1077,7 +1133,8 @@ mod tests {
 
     #[test]
     fn a_window_is_refused_for_the_families_that_do_not_read_one() {
-        let message = |json: serde_json::Value| family_spec(&config(json)).expect_err("refused").0;
+        let message =
+            |json: serde_json::Value| family_spec(&config(json)).expect_err("refused").to_string();
         assert_eq!(
             message(with(
                 llama_config(),
@@ -1131,7 +1188,7 @@ mod tests {
         }));
         assert_eq!(
             both,
-            Err(BuildError(
+            Err(BuildError::Other(
                 "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, \
                  gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
                     .into()
@@ -1143,7 +1200,7 @@ mod tests {
         }));
         assert_eq!(
             rope_and_window,
-            Err(BuildError(
+            Err(BuildError::Other(
                 "rope_scaling type \"linear\" is not supported: only \"default\" and \"llama3\" RoPE are".into()
             ))
         );
@@ -1210,7 +1267,7 @@ mod tests {
         );
         assert_eq!(
             gpt2.check_positions(&gpt2_config, 2048, "--seq-len"),
-            Err(BuildError(
+            Err(BuildError::Other(
                 "--seq-len 2048 is longer than the 1024 learned position embeddings of the model (n_positions)"
                     .to_string()
             ))
@@ -1244,7 +1301,7 @@ mod tests {
         assert_eq!(act(serde_json::json!("silu")), Ok(Act::Silu));
         assert_eq!(
             act(serde_json::json!("quick_gelu")),
-            Err(BuildError(
+            Err(BuildError::Other(
                 "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, \
                  gelu_pytorch_tanh, gelu_fast, gelu, relu or silu"
                     .into()
@@ -1270,7 +1327,7 @@ mod tests {
         ];
         for (changes, message) in cases {
             let result = family_spec(&config(with(gpt2_config(), changes)));
-            assert_eq!(result, Err(BuildError(message.into())), "{message}");
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
         }
     }
 
@@ -1283,5 +1340,109 @@ mod tests {
         assert_eq!(spec.norm, NormKind::Rms);
         assert_eq!(spec.positions, Positions::Rope);
         assert!(spec.gated_mlp);
+    }
+
+    #[test]
+    fn supported_model_types_are_sorted_and_accepted() {
+        for pair in SUPPORTED_MODEL_TYPES.windows(2) {
+            assert!(pair[0] < pair[1], "not sorted: {} >= {}", pair[0], pair[1]);
+        }
+        for &kind in SUPPORTED_MODEL_TYPES {
+            let json = match kind {
+                "gpt2" => gpt2_config(),
+                "lfm2" => lfm2_config(),
+                "mistral" => mistral_config(),
+                "qwen2" => qwen2_5_config(),
+                "qwen3" => qwen3_config(),
+                _ => with(llama_config(), serde_json::json!({"model_type": kind})),
+            };
+            let result = family_spec(&config(json));
+            assert!(
+                result.is_ok(),
+                "expected {kind:?} to be accepted, got {result:?}"
+            );
+            assert_eq!(
+                result.expect("supported model_type").assumed_model_type,
+                None,
+                "{kind:?}"
+            );
+        }
+        // Mixed-case LFM2 remains accepted.
+        let upper_lfm2 = family_spec(&config(with(
+            lfm2_config(),
+            serde_json::json!({"model_type": "LFM2"}),
+        )));
+        assert_eq!(upper_lfm2.expect("LFM2").architecture, Architecture::Lfm2);
+    }
+
+    #[test]
+    fn unknown_model_types_are_refused_with_supported_list() {
+        for rejected in [
+            "made_up_type",
+            "deepseek_v4",
+            "glm_loop",
+            "gemma",
+            "smollm3",
+            "olmo",
+            "granite",
+            "LLAMA",
+            "Qwen2",
+            "",
+        ] {
+            let err = family_spec(&config(with(
+                llama_config(),
+                serde_json::json!({"model_type": rejected}),
+            )))
+            .expect_err("unlisted model_type must fail");
+            assert_eq!(
+                err,
+                BuildError::UnsupportedModelType {
+                    model_type: rejected.to_string(),
+                }
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains(rejected),
+                "message missing rejected type {rejected:?}: {message}"
+            );
+            for &supported in SUPPORTED_MODEL_TYPES {
+                assert!(
+                    message.contains(supported),
+                    "message missing supported type {supported:?}: {message}"
+                );
+            }
+        }
+        // Unlisted model_type with conv layers is still refused.
+        let conv_unknown = family_spec(&config(with(
+            llama_config(),
+            serde_json::json!({
+                "model_type": "made_up_type",
+                "layer_types": ["conv", "full_attention"]
+            }),
+        )))
+        .expect_err("unlisted model_type with conv layers must fail");
+        assert_eq!(
+            conv_unknown,
+            BuildError::UnsupportedModelType {
+                model_type: "made_up_type".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn omitted_model_type_succeeds_with_existing_defaults() {
+        let llama_cfg = config(with(
+            llama_config(),
+            serde_json::json!({"model_type": null}),
+        ));
+        let llama_family = family_spec(&llama_cfg).expect("omitted model_type assumes llama");
+        assert_eq!(llama_family.architecture, Architecture::Llama);
+        assert_eq!(llama_family.assumed_model_type, Some("llama"));
+
+        let lfm2_cfg = config(with(lfm2_config(), serde_json::json!({"model_type": null})));
+        let lfm2_family =
+            family_spec(&lfm2_cfg).expect("omitted model_type with layers assumes lfm2");
+        assert_eq!(lfm2_family.architecture, Architecture::Lfm2);
+        assert_eq!(lfm2_family.assumed_model_type, Some("lfm2"));
     }
 }
