@@ -1185,6 +1185,8 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         optimizer: args.optimizer,
         muon: args.muon,
         precision: args.precision,
+        fuse_override: None,
+        flash_override: None,
         lora_rank: 8,
         lora_alpha: 16.0,
         lora_targets: Vec::new(),
