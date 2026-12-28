@@ -477,6 +477,25 @@ disk twice.
   stderr that it is not bit for bit. `FERROTENSOR_AUTOTUNE` can pick other
   kernels after a resume, which changes the rounding.
 
+## Calibrate to this GPU: `tune`
+
+`ferrotensor tune` runs four compute probes (memory roofline, verified
+matrix-core tiles, decode matvecs, and Flash attention / QKV / GateUp
+fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
+(override with `--cache PATH` or `FERROTENSOR_CALIBRATE_CACHE`). Pass
+`--retune` to re-measure, `--json` for structured output, and
+`--allow-software` on a software Vulkan adapter.
+
+- `FERROTENSOR_CALIBRATE=0` disables loading cached calibration in training and
+  inference commands, while `ferrotensor tune` still reads its stored result
+  unless `--retune` is passed. `finetune --autotune-plan` runs the `tune`
+  measurements first when no cache exists and stores them for later runs
+  (skipped when `FERROTENSOR_CALIBRATE=0`). `FERROTENSOR_CALIBRATE=1` also
+  seeds cooperative matmuls without `FERROTENSOR_AUTOTUNE`, and explicit kernel
+  environment variables always win over cached calibration.
+- `ferrotensor info` and `ferrotensor info --json` also report host
+  `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
+
 ## Keep the best adapter: `--keep-best` and `--patience`
 
 On a small data set the held-out loss reaches its lowest value long before

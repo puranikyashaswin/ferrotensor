@@ -52,14 +52,14 @@ impl fmt::Display for CacheError {
 
 /// The platform the cache path follows the conventions of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Platform {
+pub(crate) enum Platform {
     Windows,
     MacOs,
     Other,
 }
 
 impl Platform {
-    pub(super) fn current() -> Self {
+    pub(crate) fn current() -> Self {
         if cfg!(windows) {
             Self::Windows
         } else if cfg!(target_os = "macos") {
@@ -68,6 +68,26 @@ impl Platform {
             Self::Other
         }
     }
+}
+
+/// The user cache directory of `platform` (`$XDG_CACHE_HOME` or `~/.cache` on
+/// Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows) with
+/// `ferrotensor/<file>` below it.
+pub(crate) fn user_cache_file(
+    get: &dyn Fn(&str) -> Option<String>,
+    platform: Platform,
+    file: &str,
+) -> Option<PathBuf> {
+    let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let base = match platform {
+        Platform::Windows => PathBuf::from(set("LOCALAPPDATA")?),
+        Platform::MacOs => Path::new(&set("HOME")?).join("Library/Caches"),
+        Platform::Other => match set("XDG_CACHE_HOME") {
+            Some(dir) => PathBuf::from(dir),
+            None => Path::new(&set("HOME")?).join(".cache"),
+        },
+    };
+    Some(base.join("ferrotensor").join(file))
 }
 
 /// The cache file's path: `$FERROTENSOR_AUTOTUNE_CACHE`; else the user cache
@@ -79,38 +99,47 @@ pub(super) fn cache_path(
     get: &dyn Fn(&str) -> Option<String>,
     platform: Platform,
 ) -> Option<PathBuf> {
-    let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
-    if let Some(path) = set(CACHE_ENV) {
+    if let Some(path) = get(CACHE_ENV).filter(|v| !v.trim().is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let base = match platform {
-        Platform::Windows => PathBuf::from(set("LOCALAPPDATA")?),
-        Platform::MacOs => Path::new(&set("HOME")?).join("Library/Caches"),
-        Platform::Other => match set("XDG_CACHE_HOME") {
-            Some(dir) => PathBuf::from(dir),
-            None => Path::new(&set("HOME")?).join(".cache"),
-        },
-    };
-    Some(base.join("ferrotensor").join("autotune.txt"))
+    user_cache_file(get, platform, "autotune.txt")
+}
+
+/// Strips cache field delimiters (`;`, `\n`, `\r`, `\t`) from free-text values.
+pub(crate) fn clean_header_field(text: &str) -> String {
+    text.replace([';', '\n', '\r', '\t'], " ")
+}
+
+/// The header line for an adapter, driver string, backend, crate version, and schema.
+pub(crate) fn header_text_with_schema(
+    (name, vendor, device): (&str, u32, u32),
+    driver_label: &str,
+    backend: &str,
+    schema: u32,
+) -> String {
+    format!(
+        "adapter={};vendor={vendor};device={device};driver={};backend={};ferrotensor={};schema={schema}",
+        clean_header_field(name),
+        clean_header_field(driver_label),
+        clean_header_field(backend),
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 /// The header line for an adapter and backend, this Ferrotensor version and
 /// this schema. The free-text fields lose their separators, so a driver
 /// string cannot split the line.
 pub(super) fn header_text(
-    (name, vendor, device): (&str, u32, u32),
+    adapter: (&str, u32, u32),
     (driver, driver_info): (&str, &str),
     backend: &str,
 ) -> String {
-    let clean = |text: &str| text.replace([';', '\n', '\r', '\t'], " ");
-    format!(
-        "adapter={};vendor={vendor};device={device};driver={} {};backend={};ferrotensor={};schema={SCHEMA}",
-        clean(name),
-        clean(driver),
-        clean(driver_info),
-        clean(backend),
-        env!("CARGO_PKG_VERSION"),
-    )
+    let driver_label = format!(
+        "{} {}",
+        clean_header_field(driver),
+        clean_header_field(driver_info)
+    );
+    header_text_with_schema(adapter, &driver_label, backend, SCHEMA)
 }
 
 /// The file's text for `entries`, under `header`.
@@ -197,7 +226,7 @@ pub(super) fn load(path: &Path, header: &str) -> BTreeMap<String, Choice> {
 /// # Errors
 ///
 /// The I/O error of creating the directory, writing the file or renaming it.
-pub(super) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     if let Some(dir) = dir {
         std::fs::create_dir_all(dir)?;

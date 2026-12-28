@@ -45,6 +45,7 @@ mod qwen4_run;
 mod reply_text;
 mod serve;
 mod speculate;
+mod tune;
 
 use checkpointing::{Position, Preempted, Preemption, RunShape, Saver};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -59,7 +60,7 @@ use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{
     module_matches, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
 };
-use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
+use ferrotensor_graph::{FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, moments_path, read_kept_best, save_lora_checkpoint,
@@ -297,6 +298,8 @@ enum Command {
     Monitor,
     /// Show the GPUs wgpu can use and, with --check, test the kernels on one.
     Info(info::InfoArgs),
+    /// Run the four hardware calibration probes and cache the measured GPU profile.
+    Tune(tune::TuneArgs),
     /// Pick the largest LoRA batch size, sequence length and checkpointing
     /// setting expected to fit this machine's GPU memory.
     Plan(plan::PlanArgs),
@@ -1051,6 +1054,7 @@ fn main() {
         Command::Generate(args) => args.json,
         Command::Chat(args) => args.json,
         Command::Info(args) => args.json,
+        Command::Tune(args) => args.json,
         Command::Plan(args) => args.json,
         Command::Merge(args) => args.json,
         Command::ExportGguf(args) => args.json,
@@ -1134,6 +1138,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::ClassifyPredict(args) => pollster::block_on(classify::classify_predict(args))?,
         Command::Demo => ferrotensor_trainer::run_demo(ferrotensor_trainer::DemoConfig::default()),
         Command::Info(args) => return info::run(args),
+        Command::Tune(args) => return tune::run_tune(args),
         Command::Plan(args) => {
             let given = plan::given_flags(matches.subcommand_matches("plan"));
             return plan::run(args, &given);
@@ -3324,13 +3329,18 @@ async fn train_with_options(
         );
         f16_tensors = Some(made);
     }
+    let cached_cal = ferrotensor_backend::load_default_calibration_cache(&base.ctx);
+    tune::apply_calibrated_flash(&base.engine, cached_cal.as_ref());
     if lora_on {
-        // The switches are read here, once, for the whole run.
+        // The switches are read here, once, for the whole run, honoring explicit
+        // env overrides first and calibrated Probe 4 rules when unset.
         let rows = args.batch_size * args.data.seq_len;
+        let gate_up_width = 2 * base.config.intermediate_size;
+        let fuse_choice = tune::default_fuse_choice(rows, gate_up_width, cached_cal.as_ref());
         let (qkv, gate_up) = model.enable_fused_projections_with(
             &base.engine,
             FusedMode::Auto,
-            FuseChoice::from_env(),
+            fuse_choice,
             rows,
         )?;
         if qkv + gate_up > 0 {
