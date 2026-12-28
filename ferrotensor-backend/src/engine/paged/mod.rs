@@ -451,6 +451,15 @@ impl ComputeEngine {
         (heads, kv_heads, head_dim): (usize, usize, usize),
         half: bool,
     ) -> Option<(Arc<Kernel>, u32)> {
+        if std::env::var("FERROTENSOR_PAGED_BLOCKS")
+            .ok()
+            .is_some_and(|v| {
+                let s = v.trim();
+                s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+            })
+        {
+            return None;
+        }
         let shape = BlockShape::of(heads / kv_heads.max(1), head_dim)?;
         let routed = self.coop_matmul_active() && self.coop_sixteen();
         if !half || !routed || shape.workgroup_bytes() > self.small_m_max_bytes {
@@ -1168,5 +1177,99 @@ mod tests {
         // 65536 workgroups exceeds a 65535 per-dimension limit.
         assert!(check_workgroups(65_536, 1, 1, 65_535).is_err());
         assert!(check_workgroups(2, 8_192, 1, 65_535).is_ok());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rows_that_share_pages_match_on_coop_sixteen_or_emulated() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let Some(engine) = crate::ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            return;
+        };
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        for (heads, kv_heads, head_dim, window) in [
+            (32usize, 32usize, 64usize, None),
+            (32, 8, 64, None),
+            (32, 2, 128, None),
+            (32, 8, 128, Some(16)),
+        ] {
+            assert!(
+                engine
+                    .paged_block_kernel(&ctx, (heads, kv_heads, head_dim), true)
+                    .is_some(),
+                "paged_block_kernel must be active for ({heads}, {kv_heads}, {head_dim}) \
+                 (check FERROTENSOR_PAGED_BLOCKS)"
+            );
+            let kv_shape = [4, kv_heads, PAGE, head_dim];
+            // Pre-populate every slot (0..128) with non-zero values to simulate reused pages.
+            let k = crate::UnifiedTensor::from_f32_as_f16(
+                &ctx,
+                &values(kv_shape.iter().product(), 41),
+                &kv_shape,
+            );
+            let v = crate::UnifiedTensor::from_f32_as_f16(
+                &ctx,
+                &values(kv_shape.iter().product(), 42),
+                &kv_shape,
+            );
+            let block_span = [PagedSpan {
+                block: true,
+                ..span(24, 13, 0, &[1])
+            }];
+            let spans_list: &[&[PagedSpan<'_>]] = &[
+                &[span(0, 16, 0, &[0])],
+                &[span(0, 37, 0, &[0])],
+                &[span(24, 13, 0, &[1])],
+                &[span(0, 140, 0, &[0, 1])],
+                &block_span,
+                &[
+                    span(0, 39, 0, &[0]),
+                    span(24, 13, 0, &[1]),
+                    span(25, 16, 0, &[2]),
+                ],
+            ];
+            for spans in spans_list {
+                let rows = super::PagedRows::new(&ctx, spans, window, (heads, head_dim))
+                    .expect("paged rows");
+                let q_shape = [rows.len(), heads * head_dim];
+                let q =
+                    crate::UnifiedTensor::new(&ctx, &values(q_shape[0] * q_shape[1], 43), &q_shape);
+                let run = |most: Option<u32>| {
+                    let out = crate::UnifiedTensor::zeros(&ctx, &q_shape);
+                    engine
+                        .paged_attention_in_parts(&ctx, &rows, &q, (&k, &v, kv_heads), &out, most)
+                        .expect("paged attention");
+                    pollster::block_on(out.to_vec_widened(&ctx)).expect("readback")
+                };
+                let (got, want) = (run(None), run(Some(16)));
+                assert!(
+                    got.iter().all(|x| x.is_finite()) && want.iter().all(|x| x.is_finite()),
+                    "non-finite output for ({heads}, {kv_heads}, {head_dim}) rows {}",
+                    rows.len()
+                );
+                let peak = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+                    / peak;
+                assert!(
+                    err < 2e-3,
+                    "shape ({heads}, {kv_heads}, {head_dim}) rows {}: rel err {err:.3e}",
+                    rows.len()
+                );
+            }
+        }
     }
 }

@@ -366,13 +366,18 @@ fn read_probe(gpu: GpuMemory) -> Option<admission::MemoryProbe> {
     })
 }
 
-/// Prompt tokens per chunk without `--prefill-chunk`.
+/// Prompt tokens per chunk without `--prefill-chunk` when routed experts
+/// stream through a partial slot pool.
 // On an Apple M2 Air (8 GB) a chunk of 16 ran a 274-token prompt of
 // Qwen4-35B-A3B in 31.1 s against 54.8 s token by token, and a 1,008-token
 // prompt in 181.8 s against 214.4 s. A chunk of 32 read fewer bytes than that
 // and still took longer before the few-row 4-bit kernel (68.8 s against
 // 50.3 s).
 const DEFAULT_PREFILL_CHUNK: usize = 16;
+
+/// Prompt tokens per chunk without `--prefill-chunk` when every routed expert
+/// already sits resident in GPU memory (matching `serve`'s prompt chunk).
+const RESIDENT_PREFILL_CHUNK: usize = 1024;
 
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
@@ -1191,8 +1196,9 @@ pub(crate) struct Qwen4RunArgs {
     /// tokens of the chunk that pick them, so a prompt moves fewer bytes; the
     /// sums are taken in another order, so the logits move in their last
     /// bits, and a router choice that was a near-tie can go the other way.
-    /// The default is 16; 1 runs the prompt token by token, as do
-    /// `--speculate mtp`, `--trace` and `--dump-layers`.
+    /// The default is 1024 when all routed experts fit in GPU memory and 16
+    /// otherwise; 1 runs the prompt token by token, as do `--speculate mtp`,
+    /// `--trace` and `--dump-layers`.
     #[arg(long, value_name = "N")]
     pub(crate) prefill_chunk: Option<usize>,
 }
@@ -1204,6 +1210,22 @@ impl Qwen4RunArgs {
 
     pub(crate) fn prefill_chunk(&self) -> usize {
         self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
+    }
+
+    /// Prompt chunk size for a loaded model: explicit `--prefill-chunk` (or
+    /// `--fast`), else [`RESIDENT_PREFILL_CHUNK`] when all routed experts fit
+    /// in GPU slots, else [`DEFAULT_PREFILL_CHUNK`].
+    pub(crate) fn effective_prefill_chunk(
+        &self,
+        expert_slots: usize,
+        total_experts: usize,
+    ) -> usize {
+        self.prefill_chunk
+            .unwrap_or(if total_experts > 0 && expert_slots >= total_experts {
+                RESIDENT_PREFILL_CHUNK
+            } else {
+                DEFAULT_PREFILL_CHUNK
+            })
     }
 }
 
@@ -1500,7 +1522,8 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     let prefill_chunk = if mtp || taps.trace.is_some() || taps.dump.is_some() {
         1
     } else {
-        args.qwen4.prefill_chunk()
+        args.qwen4
+            .effective_prefill_chunk(model.expert_slots(), experts)
     };
     if fast || mtp {
         engine.disable_coop_quant();
@@ -1767,8 +1790,6 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     if fast {
         engine.disable_coop_quant();
         qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
-    } else if args.qwen4.prefill_chunk() > 1 {
-        engine.enable_inference_coop_quant();
     }
     if std::io::stdin().is_terminal() {
         eprintln!("/reset clears the conversation, /exit ends it");
@@ -1830,14 +1851,20 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             }
             said.extend(&turn);
         }
-        if fast || args.qwen4.prefill_chunk() > 1 {
+        let turn_chunk = args
+            .qwen4
+            .effective_prefill_chunk(model.expert_slots(), config.experts);
+        if !fast && turn_chunk > 1 {
+            engine.enable_inference_coop_quant();
+        }
+        if fast || turn_chunk > 1 {
             logits = chunked_prompt(
                 &ctx,
                 &engine,
                 &mut model,
                 &mut watcher,
                 &turn,
-                (args.qwen4.prefill_chunk(), fast),
+                (turn_chunk, fast),
             )?;
         } else {
             for (i, &token) in turn.iter().enumerate() {
@@ -1934,7 +1961,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
                 "new_tokens": reply_ids.len(),
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
-                "prefill_chunk": args.qwen4.prefill_chunk(),
+                "prefill_chunk": turn_chunk,
                 "experts_per_token": experts_per_token,
                 "expert_slots": model.expert_slots(),
                 "slot_resizes": watcher.resizes() - resizes_before,
@@ -2472,6 +2499,44 @@ mod tests {
             assert_eq!(single_token(&tokenizer, marker).expect("one id"), id);
         }
         eprintln!("newline id {}", ids.newline);
+    }
+
+    #[test]
+    fn effective_prefill_chunk_uses_full_segment_when_all_experts_resident() {
+        use clap::Parser as _;
+        let parse = |extra: &[&str]| {
+            let cli = crate::Cli::try_parse_from(
+                ["ferrotensor", "generate", "--model", "m", "--prompt", "hi"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .expect("parse");
+            let Some(mut g) = (match cli.command {
+                crate::Command::Generate(g) => Some(g),
+                _ => None,
+            }) else {
+                unreachable!("generate parses as the generate command");
+            };
+            g.qwen4.apply_fast(&mut g.sampling);
+            g.qwen4
+        };
+        let default_args = parse(&[]);
+        assert_eq!(
+            default_args.effective_prefill_chunk(32, 256),
+            DEFAULT_PREFILL_CHUNK
+        );
+        assert_eq!(
+            default_args.effective_prefill_chunk(256, 256),
+            RESIDENT_PREFILL_CHUNK
+        );
+        assert_eq!(
+            default_args.effective_prefill_chunk(0, 0),
+            DEFAULT_PREFILL_CHUNK
+        );
+        let fast_args = parse(&["--fast"]);
+        assert_eq!(fast_args.effective_prefill_chunk(256, 256), 256);
+        let explicit_args = parse(&["--prefill-chunk", "64"]);
+        assert_eq!(explicit_args.effective_prefill_chunk(256, 256), 64);
     }
 
     #[test]

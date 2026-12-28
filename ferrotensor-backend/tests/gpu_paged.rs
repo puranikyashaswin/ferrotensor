@@ -477,6 +477,7 @@ fn rows_that_share_pages_attend_as_they_would_one_by_one() {
     for (heads, kv_heads, head_dim, window) in [
         (32, 2, 128, None),
         (32, 8, 128, Some(300)),
+        (32, 32, 64, None),
         (4, 4, 64, Some(140)),
     ] {
         let shape = [9, kv_heads, PAGE, head_dim];
@@ -493,6 +494,8 @@ fn rows_that_share_pages_attend_as_they_would_one_by_one() {
             block,
         };
         let spans = [
+            span(0, 37, &[0][..], false),
+            span(24, 13, &[1][..], false),
             span(250, 13, &[5, 2, 7][..], false),
             span(40, 1, &[1], false),
             span(380, 16, &[3, 0, 8, 1], true),
