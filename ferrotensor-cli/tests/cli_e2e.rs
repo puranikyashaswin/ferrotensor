@@ -268,6 +268,102 @@ fn export_adapter_refuses_an_unsupported_config_with_2() {
     assert!(!out.exists(), "nothing is written");
 }
 
+#[test]
+fn export_adapter_refuses_a_non_empty_output_directory_with_2() {
+    let model = model_dir("export-non-empty");
+    let lora_path = model.path().join("lora_adapters.safetensors");
+    let rank = 2usize;
+    let a_bytes: Vec<u8> = vec![0.0f32; common::HIDDEN * rank]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b_bytes: Vec<u8> = vec![0.0f32; rank * common::HIDDEN]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut views = std::collections::HashMap::new();
+    for l in 0..common::LAYERS {
+        views.insert(
+            format!("model.layers.{l}.self_attn.q_proj.lora_A.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![common::HIDDEN, rank],
+                &a_bytes,
+            )
+            .expect("lora_A"),
+        );
+        views.insert(
+            format!("model.layers.{l}.self_attn.q_proj.lora_B.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![rank, common::HIDDEN],
+                &b_bytes,
+            )
+            .expect("lora_B"),
+        );
+    }
+    let metadata = std::collections::HashMap::from([
+        ("format".to_string(), "ferrotensor-lora".to_string()),
+        ("rank".to_string(), rank.to_string()),
+        ("alpha".to_string(), "8".to_string()),
+        ("target_modules".to_string(), "q_proj".to_string()),
+    ]);
+    safetensors::tensor::serialize_to_file(views, &Some(metadata), &lora_path)
+        .expect("write adapter");
+
+    let out = model.path().join("peft");
+    let first = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&out),
+    ]);
+    assert_success(&first);
+    let sentinel = out.join("adapter_config.json");
+    let original = std::fs::read(&sentinel).expect("read first export");
+
+    let second = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&out),
+    ]);
+    let stderr = text(&second.stderr);
+    assert_eq!(second.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("not empty"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("lora_adapters.safetensors"),
+        "refusal should point to the output directory: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read after refusal"),
+        original,
+        "existing files must stay untouched"
+    );
+
+    let file_out = model.path().join("existing-file");
+    std::fs::write(&file_out, b"keep").expect("write existing file");
+    let third = ferrotensor(&[
+        "export-adapter",
+        "--lora",
+        s(&lora_path),
+        "--model",
+        s(model.path()),
+        "--output",
+        s(&file_out),
+    ]);
+    let third_err = text(&third.stderr);
+    assert_eq!(third.status.code(), Some(2), "stderr: {third_err}");
+    assert!(third_err.contains("not a directory"), "stderr: {third_err}");
+    assert_eq!(std::fs::read(&file_out).expect("read file"), b"keep");
+}
+
 /// A config feature the forward pass lacks is refused before the GPU is
 /// touched, with exit code 2 and the field named, for every model command.
 #[test]

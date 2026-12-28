@@ -1565,8 +1565,20 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
         .unwrap_or_else(|| args.model.display().to_string());
     match args.format {
         AdapterFormat::Peft => {
-            let export = export_peft_adapter(&ckpt, &config, &base_model, &args.output)
-                .map_err(|e| format!("{}: {e}", args.lora.display()))?;
+            let export =
+                export_peft_adapter(&ckpt, &config, &base_model, &args.output).map_err(|e| {
+                    if e.is::<std::io::Error>() || e.is::<serde_json::Error>() {
+                        e
+                    } else {
+                        let msg = e.to_string();
+                        let out_prefix = args.output.display().to_string();
+                        if msg.starts_with(&out_prefix) {
+                            unmet(msg)
+                        } else {
+                            unmet(format!("{}: {msg}", args.lora.display()))
+                        }
+                    }
+                })?;
             println!(
                 "wrote {} ({} tensors, r {}, lora_alpha {}, targets {})",
                 args.output.display(),
