@@ -54,7 +54,8 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny --json  # from random 
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-bpe --tokenizer bpe --vocab-size 4096 --json  # BPE learned from the corpus
 ferrotensor pretrain --data corpus.txt --out outputs/m100 --params 100m --tokenizer bpe --vocab-size 8192 --json  # sizes picked for about 100M parameters
 ferrotensor pretrain --data rows.jsonl --out outputs/tiny-chat --tokenizer bpe --vocab-size 2048 --context 128 --json  # a chat model from scratch, on the rows `finetune` takes; then `chat --model outputs/tiny-chat`
-ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the projection matrices, AdamW on the rest
+ferrotensor pretrain --data corpus.txt --out outputs/tiny-muon --optimizer muon --json  # Muon on the hidden matrices, AdamW on the rest
+ferrotensor train --model DIR --data train.jsonl --train-modules all --optimizer muon --json  # Muon on the hidden matrices
 ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-mixed --json  # f32 weights, f16 copies for the matmuls, dynamic loss scale
 ```
 
@@ -179,7 +180,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array; with `--task pretrain` the plan for `pretrain`: `task`, `parameters`, `shape`, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `needed_budget_mib`, `margin`, `fits`, `train_command`, `notes`, and no `model` key |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses; a `train`, `finetune` or `pretrain` run that SIGTERM or SIGUSR1 stopped after saving has, in place of all of these, only `preempted` (`SIGTERM` or `SIGUSR1`), `step` (optimizer steps done), `saved` (the file it wrote) and `resume` (how to continue) |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses`; with `--fast` also `fast`: `weight_late` and `weight_left_out` (the share of the routing weight whose experts were added a layer late or not at all), `mb_read_per_token` and `passes` (`rows`, `passes`, `tokens`, `tokens_per_pass`, `ms_per_pass`, `ms_gpu_wait_per_pass`, `ms_drafts_per_pass`, and for the guesses of the `head` and those by `copy`: `passes`, `ran`, `judged` and `right` per depth) |
@@ -226,7 +227,7 @@ no `--json`.
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 0 | Success | Read the JSON on stdout. |
+| 0 | Success; also a `train`, `finetune` or `pretrain` run that got SIGTERM or SIGUSR1 (Unix), finished the micro-batch that was running and saved its checkpoint (with `--json`: `preempted`, `step`, `saved` and `resume`). A second such signal changes nothing. With `--world-size` above 1, and before training starts, the signals end the process as before. | Read the JSON on stdout. If it has `preempted`, the run is not finished: continue with `--resume FILE`, the saved file (for `pretrain`, `pretrain --resume` with the same flags). |
 | 1 | Runtime error: I/O, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
@@ -265,12 +266,19 @@ when no adapter could be selected;
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
 from an adapter trained with the other `--rslora` setting or from a state
-saved with another `--lora-plus-ratio`; `train` or `finetune` with
+saved with another `--lora-plus-ratio`; a `--resume` whose `.state.json` and
+adapter are not those of the save that its `.state.safetensors` holds (files of
+different saves or runs put together; nothing is changed); `train` or
+`finetune` with
 `--lora-init pissa` and 4-bit or 8-bit base weights, a `--train-modules` other
 than `lora`, `--task dpo`, `--world-size` above 1, a GPT-2 model, a target that
 reaches a tied `lm_head`, a rank above the smaller side of a targeted weight,
 or a `--resume` whose file was made with the other `--lora-init`;
-`export-adapter` of a PiSSA adapter; `generate` with a
+`--muon-lr`, `--muon-momentum`, `--no-muon-nesterov` or `--muon-weight-decay`
+without `--optimizer muon`, a `--muon-lr` not above 0, a `--muon-momentum`
+outside 0 to below 1, a negative `--muon-weight-decay`, and `--optimizer muon`
+on a run that trains no 2-D hidden matrix (a LoRA run); `export-adapter` of a
+PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
 refusing a tokenizer without a supported chat template or a message longer than the
 model's context; and `merge`
@@ -385,15 +393,14 @@ The `plan` estimate is fitted to 24 peaks with 8 sequences per step, 15 on the
 A10G and 9 on the T4: these, and batch 2, 4 and 8 runs of SmolLM2 and
 Qwen2.5-0.5B. It is at most 4.6% below them and at most 12% above the 250-step
 and single-pass peaks; 30-step runs that accumulate passes have not reached
-their peak, and it is up to 35% above those. Above 1 GiB of logits and gradient
-(rows x vocabulary x 8 bytes, more than 512 rows) the trainer runs `lm_head`
-and the loss over 512 rows at a time. It counts the rows of the head, which
-are the response rows, so the estimate counts the most rows it still forms
-whole (883 for Qwen's 151,936 classes, 512 at least); the two Qwen2.5-0.5B
-peaks were measured before that. Other GPUs, f32 and 4-bit weights and LFM2
-models are not calibrated. Those peaks were measured when the frozen embedding
-table was f32; the estimate now counts it at 2 bytes with f16 or 4-bit weights,
-which no GPU run has measured yet.
+their peak, and it is up to 35% above those. They were all measured with the
+logits of `lm_head` and their gradient formed whole. The trainer now keeps the
+two within `--head-memory-mib` (by default 128 MiB, or 256 rows of logits where
+those take more), in chunks of at most 512 rows, and the estimate counts one
+chunk at most; no GPU run has measured that term. Other GPUs, f32 and 4-bit
+weights and LFM2 models are not calibrated. Those peaks were measured when the
+frozen embedding table was f32; the estimate now counts it at 2 bytes with f16
+or 4-bit weights, which no GPU run has measured yet.
 
 `finetune` and `plan --data` estimate for the rows the data pads to, not for
 `--seq-len`: the 99th percentile of the tokenized lengths sets the margin

@@ -448,6 +448,7 @@ fn build_plan_candidates_for_engine(
                 } else {
                     Checkpointing::Off
                 },
+                head_bytes: default_config.head_bytes,
             };
             let Some(est) = fits_budget(&cfg) else {
                 continue;
@@ -575,7 +576,8 @@ pub fn search_finetune_plan(
     force: bool,
 ) -> Result<(PlanSearchReport, Option<HardwareCalibration>)> {
     let clamped_budget = budget_secs.clamp(1.0, MAX_PLAN_SEARCH_BUDGET_SECS);
-    let base = pollster::block_on(crate::load_base(&train_args.model, KernelTiming::Off))?;
+    let mut base = pollster::block_on(crate::load_base(&train_args.model, KernelTiming::Off))?;
+    base.head_memory = train_args.head_memory_mib.map(crate::head_memory_bytes);
     let dataset = crate::load_dataset(&train_args.data, &base.tokenizer, &base.config)?;
     let weights = base
         .weights
@@ -894,9 +896,11 @@ fn run_candidate_trial(
         base.ctx.clone(),
         base.engine.clone(),
         train_args,
+        candidate.grad_accum,
         micro_per_step,
         total_steps,
         mixed,
+        base.head_memory,
     );
 
     let mut loader = DataLoader::new_with_indices(
@@ -1027,6 +1031,7 @@ mod tests {
             lora_rank: 8,
             precision: Precision::F16,
             checkpointing: Checkpointing::Off,
+            head_bytes: ferrotensor_trainer::default_head_memory_limit(shape.vocab),
         };
         let cal = mock_calibration();
         let cands = build_plan_candidates_for_engine(
@@ -1182,6 +1187,7 @@ mod tests {
             lora_rank: 8,
             precision: Precision::F16,
             checkpointing: Checkpointing::Off,
+            head_bytes: ferrotensor_trainer::default_head_memory_limit(shape.vocab),
         };
         let cal = mock_calibration();
         let env_override = |name: &str| match name {
@@ -1288,6 +1294,7 @@ mod tests {
             lora_rank: 8,
             precision: Precision::F16,
             checkpointing: Checkpointing::Off,
+            head_bytes: ferrotensor_trainer::default_head_memory_limit(shape.vocab),
         };
         let mut cal = mock_calibration();
         cal.attention_fusion.flash_rows = 64;

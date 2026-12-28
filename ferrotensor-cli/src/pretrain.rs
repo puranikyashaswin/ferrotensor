@@ -5,6 +5,7 @@
 //! tokenizer also holds the ChatML tokens, the rows are rendered as `finetune`
 //! renders them, and the directory works with `chat`, `finetune` and `eval`.
 
+use crate::checkpointing::{self, Preempted};
 use crate::plan::{Budget, BudgetArgs};
 use crate::pretrain_plan::{margin_for, settings_line, Decision, PlanSummary, Request, Setup};
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     Result, Task, TrainArgs, TrainSummary,
 };
 use clap::{Args, ValueEnum};
-use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor};
+use ferrotensor_autograd::{is_muon_param, AdamW, Muon, Optimizer, Tensor, MUON_LR};
 use ferrotensor_backend::adapters::AdapterReport;
 use ferrotensor_backend::par::try_map;
 use ferrotensor_backend::ComputeEngine;
@@ -85,8 +86,7 @@ pub(crate) enum OptimizerKind {
     /// AdamW on every weight.
     #[default]
     Adamw,
-    /// Muon on the 2-D projection weights of the decoder blocks, AdamW on
-    /// the embedding, the output head and the norm scales.
+    /// Muon on the 2-D hidden matrices, AdamW on every other parameter.
     Muon,
 }
 
@@ -99,6 +99,33 @@ impl OptimizerKind {
             Self::Muon => "muon",
         }
     }
+}
+
+/// The settings of `--optimizer muon`, for `train`, `finetune` and
+/// `pretrain`. The optimizer state saves the momentum; the others come from
+/// the flags of each run.
+#[derive(Args, Clone, Copy, Debug, Default)]
+pub(crate) struct MuonArgs {
+    /// Learning rate of the hidden matrices with --optimizer muon [default:
+    /// 0.02, that of Muon's reference]. It follows the schedule of --lr. It is
+    /// not saved: pass it again with --resume.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_lr: Option<f32>,
+    /// Decay of the momentum of the hidden matrices with --optimizer muon, at
+    /// least 0 and below 1 [default: 0.95]. --resume takes the value saved
+    /// with the optimizer state.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_momentum: Option<f32>,
+    /// Update the hidden matrices with --optimizer muon along the momentum
+    /// itself, without Nesterov's look ahead, which is the default. It is not
+    /// saved: pass it again with --resume.
+    #[arg(long)]
+    pub(crate) no_muon_nesterov: bool,
+    /// Weight decay of the hidden matrices with --optimizer muon [default:
+    /// that of --weight-decay, which the other parameters keep]. It is not
+    /// saved: pass it again with --resume.
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) muon_weight_decay: Option<f32>,
 }
 
 /// The number format of the forward and backward matmuls.
@@ -149,6 +176,54 @@ pub(crate) fn check_resume_precision(
 /// The default second-moment decay of AdamW.
 pub(crate) const DEFAULT_ADAM_BETA2: f32 = 0.999;
 
+/// The default `--lr` with `--optimizer muon`: the rate of the parameters
+/// Muon leaves to AdamW in Muon's reference implementation.
+pub(crate) const MUON_ADAMW_LR: &str = "3e-4";
+
+/// Refuses a Muon setting that is outside its range or comes without
+/// `--optimizer muon`, and with it an `--lr` that is not a positive number:
+/// the matrices follow the schedule of `--lr` as a share of it.
+///
+/// # Errors
+///
+/// An exit-code-2 error.
+pub(crate) fn check_muon(kind: OptimizerKind, muon: &MuonArgs, lr: f32) -> Result<()> {
+    if kind != OptimizerKind::Muon {
+        let flags = [
+            ("--muon-lr", muon.muon_lr.is_some()),
+            ("--muon-momentum", muon.muon_momentum.is_some()),
+            ("--no-muon-nesterov", muon.no_muon_nesterov),
+            ("--muon-weight-decay", muon.muon_weight_decay.is_some()),
+        ];
+        return match flags.iter().find(|(_, given)| *given) {
+            Some((flag, _)) => Err(unmet(format!("{flag} needs --optimizer muon"))),
+            None => Ok(()),
+        };
+    }
+    let positive = |rate: f32| rate > 0.0 && rate.is_finite();
+    if let Some(rate) = muon.muon_lr.filter(|&rate| !positive(rate)) {
+        return Err(unmet(format!("--muon-lr must be above 0, got {rate}")));
+    }
+    if let Some(momentum) = muon.muon_momentum.filter(|m| !(0.0..1.0).contains(m)) {
+        return Err(unmet(format!(
+            "--muon-momentum must be at least 0 and below 1, got {momentum}"
+        )));
+    }
+    let not_a_decay = |decay: &f32| *decay < 0.0 || !decay.is_finite();
+    if let Some(decay) = muon.muon_weight_decay.filter(not_a_decay) {
+        return Err(unmet(format!(
+            "--muon-weight-decay must be 0 or more, got {decay}"
+        )));
+    }
+    if !positive(lr) {
+        return Err(unmet(format!(
+            "--optimizer muon needs --lr above 0, got {lr}: it is the AdamW rate, and \
+             the matrices follow its schedule at --muon-lr"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses an `--adam-beta2` outside the open interval from 0 to 1.
 ///
 /// # Errors
@@ -164,17 +239,19 @@ pub(crate) fn check_adam_beta2(beta2: f32) -> Result<()> {
     }
 }
 
-/// The optimizer `kind` for the trainable `params`, at learning rate `lr`,
+/// The optimizer `kind` for the trainable `params`, at learning rate `lr` (for
+/// Muon, the rate of the AdamW side; `muon` holds the settings of the matrices),
 /// decoupled weight decay `weight_decay` (AdamW applies it to the tensors of
 /// two or more dimensions only) and AdamW's second-moment decay `adam_beta2`.
 ///
 /// # Errors
 ///
-/// When `kind` is Muon and `params` holds no 2-D projection weight.
+/// When `kind` is Muon and `params` holds no 2-D hidden matrix.
 pub(crate) fn build_optimizer(
     kind: OptimizerKind,
     engine: Arc<ComputeEngine>,
     lr: f32,
+    muon: &MuonArgs,
     weight_decay: f32,
     adam_beta2: f32,
     params: &HashMap<String, Tensor>,
@@ -190,14 +267,25 @@ pub(crate) fn build_optimizer(
             let mut optimizer = Muon::new(engine, lr, params);
             if optimizer.matrix_count() == 0 {
                 return Err(unmet(
-                    "--optimizer muon needs 2-D projection weights to train, and this run trains none",
+                    "--optimizer muon needs 2-D hidden matrices to train, and this run trains none \
+                     (LoRA factors stay with AdamW; pass --train-modules all to train the weights)",
                 ));
             }
+            let muon_lr = muon.muon_lr.unwrap_or(MUON_LR);
+            optimizer.set_muon_lr(muon_lr);
+            if let Some(momentum) = muon.muon_momentum {
+                optimizer.momentum = momentum;
+            }
+            optimizer.nesterov = !muon.no_muon_nesterov;
             optimizer.set_weight_decay(weight_decay);
+            if let Some(decay) = muon.muon_weight_decay {
+                optimizer.set_muon_weight_decay(decay);
+            }
             optimizer.set_adam_beta2(adam_beta2);
             let matrices = optimizer.matrix_count();
             eprintln!(
-                "optimizer: muon on {matrices} projection matrices, adamw on {} other tensors",
+                "optimizer: muon on {matrices} projection matrices, adamw on {} other tensors \
+                 (muon lr {muon_lr}, adamw lr {lr})",
                 params.len() - matrices
             );
             Ok(Box::new(optimizer))
@@ -295,8 +383,14 @@ pub struct PretrainArgs {
     /// Tokens per training window, at most --context [default: --context].
     #[arg(long)]
     seq_len: Option<usize>,
-    /// Peak learning rate (`train` defaults to 2e-4 for fine-tuning).
-    #[arg(long, default_value_t = 1e-3)]
+    /// Peak learning rate (`train` defaults to 2e-4 for fine-tuning). With
+    /// --optimizer muon it is that of the AdamW side, and its default is then
+    /// 3e-4.
+    #[arg(
+        long,
+        default_value_t = 1e-3,
+        default_value_if("optimizer", "muon", MUON_ADAMW_LR)
+    )]
     lr: f32,
     /// Linear warmup steps before cosine decay to lr/10.
     #[arg(long, default_value_t = 100)]
@@ -312,6 +406,8 @@ pub struct PretrainArgs {
     /// Batches per optimizer step [default: 1].
     #[arg(long)]
     grad_accum: Option<usize>,
+    #[command(flatten)]
+    fused: crate::fused_optim::FusedOptimArgs,
     /// Clip the global gradient norm.
     #[arg(long, default_value_t = 1.0)]
     grad_clip: f32,
@@ -325,13 +421,19 @@ pub struct PretrainArgs {
     /// the optimizer state.
     #[arg(long, default_value_t = DEFAULT_ADAM_BETA2, allow_negative_numbers = true)]
     adam_beta2: f32,
-    /// Optimizer. `muon` updates the 2-D projection weights of the decoder
-    /// blocks with orthogonalised momentum (Newton-Schulz, 5 steps, scaled
-    /// to the update size of AdamW, so --lr and --weight-decay mean the same
-    /// for both) and everything else with AdamW. --resume needs the
-    /// optimizer of the first run.
-    #[arg(long, value_enum, default_value_t = OptimizerKind::Adamw)]
+    /// Optimizer. `muon` updates the 2-D hidden matrices with orthogonalised
+    /// momentum (Muon: Newton-Schulz, 5 steps) at --muon-lr, and every other
+    /// parameter (embedding, output head, norms) with AdamW at --lr. --resume
+    /// needs the optimizer of the first run.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = OptimizerKind::Adamw,
+        visible_alias = "optim"
+    )]
     optimizer: OptimizerKind,
+    #[command(flatten)]
+    muon: MuonArgs,
     /// Number format of the matmuls. `f16-mixed` keeps f32 master weights,
     /// optimizer state and gradients, runs the forward and backward matmuls
     /// on an f16 copy of each projection weight (the copy is refreshed after
@@ -358,6 +460,27 @@ pub struct PretrainArgs {
     /// turns it on.
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Print GPU memory by category after the model loads and after each of
+    /// the first STEPS optimizer steps, and write OUT/memory_report.json.
+    #[arg(
+        long,
+        value_name = "STEPS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "3"
+    )]
+    memory_report: Option<usize>,
+    /// Count GPU work per optimizer step, and time each kernel on the GPU
+    /// when the adapter has timestamp queries; after the run, print the step
+    /// with the median wall time and write OUT/profile.json.
+    #[arg(long)]
+    profile: bool,
+    /// Most GPU memory for the logits of lm_head and their gradient. A
+    /// micro-batch that needs more runs the head and the loss in chunks, with
+    /// the same loss and gradients [default: 128, and never less than 256
+    /// rows of logits].
+    #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+    head_memory_mib: Option<u64>,
     #[command(flatten)]
     budget: BudgetArgs,
     /// Train although the weights, gradients and optimizer state of the model
@@ -967,6 +1090,13 @@ fn plan_settings(
         budget,
         margin: margin_for(adapter),
         tied: !args.no_tie_embeddings,
+        head_bytes: crate::plan::head_bytes_on(
+            adapter,
+            args.head_memory_mib.map_or_else(
+                || ferrotensor_trainer::default_head_memory_limit(size.vocab),
+                crate::head_memory_bytes,
+            ),
+        ),
         // A resume keeps the saved run's embeddings, so it is offered no switch.
         params: args.params.filter(|_| !args.resume),
     };
@@ -1048,10 +1178,12 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         batch_size: settings.batch_size,
         no_length_buckets: true,
         grad_accum: settings.grad_accum,
+        fused: args.fused,
         grad_clip: args.grad_clip,
         weight_decay: args.weight_decay,
         adam_beta2: args.adam_beta2,
         optimizer: args.optimizer,
+        muon: args.muon,
         precision: args.precision,
         fuse_override: None,
         flash_override: None,
@@ -1073,12 +1205,13 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         sample_prompt: None,
         lite: false,
         checkpoint_blocks: settings.checkpoint_blocks,
+        head_memory_mib: args.head_memory_mib,
         length_bucket: None,
         world_size: 1,
         rank: 0,
         sync_dir: None,
-        memory_report: None,
-        profile: false,
+        memory_report: args.memory_report,
+        profile: args.profile,
         json: args.json,
         // The builder shares the head only when `init/` holds none.
         shared_head: true,
@@ -1127,6 +1260,7 @@ fn saved_tie(init_dir: &Path) -> Result<Option<bool>> {
 /// trains, and exports the trained weights as `model.safetensors`.
 pub async fn run(mut args: PretrainArgs) -> Result<()> {
     check_adam_beta2(args.adam_beta2)?;
+    check_muon(args.optimizer, &args.muon, args.lr)?;
     // A resume keeps the tie of the run it continues, which also decides what
     // `--params` builds.
     if args.resume {
@@ -1152,6 +1286,9 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
     let weights_path = args.out.join(MERGED_WEIGHTS_FILE);
     let trained_path = args.out.join("trained_weights.safetensors");
     let init_dir = args.out.join(INIT_DIR);
+    if args.resume {
+        checkpointing::finish_save(&trained_path)?;
+    }
     if args.resume && !trained_path.is_file() {
         return Err(unmet(format!(
             "{} does not exist; --resume continues a run that saved it",
@@ -1198,11 +1335,19 @@ pub async fn run(mut args: PretrainArgs) -> Result<()> {
 
     let summary = train(train_args(&args, seq_len, &settings)).await.map_err(
         |e| -> Box<dyn std::error::Error> {
-            match e.downcast::<Interrupted>() {
-                // `pretrain` resumes by its own flag, not by the file.
+            // `pretrain` resumes by its own flag, not by the file.
+            let resume = || "pretrain --resume with the same flags".to_string();
+            let e = match e.downcast::<Interrupted>() {
                 Ok(mut interrupted) => {
-                    interrupted.resume = "pretrain --resume with the same flags".to_string();
-                    interrupted as Box<dyn std::error::Error>
+                    interrupted.resume = resume();
+                    return interrupted;
+                }
+                Err(other) => other,
+            };
+            match e.downcast::<Preempted>() {
+                Ok(mut preempted) => {
+                    preempted.resume = resume();
+                    preempted
                 }
                 Err(other) => other,
             }
@@ -1662,6 +1807,60 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_ADAM_BETA2, 0.999);
+    }
+
+    #[test]
+    fn a_learning_rate_of_zero_is_refused_with_muon_only() {
+        let none = MuonArgs::default();
+        let rate = MuonArgs {
+            muon_lr: Some(0.02),
+            ..none
+        };
+        assert!(check_muon(OptimizerKind::Adamw, &none, 0.0).is_ok());
+        assert!(check_muon(OptimizerKind::Muon, &none, 3e-4).is_ok());
+        assert!(check_muon(OptimizerKind::Muon, &rate, 3e-4).is_ok());
+        for bad in [0.0, -3e-4, f32::NAN, f32::INFINITY] {
+            assert!(
+                check_muon(OptimizerKind::Muon, &none, bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_muon_setting_needs_muon_and_stays_in_its_range() {
+        let none = MuonArgs::default();
+        let momentum = |m| MuonArgs {
+            muon_momentum: Some(m),
+            ..none
+        };
+        let decay = |d| MuonArgs {
+            muon_weight_decay: Some(d),
+            ..none
+        };
+        let plain = MuonArgs {
+            no_muon_nesterov: true,
+            ..none
+        };
+        for args in [momentum(0.5), decay(0.1), plain] {
+            assert!(check_muon(OptimizerKind::Muon, &args, 3e-4).is_ok());
+            assert!(check_muon(OptimizerKind::Adamw, &args, 3e-4).is_err());
+        }
+        for good in [momentum(0.0), decay(0.0)] {
+            assert!(check_muon(OptimizerKind::Muon, &good, 3e-4).is_ok());
+        }
+        for bad in [1.0, -0.1, 1.5, f32::NAN] {
+            assert!(
+                check_muon(OptimizerKind::Muon, &momentum(bad), 3e-4).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [-0.1, f32::NAN, f32::INFINITY] {
+            assert!(
+                check_muon(OptimizerKind::Muon, &decay(bad), 3e-4).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// `shape_for_params` at vocabulary 8192, with the shape and the count worked out by hand.
@@ -2292,6 +2491,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_report_and_profile_reach_the_train_run() {
+        let diagnostics = |extra: &[&str]| {
+            let flags = params_flags("100m", extra);
+            let settings = settings_for(&flags, &user_budget(24_000)).expect("fits");
+            let run = train_args(&parse(&flags), 512, &settings);
+            (run.memory_report, run.profile)
+        };
+        assert_eq!(diagnostics(&[]), (None, false));
+        assert_eq!(diagnostics(&["--memory-report"]), (Some(3), false));
+        assert_eq!(
+            diagnostics(&["--memory-report=2", "--profile"]),
+            (Some(2), true)
+        );
+    }
+
     /// Flags for a `--params` model with a BPE vocabulary of 8,192 tokens.
     fn params_flags<'a>(params: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
         let mut flags = vec![
@@ -2316,6 +2531,59 @@ mod tests {
         let args = parse(flags);
         let size = model_size(&args, DataMode::Text).expect("shape");
         plan_settings(&args, &size, 512, None, budget)
+    }
+
+    /// The trainer lowers `--head-memory-mib` to two of the largest buffers
+    /// the device binds, and the planner counts the lowered bound.
+    #[test]
+    fn the_planner_counts_the_head_bound_the_device_binds() {
+        let adapter = AdapterReport {
+            name: "test".into(),
+            vendor: "0x10de".into(),
+            device_type: "DiscreteGpu".into(),
+            backend: "Vulkan".into(),
+            driver: String::new(),
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16384,
+            shader_f16: false,
+            kernel_timing: None,
+            cooperative_matrix: Vec::new(),
+            selected: true,
+        };
+        let peak = |head_memory_mib: &str| {
+            let mut flags = params_flags("350m", &["--head-memory-mib", head_memory_mib]);
+            // At 32,768 classes two bindings, 256 MiB, hold 1,024 of the
+            // 4,096 rows of a micro-batch.
+            let vocab = flags.iter().position(|&f| f == "8192").expect("vocab");
+            flags[vocab] = "32768";
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let budget = user_budget(24_000);
+            let settings =
+                plan_settings(&args, &size, 512, Some(&adapter), &budget).expect("it fits");
+            settings.summary.expect("a plan").estimated_peak_mib
+        };
+        assert!(peak("128") < peak("256"), "the estimate counts the bound");
+        assert_eq!(peak("4096"), peak("256"));
+    }
+
+    /// Without --head-memory-mib the planner counts the trainer's default,
+    /// which holds 256 rows of a large vocabulary, more than 128 MiB do.
+    #[test]
+    fn the_planner_counts_256_rows_of_a_large_vocabulary_by_default() {
+        let peak = |bound: &[&'static str]| {
+            let mut flags = params_flags("350m", bound);
+            let vocab = flags.iter().position(|&f| f == "8192").expect("vocab");
+            flags[vocab] = "151936";
+            let args = parse(&flags);
+            let size = model_size(&args, DataMode::Text).expect("shape");
+            let budget = user_budget(24_000);
+            let settings = plan_settings(&args, &size, 512, None, &budget).expect("it fits");
+            settings.summary.expect("a plan").estimated_peak_mib
+        };
+        assert!(peak(&[]) > peak(&["--head-memory-mib", "128"]));
     }
 
     /// Tied, the default, `--params` picks one block more at 1b and at 2b than
