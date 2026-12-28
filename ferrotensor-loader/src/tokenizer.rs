@@ -135,7 +135,13 @@ pub struct Tokenizer {
     /// `tokenizer_config.json` beside `tokenizer.json` when it names one,
     /// else `<|im_start|>`, else `<s>`, else `<|begin_of_text|>`, else 1.
     pub bos_token_id: u32,
-    /// End-of-sequence token id.
+    /// End-of-sequence token id: the `eos_token` of `tokenizer_config.json`
+    /// when it names a token in the vocabulary, else `<|im_end|>`, `</s>`,
+    /// `<|eot_id|>`, `<|endoftext|>`, or `<|end|>`, else the first
+    /// in-vocabulary `eos_token_id` in `config.json` (when loaded via
+    /// [`from_file`](Self::from_file) or
+    /// [`from_json_text_with_config`](Self::from_json_text_with_config)),
+    /// else 2.
     pub eos_token_id: u32,
     /// Padding token id.
     pub pad_token_id: u32,
@@ -175,11 +181,12 @@ impl Tokenizer {
         let path = path.as_ref();
         let file = crate::open_regular_file(path, Some(MAX_TOKENIZER_FILE_BYTES))
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
-        let declared_bos = declared_bos_token(path)?;
+        let mut specials = declared_specials_for(path)?;
+        specials.config_eos_ids = config_eos_token_ids(path);
         let mut content = String::new();
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        Self::from_json(path, &content, declared_bos.as_deref())
+        Self::from_json(path, &content, &specials)
     }
 
     /// Loads a tokenizer from the text of a `tokenizer.json` that `origin`
@@ -191,25 +198,41 @@ impl Tokenizer {
         tokenizer_json: &str,
         tokenizer_config: Option<&str>,
     ) -> Result<Self, String> {
+        Self::from_json_text_with_config(origin, tokenizer_json, tokenizer_config, None)
+    }
+
+    /// Loads a tokenizer from the text of `tokenizer.json`, optional
+    /// `tokenizer_config.json`, and optional `config.json` (used as fallback
+    /// for `eos_token_id` when `tokenizer_config.json` is absent or names a
+    /// token outside the vocabulary).
+    pub fn from_json_text_with_config(
+        origin: &Path,
+        tokenizer_json: &str,
+        tokenizer_config: Option<&str>,
+        model_config: Option<&str>,
+    ) -> Result<Self, String> {
         if tokenizer_json.len() as u64 > MAX_TOKENIZER_FILE_BYTES {
             return Err(format!("{}: file is too large", origin.display()));
         }
-        let declared_bos = match tokenizer_config {
-            Some(text) => declared_bos_from(text).map_err(|e| {
+        let mut specials = match tokenizer_config {
+            Some(text) => declared_specials_from(text).map_err(|e| {
                 format!(
                     "Failed to parse tokenizer_config.json of {}: {e}",
                     origin.display()
                 )
             })?,
-            None => None,
+            None => DeclaredSpecials::default(),
         };
-        Self::from_json(origin, tokenizer_json, declared_bos.as_deref())
+        if let Some(text) = model_config {
+            specials.config_eos_ids = config_eos_token_ids_from(text);
+        }
+        Self::from_json(origin, tokenizer_json, &specials)
     }
 
-    fn from_json(path: &Path, content: &str, declared_bos: Option<&str>) -> Result<Self, String> {
+    fn from_json(path: &Path, content: &str, specials: &DeclaredSpecials) -> Result<Self, String> {
         let hf_error = match content.parse::<tokenizers::Tokenizer>() {
             Ok(hf_tokenizer) => {
-                return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos);
+                return Self::from_hf_tokenizer(path, hf_tokenizer, specials);
             }
             Err(e) => e,
         };
@@ -217,7 +240,7 @@ impl Tokenizer {
         // Newer files (Qwen3) store each merge as a `["left", "right"]` pair,
         // which the pinned `tokenizers` reader refuses; read them as "left right".
         if let Some(hf_tokenizer) = read_with_pair_merges(content) {
-            return Self::from_hf_tokenizer(path, hf_tokenizer, declared_bos);
+            return Self::from_hf_tokenizer(path, hf_tokenizer, specials);
         }
 
         let parsed: TokenizerJson = serde_json::from_str(content)
@@ -243,17 +266,31 @@ impl Tokenizer {
             }
         }
 
-        let bos_token_id = *declared_bos
+        let bos_token_id = *specials
+            .bos
+            .as_deref()
             .and_then(|token| vocab.get(token))
             .or_else(|| vocab.get("<|im_start|>"))
             .or_else(|| vocab.get("<s>"))
             .or_else(|| vocab.get("<|begin_of_text|>"))
             .unwrap_or(&1);
-        let eos_token_id = *vocab
-            .get("<|im_end|>")
-            .or_else(|| vocab.get("</s>"))
-            .or_else(|| vocab.get("<|eot_id|>"))
-            .unwrap_or(&2);
+        let eos_token_id = specials
+            .eos
+            .as_deref()
+            .and_then(|token| vocab.get(token).copied())
+            .or_else(|| vocab.get("<|im_end|>").copied())
+            .or_else(|| vocab.get("</s>").copied())
+            .or_else(|| vocab.get("<|eot_id|>").copied())
+            .or_else(|| vocab.get("<|endoftext|>").copied())
+            .or_else(|| vocab.get("<|end|>").copied())
+            .or_else(|| {
+                specials
+                    .config_eos_ids
+                    .iter()
+                    .copied()
+                    .find(|id| id_to_token.contains_key(id))
+            })
+            .unwrap_or(2);
         let pad_token_id = *vocab.get("<pad>").unwrap_or(&0);
 
         Ok(Self {
@@ -271,7 +308,7 @@ impl Tokenizer {
     fn from_hf_tokenizer(
         path: &Path,
         mut hf_tokenizer: tokenizers::Tokenizer,
-        declared_bos: Option<&str>,
+        specials: &DeclaredSpecials,
     ) -> Result<Self, String> {
         let _ = hf_tokenizer.with_truncation(None);
         let vocab = hf_tokenizer.get_vocab(true);
@@ -280,17 +317,31 @@ impl Tokenizer {
         }
         let id_to_token: HashMap<u32, String> =
             vocab.iter().map(|(k, v)| (*v, k.clone())).collect();
-        let bos_token_id = declared_bos
+        let bos_token_id = specials
+            .bos
+            .as_deref()
             .and_then(|token| hf_tokenizer.token_to_id(token))
             .or_else(|| hf_tokenizer.token_to_id("<|im_start|>"))
             .or_else(|| hf_tokenizer.token_to_id("<s>"))
             .or_else(|| hf_tokenizer.token_to_id("<|begin_of_text|>"))
             .unwrap_or(1);
-        let eos_token_id = hf_tokenizer
-            .token_to_id("<|im_end|>")
+        let eos_token_id = specials
+            .eos
+            .as_deref()
+            .and_then(|token| hf_tokenizer.token_to_id(token))
+            .or_else(|| hf_tokenizer.token_to_id("<|im_end|>"))
             .or_else(|| hf_tokenizer.token_to_id("</s>"))
-            // Llama 3 has neither, and its id 2 is a text token.
+            // Llama 3, GPT-2, and Phi-3 lack the markers above; id 2 can be a text token.
             .or_else(|| hf_tokenizer.token_to_id("<|eot_id|>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|endoftext|>"))
+            .or_else(|| hf_tokenizer.token_to_id("<|end|>"))
+            .or_else(|| {
+                specials
+                    .config_eos_ids
+                    .iter()
+                    .copied()
+                    .find(|id| id_to_token.contains_key(id))
+            })
             .unwrap_or(2);
         let pad_token_id = hf_tokenizer.token_to_id("<pad>").unwrap_or(0);
 
@@ -869,30 +920,80 @@ fn read_with_pair_merges(content: &str) -> Option<tokenizers::Tokenizer> {
     Some(tokenizer)
 }
 
-/// The `bos_token` that the `tokenizer_config.json` beside `tokenizer_path`
-/// declares, as a string or as an added-token object; `None` when the file
-/// is absent or declares none (`null` or no key).
-fn declared_bos_token(tokenizer_path: &Path) -> Result<Option<String>, String> {
+/// Special-token declarations extracted from `tokenizer_config.json` and
+/// `config.json` beside `tokenizer.json`.
+#[derive(Default)]
+struct DeclaredSpecials {
+    bos: Option<String>,
+    eos: Option<String>,
+    config_eos_ids: Vec<u32>,
+}
+
+/// Extracts a token string stored either directly as a string or as an
+/// added-token object (`{"content": "..."}`).
+fn special_token_text(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .or_else(|| value["content"].as_str())
+        .map(str::to_owned)
+}
+
+/// The `bos_token` and `eos_token` that the `tokenizer_config.json` beside
+/// `tokenizer_path` declares; empty when the file is absent.
+fn declared_specials_for(tokenizer_path: &Path) -> Result<DeclaredSpecials, String> {
     let config_path = tokenizer_path.with_file_name("tokenizer_config.json");
     if !config_path.exists() {
-        return Ok(None);
+        return Ok(DeclaredSpecials::default());
     }
     let file = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES))
         .map_err(|e| format!("Failed to read tokenizer_config.json: {e}"))?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
         .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
-    declared_bos_from(&text).map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))
+    declared_specials_from(&text)
+        .map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))
 }
 
-/// The `bos_token` in the text of a `tokenizer_config.json`.
-fn declared_bos_from(text: &str) -> Result<Option<String>, serde_json::Error> {
+/// The `bos_token` and `eos_token` in the text of a `tokenizer_config.json`.
+fn declared_specials_from(text: &str) -> Result<DeclaredSpecials, serde_json::Error> {
     let config: serde_json::Value = serde_json::from_str(text)?;
-    let bos = &config["bos_token"];
-    Ok(bos
-        .as_str()
-        .or_else(|| bos["content"].as_str())
-        .map(str::to_owned))
+    Ok(DeclaredSpecials {
+        bos: special_token_text(&config["bos_token"]),
+        eos: special_token_text(&config["eos_token"]),
+        config_eos_ids: Vec::new(),
+    })
+}
+
+/// Fallback `eos_token_id` values parsed from the text of a `config.json`.
+fn config_eos_token_ids_from(text: &str) -> Vec<u32> {
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    match &config["eos_token_id"] {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .into_iter()
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_u64().and_then(|id| u32::try_from(id).ok()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fallback `eos_token_id` values from `config.json` beside `tokenizer_path`.
+fn config_eos_token_ids(tokenizer_path: &Path) -> Vec<u32> {
+    let config_path = tokenizer_path.with_file_name("config.json");
+    let Ok(file) = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES)) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text).is_err() {
+        return Vec::new();
+    }
+    config_eos_token_ids_from(&text)
 }
 
 /// Next-token sampler: temperature, top-k and nucleus (top-p) filtering.
@@ -1583,6 +1684,148 @@ mod tests {
         )?;
         assert_eq!(declared.encode("Hi")?, [0, 3]);
         assert_eq!(declared.decode(&[1, 3, 2])?, "<|im_start|>Hi");
+        Ok(())
+    }
+
+    #[test]
+    fn declared_eos_token_replaces_guess_and_gpt2_never_uses_id_2() -> TestResult {
+        let vocab = serde_json::json!({
+            "!": 0, "\"": 1, "#": 2, "Hi": 3,
+            "<|endoftext|>": 4, "<\u{FF5C}end\u{2581}of\u{2581}sentence\u{FF5C}>": 5
+        });
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<|endoftext|>" }
+        });
+
+        let tok_str = load_with_config(
+            "eos-string",
+            &json,
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )?;
+        assert_eq!(tok_str.eos_token_id, 4);
+
+        let tok_obj = load_with_config(
+            "eos-object",
+            &json,
+            Some(
+                r#"{"eos_token": {"content": "<\uFF5Cend\u2581of\u2581sentence\uFF5C>", "special": true}}"#,
+            ),
+        )?;
+        assert_eq!(tok_obj.eos_token_id, 5);
+
+        // Without tokenizer_config.json, `<|endoftext|>` is preferred over `#` at id 2.
+        let tok_bare = load_with_config("eos-bare-gpt2", &json, None)?;
+        assert_eq!(tok_bare.eos_token_id, 4);
+
+        // Without tokenizer_config.json, config.json beside tokenizer.json supplies eos_token_id.
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-tokenizer-eos-from-config-json-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let vocab_no_known =
+            serde_json::json!({"!": 0, "\"": 1, "#": 2, "Hi": 3, "<custom_eos>": 4});
+        let json_no_known = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab_no_known, "unk_token": "<custom_eos>" }
+        });
+        std::fs::write(dir.join("tokenizer.json"), json_no_known.to_string())?;
+        std::fs::write(dir.join("config.json"), r#"{"eos_token_id": [99, 4, 0]}"#)?;
+        let result = Tokenizer::from_file(dir.join("tokenizer.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tok_cfg = result?;
+        assert_eq!(tok_cfg.eos_token_id, 4);
+
+        // Pack/text loader with config.json supplies eos_token_id when tokenizer_config.json
+        // is missing or names a token absent from the vocabulary.
+        let tok_pack_cfg = Tokenizer::from_json_text_with_config(
+            Path::new("pack.ft.gguf"),
+            &json_no_known.to_string(),
+            None,
+            Some(r#"{"eos_token_id": 4}"#),
+        )?;
+        assert_eq!(tok_pack_cfg.eos_token_id, 4);
+
+        let tok_missing_eos = Tokenizer::from_json_text_with_config(
+            Path::new("pack.ft.gguf"),
+            &json_no_known.to_string(),
+            Some(r#"{"eos_token": "<not_in_vocab>"}"#),
+            Some(r#"{"eos_token_id": 4}"#),
+        )?;
+        assert_eq!(tok_missing_eos.eos_token_id, 4);
+
+        // Without tokenizer_config.json, a known marker (<|im_end|>) takes precedence over
+        // config.json eos_token_id, while an explicit eos_token overrides <|im_end|>.
+        let vocab_chatml = serde_json::json!({
+            "!": 0, "\"": 1, "#": 2, "Hi": 3, "<|endoftext|>": 4, "<|im_end|>": 5
+        });
+        let json_chatml = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab_chatml, "unk_token": "<|endoftext|>" }
+        });
+        let tok_chatml_no_cfg = Tokenizer::from_json_text_with_config(
+            Path::new("chatml.json"),
+            &json_chatml.to_string(),
+            None,
+            Some(r#"{"eos_token_id": [2, 0]}"#),
+        )?;
+        assert_eq!(tok_chatml_no_cfg.eos_token_id, 5);
+        let tok_chatml_declared = Tokenizer::from_json_text_with_config(
+            Path::new("chatml.json"),
+            &json_chatml.to_string(),
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+            Some(r#"{"eos_token_id": [2, 0]}"#),
+        )?;
+        assert_eq!(tok_chatml_declared.eos_token_id, 4);
+
+        // `<|end|>` fallback works when no config or higher-precedence marker is present.
+        let vocab_end = serde_json::json!({"!": 0, "\"": 1, "#": 2, "Hi": 3, "<|end|>": 4});
+        let json_end = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab_end, "unk_token": "<|end|>" }
+        });
+        let tok_end = load_with_config("eos-phi-end", &json_end, None)?;
+        assert_eq!(tok_end.eos_token_id, 4);
+
+        // Pair-merges compatibility path respects declared eos_token too.
+        let mut pair_json = byte_level_tokenizer_json();
+        pair_json["model"]["vocab"]["ab"] = serde_json::json!(259);
+        pair_json["model"]["vocab"]["<custom_eos>"] = serde_json::json!(260);
+        pair_json["model"]["merges"] = serde_json::json!([["a", "b"]]);
+        let tok_pair = Tokenizer::from_json_text(
+            Path::new("pair-eos.json"),
+            &pair_json.to_string(),
+            Some(r#"{"eos_token": "<custom_eos>"}"#),
+        )?;
+        assert_eq!(tok_pair.eos_token_id, 260);
+
+        // Plain fallback reader respects declared eos_token too.
+        let plain = serde_json::json!({ "model": { "vocab": vocab } });
+        let tok_plain = load_with_config(
+            "eos-plain",
+            &plain,
+            Some(r#"{"eos_token": "<|endoftext|>"}"#),
+        )?;
+        assert_eq!(tok_plain.eos_token_id, 4);
         Ok(())
     }
 
