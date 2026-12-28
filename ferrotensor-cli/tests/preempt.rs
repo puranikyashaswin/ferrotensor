@@ -1128,7 +1128,7 @@ fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
         "--save-every",
         "4",
     ];
-    let max_steps = 26usize;
+    let max_steps = 40usize;
     let max_steps_s = max_steps.to_string();
 
     let mut whole_args = fixture.args("train", "whole", &extra_every1);

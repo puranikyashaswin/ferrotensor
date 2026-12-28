@@ -2925,37 +2925,33 @@ async fn train_with_flag(
     // The file to resume is read now: a PiSSA adapter says which residual
     // base weights it was trained on, and the model must be built on them.
     if let Some(asked) = args.resume.clone() {
+        let asks_adapter = same_checkpoint_path(&asked, &adapter_path);
+        let asks_last = args.keep_best && same_checkpoint_path(&asked, &last_path);
         checkpointing::finish_save(&asked)?;
-        if args.keep_best {
-            if !same_checkpoint_path(&asked, &adapter_path) {
+        if args.keep_best && (asks_adapter || asks_last) {
+            if !asks_adapter {
                 checkpointing::finish_save(&adapter_path)?;
             }
-            if !same_checkpoint_path(&asked, &last_path) {
+            if !asks_last {
                 checkpointing::finish_save(&last_path)?;
             }
         }
         if !asked.exists() {
-            if args.keep_best && same_checkpoint_path(&asked, &last_path) && adapter_path.is_file()
-            {
+            if asks_last && adapter_path.is_file() {
                 eprintln!(
                     "note:   {} was not saved yet; continuing from {}",
                     asked.display(),
                     adapter_path.display()
                 );
                 args.resume = Some(adapter_path.clone());
-            } else if args.keep_best
-                && same_checkpoint_path(&asked, &adapter_path)
-                && last_path.is_file()
-            {
+            } else if args.keep_best && asks_adapter && last_path.is_file() {
                 eprintln!(
                     "note:   {} was not saved yet; continuing from {}",
                     asked.display(),
                     last_path.display()
                 );
                 args.resume = Some(last_path.clone());
-            } else if same_checkpoint_path(&asked, &adapter_path)
-                || (args.keep_best && same_checkpoint_path(&asked, &last_path))
-            {
+            } else if asks_adapter || asks_last {
                 eprintln!(
                     "note:   {} was not saved yet; starting from step 0",
                     asked.display()
@@ -4037,23 +4033,48 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         std::env::current_dir().unwrap_or_default()
     };
     let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
     for comp in base.join(path).components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                out.pop();
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
             }
-            other => out.push(other.as_os_str()),
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+            other => {
+                out.push(other.as_os_str());
+                normal_depth = 0;
+            }
         }
     }
     out
 }
 
 fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
+    fn non_empty_parent(p: &Path) -> Option<&Path> {
+        match p.parent() {
+            Some(dir) if dir.as_os_str().is_empty() => Some(Path::new(".")),
+            other => other,
+        }
+    }
+
     if a == b {
         return true;
     }
-    match (a.parent(), b.parent(), a.file_name(), b.file_name()) {
+    match (
+        non_empty_parent(a),
+        non_empty_parent(b),
+        a.file_name(),
+        b.file_name(),
+    ) {
         (Some(pa), Some(pb), Some(fa), Some(fb)) if fa == fb => {
             if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb)) {
                 return ca == cb;
@@ -4096,14 +4117,15 @@ fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
                     continue;
                 };
                 let is_train = obj.contains_key("loss");
-                let is_eval = obj.contains_key("eval_loss") || obj.contains_key("dpo_eval_loss");
+                let is_eval = obj.contains_key("eval_loss");
                 if is_train {
                     if step == 0 {
                         continue;
                     }
                     if last_train_step.is_some_and(|prev| step <= prev) {
                         kept_rows.retain(|&(s, _)| match s {
-                            None | Some(0) => step > 1,
+                            None => true,
+                            Some(0) => step > 1,
                             Some(prev_s) => prev_s < step,
                         });
                         last_eval_step = if step <= 1 {
@@ -4116,7 +4138,7 @@ fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
                     kept_rows.push((Some(step), line));
                 } else if is_eval {
                     if step == 0 && last_train_step.is_some() {
-                        kept_rows.clear();
+                        kept_rows.retain(|&(s, _)| s.is_none());
                         last_train_step = None;
                         last_eval_step = Some(0);
                         kept_rows.push((Some(0), line));
@@ -4250,8 +4272,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), clean);
 
         // Case 4: restarted pre-save duplicate steps and repeated killed-resume
-        // eval rows at start_step collapse to the active strictly increasing lineage.
+        // eval rows at start_step collapse to the active strictly increasing lineage,
+        // while step-absent metadata rows remain preserved.
         let restarted = concat!(
+            "{\"event\":\"start\"}\n",
             "{\"step\":0,\"eval_loss\":4.2}\n",
             "{\"step\":1,\"loss\":3.9}\n",
             "{\"step\":0,\"eval_loss\":4.1}\n",
@@ -4266,6 +4290,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             concat!(
+                "{\"event\":\"start\"}\n",
                 "{\"step\":0,\"eval_loss\":4.1}\n",
                 "{\"step\":1,\"loss\":3.5}\n",
                 "{\"step\":2,\"loss\":3.2}\n",
@@ -4283,9 +4308,17 @@ mod tests {
             Path::new("parts/lora_adapters.safetensors"),
         ));
         assert!(same_checkpoint_path(
+            Path::new("lora_adapters.safetensors"),
+            Path::new("./lora_adapters.safetensors"),
+        ));
+        assert!(same_checkpoint_path(
             Path::new("parts/sub/../lora_adapters.safetensors"),
             Path::new("parts/lora_adapters.safetensors"),
         ));
+        assert_eq!(
+            normalize_lexical_path(Path::new("/../foo")),
+            Path::new("/foo")
+        );
         assert!(!same_checkpoint_path(
             Path::new("other/lora_adapters.safetensors"),
             Path::new("parts/lora_adapters.safetensors"),
