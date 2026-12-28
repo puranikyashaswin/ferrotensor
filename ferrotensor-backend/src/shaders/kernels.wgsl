@@ -826,9 +826,10 @@ struct AdamParams {
     // The elements the dispatch updates: start <= i < end.
     start: u32,
     end: u32,
+    // 1 - beta1 and 1 - beta2 from the host: see adamw_fused_step.wgsl.
+    one_minus_beta1: f32,
+    one_minus_beta2: f32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 @group(0) @binding(5) var<uniform> adam_params: AdamParams;
 
@@ -839,8 +840,8 @@ fn adamw_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     if (i >= adam_params.end || i >= arrayLength(&opt_weight)) { return; }
 
     let g = opt_grad[i];
-    let m = adam_m[i] * adam_params.beta1 + (1.0 - adam_params.beta1) * g;
-    let v = adam_v[i] * adam_params.beta2 + (1.0 - adam_params.beta2) * g * g;
+    let m = adam_m[i] * adam_params.beta1 + adam_params.one_minus_beta1 * g;
+    let v = adam_v[i] * adam_params.beta2 + adam_params.one_minus_beta2 * g * g;
 
     adam_m[i] = m;
     adam_v[i] = v;

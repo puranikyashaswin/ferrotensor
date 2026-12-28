@@ -15,52 +15,113 @@
 //! when `backward` is called on the loss.
 
 use crate::{
-    ce_kernel, ce_loss_tensor, masked_ce_rows, BatchLoss, CeRows, GpuCrossEntropy, TrainError,
-    MASKED_CE_SKIP,
+    ce_kernel, ce_loss_tensor, masked_ce_rows, BatchLoss, CeRows, GpuCrossEntropy, HeadRows,
+    TrainError, MASKED_CE_SKIP,
 };
 use ferrotensor_autograd::{no_grad, Tensor};
-use ferrotensor_backend::{ComputeEngine, DType, MemoryCategory, UnifiedTensor};
+use ferrotensor_backend::{ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext};
+use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::Linear;
 
 /// Bytes the loss kernel holds per logit: the f32 logits and their f32
 /// gradient.
 pub const HEAD_LOGIT_BYTES_PER_VALUE: u64 = 8;
 
-/// The logits and their gradient must take more than this for
-/// [`head_chunk_rows`] to chunk the head: 1 GiB. SmolLM2 at 8 sequences of
-/// 256 tokens (2,048 rows over 49,152 classes, 0.75 GiB) stays below it, so
-/// the runs of the speed benchmarks keep the unchunked path, which makes one
-/// matmul for the whole head instead of one per chunk. A model with a
-/// 128,000-class vocabulary or more passes it from about 1,000 rows.
-pub const HEAD_CHUNK_MIN_BYTES: u64 = 1 << 30;
+/// The least the default bound on the logits of a head and their gradient
+/// (`rows * vocab * 8` bytes) is: 128 MiB (see [`default_head_memory_limit`]).
+/// A head with more rows than its bound holds runs over chunks that fit. At
+/// SmolLM2's 49,152 classes 128 MiB hold 341 rows, and each of the two buffers
+/// (64 MiB) is inside the 128 MiB that every WebGPU device can bind.
+pub const HEAD_CHUNK_MIN_BYTES: u64 = 128 << 20;
 
-/// Rows per chunk when the head is chunked. At 512 rows the logits and
-/// their gradient take 0.6 GB for Qwen's vocabulary and 1.1 GB for Gemma's
-/// (262,208), and each chunk is still a matmul with enough rows to fill the
-/// GPU.
+/// Rows the default bound holds at least, however large the vocabulary: the
+/// head of a micro-batch of up to this many rows is formed whole. Chunks of
+/// 110 and 128 rows made the measured steps at 151,936 classes 12% to 31%
+/// slower on a software GPU.
+pub const HEAD_CHUNK_FLOOR_ROWS: usize = 256;
+
+/// Rows per chunk at most when the head is chunked: a chunk of 512 rows is
+/// already a matmul with enough rows to fill the GPU, so a larger bound only
+/// lets more rows stay whole.
 pub const HEAD_CHUNK_ROWS: usize = 512;
 
-/// Rows per chunk for a head of `rows` rows over `vocab` classes, or `None`
-/// when the logits and their gradient (`rows * vocab * 8` bytes) are no more
-/// than [`HEAD_CHUNK_MIN_BYTES`] and are best formed whole.
-pub fn head_chunk_rows(rows: usize, vocab: usize) -> Option<usize> {
-    let bytes = (rows as u64)
+/// The head memory bound of a run that sets none, for a head over `vocab`
+/// classes: [`HEAD_CHUNK_MIN_BYTES`], or the bytes of
+/// [`HEAD_CHUNK_FLOOR_ROWS`] rows when those are more (above 65,536 classes).
+/// A device that cannot bind buffers that large lowers it, as it lowers a
+/// bound the caller sets.
+pub fn default_head_memory_limit(vocab: usize) -> u64 {
+    (HEAD_CHUNK_FLOOR_ROWS as u64)
         .saturating_mul(vocab as u64)
-        .saturating_mul(HEAD_LOGIT_BYTES_PER_VALUE);
-    (bytes > HEAD_CHUNK_MIN_BYTES && rows > HEAD_CHUNK_ROWS).then_some(HEAD_CHUNK_ROWS)
+        .saturating_mul(HEAD_LOGIT_BYTES_PER_VALUE)
+        .max(HEAD_CHUNK_MIN_BYTES)
 }
 
-/// The most rows of a head over `vocab` classes that [`head_chunk_rows`]
-/// leaves unchunked: whatever the number of rows, the logits of a head never
-/// hold more rows than this at once. A planner that does not know how many
-/// rows the trainer gathers (the supervised rows of a micro-batch, at most
-/// all of its positions) counts this many at most.
+/// [`head_chunk_rows_within`] the default bound of a head over `vocab`
+/// classes, [`default_head_memory_limit`].
+pub fn head_chunk_rows(rows: usize, vocab: usize) -> Option<usize> {
+    head_chunk_rows_within(rows, vocab, default_head_memory_limit(vocab))
+}
+
+/// Rows of output the tile matmul kernel computes at a time. It computes a
+/// whole tile whether the product has those rows or not, so a chunk of a
+/// multiple of this many rows costs no matmul work beyond its rows.
+const MATMUL_TILE_ROWS: usize = 64;
+
+/// Rows per chunk for a head of `rows` rows over `vocab` classes whose logits
+/// and gradient may take `limit` bytes: `None` when all `rows` fit and are
+/// formed whole, else as many as fit, at most [`HEAD_CHUNK_ROWS`] and at
+/// least one. From 128 rows up the number is rounded down to a multiple of 64,
+/// the row count of a matmul output tile; below that the rounding would cut a
+/// chunk by up to half.
+pub fn head_chunk_rows_within(rows: usize, vocab: usize, limit: u64) -> Option<usize> {
+    let whole = max_whole_head_rows_within(vocab, limit);
+    (rows > whole).then(|| {
+        let most = whole.min(HEAD_CHUNK_ROWS);
+        if most < 2 * MATMUL_TILE_ROWS {
+            most
+        } else {
+            most - most % MATMUL_TILE_ROWS
+        }
+    })
+}
+
+/// [`max_whole_head_rows_within`] the default bound of a head over `vocab`
+/// classes, [`default_head_memory_limit`].
 pub fn max_whole_head_rows(vocab: usize) -> usize {
+    max_whole_head_rows_within(vocab, default_head_memory_limit(vocab))
+}
+
+/// The most rows of a head over `vocab` classes whose logits and gradient fit
+/// `limit` bytes, at least one. [`head_chunk_rows_within`] the same bound
+/// leaves this many unchunked, and the logits of a head never hold more rows
+/// than this at once. A planner that does not know how many rows the trainer
+/// gathers (the supervised rows of a micro-batch, at most all of its
+/// positions) counts this many at most.
+pub fn max_whole_head_rows_within(vocab: usize, limit: u64) -> usize {
     let per_row = (vocab as u64)
         .saturating_mul(HEAD_LOGIT_BYTES_PER_VALUE)
         .max(1);
-    let by_size = usize::try_from(HEAD_CHUNK_MIN_BYTES / per_row).unwrap_or(usize::MAX);
-    by_size.max(HEAD_CHUNK_ROWS)
+    usize::try_from(limit / per_row)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+/// `limit`, lowered when the device cannot bind a logits buffer that large.
+pub(crate) fn head_bytes_bound(ctx: &WgpuContext, limit: u64) -> u64 {
+    head_bytes_within_binding(limit, ctx.device.limits().max_storage_buffer_binding_size)
+}
+
+/// The head memory bound `limit` as the trainer applies it on a device that
+/// binds at most `max_binding` bytes of one storage buffer. The logits and
+/// their gradient are a buffer each, so no more than twice that is used.
+pub fn head_bytes_within_binding(limit: u64, max_binding: u64) -> u64 {
+    limit.min(max_binding.saturating_mul(2))
+}
+
+/// The error for a model that cannot give the hidden states `lm_head` takes.
+pub(crate) fn no_head_input() -> TrainError {
+    TrainError("the model gave no hidden states for the chunked head".into())
 }
 
 /// The width of `hidden`, the number of classes of `head` and the number of
@@ -158,11 +219,12 @@ pub(crate) fn run_chunked_head(
             .iter()
             .any(|&t| t != MASKED_CE_SKIP)
         {
-            let (chunk_grad, chunk_loss) = run_chunk(
-                head,
-                &table,
-                hidden.requires_grad,
-                start..end,
+            // The logits are dropped at the end of the chunk.
+            let (input, logits) =
+                forward_rows(head, &table, hidden.requires_grad, start..end, engine);
+            let (chunk_grad, chunk_loss) = backward_rows(
+                &input,
+                &logits,
                 (&spec.targets[start..end], &spec.weights[start..end]),
                 engine,
             );
@@ -182,18 +244,16 @@ pub(crate) fn run_chunked_head(
     })
 }
 
-/// One chunk: the logits of rows `rows` of `table` (`[all rows, width]`),
-/// their loss and gradient for `(targets, weights)`, and backward through
-/// `head`. Returns the gradient of the chunk's hidden states (when
-/// `needs_grad`) and the loss of each row. The logits are dropped on return.
-fn run_chunk(
+/// The rows `rows` of `table` (`[all rows, width]`) through `head`: a leaf
+/// that holds a copy of them, which takes a gradient when `needs_grad`, and
+/// their logits. Backward through the logits stops at the leaf.
+pub(crate) fn forward_rows(
     head: &Linear,
     table: &UnifiedTensor,
     needs_grad: bool,
     rows: std::ops::Range<usize>,
-    (targets, weights): (&[u32], &[f32]),
     engine: &ComputeEngine,
-) -> (Option<UnifiedTensor>, UnifiedTensor) {
+) -> (Tensor, Tensor) {
     let ctx = &head.weight.ctx;
     let width = table.shape.last().copied().unwrap_or(1);
     let n = rows.len();
@@ -219,17 +279,30 @@ fn run_chunk(
         head.forward(engine, &input)
     };
     logits.data.set_memory_category(MemoryCategory::Loss);
-    let (logits_grad, row_loss) = ce_kernel(&logits, targets, weights, engine);
+    (input, logits)
+}
+
+/// The loss of `logits` for `(targets, weights)` and backward from them
+/// through the head to `input`, their leaf from [`forward_rows`]. Returns the
+/// gradient of the leaf (when it takes one) and the loss of each row.
+pub(crate) fn backward_rows(
+    input: &Tensor,
+    logits: &Tensor,
+    (targets, weights): (&[u32], &[f32]),
+    engine: &ComputeEngine,
+) -> (Option<UnifiedTensor>, UnifiedTensor) {
+    let ctx = &logits.ctx;
+    let (logits_grad, row_loss) = ce_kernel(logits, targets, weights, engine);
     logits_grad.set_memory_category(MemoryCategory::Loss);
     // The weights already carry the seed, so the loss node returns its
     // gradient as it is (the value of the seed is not read).
     let value = UnifiedTensor::new(ctx, &[0.0], &[1]);
-    let loss = ce_loss_tensor(&logits, logits_grad, value, Some(1.0));
+    let loss = ce_loss_tensor(logits, logits_grad, value, Some(1.0));
     // No `backward_release`: the next chunk, and backward from the hidden
     // states, may need the ops that made the head's weight.
     loss.backward(engine);
-    let chunk_grad = input.grad.borrow_mut().take();
-    (chunk_grad, row_loss)
+    let grad = input.grad.borrow_mut().take();
+    (grad, row_loss)
 }
 
 /// Mean cross-entropy of `head` applied to `hidden` (`[.., width]`, f32)
@@ -305,50 +378,114 @@ pub fn chunked_head_loss(
     chunk_rows: usize,
     engine: &ComputeEngine,
 ) -> Result<Option<(f32, usize)>, TrainError> {
-    let (width, vocab, rows) = head_dims(head, hidden, chunk_rows)?;
+    let (_, vocab, rows) = head_dims(head, hidden, chunk_rows)?;
     check_row_split(rows, vocab, 1)?;
     let ctx = &hidden.ctx;
     let Some(spec) = masked_ce_rows(rows, vocab, target_ids, loss_mask, 1, 1.0) else {
         return Ok(None);
     };
-    let table = hidden.data.reshaped(&[rows, width]);
-    let row_loss = UnifiedTensor::zeros_on_gpu(ctx, &[rows]);
-    let f32_bytes = std::mem::size_of::<f32>();
-    let mut start = 0;
-    while start < rows {
-        let end = (start + chunk_rows).min(rows);
-        if spec.targets[start..end]
-            .iter()
-            .any(|&t| t != MASKED_CE_SKIP)
-        {
-            let n = end - start;
-            let part = UnifiedTensor::empty(ctx, &[n, width]);
-            engine.copy_tensor_slice(
-                ctx,
-                &table,
-                start * width * f32_bytes,
-                &part,
-                0,
-                n * width * f32_bytes,
-            );
-            let chunk_loss = no_grad(|| {
-                let logits = head.forward(engine, &Tensor::frozen(ctx.clone(), part));
-                let (_grad, loss) = ce_kernel(
-                    &logits,
-                    &spec.targets[start..end],
-                    &spec.weights[start..end],
-                    engine,
-                );
-                loss
-            });
-            engine.copy_tensor(ctx, &chunk_loss, &row_loss, start * f32_bytes);
-        }
-        start = end;
-    }
+    let row_loss = chunked_row_losses(head, hidden, &spec.targets, chunk_rows, engine)?;
     let losses = pollster::block_on(row_loss.to_vec(ctx)).expect("GPU device lost during readback");
     let tokens: usize = spec.tokens.iter().sum();
     let sum: f64 = losses.iter().map(|&l| f64::from(l)).sum();
     Ok(Some(((sum / tokens as f64) as f32, tokens)))
+}
+
+/// The loss of each row of `hidden` (`[.., width]`, f32) under `head` against
+/// `targets` ([`MASKED_CE_SKIP`] leaves a row out, with loss 0), with no
+/// gradient and the logits formed `chunk_rows` rows at a time. A chunk whose
+/// rows are all left out is skipped.
+///
+/// # Errors
+/// If `chunk_rows` is 0, `hidden` is not f32 or does not match the head's
+/// width, or `targets` does not have one entry per row.
+pub(crate) fn chunked_row_losses(
+    head: &Linear,
+    hidden: &Tensor,
+    targets: &[u32],
+    chunk_rows: usize,
+    engine: &ComputeEngine,
+) -> Result<UnifiedTensor, TrainError> {
+    let (width, _, rows) = head_dims(head, hidden, chunk_rows)?;
+    if targets.len() != rows {
+        return Err(TrainError(format!(
+            "{} targets for {rows} rows of hidden states",
+            targets.len()
+        )));
+    }
+    let ctx = &hidden.ctx;
+    let table = hidden.data.reshaped(&[rows, width]);
+    let row_loss = UnifiedTensor::zeros_on_gpu(ctx, &[rows]);
+    let f32_bytes = std::mem::size_of::<f32>();
+    // Only the losses are read, and they do not depend on the weights.
+    let weights = vec![0.0; chunk_rows.min(rows)];
+    for (i, chunk) in targets.chunks(chunk_rows).enumerate() {
+        if chunk.iter().all(|&t| t == MASKED_CE_SKIP) {
+            continue;
+        }
+        let (start, n) = (i * chunk_rows, chunk.len());
+        let part = UnifiedTensor::empty(ctx, &[n, width]);
+        engine.copy_tensor_slice(
+            ctx,
+            &table,
+            start * width * f32_bytes,
+            &part,
+            0,
+            n * width * f32_bytes,
+        );
+        let chunk_loss = no_grad(|| {
+            let logits = head.forward(engine, &Tensor::frozen(ctx.clone(), part));
+            logits.data.set_memory_category(MemoryCategory::Loss);
+            let (grad, loss) = ce_kernel(&logits, chunk, &weights[..n], engine);
+            grad.set_memory_category(MemoryCategory::Loss);
+            loss
+        });
+        engine.copy_tensor(ctx, &chunk_loss, &row_loss, start * f32_bytes);
+    }
+    Ok(row_loss)
+}
+
+/// The loss of `model` on one sequence, with no gradient: the mean
+/// cross-entropy over the positions where `loss_mask` is not 0, as
+/// [`masked_cross_entropy_from_logits`](crate::masked_cross_entropy_from_logits)
+/// gives it for the whole logits, and their number. Only those positions reach
+/// `lm_head`, which runs over chunks of rows whose logits and gradient stay
+/// within `head_memory_limit` bytes (see [`head_chunk_rows_within`]), so
+/// neither the whole logits nor a host copy of them exist. `Ok(None)` when no
+/// position is supervised.
+///
+/// # Errors
+/// If the model cannot give its hidden states for the head.
+pub fn supervised_head_loss(
+    model: &Lfm2Model,
+    engine: &ComputeEngine,
+    input_ids: &[u32],
+    target_ids: &[u32],
+    loss_mask: &[u8],
+    head_memory_limit: u64,
+) -> Result<Option<(f32, usize)>, TrainError> {
+    let vocab = model.lm_head.out_features();
+    let len = input_ids.len().min(target_ids.len()).min(loss_mask.len());
+    let Some(scored) = HeadRows::scored(&target_ids[..len], &loss_mask[..len], 1, vocab) else {
+        return Ok(None);
+    };
+    let rows = scored.positions.len();
+    if rows == 0 {
+        return Ok(None);
+    }
+    let hidden =
+        no_grad(|| model.forward_head_input(engine, input_ids, None, Some(&scored.positions)))
+            .ok_or_else(no_head_input)?;
+    let limit = head_bytes_bound(&hidden.ctx, head_memory_limit);
+    let chunk_rows = head_chunk_rows_within(rows, vocab, limit).unwrap_or(rows);
+    chunked_head_loss(
+        &model.lm_head,
+        &hidden,
+        &scored.targets,
+        &vec![1; rows],
+        chunk_rows,
+        engine,
+    )
 }
 
 #[cfg(test)]
@@ -392,6 +529,17 @@ mod tests {
         }
         let ce = run_chunked_head(&head, &hidden, spec(4, 4), 2, &engine).expect("a fitting spec");
         assert_eq!(ce.tokens, [4]);
+    }
+
+    /// A bound above what the device can bind is lowered to two buffers of
+    /// the largest binding, the logits and their gradient.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_head_bound_fits_the_device_binding() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let bindable = ctx.device.limits().max_storage_buffer_binding_size;
+        assert_eq!(head_bytes_bound(&ctx, u64::MAX), bindable.saturating_mul(2));
+        assert_eq!(head_bytes_bound(&ctx, 1 << 20), 1 << 20);
     }
 
     /// The ops that made the head's weight run backward for every chunk, and

@@ -15,10 +15,11 @@
 
 use ferrotensor_backend::{
     AdamParams, AttentionOptions, ComputeEngine, DType, Epilogue, FlatLayout, LayerNormError,
-    LoraGrad, RopeFreqs, UnifiedTensor, WgpuContext,
+    LoraGrad, PendingReadbacks, ReadbackError, RopeFreqs, StagingPool, UnifiedTensor, WgpuContext,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 mod graph;
@@ -29,7 +30,7 @@ pub use fused::{
     AttentionGeometry, FusedAttentionNode, FusedGateUpNode, FusedLora, FusedProjections,
 };
 mod muon;
-pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_MOMENTUM};
+pub use muon::{is_muon_param, muon_scale, Muon, MuonCheckpoint, MUON_LR, MUON_MOMENTUM};
 mod sram_loop;
 pub use sram_loop::SramLoopOp;
 
@@ -1422,8 +1423,9 @@ impl AutogradNode for Conv1dNode {
         let ctx = &self.input.ctx;
         // Zeroed: the kernel leaves input elements past `dim * seq_len` alone.
         let grad_input = UnifiedTensor::zeros(ctx, &self.input.data.shape);
-        let grad_weight = UnifiedTensor::empty(ctx, &self.weight.data.shape);
-        let grad_bias = UnifiedTensor::empty(ctx, &self.bias.data.shape);
+        // Zeroed too: the kernel writes only the rows that the input holds.
+        let grad_weight = UnifiedTensor::zeros(ctx, &self.weight.data.shape);
+        let grad_bias = UnifiedTensor::zeros(ctx, &self.bias.data.shape);
         engine.conv1d_backward(
             ctx,
             &self.input.data,
@@ -2488,6 +2490,15 @@ pub trait Optimizer: Send + Sync {
     fn step_flat(&mut self, _params: &[Tensor], _grads: &FlatGrads) -> Result<(), String> {
         Err("this optimizer has no flat step".to_string())
     }
+    /// Whether every gradient this optimizer reads goes into one of its AdamW
+    /// updates, so that a caller may run the step inside
+    /// [`with_fused_adamw`](ferrotensor_backend::with_fused_adamw) and leave
+    /// unscaling and clipping to that kernel. The default says no: the caller
+    /// unscales and clips the gradients before the step. A wrapper that reads
+    /// or changes `param.grad` must keep the default.
+    fn supports_fused_step(&self) -> bool {
+        false
+    }
     /// Set the learning rate used by the next [`step`](Optimizer::step)
     /// (for schedules). The default ignores it.
     fn set_lr(&mut self, _lr: f32) {}
@@ -2498,6 +2509,23 @@ pub trait Optimizer: Send + Sync {
         _named_params: &HashMap<String, Tensor>,
     ) -> Option<OptimizerCheckpoint> {
         None
+    }
+    /// [`save_state`](Optimizer::save_state) without the wait for the GPU: it
+    /// asks for the copies and returns, and
+    /// [`finish`](PendingOptimizerState::finish) waits for them later, on this
+    /// thread or another. The state is the one at this call, whatever trains
+    /// the parameters afterwards. With a `pool`, the staging buffers of the
+    /// copies come from it and go back to it (see [`StagingPool`]).
+    ///
+    /// The default calls `save_state`, which waits here and uses no `pool`.
+    fn start_save_state(
+        &self,
+        ctx: &Arc<WgpuContext>,
+        named_params: &HashMap<String, Tensor>,
+        _pool: Option<&StagingPool>,
+    ) -> Option<PendingOptimizerState> {
+        self.save_state(ctx, named_params)
+            .map(PendingOptimizerState::ready)
     }
     /// Restore state saved by [`save_state`](Optimizer::save_state) into the
     /// parameters of `named_params`.
@@ -2513,6 +2541,49 @@ pub trait Optimizer: Send + Sync {
         _state: &OptimizerCheckpoint,
     ) -> Result<OptimizerLoad, String> {
         Err("this optimizer cannot restore saved state".to_string())
+    }
+}
+
+/// An optimizer state that [`Optimizer::start_save_state`] has asked the GPU
+/// for.
+#[must_use]
+pub struct PendingOptimizerState {
+    copies: Option<PendingReadbacks>,
+    state: Box<dyn FnOnce(Vec<Vec<f32>>) -> OptimizerCheckpoint + Send>,
+}
+
+impl PendingOptimizerState {
+    /// The state that `state` makes of the values of `copies`, one list for
+    /// each of its parts.
+    pub fn new(
+        copies: PendingReadbacks,
+        state: impl FnOnce(Vec<Vec<f32>>) -> OptimizerCheckpoint + Send + 'static,
+    ) -> Self {
+        Self {
+            copies: Some(copies),
+            state: Box::new(state),
+        }
+    }
+
+    /// A state that is in host memory already.
+    pub fn ready(state: OptimizerCheckpoint) -> Self {
+        Self {
+            copies: None,
+            state: Box::new(move |_| state),
+        }
+    }
+
+    /// Waits for the copies, as [`PendingReadbacks::finish`] does, and returns
+    /// the state.
+    ///
+    /// # Errors
+    /// A failed readback.
+    pub fn finish(self, ctx: &WgpuContext) -> Result<OptimizerCheckpoint, ReadbackError> {
+        let values = match self.copies {
+            Some(copies) => copies.finish(ctx)?,
+            None => Vec::new(),
+        };
+        Ok((self.state)(values))
     }
 }
 
@@ -2927,6 +2998,69 @@ impl AdamW {
         self.clear_grads(params);
     }
 
+    /// Adds to `parts` the parts of the moment buffers that the saved state
+    /// of `named_params` holds, and returns what makes the state of their
+    /// values.
+    fn state_parts<'a>(
+        &'a self,
+        named_params: &HashMap<String, Tensor>,
+        parts: &mut Vec<(&'a UnifiedTensor, Range<usize>)>,
+    ) -> impl FnOnce(Vec<Vec<f32>>) -> AdamWCheckpoint + Send + 'static {
+        let names_by_ptr: HashMap<usize, String> = named_params
+            .iter()
+            .map(|(name, tensor)| (Arc::as_ptr(&tensor.data) as usize, name.clone()))
+            .collect();
+        let words = |t: &UnifiedTensor| 0..(t.size_in_bytes() / 4) as usize;
+        // What each part is: a second or a first moment, whose, of what shape.
+        let mut entries: Vec<(bool, String, Vec<usize>)> = Vec::new();
+        for (second, moments) in [(false, &self.m_states), (true, &self.v_states)] {
+            for (ptr, moment) in moments {
+                if let Some(name) = names_by_ptr.get(ptr) {
+                    parts.push((moment, words(moment)));
+                    entries.push((second, name.clone(), moment.shape.clone()));
+                }
+            }
+        }
+        // The flat buffers come last, so their moments win over older ones of
+        // the same parameter.
+        if let Some(flat) = &self.flat {
+            let sizes = flat.layout.sizes();
+            for (i, ptr) in flat.ptrs.iter().enumerate() {
+                let (Some(name), Some(shape), Some(&size)) =
+                    (names_by_ptr.get(ptr), flat.shapes.get(i), sizes.get(i))
+                else {
+                    continue;
+                };
+                let start = flat.layout.offset(i);
+                for (second, buffer) in [(false, &flat.m), (true, &flat.v)] {
+                    parts.push((buffer, start..start + size));
+                    entries.push((second, name.clone(), shape.clone()));
+                }
+            }
+        }
+        let mut state = AdamWCheckpoint {
+            lr: self.lr,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            weight_decay: self.weight_decay,
+            t: self.t,
+            m_states: HashMap::new(),
+            v_states: HashMap::new(),
+        };
+        move |values: Vec<Vec<f32>>| {
+            for ((second, name, shape), data) in entries.into_iter().zip(values) {
+                let moments = if second {
+                    &mut state.v_states
+                } else {
+                    &mut state.m_states
+                };
+                moments.insert(name, OptimizerTensorState { shape, data });
+            }
+            state
+        }
+    }
+
     fn clear_grads(&mut self, params: &[Tensor]) {
         for param in params {
             *param.grad.borrow_mut() = None;
@@ -2944,6 +3078,9 @@ impl Optimizer for AdamW {
     fn supports_flat_step(&self) -> bool {
         // One dispatch over all parameters uses one learning rate.
         self.lr_scales.is_empty()
+    }
+    fn supports_fused_step(&self) -> bool {
+        true
     }
     fn step_flat(&mut self, params: &[Tensor], grads: &FlatGrads) -> Result<(), String> {
         self.apply_flat_step(params, grads)
@@ -2964,89 +3101,24 @@ impl Optimizer for AdamW {
         ctx: &Arc<WgpuContext>,
         named_params: &HashMap<String, Tensor>,
     ) -> Option<OptimizerCheckpoint> {
-        let names_by_ptr: HashMap<usize, String> = named_params
-            .iter()
-            .map(|(name, tensor)| (Arc::as_ptr(&tensor.data) as usize, name.clone()))
-            .collect();
-
-        // Batch every named moment buffer (and the flat buffers, if any) into
-        // one GPU-to-CPU sync.
-        let mut m_meta: Vec<(&str, Vec<usize>)> = Vec::new();
-        let mut v_meta: Vec<(&str, Vec<usize>)> = Vec::new();
-        let mut to_read: Vec<&UnifiedTensor> = Vec::new();
-        for (ptr, s) in &self.m_states {
-            if let Some(name) = names_by_ptr.get(ptr) {
-                m_meta.push((name.as_str(), s.shape.clone()));
-                to_read.push(s);
-            }
-        }
-        for (ptr, s) in &self.v_states {
-            if let Some(name) = names_by_ptr.get(ptr) {
-                v_meta.push((name.as_str(), s.shape.clone()));
-                to_read.push(s);
-            }
-        }
-        if let Some(flat) = &self.flat {
-            to_read.push(&flat.m);
-            to_read.push(&flat.v);
-        }
-        let mut read = pollster::block_on(UnifiedTensor::read_many(ctx, &to_read))
-            .expect("GPU device lost during readback")
-            .into_iter();
-
-        let mut m_states = HashMap::new();
-        let mut v_states = HashMap::new();
-        for (name, shape) in m_meta {
-            if let Some(data) = read.next() {
-                m_states.insert(name.to_owned(), OptimizerTensorState { shape, data });
-            }
-        }
-        for (name, shape) in v_meta {
-            if let Some(data) = read.next() {
-                v_states.insert(name.to_owned(), OptimizerTensorState { shape, data });
-            }
-        }
-        if let Some(flat) = &self.flat {
-            if let (Some(m_all), Some(v_all)) = (read.next(), read.next()) {
-                for (i, ptr) in flat.ptrs.iter().enumerate() {
-                    let Some(name) = names_by_ptr.get(ptr) else {
-                        continue;
-                    };
-                    let start = flat.layout.offset(i);
-                    let end = start + flat.layout.sizes().get(i).copied().unwrap_or(0);
-                    if let (Some(shape), Some(m), Some(v)) = (
-                        flat.shapes.get(i),
-                        m_all.get(start..end),
-                        v_all.get(start..end),
-                    ) {
-                        m_states.insert(
-                            name.clone(),
-                            OptimizerTensorState {
-                                shape: shape.clone(),
-                                data: m.to_vec(),
-                            },
-                        );
-                        v_states.insert(
-                            name.clone(),
-                            OptimizerTensorState {
-                                shape: shape.clone(),
-                                data: v.to_vec(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        Some(OptimizerCheckpoint::AdamW(AdamWCheckpoint {
-            lr: self.lr,
-            beta1: self.beta1,
-            beta2: self.beta2,
-            eps: self.eps,
-            weight_decay: self.weight_decay,
-            t: self.t,
-            m_states,
-            v_states,
+        let pending = self.start_save_state(ctx, named_params, None)?;
+        Some(
+            pending
+                .finish(ctx)
+                .expect("GPU device lost during readback"),
+        )
+    }
+    fn start_save_state(
+        &self,
+        ctx: &Arc<WgpuContext>,
+        named_params: &HashMap<String, Tensor>,
+        pool: Option<&StagingPool>,
+    ) -> Option<PendingOptimizerState> {
+        let mut parts = Vec::new();
+        let state = self.state_parts(named_params, &mut parts);
+        let copies = UnifiedTensor::start_readback_parts(ctx, &parts, pool);
+        Some(PendingOptimizerState::new(copies, |values| {
+            OptimizerCheckpoint::AdamW(state(values))
         }))
     }
     /// Restore state saved by [`save_state`](Optimizer::save_state).

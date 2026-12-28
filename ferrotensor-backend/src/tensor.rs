@@ -10,8 +10,9 @@ use crate::q8::Q8Error;
 use crate::slot_memory::Lent;
 use crate::{SlotMemory, WgpuContext};
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use wgpu::Buffer;
 
@@ -904,6 +905,84 @@ impl UnifiedTensor {
         }
     }
 
+    /// [`start_readback`](Self::start_readback) of parts of several tensors
+    /// at once: a pair `(tensor, words)` stands for the 32-bit words `words`
+    /// of the tensor's buffer. All the copies are submitted together, into as
+    /// few staging buffers as their sizes allow, and count as one readback.
+    /// A range that ends past the buffer is cut at its end.
+    ///
+    /// With a `pool`, staging buffers left there by an earlier read-back are
+    /// used again, and [`PendingReadbacks::finish`] puts its own there.
+    pub fn start_readback_parts(
+        context: &WgpuContext,
+        parts: &[(&UnifiedTensor, Range<usize>)],
+        pool: Option<&StagingPool>,
+    ) -> PendingReadbacks {
+        let limit = context.device.limits().max_buffer_size.min(STAGING_LIMIT);
+        let sources: Vec<Range<u64>> = parts
+            .iter()
+            .map(|(tensor, words)| {
+                let end = (words.end as u64 * 4).min(tensor.size_in_bytes());
+                (words.start as u64 * 4).min(end)..end
+            })
+            .collect();
+        let (sizes, places) = staging_layout(&sources, limit);
+        let total: u64 = sizes.iter().sum();
+        if total > 0 {
+            context.counters.readbacks.fetch_add(1, Ordering::Relaxed);
+            context
+                .counters
+                .readback_bytes
+                .fetch_add(total, Ordering::Relaxed);
+        }
+        let buffers: Vec<(Buffer, Allocation)> = sizes
+            .iter()
+            .map(|&size| {
+                if let Some(idle) = pool.and_then(|pool| pool.take(size)) {
+                    return idle;
+                }
+                let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Staging"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let counted = context.memory().allocate_raw(MemoryCategory::Staging, size);
+                (buffer, counted)
+            })
+            .collect();
+        context.record(|encoder| {
+            for (((tensor, _), source), place) in parts.iter().zip(&sources).zip(&places) {
+                if let Some((buffer, to)) = place {
+                    let (staging, _) = &buffers[*buffer];
+                    encoder.copy_buffer_to_buffer(
+                        &tensor.data.buffer,
+                        source.start,
+                        staging,
+                        to.start,
+                        to.end - to.start,
+                    );
+                }
+            }
+        });
+        context.flush();
+        PendingReadbacks {
+            staging: buffers
+                .into_iter()
+                .map(|(buffer, counted)| {
+                    let state = request_map(context, &buffer.slice(..));
+                    Staged {
+                        buffer,
+                        state,
+                        counted,
+                    }
+                })
+                .collect(),
+            parts: places,
+            pool: pool.cloned(),
+        }
+    }
+
     /// Copies the tensor back to the CPU as f32 values: a [`DType::FP16`]
     /// buffer is widened, where [`to_vec`](Self::to_vec) would return its
     /// packed words as if they were f32. A [`DType::Q4`] or [`DType::Q8`] buffer is
@@ -1350,10 +1429,159 @@ impl PendingReadback {
     }
 }
 
+/// The most bytes [`UnifiedTensor::start_readback_parts`] puts into one
+/// staging buffer, unless one part is larger.
+const STAGING_LIMIT: u64 = 1 << 30;
+
+/// The staging buffer and the bytes there that a part takes; `None` for an
+/// empty part.
+type Place = Option<(usize, Range<u64>)>;
+
+/// Puts the byte ranges `sources` into staging buffers, in order, each buffer
+/// taking parts while they fit in `limit` bytes. Returns the size of each
+/// buffer and the place of each part.
+fn staging_layout(sources: &[Range<u64>], limit: u64) -> (Vec<u64>, Vec<Place>) {
+    let mut sizes: Vec<u64> = Vec::new();
+    let places = sources
+        .iter()
+        .map(|source| {
+            let bytes = source.end.saturating_sub(source.start);
+            if bytes == 0 {
+                return None;
+            }
+            if sizes.last().is_none_or(|&used| used + bytes > limit) {
+                sizes.push(0);
+            }
+            let buffer = sizes.len() - 1;
+            let at = sizes[buffer];
+            sizes[buffer] += bytes;
+            Some((buffer, at..at + bytes))
+        })
+        .collect();
+    (sizes, places)
+}
+
+/// Staging buffers of finished read-backs, kept for the next one. Making them
+/// anew can cost as much as the copy into them, which a read-back that repeats,
+/// such as a periodic checkpoint, then saves. A buffer stays, and its host
+/// memory with it, until a read-back of its size takes it, one asks for a size
+/// that is not here, or the last clone of the pool is dropped.
+#[derive(Clone, Default)]
+pub struct StagingPool {
+    idle: Arc<Mutex<Vec<(Buffer, Allocation)>>>,
+}
+
+impl StagingPool {
+    /// The bytes of the buffers that wait here for a read-back.
+    pub fn idle_bytes(&self) -> u64 {
+        self.idle().iter().map(|(buffer, _)| buffer.size()).sum()
+    }
+
+    /// A buffer of `size` bytes that waits here. When none does, every waiting
+    /// buffer is let go: what is read back has been laid out anew, and buffers
+    /// kept for earlier layouts would add up for as long as the run goes on.
+    fn take(&self, size: u64) -> Option<(Buffer, Allocation)> {
+        let mut idle = self.idle();
+        match idle.iter().position(|(buffer, _)| buffer.size() == size) {
+            Some(at) => Some(idle.swap_remove(at)),
+            None => {
+                idle.clear();
+                None
+            }
+        }
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Vec<(Buffer, Allocation)>> {
+        // The list is whole after a panic elsewhere: entries are only added
+        // and removed.
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Copies of parts of tensors to host memory that the GPU has been asked to
+/// make, as [`UnifiedTensor::start_readback_parts`] returns them.
+#[must_use]
+pub struct PendingReadbacks {
+    staging: Vec<Staged>,
+    parts: Vec<Place>,
+    pool: Option<StagingPool>,
+}
+
+/// One staging buffer of [`PendingReadbacks`].
+struct Staged {
+    buffer: Buffer,
+    state: Arc<AtomicU8>,
+    counted: Allocation,
+}
+
+impl PendingReadbacks {
+    /// Waits for the copies and returns the values of each part as they were
+    /// when the copy ran.
+    ///
+    /// It can run on another thread while this context goes on recording: it
+    /// polls the device about once a millisecond. As that thread is not the
+    /// one that trains, the wait is counted neither as GPU wait nor as
+    /// readback time.
+    ///
+    /// # Errors
+    /// As [`UnifiedTensor::to_vec`].
+    pub fn finish(self, context: &WgpuContext) -> Result<Vec<Vec<f32>>, ReadbackError> {
+        let mapped = |staged: &Staged| staged.state.load(Ordering::Acquire);
+        if !self.staging.is_empty() {
+            context.poll_beside(|| self.staging.iter().all(|s| mapped(s) != 0))?;
+        }
+        if self.staging.iter().any(|s| mapped(s) == MAP_FAILED) {
+            return Err(ReadbackError::Map(wgpu::BufferAsyncError));
+        }
+        let views = self
+            .staging
+            .iter()
+            .map(|s| s.buffer.slice(..).get_mapped_range())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ReadbackError::Range)?;
+        let values = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                Some((buffer, bytes)) => {
+                    let view: &[u8] = &views[*buffer];
+                    bytemuck::cast_slice(&view[bytes.start as usize..bytes.end as usize]).to_vec()
+                }
+                None => Vec::new(),
+            })
+            .collect();
+        drop(views);
+        for staged in &self.staging {
+            staged.buffer.unmap();
+        }
+        if let Some(pool) = &self.pool {
+            let handed_back = self.staging.into_iter().map(|s| (s.buffer, s.counted));
+            pool.idle().extend(handed_back);
+        }
+        Ok(values)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{upload_len, widen_f16_words, write_transposed, DType};
+    use super::{staging_layout, upload_len, widen_f16_words, write_transposed, DType};
+
+    #[test]
+    fn readback_parts_share_a_staging_buffer_up_to_the_limit() {
+        let (sizes, places) = staging_layout(&[0..8, 4..4, 8..16, 4..8, 0..40], 16);
+        assert_eq!(sizes, [16, 4, 40]);
+        assert_eq!(
+            places,
+            [
+                Some((0, 0..8)),
+                None,
+                Some((0, 8..16)),
+                Some((1, 0..4)),
+                Some((2, 0..40))
+            ]
+        );
+    }
 
     /// The bytes the model builder uploaded for a transposed linear weight
     /// before `from_f32_transposed`: a transposed f32 copy, then either its

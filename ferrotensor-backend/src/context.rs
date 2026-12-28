@@ -1042,6 +1042,18 @@ impl WgpuContext {
         result
     }
 
+    /// [`poll_until_done`](Self::poll_until_done) for a thread that waits
+    /// while another one records: it looks about once a millisecond, so as
+    /// not to contend with that one, and its wait is not counted as the
+    /// host's GPU wait.
+    pub(crate) fn poll_beside(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
+        let poll = || {
+            std::thread::sleep(Duration::from_millis(1));
+            self.poll()
+        };
+        wait_until(self.gpu_timeout, &self.gpu_stalled, poll, done)
+    }
+
     /// Submits the recorded work and returns the number of the last
     /// submission, to pass to [`wait_for_submission`](Self::wait_for_submission).
     pub fn submission_mark(&self) -> u64 {
