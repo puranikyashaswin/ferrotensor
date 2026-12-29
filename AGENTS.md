@@ -435,9 +435,11 @@ above 65504 is stored as 65504 with its sign. Logits differ slightly from the
 f32 cache, and a greedy token at a near tie can differ from earlier runs.
 `--f32-kv-cache` (a flag of `generate`, `chat` and `train`) keeps the f32 cache.
 A layer whose shape the split decode kernel cannot read (a head size that is
-not a multiple of 4 or is above 128, or more than 8 query heads per KV head),
-or a device without the f16 loads in shaders (wgpu's `SHADER_F16_IN_F32`
-downlevel flag), keeps f32 whatever the flag says.
+not a multiple of 4 or is above 128, or a query head count not divisible by the
+KV head count), or a device without the f16 loads in shaders (wgpu's
+`SHADER_F16_IN_F32` downlevel flag), keeps f32 whatever the flag says. Groups
+with more than 8 query heads per KV head are split into equal parts of at most
+8 query heads.
 
 ## Speculative decoding
 
@@ -475,7 +477,7 @@ different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
 Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
-`--q4-group 16|32|64|128` exist to study where that loss comes from, and
+`--q4-group 16|32|64|128|256` exist to study where that loss comes from, and
 `ferrotensor q4-report --model DIR --json` measures the 4-bit error of every
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
