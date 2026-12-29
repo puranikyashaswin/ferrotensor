@@ -60,7 +60,8 @@ struct QiParams {
     eps: f32,
     // 1 / sqrt(head_dim)
     scale: f32,
-    _pad0: u32,
+    // Groups per page when qi_kc is laid out by page (0 when contiguous).
+    page_groups: u32,
     _pad1: u32,
     _pad2: u32,
     _pad3: u32,
@@ -86,6 +87,15 @@ struct QiParams {
 @group(0) @binding(8) var<storage, read_write> qi_scores: array<f32>;
 // The positions the query keeps.
 @group(0) @binding(9) var<storage, read_write> qi_sel: array<u32>;
+// Physical page id for each logical page of the sequence when page_groups > 0.
+@group(0) @binding(10) var<storage, read> qi_pages: array<u32>;
+
+fn qi_group_row(g: u32) -> u32 {
+    if (qi_params.page_groups == 0u) {
+        return g;
+    }
+    return qi_pages[g / qi_params.page_groups] * qi_params.page_groups + (g % qi_params.page_groups);
+}
 
 var<workgroup> qi_row: array<f32, 256>;
 var<workgroup> qi_wrow: array<f32, 256>;
@@ -237,12 +247,13 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
 
     if (p.heads <= 32u) {
         for (var g = lo; g < hi; g++) {
+            let row = qi_group_row(g);
             var dots: array<f32, 32>;
             for (var h = 0u; h < p.heads; h++) {
                 dots[h] = 0.0;
             }
             for (var c = 0u; c < d4; c++) {
-                let kc = qi_kc[g * d4 + c];
+                let kc = qi_kc[row * d4 + c];
                 for (var h = 0u; h < p.heads; h++) {
                     dots[h] += dot(qi_qs[h * d4 + c], kc);
                 }
@@ -257,11 +268,12 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
         }
     } else {
         for (var g = lo; g < hi; g++) {
+            let row = qi_group_row(g);
             var total = 0.0;
             for (var h = 0u; h < p.heads; h++) {
                 var dots = 0.0;
                 for (var c = 0u; c < d4; c++) {
-                    dots += dot(qi_qs[h * d4 + c], qi_kc[g * d4 + c]);
+                    dots += dot(qi_qs[h * d4 + c], qi_kc[row * d4 + c]);
                 }
                 total += max(dots, 0.0);
             }

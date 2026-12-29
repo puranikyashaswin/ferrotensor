@@ -378,7 +378,7 @@ fn gpu_memory(
 }
 
 /// The memory of the selected adapter.
-fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
+pub(crate) fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
         .find(|a| a.selected);
@@ -401,13 +401,18 @@ fn read_probe(gpu: GpuMemory) -> Option<admission::MemoryProbe> {
     })
 }
 
-/// Prompt tokens per chunk without `--prefill-chunk`.
+/// Prompt tokens per chunk without `--prefill-chunk` when routed experts
+/// stream through a partial slot pool.
 // On an Apple M2 Air (8 GB) a chunk of 16 ran a 274-token prompt of
 // Qwen4-35B-A3B in 31.1 s against 54.8 s token by token, and a 1,008-token
 // prompt in 181.8 s against 214.4 s. A chunk of 32 read fewer bytes than that
 // and still took longer before the few-row 4-bit kernel (68.8 s against
 // 50.3 s).
 const DEFAULT_PREFILL_CHUNK: usize = 16;
+
+/// Prompt tokens per chunk without `--prefill-chunk` when every routed expert
+/// already sits resident in GPU memory (matching `serve`'s prompt chunk).
+const RESIDENT_PREFILL_CHUNK: usize = 1024;
 
 /// Tokens between two looks at the swap and the memory pressure.
 pub(crate) const GOVERN_EVERY: usize = 8;
@@ -455,7 +460,7 @@ pub(crate) struct Sizing {
 /// Bytes `--hyper-q4` takes off the dense core of `pack`: the low-rank
 /// matrices of the hyper-connections go from 16 bits a value to 4.5 (a
 /// 4-bit code, and an f16 scale and minimum per 64 values).
-fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
+pub(crate) fn hyper_q4_saving(pack: &Q4Pack) -> u64 {
     pack.tensor_names()
         .filter(|name| {
             name.ends_with("input_mix_weight_down.weight")
@@ -545,6 +550,61 @@ pub(crate) fn choose_slots(
     )
 }
 
+/// Returns `(dense_bytes, entry_bytes, embed_bytes)` for a Q4Pack checkpoint.
+pub(crate) fn pack_weight_sizes(
+    path: &Path,
+    config: &Qwen4Config,
+    hyper_q4: bool,
+    sidecar: Option<&Path>,
+) -> Result<(u64, u64, u64)> {
+    let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
+    let entry = match pack.geometry().encoding {
+        Encoding::Q4 { .. } => pack.geometry().entry_bytes as u64,
+        _ => (3 * config.moe_inter * config.hidden * 2) as u64,
+    };
+    let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
+    let added = match sidecar {
+        Some(file) => {
+            sidecar_extra_bytes(&Q8Sidecar::open(file).map_err(|e| unmet(e.to_string()))?)
+        }
+        None => 0,
+    };
+    let embed = pack
+        .tensor("model.embed_tokens.weight")
+        .map_or(0, |t| t.bytes);
+    Ok((
+        pack.resident_bytes()
+            .saturating_add(added)
+            .saturating_sub(saved),
+        entry,
+        embed,
+    ))
+}
+
+/// Opens a Qwen4 weight source (directory or pack), wrapping an optional Q8 sidecar.
+pub(crate) fn open_source(
+    input: &Qwen4Input,
+    sidecar: Option<&Path>,
+) -> Result<Arc<dyn Qwen4Source>> {
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    match sidecar {
+        Some(path) => {
+            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+            eprintln!(
+                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+                path.display(),
+                with.tensors(),
+                with.bytes() >> 20
+            );
+            Ok(Arc::new(with))
+        }
+        None => Ok(source),
+    }
+}
+
 /// [`choose_slots`] for a machine that was read already: its state, and
 /// what its GPU may hold. `None` when the machine could not be read.
 fn size_pool(
@@ -582,22 +642,8 @@ fn size_pool(
     // directory's experts are f16 in the slots.
     let (dense_bytes, entry_bytes) = match input {
         Qwen4Input::Pack(path) => {
-            let pack = Q4Pack::open(path).map_err(|e| unmet(e.to_string()))?;
-            let entry = match pack.geometry().encoding {
-                Encoding::Q4 { .. } => pack.geometry().entry_bytes,
-                _ => 3 * config.moe_inter * config.hidden * 2,
-            };
-            let saved = if hyper_q4 { hyper_q4_saving(&pack) } else { 0 };
-            let added = match sidecar {
-                Some(path) => {
-                    sidecar_extra_bytes(&Q8Sidecar::open(path).map_err(|e| unmet(e.to_string()))?)
-                }
-                None => 0,
-            };
-            (
-                (pack.resident_bytes() + added).saturating_sub(saved),
-                entry as u64,
-            )
+            let (dense, entry, _) = pack_weight_sizes(path, config, hyper_q4, sidecar)?;
+            (dense, entry)
         }
         Qwen4Input::Dir(_) => (0, (3 * config.moe_inter * config.hidden * 2) as u64),
     };
@@ -749,6 +795,16 @@ impl Watcher {
         self.after_tokens(ctx, model, 1, mid_text)
     }
 
+    /// Tokens since the last look, for rollback snapshots.
+    pub(crate) fn tokens_since_look(&self) -> usize {
+        self.tokens
+    }
+
+    /// Restores the token count since the last look after a chunked rollback.
+    pub(crate) fn restore_tokens_since_look(&mut self, saved: usize) {
+        self.tokens = saved;
+    }
+
     /// As [`after_token`](Self::after_token) for the `count` tokens of a
     /// prompt chunk that has ended.
     pub(crate) fn after_tokens(
@@ -783,6 +839,26 @@ fn chunked_prompt(
     tokens: &[u32],
     (chunk, draft_head): (usize, bool),
 ) -> Result<Vec<f32>> {
+    if !draft_head {
+        let saved_tokens = watcher.tokens_since_look();
+        let logits = model.prefill_chunked_with(ctx, engine, tokens, chunk, |m, ev| match ev {
+            ferrotensor_graph::qwen4::ChunkEvent::Ran(n) => {
+                watcher
+                    .after_tokens(ctx, m, n, false)
+                    .map_err(|e| ferrotensor_graph::qwen4::Qwen4Error(e.to_string()))?;
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
+            ferrotensor_graph::qwen4::ChunkEvent::Rollback => {
+                watcher.restore_tokens_since_look(saved_tokens);
+                Ok(ferrotensor_graph::qwen4::ChunkStep::Continue)
+            }
+        })?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
+        }
+        return Ok(logits);
+    }
     let mut logits = Vec::new();
     let mut rest = tokens;
     while !rest.is_empty() {
@@ -792,12 +868,14 @@ fn chunked_prompt(
         } else {
             model.advance_chunked(ctx, engine, part, chunk)?;
         }
-        if draft_head {
-            // The token after each of the part; the last of the prompt has
-            // none yet.
-            let known = rest.len().min(part.len() + 1);
-            model.mtp_fill(ctx, engine, &rest[1..known])?;
+        let grown = model.take_coop_overflows();
+        if grown > 0 {
+            crate::coop_overflowed(engine, grown);
         }
+        // The token after each of the part; the last of the prompt has
+        // none yet.
+        let known = rest.len().min(part.len() + 1);
+        model.mtp_fill(ctx, engine, &rest[1..known])?;
         watcher.after_tokens(ctx, model, part.len(), false)?;
         rest = after;
     }
@@ -1153,8 +1231,9 @@ pub(crate) struct Qwen4RunArgs {
     /// tokens of the chunk that pick them, so a prompt moves fewer bytes; the
     /// sums are taken in another order, so the logits move in their last
     /// bits, and a router choice that was a near-tie can go the other way.
-    /// The default is 16; 1 runs the prompt token by token, as do
-    /// `--speculate mtp`, `--trace` and `--dump-layers`.
+    /// The default is 1024 when all routed experts fit in GPU memory and 16
+    /// otherwise; 1 runs the prompt token by token, as do `--speculate mtp`,
+    /// `--trace` and `--dump-layers`.
     #[arg(long, value_name = "N")]
     pub(crate) prefill_chunk: Option<usize>,
 }
@@ -1166,6 +1245,22 @@ impl Qwen4RunArgs {
 
     pub(crate) fn prefill_chunk(&self) -> usize {
         self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
+    }
+
+    /// Prompt chunk size for a loaded model: explicit `--prefill-chunk` (or
+    /// `--fast`), else [`RESIDENT_PREFILL_CHUNK`] when all routed experts fit
+    /// in GPU slots, else [`DEFAULT_PREFILL_CHUNK`].
+    pub(crate) fn effective_prefill_chunk(
+        &self,
+        expert_slots: usize,
+        total_experts: usize,
+    ) -> usize {
+        self.prefill_chunk
+            .unwrap_or(if total_experts > 0 && expert_slots >= total_experts {
+                RESIDENT_PREFILL_CHUNK
+            } else {
+                DEFAULT_PREFILL_CHUNK
+            })
     }
 }
 
@@ -1198,7 +1293,7 @@ pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<P
 /// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
 /// weight in place of 4.5. A shared expert is held as f16, because the
 /// expert kernel reads 4-bit and f16 slots only.
-fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
+pub(crate) fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
     sidecar
         .tensor_names()
         .filter_map(|name| {
@@ -1212,6 +1307,17 @@ fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
             Some(held.saturating_sub(weights * 9 / 16))
         })
         .sum()
+}
+
+/// These models open the GPU that `ferrotensor info` marks and no other.
+///
+/// # Errors
+/// When `--gpu` names one.
+pub(crate) fn refuse_gpu_number(args: &crate::ModelArgs) -> Result<()> {
+    if args.gpu.is_empty() {
+        return Ok(());
+    }
+    Err(unmet("--gpu is not supported for qwen4_moe models yet"))
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -1285,23 +1391,7 @@ pub(crate) async fn build_run(
             ", dense attention: no indexer".to_string()
         }
     );
-    let source: Arc<dyn Qwen4Source> = match input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = open_source(input, sidecar.as_deref())?;
     let options = Qwen4Options {
         f16_weights,
         positions,
@@ -1387,11 +1477,8 @@ pub(crate) async fn build_run(
     })
 }
 
-/// Rejects `ModelArgs` and `KvCacheArgs` flags that `qwen4_moe` runs ignore.
-pub(crate) fn reject_unsupported_model_flags(
-    model: &crate::ModelArgs,
-    kv_cache: &crate::KvCacheArgs,
-) -> Result<()> {
+/// Rejects `ModelArgs` flags that `qwen4_moe` runs ignore.
+pub(crate) fn reject_unsupported_model_only(model: &crate::ModelArgs) -> Result<()> {
     if model.device == crate::Device::Cpu {
         return Err(unmet("--device cpu is not supported for qwen4_moe models"));
     }
@@ -1401,6 +1488,15 @@ pub(crate) fn reject_unsupported_model_flags(
     if model.q4_weights {
         return Err(unmet("--q4-weights is not supported for qwen4_moe models"));
     }
+    Ok(())
+}
+
+/// Rejects `ModelArgs` and `KvCacheArgs` flags that `qwen4_moe` runs ignore.
+pub(crate) fn reject_unsupported_model_flags(
+    model: &crate::ModelArgs,
+    kv_cache: &crate::KvCacheArgs,
+) -> Result<()> {
+    reject_unsupported_model_only(model)?;
     if kv_cache.f32_kv_cache {
         return Err(unmet(
             "--f32-kv-cache is not supported for qwen4_moe models",
@@ -1494,8 +1590,14 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
     let prefill_chunk = if mtp || taps.trace.is_some() || taps.dump.is_some() {
         1
     } else {
-        args.qwen4.prefill_chunk()
+        args.qwen4
+            .effective_prefill_chunk(model.expert_slots(), experts)
     };
+    if fast || mtp {
+        engine.disable_coop_quant();
+    } else if prefill_chunk > 1 {
+        engine.enable_inference_coop_quant();
+    }
     let mut logits = Vec::new();
     if fast || prefill_chunk > 1 {
         logits = chunked_prompt(
@@ -1756,6 +1858,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
     )
     .await?;
     if fast {
+        engine.disable_coop_quant();
         qwen4_fast::load_draft_head(&ctx, &mut model, &tokenizer, config.vocab)?;
     }
     if std::io::stdin().is_terminal() {
@@ -1818,14 +1921,20 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
             }
             said.extend(&turn);
         }
-        if fast || args.qwen4.prefill_chunk() > 1 {
+        let turn_chunk = args
+            .qwen4
+            .effective_prefill_chunk(model.expert_slots(), config.experts);
+        if !fast && turn_chunk > 1 {
+            engine.enable_inference_coop_quant();
+        }
+        if fast || turn_chunk > 1 {
             logits = chunked_prompt(
                 &ctx,
                 &engine,
                 &mut model,
                 &mut watcher,
                 &turn,
-                (args.qwen4.prefill_chunk(), fast),
+                (turn_chunk, fast),
             )?;
         } else {
             for (i, &token) in turn.iter().enumerate() {
@@ -1926,7 +2035,7 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
                 "new_tokens": reply_ids.len(),
                 "tokens_per_second": tokens_per_second,
                 "prefill_seconds": prefill.as_secs_f32(),
-                "prefill_chunk": args.qwen4.prefill_chunk(),
+                "prefill_chunk": turn_chunk,
                 "experts_per_token": experts_per_token,
                 "expert_slots": model.expert_slots(),
                 "slot_resizes": watcher.resizes() - resizes_before,
@@ -2464,6 +2573,44 @@ mod tests {
             assert_eq!(single_token(&tokenizer, marker).expect("one id"), id);
         }
         eprintln!("newline id {}", ids.newline);
+    }
+
+    #[test]
+    fn effective_prefill_chunk_uses_full_segment_when_all_experts_resident() {
+        use clap::Parser as _;
+        let parse = |extra: &[&str]| {
+            let cli = crate::Cli::try_parse_from(
+                ["ferrotensor", "generate", "--model", "m", "--prompt", "hi"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .expect("parse");
+            let Some(mut g) = (match cli.command {
+                crate::Command::Generate(g) => Some(g),
+                _ => None,
+            }) else {
+                unreachable!("generate parses as the generate command");
+            };
+            g.qwen4.apply_fast(&mut g.sampling);
+            g.qwen4
+        };
+        let default_args = parse(&[]);
+        assert_eq!(
+            default_args.effective_prefill_chunk(32, 256),
+            DEFAULT_PREFILL_CHUNK
+        );
+        assert_eq!(
+            default_args.effective_prefill_chunk(256, 256),
+            RESIDENT_PREFILL_CHUNK
+        );
+        assert_eq!(
+            default_args.effective_prefill_chunk(0, 0),
+            DEFAULT_PREFILL_CHUNK
+        );
+        let fast_args = parse(&["--fast"]);
+        assert_eq!(fast_args.effective_prefill_chunk(256, 256), 256);
+        let explicit_args = parse(&["--prefill-chunk", "64"]);
+        assert_eq!(explicit_args.effective_prefill_chunk(256, 256), 64);
     }
 
     #[test]

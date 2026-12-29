@@ -115,11 +115,25 @@ impl Rig {
 
     /// The model with its head, and no token run.
     fn before_the_prompt((head_slots, chain): (usize, MtpChainOptions)) -> Option<Self> {
-        let Ok(dir) = std::env::var("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
-            eprintln!("skipping: set FERROTENSOR_QWEN4_DRAFT_FIXTURE");
-            return None;
+        let required = std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref() == Ok("fast");
+        let dir = match std::env::var("FERROTENSOR_QWEN4_DRAFT_FIXTURE") {
+            Ok(val) => {
+                let path = PathBuf::from(val.trim());
+                assert!(
+                    !val.trim().is_empty() && path.exists(),
+                    "FERROTENSOR_QWEN4_DRAFT_FIXTURE points to missing path {}",
+                    path.display()
+                );
+                path
+            }
+            Err(_) if required => {
+                panic!("CI requires FERROTENSOR_QWEN4_DRAFT_FIXTURE to be set, but it is missing")
+            }
+            Err(_) => {
+                eprintln!("skipping: set FERROTENSOR_QWEN4_DRAFT_FIXTURE");
+                return None;
+            }
         };
-        let dir = PathBuf::from(dir);
         let text = std::fs::read_to_string(dir.join("config.json")).expect("config");
         let mut config = Qwen4Config::from_json(&text).expect("config");
         assert_eq!(config.vocab, VOCAB as usize);

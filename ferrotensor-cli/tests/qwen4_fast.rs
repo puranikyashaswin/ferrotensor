@@ -12,11 +12,29 @@ use std::process::{Command, Output};
 
 /// The checkpoint directory and its pack.
 fn fixture() -> Option<(String, String)> {
-    let Ok(dir) = std::env::var("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
-        eprintln!("skipping: set FERROTENSOR_QWEN4_DRAFT_FIXTURE");
-        return None;
+    let required = std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref() == Ok("fast");
+    let dir = match std::env::var("FERROTENSOR_QWEN4_DRAFT_FIXTURE") {
+        Ok(val) => {
+            let trimmed = val.trim().to_owned();
+            assert!(
+                !trimmed.is_empty() && std::path::Path::new(&trimmed).exists(),
+                "FERROTENSOR_QWEN4_DRAFT_FIXTURE points to missing path {trimmed}"
+            );
+            trimmed
+        }
+        Err(_) if required => {
+            panic!("CI requires FERROTENSOR_QWEN4_DRAFT_FIXTURE to be set, but it is missing")
+        }
+        Err(_) => {
+            eprintln!("skipping: set FERROTENSOR_QWEN4_DRAFT_FIXTURE");
+            return None;
+        }
     };
     let pack = format!("{dir}/model.ft.gguf");
+    assert!(
+        std::path::Path::new(&pack).exists(),
+        "missing draft pack {pack}"
+    );
     Some((dir, pack))
 }
 

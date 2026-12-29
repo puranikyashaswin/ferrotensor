@@ -206,7 +206,7 @@ impl ChatTemplate {
 
     /// Whether any expression in the compiled template names the exact role
     /// literal `"developer"` (ignoring plain text and comments).
-    pub(crate) fn handles_developer_role(&self) -> bool {
+    pub fn handles_developer_role(&self) -> bool {
         let matches =
             |expr: &Expr| matches!(expr, Expr::Const(Value::Str(s)) if &**s == "developer");
         any_expr_in_stmts(&self.body, &matches)

@@ -975,9 +975,25 @@ fn host_moe(ckpt: &Checkpoint, layer: usize, x: &[f64], cfg: &serde_json::Value)
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn tiny_qwen4_layers_match_transformers() {
-    let Ok(dir) = std::env::var("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
-        eprintln!("skipping: set FERROTENSOR_QWEN4_TINY_FIXTURE to the tiny fixture directory");
-        return;
+    let required = matches!(
+        std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref(),
+        Ok("parity" | "fast")
+    );
+    let dir = match std::env::var("FERROTENSOR_QWEN4_TINY_FIXTURE") {
+        Ok(val) => {
+            assert!(
+                !val.trim().is_empty() && std::path::Path::new(val.trim()).exists(),
+                "FERROTENSOR_QWEN4_TINY_FIXTURE points to missing path {val}"
+            );
+            val
+        }
+        Err(_) if required => {
+            panic!("CI requires FERROTENSOR_QWEN4_TINY_FIXTURE to be set, but it is missing")
+        }
+        Err(_) => {
+            eprintln!("skipping: set FERROTENSOR_QWEN4_TINY_FIXTURE to the tiny fixture directory");
+            return;
+        }
     };
     let dir = std::path::PathBuf::from(dir);
     let g = gpu();

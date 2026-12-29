@@ -18,6 +18,8 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod delta_rows;
+mod draft_conv;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -36,22 +38,29 @@ mod moe_route_gpu;
 mod moe_rows;
 mod multirow;
 mod muon;
+mod muse_layer;
 mod norm;
+mod paged;
+mod q4_blocks;
 mod q4_lanes;
 mod q8;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
 mod qwen4_step;
+mod round_inputs;
 mod skinny;
 mod small_m;
 mod sram_loop;
+mod top_logits;
 mod training;
 
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use delta_rows::{StateRows, StateSpan};
+pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -63,7 +72,7 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots, RowBuffers,
+    PlacedExperts, ResolveSlots, RowBuffers, RowPicks,
 };
 pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
 pub use moe_route_gpu::{
@@ -72,7 +81,9 @@ pub use moe_route_gpu::{
 };
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
+pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
+pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
@@ -85,6 +96,7 @@ pub use qwen4_step::{
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
 pub use sram_loop::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
+pub use top_logits::{TopAsk, TopRow};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
@@ -380,9 +392,10 @@ impl ComputeEngine {
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
-                decode_split decode_split_half kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny
-                fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
+                decode_split kv_half embedding_half linear_attn qwen4_step
+                q4_lanes q8 fused_decode muse_layer delta_rows moe_picks paged top_logits
+                draft_conv round_inputs q4_blocks qwen4_attn qwen4_idx moe moe_late moe_route coop
+                skinny fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
                 fused_adamw_exact
         )
     }
@@ -658,11 +671,8 @@ pub struct ComputeEngine {
     /// forced path; compiled the first time each runs.
     decode_nk: decode_matvec_nk::DecodeNk,
     /// The split decode attention kernels, compiled the first time a decode
-    /// call routes to them; `None` inside when the device refused them.
-    decode_split: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
-    /// The same kernels reading an f16 cache, compiled the first time one is
-    /// read; `None` inside when the device refused them.
-    decode_split_half: std::sync::OnceLock<Option<decode_split::SplitKernels>>,
+    /// call of a shape routes to them.
+    decode_split: decode_split::SplitCache,
     /// The kernels that write and widen an f16 key-value cache, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     kv_half: std::sync::OnceLock<Option<kv_half::KvHalfKernels>>,
@@ -683,6 +693,25 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels between the products of a Muse Glimmer layer, compiled the
+    /// first time one is needed; `None` inside when the device refused them.
+    muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
+    /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
+    delta_rows: delta_rows::DeltaRowPool,
+    /// The kernels that choose the experts of many rows on the device.
+    moe_picks: moe::PickCell,
+    /// The kernels of a key-value cache in pages.
+    paged: paged::PagedKernels,
+    /// The kernels that pick the best logits of a row; `None` inside when the device
+    /// refused them.
+    top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
+    /// The convolution of a draft head, or why the device refused it.
+    draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
+    /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
+    /// weight.
+    round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
+    /// The kernel for rows against a 4-bit weight in blocks, by log2 of its group size.
+    q4_blocks: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -728,30 +757,30 @@ impl ComputeEngine {
             ctx.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
-                    contents: &[0u8; 4],
+                    contents: &[0u8; 16],
                     usage: wgpu::BufferUsages::STORAGE,
                 })
         })
     }
 
-    /// Reusable 4-byte read-only storage stub for optional inputs (RoPE table,
+    /// Reusable 16-byte read-only storage stub for optional inputs (RoPE table,
     /// attention mask, sparse index list).
     fn stub_read(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_read, ctx, "Stub Read Storage")
     }
 
-    /// Reusable 4-byte storage stub for the first unused read-write output.
+    /// Reusable 16-byte storage stub for the first unused read-write output.
     fn stub_rw_a(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_rw_a, ctx, "Stub RW Storage A")
     }
 
-    /// Reusable 4-byte storage stub for a second unused read-write output in
+    /// Reusable 16-byte storage stub for a second unused read-write output in
     /// the same dispatch as [`stub_rw_a`](Self::stub_rw_a).
     fn stub_rw_b(&self, ctx: &WgpuContext) -> &Buffer {
         Self::stub_buffer(&self.stub_rw_b, ctx, "Stub RW Storage B")
     }
 
-    /// The 4-byte buffer for the table binding of an unscaled rotation.
+    /// The 16-byte buffer for the table binding of an unscaled rotation.
     fn rope_stub(&self, ctx: &WgpuContext) -> &Buffer {
         self.stub_read(ctx)
     }
@@ -895,8 +924,7 @@ impl ComputeEngine {
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
-            decode_split: std::sync::OnceLock::new(),
-            decode_split_half: std::sync::OnceLock::new(),
+            decode_split: Mutex::new(HashMap::new()),
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             linear_attn: std::sync::OnceLock::new(),
@@ -904,6 +932,14 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            muse_layer: std::sync::OnceLock::new(),
+            delta_rows: delta_rows::DeltaRowPool::default(),
+            moe_picks: moe::PickCell::new(),
+            paged: paged::PagedKernels::default(),
+            top_logits: std::sync::OnceLock::new(),
+            draft_conv: std::sync::OnceLock::new(),
+            round_inputs: std::sync::Mutex::default(),
+            q4_blocks: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
@@ -1162,6 +1198,8 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
+            super::immediate_params(&super::top_logits::source()),
+            super::immediate_params(&super::draft_conv::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,
