@@ -8,10 +8,10 @@
 //! FERROTENSOR_RUN_GPU_TESTS=1 cargo test -p ferrotensor-backend --test gpu_deepseek_moe -- --ignored --test-threads=1
 //! ```
 //!
-//! `FERROTENSOR_DEEPSEEK_MOE_FIXTURE` may name the safetensors file written by
-//! `scripts/deepseek_moe_reference.py` (a float64 NumPy reference of the same
-//! layer); the fixture test then checks the routing and the output against it
-//! as well, and is skipped without it.
+//! `FERROTENSOR_DEEPSEEK_MOE_FIXTURE` may name the directory (or safetensors file)
+//! written by `scripts/deepseek_moe_reference.py` (a float64 NumPy reference of the
+//! same layer); the fixture test checks the routing and output against it, failing
+//! if unset when `FERROTENSOR_REQUIRE_FIXTURES=1` and skipping otherwise.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
 
@@ -19,6 +19,7 @@
 mod gpu_lock;
 #[path = "common/st.rs"]
 mod st;
+mod support;
 
 use ferrotensor_backend::mxfp::{fp8_blocks_to_f16, mxfp4_to_f16};
 use ferrotensor_backend::{
@@ -224,12 +225,15 @@ fn run(g: &Gpu, l: &Layer, x: &[f32]) -> (Routing, Vec<f32>, Vec<f64>) {
 }
 
 fn max_rel_err(got: &[f32], want: &[f64]) -> f64 {
-    let scale = want.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-    got.iter()
-        .zip(want)
-        .map(|(&a, &b)| (f64::from(a) - b).abs())
-        .fold(0.0, f64::max)
-        / scale
+    support::max_rel_diff_f64(got, want, 1.0)
+}
+
+#[test]
+fn max_rel_err_rejects_nan_and_non_finite() {
+    assert!(!max_rel_err(&[1.0, f32::NAN], &[1.0, 2.0]).is_finite());
+    assert!(!max_rel_err(&[1.0, f32::INFINITY], &[1.0, 2.0]).is_finite());
+    assert!(!max_rel_err(&[1.0, 2.0], &[1.0, f64::NAN]).is_finite());
+    assert!(max_rel_err(&[1.0, 2.0], &[1.0, 2.0]) < 1e-12);
 }
 
 fn random_layer(rng: &mut Rng, hidden: usize, inter: usize, experts: usize) -> Layer {
@@ -365,12 +369,17 @@ fn the_clamp_changes_the_output_only_where_it_bites() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_layer_matches_the_numpy_float64_fixture() {
-    let Ok(path) = std::env::var("FERROTENSOR_DEEPSEEK_MOE_FIXTURE") else {
-        eprintln!("FERROTENSOR_DEEPSEEK_MOE_FIXTURE is not set: skipped");
-        return;
+    let file_path = match std::env::var_os("FERROTENSOR_DEEPSEEK_MOE_FIXTURE") {
+        Some(raw) if std::path::Path::new(&raw).is_file() => std::path::PathBuf::from(raw),
+        _ => {
+            let Some(dir) = support::fixture_dir("FERROTENSOR_DEEPSEEK_MOE_FIXTURE") else {
+                return;
+            };
+            dir.join("deepseek_moe.safetensors")
+        }
     };
     let (_lock, g) = gpu();
-    let f = st::Safetensors::open(std::path::Path::new(&path));
+    let f = st::Safetensors::open(&file_path);
     let cfg = f.f64s("config");
     let (hidden, inter, experts, top_k) = (
         cfg[0] as usize,

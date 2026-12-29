@@ -16,9 +16,9 @@ every activation to FP8 E4M3 (one power-of-two scale per 32 values, 2^ceil(log2(
 before each FP8 or FP4 product, for comparison only.
 
 All tensors are stored as F32 (byte codes as their values), in a safetensors file the test's
-reader understands: python3 -I deepseek_moe_reference.py OUT.safetensors
+reader understands: python3 -I deepseek_moe_reference.py OUT_DIR_OR_FILE
 """
-import json, struct, sys
+import json, os, struct, sys
 import numpy as np
 
 H, I, E, K, T = 64, 32, 16, 6, 5
@@ -142,8 +142,12 @@ for name, a in tensors.items():
     blobs.append(b); off += len(b)
 h = json.dumps(header, separators=(",", ":")).encode()
 h += b" " * (-len(h) % 8)
-with open(sys.argv[1], "wb") as fh:
+out = sys.argv[1]
+if not out.endswith(".safetensors"):
+    os.makedirs(out, exist_ok=True)
+    out = os.path.join(out, "deepseek_moe.safetensors")
+with open(out, "wb") as fh:
     fh.write(struct.pack("<Q", len(h))); fh.write(h); fh.write(b"".join(blobs))
 gap = max(float(np.abs(rows[t][2] - rows_q[t][2]).max()) for t in range(T))
-print(f"wrote {sys.argv[1]}: {T} tokens, {clamped} clamped gate or up values, "
+print(f"wrote {out}: {T} tokens, {clamped} clamped gate or up values, "
       f"largest |y| {max(float(np.abs(r[2]).max()) for r in rows):.3f}, FP8-activation gap {gap:.3e}")

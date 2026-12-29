@@ -199,9 +199,14 @@ fn dt_value(at: u32, width: u32, c: u32) -> vec4<f32> {
 // values too, of the window and of the store [positions, head_dim]; dt_f: the sink of
 // each head; dt_at: the positions that a row reads [rows, places]; dt_h: the output.
 @compute @workgroup_size(128)
-fn dt_attend(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+fn dt_attend(
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
     let head = wg.x;
-    let row = wg.y;
+    let row = wg.y + wg.z * nwg.y;
+    if (row >= dt[0].x) { return; } // uniform: the whole workgroup exits
     let width = dt[0].z;
     let places = dt[0].w;
     let q0 = (row * dt[0].y + head) * width;
@@ -349,9 +354,14 @@ fn dt_pool(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups
 // dt_x: [rows, copies + 1, dim], a key for each copy and one value; dt_w: the weights of
 // the match [copies, dim]; dt_h: the stream, in place.
 @compute @workgroup_size(128)
-fn dt_lookup(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+fn dt_lookup(
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
     let copy = wg.x;
-    let row = wg.y;
+    let row = wg.y + wg.z * nwg.y;
+    if (row >= dt[0].x) { return; } // uniform: the whole workgroup exits
     let width = dt[0].y;
     let h0 = (row * DT_HC + copy) * width;
     let key0 = (row * (DT_HC + 1u) + copy) * width;

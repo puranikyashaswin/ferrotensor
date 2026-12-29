@@ -954,3 +954,102 @@ fn places(window: usize, rows: usize, choice: &[Vec<u32>]) -> Vec<u32> {
     }
     table
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn write_f32_checkpoint(tensors: &[(&str, &[usize])]) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-ds-shapes-{}-{}.safetensors",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (mut head, mut data) = (serde_json::Map::new(), Vec::new());
+        for &(name, shape) in tensors {
+            let nbytes = shape.iter().product::<usize>() * 4;
+            let at = [data.len(), data.len() + nbytes];
+            head.insert(
+                name.to_string(),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": at}),
+            );
+            data.resize(data.len() + nbytes, 0u8);
+        }
+        let head = serde_json::Value::Object(head).to_string();
+        let size = (head.len() as u64).to_le_bytes();
+        std::fs::write(&path, [&size[..], head.as_bytes(), &data].concat()).unwrap();
+        path
+    }
+
+    #[test]
+    fn shapes_rejects_swapped_wq_b_and_head_weights() {
+        let cfg = TextConfig::read(
+            r#"{"vocab_size": 32, "dim": 64, "n_layers": 1, "moe_inter_dim": 32,
+            "n_routed_experts": 2, "n_activated_experts": 1, "route_scale": 1.5,
+            "swiglu_limit": 10.0, "n_heads": 2, "head_dim": 32, "rope_head_dim": 16,
+            "q_lora_rank": 32, "o_groups": 2, "o_lora_rank": 16, "norm_eps": 1e-6,
+            "window_size": 4, "compress_ratios": [0], "kv_source_layers": [],
+            "index_source_layers": [], "rope_theta": 10000, "compress_rope_theta": 160000,
+            "original_seq_len": 16, "rope_factor": 16, "beta_fast": 32, "beta_slow": 1,
+            "index_n_heads": 2, "index_head_dim": 32, "index_topk": 2,
+            "candidate_source_layer": -1, "candidate_topk_blocks": 0, "candidate_block_size": 0,
+            "hc_mult": 4, "hc_sinkhorn_iters": 4, "hc_eps": 1e-6, "engram_layer_ids": [0],
+            "engram_max_ngram_size": 3, "engram_vocab_size": 20, "engram_n_heads": 2,
+            "engram_head_dim": 8}"#,
+        )
+        .unwrap();
+        let base: Vec<(&str, &[usize])> = vec![
+            ("embed.weight", &[32, 64]),
+            ("head.weight", &[32, 64]),
+            ("norm.weight", &[64]),
+            ("layers.0.attn.wq_a.weight", &[32, 64]),
+            ("layers.0.attn.wq_b.weight", &[64, 32]),
+            ("layers.0.attn.wkv.weight", &[32, 64]),
+            ("layers.0.attn.wo_a.weight", &[32, 32]),
+            ("layers.0.attn.wo_b.weight", &[64, 32]),
+            ("layers.0.ffn.gate.weight", &[2, 64]),
+            ("layers.0.ffn.gate.bias", &[2]),
+            ("layers.0.attn_norm.weight", &[64]),
+            ("layers.0.ffn_norm.weight", &[64]),
+            ("layers.0.ffn.experts.0.w1.weight", &[32, 64]),
+            ("layers.0.ffn.experts.0.w3.weight", &[32, 64]),
+            ("layers.0.ffn.experts.0.w2.weight", &[64, 32]),
+            ("layers.0.ffn.experts.1.w1.weight", &[32, 64]),
+            ("layers.0.ffn.experts.1.w3.weight", &[32, 64]),
+            ("layers.0.ffn.experts.1.w2.weight", &[64, 32]),
+            ("layers.0.ffn.shared_experts.w1.weight", &[32, 64]),
+            ("layers.0.ffn.shared_experts.w3.weight", &[32, 64]),
+            ("layers.0.ffn.shared_experts.w2.weight", &[64, 32]),
+            ("layers.0.hc_attn_fn", &[DEEPSEEK_MIXES, 256]),
+            ("layers.0.hc_ffn_fn", &[DEEPSEEK_MIXES, 256]),
+            ("layers.0.engram.q_weight", &[4, 64]),
+            ("layers.0.engram.k_weight", &[4, 64]),
+        ];
+
+        let ok_path = write_f32_checkpoint(&base);
+        let ok_cp = MxCheckpoint::open(&ok_path).unwrap();
+        assert!(shapes(&ok_cp, &cfg, 0..1).is_ok());
+        let _ = std::fs::remove_file(&ok_path);
+
+        for (target, swapped) in [
+            ("layers.0.attn.wq_b.weight", &[32, 64][..]),
+            ("head.weight", &[64, 32][..]),
+        ] {
+            let mut mutated = base.clone();
+            for (name, shape) in &mut mutated {
+                if *name == target {
+                    *shape = swapped;
+                }
+            }
+            let bad_path = write_f32_checkpoint(&mutated);
+            let bad_cp = MxCheckpoint::open(&bad_path).unwrap();
+            let err = shapes(&bad_cp, &cfg, 0..1).unwrap_err();
+            let _ = std::fs::remove_file(&bad_path);
+            assert!(err.contains(target), "expected {target} in {err}");
+        }
+    }
+}

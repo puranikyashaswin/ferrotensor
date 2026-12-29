@@ -3,8 +3,41 @@
 //! table names, the pooled store with its index, the rounding of what a cache holds, and
 //! the gate of the n-gram lookups.
 
-use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, Params};
+use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Kernel, Params};
 use crate::{DType, UnifiedTensor, WgpuContext};
+
+const MAX_DISPATCH_DIM: usize = 65_535;
+
+fn grid_1d(what: &str, groups: usize) -> Result<(u32, u32, u32), String> {
+    if groups > MAX_DISPATCH_DIM * MAX_DISPATCH_DIM {
+        return Err(format!(
+            "{what}: {groups} workgroups exceed the WebGPU 2D grid limit"
+        ));
+    }
+    Ok(grid(groups as u32))
+}
+
+fn grid_64(what: &str, items: usize) -> Result<(u32, u32, u32), String> {
+    grid_1d(what, items.div_ceil(64))
+}
+
+fn grid_2d_rows(what: &str, x: usize, rows: usize) -> Result<(u32, u32, u32), String> {
+    if x > MAX_DISPATCH_DIM {
+        return Err(format!(
+            "{what}: {x} workgroups on x exceed the {MAX_DISPATCH_DIM} grid limit"
+        ));
+    }
+    if rows <= MAX_DISPATCH_DIM {
+        return Ok((x as u32, rows as u32, 1));
+    }
+    let z = rows.div_ceil(MAX_DISPATCH_DIM);
+    if z > MAX_DISPATCH_DIM {
+        return Err(format!(
+            "{what}: {rows} rows exceed the WebGPU 2D row grid limit"
+        ));
+    }
+    Ok((x as u32, MAX_DISPATCH_DIM as u32, z as u32))
+}
 
 fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
     let got = t.shape.iter().product::<usize>();
@@ -140,6 +173,7 @@ impl ComputeEngine {
         holds("the projection", projection, DEEPSEEK_MIXES * all)?;
         holds("the coefficients", coefficients, 4 + DEEPSEEK_MIXES)?;
         let out = UnifiedTensor::empty(ctx, &[s.rows, DEEPSEEK_MIXES]);
+        let groups = grid_1d("deepseek_mixes", s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(all / 4)?, to_u32(rounds)?, 0];
         let params = params(ctx, words, [s.eps.to_bits(), eps.to_bits(), 0, 0]);
         self.run(
@@ -152,7 +186,7 @@ impl ComputeEngine {
                 (4, coefficients.buffer()),
                 (7, out.buffer()),
             ],
-            grid(to_u32(s.rows)?),
+            groups,
         );
         Ok(out)
     }
@@ -177,6 +211,7 @@ impl ComputeEngine {
         holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
         holds("the norm", weight, s.dim)?;
         let out = UnifiedTensor::empty(ctx, &[s.rows, s.dim]);
+        let groups = grid_1d("deepseek_merge", s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
         let params = params(ctx, words, [s.eps.to_bits(), 0, 0, 0]);
         self.run(
@@ -189,7 +224,7 @@ impl ComputeEngine {
                 (4, mixes.buffer()),
                 (8, out.buffer()),
             ],
-            grid(to_u32(s.rows)?),
+            groups,
         );
         Ok(out)
     }
@@ -212,6 +247,11 @@ impl ComputeEngine {
         holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
         holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
         holds("the output", x, s.rows * s.dim)?;
+        let items = s
+            .rows
+            .checked_mul(s.dim / 4)
+            .ok_or_else(|| "deepseek_spread: work size overflow".to_string())?;
+        let groups = grid_64("deepseek_spread", items)?;
         let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
         let params = params(ctx, words, [0; 4]);
         self.run(
@@ -223,7 +263,7 @@ impl ComputeEngine {
                 (4, mixes.buffer()),
                 (8, stream.buffer()),
             ],
-            groups64(s.rows * s.dim / 4),
+            groups,
         );
         Ok(())
     }
@@ -245,6 +285,12 @@ impl ComputeEngine {
         if v.turned > v.dim || !v.turned.is_multiple_of(2) {
             return Err(format!("{v:?} cannot be turned"));
         }
+        let items = v
+            .rows
+            .checked_mul(v.each)
+            .and_then(|n| n.checked_mul(v.turned / 2))
+            .ok_or_else(|| "deepseek_turn: work size overflow".to_string())?;
+        let groups = grid_64("deepseek_turn", items)?;
         let words = [
             to_u32(v.rows)?,
             to_u32(v.each)?,
@@ -256,7 +302,7 @@ impl ComputeEngine {
             ctx,
             &self.deepseek_text_kernels(ctx)?.turn,
             &[(0, &params), (4, table.buffer()), (7, vectors.buffer())],
-            groups64(v.rows * v.each * v.turned / 2),
+            groups,
         );
         Ok(())
     }
@@ -311,6 +357,7 @@ impl ComputeEngine {
                 "{rows} rows of heads of {dim}, a table of {of} x {places}"
             ));
         }
+        let groups = grid_2d_rows("deepseek_attend", heads, rows)?;
         let out = UnifiedTensor::empty(ctx, &[rows, heads, dim]);
         let words = [
             to_u32(rows)?,
@@ -330,7 +377,7 @@ impl ComputeEngine {
             (8, out.buffer()),
         ];
         let kernel = &self.deepseek_text_kernels(ctx)?.attend;
-        self.run(ctx, kernel, &entries, (to_u32(heads)?, to_u32(rows)?, 1));
+        self.run(ctx, kernel, &entries, groups);
         Ok(out)
     }
 
@@ -355,13 +402,14 @@ impl ComputeEngine {
         if !values.shape.last().is_some_and(|n| n.is_multiple_of(size)) {
             return Err(format!("{:?} has no whole groups of {size}", values.shape));
         }
+        let groups = grid_64("deepseek_round", all / size)?;
         let words = [to_u32(all / size)?, to_u32(size / 4)?, code, 0];
         let params = params(ctx, words, [0; 4]);
         self.run(
             ctx,
             &self.deepseek_text_kernels(ctx)?.round,
             &[(0, &params), (8, values.buffer())],
-            groups64(all / size),
+            groups,
         );
         Ok(())
     }
@@ -390,6 +438,10 @@ impl ComputeEngine {
         if of != dim || !dim.is_multiple_of(4) {
             return Err(format!("queries of {dim} values and keys of {of}"));
         }
+        let items = rows
+            .checked_mul(positions)
+            .ok_or_else(|| "deepseek_index_scores: work size overflow".to_string())?;
+        let groups = grid_64("deepseek_index_scores", items)?;
         let out = UnifiedTensor::empty(ctx, &[rows, positions]);
         let words = [
             to_u32(rows)?,
@@ -408,7 +460,7 @@ impl ComputeEngine {
                 (4, by_head.buffer()),
                 (7, out.buffer()),
             ],
-            groups64(rows * positions),
+            groups,
         );
         Ok(out)
     }
@@ -433,6 +485,10 @@ impl ComputeEngine {
         if groups == 0 {
             return Err(format!("{rows} rows to pool in groups of {ratio}"));
         }
+        let items = groups
+            .checked_mul(dim)
+            .ok_or_else(|| "deepseek_pool: work size overflow".to_string())?;
+        let dispatch = grid_64("deepseek_pool", items)?;
         let out = UnifiedTensor::empty(ctx, &[groups, dim]);
         let words = [to_u32(groups)?, to_u32(ratio)?, to_u32(dim)?, 0];
         let params = params(ctx, words, [0; 4]);
@@ -445,7 +501,7 @@ impl ComputeEngine {
                 (5, gates.buffer()),
                 (7, out.buffer()),
             ],
-            groups64(groups * dim),
+            dispatch,
         );
         Ok(out)
     }
@@ -469,6 +525,7 @@ impl ComputeEngine {
         holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
         holds("the lookup", found, s.rows * (DEEPSEEK_COPIES + 1) * s.dim)?;
         holds("the weights of the match", weight, DEEPSEEK_COPIES * s.dim)?;
+        let groups = grid_2d_rows("deepseek_lookup", DEEPSEEK_COPIES, s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
         let params = params(ctx, words, [s.eps.to_bits(), 0, 0, 0]);
         self.run(
@@ -480,7 +537,7 @@ impl ComputeEngine {
                 (2, weight.buffer()),
                 (8, stream.buffer()),
             ],
-            (DEEPSEEK_COPIES as u32, to_u32(s.rows)?, 1),
+            groups,
         );
         Ok(())
     }
@@ -493,7 +550,7 @@ fn params(ctx: &WgpuContext, first: [u32; 4], second: [u32; 4]) -> Params {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::source;
+    use super::{grid_1d, grid_2d_rows, grid_64, source, MAX_DISPATCH_DIM};
     use crate::engine::immediate_params;
 
     #[test]
@@ -514,5 +571,22 @@ mod tests {
                 panic!("{}", e.emit_to_string(&src));
             }
         }
+    }
+
+    #[test]
+    fn dispatch_grids_fold_rows_past_65535_and_reject_overflow() {
+        assert_eq!(grid_2d_rows("attend", 4, 65_535), Ok((4, 65_535, 1)));
+        let Ok((x, y, z)) = grid_2d_rows("attend", 4, 65_536) else {
+            panic!("folded 2D row grid must succeed");
+        };
+        assert_eq!((x, y, z), (4, 65_535, 2));
+        assert!(usize::try_from(y).unwrap_or(0) <= MAX_DISPATCH_DIM);
+        assert!(usize::try_from(z).unwrap_or(0) <= MAX_DISPATCH_DIM);
+        assert!(usize::try_from(y).unwrap_or(0) * usize::try_from(z).unwrap_or(0) >= 65_536);
+
+        assert!(grid_2d_rows("attend", MAX_DISPATCH_DIM + 1, 1).is_err());
+        assert!(grid_2d_rows("attend", 4, MAX_DISPATCH_DIM * MAX_DISPATCH_DIM + 1).is_err());
+        assert!(grid_1d("mixes", MAX_DISPATCH_DIM * MAX_DISPATCH_DIM + 1).is_err());
+        assert!(grid_64("spread", (MAX_DISPATCH_DIM * MAX_DISPATCH_DIM + 1) * 64).is_err());
     }
 }

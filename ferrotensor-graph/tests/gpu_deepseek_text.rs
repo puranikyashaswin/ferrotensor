@@ -10,7 +10,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+mod support;
 
+use ferrotensor_backend::DEEPSEEK_MIXES;
 use ferrotensor_graph::deepseek::engram::DEEPSEEK_V41_FLASH_MULTIPLIERS;
 use ferrotensor_graph::deepseek::text::{DeepseekText, Seen};
 use ferrotensor_loader::deepseek_config::TextConfig;
@@ -42,12 +44,18 @@ impl Expected {
     }
 }
 
-/// The largest difference, of the largest value.
+/// The largest difference, of the largest value (NaN/non-finite returns `INFINITY`).
 fn apart(got: &[f32], want: &[f32]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-    let far = got.iter().zip(want).map(|(a, b)| (a - b).abs());
-    f64::from(far.fold(0f32, f32::max)) / f64::from(top)
+    let want_f64: Vec<f64> = want.iter().map(|&v| f64::from(v)).collect();
+    support::max_rel_diff_f64(got, &want_f64, f64::MIN_POSITIVE)
+}
+
+#[test]
+fn apart_rejects_nan_and_non_finite() {
+    assert!(!apart(&[1.0, f32::NAN], &[1.0, 2.0]).is_finite());
+    assert!(!apart(&[1.0, f32::INFINITY], &[1.0, 2.0]).is_finite());
+    assert!(!apart(&[1.0, 2.0], &[1.0, f32::NAN]).is_finite());
+    assert!(apart(&[1.0, 2.0], &[1.0, 2.0]) < 1e-12);
 }
 
 /// What a pass over `layers` gives at every step, held against the reference's values for
@@ -67,7 +75,7 @@ impl Check<'_> {
                 let got = pollster::block_on(t.to_vec(&self.gpu.ctx)).map_err(|e| e.to_string())?;
                 let far = apart(&got, &self.expected.floats(&name));
                 eprintln!("  {name:32} {far:.2e}");
-                if far > self.worst.0 {
+                if !far.is_finite() || far > self.worst.0 {
                     self.worst = (far, name);
                 }
             }
@@ -87,8 +95,7 @@ impl Check<'_> {
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_DEEPSEEK_TEXT_FIXTURE"]
 fn every_layer_gives_what_the_released_formula_gives() {
-    let Some(dir) = std::env::var_os("FERROTENSOR_DEEPSEEK_TEXT_FIXTURE").map(PathBuf::from) else {
-        eprintln!("FERROTENSOR_DEEPSEEK_TEXT_FIXTURE is not set: skipped");
+    let Some(dir) = support::fixture_dir("FERROTENSOR_DEEPSEEK_TEXT_FIXTURE") else {
         return;
     };
     let gpu = common::gpu();
@@ -284,4 +291,247 @@ fn the_published_weights_give_what_the_reference_gives() {
         ids.len()
     );
     assert!(*far < TIPPED, "{far} in {name}");
+}
+
+fn write_tiny_deepseek_checkpoint(
+    dir: &Path,
+    filename: &str,
+    mutate: impl FnOnce(&mut Vec<(&'static str, Vec<usize>, Vec<f32>)>),
+) -> PathBuf {
+    let mut tensors: Vec<(&'static str, Vec<usize>, Vec<f32>)> = vec![
+        ("embed.weight", vec![32, 64], vec![0.25; 32 * 64]),
+        ("head.weight", vec![32, 64], vec![0.25; 32 * 64]),
+        ("norm.weight", vec![64], vec![1.0; 64]),
+        ("layers.0.attn_norm.weight", vec![64], vec![1.0; 64]),
+        ("layers.0.ffn_norm.weight", vec![64], vec![1.0; 64]),
+        (
+            "layers.0.hc_attn_fn",
+            vec![DEEPSEEK_MIXES, 256],
+            vec![0.0; DEEPSEEK_MIXES * 256],
+        ),
+        (
+            "layers.0.hc_ffn_fn",
+            vec![DEEPSEEK_MIXES, 256],
+            vec![0.0; DEEPSEEK_MIXES * 256],
+        ),
+        ("layers.0.hc_attn_scale", vec![3], vec![1.0; 3]),
+        ("layers.0.hc_ffn_scale", vec![3], vec![1.0; 3]),
+        (
+            "layers.0.hc_attn_base",
+            vec![DEEPSEEK_MIXES],
+            vec![0.0; DEEPSEEK_MIXES],
+        ),
+        (
+            "layers.0.hc_ffn_base",
+            vec![DEEPSEEK_MIXES],
+            vec![0.0; DEEPSEEK_MIXES],
+        ),
+        ("layers.0.attn.attn_sink", vec![2], vec![0.0; 2]),
+        (
+            "layers.0.attn.wq_a.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        ("layers.0.attn.q_norm.weight", vec![32], vec![1.0; 32]),
+        (
+            "layers.0.attn.wq_b.weight",
+            vec![64, 32],
+            vec![0.25; 64 * 32],
+        ),
+        (
+            "layers.0.attn.wkv.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        ("layers.0.attn.kv_norm.weight", vec![32], vec![1.0; 32]),
+        (
+            "layers.0.attn.wo_a.weight",
+            vec![32, 32],
+            vec![0.25; 32 * 32],
+        ),
+        (
+            "layers.0.attn.wo_b.weight",
+            vec![64, 32],
+            vec![0.25; 64 * 32],
+        ),
+        ("layers.0.ffn.gate.weight", vec![2, 64], vec![0.25; 2 * 64]),
+        ("layers.0.ffn.gate.bias", vec![2], vec![0.0; 2]),
+        (
+            "layers.0.ffn.experts.0.w1.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.experts.0.w3.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.experts.0.w2.weight",
+            vec![64, 32],
+            vec![0.25; 64 * 32],
+        ),
+        (
+            "layers.0.ffn.experts.1.w1.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.experts.1.w3.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.experts.1.w2.weight",
+            vec![64, 32],
+            vec![0.25; 64 * 32],
+        ),
+        (
+            "layers.0.ffn.shared_experts.w1.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.shared_experts.w3.weight",
+            vec![32, 64],
+            vec![0.25; 32 * 64],
+        ),
+        (
+            "layers.0.ffn.shared_experts.w2.weight",
+            vec![64, 32],
+            vec![0.25; 64 * 32],
+        ),
+        (
+            "layers.0.engram.embed.weight",
+            vec![120, 8],
+            vec![0.25; 120 * 8],
+        ),
+        (
+            "layers.0.engram.wkv.weight",
+            vec![320, 32],
+            vec![0.25; 320 * 32],
+        ),
+        ("layers.0.engram.q_weight", vec![4, 64], vec![0.25; 4 * 64]),
+        ("layers.0.engram.k_weight", vec![4, 64], vec![0.25; 4 * 64]),
+    ];
+    mutate(&mut tensors);
+    let (mut head, mut data) = (serde_json::Map::new(), Vec::new());
+    for (name, shape, values) in tensors {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let at = [data.len(), data.len() + bytes.len()];
+        head.insert(
+            name.to_string(),
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": at}),
+        );
+        data.extend_from_slice(&bytes);
+    }
+    let head = serde_json::Value::Object(head).to_string();
+    let size = (head.len() as u64).to_le_bytes();
+    let path = dir.join(filename);
+    std::fs::write(&path, [&size[..], head.as_bytes(), &data].concat()).unwrap();
+    path
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn invalid_shapes_non_exact_experts_bad_multipliers_and_bad_inputs_return_err() {
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let dir = common::TempDir::new("ds-validate");
+    let config = TextConfig::read(
+        r#"{"vocab_size": 32, "dim": 64, "n_layers": 1, "moe_inter_dim": 32,
+        "n_routed_experts": 2, "n_activated_experts": 1, "route_scale": 1.5,
+        "swiglu_limit": 10.0, "n_heads": 2, "head_dim": 32, "rope_head_dim": 16,
+        "q_lora_rank": 32, "o_groups": 2, "o_lora_rank": 16, "norm_eps": 1e-6,
+        "window_size": 4, "compress_ratios": [0], "kv_source_layers": [],
+        "index_source_layers": [], "rope_theta": 10000, "compress_rope_theta": 160000,
+        "original_seq_len": 16, "rope_factor": 16, "beta_fast": 32, "beta_slow": 1,
+        "index_n_heads": 2, "index_head_dim": 32, "index_topk": 2,
+        "candidate_source_layer": -1, "candidate_topk_blocks": 0, "candidate_block_size": 0,
+        "hc_mult": 4, "hc_sinkhorn_iters": 4, "hc_eps": 1e-6, "engram_layer_ids": [0],
+        "engram_max_ngram_size": 3, "engram_vocab_size": 20, "engram_n_heads": 2,
+        "engram_head_dim": 8}"#,
+    )
+    .unwrap();
+    let mult = vec![vec![3i64, 5, 7]];
+    let on = (&gpu.ctx, &gpu.engine);
+
+    // 1. Valid checkpoint loads; bad multipliers and empty/mismatched forward inputs return Err.
+    let valid_path = write_tiny_deepseek_checkpoint(dir.path(), "valid.safetensors", |_| {});
+    let valid_cp = Arc::new(MxCheckpoint::open(&valid_path).unwrap());
+    for bad_mult in [vec![], vec![vec![3, 5]], vec![vec![3, 5, 7], vec![3, 5, 7]]] {
+        let err = DeepseekText::load(on, &valid_cp, &config, bad_mult, (0..1, 2))
+            .err()
+            .expect("bad multipliers must fail");
+        assert!(err.contains("multipliers"), "{err}");
+    }
+    let model = DeepseekText::load(on, &valid_cp, &config, mult.clone(), (0..1, 2)).unwrap();
+    let mut noop = |_: &str, _: Seen<'_>| Ok(());
+    assert!(model.forward(&[], (&[], 0), false, &mut noop).is_err());
+    assert!(model.forward(&[1, 2], (&[1], 0), false, &mut noop).is_err());
+    let logits = model
+        .forward(&[1, 2], (&[1, 2], 0), false, &mut noop)
+        .unwrap();
+    let logits = pollster::block_on(logits.to_vec(&gpu.ctx)).unwrap();
+    assert_eq!(logits.len(), 2 * config.vocab_size);
+    assert!(logits.iter().all(|v| v.is_finite()));
+
+    // 2. Swapped attn.wq_b.weight and head.weight are rejected before loading.
+    for (target, swapped) in [
+        ("layers.0.attn.wq_b.weight", vec![32, 64]),
+        ("head.weight", vec![64, 32]),
+    ] {
+        let p = write_tiny_deepseek_checkpoint(
+            dir.path(),
+            &format!("swap-{target}.safetensors"),
+            |t| {
+                for (name, shape, _) in t.iter_mut() {
+                    if *name == target {
+                        *shape = swapped.clone();
+                    }
+                }
+            },
+        );
+        let cp = Arc::new(MxCheckpoint::open(&p).unwrap());
+        let err = DeepseekText::load(on, &cp, &config, mult.clone(), (0..1, 2))
+            .err()
+            .expect("swapped weight must fail");
+        assert!(err.contains(target), "{err}");
+    }
+
+    // 3. Non-exact f16 value in shared expert is rejected at load naming the weight.
+    let shared_bad =
+        write_tiny_deepseek_checkpoint(dir.path(), "shared-inexact.safetensors", |t| {
+            for (name, _, vals) in t.iter_mut() {
+                if *name == "layers.0.ffn.shared_experts.w3.weight" {
+                    vals[0] = 1.0 + 2.0f32.powi(-14);
+                }
+            }
+        });
+    let cp = Arc::new(MxCheckpoint::open(&shared_bad).unwrap());
+    let err = DeepseekText::load(on, &cp, &config, mult.clone(), (0..1, 2))
+        .err()
+        .expect("inexact shared expert must fail");
+    assert!(
+        err.contains("layers.0.ffn.shared_experts.w3.weight"),
+        "{err}"
+    );
+
+    // 4. Non-exact f16 value in routed experts is rejected when loaded, naming the weight.
+    let routed_bad =
+        write_tiny_deepseek_checkpoint(dir.path(), "routed-inexact.safetensors", |t| {
+            for (name, _, vals) in t.iter_mut() {
+                if *name == "layers.0.ffn.experts.0.w1.weight"
+                    || *name == "layers.0.ffn.experts.1.w1.weight"
+                {
+                    vals[0] = 1.0 + 2.0f32.powi(-14);
+                }
+            }
+        });
+    let cp = Arc::new(MxCheckpoint::open(&routed_bad).unwrap());
+    let model = DeepseekText::load(on, &cp, &config, mult, (0..1, 2)).unwrap();
+    let err = model
+        .forward(&[1], (&[1], 0), false, &mut noop)
+        .expect_err("inexact routed expert must fail");
+    assert!(err.contains(".w1.weight"), "{err}");
 }

@@ -451,4 +451,56 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         assert!(MxCheckpoint::open(&path).is_err());
     }
+
+    #[test]
+    fn broken_fp4_shapes_empty_giant_tables_and_f16_overflow_return_err_or_inexact() {
+        // Empty shape on an FP4 weight is refused at open instead of panicking.
+        let fp4_empty = Scratch::new("mx-fp4-empty");
+        write(&fp4_empty.0, &[("w.weight", "I8", &[], vec![0])]);
+        assert!(MxCheckpoint::open(&fp4_empty.0).is_err());
+
+        // Last axis of 2^63 overflows n * 2 and is refused at open.
+        let fp4_huge = Scratch::new("mx-fp4-huge");
+        write(
+            &fp4_huge.0,
+            &[("w.weight", "I8", &[0, 1usize << 63], vec![])],
+        );
+        assert!(MxCheckpoint::open(&fp4_huge.0).is_err());
+
+        // 0 rows x 2^60 cols rejects out-of-range ids before allocating.
+        let giant_empty = Scratch::new("mx-giant-empty");
+        write(
+            &giant_empty.0,
+            &[("t.weight", "F32", &[0, 1usize << 60], vec![])],
+        );
+        let c = MxCheckpoint::open(&giant_empty.0).unwrap();
+        assert!(c
+            .rows("t.weight", &[0])
+            .is_err_and(|e| e.contains("0 rows and not 0")));
+
+        // Infinity and finite values past f16 max (65504) are never exact_in_f16.
+        let overflow = Scratch::new("mx-f16-overflow");
+        let inf_bytes: Vec<u8> = [f32::INFINITY, f32::NEG_INFINITY, 100_000.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        write(
+            &overflow.0,
+            &[
+                ("inf", "F32", &[1], f32::INFINITY.to_le_bytes().to_vec()),
+                (
+                    "ninf",
+                    "F32",
+                    &[1],
+                    f32::NEG_INFINITY.to_le_bytes().to_vec(),
+                ),
+                ("big", "F32", &[1], 100_000.0f32.to_le_bytes().to_vec()),
+                ("all", "F32", &[3], inf_bytes),
+            ],
+        );
+        let c = MxCheckpoint::open(&overflow.0).unwrap();
+        for name in ["inf", "ninf", "big", "all"] {
+            assert!(!c.values(name).unwrap().exact_in_f16, "{name}");
+        }
+    }
 }

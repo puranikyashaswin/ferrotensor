@@ -420,4 +420,27 @@ mod tests {
             Err(MxError::NaN { .. })
         ));
     }
+
+    #[test]
+    fn exact_f16_rejects_infinity_and_f16_overflow() {
+        assert!(matches!(
+            exact_f16(f32::INFINITY, 0, 0),
+            Err(MxError::NotExactInF16 { .. })
+        ));
+        assert!(matches!(
+            exact_f16(f32::NEG_INFINITY, 0, 0),
+            Err(MxError::NotExactInF16 { .. })
+        ));
+        // 6.0 * 2^14 = 98304 exceeds f16::MAX (65504) and rounds to +inf.
+        let sixes = vec![0x77u8; 16];
+        assert!(matches!(
+            mxfp4_to_f16(&sixes, &[127 + 14], 1, 32),
+            Err(MxError::NotExactInF16 { .. })
+        ));
+        // 448.0 * 2^8 = 114688 exceeds f16::MAX and rounds to +inf.
+        assert!(matches!(
+            fp8_blocks_to_f16(&[0x7E], &[127 + 8], 1, 1, 32),
+            Err(MxError::NotExactInF16 { .. })
+        ));
+    }
 }

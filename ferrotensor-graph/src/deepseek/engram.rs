@@ -340,4 +340,10 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn engram_layout_rejects_huge_head_count_without_panicking() {
+        let err = EngramLayout::new(&[1], 4, 1usize << 60, 50, &[1_000]).unwrap_err();
+        assert!(err.contains("primes add up to more than"), "{err}");
+    }
 }

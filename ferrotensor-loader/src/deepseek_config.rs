@@ -116,5 +116,16 @@ mod tests {
         let odd = SMALL.replace("\"o_groups\": 2", "\"o_groups\": 3");
         assert!(TextConfig::read(&odd).is_err_and(|e| e.contains("3 groups")));
         assert!(TextConfig::read("{}").is_err());
+        for bad in [
+            SMALL.replace("\"n_layers\": 2", "\"n_layers\": 0"),
+            SMALL.replace("\"window_size\": 8", "\"window_size\": 0"),
+            SMALL.replace("\"rope_head_dim\": 16", "\"rope_head_dim\": 0"),
+            SMALL.replace("\"rope_head_dim\": 16", "\"rope_head_dim\": 15"),
+            SMALL.replace("\"rope_head_dim\": 16", "\"rope_head_dim\": 64"),
+            SMALL.replace("\"n_activated_experts\": 2", "\"n_activated_experts\": 0"),
+            SMALL.replace("\"n_activated_experts\": 2", "\"n_activated_experts\": 9"),
+        ] {
+            assert!(TextConfig::read(&bad).is_err(), "{bad}");
+        }
     }
 }
