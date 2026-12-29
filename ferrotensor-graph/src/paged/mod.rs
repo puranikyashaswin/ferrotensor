@@ -782,6 +782,11 @@ impl Conversations {
         let _ = self.book.keep(sequence);
     }
 
+    /// Keeps the pages of `sequence` as a shared prefix for other conversations.
+    pub fn keep_branch(&mut self, sequence: &Sequence) {
+        let _ = self.book.keep_branch(sequence);
+    }
+
     /// Ends `sequence`.
     pub fn finish(&mut self, sequence: Sequence) {
         self.book.finish(sequence);

@@ -723,8 +723,17 @@ pub fn parse_nvidia_smi_total_mib(output: &str) -> Result<u64, String> {
 }
 
 pub(crate) fn nvidia_smi_total_mib() -> Result<u64, String> {
+    nvidia_smi_query_mib("memory.total")
+}
+
+pub(crate) fn nvidia_smi_free_mib() -> Result<u64, String> {
+    nvidia_smi_query_mib("memory.free")
+}
+
+fn nvidia_smi_query_mib(field: &str) -> Result<u64, String> {
+    let query = format!("--query-gpu={field}");
     let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .args([query.as_str(), "--format=csv,noheader,nounits"])
         .output()
         .map_err(|e| format!("cannot run nvidia-smi: {e}"))?;
     if !out.status.success() {
