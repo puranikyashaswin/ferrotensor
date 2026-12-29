@@ -120,7 +120,8 @@ fn paged_selected_decode(
         let g = i / chunk_len;
         let j = i % chunk_len;
         if (ps_ok[j] != 0u) {
-            ps_sc[g * PS_CHUNK + j] = exp(ps_sc[g * PS_CHUNK + j] - ps_m[g]);
+            let s = ps_sc[g * PS_CHUNK + j];
+            ps_sc[g * PS_CHUNK + j] = select(exp(s - ps_m[g]), 0.0, bitcast<u32>(s) == 0xff800000u);
         } else {
             ps_sc[g * PS_CHUNK + j] = 0.0;
         }
@@ -180,6 +181,7 @@ fn paged_selected_reduce(
     if (lid >= d4) { return; }
     let bh = wg.x;
     var found = false;
+    var seen_neg_inf = false;
     var m = PS_NEG_MAX;
     for (var c = 0u; c < chunks; c++) {
         let ml = ps_ml[bh * chunks + c];
@@ -190,6 +192,8 @@ fn paged_selected_reduce(
             } else {
                 m = max(m, ml.x);
             }
+        } else if (bitcast<u32>(ml.x) == 0xff800000u) {
+            seen_neg_inf = true;
         }
     }
     var l_sum = 0.0;
@@ -204,5 +208,7 @@ fn paged_selected_reduce(
             }
         }
     }
-    ps_o[bh * d4 + lid] = select(vec4<f32>(0.0), o / l_sum, found);
+    let nan_bits = 0x7fc00000u | (ps_params[1].w & 0u);
+    let fallback = bitcast<vec4<f32>>(select(vec4<u32>(0u), vec4<u32>(nan_bits), vec4<bool>(seen_neg_inf)));
+    ps_o[bh * d4 + lid] = select(fallback, o / l_sum, found);
 }

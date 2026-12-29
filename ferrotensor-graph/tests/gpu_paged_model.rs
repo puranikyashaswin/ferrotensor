@@ -466,6 +466,8 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
     //     whereas M = 1 uses f32-input matvec. The limit is strictly twice the ordinary
     //     whole-pass path's largest error against the exact f64 reference on the same
     //     turn-1 and turn-2 sequences (no arbitrary floor).
+    //     Measured on NVIDIA H100 NVL (Vulkan 620.70.10): ordinary_vs_f64 = 7.365e-4,
+    //     ours_vs_f64 = 6.74e-4 (parts of 1000) / 7.37e-4 (parts of 77), 2 * ordinary = 1.473e-3.
     let llama_f16 = common::build_model(&gpu, dir.path(), None, true);
     let f16_embed = llama_f16.embed_tokens.data.dtype == DType::FP16;
     let whole_f64 = |ids: &[u32]| llama_f64_last_logits(&weights, ids, true, f16_embed);
