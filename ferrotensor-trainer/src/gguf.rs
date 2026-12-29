@@ -618,13 +618,10 @@ fn tokenizer_metadata(
     }
     let jinja = model_dir.join("chat_template.jinja");
     let jinja_text = if jinja.is_file() {
-        match std::fs::read_to_string(&jinja) {
-            Ok(text) => Some(text),
-            Err(e) => {
-                eprintln!("warning: cannot read {}: {e}", jinja.display());
-                None
-            }
-        }
+        Some(
+            std::fs::read_to_string(&jinja)
+                .map_err(|e| format!("cannot read {}: {e}", jinja.display()))?,
+        )
     } else {
         None
     };
@@ -664,14 +661,12 @@ fn tokenizer_metadata(
         if template_json.is_file() {
             let text = std::fs::read_to_string(&template_json)
                 .map_err(|e| format!("cannot read {}: {e}", template_json.display()))?;
-            template = ferrotensor_loader::chat_template::ChatTemplate::primary_source_from_texts(
-                None,
-                Some(&text),
-            )
-            .ok()
-            .flatten()
-            .or_else(|| serde_json::from_str::<String>(&text).ok())
-            .filter(|s| !s.trim().is_empty());
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e}", template_json.display()))?;
+            template = value
+                .get("chat_template")
+                .and_then(extract_chat_template_str)
+                .or_else(|| extract_chat_template_str(&value));
         }
     }
     if let Some(template) = template {
@@ -681,6 +676,38 @@ fn tokenizer_metadata(
         ));
     }
     Ok(metadata)
+}
+
+fn extract_chat_template_str(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        serde_json::Value::Array(items) => {
+            if let Some(default_item) = items.iter().find(|item| {
+                item.get("name").and_then(serde_json::Value::as_str) == Some("default")
+            }) {
+                return default_item
+                    .get("template")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+            }
+            items
+                .iter()
+                .find_map(|item| {
+                    item.get("template")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| item.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(str::to_string)
+        }
+        serde_json::Value::Object(map) => map
+            .get("default")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// Everything before the tensor data: magic, version, counts, metadata and

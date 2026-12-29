@@ -8,7 +8,7 @@ use crate::{
 use ferrotensor_graph::family::FamilySpec;
 use ferrotensor_loader::{Lfm2Config, Tokenizer};
 use ferrotensor_trainer::data::{
-    build_preference_pairs, read_preference_records, shuffled_indices, PreferenceRecord,
+    build_preference_pairs_with_format, read_preference_records, shuffled_indices, PreferenceRecord,
 };
 use ferrotensor_trainer::default_head_memory_limit;
 use ferrotensor_trainer::dpo::{eval_dpo_within, MAX_PAIRS_PER_PASS};
@@ -157,24 +157,29 @@ pub fn read_records(args: &DataArgs) -> Result<Vec<PreferenceRecord>> {
     Ok(records)
 }
 
-/// Tokenizes `records` into pairs, each side cut to `--seq-len` tokens.
+/// Tokenizes `records` into pairs, also returning whether the shipped template was used.
 ///
 /// # Errors
-///
-/// When `--seq-len` is past the model's positions, a text does not encode,
-/// or every pair loses its whole response to the cut.
+/// When `--seq-len` is past the model's positions, a text does not encode, or every pair is cut off.
 pub fn build_pairs(
     records: &[PreferenceRecord],
     args: &DataArgs,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
     family: &FamilySpec,
-) -> Result<Vec<PreferencePair>> {
+    allow_shipped: bool,
+) -> Result<(Vec<PreferencePair>, bool, Option<String>)> {
     family
         .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
-    let pairs = build_preference_pairs(records, tokenizer, !args.no_chat_template, args.seq_len)
-        .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
+    let (pairs, shipped, warning) = build_preference_pairs_with_format(
+        records,
+        tokenizer,
+        !args.no_chat_template,
+        allow_shipped,
+        args.seq_len,
+    )
+    .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
     if pairs.is_empty() {
         return Err(unmet(format!(
             "{} produced no usable pairs (every response is cut off by --seq-len {})",
@@ -182,7 +187,7 @@ pub fn build_pairs(
             args.seq_len
         )));
     }
-    Ok(pairs)
+    Ok((pairs, shipped, warning))
 }
 
 /// The pairs of one epoch in shuffled order, `batch_size` at a time.
@@ -239,13 +244,17 @@ pub fn eval_means(
 /// When the pairs or the adapter do not load, or a readback fails.
 pub fn eval(args: &EvalArgs, base: &Loaded, records: &[PreferenceRecord]) -> Result<()> {
     let beta = args.data.dpo_beta;
-    let pairs = build_pairs(
+    let (pairs, _, warning) = build_pairs(
         records,
         &args.data,
         &base.tokenizer,
         &base.config,
         &base.family,
+        true,
     )?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {

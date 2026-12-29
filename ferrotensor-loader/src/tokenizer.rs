@@ -781,36 +781,31 @@ impl Tokenizer {
         &crate::chat_template::ChatTemplate,
         crate::chat_template::Value,
     )> {
+        use crate::chat_template::Value;
         let (template, source) = self.released_template.as_ref()?;
-        let knows_developer = template.handles_developer_role();
-        let reads_reasoning = Self::template_reads_reasoning_content(source);
-        let list: Vec<crate::chat_template::Value> = messages
+        let knows_dev = template.handles_developer_role();
+        let reads_rc = Self::template_reads_reasoning_content(source);
+        let list = messages
             .iter()
             .map(|&(role, content)| {
-                let role = if role == "developer" && !knows_developer {
+                let role = if role == "developer" && !knows_dev {
                     "system"
                 } else {
                     role
                 };
-                if role == "assistant" && reads_reasoning {
+                if role == "assistant" && reads_rc {
                     if let Some((reasoning, answer)) = Self::split_think_block(content) {
-                        return crate::chat_template::Value::dict([
-                            ("role", crate::chat_template::Value::str(role)),
-                            ("content", crate::chat_template::Value::str(answer)),
-                            (
-                                "reasoning_content",
-                                crate::chat_template::Value::str(reasoning),
-                            ),
+                        return Value::dict([
+                            ("role", Value::str(role)),
+                            ("content", Value::str(answer)),
+                            ("reasoning_content", Value::str(reasoning)),
                         ]);
                     }
                 }
-                crate::chat_template::Value::dict([
-                    ("role", crate::chat_template::Value::str(role)),
-                    ("content", crate::chat_template::Value::str(content)),
-                ])
+                Value::dict([("role", Value::str(role)), ("content", Value::str(content))])
             })
             .collect();
-        Some((template, crate::chat_template::Value::list(list)))
+        Some((template, Value::list(list)))
     }
 
     fn released_template_extra(
@@ -989,18 +984,6 @@ impl Tokenizer {
         self.chat_template().unwrap_or(ChatTemplate::ChatMl)
     }
 
-    /// Identifier of the chat template used when encoding training rows:
-    /// `"model"` when the model ships its own Jinja chat template, else the
-    /// slug of [`chat_template_or_chatml`](Self::chat_template_or_chatml).
-    #[must_use]
-    pub fn training_chat_template_slug(&self) -> &'static str {
-        if self.has_released_chat_template() {
-            "model"
-        } else {
-            self.chat_template_or_chatml().slug()
-        }
-    }
-
     /// The `(bos_token_id, bos_token_str)` prepended by the tokenizer's
     /// post-processor when `encode` runs on a bare prompt, if any.
     #[must_use]
@@ -1070,33 +1053,29 @@ impl Tokenizer {
         let p_false = self
             .render_released_messages_with(prompt_messages, false)?
             .ok_or_else(|| "missing released chat template".to_string())?;
-        let (p_true, p_true_spans) = self
+        let (p_true, spans) = self
             .render_released_messages_with_spans(prompt_messages, true)?
             .ok_or_else(|| "missing released chat template".to_string())?;
         let mut common_len = if p_true.starts_with(&p_false) {
             p_false.len()
         } else {
-            let eos = self.released_eos_str.as_deref().filter(|e| !e.is_empty());
-            eos.and_then(|eos| {
-                let before_eos = p_false.trim_end_matches(['\r', '\n']).strip_suffix(eos)?;
-                if p_true.starts_with(before_eos) {
-                    Some(before_eos.len())
-                } else {
-                    let trimmed = before_eos.trim_end_matches(['\r', '\n']);
-                    p_true.starts_with(trimmed).then_some(trimmed.len())
-                }
-            })
-            .ok_or_else(|| {
-                "chat template generation prompt does not extend prompt prefix; cannot determine assistant header"
-                    .to_string()
-            })?
+            self.released_eos_str
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .and_then(|eos| p_false.trim_end_matches(['\r', '\n']).strip_suffix(eos))
+                .and_then(|b| {
+                    let t = b.trim_end_matches(['\r', '\n']);
+                    if p_true.starts_with(b) { Some(b.len()) } else { p_true.starts_with(t).then_some(t.len()) }
+                })
+                .ok_or_else(|| {
+                    "chat template generation prompt does not extend prompt prefix; cannot determine assistant header"
+                        .to_string()
+                })?
         };
-        // Templates that always open the assistant turn (ignoring `add_generation_prompt`)
-        // have `p_false == p_true`; detect the unconditional header after the last prompt turn.
         if common_len == p_true.len() {
-            if let Some(last_end) = p_true_spans.turns.iter().flatten().map(|&(_, e)| e).max() {
-                if last_end < p_true.len() && !p_true[last_end..].trim().is_empty() {
-                    common_len = last_end;
+            if let Some(end) = spans.turns.iter().flatten().map(|&(_, e)| e).max() {
+                if end < p_true.len() && !p_true[end..].trim().is_empty() {
+                    common_len = end;
                 }
             }
         }
@@ -1110,25 +1089,21 @@ impl Tokenizer {
         gen_header: &str,
         role_header: &str,
     ) -> Option<usize> {
-        if !gen_header.contains("<think>") {
-            return turn_raw.starts_with(gen_header).then_some(gen_header.len());
-        }
-        if !turn_raw.starts_with(role_header) {
-            return None;
-        }
         if turn_raw.starts_with(gen_header) {
             return Some(gen_header.len());
         }
-        let (rest_turn, rest_gen) = (
+        if !gen_header.contains("<think>") || !turn_raw.starts_with(role_header) {
+            return None;
+        }
+        let (rt, rg) = (
             &turn_raw[role_header.len()..],
             &gen_header[role_header.len()..],
         );
-        for tag in ["<think>\r\n", "<think>\n", "<think>"] {
-            if rest_turn.starts_with(tag) && rest_gen.starts_with(tag) {
-                return Some(role_header.len() + tag.len());
-            }
-        }
-        Some(role_header.len())
+        let extra = ["<think>\r\n", "<think>\n", "<think>"]
+            .iter()
+            .find_map(|tag| (rt.starts_with(tag) && rg.starts_with(tag)).then_some(tag.len()))
+            .unwrap_or(0);
+        Some(role_header.len() + extra)
     }
 
     fn released_assistant_reply_span(
@@ -1146,15 +1121,15 @@ impl Tokenizer {
             if gs < turn_start || ge <= gs || ge > turn_end {
                 return Err("chat template generation span is out of bounds".to_string());
             }
-            if gs > turn_start {
-                return Ok((gs, ge));
-            }
-            let hdr_len =
+            let hdr = if gs > turn_start {
+                0
+            } else {
                 Self::released_assistant_header_len(&full_raw[gs..ge], gen_header, role_header)
-                    .unwrap_or(0);
-            return Ok((gs + hdr_len, ge));
+                    .unwrap_or(0)
+            };
+            return Ok((gs + hdr, ge));
         }
-        let hdr_len = Self::released_assistant_header_len(
+        let hdr = Self::released_assistant_header_len(
             &full_raw[turn_start..turn_end],
             gen_header,
             role_header,
@@ -1162,7 +1137,7 @@ impl Tokenizer {
         .ok_or_else(|| {
             "chat template assistant turn does not start with expected assistant header".to_string()
         })?;
-        Ok((turn_start + hdr_len, turn_end))
+        Ok((turn_start + hdr, turn_end))
     }
 
     fn render_exchange_turn_with_spans(
@@ -1205,12 +1180,8 @@ impl Tokenizer {
             let (prefix_common, mut gen_header, mut role_header) =
                 self.released_generation_header(prompt_messages)?;
             let p_true = format!("{prefix_common}{gen_header}");
-            let think_parts = Self::split_think_block(text);
             if gen_header.contains("</think>") && text.contains("</think>") {
-                return Err(
-                    "chat template closes </think> in the generation prompt and cannot train a response containing <think> reasoning"
-                        .to_string(),
-                );
+                return Err("chat template closes </think> in the generation prompt".to_string());
             }
             let k = prompt_messages.len();
             let (full_raw, spans) = self.render_exchange_turn_with_spans(prompt_messages, text)?;
@@ -1286,14 +1257,14 @@ impl Tokenizer {
                 if let Ok((alt_full, alt_spans)) =
                     self.render_exchange_turn_with_spans(prompt_messages, alt)
                 {
-                    let alt_turn = alt_spans
+                    if let Some(alt_turn) = alt_spans
                         .turns
                         .get(k)
                         .copied()
                         .flatten()
                         .and_then(|(s, e)| alt_full.get(s..e))
-                        .or_else(|| alt_full.strip_prefix(&prefix_common));
-                    if let Some(alt_turn) = alt_turn {
+                        .or_else(|| alt_full.strip_prefix(&prefix_common))
+                    {
                         let common: usize = turn_raw
                             .chars()
                             .zip(alt_turn.chars())
@@ -1309,13 +1280,8 @@ impl Tokenizer {
                     }
                 }
             }
-            let probe_differs = |probe_text: &str| -> bool {
-                self.render_exchange_turn_with_spans(prompt_messages, probe_text)
-                    .is_ok_and(|(alt_full, _)| alt_full != full_raw)
-            };
             let reconstructed_reply;
-            let reads_rc = Self::template_reads_reasoning_content(source);
-            if !reads_rc
+            if !Self::template_reads_reasoning_content(source)
                 && p_true.contains("<think>")
                 && text.contains("</think>")
                 && !reply_slice.contains("</think>")
@@ -1340,32 +1306,20 @@ impl Tokenizer {
                 reconstructed_reply = format!("{body}{stop_suffix}");
                 reply_slice = &reconstructed_reply;
                 in_place_start = None;
-            } else if let Some((reasoning, answer)) = think_parts {
-                let lost_reasoning = !reasoning.trim().is_empty()
-                    && !reply_slice.contains(reasoning.trim())
-                    && !probe_differs(answer);
-                let lost_answer = !answer.trim().is_empty()
-                    && !reply_slice.contains(answer.trim())
-                    && !probe_differs(&format!("<think>\n{reasoning}\n</think>\n"));
-                if lost_reasoning || lost_answer || (!reads_rc && !reply_slice.contains("</think>"))
-                {
-                    return Err("chat template dropped part of assistant response".to_string());
-                }
-            } else if let Some((before_close, after_close)) = text.split_once("</think>") {
-                if (!before_close.trim().is_empty() && !reply_slice.contains(before_close.trim()))
-                    || (!after_close.trim().is_empty() && !reply_slice.contains(after_close.trim()))
-                    || reply_slice.matches("</think>").count() != text.matches("</think>").count()
-                {
-                    return Err(
-                        "chat template altered or dropped part of assistant response containing </think>"
-                            .to_string(),
-                    );
-                }
-            } else if !text.trim().is_empty()
-                && !reply_slice.contains(text.trim())
-                && !probe_differs("")
-            {
-                return Err("chat template dropped assistant response text".to_string());
+            }
+            let whole_preserved = reply_slice.contains(text)
+                || ["<think>\r\n", "<think>\n", "<think>"].iter().any(|tag| {
+                    p_true.ends_with(tag)
+                        && text
+                            .strip_prefix(tag)
+                            .is_some_and(|rest| reply_slice.contains(rest))
+                });
+            let think_count_ok = !text.contains("</think>")
+                || reply_slice.matches("</think>").count() == text.matches("</think>").count();
+            if !whole_preserved || !think_count_ok {
+                return Err(
+                    "chat template altered or dropped part of the assistant response".to_string(),
+                );
             }
             if reply_slice.is_empty() {
                 return Err("chat template produced an empty assistant reply".to_string());
@@ -1427,14 +1381,26 @@ impl Tokenizer {
             .map(|&(_, content)| content)
             .collect();
         let prompt_ids = self.encode_conversation(system, &turns)?;
+        let reply_ids = self.encode_reply(text)?;
+        Ok((prompt_ids, reply_ids))
+    }
+
+    /// The token ids of an assistant reply that follows a prompt of the
+    /// detected chat template (ChatML when none is detected), closed by the
+    /// stop token.
+    ///
+    /// # Errors
+    ///
+    /// If the Hugging Face tokenizer fails to encode the text.
+    pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
         // Mistral writes a space between `[/INST]` and the reply.
-        let mut reply_ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
+        let mut ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
             self.encode_continuation(&format!(" {text}"))?
         } else {
             self.encode_continuation(text)?
         };
-        reply_ids.push(self.chat_stop_token_id());
-        Ok((prompt_ids, reply_ids))
+        ids.push(self.chat_stop_token_id());
+        Ok(ids)
     }
 
     /// The stop token id of the detected chat template when present in the

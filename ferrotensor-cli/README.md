@@ -431,9 +431,9 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
   difference in percent.
 - `--lite` is refused; it sets memory flags itself.
 - When fine-tuning a base model whose chat stop token was not trained during
-  pretraining, add `lm_head` to `--lora-targets` (on base `Qwen2.5-0.5B`,
-  1 of 10 unseen answers stopped with the default targets and 10 of 10 stopped
-  when `lm_head` was included).
+  pretraining, add `lm_head` to `--lora-targets` (on an NVIDIA H100 NVL with
+  base `Qwen2.5-0.5B`, 1 of 10 unseen answers stopped with the default targets
+  and 10 of 10 stopped when `lm_head` was included).
 
 On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for
 SmolLM2-135M and 360M, and 4 × 2 for SmolLM2-1.7B, which peaked at 15,064 MiB;

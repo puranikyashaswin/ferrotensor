@@ -5270,9 +5270,10 @@ fn b4_lora_targets_help_mentions_lm_head_and_base_model_stop_counts() {
         let flag_help = &section[..next_flag];
         assert!(
             flag_help.contains("lm_head")
+                && flag_help.contains("NVIDIA H100 NVL")
                 && flag_help.contains("1 of 10")
                 && flag_help.contains("10 of 10"),
-            "{sub} --lora-targets help must state lm_head and both 1 of 10 and 10 of 10 counts:\n{flag_help}"
+            "{sub} --lora-targets help must state lm_head, NVIDIA H100 NVL, and both 1 of 10 and 10 of 10 counts:\n{flag_help}"
         );
     }
 }

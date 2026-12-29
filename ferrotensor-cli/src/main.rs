@@ -73,8 +73,8 @@ use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_p
 use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
-    build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
-    FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    default_head_memory_limit, supervised_head_loss, DataLoader, Dataset, FileGradSyncConfig,
+    GradScaler, PreferencePair, TextDataset, Trainer,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -632,8 +632,9 @@ struct TrainArgs {
     lora_alpha: f32,
     /// Comma-separated projections that get LoRA adapters. On a base model
     /// whose chat stop token was not trained during pretraining, include
-    /// `lm_head` (on base `Qwen2.5-0.5B`, answers stopped on 1 of 10 unseen
-    /// prompts with the default targets and 10 of 10 when `lm_head` was added).
+    /// `lm_head` (on an NVIDIA H100 NVL with base `Qwen2.5-0.5B`, answers
+    /// stopped on 1 of 10 unseen prompts with the default targets and 10 of 10
+    /// when `lm_head` was added).
     #[arg(
         long,
         value_delimiter = ',',
@@ -1821,6 +1822,20 @@ fn load_dataset_with_family(
     config: &Lfm2Config,
     family: &FamilySpec,
 ) -> Result<TextDataset> {
+    let (ds, _, warning) = load_dataset_with_format(args, tokenizer, config, family, true)?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    Ok(ds)
+}
+
+fn load_dataset_with_format(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+    family: &FamilySpec,
+    allow_shipped: bool,
+) -> Result<(TextDataset, bool, Option<String>)> {
     let path = &args.data;
     if !path.is_file() {
         return Err(unmet(format!(
@@ -1847,24 +1862,33 @@ fn load_dataset_with_family(
     }
     let chat = !args.no_chat_template;
     let seq = args.seq_len;
+    let (mut used_shipped, mut warning) = (false, None);
     let ds = match (args.task, ext.as_str()) {
-        (Task::Sft, "json") => load_json_sft(path, tokenizer, chat, seq)?,
         (Task::Sft, "txt" | "bin") => {
             return Err(unmet(
                 "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
             ))
         }
-        (Task::Sft, _) => {
-            TextDataset::from_jsonl_sft(path, tokenizer, chat, seq).map_err(|e| {
+        (Task::Sft, ext_s) => {
+            let (ds, shipped, warn) = TextDataset::from_sft_file(
+                path,
+                ext_s == "json",
+                tokenizer,
+                chat,
+                allow_shipped,
+                seq,
+            )
+            .map_err(|e| {
                 let message = format!("{}: {e}", path.display());
-                // The reader marks a line that does not parse as InvalidData;
-                // the caller fixes that file, so it is not a runtime failure.
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     unmet(message)
                 } else {
                     message.into()
                 }
-            })?
+            })?;
+            used_shipped = shipped;
+            warning = warn;
+            ds
         }
         (Task::Dpo, _) => {
             return Err(unmet(
@@ -1918,54 +1942,21 @@ fn load_dataset_with_family(
             path.display()
         )));
     }
-    Ok(ds)
-}
-
-fn load_json_sft(
-    path: &Path,
-    tokenizer: &Tokenizer,
-    chat: bool,
-    seq: usize,
-) -> Result<TextDataset> {
-    #[derive(serde::Deserialize)]
-    struct Sample {
-        prompt: String,
-        response: String,
-        #[serde(default)]
-        system: Option<String>,
-    }
-    let content = fs::read_to_string(path)?;
-    let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
-        unmet(format!(
-            "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
-            path.display()
-        ))
-    })?;
-    let mut ds = TextDataset::new();
-    for (i, s) in samples.into_iter().enumerate() {
-        if let Some(ex) = build_sft_example(
-            tokenizer,
-            &s.prompt,
-            &s.response,
-            s.system.as_deref(),
-            chat,
-            seq,
-        )
-        .map_err(|e| unmet(format!("{}: row {}: {e}", path.display(), i + 1)))?
-        {
-            ds.add_example(ex);
-        }
-    }
-    Ok(ds)
+    Ok((ds, used_shipped, warning))
 }
 
 fn training_chat_template_metadata(
     task: Task,
     no_chat_template: bool,
     tokenizer: &Tokenizer,
+    used_shipped_template: bool,
 ) -> String {
     if task != Task::Pretrain && !no_chat_template {
-        tokenizer.training_chat_template_slug().to_string()
+        if used_shipped_template {
+            "model".to_string()
+        } else {
+            tokenizer.chat_template_or_chatml().slug().to_string()
+        }
     } else {
         "none".to_string()
     }
@@ -3334,16 +3325,23 @@ async fn train_with_options(
     )
     .await?;
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
-    let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
-        let pairs = match &dpo_records {
-            Some(records) => dpo::build_pairs(
-                records,
-                &args.data,
-                &base.tokenizer,
-                &base.config,
-                &base.family,
-            )?,
-            None => Vec::new(),
+    let (mut dataset, pairs, eval_ds, eval_pairs, used_shipped_template) = if dpo_task {
+        let (pairs, used_shipped) = match &dpo_records {
+            Some(records) => {
+                let (p, s, w) = dpo::build_pairs(
+                    records,
+                    &args.data,
+                    &base.tokenizer,
+                    &base.config,
+                    &base.family,
+                    true,
+                )?;
+                if let Some(w) = w {
+                    eprintln!("{w}");
+                }
+                (p, s)
+            }
+            None => (Vec::new(), false),
         };
         let eval_pairs = match &dpo_eval_records {
             Some(records) => {
@@ -3352,35 +3350,53 @@ async fn train_with_options(
                     eval_args.data = path.clone();
                 }
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(dpo::build_pairs(
+                let (ep, _, ew) = dpo::build_pairs(
                     records,
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
                     &base.family,
-                )?)
+                    used_shipped,
+                )?;
+                if let Some(w) = ew {
+                    eprintln!("{w}");
+                }
+                Some(ep)
             }
             None => None,
         };
-        (TextDataset::new(), pairs, None, eval_pairs)
+        (TextDataset::new(), pairs, None, eval_pairs, used_shipped)
     } else {
-        let dataset =
-            load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
+        let (dataset, used_shipped, warn) = load_dataset_with_format(
+            &args.data,
+            &base.tokenizer,
+            &base.config,
+            &base.family,
+            true,
+        )?;
+        if let Some(w) = warn {
+            eprintln!("{w}");
+        }
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(load_dataset_with_family(
+                let (eds, _, ewarn) = load_dataset_with_format(
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
                     &base.family,
-                )?)
+                    used_shipped,
+                )?;
+                if let Some(w) = ewarn {
+                    eprintln!("{w}");
+                }
+                Some(eds)
             }
             None => None,
         };
-        (dataset, Vec::new(), eval_ds, None)
+        (dataset, Vec::new(), eval_ds, None, used_shipped)
     };
     // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
     let examples = if dpo_task { pairs.len() } else { dataset.len() };
@@ -3496,6 +3512,7 @@ async fn train_with_options(
         args.data.task,
         args.data.no_chat_template,
         &base.tokenizer,
+        used_shipped_template,
     ));
     let meta = LoraMetadata {
         rank: args.lora_rank,
@@ -5739,8 +5756,8 @@ mod tests {
     }
 
     #[test]
-    fn refused_template_row_exits_with_2_and_names_file_and_row_in_jsonl_json_and_dpo() {
-        let (dir, _, config) = dataset_fixture("refused-row");
+    fn unfitting_template_row_falls_back_whole_run_with_warning_in_jsonl_json_and_dpo() {
+        let (dir, _, config) = dataset_fixture("fallback-row");
         let tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
         let cfg_json = serde_json::json!({
             "bos_token": "<s>",
@@ -5754,56 +5771,75 @@ mod tests {
             Some(&cfg_json.to_string()),
         )
         .unwrap();
+        let family = family_spec(&config).unwrap();
 
+        // Response refused by the template falls back the whole run to develop's encoding with one warning.
         let jsonl = dir.join("sft.jsonl");
         fs::write(
             &jsonl,
-            "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}\n",
+            "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"ok\",\"response\":\"FORBIDDEN\"}\n",
         )
         .unwrap();
-        let err_jsonl = load_dataset(&sft_args(jsonl), &tokenizer, &config)
-            .err()
-            .expect("row 2 must be refused");
-        assert_eq!(Exit::for_error(err_jsonl.as_ref()), Exit::Unmet);
-        let msg_jsonl = err_jsonl.to_string();
+        let (ds_jsonl, shipped_jsonl, warn_jsonl) =
+            load_dataset_with_format(&sft_args(jsonl), &tokenizer, &config, &family, true).unwrap();
+        assert_eq!(ds_jsonl.len(), 2);
+        assert!(!shipped_jsonl);
+        let w = warn_jsonl.expect("warning for jsonl");
         assert!(
-            msg_jsonl.contains("sft.jsonl: line 2:") && msg_jsonl.contains("forbidden content"),
-            "{msg_jsonl}"
+            w.contains("1 of 2") && w.contains("line 2:") && w.contains("forbidden content"),
+            "{w}"
         );
 
         let json = dir.join("sft.json");
         fs::write(
             &json,
-            "[{\"prompt\":\"ok\",\"response\":\"yes\"},{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}]",
+            "[{\"prompt\":\"ok\",\"response\":\"yes\"},{\"prompt\":\"ok\",\"response\":\"FORBIDDEN\"}]",
         )
         .unwrap();
-        let err_json = load_dataset(&sft_args(json), &tokenizer, &config)
-            .err()
-            .expect("row 2 must be refused");
-        assert_eq!(Exit::for_error(err_json.as_ref()), Exit::Unmet);
-        let msg_json = err_json.to_string();
+        let (ds_json, shipped_json, warn_json) =
+            load_dataset_with_format(&sft_args(json), &tokenizer, &config, &family, true).unwrap();
+        assert_eq!(ds_json.len(), 2);
+        assert!(!shipped_json);
+        let w = warn_json.expect("warning for json");
         assert!(
-            msg_json.contains("sft.json: row 2:") && msg_json.contains("forbidden content"),
-            "{msg_json}"
+            w.contains("1 of 2") && w.contains("row 2:") && w.contains("forbidden content"),
+            "{w}"
         );
 
         let dpo_path = dir.join("prefs.jsonl");
         fs::write(
             &dpo_path,
-            "{\"prompt\":\"ok\",\"chosen\":\"a\",\"rejected\":\"b\"}\n{\"prompt\":\"FORBIDDEN\",\"chosen\":\"a\",\"rejected\":\"b\"}\n",
+            "{\"prompt\":\"ok\",\"chosen\":\"a\",\"rejected\":\"b\"}\n{\"prompt\":\"ok\",\"chosen\":\"FORBIDDEN\",\"rejected\":\"b\"}\n",
         )
         .unwrap();
         let mut dpo_args = sft_args(dpo_path);
         dpo_args.task = Task::Dpo;
         let records = dpo::read_records(&dpo_args).unwrap();
-        let family = family_spec(&config).unwrap();
-        let err_dpo = dpo::build_pairs(&records, &dpo_args, &tokenizer, &config, &family)
-            .expect_err("record 2 must be refused");
-        assert_eq!(Exit::for_error(err_dpo.as_ref()), Exit::Unmet);
-        let msg_dpo = err_dpo.to_string();
+        let (pairs, shipped_dpo, warn_dpo) =
+            dpo::build_pairs(&records, &dpo_args, &tokenizer, &config, &family, true).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(!shipped_dpo);
+        let w = warn_dpo.expect("warning for dpo");
         assert!(
-            msg_dpo.contains("prefs.jsonl: record 2:") && msg_dpo.contains("forbidden content"),
-            "{msg_dpo}"
+            w.contains("1 of 2") && w.contains("record 2:") && w.contains("forbidden content"),
+            "{w}"
+        );
+
+        // A prompt refused by the template still fails with exit code 2 naming file and line, as on develop.
+        let bad_prompt = dir.join("bad_prompt.jsonl");
+        fs::write(
+            &bad_prompt,
+            "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}\n",
+        )
+        .unwrap();
+        let err = load_dataset(&sft_args(bad_prompt), &tokenizer, &config)
+            .err()
+            .expect("refused prompt must fail");
+        assert_eq!(Exit::for_error(err.as_ref()), Exit::Unmet);
+        assert!(
+            err.to_string().contains("bad_prompt.jsonl: line 2:")
+                && err.to_string().contains("forbidden content"),
+            "{err}"
         );
 
         fs::remove_dir_all(&dir).unwrap();
@@ -7817,19 +7853,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            training_chat_template_metadata(Task::Sft, false, &tok),
+            training_chat_template_metadata(Task::Sft, false, &tok, true),
             "model"
         );
         assert_eq!(
-            training_chat_template_metadata(Task::Dpo, false, &tok),
+            training_chat_template_metadata(Task::Sft, false, &tok, false),
+            "chatml"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Dpo, false, &tok, true),
             "model"
         );
         assert_eq!(
-            training_chat_template_metadata(Task::Sft, true, &tok),
+            training_chat_template_metadata(Task::Sft, true, &tok, true),
             "none"
         );
         assert_eq!(
-            training_chat_template_metadata(Task::Pretrain, false, &tok),
+            training_chat_template_metadata(Task::Pretrain, false, &tok, false),
             "none"
         );
 

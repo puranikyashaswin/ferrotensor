@@ -267,6 +267,91 @@ impl TextDataset {
         )
     }
 
+    /// Reads an SFT `.jsonl` or `.json` file with one run-wide chat template decision,
+    /// returning `(dataset, used_shipped_template, optional_fallback_warning)`.
+    ///
+    /// # Errors
+    /// On I/O failure, malformed JSON/JSONL (`InvalidData`), or a row that fails legacy encoding.
+    pub fn from_sft_file<P: AsRef<Path>>(
+        path: P,
+        json_array: bool,
+        tokenizer: &Tokenizer,
+        use_chat: bool,
+        allow_shipped: bool,
+        max_len: usize,
+    ) -> Result<(Self, bool, Option<String>), std::io::Error> {
+        let content = fs::read_to_string(path)?;
+        let (records, label): (Vec<(usize, SftRecord)>, &str) = if json_array {
+            let samples: Vec<SftRecord> = serde_json::from_str(&content).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}"),
+                )
+            })?;
+            (
+                samples
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| (i + 1, s))
+                    .collect(),
+                "row",
+            )
+        } else {
+            let lines: Vec<(usize, &str)> = content
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| !l.trim().is_empty())
+                .collect();
+            let parsed = try_map(lines, |(n, line)| {
+                serde_json::from_str::<SftRecord>(line)
+                    .map(|r| (n + 1, r))
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "line {}: expected {{\"prompt\": ..., \"response\": ...}}: {e}",
+                                n + 1
+                            ),
+                        )
+                    })
+            })?;
+            (parsed, "line")
+        };
+        let (examples, shipped, warning) = encode_run_with_template_decision(
+            &records,
+            |_, (n, _)| *n,
+            label,
+            tokenizer,
+            use_chat && allow_shipped,
+            |(_, s)| {
+                build_sft_example(
+                    tokenizer,
+                    &s.prompt,
+                    &s.response,
+                    s.system.as_deref(),
+                    true,
+                    max_len,
+                )
+            },
+            |(_, s)| {
+                let (p, r) = render_legacy_sft_row(
+                    tokenizer,
+                    &s.prompt,
+                    &s.response,
+                    s.system.as_deref(),
+                    use_chat,
+                )?;
+                Ok(sft_example_from_tokens(p, r, max_len))
+            },
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok((
+            Self::owned(examples.into_iter().flatten().collect()),
+            shipped,
+            warning,
+        ))
+    }
+
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
     /// Uses chat-template encoding and response-only loss masks when `use_chat_template`.
     pub fn from_jsonl_sft<P: AsRef<Path>>(
@@ -275,47 +360,12 @@ impl TextDataset {
         use_chat_template: bool,
         max_len: usize,
     ) -> Result<Self, std::io::Error> {
-        #[derive(Deserialize)]
-        struct JsonlSample {
-            prompt: String,
-            response: String,
-            #[serde(default)]
-            system: Option<String>,
+        let (ds, _, warning) =
+            Self::from_sft_file(path, false, tokenizer, use_chat_template, true, max_len)?;
+        if let Some(w) = warning {
+            eprintln!("{w}");
         }
-
-        let content = fs::read_to_string(path)?;
-        let lines: Vec<(usize, &str)> = content
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .collect();
-        let parsed = try_map(lines, |(line_no, line)| {
-            let sample = serde_json::from_str::<JsonlSample>(line).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "line {}: expected {{\"prompt\": ..., \"response\": ...}}: {e}",
-                        line_no + 1
-                    ),
-                )
-            })?;
-            build_sft_example(
-                tokenizer,
-                &sample.prompt,
-                &sample.response,
-                sample.system.as_deref(),
-                use_chat_template,
-                max_len,
-            )
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("line {}: {e}", line_no + 1),
-                )
-            })
-        })?;
-        let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
-        Ok(Self::owned(samples))
+        Ok(ds)
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -593,6 +643,71 @@ pub fn build_sft_example(
         prompt_tokens,
         response_tokens,
         max_len,
+    ))
+}
+
+fn render_legacy_sft_row(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    response: &str,
+    system: Option<&str>,
+    use_chat: bool,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    if use_chat {
+        Ok((
+            tokenizer.encode_chat(system, prompt)?,
+            tokenizer.encode_reply(response)?,
+        ))
+    } else {
+        Ok((
+            tokenizer.encode(prompt)?,
+            tokenizer.encode_continuation(response)?,
+        ))
+    }
+}
+
+/// One run-wide decision across an SFT or DPO dataset: uses the shipped template
+/// if every row fits whole, else falls back the whole run to the legacy path and
+/// returns one warning message.
+fn encode_run_with_template_decision<T: Sync, R: Send>(
+    rows: &[T],
+    line_of: impl Fn(usize, &T) -> usize + Sync,
+    row_label: &str,
+    tokenizer: &Tokenizer,
+    try_shipped: bool,
+    encode_new: impl Fn(&T) -> Result<R, String> + Sync,
+    encode_legacy: impl Fn(&T) -> Result<R, String> + Sync,
+) -> Result<(Vec<R>, bool, Option<String>), String> {
+    let run_legacy = || {
+        try_map(rows.iter().enumerate().collect(), |(i, r)| {
+            encode_legacy(r).map_err(|e| format!("{row_label} {}: {e}", line_of(i, r)))
+        })
+    };
+    if !try_shipped || !tokenizer.has_released_chat_template() {
+        return Ok((run_legacy()?, false, None));
+    }
+    let Ok(attempted) = try_map(rows.iter().collect(), |r| {
+        Ok::<_, std::convert::Infallible>(encode_new(r))
+    });
+    let (mut mismatched, mut first_fail) = (0usize, None);
+    for ((i, r), res) in rows.iter().enumerate().zip(&attempted) {
+        if let Err(reason) = res {
+            mismatched += 1;
+            first_fail.get_or_insert((line_of(i, r), reason.as_str()));
+        }
+    }
+    if let Some((first_line, reason)) = first_fail {
+        let warn = format!(
+            "warning: {mismatched} of {} rows did not fit the model's chat template (first at {row_label} {first_line}: {reason}); formatting the whole run with {} instead",
+            rows.len(),
+            tokenizer.chat_template_or_chatml().name()
+        );
+        return Ok((run_legacy()?, false, Some(warn)));
+    }
+    Ok((
+        attempted.into_iter().collect::<Result<Vec<_>, _>>()?,
+        true,
+        None,
     ))
 }
 
@@ -1148,6 +1263,55 @@ pub fn read_preference_records<P: AsRef<Path>>(path: P) -> Result<Vec<Preference
     parse_preference_records(&content, json_array).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Tokenize `records` with one run-wide chat template decision, returning `(pairs, used_shipped, warning)`.
+///
+/// # Errors
+/// If a record fails even under the legacy path; the message names its position.
+pub fn build_preference_pairs_with_format(
+    records: &[PreferenceRecord],
+    tokenizer: &Tokenizer,
+    use_chat: bool,
+    allow_shipped: bool,
+    max_len: usize,
+) -> Result<(Vec<PreferencePair>, bool, Option<String>), String> {
+    let (built, shipped, warning) = encode_run_with_template_decision(
+        records,
+        |i, _| i + 1,
+        "record",
+        tokenizer,
+        use_chat && allow_shipped,
+        |r| {
+            build_preference_pair(
+                tokenizer,
+                &r.prompt,
+                &r.chosen,
+                &r.rejected,
+                r.system.as_deref(),
+                true,
+                max_len,
+            )
+        },
+        |r| {
+            let (p, c) = render_legacy_sft_row(
+                tokenizer,
+                &r.prompt,
+                &r.chosen,
+                r.system.as_deref(),
+                use_chat,
+            )?;
+            let (_, rj) = render_legacy_sft_row(
+                tokenizer,
+                &r.prompt,
+                &r.rejected,
+                r.system.as_deref(),
+                use_chat,
+            )?;
+            Ok(PreferencePair::from_tokens(&p, &c, &rj, max_len))
+        },
+    )?;
+    Ok((built.into_iter().flatten().collect(), shipped, warning))
+}
+
 /// Tokenize `records` with [`build_preference_pair`]. Pairs where either
 /// side keeps no response token within `max_len` are dropped.
 ///
@@ -1160,19 +1324,12 @@ pub fn build_preference_pairs(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Vec<PreferencePair>, String> {
-    let built = try_map(records.iter().enumerate().collect(), |(i, r)| {
-        build_preference_pair(
-            tokenizer,
-            &r.prompt,
-            &r.chosen,
-            &r.rejected,
-            r.system.as_deref(),
-            use_chat_template,
-            max_len,
-        )
-        .map_err(|e| format!("record {}: {e}", i + 1))
-    })?;
-    Ok(built.into_iter().flatten().collect())
+    let (pairs, _, warning) =
+        build_preference_pairs_with_format(records, tokenizer, use_chat_template, true, max_len)?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    Ok(pairs)
 }
 
 impl Default for TextDataset {

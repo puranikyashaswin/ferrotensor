@@ -133,8 +133,8 @@ fn measure_lengths(
     ckpt: &plan::ValidatedCheckpoint,
 ) -> Result<Option<LengthProfile>> {
     let tokenizer = ckpt.source.tokenizer()?;
-    let dataset =
-        crate::load_dataset_with_family(&args.data, &tokenizer, &ckpt.config, &ckpt.family)?;
+    let (dataset, _, _) =
+        crate::load_dataset_with_format(&args.data, &tokenizer, &ckpt.config, &ckpt.family, true)?;
     Ok(LengthProfile::new(dataset.input_lengths()))
 }
 

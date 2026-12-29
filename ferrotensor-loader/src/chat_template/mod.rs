@@ -105,6 +105,17 @@ impl ChatTemplate {
         self
     }
 
+    fn primary_source_and_config(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+    ) -> Result<(Option<String>, Value), LoaderError> {
+        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
+        let source = jinja_file
+            .map(str::to_owned)
+            .or_else(|| primary_source_from_config(&config));
+        Ok((source, config))
+    }
+
     /// Extracts the primary chat template text from optional
     /// `chat_template.jinja` and `tokenizer_config.json` contents using the
     /// loader's exact precedence: `chat_template.jinja` (even if blank), else
@@ -117,11 +128,7 @@ impl ChatTemplate {
         jinja_file: Option<&str>,
         tokenizer_config: Option<&str>,
     ) -> Result<Option<String>, LoaderError> {
-        if let Some(text) = jinja_file {
-            return Ok(Some(text.to_owned()));
-        }
-        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
-        Ok(primary_source_from_config(&config))
+        Ok(Self::primary_source_and_config(jinja_file, tokenizer_config)?.0)
     }
 
     /// Reads a model's chat template from optional text sources:
@@ -136,12 +143,10 @@ impl ChatTemplate {
         tokenizer_config: Option<&str>,
         fallback_template: Option<&str>,
     ) -> Result<Option<(Self, String)>, LoaderError> {
-        let Some(source) = Self::primary_source_from_texts(jinja_file, tokenizer_config)?
-            .or_else(|| fallback_template.map(str::to_owned))
-        else {
+        let (primary, config) = Self::primary_source_and_config(jinja_file, tokenizer_config)?;
+        let Some(source) = primary.or_else(|| fallback_template.map(str::to_owned)) else {
             return Ok(None);
         };
-        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
         if jinja_file.is_none() {
             if let Some(tool_source) = named_template(&config, "tool_use") {

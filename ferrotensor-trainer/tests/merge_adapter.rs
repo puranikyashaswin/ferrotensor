@@ -650,7 +650,6 @@ fn c1_b1_chat_template_json_preserved_across_export_pack_and_merge() {
     let loader_tok =
         ferrotensor_loader::Tokenizer::from_file(base_dir.path().join("tokenizer.json")).unwrap();
     assert!(!loader_tok.has_released_chat_template());
-    assert_eq!(loader_tok.training_chat_template_slug(), "chatml");
 
     // 1. Without a trained template, export-gguf preserves chat_template.json as develop did.
     let out_base = base_dir.path().join("base.gguf");
@@ -730,4 +729,48 @@ fn c1_b1_chat_template_json_preserved_across_export_pack_and_merge() {
         lora_text.contains("<|im_start|>assistant"),
         "GGUF with trained ChatML adapter must export the trained ChatML template"
     );
+
+    for (tag, body, want) in [
+        (
+            "bare-list",
+            r#"[{"name":"other","template":"OTHER"},{"name":"default","template":"BARE_LIST_DEFAULT"}]"#,
+            "BARE_LIST_DEFAULT",
+        ),
+        ("obj-default", r#"{"default":"OBJ_DEFAULT"}"#, "OBJ_DEFAULT"),
+        (
+            "nested-default",
+            r#"{"chat_template":{"default":"NESTED_DEFAULT"}}"#,
+            "NESTED_DEFAULT",
+        ),
+    ] {
+        std::fs::write(base_dir.path().join("chat_template.json"), body).unwrap();
+        let out_f = base_dir.path().join(format!("{tag}.gguf"));
+        let rep = ferrotensor_trainer::gguf::export_gguf(
+            base_dir.path(),
+            tag,
+            None,
+            &out_f,
+            ferrotensor_trainer::gguf::GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(
+            rep.has_chat_template
+                && String::from_utf8_lossy(&std::fs::read(&out_f).unwrap()).contains(want),
+            "{tag}"
+        );
+    }
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        "{not valid json",
+    )
+    .unwrap();
+    let err = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "broken-json",
+        None,
+        &base_dir.path().join("broken.gguf"),
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .expect_err("broken chat_template.json must pass parse error on");
+    assert!(err.to_string().contains("chat_template.json"), "{err}");
 }

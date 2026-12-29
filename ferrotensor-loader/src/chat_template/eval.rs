@@ -76,16 +76,38 @@ enum Flow {
     Continue,
 }
 
+#[derive(Clone, Copy)]
+enum SpanSlot {
+    Empty,
+    One(usize, usize),
+    Many,
+}
+
+impl SpanSlot {
+    fn record(&mut self, start: usize, end: usize) {
+        if end > start {
+            *self = match *self {
+                Self::Empty => Self::One(start, end),
+                Self::One(..) | Self::Many => Self::Many,
+            };
+        }
+    }
+
+    fn resolve(self) -> Option<(usize, usize)> {
+        match self {
+            Self::One(s, e) => Some((s, e)),
+            Self::Empty | Self::Many => None,
+        }
+    }
+}
+
 /// Tracks `(start_byte, end_byte)` in the top-level output for each input
 /// message dict iterated by a `{% for %}` loop, plus any explicit
 /// `{% generation %}...{% endgeneration %}` block inside that iteration.
 struct SpanTracker {
-    /// Maps `Arc::as_ptr(&dict) as usize` -> message index in `messages`.
     ptrs: HashMap<usize, usize>,
-    spans: Vec<Option<(usize, usize)>>,
-    ambiguous: Vec<bool>,
-    generation_spans: Vec<Option<(usize, usize)>>,
-    gen_ambiguous: Vec<bool>,
+    spans: Vec<SpanSlot>,
+    generation_spans: Vec<SpanSlot>,
     active_msg: Option<usize>,
 }
 
@@ -142,10 +164,8 @@ impl<'a> Machine<'a> {
         let mut m = Self::new(context, now);
         m.span_tracker = Some(SpanTracker {
             ptrs,
-            spans: vec![None; len],
-            ambiguous: vec![false; len],
-            generation_spans: vec![None; len],
-            gen_ambiguous: vec![false; len],
+            spans: vec![SpanSlot::Empty; len],
+            generation_spans: vec![SpanSlot::Empty; len],
             active_msg: None,
         });
         m
@@ -155,32 +175,13 @@ impl<'a> Machine<'a> {
         let Some(t) = self.span_tracker.take() else {
             return super::MessageSpans::default();
         };
-        let resolve = |spans: Vec<Option<(usize, usize)>>, amb: Vec<bool>| {
-            spans
-                .into_iter()
-                .zip(amb)
-                .map(|(span, a)| (!a).then_some(span).flatten())
-                .collect()
-        };
         super::MessageSpans {
-            turns: resolve(t.spans, t.ambiguous),
-            generations: resolve(t.generation_spans, t.gen_ambiguous),
-        }
-    }
-
-    fn record_span(
-        slots: &mut [Option<(usize, usize)>],
-        ambiguous: &mut [bool],
-        idx: usize,
-        start: usize,
-        end: usize,
-    ) {
-        if end > start {
-            if slots[idx].is_some() {
-                ambiguous[idx] = true;
-            } else {
-                slots[idx] = Some((start, end));
-            }
+            turns: t.spans.into_iter().map(SpanSlot::resolve).collect(),
+            generations: t
+                .generation_spans
+                .into_iter()
+                .map(SpanSlot::resolve)
+                .collect(),
         }
     }
 
@@ -388,13 +389,7 @@ impl<'a> Machine<'a> {
                 let flow = self.scoped(Scope::new(), body, out);
                 let end = out.len();
                 if let (Some(idx), Some(tracker)) = (tracked_gen, self.span_tracker.as_mut()) {
-                    Self::record_span(
-                        &mut tracker.generation_spans,
-                        &mut tracker.gen_ambiguous,
-                        idx,
-                        start,
-                        end,
-                    );
+                    tracker.generation_spans[idx].record(start, end);
                 }
                 return flow;
             }
@@ -487,7 +482,7 @@ impl<'a> Machine<'a> {
                 tracker.active_msg = prev;
             }
             if let (Some(idx), Some(tracker)) = (tracked_idx, self.span_tracker.as_mut()) {
-                Self::record_span(&mut tracker.spans, &mut tracker.ambiguous, idx, start, end);
+                tracker.spans[idx].record(start, end);
             }
             if let Flow::Break = flow? {
                 break;

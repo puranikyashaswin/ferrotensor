@@ -460,10 +460,7 @@ they are not); `generate --raw` works with any model.
 `finetune` picks the batch size, sequence length, gradient accumulation and
 block checkpointing that fit this machine's GPU memory, prints that plan,
 then trains. `train` sets nothing for you; use it to choose every setting
-by hand. When fine-tuning a base model whose chat stop token was not trained
-during pretraining, add `lm_head` to `--lora-targets` (on base `Qwen2.5-0.5B`,
-1 of 10 unseen answers stopped with the default targets and 10 of 10 stopped
-when `lm_head` was included).
+by hand.
 
 For scripts and coding agents, `plan`, `finetune`, `train`, `pretrain`, `merge`,
 `export-gguf`, `pack`, `eval`, `generate`, `q4-report` and `info` take `--json` and print one JSON object (`chat` prints
