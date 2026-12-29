@@ -40,6 +40,7 @@ fn lora_meta() -> LoraMetadata {
         target_modules: TARGETS.iter().map(|t| t.to_string()).collect(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     }
 }
 
