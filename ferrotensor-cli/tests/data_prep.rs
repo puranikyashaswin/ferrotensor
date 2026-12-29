@@ -1226,3 +1226,131 @@ fn form_feed_max_chars_empty_instruction_and_diagnostics() {
         "{u16_err}"
     );
 }
+
+#[test]
+fn small_template_groups_stay_while_true_near_duplicates_and_documents_dedup() {
+    let dir = common::TempDir::new("data-prep-word-budget");
+    let vocab: Vec<String> = (0..150).map(word).collect();
+    let mut state = 19u64;
+    let mut next_idx = |bound: usize| -> usize {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as usize % bound
+    };
+    let mut next_words = |n: usize| -> String {
+        (0..n)
+            .map(|_| vocab[next_idx(vocab.len())].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // c14: shared 100-word instruction across only 2, 3, 5, 10, or 40 rows, each with 15 unique
+    // review words and a sentence sentiment reply. Every row must stay.
+    for size in [2usize, 3, 5, 10, 40] {
+        let mut lines = Vec::new();
+        let groups = 240 / size;
+        for g in 0..groups {
+            let inst = next_words(100);
+            for k in 0..size {
+                let label = if (g + k) % 2 == 0 {
+                    "positive"
+                } else {
+                    "negative"
+                };
+                lines.push(row(
+                    &format!("{inst}\n\nReview: {}", next_words(15)),
+                    &format!("The sentiment of this review is {label}."),
+                ));
+            }
+        }
+        let f = dir.path().join(format!("c14-{size}.jsonl"));
+        std::fs::write(&f, format!("{}\n", lines.join("\n"))).expect("write c14");
+        let rep = data(
+            &[&f],
+            &dir.path().join(format!("out-c14-{size}")),
+            &["--eval-fraction", "0"],
+        );
+        assert_eq!(rep["near_duplicates"], 0, "size={size}: {rep}");
+        assert_eq!(
+            rep["written_train"].as_u64(),
+            Some(lines.len() as u64),
+            "size={size}: {rep}"
+        );
+    }
+
+    // c6: 200 pairs behind one shared 100-word instruction, 1 of 60 own prompt words changed.
+    let shared_inst = next_words(100);
+    let mut c6_lines = Vec::new();
+    for _ in 0..200 {
+        let p = next_words(60);
+        let r = next_words(25);
+        let mut p2: Vec<&str> = p.split_whitespace().collect();
+        let repl = next_words(1);
+        p2[29] = repl.as_str();
+        c6_lines.push(row(&format!("{shared_inst}\n\n{p}"), &r));
+        c6_lines.push(row(&format!("{shared_inst}\n\n{}", p2.join(" ")), &r));
+    }
+    let c6_file = dir.path().join("c6.jsonl");
+    std::fs::write(&c6_file, format!("{}\n", c6_lines.join("\n"))).expect("write c6");
+    let c6_rep = data(
+        &[&c6_file],
+        &dir.path().join("out-c6"),
+        &["--eval-fraction", "0"],
+    );
+    let c6_found = c6_rep["exact_duplicates"].as_u64().expect("exact")
+        + c6_rep["near_duplicates"].as_u64().expect("near");
+    assert!(
+        c6_found >= 195,
+        "expected >= 195 of 200 c6 pairs, got {c6_rep}"
+    );
+
+    // c7: 150 triples A, B (other answer), C (A with 1 of 60 response words changed).
+    let mut c7_lines = Vec::new();
+    for _ in 0..150 {
+        let p = next_words(20);
+        let r = next_words(60);
+        let other = next_words(60);
+        let mut r2: Vec<&str> = r.split_whitespace().collect();
+        let repl = next_words(1);
+        r2[25] = repl.as_str();
+        c7_lines.push(row(&p, &r));
+        c7_lines.push(row(&p, &other));
+        c7_lines.push(row(&p, &r2.join(" ")));
+    }
+    let c7_file = dir.path().join("c7.jsonl");
+    std::fs::write(&c7_file, format!("{}\n", c7_lines.join("\n"))).expect("write c7");
+    let c7_rep = data(
+        &[&c7_file],
+        &dir.path().join("out-c7"),
+        &["--eval-fraction", "0"],
+    );
+    let c7_found = c7_rep["exact_duplicates"].as_u64().expect("exact")
+        + c7_rep["near_duplicates"].as_u64().expect("near");
+    assert!(
+        c7_found >= 145,
+        "expected >= 145 of 150 c7 pairs, got {c7_rep}"
+    );
+
+    // c12: 100 plain documents of 300 words, each twice with 3 words changed -> all 100 found.
+    let mut c12_lines = Vec::new();
+    for _ in 0..100 {
+        let doc = next_words(300);
+        let mut d2: Vec<&str> = doc.split_whitespace().collect();
+        let r1 = next_words(1);
+        let r2 = next_words(1);
+        let r3 = next_words(1);
+        d2[50] = r1.as_str();
+        d2[150] = r2.as_str();
+        d2[250] = r3.as_str();
+        c12_lines.push(serde_json::json!({"text": doc}).to_string());
+        c12_lines.push(serde_json::json!({"text": d2.join(" ")}).to_string());
+    }
+    let c12_file = dir.path().join("c12.jsonl");
+    std::fs::write(&c12_file, format!("{}\n", c12_lines.join("\n"))).expect("write c12");
+    let c12_rep = data(
+        &[&c12_file],
+        &dir.path().join("out-c12"),
+        &["--eval-fraction", "0"],
+    );
+    assert_eq!(c12_rep["near_duplicates"], 100, "{c12_rep}");
+    assert_eq!(c12_rep["written_train"], 100, "{c12_rep}");
+}

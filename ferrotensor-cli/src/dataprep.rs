@@ -132,21 +132,125 @@ fn hash_exchange(prompt: &str, response: &str) -> u64 {
     xxh64::xxh64(&buf)
 }
 
-/// Raw shingles and unfiltered signatures of a candidate prompt/response row before common
-/// boilerplate shingles are removed.
+/// Exact Levenshtein word edit distance when at most `max_dist`, else `None`.
+/// Strips common prefix and suffix first, applies an O(n) multiset lower bound on long differing
+/// cores, and runs banded diagonal DP in O(m * max_dist) time and O(max_dist) space.
+fn bounded_edit_distance(mut a: &[u64], mut b: &[u64], max_dist: usize) -> Option<usize> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    a = &a[prefix..];
+    b = &b[prefix..];
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a = &a[..a.len() - suffix];
+    b = &b[..b.len() - suffix];
+    let (a, b) = if a.len() > b.len() { (b, a) } else { (a, b) };
+    let (m, n) = (a.len(), b.len());
+    if n - m > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return Some(n);
+    }
+    if max_dist == 0 {
+        return None;
+    }
+    if m > 128 && max_dist > 32 {
+        // Every edit changes at most one word in each multiset, so max(excess_a, excess_b) is an
+        // exact lower bound on edit distance.
+        let mut counts: HashMap<u64, isize> = HashMap::with_capacity(m);
+        for &w in a {
+            *counts.entry(w).or_insert(0) += 1;
+        }
+        for &w in b {
+            *counts.entry(w).or_insert(0) -= 1;
+        }
+        let mut excess_a = 0usize;
+        let mut excess_b = 0usize;
+        for delta in counts.into_values() {
+            if delta > 0 {
+                excess_a += delta as usize;
+            } else if delta < 0 {
+                excess_b += (-delta) as usize;
+            }
+        }
+        if excess_a.max(excess_b) > max_dist {
+            return None;
+        }
+    }
+    let inf = max_dist + 1;
+    let width = 2 * max_dist + 1;
+    let mut prev = vec![inf; width];
+    let mut curr = vec![inf; width];
+    for j in 0..=max_dist.min(n) {
+        prev[max_dist + j] = j;
+    }
+    for i in 1..=m {
+        curr.fill(inf);
+        let j_lo = i.saturating_sub(max_dist);
+        let j_hi = (i + max_dist).min(n);
+        let mut row_min = inf;
+        for j in j_lo..=j_hi {
+            let d = j + max_dist - i;
+            let cost = if j == 0 {
+                i
+            } else {
+                let sub = prev[d] + usize::from(a[i - 1] != b[j - 1]);
+                let del = if d + 1 < width { prev[d + 1] + 1 } else { inf };
+                let ins = if d > 0 { curr[d - 1] + 1 } else { inf };
+                sub.min(del).min(ins)
+            };
+            curr[d] = cost;
+            row_min = row_min.min(cost);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let ans = prev[n + max_dist - m];
+    (ans <= max_dist).then_some(ans)
+}
+
+/// Whether two prompt/response rows differ in at most 1 word in 20 (`diff_words * 20 <= max_words`)
+/// when prompts are aligned against prompts and responses against responses.
+fn within_word_edit_budget(p_a: &[u64], r_a: &[u64], p_b: &[u64], r_b: &[u64]) -> bool {
+    let max_words = (p_a.len() + r_a.len()).max(p_b.len() + r_b.len());
+    let budget = max_words / 20;
+    let min_p = p_a.len().abs_diff(p_b.len());
+    let min_r = r_a.len().abs_diff(r_b.len());
+    if min_p + min_r > budget {
+        return false;
+    }
+    let Some(p_dist) = bounded_edit_distance(p_a, p_b, budget - min_r) else {
+        return false;
+    };
+    bounded_edit_distance(r_a, r_b, budget - p_dist).is_some()
+}
+
+/// Raw shingles, word hashes, and unfiltered signatures of a candidate prompt/response row before
+/// common boilerplate shingles are removed.
 struct RowCandidateData {
     shingles: Vec<u64>,
+    prompt_words: Vec<u64>,
+    response_words: Vec<u64>,
     full: [u64; HASHES],
     response: [u64; HASHES],
 }
 
-/// Signatures of a candidate prompt/response row used during near-duplicate clustering.
+/// Signatures and word hashes of a candidate prompt/response row used during near-duplicate
+/// clustering.
 struct RowSignatures {
     full: [u64; HASHES],
     /// Signature over shingles below [`COMMON_SHINGLE_DF`] (equal to `full` when nothing was
     /// filtered).
     filtered: [u64; HASHES],
     response: [u64; HASHES],
+    prompt_words: Vec<u64>,
+    response_words: Vec<u64>,
     was_filtered: bool,
 }
 
@@ -155,8 +259,19 @@ impl RowSignatures {
         (!self.was_filtered && !other.was_filtered) || bands_agree(&self.full, &other.full)
     }
 
+    fn words_agree(&self, other: &Self) -> bool {
+        within_word_edit_budget(
+            &self.prompt_words,
+            &self.response_words,
+            &other.prompt_words,
+            &other.response_words,
+        )
+    }
+
     fn agrees(&self, other: &Self) -> bool {
-        bands_agree(&self.response, &other.response) && self.full_text_agrees(other)
+        bands_agree(&self.response, &other.response)
+            && self.full_text_agrees(other)
+            && self.words_agree(other)
     }
 }
 
@@ -194,8 +309,12 @@ impl Judge {
         let pw = self.english.words(&p);
         let shingles = minhash::exchange_shingles(&pw, &rw);
         let full = self.permutations.signature_from_shingles(&shingles)?;
+        let prompt_words = pw.iter().map(|w| xxh64::xxh64(w.as_bytes())).collect();
+        let response_words = rw.iter().map(|w| xxh64::xxh64(w.as_bytes())).collect();
         Some(RowCandidateData {
             shingles,
+            prompt_words,
+            response_words,
             full,
             response: response_sig,
         })
@@ -723,7 +842,9 @@ fn union_row_group(
             if rgroup.len() <= 32 {
                 for (pos, &a) in rgroup.iter().enumerate() {
                     for &b in &rgroup[pos + 1..] {
-                        if signatures[a].1.full_text_agrees(&signatures[b].1) {
+                        if signatures[a].1.full_text_agrees(&signatures[b].1)
+                            && signatures[a].1.words_agree(&signatures[b].1)
+                        {
                             clusters.union(a, b);
                         }
                     }
@@ -740,7 +861,9 @@ fn union_row_group(
                     });
                     for tgroup in text_sub.chunk_by(|&x, &y| tkey(x) == tkey(y)) {
                         for pair in tgroup.windows(2) {
-                            clusters.union(pair[0], pair[1]);
+                            if signatures[pair[0]].1.words_agree(&signatures[pair[1]].1) {
+                                clusters.union(pair[0], pair[1]);
+                            }
                         }
                     }
                 }
@@ -1462,6 +1585,8 @@ pub fn run(args: PrepareArgs) -> Result<()> {
                             full: cand.full,
                             filtered,
                             response: cand.response,
+                            prompt_words: cand.prompt_words,
+                            response_words: cand.response_words,
                             was_filtered: true,
                         },
                     ));
@@ -1473,6 +1598,8 @@ pub fn run(args: PrepareArgs) -> Result<()> {
                         full: cand.full,
                         filtered: cand.full,
                         response: cand.response,
+                        prompt_words: cand.prompt_words,
+                        response_words: cand.response_words,
                         was_filtered: false,
                     },
                 ));
@@ -1738,5 +1865,50 @@ mod tests {
         for (a, b) in full[100..900].iter().zip(&subset) {
             assert_eq!(a.fate, b.fate);
         }
+    }
+
+    #[test]
+    fn bounded_edit_distance_matches_exact_levenshtein() {
+        fn exact(a: &[u64], b: &[u64]) -> usize {
+            let mut prev: Vec<usize> = (0..=b.len()).collect();
+            let mut curr = vec![0; b.len() + 1];
+            for (i, &x) in a.iter().enumerate() {
+                curr[0] = i + 1;
+                for (j, &y) in b.iter().enumerate() {
+                    let sub = prev[j] + usize::from(x != y);
+                    curr[j + 1] = sub.min(prev[j + 1] + 1).min(curr[j] + 1);
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            prev[b.len()]
+        }
+        let mut state = 13u64;
+        let mut next = || {
+            state = splitmix64(state);
+            state
+        };
+        for _ in 0..300 {
+            let la = (next() % 20) as usize;
+            let lb = (next() % 20) as usize;
+            let a: Vec<u64> = (0..la).map(|_| next() % 5).collect();
+            let b: Vec<u64> = (0..lb).map(|_| next() % 5).collect();
+            let d = exact(&a, &b);
+            for k in 0..=8 {
+                let want = (d <= k).then_some(d);
+                assert_eq!(
+                    bounded_edit_distance(&a, &b, k),
+                    want,
+                    "a={a:?} b={b:?} k={k}"
+                );
+            }
+        }
+        // Multiset lower-bound fast path on long sequences (>128 words, k > 32).
+        let long_a: Vec<u64> = (0..200).collect();
+        let mut long_b = long_a.clone();
+        for slot in &mut long_b[10..55] {
+            *slot += 10_000;
+        }
+        assert_eq!(bounded_edit_distance(&long_a, &long_b, 40), None);
+        assert_eq!(bounded_edit_distance(&long_a, &long_b, 45), Some(45));
     }
 }

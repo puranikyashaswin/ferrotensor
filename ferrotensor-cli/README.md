@@ -472,10 +472,11 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   shingle and is never a near duplicate. For prompt and response rows, a
   boundary token separates prompt and response shingles, 5-word shingles
   appearing in 8 or more kept rows (shared task instructions, reading
-  passages or boilerplate replies) are ignored during pairing, every pair in
-  a candidate band bucket is checked, and a pair merges only when their
-  responses and full texts also share a band. Plain documents keep exact
-  DataTrove rules. Whenever more than a fifth (`> 20%`) of rows are dropped
+  passages or boilerplate replies) are ignored during candidate bucketing,
+  every pair in a candidate band bucket is checked, and a pair merges only
+  when their responses and full texts share a band and at most 1 word in 20
+  differs across the aligned prompts and responses. Plain documents keep
+  exact DataTrove rules. Whenever more than a fifth (`> 20%`) of rows are dropped
   as near duplicates, stderr prints a warning with the count and one example
   pair.
 - The split is seeded and row-independent: the same input, settings and seed
