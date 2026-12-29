@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Generate independent Jinja2 + HuggingFace `tokenizers` reference fixtures for
+"""Generate independent `transformers` reference fixtures for
 `ferrotensor-trainer/tests/chat_template_parity.rs`.
 
+Assistant reply borders are taken directly from `transformers`:
+- `return_assistant_tokens_mask=True` where the template marks `{% generation %}`
+- two-turn `apply_chat_template` token-id diff otherwise.
+
 Usage:
-  uv run --with jinja2 --with 'tokenizers<1' python3 scripts/gen_training_chat_reference.py \
+  uv run --with jinja2 --with 'transformers<5' --with 'tokenizers<1' \
+      python3 scripts/gen_training_chat_reference.py \
       > ferrotensor-trainer/tests/fixtures/chat_template_reference.json
 """
 import json
 import sys
 
-import jinja2
-import jinja2.ext
-import jinja2.sandbox
 from tokenizers import Tokenizer
+from transformers import PreTrainedTokenizerFast
 
 
 def byte_level_chars():
@@ -174,86 +177,67 @@ def make_metaspace_tokenizer():
     }
 
 
-def jinja_env():
-    return jinja2.sandbox.ImmutableSandboxedEnvironment(
-        trim_blocks=True,
-        lstrip_blocks=True,
-        extensions=[jinja2.ext.loopcontrols],
-    )
+def make_hf_tokenizer(tok_json, cfg):
+    rtok = Tokenizer.from_str(json.dumps(tok_json))
+    if hasattr(rtok, "compile"):
+        rtok = rtok.compile()
+    kwargs = {"tokenizer_object": rtok, "chat_template": cfg["chat_template"]}
+    if cfg.get("bos_token") is not None:
+        kwargs["bos_token"] = cfg["bos_token"]
+    if cfg.get("eos_token") is not None:
+        kwargs["eos_token"] = cfg["eos_token"]
+    return PreTrainedTokenizerFast(**kwargs)
 
 
-ENV = jinja_env()
-
-
-def render(cfg, messages, add_generation_prompt):
-    tpl = ENV.from_string(cfg["chat_template"])
-    kwargs = {"messages": messages, "add_generation_prompt": add_generation_prompt}
-    for key in ("bos_token", "eos_token"):
-        if cfg.get(key) is not None:
-            kwargs[key] = cfg[key]
-    return tpl.render(**kwargs)
-
-
-def strip_turn_sep(text, stops, eos):
-    if eos and text.endswith(eos):
-        before = text[: -len(eos)].rstrip("\r\n")
-        if any(s != eos and before.endswith(s) for s in stops):
-            return before
-    trimmed = text.rstrip("\r\n")
-    if len(trimmed) < len(text) and any(trimmed.endswith(s) for s in stops):
-        return trimmed
-    return text
-
-
-def encode_with_offsets(tok, cfg, text):
-    add_bos = cfg.get("add_bos_token")
-    if add_bos is False:
-        enc = tok.encode(text, add_special_tokens=False)
-        return list(enc.ids), [tuple(o) for o in enc.offsets]
-    enc = tok.encode(text, add_special_tokens=True)
-    ids, offsets = list(enc.ids), [tuple(o) for o in enc.offsets]
-    bos_tok = cfg.get("bos_token")
-    bos_id = tok.token_to_id(bos_tok) if bos_tok else None
-    if bos_id is not None and len(ids) >= 2 and ids[0] == bos_id and offsets[0] == (0, 0):
-        if ids[1] == bos_id:
-            ids.pop(0)
-            offsets.pop(0)
-    return ids, offsets
-
-
-def build_case(name, tok_json, cfg, stops, ex_sys, ex_prompt, ex_response, conv_messages, conv_reply_spans):
-    tok = Tokenizer.from_str(json.dumps(tok_json))
-    if hasattr(tok, "compile"):
-        tok = tok.compile()
-    eos = cfg.get("eos_token")
+def build_case(name, tok_json, cfg, stop_tok, ex_sys, ex_prompt, ex_response, *, use_gen_mask=False, add_specials=False):
+    hf = make_hf_tokenizer(tok_json, cfg)
+    stop_id = hf.convert_tokens_to_ids(stop_tok)
+    assert isinstance(stop_id, int) and stop_id >= 0, f"{name}: missing stop token {stop_tok!r}"
 
     prompt_msgs = ([] if ex_sys is None else [{"role": "system", "content": ex_sys}]) + [
         {"role": "user", "content": ex_prompt}
     ]
-    p_true = render(cfg, prompt_msgs, True)
-    full_ex = strip_turn_sep(
-        render(cfg, prompt_msgs + [{"role": "assistant", "content": ex_response}], False),
-        stops,
-        eos,
-    )
-    if full_ex.startswith(p_true):
-        full_text = full_ex
-        reply_offset = len(p_true)
-    else:
-        raise RuntimeError(f"{name}: rendered exchange does not start with chat prompt")
-    ex_ids, ex_offs = encode_with_offsets(tok, cfg, full_text)
-    split = next((i for i, (_, oe) in enumerate(ex_offs) if oe > reply_offset), len(ex_ids))
-    prompt_ids = ex_ids[:split]
-    reply_ids = ex_ids[split:]
+    full_msgs = prompt_msgs + [{"role": "assistant", "content": ex_response}]
 
-    conv_raw = render(cfg, conv_messages, False)
-    conv_trimmed = strip_turn_sep(conv_raw, stops, eos)
-    conv_ids, conv_offs = encode_with_offsets(tok, cfg, conv_trimmed)
-    loss_mask = [0] * len(conv_ids)
-    for rs, re_ in conv_reply_spans:
-        for i, (os_, oe) in enumerate(conv_offs):
-            if (os_, oe) != (0, 0) and os_ >= rs and oe <= re_:
-                loss_mask[i] = 1
+    if use_gen_mask:
+        out = hf.apply_chat_template(
+            full_msgs,
+            tokenize=True,
+            add_generation_prompt=False,
+            return_assistant_tokens_mask=True,
+            return_dict=True,
+        )
+        full_ids = list(out["input_ids"])
+        amask = list(out["assistant_masks"])
+        prompt_ids = list(hf.apply_chat_template(prompt_msgs, tokenize=True, add_generation_prompt=True))
+        if full_ids[: len(prompt_ids)] != prompt_ids:
+            raise RuntimeError(f"{name}: transformers prompt_ids is not a prefix of full_ids")
+        # Take the assistant reply tokens directly from transformers' assistant_masks,
+        # starting at len(prompt_ids) when the generation prompt already opened part of the block.
+        reply_ids = [
+            tid for idx, (tid, m) in enumerate(zip(full_ids, amask)) if m == 1 and idx >= len(prompt_ids)
+        ]
+    elif add_specials:
+        p_txt = hf.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
+        f_txt = hf.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+        prompt_ids = list(hf.encode(p_txt, add_special_tokens=True))
+        full_ids = list(hf.encode(f_txt, add_special_tokens=True))
+        if full_ids[: len(prompt_ids)] != prompt_ids:
+            raise RuntimeError(f"{name}: prompt_ids is not a prefix of full_ids")
+        reply_ids = full_ids[len(prompt_ids) :]
+    else:
+        prompt_ids = list(hf.apply_chat_template(prompt_msgs, tokenize=True, add_generation_prompt=True))
+        full_ids = list(hf.apply_chat_template(full_msgs, tokenize=True, add_generation_prompt=False))
+        if full_ids[: len(prompt_ids)] != prompt_ids:
+            raise RuntimeError(f"{name}: transformers prompt_ids is not a prefix of full_ids")
+        reply_ids = full_ids[len(prompt_ids) :]
+
+    # Trim trailing post-turn separator tokens (such as `\n` or trailing post-conversation `eos_token`)
+    # after the assistant turn's stop token.
+    if stop_id not in reply_ids:
+        raise RuntimeError(f"{name}: stop token {stop_tok!r} ({stop_id}) not in reply_ids {reply_ids}")
+    last_stop = len(reply_ids) - 1 - reply_ids[::-1].index(stop_id)
+    reply_ids = reply_ids[: last_stop + 1]
 
     return {
         "name": name,
@@ -265,12 +249,6 @@ def build_case(name, tok_json, cfg, stops, ex_sys, ex_prompt, ex_response, conv_
             "response": ex_response,
             "prompt_ids": prompt_ids,
             "reply_ids": reply_ids,
-        },
-        "conversation": {
-            "messages": conv_messages,
-            "rendered_trimmed": conv_trimmed,
-            "tokens": conv_ids,
-            "loss_mask": loss_mask,
         },
     }
 
@@ -302,20 +280,39 @@ def main():
         "chat_template": qwen3_tpl,
     }
 
-    q3_think_conv = [
-        {"role": "system", "content": "Be brief."},
-        {"role": "user", "content": "1+1?"},
-        {"role": "assistant", "content": "<think>\n1+1=2\n</think>\n\n2"},
-        {"role": "user", "content": "2+2?"},
-        {"role": "assistant", "content": "<think>\n2+2=4\n</think>\n\n4"},
-    ]
-    q3_think_text = strip_turn_sep(render(qwen3_cfg, q3_think_conv, False), ["<|im_end|>"], "<|im_end|>")
-    a1_s = q3_think_text.index("2<|im_end|>")
-    a2_s = q3_think_text.index("<think>\n2+2=4")
+    gen_block_cfg = {
+        "bos_token": "<|endoftext|>",
+        "eos_token": "<|im_end|>",
+        "add_bos_token": False,
+        "chat_template": (
+            "{%- for message in messages %}"
+            "{%- if message.role == 'user' %}{{- '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}"
+            "{%- elif message.role == 'assistant' %}{{- '<|im_start|>assistant\n' }}"
+            "{%- generation %}{{- message.content + '<|im_end|>' }}{%- endgeneration %}{{- '\n' }}"
+            "{%- endif %}{%- endfor %}"
+            "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}"
+        ),
+    }
 
-    q3_plain_conv = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
-    q3_plain_text = strip_turn_sep(render(qwen3_cfg, q3_plain_conv, False), ["<|im_end|>"], "<|im_end|>")
-    q3_plain_s = q3_plain_text.index("<think>\n\n</think>")
+    gen_think_cfg = {
+        "bos_token": "<|endoftext|>",
+        "eos_token": "<|im_end|>",
+        "add_bos_token": False,
+        "chat_template": (
+            "{%- for message in messages %}"
+            "{%- if message.role == 'user' %}{{- '<|im_start|>user\n' + message.content + '<|im_end|>\n' }}"
+            "{%- elif message.role == 'assistant' %}"
+            "{%- set content = message.content %}{%- set reasoning_content = '' %}"
+            "{%- if '</think>' in content %}"
+            "{%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}"
+            "{%- set content = content.split('</think>')[-1].lstrip('\n') %}"
+            "{%- endif %}"
+            "{{- '<|im_start|>assistant\n' }}"
+            "{%- generation %}{{- '<think>\n' + reasoning_content + '\n</think>\n\n' + content + '<|im_end|>' }}{%- endgeneration %}{{- '\n' }}"
+            "{%- endif %}{%- endfor %}"
+            "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
+        ),
+    }
 
     tiny_cfg = {
         "bos_token": "<s>",
@@ -335,15 +332,6 @@ def main():
             "{% endfor %}"
         ),
     }
-    tiny_conv = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "yo"},
-        {"role": "user", "content": "ok"},
-        {"role": "assistant", "content": "hi"},
-    ]
-    tiny_text = strip_turn_sep(render(tiny_cfg, tiny_conv, False), ["</s>"], "</s>")
-    tiny_s1 = tiny_text.index("yo</s>")
-    tiny_s2 = tiny_text.rindex("hi</s>")
 
     mistral_cfg = {
         "bos_token": "<s>",
@@ -364,16 +352,6 @@ def main():
         ),
     }
     mistral_tok = make_byte_tokenizer(["<s>", "</s>", "[INST]", "[/INST]"], bos_post="<s>")
-    mistral_conv = [
-        {"role": "system", "content": "Be brief."},
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "yo"},
-        {"role": "user", "content": "next"},
-        {"role": "assistant", "content": "done"},
-    ]
-    mistral_text = strip_turn_sep(render(mistral_cfg, mistral_conv, False), ["</s>"], "</s>")
-    m_s1 = mistral_text.index(" yo</s>")
-    m_s2 = mistral_text.index(" done</s>")
 
     llama3_cfg = {
         "bos_token": "<|begin_of_text|>",
@@ -388,15 +366,6 @@ def main():
         ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
         bos_post="<|begin_of_text|>",
     )
-    conv4 = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "yo"},
-        {"role": "user", "content": "a"},
-        {"role": "assistant", "content": "b"},
-    ]
-    l3_text = strip_turn_sep(render(llama3_cfg, conv4, False), ["<|eot_id|>"], "<|end_of_text|>")
-    l3_s1 = l3_text.index("yo<|eot_id|>")
-    l3_s2 = l3_text.index("b<|eot_id|>")
 
     chatml_cfg = {
         "bos_token": "<s>",
@@ -408,9 +377,6 @@ def main():
         ),
     }
     chatml_tok = make_byte_tokenizer(["<s>", "<|im_start|>", "<|im_end|>"], bos_post="<s>")
-    cm_text = strip_turn_sep(render(chatml_cfg, conv4, False), ["<|im_end|>"], "<|im_end|>")
-    cm_s1 = cm_text.index("yo<|im_end|>")
-    cm_s2 = cm_text.index("b<|im_end|>")
 
     phi3_cfg = {
         "bos_token": "<s>",
@@ -425,9 +391,6 @@ def main():
         ),
     }
     phi3_tok = make_byte_tokenizer(["<|user|>", "<|assistant|>", "<|end|>", "<|endoftext|>"])
-    p3_text = strip_turn_sep(render(phi3_cfg, conv4, False), ["<|end|>", "<|endoftext|>"], "<|endoftext|>")
-    p3_s1 = p3_text.index("yo<|end|>")
-    p3_s2 = p3_text.index("b<|end|>")
 
     ds_cfg = {
         "bos_token": "<s>",
@@ -441,99 +404,18 @@ def main():
         ),
     }
     ds_tok = make_byte_tokenizer(["<s>", "</s>", "<|EOT|>"])
-    ds_text = strip_turn_sep(render(ds_cfg, conv4, False), ["<|EOT|>"], "</s>")
-    ds_s1 = ds_text.index("\nyo\n<|EOT|>")
-    ds_s2 = ds_text.index("\nb\n<|EOT|>")
 
     cases = [
-        build_case(
-            "qwen3_think",
-            qwen3_tok,
-            qwen3_cfg,
-            ["<|im_end|>"],
-            "Be brief.",
-            "2+2?",
-            "<think>\n2+2=4\n</think>\n\n4",
-            q3_think_conv,
-            [(a1_s, a1_s + len("2<|im_end|>")), (a2_s, len(q3_think_text))],
-        ),
-        build_case(
-            "qwen3_plain",
-            qwen3_tok,
-            qwen3_cfg,
-            ["<|im_end|>"],
-            None,
-            "hi",
-            "ok",
-            q3_plain_conv,
-            [(q3_plain_s, len(q3_plain_text))],
-        ),
-        build_case(
-            "tinyllama_zephyr_sp",
-            make_metaspace_tokenizer(),
-            tiny_cfg,
-            ["</s>"],
-            "sys",
-            "hi",
-            "yo",
-            tiny_conv,
-            [(tiny_s1, tiny_s1 + len("yo</s>")), (tiny_s2, len(tiny_text))],
-        ),
-        build_case(
-            "mistral_sys",
-            mistral_tok,
-            mistral_cfg,
-            ["</s>"],
-            "Be brief.",
-            "hi",
-            "yo",
-            mistral_conv,
-            [(m_s1, m_s1 + len(" yo</s>")), (m_s2, len(mistral_text))],
-        ),
-        build_case(
-            "llama3",
-            llama3_tok,
-            llama3_cfg,
-            ["<|eot_id|>"],
-            "Be brief.",
-            "hi",
-            "yo",
-            conv4,
-            [(l3_s1, l3_s1 + len("yo<|eot_id|>")), (l3_s2, len(l3_text))],
-        ),
-        build_case(
-            "chatml_bos",
-            chatml_tok,
-            chatml_cfg,
-            ["<|im_end|>"],
-            None,
-            "hi",
-            "yo",
-            conv4,
-            [(cm_s1, cm_s1 + len("yo<|im_end|>")), (cm_s2, len(cm_text))],
-        ),
-        build_case(
-            "phi3",
-            phi3_tok,
-            phi3_cfg,
-            ["<|end|>", "<|endoftext|>"],
-            None,
-            "hi",
-            "yo",
-            conv4,
-            [(p3_s1, p3_s1 + len("yo<|end|>")), (p3_s2, len(p3_text))],
-        ),
-        build_case(
-            "deepseek_coder",
-            ds_tok,
-            ds_cfg,
-            ["<|EOT|>"],
-            None,
-            "hi",
-            "yo",
-            conv4,
-            [(ds_s1, ds_s1 + len("\nyo\n<|EOT|>")), (ds_s2, len(ds_text))],
-        ),
+        build_case("qwen3_think", qwen3_tok, qwen3_cfg, "<|im_end|>", "Be brief.", "2+2?", "<think>\n2+2=4\n</think>\n\n4"),
+        build_case("qwen3_plain", qwen3_tok, qwen3_cfg, "<|im_end|>", None, "hi", "ok"),
+        build_case("gen_block_mask", qwen3_tok, gen_block_cfg, "<|im_end|>", None, "hi", "yo", use_gen_mask=True),
+        build_case("gen_think_mask", qwen3_tok, gen_think_cfg, "<|im_end|>", None, "2+2?", "<think>\ncheck step\n</think>\n\nFINAL_ANS", use_gen_mask=True),
+        build_case("tinyllama_zephyr_sp", make_metaspace_tokenizer(), tiny_cfg, "</s>", "sys", "hi", "yo", add_specials=True),
+        build_case("mistral_sys", mistral_tok, mistral_cfg, "</s>", "Be brief.", "hi", "yo"),
+        build_case("llama3", llama3_tok, llama3_cfg, "<|eot_id|>", "Be brief.", "hi", "yo"),
+        build_case("chatml_bos", chatml_tok, chatml_cfg, "<|im_end|>", None, "hi", "yo"),
+        build_case("phi3", phi3_tok, phi3_cfg, "<|end|>", None, "hi", "yo"),
+        build_case("deepseek_coder", ds_tok, ds_cfg, "<|EOT|>", None, "hi", "yo"),
     ]
 
     sys.stdout.write('{"cases":[\n')

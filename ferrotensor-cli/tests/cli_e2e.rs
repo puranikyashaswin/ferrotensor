@@ -5195,3 +5195,63 @@ fn train_with_save_lora_creates_missing_parent_directory() {
         "failing --out must not leave --save-lora parent directory behind"
     );
 }
+
+#[test]
+fn train_sample_prompt_refused_by_template_fails_before_training() {
+    let model = model_dir("b6-sample-prompt-refused");
+    std::fs::write(
+        model.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{% if messages|length < 2 %}{{ raise_exception('need system and user') }}{% endif %}{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"
+        })
+        .to_string(),
+    )
+    .expect("write tokenizer_config.json");
+    let out = common::TempDir::new("b6-sample-prompt-out");
+    let data = out.path().join("train.jsonl");
+    std::fs::write(
+        &data,
+        "{\"system\":\"sys\",\"prompt\":\"w4\",\"response\":\"w5\"}\n",
+    )
+    .expect("write sft jsonl");
+
+    let run = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--seq-len",
+        "16",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1",
+        "--sample-prompt",
+        "w4",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "refused --sample-prompt must exit with code 2 before training\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json on stdout");
+    let error = json["error"].as_str().expect("error string");
+    assert!(
+        error.contains("--sample-prompt") && error.contains("need system and user"),
+        "error must name --sample-prompt and template refusal: {error}"
+    );
+    assert!(
+        !out.path().join("lora_adapters.safetensors").exists(),
+        "must fail before training or saving an adapter"
+    );
+    assert!(
+        !out.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl"
+    );
+}

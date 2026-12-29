@@ -1228,17 +1228,21 @@ pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
-    load_base_opts(args, timing, quiet, !quiet).await
+    load_base_opts(args, timing, quiet, !quiet, None)
+        .await
+        .map(|(base, _)| base)
 }
 
 /// [`load_base_with`], with separate control over the omitted-`model_type`
-/// stderr note so `finetune` does not emit it twice when calling `train`.
+/// stderr note so `finetune` does not emit it twice when calling `train`, and
+/// optional early `--sample-prompt` validation before GPU setup or training.
 async fn load_base_opts(
     args: &ModelArgs,
     timing: KernelTiming,
     quiet: bool,
     note_model_type: bool,
-) -> Result<Loaded> {
+    sample_prompt: Option<&str>,
+) -> Result<(Loaded, Option<Prompt>)> {
     let source = open_model(&args.model)?;
     let is_pack = matches!(source, model_id::ModelSource::Pack(_));
     let config = source.config()?;
@@ -1252,6 +1256,9 @@ async fn load_base_opts(
         .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     note_assumed_model_type(&family, quiet || !note_model_type);
     let tokenizer = source.tokenizer()?;
+    let built_sample = sample_prompt
+        .map(|p| build_sample_prompt(&tokenizer, &config, p))
+        .transpose()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.
     let packed_adapter = match &source {
@@ -1300,20 +1307,23 @@ async fn load_base_opts(
             "weights: 8-bit (groups of 32) for every linear weight, lm_head included; embedding table f16"
         );
     }
-    Ok(Loaded {
-        ctx,
-        engine,
-        tokenizer,
-        config,
-        family,
-        weights: std::cell::Cell::new(Some(weights)),
-        packed_adapter,
-        is_pack,
-        f16_weights: !args.f32_weights,
-        q4,
-        q8: args.q8_weights,
-        head_memory: None,
-    })
+    Ok((
+        Loaded {
+            ctx,
+            engine,
+            tokenizer,
+            config,
+            family,
+            weights: std::cell::Cell::new(Some(weights)),
+            packed_adapter,
+            is_pack,
+            f16_weights: !args.f32_weights,
+            q4,
+            q8: args.q8_weights,
+            head_memory: None,
+        },
+        built_sample,
+    ))
 }
 
 /// What a run of `base` stored at 8 bits in `model`, for its records.
@@ -1960,11 +1970,15 @@ fn training_chat_template_metadata(
 
 fn build_sample_prompt(tokenizer: &Tokenizer, config: &Lfm2Config, prompt: &str) -> Result<Prompt> {
     if tokenizer.has_released_chat_template() {
-        let ids = tokenizer.encode_chat(None, prompt)?;
+        let ids = tokenizer
+            .encode_chat(None, prompt)
+            .map_err(|e| unmet(format!("--sample-prompt: {e}")))?;
         Ok(Prompt::for_model_chat(tokenizer, config, ids))
     } else {
         let template = tokenizer.chat_template_or_chatml();
-        let ids = tokenizer.encode_conversation_with(template, None, &[prompt])?;
+        let ids = tokenizer
+            .encode_conversation_with(template, None, &[prompt])
+            .map_err(|e| unmet(format!("--sample-prompt: {e}")))?;
         Ok(Prompt::for_template(tokenizer, config, template, ids))
     }
 }
@@ -3308,11 +3322,12 @@ async fn train_with_options(
         (None, None)
     };
 
-    let mut base = load_base_opts(
+    let (mut base, sample_prompt) = load_base_opts(
         &args.model,
         profile_report::kernel_timing(args.profile),
         false,
         note_model_type,
+        args.sample_prompt.as_deref(),
     )
     .await?;
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
@@ -4358,8 +4373,7 @@ async fn train_with_options(
         }
     }
 
-    if let Some(prompt) = &args.sample_prompt {
-        let mut sample_prompt = build_sample_prompt(&base.tokenizer, &base.config, prompt)?;
+    if let (Some(prompt), Some(mut sample_prompt)) = (&args.sample_prompt, sample_prompt) {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);

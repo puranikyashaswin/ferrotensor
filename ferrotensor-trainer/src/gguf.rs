@@ -458,10 +458,18 @@ fn tokenizer_metadata(
 ) -> Result<Vec<(String, MetaValue)>> {
     let tokenizer = read_json(&model_dir.join("tokenizer.json"))?;
     let config_path = model_dir.join("tokenizer_config.json");
-    let tokenizer_config = if config_path.is_file() {
-        read_json(&config_path)?
+    let tokenizer_config_text = if config_path.is_file() {
+        Some(
+            std::fs::read_to_string(&config_path)
+                .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?,
+        )
     } else {
-        Json::Null
+        None
+    };
+    let tokenizer_config = match tokenizer_config_text.as_deref() {
+        Some(text) => serde_json::from_str::<Json>(text)
+            .map_err(|e| format!("{}: {e}", config_path.display()))?,
+        None => Json::Null,
     };
     let model = &tokenizer["model"];
     if model["type"] != "BPE" {
@@ -609,30 +617,23 @@ fn tokenizer_metadata(
         ));
     }
     let jinja = model_dir.join("chat_template.jinja");
-    let template_json = model_dir.join("chat_template.json");
-    // Precedence matches `ferrotensor_loader::chat_template::ChatTemplate::from_texts`:
-    // `chat_template.jinja` (even if blank), else `tokenizer_config.json` string or
-    // `"default"` list entry (even if blank), else `chat_template.json`.
-    let mut base_template = None;
-    if jinja.is_file() {
+    let jinja_text = if jinja.is_file() {
         match std::fs::read_to_string(&jinja) {
-            Ok(text) => base_template = Some(text),
-            Err(e) => eprintln!("warning: cannot read {}: {e}", jinja.display()),
+            Ok(text) => Some(text),
+            Err(e) => {
+                eprintln!("warning: cannot read {}: {e}", jinja.display());
+                None
+            }
         }
-    }
-    if base_template.is_none() {
-        base_template = extract_chat_template_str(&tokenizer_config["chat_template"]);
-    }
-    if base_template.is_none() && template_json.is_file() {
-        let text = std::fs::read_to_string(&template_json)
-            .map_err(|e| format!("cannot read {}: {e}", template_json.display()))?;
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            base_template = value
-                .get("chat_template")
-                .and_then(extract_chat_template_str)
-                .or_else(|| extract_chat_template_str(&value));
-        }
-    }
+    } else {
+        None
+    };
+    // Uses the loader's lookup (`chat_template.jinja`, else `tokenizer_config.json`).
+    let base_template = ferrotensor_loader::chat_template::ChatTemplate::primary_source_from_texts(
+        jinja_text.as_deref(),
+        tokenizer_config_text.as_deref(),
+    )
+    .map_err(|e| format!("{}: {e}", config_path.display()))?;
     let base_has_template = base_template.is_some();
     let bos_info = if base_has_template {
         None
@@ -663,23 +664,6 @@ fn tokenizer_metadata(
         ));
     }
     Ok(metadata)
-}
-
-/// Extracts the primary chat template string from a JSON value using the exact
-/// rules of `ferrotensor_loader::chat_template::ChatTemplate::from_texts`:
-/// a JSON string (including empty/blank) or an array entry with `"name": "default"`
-/// and a string `"template"`. Objects and lists without `"default"` return `None`.
-pub(crate) fn extract_chat_template_str(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .find(|item| item.get("name").and_then(serde_json::Value::as_str) == Some("default"))
-            .and_then(|item| item.get("template"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        _ => None,
-    }
 }
 
 /// Everything before the tensor data: magic, version, counts, metadata and
