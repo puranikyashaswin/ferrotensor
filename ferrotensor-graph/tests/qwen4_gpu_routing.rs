@@ -244,6 +244,11 @@ fn check_source_parity(
     )
     .expect("build host chunk");
 
+    // `Qwen4Model::run_chunked` guards multi-token cooperative runs with two prompt-wide
+    // `coop_f16_overflows` counter reads (once before the chunks and once after).
+    let coop_guard_active =
+        engine.coop_quant_active() || (gpu_opts.f16_weights && engine.coop_matmul_active());
+    let guard_rbs = if coop_guard_active { 2 } else { 0 };
     let mut worst_chunk_rel = 0.0f32;
     for chunk in [2, 5, 12, 16] {
         gpu_model.reset(&ctx);
@@ -254,9 +259,10 @@ fn check_source_parity(
             .prefill_chunked(&ctx, &engine, &seq0, chunk)
             .expect("gpu prefill_chunked");
         let rb = ctx.gpu_counters().since(&before).readbacks;
+        let expected_rb = 1 + guard_rbs;
         assert_eq!(
-            rb, 1,
-            "{label}: prefill_chunked(chunk={chunk}) did {rb} readbacks (expected 1)"
+            rb, expected_rb,
+            "{label}: prefill_chunked(chunk={chunk}) did {rb} readbacks (expected {expected_rb})"
         );
         let want = host_chunk_model
             .prefill_chunked(&ctx, &engine, &seq0, chunk)
@@ -277,8 +283,8 @@ fn check_source_parity(
         .expect("advance_chunked");
     assert_eq!(
         ctx.gpu_counters().since(&before).readbacks,
-        0,
-        "{label}: advance_chunked performed readbacks"
+        guard_rbs,
+        "{label}: advance_chunked performed unexpected readbacks"
     );
 
     // 3. Multi-row draft verification (`wide_step` + `keep_rows` with partial rollbacks):
