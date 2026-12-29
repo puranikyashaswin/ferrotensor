@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 /// Qwen4 tokenizer joins the bytes of its ids, so the text is the one that a
 /// decode of all ids gives.
 #[derive(Default)]
-pub(crate) struct ReplyText {
+struct ReplyText {
     settled: String,
     /// Ids whose text is in `settled`.
     ids: usize,
@@ -28,11 +28,7 @@ impl ReplyText {
     ///
     /// # Errors
     /// An error of `decode`.
-    pub(crate) fn text(
-        &mut self,
-        reply: &[u32],
-        decode: impl Fn(&[u32]) -> Result<String>,
-    ) -> Result<String> {
+    fn text(&mut self, reply: &[u32], decode: impl Fn(&[u32]) -> Result<String>) -> Result<String> {
         let mut text = self.settled.clone();
         text.push_str(&decode(&reply[self.ids..])?);
         // A character cut in the middle ends in a replacement character.

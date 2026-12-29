@@ -189,6 +189,9 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
             "--max-context is not supported for qwen4_moe models; use --context",
         ));
     }
+    if args.cache_gb.is_some() {
+        return Err(unmet("--cache-gb is not supported for qwen4_moe models"));
+    }
     Ok(())
 }
 

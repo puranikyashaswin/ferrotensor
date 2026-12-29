@@ -1,11 +1,13 @@
 //! `ferrotensor serve`: a local HTTP server with the OpenAI chat completions
 //! API.
 //!
-//! Connection threads parse requests and put chat requests on a queue. The
-//! main thread owns the model and answers the queue one request at a time,
-//! with the prefix reuse of the `chat` command's KV cache across requests.
-//! `/health` and `/v1/models` are answered by the connection threads, so
-//! they respond while the model generates.
+//! Connection threads parse requests and hand them to the model thread.
+//! Attention-only models batch concurrent conversations over the paged KV
+//! cache (sharing common prefixes and earlier turns, and using the contiguous
+//! single-conversation path when only one request is active); other models
+//! fall back to answering one request at a time. `/health` and `/v1/models`
+//! are answered by the connection threads, so they respond while the model
+//! generates.
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
@@ -28,10 +30,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Chat requests that may wait for the model; one more gets a 503.
-const QUEUE_DEPTH: usize = 256;
-/// Connections open at once; one more gets a 503.
-const MAX_CONNECTIONS: usize = 512;
+/// Chat requests that may wait in one-at-a-time mode; one more gets a 503.
+const QUEUE_DEPTH: usize = 16;
+/// Connections open at once in one-at-a-time mode; one more gets a 503.
+const MAX_CONNECTIONS: usize = 64;
 /// How long one read may wait for the client.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a whole request may take to arrive.
@@ -84,8 +86,8 @@ pub struct ServeArgs {
     /// The most tokens one reply may have, whatever the request asks for.
     #[arg(long, default_value_t = 2048, value_name = "N")]
     max_tokens_cap: usize,
-    /// Seconds one reply may take to generate; a longer one ends with the
-    /// finish reason `length`.
+    /// Seconds one reply may take to generate after admission (waiting and
+    /// prompt reading are not cut off); a longer reply ends with `length`.
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
     /// Memory for the paged KV cache, in gigabytes. Chosen from free GPU memory
@@ -1164,7 +1166,12 @@ fn accept_loop_with(
                 continue;
             }
         };
-        let over = shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS;
+        let max_connections = if desk.is_some() {
+            many::MANY_MAX_CONNECTIONS
+        } else {
+            MAX_CONNECTIONS
+        };
+        let over = shared.active.fetch_add(1, Ordering::SeqCst) >= max_connections;
         let slot = Slot(Arc::clone(&shared));
         if over {
             reject_busy(stream, "too many open connections; try again");
@@ -1209,7 +1216,9 @@ fn serve_connection(
     defaults: &Defaults,
     desk: Option<&many::Desk>,
 ) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    if let Err(e) = stream.set_nodelay(true) {
+        log::debug!("cannot disable Nagle on connection: {e}");
+    }
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let read_half = stream.try_clone()?;
