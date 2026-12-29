@@ -540,6 +540,55 @@ fn check_against_reference(
     (forward, backward)
 }
 
+/// The root mean square of the errors whose largest [`worst`] returns.
+fn rms_error(got: &[f32], want: &[f64]) -> f64 {
+    let squares = got
+        .iter()
+        .zip(want)
+        .map(|(&got, &want)| ((f64::from(got) - want) / want.abs().max(1.0)).powi(2));
+    (squares.sum::<f64>() / got.len() as f64).sqrt()
+}
+
+/// Prints how the error of the loop kernel and of the ordinary ops grows over
+/// steps 1 to 8 of a case. `loop` is the state after that many steps, `alone`
+/// is that one step started from the reference's state, so it holds only what
+/// the step itself adds.
+fn print_error_by_step(ctx: &WgpuContext, engine: &ComputeEngine, case: &Case, spec: LoopSpec) {
+    let gated = case.values.len() > WG;
+    eprintln!("error by step, gated {gated} {spec:?}: largest (root mean square)");
+    let mut before = case.values[H].clone();
+    for steps in 1..=8 {
+        let whole = LoopSpec { steps, ..spec };
+        let one = LoopSpec { steps: 1, ..spec };
+        let from_reference = Case {
+            rows: case.rows,
+            hidden: case.hidden,
+            values: std::iter::once(before)
+                .chain(case.values[S..].iter().cloned())
+                .collect(),
+            cotangent: case.cotangent.clone(),
+        };
+        let mut line = format!("  step {steps}:");
+        for (name, case, spec) in [("loop", case, whole), ("alone", &from_reference, one)] {
+            let want = reference_forward(&case.reference(), case.hidden, spec);
+            let kernel = gpu_forward(ctx, engine, &case.upload(ctx), spec);
+            let ops = ordinary_ops(ctx, engine, case, spec);
+            for (side, got) in [("kernel", &kernel), ("ops", &ops)] {
+                line += &format!(
+                    " {name} {side} {:.2e} ({:.2e})",
+                    worst(got, &want),
+                    rms_error(got, &want)
+                );
+            }
+        }
+        eprintln!("{line}");
+        before = reference_forward(&case.reference(), case.hidden, whole)
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn forward_equals_the_ordinary_ops_and_the_reference() {
@@ -566,6 +615,9 @@ fn forward_equals_the_ordinary_ops_and_the_reference() {
             }
         }
     }
+    // The case with the largest error on DX12.
+    let case = Case::new(5, 64, true, 11);
+    print_error_by_step(&ctx, &engine, &case, spec(8, LoopAct::Relu, false));
     // All three are printed before any assert, so a failing run reports them.
     for (what, seen) in [
         ("loop kernel vs ordinary ops", &kernel_to_ops),
