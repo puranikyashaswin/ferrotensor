@@ -13,6 +13,10 @@ readme = "README.md"
 keywords = ["wgpu", "wgsl", "gpu", "tensor", "compute"]
 categories = ["science", "algorithms", "artificial-intelligence"]
 
+[features]
+# Exposes software cooperative-matrix emulation for cross-crate tests.
+coop-emulate = []
+
 [dependencies]
 wgpu = "=30.0.2"
 half = "2"
