@@ -47,6 +47,50 @@ impl ChatTemplate {
         }
     }
 
+    /// Short identifier stored in adapter metadata.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ChatMl => "chatml",
+            Self::Llama3 => "llama3",
+            Self::Zephyr => "zephyr",
+            Self::Mistral => "mistral",
+        }
+    }
+
+    /// Parses a template identifier written by [`slug`](Self::slug).
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "chatml" => Some(Self::ChatMl),
+            "llama3" => Some(Self::Llama3),
+            "zephyr" => Some(Self::Zephyr),
+            "mistral" => Some(Self::Mistral),
+            _ => None,
+        }
+    }
+
+    /// Jinja chat template matching [`format_messages`](Self::format_messages)
+    /// and [`Tokenizer::encode_templated`] for `tokenizer_config.json` and GGUF
+    /// `tokenizer.chat_template`.
+    #[must_use]
+    pub const fn jinja(self) -> &'static str {
+        match self {
+            Self::ChatMl => {
+                "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
+            }
+            Self::Llama3 => {
+                "{{ bos_token }}{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{'<|start_header_id|>assistant<|end_header_id|>\\n\\n'}}{% endif %}"
+            }
+            Self::Zephyr => {
+                "{{ bos_token }}{% for message in messages %}{{'<|' + message['role'] + '|>\\n' + message['content'] + '</s>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|assistant|>\\n'}}{% endif %}"
+            }
+            Self::Mistral => {
+                "{{ bos_token }}{% set ns = namespace(sys='', has_sys=false, last_user=-1) %}{%- for m in messages -%}{%- if m['role'] == 'system' -%}{%- if ns.has_sys -%}{%- set ns.sys = ns.sys + '\\n\\n' + m['content'] -%}{%- else -%}{%- set ns.sys = m['content'] -%}{%- endif -%}{%- set ns.has_sys = true -%}{%- endif -%}{%- if m['role'] == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}{%- endfor -%}{%- for m in messages -%}{%- if m['role'] == 'user' and loop.index0 == ns.last_user and ns.has_sys -%}{{'[INST] ' + ns.sys + '\\n\\n' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'user' -%}{{'[INST] ' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'assistant' -%}{{' ' + m['content'] + '</s>'}}{%- endif -%}{%- endfor -%}"
+            }
+        }
+    }
+
     /// Special token that ends an assistant turn in this template.
     #[must_use]
     pub const fn stop_token(self) -> &'static str {
@@ -149,6 +193,11 @@ pub struct Tokenizer {
     /// that is a plain `model.vocab` map with no model `type`, which encodes
     /// with the whitespace and character reader of [`Tokenizer::encode`].
     pub hf_tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    /// The model's own released Jinja chat template and its source text, from
+    /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
+    released_template: Option<(crate::chat_template::ChatTemplate, String)>,
+    /// Explicit `add_bos_token` setting from `tokenizer_config.json`, if set.
+    add_bos_token: Option<bool>,
 }
 
 /// Largest `tokenizer.json` the loader will read (real ones are well under 100 MB).
@@ -181,12 +230,21 @@ impl Tokenizer {
         let path = path.as_ref();
         let file = crate::open_regular_file(path, Some(MAX_TOKENIZER_FILE_BYTES))
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
-        let mut specials = declared_specials_for(path)?;
-        specials.config_eos_ids = config_eos_token_ids(path);
+        let config_text = read_sibling_text(path, "tokenizer_config.json")?;
+        let model_config_text = read_sibling_text(path, "config.json").ok().flatten();
+        let jinja_text = read_sibling_text(path, "chat_template.jinja")?;
         let mut content = String::new();
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        Self::from_json(path, &content, &specials)
+        Self::from_json_text_with_config_and_templates(
+            path,
+            &content,
+            config_text.as_deref(),
+            model_config_text.as_deref(),
+            jinja_text.as_deref(),
+            None,
+            None,
+        )
     }
 
     /// Loads a tokenizer from the text of a `tokenizer.json` that `origin`
@@ -198,7 +256,15 @@ impl Tokenizer {
         tokenizer_json: &str,
         tokenizer_config: Option<&str>,
     ) -> Result<Self, String> {
-        Self::from_json_text_with_config(origin, tokenizer_json, tokenizer_config, None)
+        Self::from_json_text_with_config_and_templates(
+            origin,
+            tokenizer_json,
+            tokenizer_config,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Loads a tokenizer from the text of `tokenizer.json`, optional
@@ -211,22 +277,87 @@ impl Tokenizer {
         tokenizer_config: Option<&str>,
         model_config: Option<&str>,
     ) -> Result<Self, String> {
+        Self::from_json_text_with_config_and_templates(
+            origin,
+            tokenizer_json,
+            tokenizer_config,
+            model_config,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Loads a tokenizer from `tokenizer.json` text with optional
+    /// `tokenizer_config.json`, standalone `chat_template.jinja`, fallback
+    /// template text (such as GGUF `tokenizer.chat_template`), and fallback
+    /// `add_bos_token` setting (such as GGUF `tokenizer.ggml.add_bos_token`).
+    pub fn from_json_text_with_templates(
+        origin: &Path,
+        tokenizer_json: &str,
+        tokenizer_config: Option<&str>,
+        chat_template_jinja: Option<&str>,
+        fallback_chat_template: Option<&str>,
+        fallback_add_bos_token: Option<bool>,
+    ) -> Result<Self, String> {
+        Self::from_json_text_with_config_and_templates(
+            origin,
+            tokenizer_json,
+            tokenizer_config,
+            None,
+            chat_template_jinja,
+            fallback_chat_template,
+            fallback_add_bos_token,
+        )
+    }
+
+    /// Loads a tokenizer from `tokenizer.json` text with optional
+    /// `tokenizer_config.json`, `config.json`, standalone
+    /// `chat_template.jinja`, fallback template text (such as GGUF
+    /// `tokenizer.chat_template`), and fallback `add_bos_token` setting (such
+    /// as GGUF `tokenizer.ggml.add_bos_token`).
+    pub fn from_json_text_with_config_and_templates(
+        origin: &Path,
+        tokenizer_json: &str,
+        tokenizer_config: Option<&str>,
+        model_config: Option<&str>,
+        chat_template_jinja: Option<&str>,
+        fallback_chat_template: Option<&str>,
+        fallback_add_bos_token: Option<bool>,
+    ) -> Result<Self, String> {
         if tokenizer_json.len() as u64 > MAX_TOKENIZER_FILE_BYTES {
             return Err(format!("{}: file is too large", origin.display()));
         }
-        let mut specials = match tokenizer_config {
-            Some(text) => declared_specials_from(text).map_err(|e| {
+        let (mut specials, add_bos_token) = match tokenizer_config {
+            Some(text) => declared_specials_and_flag_from(text).map_err(|e| {
                 format!(
                     "Failed to parse tokenizer_config.json of {}: {e}",
                     origin.display()
                 )
             })?,
-            None => DeclaredSpecials::default(),
+            None => (DeclaredSpecials::default(), None),
         };
         if let Some(text) = model_config {
             specials.config_eos_ids = config_eos_token_ids_from(text);
         }
-        Self::from_json(origin, tokenizer_json, &specials)
+        let released_template = match crate::chat_template::ChatTemplate::from_texts(
+            chat_template_jinja,
+            tokenizer_config,
+            fallback_chat_template,
+        ) {
+            Ok(template) => template,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse chat template of {}: {e}",
+                    origin.display()
+                );
+                None
+            }
+        };
+        let mut tok = Self::from_json(origin, tokenizer_json, &specials)?;
+        tok.released_template = released_template;
+        tok.add_bos_token = add_bos_token.or(fallback_add_bos_token);
+        Ok(tok)
     }
 
     fn from_json(path: &Path, content: &str, specials: &DeclaredSpecials) -> Result<Self, String> {
@@ -300,6 +431,8 @@ impl Tokenizer {
             eos_token_id,
             pad_token_id,
             hf_tokenizer: None,
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -352,6 +485,8 @@ impl Tokenizer {
             eos_token_id,
             pad_token_id,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -477,6 +612,139 @@ impl Tokenizer {
         }
     }
 
+    /// Whether the model provided its own Jinja chat template via
+    /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
+    #[must_use]
+    pub fn has_released_chat_template(&self) -> bool {
+        self.released_template.is_some()
+    }
+
+    /// Whether the tokenizer has either a released Jinja chat template or
+    /// recognizable special-token markers for a built-in template.
+    #[must_use]
+    pub fn has_any_chat_template(&self) -> bool {
+        self.released_template.is_some() || self.chat_template().is_some()
+    }
+
+    /// Stop token ids mentioned as turn-closing markers or via `eos_token` in
+    /// the released Jinja chat template that exist as single tokens in this
+    /// vocabulary.
+    #[must_use]
+    pub fn released_chat_stop_tokens(&self) -> Vec<u32> {
+        let Some((template, source)) = &self.released_template else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for marker in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "</s>",
+            "<end_of_turn>",
+            "<｜end▁of▁sentence｜>",
+        ] {
+            if source.contains(marker) {
+                if let Some(&id) = self.vocab.get(marker) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if template.uses_eos_token() {
+            let eos_id = template
+                .token_value("eos_token")
+                .and_then(|s| self.vocab.get(s).copied())
+                .unwrap_or(self.eos_token_id);
+            if !ids.contains(&eos_id) {
+                ids.push(eos_id);
+            }
+        }
+        ids
+    }
+
+    /// Renders `(role, content)` pairs using the model's released Jinja chat
+    /// template (mapping `"developer"` to `"system"` when the template does not
+    /// check for `"developer"`), returning `Ok(None)` when no released template
+    /// is loaded.
+    ///
+    /// # Errors
+    /// If the released template refuses the messages or fails to render.
+    pub fn render_released_messages(
+        &self,
+        messages: &[(&str, &str)],
+    ) -> Result<Option<String>, String> {
+        let Some((template, _)) = &self.released_template else {
+            return Ok(None);
+        };
+        let knows_developer = template.handles_developer_role();
+        let list: Vec<crate::chat_template::Value> = messages
+            .iter()
+            .map(|&(role, content)| {
+                let role = if role == "developer" && !knows_developer {
+                    "system"
+                } else {
+                    role
+                };
+                crate::chat_template::Value::dict([
+                    ("role", crate::chat_template::Value::str(role)),
+                    ("content", crate::chat_template::Value::str(content)),
+                ])
+            })
+            .collect();
+        template
+            .render(crate::chat_template::Value::list(list), None, Vec::new())
+            .map(Some)
+            .map_err(|e| format!("chat template error: {e}"))
+    }
+
+    /// Encodes text rendered by a released Jinja chat template, keeping single
+    /// BOS behavior consistent with `add_bos_token` in `tokenizer_config.json`
+    /// or GGUF metadata, and honoring the tokenizer post-processor when
+    /// `add_bos_token` is not explicitly specified.
+    ///
+    /// # Errors
+    /// If the Hugging Face tokenizer fails to encode the prompt.
+    pub fn encode_released_prompt(&self, rendered: &str) -> Result<Vec<u32>, String> {
+        match self.add_bos_token {
+            Some(true) => {
+                let mut ids = self.encode_continuation(rendered)?;
+                if ids.first() != Some(&self.bos_token_id) {
+                    ids.insert(0, self.bos_token_id);
+                }
+                Ok(ids)
+            }
+            Some(false) => self.encode_continuation(rendered),
+            None => {
+                if self.hf_tokenizer.is_some() {
+                    let mut ids = self.encode(rendered)?;
+                    if ids.len() >= 2 && ids[0] == self.bos_token_id && ids[1] == self.bos_token_id
+                    {
+                        ids.remove(0);
+                    }
+                    Ok(ids)
+                } else {
+                    self.encode_continuation(rendered)
+                }
+            }
+        }
+    }
+
+    /// Encodes `(role, content)` pairs using the model's released Jinja chat
+    /// template when present, returning `Ok(None)` otherwise.
+    ///
+    /// # Errors
+    /// If the template fails to render or the tokenizer fails to encode.
+    pub fn encode_released_messages(
+        &self,
+        messages: &[(&str, &str)],
+    ) -> Result<Option<Vec<u32>>, String> {
+        let Some(rendered) = self.render_released_messages(messages)? else {
+            return Ok(None);
+        };
+        self.encode_released_prompt(&rendered).map(Some)
+    }
+
     /// The detected chat template, else ChatML, which every tokenizer without
     /// a detected template got before templates were detected.
     #[must_use]
@@ -572,17 +840,33 @@ impl Tokenizer {
         self.encode_conversation(system, &[user])
     }
 
-    /// Encode a conversation with the tokenizer's detected chat template
-    /// (falling back to ChatML when none is detected).
+    /// Encode a conversation with the model's released Jinja chat template when
+    /// available, else the tokenizer's detected chat template (falling back to
+    /// ChatML when none is detected).
     ///
     /// # Errors
     ///
-    /// If the Hugging Face tokenizer fails to encode the prompt.
+    /// If the template fails to render or the Hugging Face tokenizer fails to
+    /// encode the prompt.
     pub fn encode_conversation(
         &self,
         system: Option<&str>,
         turns: &[impl AsRef<str>],
     ) -> Result<Vec<u32>, String> {
+        if self.released_template.is_some() {
+            let mut msgs: Vec<(&str, &str)> =
+                Vec::with_capacity(turns.len() + usize::from(system.is_some()));
+            if let Some(sys) = system {
+                msgs.push(("system", sys));
+            }
+            for (i, turn) in turns.iter().enumerate() {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                msgs.push((role, turn.as_ref()));
+            }
+            if let Some(ids) = self.encode_released_messages(&msgs)? {
+                return Ok(ids);
+            }
+        }
         self.encode_conversation_with(self.chat_template_or_chatml(), system, turns)
     }
 }
@@ -920,6 +1204,24 @@ fn read_with_pair_merges(content: &str) -> Option<tokenizers::Tokenizer> {
     Some(tokenizer)
 }
 
+/// Reads an optional sibling text file beside `tokenizer_path` (such as
+/// `tokenizer_config.json` or `chat_template.jinja`), returning `Ok(None)` when
+/// the file does not exist.
+fn read_sibling_text(tokenizer_path: &Path, file_name: &str) -> Result<Option<String>, String> {
+    let sibling = tokenizer_path.with_file_name(file_name);
+    let file = match crate::open_regular_file(&sibling, Some(MAX_TOKENIZER_FILE_BYTES)) {
+        Ok(file) => file,
+        Err(crate::LoaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Failed to read {file_name}: {e}")),
+    };
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
+        .map_err(|e| format!("Failed to read {}: {e}", sibling.display()))?;
+    Ok(Some(text))
+}
+
 /// Special-token declarations extracted from `tokenizer_config.json` and
 /// `config.json` beside `tokenizer.json`.
 #[derive(Default)]
@@ -938,30 +1240,19 @@ fn special_token_text(value: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The `bos_token` and `eos_token` that the `tokenizer_config.json` beside
-/// `tokenizer_path` declares; empty when the file is absent.
-fn declared_specials_for(tokenizer_path: &Path) -> Result<DeclaredSpecials, String> {
-    let config_path = tokenizer_path.with_file_name("tokenizer_config.json");
-    if !config_path.exists() {
-        return Ok(DeclaredSpecials::default());
-    }
-    let file = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES))
-        .map_err(|e| format!("Failed to read tokenizer_config.json: {e}"))?;
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
-        .map_err(|e| format!("Failed to read {}: {e}", config_path.display()))?;
-    declared_specials_from(&text)
-        .map_err(|e| format!("Failed to parse {}: {e}", config_path.display()))
-}
-
-/// The `bos_token` and `eos_token` in the text of a `tokenizer_config.json`.
-fn declared_specials_from(text: &str) -> Result<DeclaredSpecials, serde_json::Error> {
+/// The `bos_token`, `eos_token`, and optional `add_bos_token` flag in the text
+/// of a `tokenizer_config.json`.
+fn declared_specials_and_flag_from(
+    text: &str,
+) -> Result<(DeclaredSpecials, Option<bool>), serde_json::Error> {
     let config: serde_json::Value = serde_json::from_str(text)?;
-    Ok(DeclaredSpecials {
+    let specials = DeclaredSpecials {
         bos: special_token_text(&config["bos_token"]),
         eos: special_token_text(&config["eos_token"]),
         config_eos_ids: Vec::new(),
-    })
+    };
+    let add_bos_token = config["add_bos_token"].as_bool();
+    Ok((specials, add_bos_token))
 }
 
 /// Fallback `eos_token_id` values parsed from the text of a `config.json`.
@@ -981,19 +1272,6 @@ fn config_eos_token_ids_from(text: &str) -> Vec<u32> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// Fallback `eos_token_id` values from `config.json` beside `tokenizer_path`.
-fn config_eos_token_ids(tokenizer_path: &Path) -> Vec<u32> {
-    let config_path = tokenizer_path.with_file_name("config.json");
-    let Ok(file) = crate::open_regular_file(&config_path, Some(MAX_TOKENIZER_FILE_BYTES)) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text).is_err() {
-        return Vec::new();
-    }
-    config_eos_token_ids_from(&text)
 }
 
 /// Next-token sampler: temperature, top-k and nucleus (top-p) filtering.
@@ -1599,6 +1877,8 @@ mod tests {
             eos_token_id: 2,
             pad_token_id: 0,
             hf_tokenizer: Some(Arc::new(hf)),
+            released_template: None,
+            add_bos_token: None,
         })
     }
 
@@ -2388,6 +2668,16 @@ mod tests {
         assert_eq!(ChatTemplate::Llama3.stop_token(), "<|eot_id|>");
         assert_eq!(ChatTemplate::Zephyr.stop_token(), "</s>");
         assert_eq!(ChatTemplate::Mistral.stop_token(), "</s>");
+        for template in [
+            ChatTemplate::ChatMl,
+            ChatTemplate::Llama3,
+            ChatTemplate::Zephyr,
+            ChatTemplate::Mistral,
+        ] {
+            assert_eq!(ChatTemplate::from_slug(template.slug()), Some(template));
+            assert!(!template.jinja().is_empty());
+        }
+        assert_eq!(ChatTemplate::from_slug("none"), None);
     }
 
     #[test]
@@ -2446,6 +2736,179 @@ mod tests {
     }
 
     #[test]
+    fn released_jinja_template_preserves_model_default_system_message() -> Result<(), String> {
+        let json = byte_level_tokenizer_json();
+        let cfg = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "{%- if messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' }}{% endif %}{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        assert!(tok.has_released_chat_template());
+        assert!(tok.has_any_chat_template());
+        let Some(rendered) = tok.render_released_messages(&[("user", "Hi")])? else {
+            return Err("expected rendered prompt".into());
+        };
+        assert_eq!(
+            rendered,
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(ids, tok.encode_continuation(&rendered)?);
+        let Some(custom) =
+            tok.render_released_messages(&[("developer", "Be brief."), ("user", "Hi")])?
+        else {
+            return Err("expected rendered prompt".into());
+        };
+        assert!(custom.starts_with("<|im_start|>system\nBe brief.<|im_end|>\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn released_jinja_template_handles_phi_stop_tokens_and_add_bos_token() -> Result<(), String> {
+        let tok_phi = templated(&["<|user|>", "<|assistant|>", "<|end|>"], false, None)?;
+        assert_eq!(tok_phi.chat_template(), None);
+        let mut json = byte_level_tokenizer_json();
+        for (id, marker) in (259u32..).zip(["<|user|>", "<|assistant|>", "<|end|>"]) {
+            json["model"]["vocab"][marker] = id.into();
+            let Some(added) = json["added_tokens"].as_array_mut() else {
+                return Err("added_tokens must be an array".into());
+            };
+            added.push(serde_json::json!({
+                "id": id,
+                "content": marker,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        let phi_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|end|>",
+            "add_bos_token": true,
+            "chat_template": "{% for m in messages %}<|{{ m.role }}|>\n{{ m.content }}<|end|>\n{% endfor %}<|assistant|>\n"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&phi_cfg.to_string()),
+        )?;
+        assert!(tok.has_released_chat_template());
+        let end_id = tok.vocab["<|end|>"];
+        assert!(tok.released_chat_stop_tokens().contains(&end_id));
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(
+            ids.first(),
+            Some(&tok.bos_token_id),
+            "add_bos_token=true should prepend BOS once"
+        );
+        assert_ne!(
+            ids.get(1),
+            Some(&tok.bos_token_id),
+            "BOS must not be duplicated"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn released_template_developer_role_and_eos_stop_token_and_bos_postprocessor(
+    ) -> Result<(), String> {
+        let mut json = byte_level_tokenizer_json();
+        json["model"]["vocab"]["<end_of_turn>"] = 259.into();
+        let Some(added) = json["added_tokens"].as_array_mut() else {
+            return Err("added_tokens must be an array".into());
+        };
+        added.push(serde_json::json!({
+            "id": 259,
+            "content": "<end_of_turn>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+        // Add a TemplateProcessing post-processor that prepends BOS (`<s>` = 1).
+        json["post_processor"] = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "pair": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}}
+            ],
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}
+            }
+        });
+
+        // 1. A default prompt mentioning "software developer" must still map
+        //    the `developer` role to `system`, and `{{ eos_token }}` adds
+        //    `<end_of_turn>` to stop tokens.
+        let cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<end_of_turn>",
+            "chat_template": "{% if messages[0]['role'] != 'system' %}[SYS]You are a helpful software developer.[/SYS]{% endif %}{% for m in messages %}[{{ m.role }}]{{ m.content }}{{ eos_token }}{% endfor %}[assistant]"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        let rendered = tok
+            .render_released_messages(&[("developer", "Be brief."), ("user", "Hi")])?
+            .ok_or("expected rendered prompt")?;
+        assert!(
+            rendered.starts_with("[system]Be brief.<end_of_turn>"),
+            "{rendered}"
+        );
+        assert!(
+            tok.released_chat_stop_tokens().contains(&259),
+            "expected eos_token id 259 in stop tokens: {:?}",
+            tok.released_chat_stop_tokens()
+        );
+        // When `add_bos_token` is omitted, the tokenizer post-processor adds BOS once.
+        let ids = tok.encode_conversation(None, &["Hi"])?;
+        assert_eq!(ids.first(), Some(&1));
+        assert_ne!(ids.get(1), Some(&1));
+
+        // 2. Fallback add_bos_token=false (as from GGUF metadata) suppresses BOS.
+        let tok_no_bos = Tokenizer::from_json_text_with_templates(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+            None,
+            None,
+            Some(false),
+        )?;
+        let ids_no_bos = tok_no_bos.encode_conversation(None, &["Hi"])?;
+        assert_ne!(ids_no_bos.first(), Some(&1));
+
+        // 3. A template that checks `m.role == 'developer'` keeps the role intact.
+        let dev_cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'developer' %}[DEV]{{ m.content }}[/DEV]{% else %}[{{ m.role }}]{{ m.content }}{% endif %}{% endfor %}"
+        });
+        let tok_dev = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&dev_cfg.to_string()),
+        )?;
+        let dev_rendered = tok_dev
+            .render_released_messages(&[("developer", "Rules"), ("user", "Hi")])?
+            .ok_or("expected rendered prompt")?;
+        assert_eq!(dev_rendered, "[DEV]Rules[/DEV][user]Hi");
+        Ok(())
+    }
+
+    #[test]
     fn saved_truncation_in_tokenizer_json_is_disabled_on_load() -> TestResult {
         let mut json = byte_level_tokenizer_json();
         json["truncation"] = serde_json::json!({
@@ -2466,6 +2929,609 @@ mod tests {
             Tokenizer::from_json_text(Path::new("pair_trunc.json"), &pair_json.to_string(), None)?;
         assert_eq!(pair_tok.encode("abcdefgh")?.len(), 7);
         assert_eq!(pair_tok.encode_continuation("abcdefgh")?.len(), 7);
+        Ok(())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TestJinjaVal {
+        Str(String),
+        Int(i64),
+        Bool(bool),
+    }
+
+    impl TestJinjaVal {
+        fn truthy(&self) -> bool {
+            match self {
+                Self::Str(s) => !s.is_empty(),
+                Self::Int(n) => *n != 0,
+                Self::Bool(b) => *b,
+            }
+        }
+    }
+
+    enum TestJinjaTok {
+        Text(String),
+        Expr(String),
+        Tag(String),
+    }
+
+    enum TestJinjaNode {
+        Text(String),
+        Expr(String),
+        For {
+            var: String,
+            body: Vec<Self>,
+        },
+        If {
+            branches: Vec<(String, Vec<Self>)>,
+            else_body: Vec<Self>,
+        },
+        SetNs {
+            name: String,
+            fields: Vec<(String, String)>,
+        },
+        SetAttr {
+            obj: String,
+            field: String,
+            expr: String,
+        },
+    }
+
+    struct TestJinjaEnv<'a> {
+        bos_token: &'a str,
+        messages: &'a [(&'a str, &'a str)],
+        add_generation_prompt: bool,
+        loop_var: Option<(&'a str, (&'a str, &'a str), i64)>,
+        namespaces: HashMap<String, HashMap<String, TestJinjaVal>>,
+    }
+
+    fn find_jinja_close(src: &str, open_end: usize, close: &str) -> Result<usize, String> {
+        let bytes = src.as_bytes();
+        let close_bytes = close.as_bytes();
+        let mut i = open_end;
+        let mut in_single = false;
+        while i + close_bytes.len() <= bytes.len() {
+            if in_single {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if &bytes[i..i + close_bytes.len()] == close_bytes {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(format!("unclosed Jinja delimiter {close} in {src}"))
+    }
+
+    fn lex_test_jinja(src: &str) -> Result<Vec<TestJinjaTok>, String> {
+        let mut tokens = Vec::new();
+        let mut rest = src;
+        let mut trim_next = false;
+        while !rest.is_empty() {
+            let next_expr = rest.find("{{");
+            let next_tag = rest.find("{%");
+            let next = match (next_expr, next_tag) {
+                (Some(a), Some(b)) => Some((a.min(b), a < b)),
+                (Some(a), None) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            let Some((pos, is_expr)) = next else {
+                let text = if trim_next { rest.trim_start() } else { rest };
+                if !text.is_empty() {
+                    tokens.push(TestJinjaTok::Text(text.to_string()));
+                }
+                break;
+            };
+            let close = if is_expr { "}}" } else { "%}" };
+            let end = find_jinja_close(rest, pos + 2, close)?;
+            let inner = &rest[pos + 2..end];
+            let trim_prev = inner.starts_with('-');
+            let trim_after = inner.ends_with('-');
+            let mut prefix = &rest[..pos];
+            if trim_next {
+                prefix = prefix.trim_start();
+            }
+            if trim_prev {
+                prefix = prefix.trim_end();
+            }
+            if !prefix.is_empty() {
+                tokens.push(TestJinjaTok::Text(prefix.to_string()));
+            }
+            let trimmed = inner.strip_prefix('-').unwrap_or(inner);
+            let body = trimmed
+                .strip_suffix('-')
+                .unwrap_or(trimmed)
+                .trim()
+                .to_string();
+            tokens.push(if is_expr {
+                TestJinjaTok::Expr(body)
+            } else {
+                TestJinjaTok::Tag(body)
+            });
+            trim_next = trim_after;
+            rest = &rest[end + 2..];
+        }
+        Ok(tokens)
+    }
+
+    fn split_top_level<'a>(expr: &'a str, sep: &str) -> Vec<&'a str> {
+        let mut parts = Vec::new();
+        let bytes = expr.as_bytes();
+        let sep_bytes = sep.as_bytes();
+        let mut in_single = false;
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_single {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'\'' => {
+                    in_single = true;
+                    i += 1;
+                }
+                b'(' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ if depth == 0
+                    && i + sep_bytes.len() <= bytes.len()
+                    && &bytes[i..i + sep_bytes.len()] == sep_bytes =>
+                {
+                    parts.push(expr[start..i].trim());
+                    i += sep_bytes.len();
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        parts.push(expr[start..].trim());
+        parts
+    }
+
+    fn parse_test_jinja_block(
+        tokens: &[TestJinjaTok],
+        pos: &mut usize,
+        stop_tags: &[&str],
+    ) -> Result<(Vec<TestJinjaNode>, Option<String>), String> {
+        let mut nodes = Vec::new();
+        while *pos < tokens.len() {
+            match &tokens[*pos] {
+                TestJinjaTok::Text(t) => {
+                    nodes.push(TestJinjaNode::Text(t.clone()));
+                    *pos += 1;
+                }
+                TestJinjaTok::Expr(e) => {
+                    nodes.push(TestJinjaNode::Expr(e.clone()));
+                    *pos += 1;
+                }
+                TestJinjaTok::Tag(tag) => {
+                    if stop_tags
+                        .iter()
+                        .any(|s| tag == *s || tag.starts_with(&format!("{s} ")))
+                    {
+                        let found = tag.clone();
+                        *pos += 1;
+                        return Ok((nodes, Some(found)));
+                    }
+                    if let Some(rest) = tag.strip_prefix("for ") {
+                        let var = rest
+                            .strip_suffix(" in messages")
+                            .ok_or_else(|| format!("unsupported for tag: {tag}"))?
+                            .trim()
+                            .to_string();
+                        *pos += 1;
+                        let (body, end) = parse_test_jinja_block(tokens, pos, &["endfor"])?;
+                        if end.as_deref() != Some("endfor") {
+                            return Err("missing endfor".to_string());
+                        }
+                        nodes.push(TestJinjaNode::For { var, body });
+                    } else if let Some(cond) = tag.strip_prefix("if ") {
+                        *pos += 1;
+                        let mut branches = Vec::new();
+                        let mut cur_cond = cond.trim().to_string();
+                        let mut else_body = Vec::new();
+                        loop {
+                            let (body, stop) =
+                                parse_test_jinja_block(tokens, pos, &["elif", "else", "endif"])?;
+                            let Some(stop) = stop else {
+                                return Err("missing endif".to_string());
+                            };
+                            branches.push((cur_cond, body));
+                            if stop == "endif" {
+                                break;
+                            } else if stop == "else" {
+                                let (eb, end) = parse_test_jinja_block(tokens, pos, &["endif"])?;
+                                if end.as_deref() != Some("endif") {
+                                    return Err("missing endif after else".to_string());
+                                }
+                                else_body = eb;
+                                break;
+                            } else if let Some(next_cond) = stop.strip_prefix("elif ") {
+                                cur_cond = next_cond.trim().to_string();
+                            } else {
+                                return Err(format!("unexpected tag in if: {stop}"));
+                            }
+                        }
+                        nodes.push(TestJinjaNode::If {
+                            branches,
+                            else_body,
+                        });
+                    } else if let Some(rest) = tag.strip_prefix("set ") {
+                        let (lhs, rhs) = rest
+                            .split_once('=')
+                            .ok_or_else(|| format!("malformed set tag: {tag}"))?;
+                        let lhs = lhs.trim();
+                        let rhs = rhs.trim();
+                        if let Some(inner) = rhs
+                            .strip_prefix("namespace(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            let mut fields = Vec::new();
+                            for item in split_top_level(inner, ",") {
+                                let (k, v) = item
+                                    .split_once('=')
+                                    .ok_or_else(|| format!("malformed namespace field: {item}"))?;
+                                fields.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                            nodes.push(TestJinjaNode::SetNs {
+                                name: lhs.to_string(),
+                                fields,
+                            });
+                        } else if let Some((obj, field)) = lhs.split_once('.') {
+                            nodes.push(TestJinjaNode::SetAttr {
+                                obj: obj.trim().to_string(),
+                                field: field.trim().to_string(),
+                                expr: rhs.to_string(),
+                            });
+                        } else {
+                            return Err(format!("unsupported set target: {tag}"));
+                        }
+                        *pos += 1;
+                    } else {
+                        return Err(format!("unsupported Jinja tag: {tag}"));
+                    }
+                }
+            }
+        }
+        Ok((nodes, None))
+    }
+
+    fn eval_test_jinja_expr(expr: &str, env: &TestJinjaEnv<'_>) -> Result<TestJinjaVal, String> {
+        let expr = expr.trim();
+        let and_parts = split_top_level(expr, " and ");
+        if and_parts.len() > 1 {
+            for part in and_parts {
+                if !eval_test_jinja_expr(part, env)?.truthy() {
+                    return Ok(TestJinjaVal::Bool(false));
+                }
+            }
+            return Ok(TestJinjaVal::Bool(true));
+        }
+        let eq_parts = split_top_level(expr, " == ");
+        if eq_parts.len() == 2 {
+            return Ok(TestJinjaVal::Bool(
+                eval_test_jinja_expr(eq_parts[0], env)? == eval_test_jinja_expr(eq_parts[1], env)?,
+            ));
+        }
+        let add_parts = split_top_level(expr, " + ");
+        if add_parts.len() > 1 {
+            let mut out = String::new();
+            for part in add_parts {
+                match eval_test_jinja_expr(part, env)? {
+                    TestJinjaVal::Str(s) => out.push_str(&s),
+                    other => return Err(format!("expected string in +, got {other:?}")),
+                }
+            }
+            return Ok(TestJinjaVal::Str(out));
+        }
+        if let Some(inner) = expr.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('\\') => out.push('\\'),
+                        Some('\'') => out.push('\''),
+                        other => return Err(format!("unsupported escape \\{other:?}")),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            return Ok(TestJinjaVal::Str(out));
+        }
+        if expr == "true" {
+            return Ok(TestJinjaVal::Bool(true));
+        }
+        if expr == "false" {
+            return Ok(TestJinjaVal::Bool(false));
+        }
+        if let Ok(n) = expr.parse::<i64>() {
+            return Ok(TestJinjaVal::Int(n));
+        }
+        if expr == "bos_token" {
+            return Ok(TestJinjaVal::Str(env.bos_token.to_string()));
+        }
+        if expr == "add_generation_prompt" {
+            return Ok(TestJinjaVal::Bool(env.add_generation_prompt));
+        }
+        if expr == "loop.index0" {
+            let (_, _, idx) = env
+                .loop_var
+                .ok_or_else(|| "loop.index0 outside loop".to_string())?;
+            return Ok(TestJinjaVal::Int(idx));
+        }
+        if let Some((var, key)) = expr
+            .split_once("['")
+            .and_then(|(v, rest)| rest.strip_suffix("']").map(|k| (v.trim(), k)))
+        {
+            let (loop_name, (role, content), _) = env
+                .loop_var
+                .ok_or_else(|| format!("subscript {expr} outside loop"))?;
+            if var != loop_name {
+                return Err(format!("unknown loop variable {var}"));
+            }
+            return match key {
+                "role" => Ok(TestJinjaVal::Str(role.to_string())),
+                "content" => Ok(TestJinjaVal::Str(content.to_string())),
+                _ => Err(format!("unknown message key {key}")),
+            };
+        }
+        if let Some((obj, field)) = expr.split_once('.') {
+            return env
+                .namespaces
+                .get(obj.trim())
+                .and_then(|m| m.get(field.trim()))
+                .cloned()
+                .ok_or_else(|| format!("unknown namespace field {expr}"));
+        }
+        Err(format!("unsupported Jinja expression: {expr}"))
+    }
+
+    fn eval_test_jinja_nodes<'a>(
+        nodes: &'a [TestJinjaNode],
+        env: &mut TestJinjaEnv<'a>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        for node in nodes {
+            match node {
+                TestJinjaNode::Text(t) => out.push_str(t),
+                TestJinjaNode::Expr(e) => match eval_test_jinja_expr(e, env)? {
+                    TestJinjaVal::Str(s) => out.push_str(&s),
+                    TestJinjaVal::Int(n) => out.push_str(&n.to_string()),
+                    TestJinjaVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                },
+                TestJinjaNode::For { var, body } => {
+                    let prev = env.loop_var;
+                    for (idx, &msg) in env.messages.iter().enumerate() {
+                        env.loop_var = Some((var.as_str(), msg, idx as i64));
+                        eval_test_jinja_nodes(body, env, out)?;
+                    }
+                    env.loop_var = prev;
+                }
+                TestJinjaNode::If {
+                    branches,
+                    else_body,
+                } => {
+                    let mut matched = false;
+                    for (cond, body) in branches {
+                        if eval_test_jinja_expr(cond, env)?.truthy() {
+                            eval_test_jinja_nodes(body, env, out)?;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        eval_test_jinja_nodes(else_body, env, out)?;
+                    }
+                }
+                TestJinjaNode::SetNs { name, fields } => {
+                    let mut map = HashMap::new();
+                    for (k, v) in fields {
+                        map.insert(k.clone(), eval_test_jinja_expr(v, env)?);
+                    }
+                    env.namespaces.insert(name.clone(), map);
+                }
+                TestJinjaNode::SetAttr { obj, field, expr } => {
+                    let val = eval_test_jinja_expr(expr, env)?;
+                    env.namespaces
+                        .get_mut(obj)
+                        .ok_or_else(|| format!("unknown namespace {obj}"))?
+                        .insert(field.clone(), val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn render_exported_jinja(
+        src: &str,
+        bos_token: &str,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+    ) -> Result<String, String> {
+        let tokens = lex_test_jinja(src)?;
+        let mut pos = 0;
+        let (nodes, extra) = parse_test_jinja_block(&tokens, &mut pos, &[])?;
+        if let Some(tag) = extra {
+            return Err(format!("unexpected closing tag {tag}"));
+        }
+        let mut env = TestJinjaEnv {
+            bos_token,
+            messages,
+            add_generation_prompt,
+            loop_var: None,
+            namespaces: HashMap::new(),
+        };
+        let mut out = String::new();
+        eval_test_jinja_nodes(&nodes, &mut env, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn exported_jinja_templates_match_encode_templated_token_ids() -> Result<(), String> {
+        let cases: &[(&[&str], bool, Option<&str>, ChatTemplate)] = &[
+            (
+                &["<|im_start|>", "<|im_end|>"],
+                false,
+                None,
+                ChatTemplate::ChatMl,
+            ),
+            (&LLAMA3_SPECIALS, true, None, ChatTemplate::Llama3),
+            (
+                &LLAMA3_SPECIALS,
+                true,
+                Some("<|begin_of_text|>"),
+                ChatTemplate::Llama3,
+            ),
+            (
+                &["<|user|>", "<|assistant|>"],
+                false,
+                None,
+                ChatTemplate::Zephyr,
+            ),
+            (
+                &["<|user|>", "<|assistant|>"],
+                false,
+                Some("<s>"),
+                ChatTemplate::Zephyr,
+            ),
+            (&["[INST]", "[/INST]"], false, None, ChatTemplate::Mistral),
+            (
+                &["[INST]", "[/INST]"],
+                false,
+                Some("<s>"),
+                ChatTemplate::Mistral,
+            ),
+        ];
+        let conversations: &[&[(&str, &str)]] = &[
+            &[("user", "Hi")],
+            &[("system", "Be brief."), ("user", "Hi")],
+            &[
+                ("system", "Rule one."),
+                ("system", "Rule two."),
+                ("user", "Hi"),
+                ("assistant", "Hey"),
+                ("user", "Bye"),
+            ],
+        ];
+        for &(specials, llama3, post_bos, template) in cases {
+            let tok = templated(specials, llama3, post_bos)?;
+            assert_eq!(tok.chat_template(), Some(template));
+            let bos_token = tok
+                .id_to_token
+                .get(&tok.bos_token_id)
+                .ok_or("missing bos token string")?;
+            // The engine that reads a merged model back.
+            let (engine, _) =
+                crate::chat_template::ChatTemplate::from_texts(Some(template.jinja()), None, None)
+                    .map_err(|e| format!("cannot parse the {template:?} template: {e}"))?
+                    .ok_or_else(|| format!("no engine template for {template:?}"))?;
+            let engine = engine.with_tokens(vec![(
+                "bos_token".to_string(),
+                crate::chat_template::Value::str(bos_token),
+            )]);
+            for &msgs in conversations {
+                let rendered = render_exported_jinja(template.jinja(), bos_token, msgs, true)?;
+                let jinja_ids = tok.encode_continuation(&rendered)?;
+                let templated_ids =
+                    tok.encode_templated(template, &template.format_messages(msgs))?;
+                assert_eq!(
+                    jinja_ids, templated_ids,
+                    "token id mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); rendered={rendered:?}"
+                );
+                let list = msgs
+                    .iter()
+                    .map(|&(role, content)| {
+                        crate::chat_template::Value::dict([
+                            ("role", crate::chat_template::Value::str(role)),
+                            ("content", crate::chat_template::Value::str(content)),
+                        ])
+                    })
+                    .collect();
+                // `render` sets `add_generation_prompt` to true.
+                let engine_rendered = engine
+                    .render(crate::chat_template::Value::list(list), None, Vec::new())
+                    .map_err(|e| {
+                        format!(
+                            "cannot render {template:?} (post_bos={post_bos:?}, msgs={msgs:?}): {e}"
+                        )
+                    })?;
+                assert_eq!(
+                    engine_rendered, rendered,
+                    "engine text mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); engine={engine_rendered:?} interpreter={rendered:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unparseable_chat_template_warns_and_leaves_tokenizer_usable() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-tokenizer-bad-tpl-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        let mut json = byte_level_tokenizer_json();
+        json["model"]["vocab"]["<|im_start|>"] = serde_json::json!(259);
+        json["model"]["vocab"]["<|im_end|>"] = serde_json::json!(260);
+        std::fs::write(dir.join("tokenizer.json"), json.to_string())?;
+
+        // 1. Broken chat_template in tokenizer_config.json leaves Tokenizer::from_file usable.
+        let bad_cfg = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "{{ 1 + }}"
+        });
+        std::fs::write(dir.join("tokenizer_config.json"), bad_cfg.to_string())?;
+        let tok_cfg = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_cfg.has_released_chat_template());
+        assert_eq!(tok_cfg.chat_template(), Some(ChatTemplate::ChatMl));
+        let ids = tok_cfg.encode("hello")?;
+        assert!(!ids.is_empty());
+        assert_eq!(tok_cfg.decode(&ids)?, "hello");
+
+        // 2. Broken standalone chat_template.jinja also leaves Tokenizer::from_file usable.
+        std::fs::write(dir.join("chat_template.jinja"), "{% if %}")?;
+        let tok_jinja = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_jinja.has_released_chat_template());
+        assert_eq!(tok_jinja.decode(&tok_jinja.encode("hello")?)?, "hello");
+
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

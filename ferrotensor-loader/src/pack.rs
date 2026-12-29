@@ -111,6 +111,10 @@ pub struct PackIndex {
     /// Entries left out because they are not required and have a layout or
     /// store this reader does not know.
     pub skipped: usize,
+    /// `tokenizer.chat_template` from the GGUF header, when present.
+    pub chat_template: Option<String>,
+    /// `tokenizer.ggml.add_bos_token` from the GGUF header, when present.
+    pub add_bos_token: Option<bool>,
 }
 
 /// A cursor over the bytes of a file that never reads past the end.
@@ -135,6 +139,10 @@ impl<'a> Bytes<'a> {
         let taken = &self.data[self.at..end];
         self.at = end;
         Ok(taken)
+    }
+
+    fn u8(&mut self) -> std::result::Result<u8, PackError> {
+        Ok(self.take(1)?[0])
     }
 
     fn u32(&mut self) -> std::result::Result<u32, PackError> {
@@ -208,6 +216,8 @@ struct Keys {
     min_reader: Option<u32>,
     tail_offset: Option<u64>,
     tail_size: Option<u64>,
+    chat_template: Option<String>,
+    add_bos_token: Option<bool>,
 }
 
 /// Parses the GGUF header of `bytes` with the rules of llama.cpp b12633
@@ -252,6 +262,11 @@ fn read_gguf_header(bytes: &[u8]) -> std::result::Result<(Keys, u64), PackError>
             "ferrotensor.tail.offset" => return wrong("u64"),
             "ferrotensor.tail.size" if kind == 10 => keys.tail_size = Some(cursor.u64()?),
             "ferrotensor.tail.size" => return wrong("u64"),
+            "tokenizer.chat_template" if kind == 8 => keys.chat_template = Some(cursor.string()?),
+            "tokenizer.ggml.add_bos_token" if kind == 7 => {
+                keys.add_bos_token = Some(cursor.u8()? != 0);
+            }
+            "tokenizer.ggml.add_bos_token" => return wrong("bool"),
             _ => cursor.skip(kind, 0)?,
         }
     }
@@ -433,6 +448,8 @@ pub fn read_pack_index(bytes: &[u8]) -> std::result::Result<PackIndex, PackError
         tail_size,
         entries,
         skipped,
+        chat_template: keys.chat_template,
+        add_bos_token: keys.add_bos_token,
     })
 }
 
@@ -479,6 +496,8 @@ pub struct PackFile {
     tensors: HashMap<String, PackedTensor>,
     blobs: HashMap<String, Span>,
     lora: Vec<LoraTensor>,
+    chat_template: Option<String>,
+    add_bos_token: Option<bool>,
 }
 
 /// The width in bytes of a stored element and its safetensors type.
@@ -531,6 +550,8 @@ impl PackFile {
             tensors,
             blobs,
             lora,
+            chat_template: index.chat_template,
+            add_bos_token: index.add_bos_token,
         })
     }
 
@@ -569,6 +590,16 @@ impl PackFile {
             .get(name)
             .map(|span| self.slice(*span))
             .transpose()
+    }
+
+    /// The `tokenizer.chat_template` metadata stored in the GGUF header, if any.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_template.as_deref()
+    }
+
+    /// The `tokenizer.ggml.add_bos_token` metadata stored in the GGUF header, if any.
+    pub fn add_bos_token(&self) -> Option<bool> {
+        self.add_bos_token
     }
 
     /// Whether the tail holds an adapter.
