@@ -112,25 +112,36 @@ struct SlUpdate {
 
 // The linear part of element e from the normed rows: a = n W + b and, with a
 // gate, g = n Wg + bg, four columns of one row. Each weight is read once per
-// row.
+// row. Every component of n has a sum of its own and its products are fused where
+// the device can: adding each group of four products to one sum had 1.33 times
+// the error of the ordinary matmul on DX12.
 fn sl_products(e: u32) -> SlUpdate {
     let row = (e / H4) * H4;
     let j = e % H4;
-    var a = vec4<f32>(0.0);
-    var g = vec4<f32>(0.0);
+    var a: array<vec4<f32>, 4>;
+//#gated
+    var g: array<vec4<f32>, 4>;
+//#end
     for (var i = 0u; i < H4; i++) {
         let n = w_n[row + i];
         let at = i * 4u * H4 + j;
-        a += n.x * sl_w[at] + n.y * sl_w[at + H4] + n.z * sl_w[at + 2u * H4] + n.w * sl_w[at + 3u * H4];
+        a[0] = fma(vec4<f32>(n.x), sl_w[at], a[0]);
+        a[1] = fma(vec4<f32>(n.y), sl_w[at + H4], a[1]);
+        a[2] = fma(vec4<f32>(n.z), sl_w[at + 2u * H4], a[2]);
+        a[3] = fma(vec4<f32>(n.w), sl_w[at + 3u * H4], a[3]);
 //#gated
-        g += n.x * sl_gw[at] + n.y * sl_gw[at + H4] + n.z * sl_gw[at + 2u * H4] + n.w * sl_gw[at + 3u * H4];
+        g[0] = fma(vec4<f32>(n.x), sl_gw[at], g[0]);
+        g[1] = fma(vec4<f32>(n.y), sl_gw[at + H4], g[1]);
+        g[2] = fma(vec4<f32>(n.z), sl_gw[at + 2u * H4], g[2]);
+        g[3] = fma(vec4<f32>(n.w), sl_gw[at + 3u * H4], g[3]);
 //#end
     }
-    a += sl_b[j];
+    var u: SlUpdate;
+    u.a = ((a[0] + a[1]) + (a[2] + a[3])) + sl_b[j];
 //#gated
-    g += sl_gb[j];
+    u.g = ((g[0] + g[1]) + (g[2] + g[3])) + sl_gb[j];
 //#end
-    return SlUpdate(a, g);
+    return u;
 }
 
 // What the activation is applied to.
