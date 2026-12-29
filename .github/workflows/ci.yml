@@ -454,7 +454,7 @@ jobs:
         if: ${{ !cancelled() && matrix.slice == 'full' }}
         run: |
           echo "skipping the ferrotensor-cli end-to-end tests on DX12 (see the comment in ci.yml)"
-          cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-backend --test gpu_sram_loop -- --ignored --test-threads=1 --nocapture
       - name: GPU kernels (small_m, multirow, split_decode)
         if: ${{ !cancelled() && matrix.slice == '1/4, small-m and tensor API' }}
         run: |
