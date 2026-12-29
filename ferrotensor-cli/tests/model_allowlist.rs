@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const SUPPORTED: &[&str] = &[
-    "gpt2", "gpt_neo", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2", "qwen3",
-    "smollm3",
+    "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2",
+    "qwen3", "smollm3",
 ];
 
 fn ferrotensor(args: &[&str]) -> Output {

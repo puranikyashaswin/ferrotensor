@@ -659,6 +659,15 @@ pub fn merge_adapter(
             )
             .into());
         }
+        Some("gpt_neox") => {
+            return Err(format!(
+                "{}: merge does not support GPT-NeoX checkpoints: their tensor names \
+                 (gpt_neox.layers.N.attention.query_key_value.*) differ from the model's internal \
+                 names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
         Some("opt") => {
             return Err(format!(
                 "{}: merge does not support OPT checkpoints: their tensor names \
@@ -1142,6 +1151,42 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("GPT-Neo"), "{err}");
         assert!(err.contains("transformer.h.N.attn.attention.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neox_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neox_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neox",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-NeoX"), "{err}");
+        assert!(
+            err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
+            "{err}"
+        );
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

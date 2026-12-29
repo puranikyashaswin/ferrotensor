@@ -54,6 +54,7 @@ fn main() {
                 o_proj: mk_lin(),
                 n_heads: 1,
                 head_dim: 4,
+                rotary_dim: 4,
                 num_kv_heads: 1,
                 dropout_prob: 0.0,
                 rope_theta: 10000.0,

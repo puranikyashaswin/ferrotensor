@@ -486,6 +486,7 @@ impl Attention {
             || self.q_norm.is_some()
             || self.k_norm.is_some()
             || !self.rope
+            || self.rotary_dim != self.head_dim
             || !engine.fused_decode_ready(ctx)
         {
             return Ok(false);
@@ -527,6 +528,9 @@ impl Attention {
     /// The group, when it can serve `x`: a pass that carries no gradient,
     /// whose weights are still frozen.
     pub(crate) fn decode_group_for(&self, x: &Tensor) -> Option<Rc<DecodeGroup>> {
+        if self.rotary_dim != self.head_dim {
+            return None;
+        }
         let group = self.fused.decode.get()?;
         let frozen = !self.q_proj.weight.requires_grad
             && !self.k_proj.weight.requires_grad
