@@ -162,6 +162,9 @@ impl CoopDefault {
     }
 }
 
+/// The PCI vendor id of NVIDIA.
+pub(crate) const NVIDIA: u32 = 0x10de;
+
 /// Whether an adapter is one the cooperative kernels were measured on and
 /// may run by default: Vulkan on an NVIDIA GPU (PCI vendor 0x10de) whose
 /// subgroups all have 32 threads and that offers 16x16x16 f16 fragments
@@ -210,12 +213,12 @@ pub(crate) fn coop_requested(adapter: &wgpu::Adapter) -> bool {
 }
 
 /// The optional features [`WgpuContext`] asks for when `adapter` has them:
-/// `f16` and 16-bit integers in shaders, immediates when they hold the largest kernel
+/// `f16` in shaders, immediates when they hold the largest kernel
 /// parameters (not on DX12), subgroup operations on an adapter whose
 /// subgroups all have one size, and cooperative matrices when the
 /// [`CoopPolicy`] wants them on this adapter. None of them is required.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let mut wanted = wgpu::Features::SHADER_F16 | wgpu::Features::SHADER_I16;
+    let mut wanted = wgpu::Features::SHADER_F16;
     // naga's HLSL writer cannot yet translate an immediate that is not a
     // struct (gfx-rs/wgpu#5683), and most kernel parameters are vectors or
     // arrays, so DX12 keeps uniform buffers.
@@ -236,23 +239,9 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
     if coop_requested(adapter) {
         wanted |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
-        // Kernels on matrices of bytes, which WGSL has no name for, reach the driver as
-        // SPIR-V.
-        if has_matrices_of_bytes(info.backend, info.vendor) {
-            wanted |= wgpu::Features::PASSTHROUGH_SHADERS;
-        }
     }
     adapter.features() & wanted
 }
-
-/// Whether a GPU that has cooperative matrices of f16 under `backend` has those of signed
-/// bytes too, 32 wide, with sums in `i32`: NVIDIA's Vulkan driver.
-pub(crate) fn has_matrices_of_bytes(backend: wgpu::Backend, vendor: u32) -> bool {
-    backend == wgpu::Backend::Vulkan && vendor == NVIDIA
-}
-
-/// The PCI vendor id of NVIDIA.
-const NVIDIA: u32 = 0x10de;
 
 /// The token wgpu needs before a device may enable an experimental feature
 /// in `features`; disabled when there is none.
@@ -290,7 +279,7 @@ fn enable_experimental_features() -> wgpu::ExperimentalFeatures {
 pub fn vendor_name(id: u32) -> String {
     match id {
         0x1002 | 0x1022 => "AMD".into(),
-        NVIDIA => "NVIDIA".into(),
+        0x10de => "NVIDIA".into(),
         0x8086 => "Intel".into(),
         0x106b => "Apple".into(),
         0x5143 => "Qualcomm".into(),

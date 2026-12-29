@@ -38,14 +38,12 @@ mod moe_rows;
 mod multirow;
 mod muon;
 mod norm;
-mod q4_blocks;
 mod q4_lanes;
 mod q8;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
 mod qwen4_step;
-mod round_inputs;
 mod skinny;
 mod small_m;
 mod sram_loop;
@@ -385,7 +383,7 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode delta_rows moe_picks round_inputs q4_blocks qwen4_attn qwen4_idx moe
+                q4_lanes q8 fused_decode delta_rows moe_picks qwen4_attn qwen4_idx moe
                 moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
                 stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
@@ -688,11 +686,6 @@ pub struct ComputeEngine {
     delta_rows: delta_rows::DeltaRowPool,
     /// The kernels that choose the experts of many rows on the device.
     moe_picks: moe::PickCell,
-    /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
-    /// weight.
-    round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
-    /// The kernel for rows against a 4-bit weight in blocks, by log2 of its group size.
-    q4_blocks: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -915,8 +908,6 @@ impl ComputeEngine {
             fused_decode: std::sync::OnceLock::new(),
             delta_rows: delta_rows::DeltaRowPool::default(),
             moe_picks: moe::PickCell::new(),
-            round_inputs: std::sync::Mutex::default(),
-            q4_blocks: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),

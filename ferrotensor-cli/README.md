@@ -341,7 +341,7 @@ smaller groups help. They change nothing without `--q4-weights`, and need it.
 - `--q4-skip KEYS` keeps the weights it matches out, even when
   `--q4-modules` selects them.
 - `--q4-group N` sets how many weights share one scale and minimum: 16, 32,
-  64 (the default) or 128, so 6, 5, 4.5 or 4.25 bits per weight.
+  64 (the default), 128 or 256, so 6, 5, 4.5, 4.25 or 4.125 bits per weight.
 - `train` writes the choice and the number of 4-bit tensors into
   `training_state.json` and the adapter's `.state.json`, and `train --json`
   adds it as `q4_weights` (`modules`, `skip`, `group`, `tensors`). Without
@@ -1767,10 +1767,11 @@ fixed step of 2^-24 and lose more precision, and a finite value above 65504 is
 stored as 65504 with its sign. Logits differ slightly, and a greedy token at a
 near tie can differ. `--f32-kv-cache` (a flag of `generate`, `chat` and
 `train`, where it applies to `--sample-prompt`) keeps the cache in f32. A layer
-whose head size is not a multiple of 4 or is above 128, or that has more than 8
-query heads per KV head, keeps f32 either way, and so does every layer on a
-device whose adapter lacks the f16 loads in shaders (wgpu's
-`SHADER_F16_IN_F32` downlevel flag).
+whose head size is not a multiple of 4 or is above 128, or whose query head
+count is not divisible by its KV head count, keeps f32 either way (groups with
+more than 8 query heads per KV head are split into equal parts of at most 8
+query heads), and so does every layer on a device whose adapter lacks the f16
+loads in shaders (wgpu's `SHADER_F16_IN_F32` downlevel flag).
 
 The chat template is picked from the special tokens of the tokenizer:
 

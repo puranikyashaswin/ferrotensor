@@ -495,14 +495,12 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
                         group: size as u32,
                     };
                     let y = zeros(&[1, n]);
-                    g.engine.matvec_q4_fast_with(
-                        &g.ctx,
-                        config,
-                        (k as u32, n as u32),
-                        [&xt, &w_q, &y],
-                    );
+                    g.engine
+                        .matvec_q4_fast_with(&g.ctx, config, (k as u32, n as u32), [&xt, &w_q, &y])
+                        .unwrap();
                     let got = read(&y);
                     for (c, (&gv, &wv)) in got.iter().zip(&want).enumerate() {
+                        assert!(gv.is_finite(), "{config:?} {k}x{n} column {c}: got {gv}");
                         let err = (f64::from(gv) - wv).abs();
                         worst = worst.max(err);
                         assert!(
@@ -514,8 +512,7 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
             }
         }
     }
-    let _ = writeln!(
-        std::io::stderr(),
+    eprintln!(
         "fast q4 matvec vs f64 reference of the decoded weights: max |diff| {worst:.3e}, routed {routed:.3e} (tolerance 1e-4 + 1e-4 |want|)"
     );
 }
@@ -523,20 +520,19 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
-    // `matmul_q4b` of 2 to 20 rows against the f64 product with the
-    // host-decoded weights, and on an Apple GPU row by row against the
-    // one-row kernel, which adds the same sums in the same order: the two
-    // differ by the rounding of the compiler's fused multiply-adds only.
+    // `matmul_q4b` of 2 to 20 rows against the exact f64 product with the
+    // host-decoded weights (or the exact f64 product of the f16-rounded operands
+    // when `FERROTENSOR_COOP_QUANT=1` routes to cooperative decoding tiles), and
+    // on an Apple GPU row by row against the one-row kernel, which adds the same
+    // sums in the same order: the two differ by the rounding of the compiler's
+    // fused multiply-adds only.
     let (_lock, g) = gpu();
     let info = g.ctx.adapter.get_info();
     let apple = info.name.starts_with("Apple");
-    // The rows from which cooperative matrices, which round to f16, run the
-    // product where the device has them.
-    let coop_from = match info.vendor {
-        _ if apple => 17,
-        0x10de => 4,
-        _ => 2,
-    };
+    // For Q4Group::DEFAULT (64), Apple keeps the few-row matvec up to 16 rows;
+    // NVIDIA routes the fast matvec only for group 256, so group 64 enters coop
+    // from 2 rows whenever `FERROTENSOR_COOP_QUANT=1` is set.
+    let coop_from = if apple { 17 } else { 2 };
     let mut worst = 0f64;
     for (seed, &(k, n)) in [(64, 3), (1088, 37), (2048, 512), (512, 2048), (2048, 8192)]
         .iter()
@@ -551,7 +547,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
         let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
         for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 20] {
             let coop_q4 = g.engine.coop_quant_active() && m >= coop_from && k >= 16 && n >= 16;
-            let tol = if coop_q4 { 2e-3 } else { 1e-4 };
+            let tol = 1e-4;
             let x = rand_vec(m * k, 2000 + (seed * 31 + m) as u64);
             let xt = upload(&x, &[m, k]);
             let y = zeros(&[m, n]);
@@ -563,10 +559,23 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
                 g.engine.matmul_q4b(&g.ctx, &xr, &w_q, &yr);
                 let one = read(&yr);
                 for c in 0..n {
-                    let want: f64 = (0..k)
-                        .map(|i| f64::from(x[r * k + i]) * f64::from(w_dq[i * n + c]))
-                        .sum();
+                    let want: f64 = if coop_q4 {
+                        (0..k)
+                            .map(|i| {
+                                f64::from(half::f16::from_f32(x[r * k + i]).to_f32())
+                                    * f64::from(half::f16::from_f32(w_dq[i * n + c]).to_f32())
+                            })
+                            .sum()
+                    } else {
+                        (0..k)
+                            .map(|i| f64::from(x[r * k + i]) * f64::from(w_dq[i * n + c]))
+                            .sum()
+                    };
                     let gv = got[r * n + c];
+                    assert!(
+                        gv.is_finite(),
+                        "{m}x{k}x{n} row {r} column {c}: non-finite output {gv}"
+                    );
                     let err = (f64::from(gv) - want).abs();
                     worst = worst.max(err);
                     assert!(
@@ -585,10 +594,7 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
             }
         }
     }
-    let _ = writeln!(
-        std::io::stderr(),
-        "few-row q4 products vs f64 reference: max |diff| {worst:.3e}"
-    );
+    eprintln!("few-row q4 products vs f64 reference: max |diff| {worst:.3e}");
 }
 
 #[test]
@@ -5702,10 +5708,7 @@ fn split_decode_attention_reads_a_block_of_rows_like_one_row_at_a_time() {
             }
         }
     }
-    let _ = writeln!(
-        std::io::stderr(),
-        "{shared} runs gave a workgroup several rows"
-    );
+    eprintln!("{shared} runs gave a workgroup several rows");
     assert!(shared >= 30, "only {shared}");
 }
 
@@ -7468,4 +7471,55 @@ fn exp_gate_matches_f64_reference() {
         }
     );
     assert!(g.engine.exp_gate(&g.ctx, &a, &ok, &short, &out).is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn decode_split_propagates_nan_in_keys() {
+    let (_lock, g) = gpu();
+    let d = 64usize;
+    for &(h, hkv) in &[(4usize, 4usize), (9, 3), (32, 2), (16, 1)] {
+        for &sk in &[40usize, 160] {
+            let q = rand_vec(h * d, (h * 31 + sk) as u64);
+            let mut k = rand_vec(sk * hkv * d, (h * 37 + sk) as u64);
+            let v = rand_vec(sk * hkv * d, (h * 41 + sk) as u64);
+            // Put NaN in a visible key position for every KV head.
+            let bad_pos = sk / 2;
+            for kv in 0..hkv {
+                k[(bad_pos * hkv + kv) * d] = f32::NAN;
+            }
+            let tq = upload(&q, &[1, 1, h, d]);
+            let opts = AttentionOptions {
+                causal: true,
+                causal_offset: (sk - 1) as u32,
+                ..AttentionOptions::default()
+            };
+            for half in [false, true] {
+                let (tk, tv) = if half {
+                    (
+                        UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &[1, sk, hkv, d]),
+                        UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &[1, sk, hkv, d]),
+                    )
+                } else {
+                    (upload(&k, &[1, sk, hkv, d]), upload(&v, &[1, sk, hkv, d]))
+                };
+                let out = zeros(&[1, 1, h, d]);
+                let ran = g
+                    .engine
+                    .flash_attention_decode_split(
+                        &g.ctx,
+                        [&tq, &tk, &tv, &out],
+                        &opts,
+                        (32, u32::MAX, 1),
+                    )
+                    .unwrap();
+                assert!(ran, "decode_split refused {h}/{hkv} sk={sk} f16={half}");
+                let got = read(&out);
+                assert!(
+                    got.iter().any(|x| !x.is_finite()),
+                    "decode_split hid NaN key for {h}/{hkv} sk={sk} f16={half}"
+                );
+            }
+        }
+    }
 }
