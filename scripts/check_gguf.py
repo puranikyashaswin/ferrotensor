@@ -187,6 +187,24 @@ def as_text(steps):
     ]
 
 
+def check_ollama_text(response, response_logprobs, runner_text, runner_steps):
+    """Compares Ollama's `/api/generate` text with its runner's text. Both can
+    represent incomplete or invalid UTF-8 byte tokens differently (trailing or
+    interior U+FFFD) even when every generated token id matches; two runs of
+    one program can also part at a near tie."""
+    if response == runner_text:
+        return []
+    pairs = enumerate(zip(runner_steps, as_text(response_logprobs)), 1)
+    parted = next(((n, a, b) for n, (a, b) in pairs if a[0] != b[0]), None)
+    if parted is not None:
+        step, (pick, ours), (other, theirs) = parted
+        where = f"text {step} of /api/generate: {other!r}, its runner {pick!r}"
+        return ["near tie at " + near_tie(where, ours, theirs, pick, other)[0]]
+    if response.replace("\ufffd", "") != runner_text.replace("\ufffd", ""):
+        raise Mismatch(f"/api/generate gave {response!r}, not {runner_text!r}")
+    return []
+
+
 def near_tie(where, ours, theirs, pick, other):
     """The report of a step where one program picks `pick` by its candidates
     `ours` and the other `other` by `theirs`, with the largest difference; a
@@ -333,17 +351,9 @@ def run_ollama(path, gguf, context, folder, prompts, references):
             count = answer.get("prompt_eval_count")
             if count != len(ids):
                 raise Mismatch(f"/api/generate read {count} prompt ids, not {len(ids)}")
-            # It leaves out a character whose last bytes are still to come. Two
-            # runs of one program can part at a near tie as well.
-            if answer["response"] != text[0].rstrip("\ufffd"):
-                pairs = enumerate(zip(text[1], as_text(answer["logprobs"])), 1)
-                parted = next(((n, a, b) for n, (a, b) in pairs if a[0] != b[0]), None)
-                if parted is None:
-                    raise Mismatch(f"/api/generate gave {answer['response']!r}, not {text[0]!r}")
-                step, (pick, ours), (other, theirs) = parted
-                where = f"text {step} of /api/generate: {other!r}, its runner {pick!r}"
-                return ["near tie at " + near_tie(where, ours, theirs, pick, other)[0]]
-            return []
+            return check_ollama_text(
+                answer["response"], answer.get("logprobs") or [], text[0], text[1]
+            )
 
         return check("ollama", prompts, references, program, own_interface)
 

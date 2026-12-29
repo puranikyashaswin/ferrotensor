@@ -1002,12 +1002,13 @@ cargo run -p ferrotensor-cli --release -- export-gguf \
   --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.gguf
 ```
 
-To run the file in llama.cpp, give it to `llama-server -m FILE.gguf` or
-`llama-cli -m FILE.gguf`. To run it in Ollama, write a `Modelfile` that holds
-`FROM ./model.gguf`, then `ollama create NAME -f Modelfile` and `ollama run NAME`.
-Both take the chat template from the file. A comment in front of it keeps Ollama
-from running a similar template of its own, which for SmolLM2 has no default
-system message; the comment prints nothing.
+To run the file in llama.cpp, give it to `llama-server -m FILE.gguf` (it prints
+its listening port, `9931` by default in llama.cpp v1.2.0; pass `--port 8080` to
+pick another) or `llama-cli -m FILE.gguf`. To run it in Ollama, write a `Modelfile`
+that holds `FROM ./model.gguf`, then `ollama create NAME -f Modelfile` and
+`ollama run NAME`. Both take the chat template from the file. A comment in front
+of it keeps Ollama from running a similar template of its own, which for SmolLM2
+has no default system message; the comment prints nothing.
 
 2-D weights are stored in f16 and 1-D tensors and norms in f32, as
 llama.cpp's converter does; `--f32` stores every tensor in f32. The tensor
@@ -1115,6 +1116,15 @@ which decodes as `generate` does and needs a graphics card for a real model;
 What it cannot see: a setting that is slightly wrong, moves no greedy id and
 little else. A SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
 passes it, with a largest difference of 0.08 (0.03 for the right file).
+
+Nine models across all six exported families were checked with
+`scripts/check_gguf.py` against llama.cpp v1.2.0 and Ollama 0.40.26 (all 20
+prompts matched in both programs): `SmolLM2-135M-Instruct` (`llama`),
+`Llama-3.2-1B-Instruct` (`llama`, llama3 RoPE), `TinyLlama-1.1B-Chat-v1.0`
+(`llama`, SentencePiece), `Qwen2.5-0.5B-Instruct` (`qwen2`), `Qwen3-0.6B`
+(`qwen3`), `Lite-Mistral-150M-v2-Instruct` and `TinyMistral-248M-Chat-v4`
+(`mistral`), `Phi-3-mini-4k-instruct` (`phi3`, context capped to its 2047-token
+sliding window), and `gpt2` (`gpt2`).
 
 ## One file for every runtime: `pack`
 

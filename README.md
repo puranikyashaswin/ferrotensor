@@ -97,7 +97,8 @@ ollama run NAME
 ```
 
 Ollama takes the chat template from the file. To run the file in llama.cpp:
-`llama-server -m model.gguf`.
+`llama-server -m model.gguf` (listening on port `9931` by default in llama.cpp
+v1.2.0; pass `--port` to pick another).
 
 `eval`, `generate` and `train` (every setting chosen by hand) are in the same
 CLI. For scripts and coding agents, `--json` and shared exit codes are listed
