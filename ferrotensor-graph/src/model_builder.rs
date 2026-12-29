@@ -4,15 +4,16 @@
 //! decoder structure, with optional LoRA adapters:
 //!
 //! * **Llama-style** (`model_type` `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`,
-//!   such as SmolLM2, TinyLlama, Qwen2.5, Qwen3): every block is RoPE grouped-query
-//!   attention plus a SwiGLU MLP; weights named `self_attn.{q,k,v,o}_proj`,
-//!   `mlp.{gate,up,down}_proj`, `input_layernorm`, `post_attention_layernorm`
-//!   and `model.norm`. A projection with a `<name>.bias` tensor (Qwen2) gets
-//!   that bias. When a checkpoint has `self_attn.q_norm` / `self_attn.k_norm`
-//!   (Qwen3), they are loaded as per-head query/key norms
-//!   ([`Attention::q_norm`]). Mistral and Qwen2 sliding-window attention is
-//!   applied per layer ([`Attention::window`]). Config features the forward
-//!   pass lacks are refused ([`family_spec`]).
+//!   `smollm3`, such as SmolLM2, SmolLM3, TinyLlama, Qwen2.5, Qwen3): every block
+//!   is RoPE grouped-query attention plus a SwiGLU MLP; weights named
+//!   `self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, `input_layernorm`,
+//!   `post_attention_layernorm` and `model.norm`. A projection with a
+//!   `<name>.bias` tensor (Qwen2) gets that bias. When a checkpoint has
+//!   `self_attn.q_norm` / `self_attn.k_norm` (Qwen3), they are loaded as
+//!   per-head query/key norms ([`Attention::q_norm`]). Mistral and Qwen2
+//!   sliding-window attention is applied per layer ([`Attention::window`]).
+//!   SmolLM3 has layers without RoPE ([`Attention::rope`]). Config features the
+//!   forward pass lacks are refused ([`family_spec`]).
 //! * **LFM2** (see [`family_spec`]): blocks are short convolutions or
 //!   attention, named `operator_norm`, `ffn_norm`, `feed_forward.w{1,2,3}`,
 //!   with the final norm stored as `model.embedding_norm`.
@@ -864,10 +865,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let [q_name, k_name, v_name, o_name] = spec.names.attn_proj;
         let [q_norm, k_norm] = spec.names.head_norms;
 
+        let has_rope = spec.has_rope(layer_idx);
         let rope_theta = spec.rope_theta;
         // The table is built once per layer; it is `head_dim / 2` floats.
         let rope_inv_freq = spec
             .rope
+            .filter(|_| has_rope)
             .map(|scaling| {
                 RopeFreqs::new(&self.ctx, &scaling.inv_freq(head_dim, rope_theta), head_dim)
             })
@@ -908,7 +911,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: self.build_head_norm(&format!("{prefix}.{q_norm}"), head_dim)?,
             k_norm: self.build_head_norm(&format!("{prefix}.{k_norm}"), head_dim)?,
             window: spec.window(layer_idx),
-            rope: true,
+            rope: has_rope,
             fused: FusedSlot::default(),
         })
     }
