@@ -439,6 +439,7 @@ impl Attention {
             inv_freq: self.rope_inv_freq.clone(),
             pos: pos as u32,
             window: self.window.unwrap_or(0),
+            scale: self.attention_scale,
             dropout_prob,
             seed,
         }

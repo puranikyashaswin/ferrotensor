@@ -1030,8 +1030,8 @@ impl AttentionDims {
         }
     }
 
-    fn scale(&self) -> f32 {
-        1.0 / (self.head_dim as f32).sqrt()
+    fn scale(&self, opts: &AttentionOptions) -> f32 {
+        opts.resolve_scale(self.head_dim)
     }
 
     /// Uniform for the forward kernel (`FlashV2Params`).
@@ -1050,7 +1050,7 @@ impl AttentionDims {
             self.seq_k,
             self.head_dim,
             opts.causal as u32,
-            self.scale().to_bits(),
+            self.scale(opts).to_bits(),
             self.kv_heads,
             opts.dropout_prob.to_bits(),
             opts.seed as u32,
@@ -1084,7 +1084,7 @@ impl AttentionDims {
             self.seq_k,
             self.head_dim,
             self.kv_heads,
-            self.scale().to_bits(),
+            self.scale(opts).to_bits(),
             opts.dropout_prob.to_bits(),
             opts.seed as u32,
             opts.causal as u32,
@@ -1123,6 +1123,15 @@ pub struct AttentionOptions {
     pub dropout_prob: f32,
     /// Seed for the dropout pattern (all 64 bits are used).
     pub seed: u64,
+    /// Attention score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
+}
+
+impl AttentionOptions {
+    /// Attention score scale: `self.scale`, or `1 / sqrt(head_dim)` when `None`.
+    pub(crate) fn resolve_scale(&self, head_dim: u32) -> f32 {
+        self.scale.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt())
+    }
 }
 
 /// Broadcast strides `[b, h, q, k]` for an additive attention mask of shape

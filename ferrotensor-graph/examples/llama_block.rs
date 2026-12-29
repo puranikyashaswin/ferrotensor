@@ -61,6 +61,7 @@ fn main() {
                 q_norm: None,
                 k_norm: None,
                 window: None,
+                attention_scale: None,
                 rope: true,
                 fused: FusedSlot::default(),
             },

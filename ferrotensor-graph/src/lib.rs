@@ -601,6 +601,8 @@ pub struct Attention {
     /// How many positions a token attends to, itself included (Mistral and
     /// Qwen2 sliding-window layers); `None` attends to the whole sequence.
     pub window: Option<u32>,
+    /// Attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    pub attention_scale: Option<f32>,
     /// Whether q and k are rotated by RoPE. `false` for a family with learned
     /// position embeddings (GPT-2): the fused path, which rotates inside its
     /// kernel, refuses such a layer.
@@ -739,12 +741,12 @@ impl Attention {
                 Some(seed) => (self.dropout_prob, seed),
                 None => (0.0, 0),
             };
-            let out = Tensor::flash_attention_windowed(
+            let out = Tensor::flash_attention_windowed_scaled(
                 &q_4d,
                 &k_4d,
                 &v_4d,
                 mask.as_ref(),
-                (true, self.window.unwrap_or(0)),
+                (true, self.window.unwrap_or(0), self.attention_scale),
                 dropout_prob,
                 seed,
                 engine,
@@ -811,12 +813,12 @@ impl Attention {
             Some(seed) => (self.dropout_prob, seed),
             None => (0.0, 0),
         };
-        let out = Tensor::flash_attention_windowed(
+        let out = Tensor::flash_attention_windowed_scaled(
             &q_4d,
             &k_4d,
             &v_4d,
             None,
-            (true, self.window.unwrap_or(0)),
+            (true, self.window.unwrap_or(0), self.attention_scale),
             dropout_prob,
             seed,
             engine,
@@ -877,7 +879,8 @@ impl Attention {
             true, // causal
             0.0,  // no dropout at inference
         )
-        .with_window(self.window.unwrap_or(0));
+        .with_window(self.window.unwrap_or(0))
+        .with_scale(self.attention_scale);
 
         let cache_shape = &c.key.shape;
         let kv_shape = [

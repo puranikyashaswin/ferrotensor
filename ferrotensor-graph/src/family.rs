@@ -28,8 +28,9 @@ use ferrotensor_loader::Lfm2Config;
 /// Any other explicit `model_type` in `config.json` is refused before any
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
-pub const SUPPORTED_MODEL_TYPES: &[&str] =
-    &["gpt2", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3"];
+pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
+    "gpt2", "granite", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3",
+];
 
 /// Checks whether `raw` is an accepted `model_type` value.
 ///
@@ -225,6 +226,16 @@ pub struct FamilySpec {
     /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
     /// `"llama"`), or `None` when `model_type` was explicitly set.
     pub assumed_model_type: Option<&'static str>,
+    /// Multiplier applied to token embeddings (`1.0` skips the op).
+    pub embedding_scale: f32,
+    /// Multiplier applied to attention and MLP deltas before each residual add
+    /// (`1.0` skips the op).
+    pub residual_scale: f32,
+    /// Explicit attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    pub attention_scale: Option<f32>,
+    /// Multiplier applied to `lm_head` logits (`1.0 / logits_scaling`; `1.0`
+    /// skips the op).
+    pub logits_scale: f32,
     /// The `layer_types` of the config, one per layer, or empty.
     layer_types: Vec<String>,
     /// The attention window of each layer, in tokens; empty when no layer has
@@ -477,6 +488,33 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         )));
     }
 
+    let (embedding_scale, residual_scale, attention_scale, logits_scale) =
+        if model_type == Some("granite") {
+            let embedding_scale =
+                positive_scale("embedding_multiplier", config.embedding_multiplier, 1.0)?;
+            let residual_scale =
+                positive_scale("residual_multiplier", config.residual_multiplier, 1.0)?;
+            let attention_scale = Some(positive_scale(
+                "attention_multiplier",
+                config.attention_multiplier,
+                1.0,
+            )?);
+            let logits_div = positive_scale("logits_scaling", config.logits_scaling, 1.0)?;
+            let logits_scale = if logits_div == 1.0 {
+                1.0
+            } else {
+                1.0 / logits_div
+            };
+            (
+                embedding_scale,
+                residual_scale,
+                attention_scale,
+                logits_scale,
+            )
+        } else {
+            (1.0, 1.0, None, 1.0)
+        };
+
     Ok(FamilySpec {
         architecture,
         names,
@@ -491,9 +529,24 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         rope,
         rope_theta,
         assumed_model_type: assumed_model_type(config),
+        embedding_scale,
+        residual_scale,
+        attention_scale,
+        logits_scale,
         layer_types: config.layer_types.clone(),
         windows,
     })
+}
+
+/// Validates a Granite scale field, returning `default` when absent.
+fn positive_scale(field: &str, value: Option<f32>, default: f32) -> Result<f32, BuildError> {
+    let v = value.unwrap_or(default);
+    if !v.is_finite() || v <= 0.0 {
+        return Err(BuildError::Other(format!(
+            "{field} must be a positive finite number, got {v}"
+        )));
+    }
+    Ok(v)
 }
 
 /// Parses an MLP activation name (`hidden_act` or `activation_function`) into
@@ -1342,6 +1395,146 @@ mod tests {
         assert!(spec.gated_mlp);
     }
 
+    /// A Granite config (Llama-style with the four scaling fields).
+    fn granite_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["GraniteForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "attention_multiplier": 0.015625,
+            "bos_token_id": 0,
+            "embedding_multiplier": 12.0,
+            "eos_token_id": 0,
+            "hidden_act": "silu",
+            "hidden_size": 1536,
+            "intermediate_size": 4096,
+            "logits_scaling": 16.0,
+            "max_position_embeddings": 4096,
+            "mlp_bias": false,
+            "model_type": "granite",
+            "num_attention_heads": 24,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 8,
+            "residual_multiplier": 0.22,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 49152
+        })
+    }
+
+    #[test]
+    fn granite_spec_reads_multipliers_and_defaults() {
+        let spec = spec_of(granite_config());
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.names, LLAMA_NAMES);
+        assert_eq!(spec.norm, NormKind::Rms);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(spec.gated_mlp);
+        assert_eq!(spec.act, Act::Silu);
+        assert_eq!(spec.embedding_scale, 12.0);
+        assert_eq!(spec.residual_scale, 0.22);
+        assert_eq!(spec.attention_scale, Some(0.015625));
+        assert_eq!(spec.logits_scale, 1.0 / 16.0);
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+
+        let mut bare = granite_config();
+        let obj = bare.as_object_mut().expect("object");
+        for key in [
+            "embedding_multiplier",
+            "residual_multiplier",
+            "attention_multiplier",
+            "logits_scaling",
+        ] {
+            obj.remove(key);
+        }
+        let defaults = spec_of(bare);
+        assert_eq!(defaults.embedding_scale, 1.0);
+        assert_eq!(defaults.residual_scale, 1.0);
+        assert_eq!(defaults.attention_scale, Some(1.0));
+        assert_eq!(defaults.logits_scale, 1.0);
+    }
+
+    #[test]
+    fn granite_rejects_bad_multipliers_and_sliding_window() {
+        type Setter = fn(&mut Lfm2Config, f32);
+        for field in [
+            "embedding_multiplier",
+            "residual_multiplier",
+            "attention_multiplier",
+            "logits_scaling",
+        ] {
+            for bad in [0.0f32, -1.0] {
+                let err = family_spec(&config(with(
+                    granite_config(),
+                    serde_json::json!({field: bad}),
+                )))
+                .expect_err("non-positive multiplier must fail");
+                assert_eq!(
+                    err,
+                    BuildError::Other(format!(
+                        "{field} must be a positive finite number, got {bad}"
+                    ))
+                );
+            }
+        }
+        let setters: [(Setter, &str); 4] = [
+            (
+                |c, v| c.embedding_multiplier = Some(v),
+                "embedding_multiplier",
+            ),
+            (
+                |c, v| c.residual_multiplier = Some(v),
+                "residual_multiplier",
+            ),
+            (
+                |c, v| c.attention_multiplier = Some(v),
+                "attention_multiplier",
+            ),
+            (|c, v| c.logits_scaling = Some(v), "logits_scaling"),
+        ];
+        for (set, field) in setters {
+            for bad in [f32::NAN, f32::INFINITY] {
+                let mut cfg = config(granite_config());
+                set(&mut cfg, bad);
+                let err = family_spec(&cfg).expect_err("non-finite multiplier must fail");
+                assert_eq!(
+                    err,
+                    BuildError::Other(format!(
+                        "{field} must be a positive finite number, got {bad}"
+                    ))
+                );
+            }
+        }
+        let err = family_spec(&config(with(
+            granite_config(),
+            serde_json::json!({"use_sliding_window": true, "sliding_window": 128}),
+        )))
+        .expect_err("sliding window must fail on granite");
+        assert_eq!(
+            err.to_string(),
+            "use_sliding_window is not supported for model_type \"granite\": \
+             only mistral, phi3 and qwen2 apply a window"
+        );
+    }
+
+    #[test]
+    fn other_families_ignore_granite_multipliers() {
+        let spec = spec_of(with(
+            llama_config(),
+            serde_json::json!({
+                "embedding_multiplier": 12.0,
+                "residual_multiplier": 0.22,
+                "attention_multiplier": 0.5,
+                "logits_scaling": 16.0
+            }),
+        ));
+        assert_eq!(spec.embedding_scale, 1.0);
+        assert_eq!(spec.residual_scale, 1.0);
+        assert_eq!(spec.attention_scale, None);
+        assert_eq!(spec.logits_scale, 1.0);
+    }
+
     #[test]
     fn supported_model_types_are_sorted_and_accepted() {
         for pair in SUPPORTED_MODEL_TYPES.windows(2) {
@@ -1350,6 +1543,7 @@ mod tests {
         for &kind in SUPPORTED_MODEL_TYPES {
             let json = match kind {
                 "gpt2" => gpt2_config(),
+                "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
                 "qwen2" => qwen2_5_config(),
@@ -1384,7 +1578,6 @@ mod tests {
             "gemma",
             "smollm3",
             "olmo",
-            "granite",
             "LLAMA",
             "Qwen2",
             "",

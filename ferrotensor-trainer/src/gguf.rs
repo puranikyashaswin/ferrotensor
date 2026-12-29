@@ -2057,6 +2057,18 @@ mod tests {
             "{err}"
         );
 
+        let err = refusal("granite", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "granite".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type granite; export-gguf writes llama, qwen2 and qwen3 models only"
+            ),
+            "{err}"
+        );
+
         let err = refusal("wordlevel", |dir| {
             let path = dir.join("tokenizer.json");
             let mut tokenizer = read_json(&path).unwrap();

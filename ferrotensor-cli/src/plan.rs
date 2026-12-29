@@ -1437,6 +1437,12 @@ fn plan_model(
     if ckpt.family.architecture == Architecture::Lfm2 {
         notes.push("LFM2 blocks are estimated as Llama blocks; not calibrated".into());
     }
+    if ckpt.config.model_type.as_deref() == Some("granite") {
+        notes.push(
+            "Granite memory estimate is calibrated on Llama-style models without Granite scaling ops"
+                .into(),
+        );
+    }
     if let Some(profile) = lengths.filter(|_| plan.config.padded_len < plan.config.seq_len) {
         notes.push(format!(
             "memory is estimated for {} rows per sequence, the {}th percentile of the \
