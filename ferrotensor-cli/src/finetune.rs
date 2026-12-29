@@ -187,6 +187,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.eval_every,
         train_args.world_size,
     )?;
+    if train_args.data.task == crate::Task::Choices {
+        return Err(unmet(crate::CHOICES_IS_EVAL_ONLY));
+    }
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
