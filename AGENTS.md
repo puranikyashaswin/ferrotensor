@@ -518,11 +518,13 @@ overflow) and reports it as `loss_scaler`.
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
 splits K, and the attention forward pass, on tiny shapes. The verdict is
-stored in `coop-check.txt` next to the autotune cache file. A failure turns the
+stored in `coop-check.txt` next to the autotune cache file (optional
+quantized and MoE cooperative checks run lazily on first quantized use and
+store their separate verdict in `coop-quant-check.txt`). A failure turns the
 kernels off with one warning on stderr, and later runs on that driver skip them
 without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
-`off`, `forced`, or `refused by self-check`), and `info --check` runs the same
-checks and reports each one.
+`off`, `forced`, or `refused by self-check`), and `info --check` runs the
+checks for kernels that are switched on and reports each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
 too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
@@ -596,7 +598,9 @@ warning.
   `FERROTENSOR_FAMILY_FIXTURES` (CI sets it) and skip with a message when it
   is unset.
   The Qwen4 tests read one family of variables and skip with a message when
-  the one they need is unset: `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
+  the one they need is unset (unless `FERROTENSOR_REQUIRE_FIXTURES=1`, which
+  CI sets in `gpu-qwen4` and `gpu-qwen4-fast` so missing fixtures fail):
+  `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
   random checkpoint with its transformers reference: `config.json`,
   `model.safetensors` and one `.npy` file per array),
   `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with

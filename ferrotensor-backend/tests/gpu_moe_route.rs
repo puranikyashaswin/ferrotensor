@@ -70,15 +70,17 @@ impl Rng {
 type Picks = Vec<(u32, f32)>;
 
 /// The routing in f64: the wanted experts over all, and the same with weight 0
-/// for those that `held` refuses. The order is by the f32 distance to the
-/// largest logit, then by index.
+/// for those that `held` refuses. The order is by raw f32 logit (with -0.0 and
+/// +0.0 equal), then by index.
 fn route_ref(logits: &[f32], top_k: usize, held: impl Fn(u32) -> bool) -> (Picks, Picks) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    // `abs`, because the largest of 0.0 and -0.0 is either of the two on some
-    // processors, and a distance of -0.0 would sort before one of 0.0.
-    let distance = |e: u32| (max - logits[e as usize]).abs();
+    let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-    order.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        norm_zero(logits[b as usize])
+            .total_cmp(&norm_zero(logits[a as usize]))
+            .then(a.cmp(&b))
+    });
     order.truncate(top_k);
     let exp = |e: u32| f64::from(logits[e as usize] - max).exp();
     let sum: f64 = order.iter().map(|&e| exp(e)).sum();
@@ -825,4 +827,38 @@ fn the_calls_refuse_what_they_cannot_run() {
         }
     )
     .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn resident_router_ranks_raw_logits_for_close_values() {
+    let (_lock, g) = gpu();
+    let ctx = &g.ctx;
+    let tiny_pos = 2.0f32.powi(-26);
+    assert_eq!(1.0f32 - tiny_pos, 1.0f32);
+    let logits_vec = [1.0f32, 0.0, tiny_pos];
+    let host = ferrotensor_backend::moe_route(&logits_vec, 2, true).unwrap();
+    assert_eq!(host.experts, vec![0, 2]);
+    let mut table = ResidentTable::new(ctx, 1, 3, 3).unwrap();
+    let changes: Vec<TableChange> = (0..3u32)
+        .map(|e| TableChange {
+            layer: 0,
+            expert: e,
+            slot: Some(e),
+        })
+        .collect();
+    table.write(ctx, &changes).unwrap();
+    let log = RouteLog::new(ctx, 1, 2).unwrap();
+    let logits = UnifiedTensor::new(ctx, &logits_vec, &[1, 3]);
+    let args = ResidentArgs {
+        table: &table,
+        log: &log,
+        layer: 0,
+        entry: 0,
+    };
+    let picks = g.engine.moe_route_resident(ctx, &logits, 0, &args).unwrap();
+    let ids = read(g, &picks.ids);
+    assert_eq!([ids[0].to_bits(), ids[1].to_bits()], [0, 2]);
+    let (got_log, _) = log.read_with(ctx, 1, &[]).unwrap();
+    assert_eq!(got_log[0].experts, host.experts);
 }

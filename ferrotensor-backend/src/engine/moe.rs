@@ -577,16 +577,7 @@ impl ExpertSlots {
             }
         }
         let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
-        let limits = ctx.device.limits();
-        let limit = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            .min(u64::from(u32::MAX));
-        if bytes > limit {
-            return Err(format!(
-                "{slots} slots of {hidden} x {inter} take {bytes} bytes, above the {limit} of one storage binding"
-            ));
-        }
+        ctx.check_storage_binding_bytes(bytes, &format!("{slots} slots of {hidden} x {inter}"))?;
         // A buffer of its own, not one of the pool: the pool keeps dropped
         // buffers for reuse, and a pool that shrinks must give its memory back.
         let (shape, dtype) = match encoding {
@@ -624,11 +615,6 @@ impl ExpertSlots {
         }
         self.swiglu_limit = limit;
         Ok(self)
-    }
-
-    /// The SwiGLU clamp of these experts; 0 clamps nothing.
-    pub fn swiglu_limit(&self) -> f32 {
-        self.swiglu_limit
     }
 
     /// A buffer of `slots` slots whose slot `i` holds what slot `keep[i]` of
@@ -995,7 +981,14 @@ pub fn moe_route_skipping(
     let exps: Vec<f64> = logits.iter().map(|&v| f64::from(v - max).exp()).collect();
     let total: f64 = exps.iter().sum();
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    let cmp = |&a: &usize, &b: &usize| exps[b].total_cmp(&exps[a]).then(a.cmp(&b));
+    // Rank raw f32 logits (canonicalizing -0.0 to +0.0) with ties broken by lowest
+    // expert index, matching `moe_route_resident.wgsl` and `moe_sort_rows.wgsl`.
+    let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let cmp = |&a: &usize, &b: &usize| {
+        norm_zero(logits[b])
+            .total_cmp(&norm_zero(logits[a]))
+            .then(a.cmp(&b))
+    };
     if top_k < order.len() {
         order.select_nth_unstable_by(top_k - 1, cmp);
         order.truncate(top_k);
@@ -1685,10 +1678,13 @@ impl ComputeEngine {
             && COOP_ROWS_WORKGROUP_BYTES <= self.small_m_max_bytes
     }
 
-    /// The cooperative-matrix Q4 rows kernels, or `None` when quantized cooperative
-    /// matrices are off or this adapter lacks 16x16 fragments or 15,888 B of shared memory.
-    pub(super) fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
-        if !self.coop_quant_active() || !self.moe_coop_rows_supported() {
+    /// The cooperative-matrix Q4 rows kernels, ignoring `coop_quant_active()`
+    /// (for self-check dispatch without mutating shared engine atomics).
+    pub(super) fn moe_coop_rows_kernels_unchecked(
+        &self,
+        ctx: &WgpuContext,
+    ) -> Option<&CoopRowsKernels> {
+        if !self.moe_coop_rows_supported() {
             return None;
         }
         self.moe_kernels(ctx)?
@@ -1721,6 +1717,19 @@ impl ComputeEngine {
                 }
             })
             .as_ref()
+    }
+
+    /// The cooperative-matrix Q4 rows kernels, or `None` when quantized cooperative
+    /// matrices are off or this adapter lacks 16x16 fragments or 15,888 B of shared memory.
+    pub(super) fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
+        if !self.coop_quant_active() {
+            return None;
+        }
+        self.coop_quant_first_use_check(ctx);
+        if !self.coop_quant_active() {
+            return None;
+        }
+        self.moe_coop_rows_kernels_unchecked(ctx)
     }
 
     /// Runs the experts of one wave of `batch` for every row that picked them:
@@ -2059,6 +2068,15 @@ impl ComputeEngine {
         if x.dtype != DType::FP32 || x.shape.iter().product::<usize>() != n * h {
             return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
         }
+        if x.buffer() == out.buffer() {
+            return Err("moe_block_forward output cannot alias input x".to_string());
+        }
+        ctx.check_storage_buffer(x.buffer(), "moe_block input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_block output")?;
+        ctx.check_storage_buffer(block.router.buffer(), "moe_block router")?;
+        ctx.check_storage_buffer(block.shared_gate.buffer(), "moe_block shared_gate")?;
+        ctx.check_storage_buffer(block.experts.weights.buffer(), "moe_block expert slots")?;
+        ctx.check_storage_buffer(block.shared.weights.buffer(), "moe_block shared slots")?;
         let x2 = x.reshaped(&[n, h]);
         let router_logits = self.moe_router_logits(ctx, block.router, &x2)?;
         // One readback per layer: a tensor that the store queued before the

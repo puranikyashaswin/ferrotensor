@@ -13,9 +13,10 @@
 // probabilities (dividing by the softmax sum over all experts rather than over
 // the picked top_k).
 //
-// The ranking subtracts the largest logit in f32 (ties go to the lower expert
-// index), and the exponentials and quotient run in 64-bit fixed point so that
-// every backend matches f64 host routing within a single f32 rounding unit.
+// Experts are ranked directly on their raw IEEE-754 monotonic logit order (ties
+// go to the lower expert index, -0.0 and +0.0 tie), while the exponentials and
+// quotient run in 64-bit fixed point from `largest - mine` so that every backend
+// matches f64 host routing within a single f32 rounding unit.
 
 // The most experts that are ranked, one per thread, and the most picks of a row
 // among them.
@@ -168,7 +169,7 @@ fn ms_number_bits(ordered: u32) -> u32 {
 @group(0) @binding(4) var<storage, read_write> mp_weights: array<u32>; // [top_k] for moe_pick_one
 
 var<workgroup> mp_ord: array<u32, MS_EXPERTS>;
-var<workgroup> mp_key: array<u32, MS_EXPERTS>;
+var<workgroup> mp_rank: array<u32, MS_EXPERTS>;
 var<workgroup> mp_sum: array<vec2<u32>, MS_EXPERTS>;
 var<workgroup> mp_best_exp: array<vec3<u32>, MS_TOP_K>;
 var<workgroup> mp_best_id: array<u32, MS_TOP_K>;
@@ -185,11 +186,14 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
 
     var logit_bits = 0u;
     var ordered = 0u;
+    var rank_ord = 0u;
     if (lid < experts) {
         let raw_bits = bitcast<u32>(mp_logits[at + lid]);
         let is_nan = (raw_bits & 0x7fffffffu) > MS_INF;
         logit_bits = select(raw_bits, MS_NAN, is_nan);
         ordered = ms_ordered(logit_bits);
+        let norm_bits = select(logit_bits, 0u, logit_bits == 0x80000000u);
+        rank_ord = ms_ordered(norm_bits);
     }
     mp_ord[lid] = ordered;
     if (lid < MS_TOP_K) {
@@ -209,29 +213,27 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
     let largest = bitcast<f32>(top_bits);
 
     var my_key = 0xffffffffu;
+    var my_rank = 0u;
     var my_exp = vec3<u32>(0u, 0u, 0u);
     var my_term = vec2<u32>(0u, 0u);
-    if (lid < experts) {
-        if (bad_row) {
-            my_key = 0u;
-        } else {
-            let mine = bitcast<f32>(logit_bits);
-            my_key = select(bitcast<u32>(largest - mine) & 0x7fffffffu, 0u, mine == largest);
-            if (!norm_topk) {
-                my_exp = ms_exp(my_key);
-                my_term = ms_term(my_exp);
-            }
+    if (lid < experts && !bad_row) {
+        my_rank = rank_ord;
+        let mine = bitcast<f32>(logit_bits);
+        my_key = select(bitcast<u32>(largest - mine) & 0x7fffffffu, 0u, mine == largest);
+        if (!norm_topk) {
+            my_exp = ms_exp(my_key);
+            my_term = ms_term(my_exp);
         }
     }
-    mp_key[lid] = my_key;
+    mp_rank[lid] = my_rank;
     mp_sum[lid] = my_term;
     workgroupBarrier();
 
     if (lid < experts) {
         var rank = 0u;
         for (var e = 0u; e < experts; e++) {
-            let other = mp_key[e];
-            if (other < my_key || (other == my_key && e < lid)) { rank++; }
+            let other = mp_rank[e];
+            if (other > my_rank || (other == my_rank && e < lid)) { rank++; }
         }
         if (rank < top_k) {
             if (norm_topk && !bad_row) {

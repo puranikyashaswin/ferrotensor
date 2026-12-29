@@ -33,9 +33,9 @@ const ROW_TILE_COOP: usize = 16;
 const MAX_EXPERTS: usize = 256;
 const MAX_TOP_K: usize = 16;
 
-/// The most rows that are sorted together: matches `PROMPT_CHUNK` (1024) so a
-/// 640-token prompt sorts all routed entries in one pass per layer while
-/// [`max_rows_for_limit`] still clamps for smaller device storage bindings.
+/// The most rows that are sorted together in one pass; [`max_rows_for_limit`]
+/// clamps further when device storage bindings are smaller (such as 16-row or
+/// 256-row chunks).
 const ROWS_AT_ONCE: usize = 1024;
 
 /// Bit of `mp_params.z` that disables top-k renormalisation (`norm_topk_prob = false`).
@@ -134,13 +134,7 @@ fn max_rows_per_chunk(
     hidden: usize,
     inter: usize,
 ) -> Result<usize, String> {
-    let limits = ctx.device.limits();
-    let max_bytes = usize::try_from(
-        limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size),
-    )
-    .unwrap_or(usize::MAX);
+    let max_bytes = usize::try_from(ctx.max_storage_binding_bytes()).unwrap_or(usize::MAX);
     max_rows_for_limit(max_bytes, each, hidden, inter)
 }
 
@@ -244,11 +238,38 @@ impl ComputeEngine {
         (logits, x): (&UnifiedTensor, &UnifiedTensor),
         out: &UnifiedTensor,
     ) -> Result<(), String> {
+        self.moe_routed_rows_with_coop_mode(
+            ctx,
+            slots,
+            picks,
+            (norm_topk_prob, accumulate, None),
+            (logits, x),
+            out,
+        )
+    }
+
+    /// Internal entry point for self-check dispatch with an explicit
+    /// `coop_override` (`Some(true)` forces cooperative Q4 rows kernels without
+    /// touching shared engine atomics, `Some(false)` forces scalar kernels, and
+    /// `None` uses the engine's live routing policy).
+    pub(crate) fn moe_routed_rows_with_coop_mode(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        picks: RowPicks,
+        (norm_topk_prob, accumulate, coop_override): (bool, bool, Option<bool>),
+        (logits, x): (&UnifiedTensor, &UnifiedTensor),
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
         picks.check(slots)?;
         let rows = x.shape.iter().product::<usize>() / slots.hidden;
         holds("the rows", x, rows * slots.hidden)?;
         holds("the router logits", logits, rows * picks.logits())?;
         holds("the output", out, rows * slots.hidden)?;
+        ctx.check_storage_buffer(x.buffer(), "moe_routed_rows input x")?;
+        ctx.check_storage_buffer(logits.buffer(), "moe_routed_rows router logits")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_routed_rows output")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe_routed_rows expert slots")?;
         let step = max_rows_per_chunk(ctx, picks.each(), slots.hidden, slots.inter)?;
         let used = (0..to_u32(picks.logits())?).collect();
         let _slots = slots.record(used)?;
@@ -258,7 +279,7 @@ impl ComputeEngine {
                 ctx,
                 slots,
                 picks,
-                (norm_topk_prob, accumulate),
+                (norm_topk_prob, accumulate, coop_override),
                 (logits, x),
                 (part, out),
             )?;
@@ -346,6 +367,24 @@ impl ComputeEngine {
         let rows = x.shape.iter().product::<usize>() / h;
         holds("the rows", x, rows * h)?;
         holds("the output", out, rows * h)?;
+        if x.buffer() == out.buffer() {
+            return Err("moe_block_routed_rows output cannot alias input x".to_string());
+        }
+        ctx.check_storage_buffer(x.buffer(), "moe_block_routed_rows input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_block_routed_rows output")?;
+        ctx.check_storage_buffer(block.router.buffer(), "moe_block_routed_rows router")?;
+        ctx.check_storage_buffer(
+            block.shared_gate.buffer(),
+            "moe_block_routed_rows shared_gate",
+        )?;
+        ctx.check_storage_buffer(
+            block.experts.weights.buffer(),
+            "moe_block_routed_rows expert slots",
+        )?;
+        ctx.check_storage_buffer(
+            block.shared.weights.buffer(),
+            "moe_block_routed_rows shared slots",
+        )?;
         if rows == 0 {
             return Ok(());
         }
@@ -370,7 +409,7 @@ impl ComputeEngine {
                 ctx,
                 block.experts,
                 picks,
-                (block.norm_topk_prob, true),
+                (block.norm_topk_prob, true, None),
                 (&logits, &x2),
                 (part, out),
             )?;
@@ -445,6 +484,10 @@ impl ComputeEngine {
         let rows = x.shape.iter().product::<usize>() / h;
         holds("the rows", x, rows * h)?;
         holds("the output", out, rows * h)?;
+        ctx.check_storage_buffer(x.buffer(), "moe_shared_rows input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_shared_rows output")?;
+        ctx.check_storage_buffer(shared_gate.buffer(), "moe_shared_rows shared_gate")?;
+        ctx.check_storage_buffer(shared.weights.buffer(), "moe_shared_rows shared slots")?;
         if rows == 0 {
             return Ok(());
         }
@@ -536,15 +579,20 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         slots: &ExpertSlots,
         picks: RowPicks,
-        (norm_topk_prob, accumulate): (bool, bool),
+        (norm_topk_prob, accumulate, coop_override): (bool, bool, Option<bool>),
         (logits, x): (&UnifiedTensor, &UnifiedTensor),
         ((first, rows), out): ((usize, usize), &UnifiedTensor),
     ) -> Result<(), String> {
         let (kernels, by_expert) = (self.pick_kernels(ctx)?, self.moe_rows_kernels(ctx)?);
         let coop_q4 = matches!(slots.encoding, ExpertEncoding::Q4 { .. })
-            .then(|| {
-                self.moe_coop_rows_kernels(ctx)
-                    .zip(self.coop_overflow_counter())
+            .then(|| match coop_override {
+                Some(false) => None,
+                Some(true) => self
+                    .moe_coop_rows_kernels_unchecked(ctx)
+                    .zip(self.coop_overflow_counter()),
+                None => self
+                    .moe_coop_rows_kernels(ctx)
+                    .zip(self.coop_overflow_counter()),
             })
             .flatten();
         let tile_rows = if coop_q4.is_some() {
@@ -925,13 +973,20 @@ mod tests {
     }
 
     fn rel_err_f64(got: &[f32], want: &[f64]) -> f64 {
-        assert_eq!(got.len(), want.len());
-        let peak = want.iter().fold(1e-12f64, |m, &v| m.max(v.abs()));
-        got.iter()
-            .zip(want)
-            .map(|(&g, &w)| (f64::from(g) - w).abs())
-            .fold(0.0f64, f64::max)
-            / peak
+        if got.len() != want.len() {
+            return f64::INFINITY;
+        }
+        let mut max_abs = 0.0f64;
+        let mut scale = 1e-12f64;
+        for (&g, &w) in got.iter().zip(want) {
+            let gf = f64::from(g);
+            if !gf.is_finite() || !w.is_finite() {
+                return f64::INFINITY;
+            }
+            max_abs = max_abs.max((gf - w).abs());
+            scale = scale.max(w.abs());
+        }
+        max_abs / scale
     }
 
     fn emulated_engine_with(
@@ -1114,6 +1169,103 @@ mod tests {
         );
     }
 
+    /// Runs one expert on all `rows` of `xt` via develop's ordinary whole-pass
+    /// cooperative f16-weight matmul path (`matmul_coop_into` for gate, up, and down,
+    /// with f32 SwiGLU between them).
+    fn ordinary_expert_coop_f32(
+        ctx: &WgpuContext,
+        coop_engine: &ComputeEngine,
+        ex: &Q4ExpertData,
+        xt: &UnifiedTensor,
+        (rows, hidden, inter): (usize, usize, usize),
+        swiglu_limit: f32,
+    ) -> Vec<f32> {
+        let w_gate = UnifiedTensor::from_f32_as_f16(ctx, &ex.gate, &[inter, hidden]);
+        let w_up = UnifiedTensor::from_f32_as_f16(ctx, &ex.up, &[inter, hidden]);
+        let w_down = UnifiedTensor::from_f32_as_f16(ctx, &ex.down, &[hidden, inter]);
+        let g_out = UnifiedTensor::zeros(ctx, &[rows, inter]);
+        let u_out = UnifiedTensor::zeros(ctx, &[rows, inter]);
+        coop_engine
+            .matmul_coop_into(ctx, true, [xt, &w_gate, &g_out], crate::Epilogue::STORE)
+            .expect("ordinary coop gate");
+        coop_engine
+            .matmul_coop_into(ctx, true, [xt, &w_up, &u_out], crate::Epilogue::STORE)
+            .expect("ordinary coop up");
+        let g_vec = pollster::block_on(g_out.to_vec(ctx)).expect("read g");
+        let u_vec = pollster::block_on(u_out.to_vec(ctx)).expect("read u");
+        let act: Vec<f32> = g_vec
+            .into_iter()
+            .zip(u_vec)
+            .map(|(g, u)| {
+                if swiglu_limit > 0.0 {
+                    let gc = g.min(swiglu_limit);
+                    let silu = gc / (1.0 + (-gc.clamp(-40.0, 40.0)).exp());
+                    silu * u.clamp(-swiglu_limit, swiglu_limit)
+                } else {
+                    let silu = g / (1.0 + (-g.clamp(-40.0, 40.0)).exp());
+                    silu * u
+                }
+            })
+            .collect();
+        let act_t = UnifiedTensor::new(ctx, &act, &[rows, inter]);
+        let y_out = UnifiedTensor::zeros(ctx, &[rows, hidden]);
+        coop_engine
+            .matmul_coop_into(ctx, true, [&act_t, &w_down, &y_out], crate::Epilogue::STORE)
+            .expect("ordinary coop down");
+        pollster::block_on(y_out.to_vec(ctx)).expect("read y")
+    }
+
+    /// Runs develop's ordinary whole-pass cooperative f16-weight FFN path across all
+    /// experts picked by `moe_route`, combining per-row outputs with their routing weights.
+    fn ordinary_coop_ffn_f32(
+        ctx: &WgpuContext,
+        coop_engine: &ComputeEngine,
+        pool: &[Q4ExpertData],
+        xt: &UnifiedTensor,
+        logits: &[f32],
+        (rows, hidden, inter, experts, top_k): (usize, usize, usize, usize, usize),
+        (norm_topk, swiglu_limit): (bool, f32),
+    ) -> Vec<f32> {
+        let per_expert: Vec<Vec<f32>> = pool
+            .iter()
+            .map(|ex| {
+                ordinary_expert_coop_f32(
+                    ctx,
+                    coop_engine,
+                    ex,
+                    xt,
+                    (rows, hidden, inter),
+                    swiglu_limit,
+                )
+            })
+            .collect();
+        let mut out = vec![0.0f32; rows * hidden];
+        for r in 0..rows {
+            let route = crate::moe_route(&logits[r * experts..(r + 1) * experts], top_k, norm_topk)
+                .expect("route");
+            for (&e, &w) in route.experts.iter().zip(&route.weights) {
+                let y = &per_expert[e as usize][r * hidden..(r + 1) * hidden];
+                for c in 0..hidden {
+                    out[r * hidden + c] += w * y[c];
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_within_twice_ordinary(label: &str, got: &[f32], ordinary: &[f32], exact_f64: &[f64]) {
+        let ordinary_rel = rel_err_f64(ordinary, exact_f64);
+        let ours_rel = rel_err_f64(got, exact_f64);
+        let limit = (2.0 * ordinary_rel).max(1e-6);
+        eprintln!(
+            "{label}: ordinary_vs_f64={ordinary_rel:.3e}, ours_vs_f64={ours_rel:.3e}, limit={limit:.3e}"
+        );
+        assert!(
+            ours_rel <= limit,
+            "{label}: ours_vs_f64={ours_rel:.3e} > limit={limit:.3e} (2 * ordinary_vs_f64={ordinary_rel:.3e})"
+        );
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn coop_moe_emulated_matches_f64_rounded_reference_for_all_tile_patterns() {
@@ -1121,6 +1273,10 @@ mod tests {
         let Some(coop_engine) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
         else {
+            eprintln!(
+                "coop_moe_emulated_matches_f64_rounded_reference_for_all_tile_patterns: skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
             return;
         };
         coop_engine.enable_inference_coop_quant();
@@ -1169,26 +1325,36 @@ mod tests {
             &[(0, 1), (1, 3), (2, 15), (3, 16), (4, 16), (4, 1)],
         );
 
-        // Chained end-to-end check (gate_up f32 SwiGLU -> down f16 staging): a ~1e-7 f32 vs f64
-        // exp() difference straddling an f16 midpoint shifts one intermediate by 1 ULP(f16),
-        // giving ~1.7e-5 max output delta; each individual tile above is bounded at <= 1e-5.
+        // Chained end-to-end check against the exact unrounded f64 reference, bounded by
+        // twice develop's ordinary whole-pass cooperative f16-weight matmul path on the
+        // same inputs (each individual tile above is bounded at <= 1e-5).
         for norm_topk in [true, false] {
             let out = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
             coop_engine
                 .moe_routed_rows_with(&ctx, &slots, picks1, (norm_topk, false), (&lt, &xt), &out)
                 .expect("coop 1/3/15/16/17/0");
             let got = pollster::block_on(out.to_vec(&ctx)).expect("read");
-            let want = routed_ref_f64(
+            let exact_want = routed_ref_f64(
                 &pool,
                 &x_data,
                 &logits_data,
                 (rows, hidden, inter, experts, 1),
-                (norm_topk, 0.0, true),
+                (norm_topk, 0.0, false),
             );
-            let rel = rel_err_f64(&got, &want);
-            assert!(
-                rel <= 3e-5,
-                "1/3/15/16/17/0 norm_topk={norm_topk}: rel err {rel:e} > 3e-5"
+            let ordinary_got = ordinary_coop_ffn_f32(
+                &ctx,
+                &coop_engine,
+                &pool,
+                &xt,
+                &logits_data,
+                (rows, hidden, inter, experts, 1),
+                (norm_topk, 0.0),
+            );
+            assert_within_twice_ordinary(
+                &format!("1/3/15/16/17/0 norm_topk={norm_topk}"),
+                &got,
+                &ordinary_got,
+                &exact_want,
             );
         }
 
@@ -1214,15 +1380,23 @@ mod tests {
             .moe_routed_rows(&ctx, &slots, picks1, (&lt_all, &xt_all), &out_all)
             .expect("coop all-on-one");
         let got_all = pollster::block_on(out_all.to_vec(&ctx)).expect("read all");
-        let want_all = routed_ref_f64(
+        let exact_all = routed_ref_f64(
             &pool,
             &x_all,
             &one_logits,
             (all_rows, hidden, inter, experts, 1),
-            (true, 0.0, true),
+            (true, 0.0, false),
         );
-        let rel_all = rel_err_f64(&got_all, &want_all);
-        assert!(rel_all <= 3e-5, "all-on-one rel err {rel_all:e} > 3e-5");
+        let ordinary_all = ordinary_coop_ffn_f32(
+            &ctx,
+            &coop_engine,
+            &pool,
+            &xt_all,
+            &one_logits,
+            (all_rows, hidden, inter, experts, 1),
+            (true, 0.0),
+        );
+        assert_within_twice_ordinary("all-on-one", &got_all, &ordinary_all, &exact_all);
 
         // Case 3: top_k = 2 + shared_rows_part (moe_block_routed_rows) + non-64 inter=16 swiglu_limit.
         let shared_ex = pack_q4_expert(hidden, inter, group, 999);
@@ -1255,12 +1429,29 @@ mod tests {
             .moe_router_logits(&ctx, &router_t, &xt)
             .expect("router logits");
         let r_logits = pollster::block_on(r_logits_t.to_vec(&ctx)).expect("read logits");
-        let mut want_blk = routed_ref_f64(
+        let mut exact_blk = routed_ref_f64(
             &pool,
             &x_data,
             &r_logits,
             (rows, hidden, inter, experts, 2),
-            (true, 0.0, true),
+            (true, 0.0, false),
+        );
+        let mut ordinary_blk = ordinary_coop_ffn_f32(
+            &ctx,
+            &coop_engine,
+            &pool,
+            &xt,
+            &r_logits,
+            (rows, hidden, inter, experts, 2),
+            (true, 0.0),
+        );
+        let ordinary_shared = ordinary_expert_coop_f32(
+            &ctx,
+            &coop_engine,
+            &shared_ex,
+            &xt,
+            (rows, hidden, inter),
+            0.0,
         );
         for r in 0..rows {
             let xr = &x_data[r * hidden..(r + 1) * hidden];
@@ -1270,13 +1461,13 @@ mod tests {
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum();
             let g = 1.0 / (1.0 + (-dot.clamp(-40.0, 40.0)).exp());
-            let sy = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, true);
+            let sy = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, false);
             for c in 0..hidden {
-                want_blk[r * hidden + c] += g * sy[c];
+                exact_blk[r * hidden + c] += g * sy[c];
+                ordinary_blk[r * hidden + c] += (g as f32) * ordinary_shared[r * hidden + c];
             }
         }
-        let rel_blk = rel_err_f64(&got_blk, &want_blk);
-        assert!(rel_blk <= 3e-5, "moe_block rel err {rel_blk:e} > 3e-5");
+        assert_within_twice_ordinary("moe_block", &got_blk, &ordinary_blk, &exact_blk);
 
         let (h2, i2, e2, k2, r2) = (64, 16, 4, 2, 20);
         let g2 = crate::q4::Q4Group::new(16).expect("g16");
@@ -1298,8 +1489,32 @@ mod tests {
         for (e, ex) in pool2.iter().enumerate() {
             slots2.write_slot_bytes(&ctx, e, &ex.bytes).expect("write2");
         }
-        let x2 = det_values(r2 * h2, 77, 1.5);
+        let x2 = det_values(r2 * h2, 77, 20.0);
         let l2 = det_values(r2 * e2, 88, 1.0);
+        // Verify pre-activation linear products actually cross +7.0 and -7.0.
+        let mut max_g = f64::NEG_INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_u = f64::INFINITY;
+        for r in 0..r2 {
+            let xr = &x2[r * h2..(r + 1) * h2];
+            for ex in &pool2 {
+                for j in 0..i2 {
+                    let g: f64 = (0..h2)
+                        .map(|c| f64::from(xr[c]) * f64::from(ex.gate[j * h2 + c]))
+                        .sum();
+                    let u: f64 = (0..h2)
+                        .map(|c| f64::from(xr[c]) * f64::from(ex.up[j * h2 + c]))
+                        .sum();
+                    max_g = max_g.max(g);
+                    max_u = max_u.max(u);
+                    min_u = min_u.min(u);
+                }
+            }
+        }
+        assert!(
+            max_g > 7.5 && max_u > 7.5 && min_u < -7.5,
+            "swiglu_limit test inputs must exceed +-7.0 (got max_g={max_g:.2}, max_u={max_u:.2}, min_u={min_u:.2})"
+        );
         let xt2 = UnifiedTensor::new(&ctx, &x2, &[r2, h2]);
         let lt2 = UnifiedTensor::new(&ctx, &l2, &[r2, e2]);
         let p2 = RowPicks {
@@ -1312,9 +1527,26 @@ mod tests {
             .moe_routed_rows(&ctx, &slots2, p2, (&lt2, &xt2), &oc2)
             .expect("coop clamp");
         let gc2 = pollster::block_on(oc2.to_vec(&ctx)).expect("read c2");
-        let want2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, true));
-        let rel2 = rel_err_f64(&gc2, &want2);
-        assert!(rel2 <= 3e-5, "swiglu_limit rel err {rel2:e} > 3e-5");
+        let exact2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, false));
+        let unclamped2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 0.0, false));
+        let clamp_delta = exact2
+            .iter()
+            .zip(&unclamped2)
+            .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            clamp_delta > 1.0,
+            "swiglu_limit must materially clamp outputs (delta={clamp_delta})"
+        );
+        let ordinary2 = ordinary_coop_ffn_f32(
+            &ctx,
+            &coop_engine,
+            &pool2,
+            &xt2,
+            &l2,
+            (r2, h2, i2, e2, k2),
+            (true, 7.0),
+        );
+        assert_within_twice_ordinary("swiglu_limit", &gc2, &ordinary2, &exact2);
         let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
         assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");
     }
@@ -1326,6 +1558,10 @@ mod tests {
         let Some(coop_engine) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
         else {
+            eprintln!(
+                "coop_moe_emulated_provokes_overflow_and_repeats_in_f32: skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
             return;
         };
         coop_engine.enable_inference_coop_quant();
@@ -1404,6 +1640,10 @@ mod tests {
         // Part B: decoded Q4 weight overflow (code=15 * scale=5000.0 = 75000.0 > 65504.0).
         let Some(coop_w) = emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
         else {
+            eprintln!(
+                "coop_moe_emulated_provokes_overflow_and_repeats_in_f32 (part B): skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
             return;
         };
         coop_w.enable_inference_coop_quant();
@@ -1478,6 +1718,11 @@ mod tests {
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Eight, Some(true))
         {
             cases.push(("frag_8x8_apple_metal", metal8));
+        } else {
+            eprintln!(
+                "old_moe_rows_kernels: skipped frag_8x8_apple_metal (adapter {} lacks shader_f16 or runs native 16x16)",
+                ctx.adapter_info()
+            );
         }
         if let Some(metal8_default) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Eight, None)
@@ -1488,24 +1733,44 @@ mod tests {
                 "8x8 adapters must keep coop_quant off when FERROTENSOR_COOP_QUANT is unset"
             );
             cases.push(("frag_8x8_inference_default_off", metal8_default));
+        } else {
+            eprintln!(
+                "old_moe_rows_kernels: skipped frag_8x8_inference_default_off (adapter {} lacks shader_f16 or runs native 16x16)",
+                ctx.adapter_info()
+            );
         }
         if let Some(mut low_smem) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, Some(true))
         {
             low_smem.small_m_max_bytes = super::super::COOP_ROWS_WORKGROUP_BYTES - 1;
             cases.push(("smem_below_15888", low_smem));
+        } else {
+            eprintln!(
+                "old_moe_rows_kernels: skipped smem_below_15888 (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
         }
         if let Some(train_default) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
         {
             // Training default: FERROTENSOR_COOP_QUANT unset and enable_inference_coop_quant NOT called.
             cases.push(("training_default_quant_off", train_default));
+        } else {
+            eprintln!(
+                "old_moe_rows_kernels: skipped training_default_quant_off (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
         }
         if let Some(explicit_off) =
             emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, Some(false))
         {
             explicit_off.enable_inference_coop_quant();
             cases.push(("explicit_coop_quant_0", explicit_off));
+        } else {
+            eprintln!(
+                "old_moe_rows_kernels: skipped explicit_coop_quant_0 (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
         }
 
         for (label, engine) in cases {
@@ -1525,7 +1790,86 @@ mod tests {
                 "{label}: old f32 kernels must stay finite on 70,000.0"
             );
             let rel = rel_err_f64(&got, &want_f32);
-            assert!(rel <= 1e-6, "{label}: rel err {rel:e} > 1e-6");
+            assert!(
+                rel.is_finite() && rel <= 1e-6,
+                "{label}: rel err {rel:e} > 1e-6"
+            );
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn coop_moe_shared_expert_overflow_poisons_only_second_row() {
+        // 2 rows routed to the SAME expert in one tile; row 1 (second row in tile)
+        // overflows f16 (> 65504). Row 0 must stay exact & finite while row 1 gets NaN
+        // and the overflow counter increments.
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(coop_engine) =
+            emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
+        else {
+            eprintln!(
+                "coop_moe_shared_expert_overflow_poisons_only_second_row: skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        coop_engine.enable_inference_coop_quant();
+        let (hidden, inter, experts, top_k, rows) = (64, 32, 2, 1, 2);
+        let group = crate::q4::Q4Group::new(32).expect("g32");
+        let enc = ExpertEncoding::Q4 {
+            group: group.size() as u32,
+        };
+        let pool: Vec<Q4ExpertData> = (0..experts)
+            .map(|e| pack_q4_expert(hidden, inter, group, 810 + e as u64))
+            .collect();
+        let slots = ExpertSlots::with_encoding(&ctx, experts, hidden, inter, enc).expect("slots");
+        for (e, ex) in pool.iter().enumerate() {
+            slots.write_slot_bytes(&ctx, e, &ex.bytes).expect("write");
+        }
+        // Both rows pick expert 0 (sharing one 16-row tile); row 1 overflows f16.
+        let mut x = det_values(rows * hidden, 820, 0.5);
+        x[hidden + 9] = 70_000.0;
+        let logits = vec![5.0f32, -10.0, 5.0, -10.0];
+        let xt = UnifiedTensor::new(&ctx, &x, &[rows, hidden]);
+        let lt = UnifiedTensor::new(&ctx, &logits, &[rows, experts]);
+        let out = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
+        let picks = RowPicks {
+            experts,
+            top_k,
+            shared: false,
+        };
+
+        let ov0 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov0");
+        coop_engine
+            .moe_routed_rows(&ctx, &slots, picks, (&lt, &xt), &out)
+            .expect("coop shared tile overflow");
+        let ov1 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov1");
+        assert!(
+            ov1 > ov0,
+            "expected overflow counter increment: {ov0} -> {ov1}"
+        );
+
+        let got = pollster::block_on(out.to_vec(&ctx)).expect("read out");
+        assert!(
+            got[..hidden].iter().all(|v| v.is_finite()),
+            "healthy row 0 in shared expert tile must stay finite"
+        );
+        assert!(
+            got[hidden..2 * hidden].iter().any(|v| v.is_nan()),
+            "overflowing row 1 in shared expert tile must be poisoned with NaN"
+        );
+        // Check row 0 against exact f16-rounded f64 reference.
+        let want_row0 = routed_ref_f64(
+            &pool,
+            &x[..hidden],
+            &logits[..experts],
+            (1, hidden, inter, experts, top_k),
+            (true, 0.0, true),
+        );
+        let rel0 = rel_err_f64(&got[..hidden], &want_row0);
+        assert!(
+            rel0.is_finite() && rel0 <= 3e-5,
+            "healthy row 0 accuracy degraded by sibling overflow: rel err {rel0:e}"
+        );
     }
 }

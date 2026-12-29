@@ -9,10 +9,20 @@
 
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "support/mod.rs"]
+mod support;
 
 use ferrotensor_backend::{
     ComputeEngine, DeltaDims, GateAct, StateRows, StateSpan, UnifiedTensor, WgpuContext,
 };
+
+fn assert_max_abs_diff_le(label: &str, got: &[f32], want: &[f64], tol: f64) {
+    let diff = support::max_abs_diff_f64(got, want);
+    assert!(
+        diff.is_finite() && diff <= tol,
+        "{label}: max abs diff {diff:.3e} exceeds {tol:.3e}"
+    );
+}
 
 struct Rng(u64);
 
@@ -238,10 +248,12 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
             for &s in &of {
                 for t in at[s]..at[s] + step[s] {
                     let want = &want[s][t * width..(t + 1) * width];
-                    for (a, b) in got[row * width..(row + 1) * width].iter().zip(want) {
-                        let far = (f64::from(*a) - b).abs();
-                        assert!(far < 3e-5, "sequence {s} row {t}: {a} for {b}");
-                    }
+                    assert_max_abs_diff_le(
+                        &format!("delta_rows sequence {s} row {t}"),
+                        &got[row * width..(row + 1) * width],
+                        want,
+                        3e-5,
+                    );
                     row += 1;
                 }
                 at[s] += step[s];
@@ -413,11 +425,12 @@ fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
         let mut row = 0;
         for &s in &active {
             for t in at[s]..at[s] + step[s] {
-                for c in 0..channels {
-                    let diff =
-                        (f64::from(got[row * channels + c]) - want[s][t * channels + c]).abs();
-                    assert!(diff < 2e-5, "seq {s} t {t} c {c}: diff {diff}");
-                }
+                assert_max_abs_diff_le(
+                    &format!("ple_conv_rows seq {s} t {t}"),
+                    &got[row * channels..(row + 1) * channels],
+                    &want[s][t * channels..(t + 1) * channels],
+                    2e-5,
+                );
                 row += 1;
             }
             at[s] += step[s];
@@ -425,4 +438,280 @@ fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
         }
     }
     assert_eq!(at, seq_lens);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_limits() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+
+    let dims = DeltaDims {
+        key_heads: 1,
+        value_heads: 1,
+        key_dim: 4,
+        value_dim: 4,
+    };
+    let taps = 4usize;
+    let channels = dims.channels();
+    let rows1 = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: 1,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+
+    // FP16 state tensor must be rejected by delta_conv, ple_conv_rows, and delta_rule.
+    let x_conv = UnifiedTensor::zeros(&ctx, &[1, channels]);
+    let w_conv = UnifiedTensor::zeros(&ctx, &[taps, channels]);
+    let out_conv = UnifiedTensor::zeros(&ctx, &[1, channels]);
+    let f16_conv_state = UnifiedTensor::zeros_f16(&ctx, &[1, taps - 1, channels]);
+    assert!(engine
+        .delta_conv(
+            &ctx,
+            &rows1,
+            (dims, taps),
+            (&x_conv, &w_conv),
+            &f16_conv_state,
+            &out_conv,
+        )
+        .is_err());
+    assert!(engine
+        .ple_conv_rows(
+            &ctx,
+            &rows1,
+            (taps, 1, channels),
+            (&x_conv, &w_conv),
+            &f16_conv_state,
+            &out_conv,
+        )
+        .is_err());
+
+    let ba = UnifiedTensor::zeros(&ctx, &[1, 2 * dims.value_heads]);
+    let heads = UnifiedTensor::zeros(&ctx, &[2, dims.value_heads]);
+    let out_rule = UnifiedTensor::zeros(&ctx, &[1, dims.value_heads * dims.value_dim]);
+    let f16_rec_state =
+        UnifiedTensor::zeros_f16(&ctx, &[1, dims.value_heads, dims.value_dim, dims.key_dim]);
+    assert!(engine
+        .delta_rule(
+            &ctx,
+            &rows1,
+            (dims, taps),
+            (&x_conv, &ba, &heads),
+            &f16_rec_state,
+            &out_rule,
+        )
+        .is_err());
+
+    // StateRows::new must reject spans whose sum exceeds u32::MAX.
+    assert!(StateRows::new(
+        &ctx,
+        &[
+            StateSpan {
+                rows: u32::MAX as usize,
+                from: None,
+                to: 0,
+                prev_tokens: [0; 2],
+            },
+            StateSpan {
+                rows: 1,
+                from: None,
+                to: 1,
+                prev_tokens: [0; 2],
+            },
+        ],
+    )
+    .is_err());
+
+    // delta_norm with > 65,535 rows must return Err instead of panicking in wgpu.
+    let too_many = ctx.device.limits().max_compute_workgroups_per_dimension as usize + 1;
+    let big_rows = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: too_many,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let x_big = UnifiedTensor::zeros(&ctx, &[too_many, dims.value_heads * dims.value_dim]);
+    let z_big = UnifiedTensor::zeros(&ctx, &[too_many, dims.value_heads * dims.value_dim]);
+    let w_norm = UnifiedTensor::zeros(&ctx, &[dims.value_dim]);
+    let out_big = UnifiedTensor::zeros(&ctx, &[too_many, dims.value_heads * dims.value_dim]);
+    assert!(engine
+        .delta_norm(
+            &ctx,
+            &big_rows,
+            (dims, taps),
+            (&x_big, &z_big),
+            (&w_norm, EPS, GateAct::Silu),
+            &out_big,
+        )
+        .is_err());
+
+    // embedding_gather_table must reject undersized ids and non-u32 (f16) ids.
+    let table_f16 = UnifiedTensor::from_f32_as_f16(&ctx, &[1.0; 16 * 8], &[16, 8]);
+    let one_id = UnifiedTensor::from_u32(&ctx, &[0u32], &[1]);
+    let two_rows_out = UnifiedTensor::zeros(&ctx, &[2, 8]);
+    assert!(engine
+        .embedding_gather_table(&ctx, &table_f16, &one_id, &two_rows_out)
+        .is_err());
+    let bad_f16_ids = UnifiedTensor::zeros_f16(&ctx, &[2]);
+    assert!(engine
+        .embedding_gather_table(&ctx, &table_f16, &bad_f16_ids, &two_rows_out)
+        .is_err());
+
+    // embedding_gather_table must reject non-2-D f32 tables (1-D and 3-D).
+    let f32_1d = UnifiedTensor::zeros(&ctx, &[64]);
+    let f32_3d = UnifiedTensor::zeros(&ctx, &[1, 8, 8]);
+    let ok_ids = UnifiedTensor::from_u32(&ctx, &[0u32, 1u32], &[2]);
+    assert!(engine
+        .embedding_gather_table(&ctx, &f32_1d, &ok_ids, &two_rows_out)
+        .is_err());
+    assert!(engine
+        .embedding_gather_table(&ctx, &f32_3d, &ok_ids, &two_rows_out)
+        .is_err());
+
+    // MAX_KEY > 252 (exceeding 16,384 B workgroup memory) and overflowing dims.channels() return Err.
+    let too_wide_key = DeltaDims {
+        key_heads: 1,
+        value_heads: 1,
+        key_dim: 256,
+        value_dim: 4,
+    };
+    assert!(engine
+        .delta_conv(
+            &ctx,
+            &rows1,
+            (too_wide_key, taps),
+            (&x_conv, &w_conv),
+            &out_conv,
+            &out_conv,
+        )
+        .is_err());
+    let overflow_dims = DeltaDims {
+        key_heads: usize::MAX / 2,
+        value_heads: usize::MAX / 2,
+        key_dim: 4,
+        value_dim: 4,
+    };
+    assert!(engine
+        .delta_conv(
+            &ctx,
+            &rows1,
+            (overflow_dims, taps),
+            (&x_conv, &w_conv),
+            &out_conv,
+            &out_conv,
+        )
+        .is_err());
+
+    // Storage bindings above max_storage_buffer_binding_size return Err instead of panicking in wgpu.
+    let limits = ctx.device.limits();
+    let max_bind = limits.max_storage_buffer_binding_size;
+    if limits.max_buffer_size > max_bind && max_bind <= 256 << 20 {
+        let over_elems = (max_bind as usize / 4) + 1024;
+        // 33 sequences x 2 places x 32 heads x 128 x 128 = 132 MiB > 128 MiB binding limit.
+        let big_state = UnifiedTensor::empty(&ctx, &[over_elems]);
+        assert!(engine
+            .delta_rule(
+                &ctx,
+                &rows1,
+                (dims, taps),
+                (&x_conv, &ba, &heads),
+                &big_state,
+                &out_rule,
+            )
+            .is_err());
+        assert!(engine
+            .ple_conv_rows(
+                &ctx,
+                &rows1,
+                (taps, 1, channels),
+                (&x_conv, &w_conv),
+                &big_state,
+                &out_conv,
+            )
+            .is_err());
+        let over_table = UnifiedTensor::empty(&ctx, &[over_elems / 8, 8]);
+        assert!(engine
+            .embedding_gather_table(&ctx, &over_table, &ok_ids, &two_rows_out)
+            .is_err());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn delta_norm_sigmoid_gate_propagates_nan() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+
+    let dims = DeltaDims {
+        key_heads: 1,
+        value_heads: 2,
+        key_dim: 8,
+        value_dim: 8,
+    };
+    let rows = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: 2,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let mut rng = Rng(12345);
+    let n = 2 * dims.value_heads * dims.value_dim;
+    let x_vec = rng.vec(n, 1.0);
+    let mut z_vec = rng.vec(n, 1.0);
+    let w_vec: Vec<f32> = rng
+        .vec(dims.value_dim, 0.5)
+        .into_iter()
+        .map(|v| v + 1.0)
+        .collect();
+    // Place NaN in one gate lane of head 1 on row 0 and head 0 on row 1.
+    let bad_a = dims.value_dim + 3;
+    let bad_b = dims.value_heads * dims.value_dim + 5;
+    z_vec[bad_a] = f32::NAN;
+    z_vec[bad_b] = f32::NAN;
+
+    let x = UnifiedTensor::new(&ctx, &x_vec, &[2, dims.value_heads, dims.value_dim]);
+    let z = UnifiedTensor::new(&ctx, &z_vec, &[2, dims.value_heads, dims.value_dim]);
+    let w = UnifiedTensor::new(&ctx, &w_vec, &[dims.value_dim]);
+    let out = UnifiedTensor::zeros(&ctx, &[2, dims.value_heads, dims.value_dim]);
+    engine
+        .delta_norm(
+            &ctx,
+            &rows,
+            (dims, 4),
+            (&x, &z),
+            (&w, EPS, GateAct::Sigmoid),
+            &out,
+        )
+        .unwrap();
+    let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    assert!(
+        got[bad_a].is_nan(),
+        "delta_norm sigmoid swallowed NaN at {bad_a}: got {}",
+        got[bad_a]
+    );
+    assert!(
+        got[bad_b].is_nan(),
+        "delta_norm sigmoid swallowed NaN at {bad_b}: got {}",
+        got[bad_b]
+    );
+    for (idx, &v) in got.iter().enumerate() {
+        if idx != bad_a && idx != bad_b {
+            assert!(v.is_finite(), "clean lane {idx} became non-finite: {v}");
+        }
+    }
 }

@@ -20,7 +20,9 @@ fn dr_silu(x: vec4<f32>) -> vec4<f32> {
 }
 
 fn dr_sigmoid(x: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
+    let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+    let y = vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
+    return select(y, vec4<f32>(bitcast<f32>(0x7fc00000u)), is_nan);
 }
 
 // --- 1. The gated delta rule ---

@@ -80,6 +80,8 @@ pub(super) fn emulated(src: &str) -> String {
             // The accumulators start as the zeros of `cs`.
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
+        } else if trimmed.starts_with("let zero = coopLoad<") {
+            out.push_str("  var zero = array<f32, 256>();\n");
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
             let fragment = Fragment::at(
@@ -155,6 +157,8 @@ impl Coop {
         coop.emulated = true;
         coop.quant_env = quant_env;
         coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
+        // Emulated test engines skip the on-disk self-check cache.
+        coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
         // The attention kernels have no emulation.
         coop.flash = None;
         // The plans of a discrete GPU are the ones to check.
@@ -217,8 +221,8 @@ mod tests {
         Some((ctx, engine))
     }
 
-    /// The largest |got - want| over the largest |want|, returning NaN if any
-    /// element is non-finite.
+    /// The largest |got - want| over the largest |want|, returning infinity if
+    /// any element is non-finite.
     fn error(got: &[f32], want: &[f64]) -> f64 {
         assert_eq!(got.len(), want.len());
         let mut max_abs = 0.0f64;
@@ -226,7 +230,7 @@ mod tests {
         for (&g, &w) in got.iter().zip(want) {
             let gf = f64::from(g);
             if !gf.is_finite() || !w.is_finite() {
-                return f64::NAN;
+                return f64::INFINITY;
             }
             max_abs = max_abs.max((gf - w).abs());
             scale = scale.max(w.abs());
@@ -422,9 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn error_returns_nan_on_non_finite_values() {
-        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_nan());
-        assert!(error(&[1.0, f32::INFINITY], &[1.0, 1.0]).is_nan());
-        assert!(error(&[1.0, 1.0], &[1.0, f64::NAN]).is_nan());
+    fn error_returns_infinity_on_non_finite_values() {
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, f32::INFINITY], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, 1.0], &[1.0, f64::NAN]).is_infinite());
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]) >= TOLERANCE);
     }
 }

@@ -122,7 +122,11 @@ fn mo_silu(g: f32) -> f32 {
 fn mo_swiglu(g: f32, u: f32) -> f32 {
     let lim = mo_params.swiglu_limit;
     if (lim > 0.0) {
-        return mo_silu(min(g, lim)) * clamp(u, -lim, lim);
+        let g_nan = (bitcast<u32>(g) & 0x7fffffffu) > 0x7f800000u;
+        let u_nan = (bitcast<u32>(u) & 0x7fffffffu) > 0x7f800000u;
+        let gc = select(min(g, lim), bitcast<f32>(0x7fc00000u), g_nan);
+        let uc = select(clamp(u, -lim, lim), bitcast<f32>(0x7fc00000u), u_nan);
+        return mo_silu(gc) * uc;
     }
     return mo_silu(g) * u;
 }
@@ -307,7 +311,10 @@ fn moe_scalar_gate(
         workgroupBarrier();
     }
     if (lid == 0u) {
-        mo_gate_out[wg.y] = 1.0 / (1.0 + exp(-clamp(mo_gred[0], -40.0, 40.0)));
+        let raw = mo_gred[0];
+        let is_nan = (bitcast<u32>(raw) & 0x7fffffffu) > 0x7f800000u;
+        let sig = 1.0 / (1.0 + exp(-clamp(raw, -40.0, 40.0)));
+        mo_gate_out[wg.y] = select(sig, bitcast<f32>(0x7fc00000u), is_nan);
     }
 }
 

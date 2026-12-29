@@ -18,6 +18,8 @@
 mod gpu_lock;
 #[path = "common/st.rs"]
 mod st;
+#[path = "support/mod.rs"]
+mod support;
 
 use ferrotensor_backend::{
     moe_route, moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore,
@@ -25,22 +27,23 @@ use ferrotensor_backend::{
     UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
-use std::sync::OnceLock;
 
 struct Gpu {
-    ctx: WgpuContext,
     engine: ComputeEngine,
+    ctx: WgpuContext,
 }
 
-fn gpu() -> (GpuLock, &'static Gpu) {
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        self.ctx.synchronize();
+    }
+}
+
+fn gpu() -> (GpuLock, Gpu) {
     let lock = gpu_lock::lock();
-    static GPU: OnceLock<Gpu> = OnceLock::new();
-    let gpu = GPU.get_or_init(|| {
-        let ctx = pollster::block_on(WgpuContext::new());
-        let engine = ComputeEngine::new(&ctx);
-        Gpu { ctx, engine }
-    });
-    (lock, gpu)
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    (lock, Gpu { engine, ctx })
 }
 
 struct Rng(u64);
@@ -98,12 +101,16 @@ fn expert_ref(e: &Expert, x: &[f32], hidden: usize, inter: usize) -> Vec<f64> {
         .collect()
 }
 
+fn max_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 fn max_err(got: &[f32], want: &[f64]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    got.iter()
-        .zip(want)
-        .map(|(&a, &b)| (f64::from(a) - b).abs())
-        .fold(0.0, f64::max)
+    support::max_abs_diff_f64(got, want)
 }
 
 fn load(g: &Gpu, slots: &ExpertSlots, at: usize, e: &Expert) {
@@ -124,7 +131,8 @@ fn resident(experts: &[u32]) -> Result<Vec<u32>, String> {
 #[test]
 #[ignore = "needs a GPU"]
 fn routed_experts_match_the_reference_at_three_sizes() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // (hidden, inter, experts, k): the tiny fixture's, a middle one and the
     // shape of the 35B model's routed experts.
     for (hidden, inter, experts, k) in [(128, 16, 8, 2), (512, 256, 16, 4), (2048, 512, 16, 8)] {
@@ -166,7 +174,7 @@ fn routed_experts_match_the_reference_at_three_sizes() {
                 }
             }
             let got = read(g, &out);
-            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &want));
+            worst = max_nan(worst, max_err(&got[t * hidden..(t + 1) * hidden], &want));
         }
         eprintln!("experts H={hidden} I={inter} k={k}: max error {worst:.3e}");
         assert!(worst < 2e-4, "H={hidden}: {worst}");
@@ -176,7 +184,8 @@ fn routed_experts_match_the_reference_at_three_sizes() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_slot_holding_an_expert_is_the_callers_choice() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, experts, k) = (128, 16, 8, 3);
     let mut rng = Rng(7);
     let pool: Vec<Expert> = (0..experts)
@@ -213,7 +222,8 @@ fn the_slot_holding_an_expert_is_the_callers_choice() {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_slot_can_be_refilled_between_tokens() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter) = (128, 16);
     let mut rng = Rng(8);
     let (a, b) = (
@@ -247,7 +257,8 @@ fn a_slot_can_be_refilled_between_tokens() {
 #[test]
 #[ignore = "needs a GPU"]
 fn accumulate_adds_to_the_output_and_replace_does_not() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter) = (128, 16);
     let mut rng = Rng(9);
     let e = random_expert(&mut rng, hidden, inter);
@@ -274,7 +285,8 @@ fn accumulate_adds_to_the_output_and_replace_does_not() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_shared_expert_is_scaled_by_its_sigmoid_gate() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter) = (512, 64);
     let mut rng = Rng(10);
     let e = random_expert(&mut rng, hidden, inter);
@@ -306,7 +318,7 @@ fn the_shared_expert_is_scaled_by_its_sigmoid_gate() {
             let want: Vec<f64> = (0..hidden)
                 .map(|r| f64::from(start[t * hidden + r]) + s * y[r])
                 .collect();
-            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &want));
+            worst = max_nan(worst, max_err(&got[t * hidden..(t + 1) * hidden], &want));
         }
         eprintln!("shared expert, gate scale {scale}: max error {worst:.3e}");
         assert!(worst < 2e-4);
@@ -435,7 +447,7 @@ fn check_block(
             continue;
         }
         compared += 1;
-        worst = worst.max(max_err(&got[t * h..(t + 1) * h], &want));
+        worst = max_nan(worst, max_err(&got[t * h..(t + 1) * h], &want));
     }
     eprintln!(
         "{label}: {compared} of {n} tokens compared, {ties} near ties, max error {worst:.3e}"
@@ -472,7 +484,8 @@ fn random_block(
 #[test]
 #[ignore = "needs a GPU"]
 fn skipped_experts_are_not_resolved_and_the_output_matches_the_skipping_reference() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let mut block = random_block(23, 128, 16, 16, 16, 8);
     // The router is small, so the weights of one token are close to each
     // other: a threshold near 1 drops some experts of most tokens.
@@ -489,7 +502,8 @@ fn skipped_experts_are_not_resolved_and_the_output_matches_the_skipping_referenc
 #[test]
 #[ignore = "needs a GPU"]
 fn the_block_matches_the_reference_with_an_f32_and_an_f16_router() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let tiny = random_block(21, 128, 16, 16, 8, 2);
     check_block(g, &tiny, 16, false, 51, "tiny block, f32 router");
     check_block(g, &tiny, 16, true, 52, "tiny block, f16 router");
@@ -517,7 +531,8 @@ fn the_block_matches_the_reference_with_an_f32_and_an_f16_router() {
 #[test]
 #[ignore = "needs a GPU"]
 fn resolve_can_map_experts_to_other_slots() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, e, k) = (128, 16, 8, 2);
     let b = random_block(23, hidden, inter, 16, e, k);
     // Four slots serve eight experts: the callback fills them as picks come in.
@@ -577,7 +592,7 @@ fn resolve_can_map_experts_to_other_slots() {
             continue;
         }
         compared += 1;
-        worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &want));
+        worst = max_nan(worst, max_err(&got[t * hidden..(t + 1) * hidden], &want));
     }
     eprintln!("4 slots for 8 experts: {loads} loads, {compared} of {n} tokens compared, max error {worst:.3e}");
     assert!(worst < 3e-4 && compared > 0);
@@ -645,7 +660,8 @@ impl ExpertStore for LateStore<'_> {
 #[test]
 #[ignore = "needs a GPU"]
 fn experts_that_load_late_give_the_bits_of_experts_that_are_there() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // (hidden, inter, shared inter, experts, k, slots, Q4 group or 0 for
     // f16): the tiny pack's shape in both encodings, and the 35B model's
     // shape with its group.
@@ -782,7 +798,7 @@ fn experts_that_load_late_give_the_bits_of_experts_that_are_there() {
                 continue;
             }
             compared += 1;
-            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &y));
+            worst = max_nan(worst, max_err(&got[t * hidden..(t + 1) * hidden], &y));
         }
         eprintln!("  {compared} of {n} tokens against the host, max error {worst:.3e}");
         assert!(compared > 0);
@@ -796,7 +812,8 @@ fn experts_that_load_late_give_the_bits_of_experts_that_are_there() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_calls_refuse_what_they_cannot_run() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter) = (128, 16);
     // A pool larger than one storage binding, and sizes the shader cannot read.
     assert!(ExpertSlots::new(&g.ctx, 1 << 20, 2048, 512).is_err());
@@ -1014,12 +1031,18 @@ fn fixture_block(st: &st::Safetensors, layer: usize) -> BlockRef {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_tiny_fixture_blocks_match_the_reference() {
-    let Some(dir) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
-        eprintln!("skipped: FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
+    let Some(dir) = support::fixture_dir("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
-    let st = st::Safetensors::open(&std::path::Path::new(&dir).join("model.safetensors"));
-    let (_lock, g) = gpu();
+    let weights_path = dir.join("model.safetensors");
+    assert!(
+        weights_path.is_file(),
+        "tiny Qwen4 fixture weights missing: {}",
+        weights_path.display()
+    );
+    let st = st::Safetensors::open(&weights_path);
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     for layer in [0, 3] {
         let b = fixture_block(&st, layer);
         assert_eq!((b.hidden, b.inter, b.experts.len()), (128, 16, 8));
@@ -1111,7 +1134,8 @@ fn expert_ref_exact(e: &Expert, x: &[f32], hidden: usize, inter: usize) -> Vec<f
 #[test]
 #[ignore = "needs a GPU"]
 fn q4_slots_match_the_decoded_reference() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // (hidden, inter, group, experts, k): the tiny pack's shape with group
     // 16, groups 32 and 128, the 35B model's shape with group 64, and rows
     // longer than the fast kernel of Apple GPUs takes.
@@ -1164,7 +1188,7 @@ fn q4_slots_match_the_decoded_reference() {
                 }
             }
             let got = read(g, &out);
-            worst = worst.max(max_err(&got[t * hidden..(t + 1) * hidden], &want));
+            worst = max_nan(worst, max_err(&got[t * hidden..(t + 1) * hidden], &want));
             scale = want.iter().fold(scale, |m, v| m.max(v.abs()));
         }
         eprintln!(
@@ -1181,7 +1205,8 @@ fn q4_slots_match_the_decoded_reference() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_shared_expert_beside_the_routed_ones_matches_the_reference() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, group, experts, rows) = (2048, 512, 64, 10, 3);
     let mut rng = Rng(911);
     let encoding = ExpertEncoding::Q4 { group: 64 };
@@ -1250,7 +1275,8 @@ fn the_shared_expert_beside_the_routed_ones_matches_the_reference() {
 #[test]
 #[ignore = "needs a GPU"]
 fn late_experts_add_to_the_streams_what_the_reference_adds() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // The merged kernels run the first size, the calls by layer the others.
     for (hidden, inter, group) in [(2048, 512, 64), (2048, 512, 32), (128, 16, 16)] {
         let (layers, places) = (40, 20);
@@ -1353,7 +1379,8 @@ fn late_experts_add_to_the_streams_what_the_reference_adds() {
 #[test]
 #[ignore = "needs a GPU"]
 fn many_slot_writes_land_in_order_and_share_a_few_submissions() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, group, experts) = (128, 16, 16, 40);
     let mut rng = Rng(77);
     let encoding = ExpertEncoding::Q4 {
@@ -1399,7 +1426,8 @@ fn many_slot_writes_land_in_order_and_share_a_few_submissions() {
 #[test]
 #[ignore = "needs a GPU"]
 fn q4_slots_refuse_what_they_cannot_hold() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // A group that does not divide the widths, and one that is not a size.
     let bad = |hidden, inter, group| {
         ExpertSlots::with_encoding(&g.ctx, 2, hidden, inter, ExpertEncoding::Q4 { group })
@@ -1521,12 +1549,14 @@ fn waves_of(experts: usize, slots: usize) -> Vec<Vec<(u32, u32)>> {
 #[test]
 #[ignore = "needs a GPU"]
 fn rows_routed_on_the_device_get_what_the_host_routes() {
-    let (_lock, g) = gpu();
-    // (hidden, inter, experts, k, rows, group): a few rows, more than are sorted together,
-    // and all rows with the same experts.
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
+    // (hidden, inter, experts, k, rows, group): a few rows, more than ROWS_AT_ONCE=1024
+    // to exercise the second chunk offset, and all rows with the same experts.
     let cases = [
         (64, 32, 256, 8, 3, None, false),
         (64, 32, 40, 8, 700, None, false),
+        (64, 32, 8, 2, 1100, None, false),
         (128, 64, 20, 4, 50, Some(64), false),
         (128, 64, 256, 8, 37, Some(64), true),
     ];
@@ -1606,61 +1636,181 @@ fn rows_routed_on_the_device_get_what_the_host_routes() {
             .moe_routed_rows_ready(&g.ctx, &slots, picks)
             .is_err());
     }
+
+    // Raw IEEE-754 logit ranking must select [1.0, 2^-26] over 0.0 when top_k=2
+    // even though 1.0f32 - 2^-26f32 rounds to 1.0f32 in f32 subtraction.
+    let (h, inter, experts) = (64usize, 32usize, 3usize);
+    let mut rng = Rng(707);
+    let pool = RowsPool::new(&mut rng, experts, h, inter, None);
+    let slots3 = ExpertSlots::new(&g.ctx, experts, h, inter).unwrap();
+    for e in 0..experts {
+        pool.write(g, &slots3, e, e);
+    }
+    let tiny_pos = f32::from_bits(0x3280_0000); // 2^-26
+    assert_eq!(
+        1.0f32 - tiny_pos,
+        1.0f32,
+        "must collide under f32 subtraction"
+    );
+    assert!(tiny_pos > 0.0);
+    let x_vec = rng.vec(h, 1.0);
+    let logits_vec = vec![1.0f32, 0.0, tiny_pos];
+    let xt = UnifiedTensor::new(&g.ctx, &x_vec, &[1, h]);
+    let lt = UnifiedTensor::new(&g.ctx, &logits_vec, &[1, experts]);
+    let out = UnifiedTensor::zeros(&g.ctx, &[1, h]);
+    g.engine
+        .moe_routed_rows(
+            &g.ctx,
+            &slots3,
+            RowPicks {
+                experts,
+                top_k: 2,
+                shared: false,
+            },
+            (&lt, &xt),
+            &out,
+        )
+        .unwrap();
+    let got = read(g, &out);
+    // Compute expected picks and weights from `moe_route` (which ranks raw f32 logits).
+    let host = ferrotensor_backend::moe_route(&logits_vec, 2, true).unwrap();
+    assert_eq!(
+        host.experts,
+        vec![0, 2],
+        "host moe_route must rank raw logits [1.0, 0.0, 2^-26] as [0, 2]"
+    );
+    let mut want = vec![0.0f64; h];
+    for (&e, &w) in host.experts.iter().zip(&host.weights) {
+        for (dst, y) in want
+            .iter_mut()
+            .zip(pool.reference(e as usize, &x_vec, h, inter, true))
+        {
+            *dst += f64::from(w) * y;
+        }
+    }
+    let rel = support::max_rel_diff_f64(&got, &want, 1e-12);
+    assert!(
+        rel.is_finite() && rel < 3e-6,
+        "raw logit ranking [1.0, 0.0, 2^-26] selected wrong expert (rel err {rel:e})"
+    );
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn rows_calls_keep_the_limit_on_the_activations() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, experts, k, rows) = (256, 128, 4, 2, 6);
+    let limit = 7.0f32;
     for group in [None, Some(64)] {
+        let f16 = group.is_none();
         let encoding = group.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
             group: group as u32,
         });
         let mut rng = Rng(77);
         let pool = RowsPool::new(&mut rng, experts, hidden, inter, group);
-        let x = UnifiedTensor::new(&g.ctx, &rng.vec(rows * hidden, 4.0), &[rows, hidden]);
+        // Scale x so pre-activation gate and up dot products exceed +7.0 and -7.0.
+        let x_vec = rng.vec(rows * hidden, 40.0);
+        let x = UnifiedTensor::new(&g.ctx, &x_vec, &[rows, hidden]);
         let (picks, weights) = random_picks(&mut rng, rows, experts, k);
         let batch = batch_of(&picks, &weights, &waves_of(experts, experts));
-        let [free, limited] = [0.0, 0.25].map(|limit| {
-            let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding)
-                .and_then(|slots| slots.with_swiglu_limit(limit))
-                .unwrap();
-            for e in 0..experts {
-                pool.write(g, &slots, e, e);
-            }
-            let one = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+
+        // Independent host f64 reference for both clamped (limit=7.0) and unclamped (limit=0.0).
+        let host_eval = |lim: f64| -> (Vec<f64>, f64, f64, f64) {
+            let mut out = vec![0.0f64; rows * hidden];
+            let (mut max_g, mut max_u, mut min_u) =
+                (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY);
             for r in 0..rows {
-                let wt = UnifiedTensor::new(&g.ctx, &weights[r], &[weights[r].len()]);
-                g.engine
-                    .moe_experts(&g.ctx, &slots, &x, r, &picks[r], &wt, &one, false)
-                    .unwrap();
+                let xr = &x_vec[r * hidden..(r + 1) * hidden];
+                for (&e, &w) in picks[r].iter().zip(&weights[r]) {
+                    let ex = &pool.refs[e as usize];
+                    let val = |v: f32| if f16 { round_f16(v) } else { f64::from(v) };
+                    let mut act = vec![0.0f64; inter];
+                    for i in 0..inter {
+                        let g_dot: f64 = (0..hidden)
+                            .map(|c| val(ex.gate_up[i * hidden + c]) * f64::from(xr[c]))
+                            .sum();
+                        let u_dot: f64 = (0..hidden)
+                            .map(|c| val(ex.gate_up[(inter + i) * hidden + c]) * f64::from(xr[c]))
+                            .sum();
+                        max_g = max_g.max(g_dot);
+                        max_u = max_u.max(u_dot);
+                        min_u = min_u.min(u_dot);
+                        let (gc, uc) = if lim > 0.0 {
+                            (g_dot.min(lim), u_dot.clamp(-lim, lim))
+                        } else {
+                            (g_dot, u_dot)
+                        };
+                        act[i] = (gc / (1.0 + (-gc.clamp(-40.0, 40.0)).exp())) * uc;
+                    }
+                    for o in 0..hidden {
+                        let d_dot: f64 = (0..inter)
+                            .map(|i| val(ex.down[o * inter + i]) * act[i])
+                            .sum();
+                        out[r * hidden + o] += f64::from(w) * d_dot;
+                    }
+                }
             }
-            let bufs = buffers_of(g, &slots, &batch);
-            g.engine
-                .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
-                .unwrap();
-            let got = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
-            g.engine
-                .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &got, false)
-                .unwrap();
-            let one: Vec<f64> = read(g, &one).into_iter().map(f64::from).collect();
-            let far = max_err(&read(g, &got), &one);
-            assert!(far < 1e-5, "limit {limit}: {far} from the one-row calls");
-            one
-        });
-        let moved = free
+            (out, max_g, max_u, min_u)
+        };
+        let (want_clamped, max_g, max_u, min_u) = host_eval(f64::from(limit));
+        let (want_free, _, _, _) = host_eval(0.0);
+        assert!(
+            max_g > 7.5 && max_u > 7.5 && min_u < -7.5,
+            "swiglu_limit test inputs must exceed +-7.0 (max_g={max_g:.2}, max_u={max_u:.2}, min_u={min_u:.2})"
+        );
+        let clamp_shift = want_free
             .iter()
-            .zip(&limited)
+            .zip(&want_clamped)
             .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
-        assert!(moved > 1e-2, "the limit changes nothing here: {moved}");
+        assert!(
+            clamp_shift > 1.0,
+            "limit {limit} must materially change outputs: {clamp_shift}"
+        );
+
+        let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding)
+            .and_then(|slots| slots.with_swiglu_limit(limit))
+            .unwrap();
+        for e in 0..experts {
+            pool.write(g, &slots, e, e);
+        }
+        let one = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+        for r in 0..rows {
+            let wt = UnifiedTensor::new(&g.ctx, &weights[r], &[weights[r].len()]);
+            g.engine
+                .moe_experts(&g.ctx, &slots, &x, r, &picks[r], &wt, &one, false)
+                .unwrap();
+        }
+        let bufs = buffers_of(g, &slots, &batch);
+        g.engine
+            .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
+            .unwrap();
+        let got = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+        g.engine
+            .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &got, false)
+            .unwrap();
+
+        let one_vec = read(g, &one);
+        let rows_vec = read(g, &got);
+        let scale = want_clamped.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+        let rel_one = max_err(&one_vec, &want_clamped) / scale;
+        let rel_rows = max_err(&rows_vec, &want_clamped) / scale;
+        assert!(
+            rel_one < 1e-5,
+            "one-row moe_experts with swiglu_limit={limit} ({group:?}) vs host f64: rel {rel_one:.3e}"
+        );
+        assert!(
+            rel_rows < 1e-5,
+            "multi-row moe_experts_rows with swiglu_limit={limit} ({group:?}) vs host f64: rel {rel_rows:.3e}"
+        );
     }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn rows_calls_give_the_one_row_calls_within_rounding() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // (hidden, inter, experts, k, slots, group): the three sizes of the
     // routed experts test with a slot for each expert, and the 35B shape in
     // 4-bit with ten slots and so two waves.
@@ -1795,7 +1945,8 @@ fn routed_ref_row(
 #[test]
 #[ignore = "needs a GPU"]
 fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     // (hidden, moe_inter, shared_inter, experts, top_k, rows, routed_group, shared_group, norm_topk, f16_router)
     let cases = [
         (64, 32, 32, 16, 4, 1, None, None, true, false),
@@ -1807,6 +1958,7 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
         (128, 64, 128, 256, 8, 37, Some(64), Some(64), true, true),
         (128, 128, 64, 64, 8, 37, Some(64), Some(64), false, false),
         (64, 32, 64, 32, 4, 520, Some(16), None, true, false),
+        (64, 32, 32, 16, 4, 1100, Some(16), None, true, false),
     ];
     let mut worst_rel_host = 0.0f64;
     let mut worst_rel_f64 = 0.0f64;
@@ -1950,8 +2102,8 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
         let rel_host = max_err(&got, &host_vals) / largest_host;
         let largest_f64 = ref_f64.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let rel_f64 = max_err(&got, &ref_f64) / largest_f64;
-        worst_rel_host = worst_rel_host.max(rel_host);
-        worst_rel_f64 = worst_rel_f64.max(rel_f64);
+        worst_rel_host = max_nan(worst_rel_host, rel_host);
+        worst_rel_f64 = max_nan(worst_rel_f64, rel_f64);
         eprintln!(
             "case {case_idx} (rows={rows}, H={hidden}, I={moe_inter}/{shared_inter}, E={experts}, k={k}, norm={norm_topk_prob}, q4={routed_group:?}/{shared_group:?}, f16_router={f16_router}): rel_host={rel_host:.3e}, rel_f64={rel_f64:.3e}"
         );
@@ -1996,12 +2148,71 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
         .engine
         .moe_block_routed_rows_ready(&g.ctx, &bad_shared)
         .is_err());
+
+    // Passing x as out (directly or via reshaped view) must be refused by both block entry points.
+    let valid_block = MoeBlock {
+        skip_beta: 0.0,
+        ..skip_block
+    };
+    let x_alias = UnifiedTensor::zeros(&g.ctx, &[2, 64]);
+    let x_alias_reshaped = x_alias.reshaped(&[1, 2, 64]);
+    assert!(g
+        .engine
+        .moe_block_routed_rows(&g.ctx, &valid_block, &x_alias, &x_alias)
+        .is_err());
+    assert!(g
+        .engine
+        .moe_block_routed_rows(&g.ctx, &valid_block, &x_alias, &x_alias_reshaped)
+        .is_err());
+    assert!(g
+        .engine
+        .moe_block_forward(&g.ctx, &valid_block, &x_alias, &x_alias, &mut resident)
+        .is_err());
+    assert!(g
+        .engine
+        .moe_block_forward(
+            &g.ctx,
+            &valid_block,
+            &x_alias,
+            &x_alias_reshaped,
+            &mut resident
+        )
+        .is_err());
+
+    // Storage bindings above max_storage_buffer_binding_size return Err instead of panicking in wgpu.
+    let limits = g.ctx.device.limits();
+    let max_bind = limits.max_storage_buffer_binding_size;
+    if limits.max_buffer_size > max_bind && max_bind <= 256 << 20 {
+        let over_rows = (max_bind as usize / (64 * 4)) + 16;
+        let big_x = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
+        let big_out = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
+        assert!(g
+            .engine
+            .moe_block_routed_rows(&g.ctx, &valid_block, &big_x, &big_out)
+            .is_err());
+        let big_logits = UnifiedTensor::empty(&g.ctx, &[over_rows, 4]);
+        assert!(g
+            .engine
+            .moe_routed_rows(
+                &g.ctx,
+                &s4,
+                RowPicks {
+                    experts: 4,
+                    top_k: 2,
+                    shared: false,
+                },
+                (&big_logits, &big_x),
+                &big_out,
+            )
+            .is_err());
+    }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn non_finite_router_logits_propagate_nan_instead_of_zero_or_uniform() {
-    let (_lock, g) = gpu();
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
     let (hidden, inter, experts, k) = (64, 32, 16, 4);
     let mut rng = Rng(9_421);
     let pool = RowsPool::new(&mut rng, experts + 1, hidden, inter, None);
@@ -2141,4 +2352,115 @@ fn non_finite_router_logits_propagate_nan_instead_of_zero_or_uniform() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn swiglu_limit_propagates_nan_from_expert_weights() {
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
+    let (hidden, inter, experts) = (64usize, 16usize, 2usize);
+    let mut rng = Rng(8801);
+    let x_vec: Vec<f32> = (0..2 * hidden)
+        .map(|i| 0.5 + (i % 7) as f32 * 0.1)
+        .collect();
+    let x = UnifiedTensor::new(&g.ctx, &x_vec, &[2, hidden]);
+
+    for (case, poison_up) in [("nan_gate", false), ("nan_up", true)] {
+        let mut e0 = random_expert(&mut rng, hidden, inter);
+        // Ensure non-zero down weights so any NaN activation reaches every output element.
+        e0.down.fill(0.25);
+        if poison_up {
+            e0.gate_up[inter * hidden] = f32::NAN;
+        } else {
+            e0.gate_up[0] = f32::NAN;
+        }
+        let e1 = random_expert(&mut rng, hidden, inter);
+        let slots = ExpertSlots::new(&g.ctx, experts, hidden, inter)
+            .and_then(|s| s.with_swiglu_limit(7.0))
+            .unwrap();
+        load(g, &slots, 0, &e0);
+        load(g, &slots, 1, &e1);
+
+        // One-row kernel (`moe_experts`).
+        let wt = UnifiedTensor::new(&g.ctx, &[1.0f32], &[1]);
+        let one = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_experts(&g.ctx, &slots, &x, 0, &[0], &wt, &one, false)
+            .unwrap();
+        let one_got = read(g, &one);
+        assert!(
+            one_got[..hidden].iter().all(|v| v.is_nan()),
+            "{case}: one-row moe_experts with swiglu_limit swallowed NaN: {:?}",
+            &one_got[..4]
+        );
+
+        // Multi-row kernel (`moe_experts_rows` + `moe_combine_rows`).
+        let picks = vec![vec![0u32], vec![1u32]];
+        let weights = vec![vec![1.0f32], vec![1.0f32]];
+        let waves = vec![vec![(0u32, 0u32), (1u32, 1u32)]];
+        let batch = batch_of(&picks, &weights, &waves);
+        let bufs = buffers_of(g, &slots, &batch);
+        g.engine
+            .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
+            .unwrap();
+        let rows_out = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &rows_out, false)
+            .unwrap();
+        let rows_got = read(g, &rows_out);
+        assert!(
+            rows_got[..hidden].iter().all(|v| v.is_nan()),
+            "{case}: multi-row moe_experts_rows with swiglu_limit swallowed NaN: {:?}",
+            &rows_got[..4]
+        );
+        assert!(
+            rows_got[hidden..].iter().all(|v| v.is_finite()),
+            "{case}: clean expert row became non-finite"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn shared_expert_gate_propagates_nan() {
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
+    let (hidden, inter) = (64usize, 16usize);
+    let mut rng = Rng(8802);
+    let shared_ex = random_expert(&mut rng, hidden, inter);
+    let shared_slots = ExpertSlots::new(&g.ctx, 1, hidden, inter).unwrap();
+    load(g, &shared_slots, 0, &shared_ex);
+
+    let x_vec: Vec<f32> = (0..2 * hidden)
+        .map(|i| 0.5 + (i % 5) as f32 * 0.1)
+        .collect();
+    let x = UnifiedTensor::new(&g.ctx, &x_vec, &[2, hidden]);
+    let mut sg_vec = rng.vec(hidden, 0.25);
+    sg_vec[0] = f32::NAN;
+    let shared_gate = UnifiedTensor::new(&g.ctx, &sg_vec, &[hidden]);
+
+    // Single-row shared expert (`moe_shared_expert` -> `moe_scalar_gate`).
+    let out_one = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+    g.engine
+        .moe_shared_expert(&g.ctx, &shared_slots, &shared_gate, &x, 0, &out_one)
+        .unwrap();
+    let got_one = read(g, &out_one);
+    assert!(
+        got_one[..hidden].iter().all(|v| v.is_nan()),
+        "moe_shared_expert swallowed NaN in shared_gate: {:?}",
+        &got_one[..4]
+    );
+
+    // Multi-row shared expert (`moe_shared_rows` -> `moe_scalar_gate`).
+    let out_rows = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+    g.engine
+        .moe_shared_rows(&g.ctx, &shared_slots, &shared_gate, &x, &out_rows)
+        .unwrap();
+    let got_rows = read(g, &out_rows);
+    assert!(
+        got_rows.iter().all(|v| v.is_nan()),
+        "moe_shared_rows swallowed NaN in shared_gate: {:?}",
+        &got_rows[..4]
+    );
 }

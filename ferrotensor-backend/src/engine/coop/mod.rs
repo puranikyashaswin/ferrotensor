@@ -79,15 +79,14 @@ pub const MIN_ROWS: u32 = 2;
 /// Environment variable that controls cooperative-matrix routing for 4-bit and
 /// 8-bit weights:
 ///
-/// - Unset or empty: off on a bare engine (training, eval, tests), and turned
-///   on automatically on measured `16x16` adapters (`Frag::Sixteen`) by
-///   overflow-guarded inference paths (`serve`, `generate`, and `chat`) via
-///   [`ComputeEngine::enable_inference_coop_quant`] with automatic `f32` step
-///   retry when an `f16` staging overflow is seen. Off by default on `8x8`
-///   adapters (Apple Metal), `--fast`, and `--speculate mtp`.
+/// - Unset or empty: off on a bare engine (training, eval, tests). Callers that
+///   pair execution with an `f32` overflow-retry guard may opt in on measured
+///   `16x16` adapters (`Frag::Sixteen`) via
+///   [`ComputeEngine::enable_inference_coop_quant`]. Stays off on `8x8`
+///   adapters (Apple Metal) when unset.
 /// - `1`: forced on everywhere (training included).
-/// - Any other non-empty value (such as `0`): forced off everywhere, even in
-///   `serve`, `generate`, and `chat`.
+/// - Any other non-empty value (such as `0`): forced off everywhere, even if
+///   [`ComputeEngine::enable_inference_coop_quant`] is called.
 ///
 /// Off, such a product runs on the kernels that decode the weight in f32. On,
 /// an output differs from the exact product by the rounding below.
@@ -251,8 +250,17 @@ pub(super) struct Coop {
     refused: AtomicBool,
     /// Explicit override from [`COOP_QUANT_ENV`], or `None` when unset/empty.
     quant_env: Option<bool>,
-    /// Whether 4-bit and 8-bit weights currently route here.
+    /// Whether 4-bit, 8-bit, and 4-bit MoE weights route here. One switch covers
+    /// all three because they share the same f16-staged quantized cooperative path.
     quant: AtomicBool,
+    /// Whether optional quantized/MoE self-checks failed (keeps `quant` off
+    /// without disabling core f16 matmul/attention).
+    quant_refused: AtomicBool,
+    /// Whether the optional quantized/MoE self-check (or its cached verdict)
+    /// has already been applied on this engine.
+    quant_checked: AtomicBool,
+    /// Serializes the first lazy quantized/MoE self-check across threads.
+    quant_check_lock: Mutex<()>,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -482,6 +490,9 @@ impl Coop {
             refused: AtomicBool::new(false),
             quant_env,
             quant: AtomicBool::new(quant_env.unwrap_or(false)),
+            quant_refused: AtomicBool::new(false),
+            quant_checked: AtomicBool::new(forced),
+            quant_check_lock: Mutex::new(()),
             target,
             tuned: profile.is_discrete(),
             max_bytes: profile.max_workgroup_storage_bytes,
@@ -741,18 +752,11 @@ impl ComputeEngine {
     /// off, `8x8` Metal adapters stay off when unset, and training never calls it.
     pub fn enable_inference_coop_quant(&self) {
         if let Some(coop) = self.coop.as_ref() {
-            if inference_coop_quant_allows(coop.frag, coop.quant_env) {
+            if !coop.quant_refused.load(Relaxed)
+                && inference_coop_quant_allows(coop.frag, coop.quant_env)
+            {
                 coop.quant.store(true, Relaxed);
             }
-        }
-    }
-
-    /// Disables cooperative-matrix routing for 4-bit and 8-bit weights on this
-    /// engine (even when `FERROTENSOR_COOP_QUANT=1` was set), for inference
-    /// modes whose drafting path has no overflow-retry guard.
-    pub fn disable_coop_quant(&self) {
-        if let Some(coop) = self.coop.as_ref() {
-            coop.quant.store(false, Relaxed);
         }
     }
 
@@ -989,6 +993,12 @@ impl ComputeEngine {
         let Some(weight) = weight_kind(tensors[1].dtype) else {
             return false;
         };
+        if matches!(weight, WeightKind::Q4 { .. } | WeightKind::Q8) && self.coop_quant_active() {
+            self.coop_quant_first_use_check(ctx);
+            if !self.coop_quant_active() {
+                return false;
+            }
+        }
         let sb_t = sb_transposed(weight, transposed_b);
         let fits = |t: CoopTile| coop.fits(t, sb_t);
         let planned = if loader == LoaderKind::TransposedA {
