@@ -37,8 +37,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Invalid rows the report names by file and line; `dropped.jsonl` holds all of them.
 const NAMED_INVALID: usize = 20;
 /// Prompt/response 5-word shingles appearing in at least this many kept rows are treated as
-/// shared template or boilerplate text and excluded from near-duplicate matching.
+/// shared template or boilerplate text during filtered candidate bucketing.
 const COMMON_SHINGLE_DF: u32 = 8;
+/// Shingles appearing in fewer than this many kept rows count as row-specific when deciding
+/// whether a filtered row holds its own multi-word text or is a near duplicate repeated
+/// [`COMMON_SHINGLE_DF`] or more times with small edits.
+const LOW_SHINGLE_DF: u32 = COMMON_SHINGLE_DF / 2;
+/// Longest contiguous run of low-DF shingles allowed for a row to also enter the unfiltered
+/// full-signature candidate pass. One edited word touches at most [`minhash::SHINGLE`] (5)
+/// consecutive shingles and two adjacent edited words touch at most 6; longer runs indicate a
+/// distinct multi-word question or body behind shared boilerplate.
+const FULL_PASS_MAX_LOW_DF_RUN: usize = minhash::SHINGLE + 1;
 /// Hard ceiling on `--threads` to prevent thread-creation panics or channel-size overflow.
 const MAX_THREADS: usize = 1024;
 /// Monotonic counter so concurrent runs in the same process get distinct staging file names.
@@ -231,8 +240,33 @@ fn within_word_edit_budget(p_a: &[u64], r_a: &[u64], p_b: &[u64], r_b: &[u64]) -
     bounded_edit_distance(r_a, r_b, budget - p_dist).is_some()
 }
 
-/// Raw shingles, word hashes, and unfiltered signatures of a candidate prompt/response row before
-/// common boilerplate shingles are removed.
+/// 5-word shingle hashes of a prompt and response (separated by a NUL boundary token) in text
+/// order, without sorting or deduplication.
+fn ordered_exchange_shingles(prompt_words: &[&str], response_words: &[&str]) -> Vec<u64> {
+    if prompt_words.len() + response_words.len() < minhash::SHINGLE {
+        return Vec::new();
+    }
+    let mut combined = Vec::with_capacity(prompt_words.len() + 1 + response_words.len());
+    combined.extend_from_slice(prompt_words);
+    combined.push("\0");
+    combined.extend_from_slice(response_words);
+    let mut buf = String::new();
+    let mut out = Vec::with_capacity(combined.len() - minhash::SHINGLE + 1);
+    for w in combined.windows(minhash::SHINGLE) {
+        buf.clear();
+        for (i, word) in w.iter().enumerate() {
+            if i != 0 {
+                buf.push(' ');
+            }
+            buf.push_str(word);
+        }
+        out.push(xxh64::xxh64(buf.as_bytes()));
+    }
+    out
+}
+
+/// Raw shingles (in text order), word hashes, and unfiltered signatures of a candidate
+/// prompt/response row before common boilerplate shingles are removed.
 struct RowCandidateData {
     shingles: Vec<u64>,
     prompt_words: Vec<u64>,
@@ -245,13 +279,17 @@ struct RowCandidateData {
 /// clustering.
 struct RowSignatures {
     full: [u64; HASHES],
-    /// Signature over shingles below [`COMMON_SHINGLE_DF`] (equal to `full` when nothing was
-    /// filtered).
-    filtered: [u64; HASHES],
+    /// Signature over shingles below [`COMMON_SHINGLE_DF`] (equal to `Some(full)` when nothing was
+    /// filtered, or `None` when every shingle was common).
+    filtered: Option<[u64; HASHES]>,
     response: [u64; HASHES],
     prompt_words: Vec<u64>,
     response_words: Vec<u64>,
     was_filtered: bool,
+    /// Whether this row also participates in the full-signature candidate pass so near-duplicate
+    /// rows appearing [`COMMON_SHINGLE_DF`] or more times are not hidden by common-shingle
+    /// filtering.
+    use_full_pass: bool,
 }
 
 impl RowSignatures {
@@ -307,8 +345,11 @@ impl Judge {
         let rw = self.english.words(&r);
         let response_sig = self.permutations.signature(&rw)?;
         let pw = self.english.words(&p);
-        let shingles = minhash::exchange_shingles(&pw, &rw);
-        let full = self.permutations.signature_from_shingles(&shingles)?;
+        let shingles = ordered_exchange_shingles(&pw, &rw);
+        let mut unique = shingles.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let full = self.permutations.signature_from_shingles(&unique)?;
         let prompt_words = pw.iter().map(|w| xxh64::xxh64(w.as_bytes())).collect();
         let response_words = rw.iter().map(|w| xxh64::xxh64(w.as_bytes())).collect();
         Some(RowCandidateData {
@@ -752,6 +793,13 @@ struct Clusters {
 }
 
 impl Clusters {
+    fn root(&self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            x = self.parent[x];
+        }
+        x
+    }
+
     fn find(&mut self, x: usize) -> usize {
         self.joined[x] = true;
         let mut root = x;
@@ -808,18 +856,32 @@ fn drop_near_documents(rows: &mut [Row], signatures: &[(usize, [u64; HASHES])]) 
     mark_clusters(rows, &mut clusters, |j| signatures[j].0)
 }
 
-/// Joins every agreeing pair inside one filtered-band bucket of prompt/response rows without
-/// letting an intervening row with another response hide a match, and without quadratic scans on
-/// large buckets.
+/// Joins every agreeing pair inside one band bucket of prompt/response rows without letting an
+/// intervening row with another response hide a match, and without quadratic scans on large
+/// buckets.
 fn union_row_group(
     group: &[usize],
     signatures: &[(usize, RowSignatures)],
     clusters: &mut Clusters,
+    full_matched: bool,
 ) {
+    let first_root = clusters.root(group[0]);
+    if group[1..].iter().all(|&j| clusters.root(j) == first_root) {
+        return;
+    }
     if group.len() <= 32 {
         for (pos, &a) in group.iter().enumerate() {
             for &b in &group[pos + 1..] {
-                if signatures[a].1.agrees(&signatures[b].1) {
+                if clusters.root(a) == clusters.root(b) {
+                    continue;
+                }
+                let ok = if full_matched {
+                    bands_agree(&signatures[a].1.response, &signatures[b].1.response)
+                        && signatures[a].1.words_agree(&signatures[b].1)
+                } else {
+                    signatures[a].1.agrees(&signatures[b].1)
+                };
+                if ok {
                     clusters.union(a, b);
                 }
             }
@@ -839,10 +901,17 @@ fn union_row_group(
             if rgroup.len() < 2 {
                 continue;
             }
+            let rfirst = clusters.root(rgroup[0]);
+            if rgroup[1..].iter().all(|&j| clusters.root(j) == rfirst) {
+                continue;
+            }
             if rgroup.len() <= 32 {
                 for (pos, &a) in rgroup.iter().enumerate() {
                     for &b in &rgroup[pos + 1..] {
-                        if signatures[a].1.full_text_agrees(&signatures[b].1)
+                        if clusters.root(a) == clusters.root(b) {
+                            continue;
+                        }
+                        if (full_matched || signatures[a].1.full_text_agrees(&signatures[b].1))
                             && signatures[a].1.words_agree(&signatures[b].1)
                         {
                             clusters.union(a, b);
@@ -861,7 +930,9 @@ fn union_row_group(
                     });
                     for tgroup in text_sub.chunk_by(|&x, &y| tkey(x) == tkey(y)) {
                         for pair in tgroup.windows(2) {
-                            if signatures[pair[0]].1.words_agree(&signatures[pair[1]].1) {
+                            if clusters.root(pair[0]) != clusters.root(pair[1])
+                                && signatures[pair[0]].1.words_agree(&signatures[pair[1]].1)
+                            {
                                 clusters.union(pair[0], pair[1]);
                             }
                         }
@@ -872,9 +943,12 @@ fn union_row_group(
     }
 }
 
-/// Near-duplicate clustering for prompt/response rows over shingles below [`COMMON_SHINGLE_DF`].
-/// Every pair inside a filtered-band bucket is compared and merged when its responses and full
-/// texts also share a band.
+/// Near-duplicate clustering for prompt/response rows. First searches band buckets of the
+/// boilerplate-filtered signatures (`df < COMMON_SHINGLE_DF`) so rows behind a shared instruction
+/// still match on their own text; then searches band buckets of the full signatures for rows that
+/// lack a long row-specific shingle span so near-duplicate rows repeated [`COMMON_SHINGLE_DF`] or
+/// more times are never hidden. Both passes require response band agreement, full-text band
+/// agreement, and at most 1 differing word in 20 across aligned prompts and responses.
 fn drop_near_rows(rows: &mut [Row], signatures: &[(usize, RowSignatures)]) -> usize {
     let n = signatures.len();
     if n < 2 {
@@ -885,17 +959,49 @@ fn drop_near_rows(rows: &mut [Row], signatures: &[(usize, RowSignatures)]) -> us
         size: vec![1; n],
         joined: vec![false; n],
     };
-    let mut order: Vec<usize> = (0..n).collect();
-    for band in 0..BANDS {
-        let key = |j: usize| &signatures[j].1.filtered[band * ROWS..(band + 1) * ROWS];
-        order.sort_unstable_by(|&x, &y| {
-            key(x)
-                .cmp(key(y))
-                .then(signatures[x].0.cmp(&signatures[y].0))
-        });
-        for group in order.chunk_by(|&x, &y| key(x) == key(y)) {
-            if group.len() >= 2 {
-                union_row_group(group, signatures, &mut clusters);
+    let mut filtered_order: Vec<usize> = (0..n)
+        .filter(|&j| signatures[j].1.filtered.is_some())
+        .collect();
+    if filtered_order.len() >= 2 {
+        for band in 0..BANDS {
+            let key = |j: usize| {
+                signatures[j]
+                    .1
+                    .filtered
+                    .as_ref()
+                    .map(|f| &f[band * ROWS..(band + 1) * ROWS])
+            };
+            filtered_order.sort_unstable_by(|&x, &y| {
+                key(x)
+                    .cmp(&key(y))
+                    .then(signatures[x].0.cmp(&signatures[y].0))
+            });
+            for group in filtered_order.chunk_by(|&x, &y| key(x) == key(y)) {
+                if group.len() >= 2 {
+                    union_row_group(group, signatures, &mut clusters, false);
+                }
+            }
+        }
+    }
+    if signatures
+        .iter()
+        .any(|(_, s)| s.was_filtered && s.use_full_pass)
+    {
+        let mut full_order: Vec<usize> =
+            (0..n).filter(|&j| signatures[j].1.use_full_pass).collect();
+        if full_order.len() >= 2 {
+            for band in 0..BANDS {
+                let key = |j: usize| &signatures[j].1.full[band * ROWS..(band + 1) * ROWS];
+                full_order.sort_unstable_by(|&x, &y| {
+                    key(x)
+                        .cmp(key(y))
+                        .then(signatures[x].0.cmp(&signatures[y].0))
+                });
+                for group in full_order.chunk_by(|&x, &y| key(x) == key(y)) {
+                    if group.len() >= 2 {
+                        union_row_group(group, signatures, &mut clusters, true);
+                    }
+                }
             }
         }
     }
@@ -1501,6 +1607,7 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     } else {
         let mut raw_candidates = Vec::with_capacity(candidates.len());
         let mut shingle_df: HashMap<u64, u32> = HashMap::new();
+        let mut unique_scratch: Vec<u64> = Vec::new();
         reread(
             threads,
             &files,
@@ -1518,7 +1625,11 @@ pub fn run(args: PrepareArgs) -> Result<()> {
                     );
                 }
                 for (idx, cand) in signed.candidates {
-                    for &s in &cand.shingles {
+                    unique_scratch.clear();
+                    unique_scratch.extend_from_slice(&cand.shingles);
+                    unique_scratch.sort_unstable();
+                    unique_scratch.dedup();
+                    for &s in &unique_scratch {
                         let entry = shingle_df.entry(s).or_insert(0);
                         *entry = entry.saturating_add(1);
                     }
@@ -1565,45 +1676,52 @@ pub fn run(args: PrepareArgs) -> Result<()> {
                 },
             )?;
         }
-        let common: HashSet<u64> = shingle_df
-            .into_iter()
-            .filter(|(_, n)| *n >= COMMON_SHINGLE_DF)
-            .map(|(s, _)| s)
-            .collect();
         let mut row_sigs = Vec::with_capacity(raw_candidates.len());
+        let mut rare: Vec<u64> = Vec::new();
         for (idx, cand) in raw_candidates {
-            if !common.is_empty() && cand.shingles.iter().any(|s| common.contains(s)) {
-                let rare: Vec<u64> = cand
-                    .shingles
-                    .into_iter()
-                    .filter(|s| !common.contains(s))
-                    .collect();
-                if let Some(filtered) = judge.permutations.signature_from_shingles(&rare) {
-                    row_sigs.push((
-                        idx,
-                        RowSignatures {
-                            full: cand.full,
-                            filtered,
-                            response: cand.response,
-                            prompt_words: cand.prompt_words,
-                            response_words: cand.response_words,
-                            was_filtered: true,
-                        },
-                    ));
+            let mut has_common = false;
+            let mut cur_low = 0usize;
+            let mut max_low = 0usize;
+            for &s in &cand.shingles {
+                let df = shingle_df.get(&s).copied().unwrap_or(0);
+                if df >= COMMON_SHINGLE_DF {
+                    has_common = true;
                 }
-            } else {
-                row_sigs.push((
-                    idx,
-                    RowSignatures {
-                        full: cand.full,
-                        filtered: cand.full,
-                        response: cand.response,
-                        prompt_words: cand.prompt_words,
-                        response_words: cand.response_words,
-                        was_filtered: false,
-                    },
-                ));
+                if df < LOW_SHINGLE_DF {
+                    cur_low += 1;
+                    if cur_low > max_low {
+                        max_low = cur_low;
+                    }
+                } else {
+                    cur_low = 0;
+                }
             }
+            let filtered = if has_common {
+                rare.clear();
+                rare.extend(
+                    cand.shingles
+                        .iter()
+                        .copied()
+                        .filter(|s| shingle_df.get(s).copied().unwrap_or(0) < COMMON_SHINGLE_DF),
+                );
+                rare.sort_unstable();
+                rare.dedup();
+                judge.permutations.signature_from_shingles(&rare)
+            } else {
+                Some(cand.full)
+            };
+            row_sigs.push((
+                idx,
+                RowSignatures {
+                    full: cand.full,
+                    filtered,
+                    response: cand.response,
+                    prompt_words: cand.prompt_words,
+                    response_words: cand.response_words,
+                    was_filtered: has_common,
+                    use_full_pass: max_low <= FULL_PASS_MAX_LOW_DF_RUN,
+                },
+            ));
         }
         drop_near_rows(&mut rows, &row_sigs)
     };
@@ -1910,5 +2028,19 @@ mod tests {
         }
         assert_eq!(bounded_edit_distance(&long_a, &long_b, 40), None);
         assert_eq!(bounded_edit_distance(&long_a, &long_b, 45), Some(45));
+    }
+
+    #[test]
+    fn ordered_exchange_shingles_matches_deduped_exchange_shingles() {
+        let pw = ["alpha", "beta", "gamma", "alpha", "beta", "gamma", "delta"];
+        let rw = ["one", "two", "three", "four", "five", "six"];
+        let mut ordered = ordered_exchange_shingles(&pw, &rw);
+        assert_eq!(
+            ordered.len(),
+            pw.len() + 1 + rw.len() - minhash::SHINGLE + 1
+        );
+        ordered.sort_unstable();
+        ordered.dedup();
+        assert_eq!(ordered, minhash::exchange_shingles(&pw, &rw));
     }
 }

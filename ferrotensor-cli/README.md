@@ -472,10 +472,12 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   shingle and is never a near duplicate. For prompt and response rows, a
   boundary token separates prompt and response shingles, 5-word shingles
   appearing in 8 or more kept rows (shared task instructions, reading
-  passages or boilerplate replies) are ignored during candidate bucketing,
-  every pair in a candidate band bucket is checked, and a pair merges only
-  when their responses and full texts share a band and at most 1 word in 20
-  differs across the aligned prompts and responses. Plain documents keep
+  passages or boilerplate replies) are excluded in a filtered candidate pass
+  while rows without a long row-specific shingle span also match on their
+  full signatures so near-duplicate rows repeated 8 or more times are still
+  found, every pair in a candidate band bucket is checked, and a pair merges
+  only when their responses and full texts share a band and at most 1 word in
+  20 differs across the aligned prompts and responses. Plain documents keep
   exact DataTrove rules. Whenever more than a fifth (`> 20%`) of rows are dropped
   as near duplicates, stderr prints a warning with the count and one example
   pair.
@@ -510,17 +512,18 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   - There is no language filter (`dropped_language` is always `0`).
   - A `.json` array is read into memory in full, and pass 1 keeps per-row
     hashes, band keys and thread chunk buffers in memory (plus signatures for
-    near-duplicate candidates). On a 64-core AMD EPYC 7513 host with 32
-    threads, single-file peak RSS on 1/4, 1/2 and full English C4
-    shard-00000 (89,079, 178,158 and 356,317 documents) measured 233 MiB,
-    316 MiB and 515 MiB (linearly projected to roughly 4.8 GB for 10 GB of
-    similar documents). On 32 files of that same 356,317-document shard with
-    32 threads/tasks, median wall time over three alternating runs was
-    12.81 s against DataTrove 0.11.0 at 167.77 s (13.1x faster); per-process
-    RSS sums are not directly comparable across DataTrove's multi-process
-    worker tree because shared pages are counted per worker, so
-    `scripts/data_vs_datatrove.py` measures proportional set size (PSS)
-    across the whole process tree.
+    near-duplicate candidates). On a dual-socket AMD EPYC 7513 host with 32
+    threads, single-file runs on 1/4, 1/2 and full English C4 shard-00000
+    (89,079, 178,158 and 356,317 documents, 821,282,490 bytes total) took
+    3.95 s, 7.10 s and 13.34 s with peak process-tree PSS of 333 MiB,
+    388 MiB and 441 MiB. On 32 files of that same 356,317-document shard with
+    32 threads/tasks across three alternating runs, `ferrotensor data` ran in
+    13.92 s, 14.10 s and 14.48 s (median 14.10 s; peak PSS 501, 596 and
+    452 MiB, median 501 MiB) against DataTrove 0.11.0 at 157.93 s, 160.44 s
+    and 156.96 s (median 157.93 s; peak PSS 3,576, 3,624 and 3,642 MiB,
+    median 3,624 MiB): 11.2x faster with 7.2x lower PSS, and zero cluster or
+    kept-row differences across all 353,817 usable documents (2/2 exact and
+    1,190/1,190 near-duplicate clusters, 3,330 near duplicates dropped).
 
 ## Fine-tune in one command: `finetune`
 
