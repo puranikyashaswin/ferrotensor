@@ -68,6 +68,10 @@ HEAD_DIM = HIDDEN // HEADS
 LAYERS = 2
 FFN = 128
 
+# Qwen3 uses head_dim * heads different from hidden_size, as in the released
+# models.
+QWEN3_HEAD_DIM = 32
+
 IDS = [3, 17, 5, 29, 0, 11, 23, 8, 60, 42, 7, 51]
 TARGETS = IDS[1:] + [33]
 
@@ -134,6 +138,32 @@ def check_qwen2(model, config):
     torch.testing.assert_close(model.model.rotary_emb.inv_freq, expected_inv_freq)
 
 
+def check_qwen3(model, config):
+    """Qwen3: bias-free projections, per-head q/k norms, head_dim != hidden/heads,
+    tied embeddings, and a RoPE base of 1e6."""
+    attn = model.model.layers[0].self_attn
+    assert attn.q_proj.bias is None and attn.o_proj.bias is None
+    assert attn.q_norm.weight.shape == (QWEN3_HEAD_DIM,)
+    assert attn.k_norm.weight.shape == (QWEN3_HEAD_DIM,)
+    assert attn.q_norm.weight.abs().max() > 0.1
+    assert attn.k_norm.weight.abs().max() > 0.1
+    assert HEADS * QWEN3_HEAD_DIM != HIDDEN
+    assert model.config.head_dim == QWEN3_HEAD_DIM
+    expected_inv_freq = 1.0 / QWEN2_THETA ** (
+        torch.arange(0, QWEN3_HEAD_DIM, 2, dtype=torch.float32) / QWEN3_HEAD_DIM)
+    torch.testing.assert_close(model.model.rotary_emb.inv_freq, expected_inv_freq)
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        with_norms = model(input_ids=ids).logits
+        plain = copy.deepcopy(model)
+        for layer in plain.model.layers:
+            layer.self_attn.q_norm = torch.nn.Identity()
+            layer.self_attn.k_norm = torch.nn.Identity()
+        without_norms = plain(input_ids=ids).logits
+    moved = (with_norms - without_norms).abs().max().item()
+    assert moved > 0.05, f"q_norm/k_norm weights do not change the logits ({moved})"
+
+
 def check_llama3(model, config):
     """No biases, and the Llama 3 scaling is really applied: the table differs
     from plain RoPE in the divided pairs and in the blended one, and agrees in
@@ -190,6 +220,19 @@ def check_mistral(model, config):
     expected_inv_freq = 1.0 / MISTRAL_THETA ** (
         torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM)
     torch.testing.assert_close(model.model.rotary_emb.inv_freq, expected_inv_freq)
+    logits_without_window(model, window_layers=set(range(LAYERS)))
+
+
+def check_phi3(model, config):
+    """Phi-3 keeps its fused qkv and gate_up weights, an untied lm_head and a
+    window of 4 tokens on every layer."""
+    attn = model.model.layers[0].self_attn
+    assert attn.qkv_proj.weight.shape == (
+        HEADS * HEAD_DIM + 2 * KV_HEADS * HEAD_DIM, HIDDEN)
+    assert model.model.layers[0].mlp.gate_up_proj.weight.shape == (2 * FFN, HIDDEN)
+    assert getattr(attn, "qkv_proj").bias is None and attn.o_proj.bias is None
+    assert config.sliding_window == WINDOW
+    assert model.lm_head.weight.data_ptr() != model.model.embed_tokens.weight.data_ptr()
     logits_without_window(model, window_layers=set(range(LAYERS)))
 
 
@@ -314,6 +357,44 @@ FAMILIES = {
         },
         check=check_llama3,
     ),
+    # Qwen3: no biases, per-head q/k norms, head_dim different from hidden_size
+    # divided by heads, tied embeddings, and a RoPE base of 1e6.
+    "qwen3": Row(
+        cls="Qwen3ForCausalLM",
+        config={
+            **BASE_CONFIG,
+            "architectures": ["Qwen3ForCausalLM"],
+            "attention_bias": False,
+            "head_dim": QWEN3_HEAD_DIM,
+            "max_position_embeddings": 128,
+            "model_type": "qwen3",
+            "rms_norm_eps": QWEN2_EPS,
+            "rope_theta": QWEN2_THETA,
+            "tie_word_embeddings": True,
+        },
+        check=check_qwen3,
+        seed=4,
+    ),
+    # Phi-3: fused qkv_proj and gate_up_proj, an untied lm_head, a window of 4
+    # tokens on every layer, and special token ids inside the small vocabulary.
+    "phi3": Row(
+        cls="Phi3ForCausalLM",
+        config={
+            **BASE_CONFIG,
+            "architectures": ["Phi3ForCausalLM"],
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_token_id": 0,
+            "max_position_embeddings": 128,
+            "model_type": "phi3",
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10_000.0,
+            "sliding_window": WINDOW,
+            "tie_word_embeddings": False,
+        },
+        check=check_phi3,
+        seed=5,
+    ),
     # GPT-2 as in openai-community/gpt2, small: LayerNorm with a bias,
     # learned positions, no RoPE, biases on every projection, a fused
     # `c_attn`, Conv1D weights stored [in, out], an MLP of 4 * HIDDEN with
@@ -385,7 +466,12 @@ def write_family(name, row, out):
     tied = model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
     assert tied == row.config["tie_word_embeddings"], f"{name}: tying is not as declared"
     attn = model.model.layers[0].self_attn
-    assert attn.q_proj.weight.shape == (HEADS * HEAD_DIM, HIDDEN)
+    expected_head_dim = row.config.get("head_dim", HEAD_DIM)
+    if row.config["model_type"] == "phi3":
+        assert attn.qkv_proj.weight.shape == (
+            HEADS * expected_head_dim + 2 * KV_HEADS * expected_head_dim, HIDDEN)
+    else:
+        assert attn.q_proj.weight.shape == (HEADS * expected_head_dim, HIDDEN)
     assert model.model.norm.variance_epsilon == row.config["rms_norm_eps"]
     row.check(model, config)
 
@@ -398,11 +484,33 @@ def write_family(name, row, out):
 
     expected = {"logits": logits.detach().contiguous()}
     for layer in range(LAYERS):
-        for linear in LINEARS:
-            weight = f"model.layers.{layer}.{linear}.weight"
-            grad = model.get_parameter(weight).grad
-            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
-            expected[f"grad.{weight}"] = grad.contiguous()
+        if row.config["model_type"] == "phi3":
+            prefix = f"model.layers.{layer}"
+            qkv = model.get_parameter(f"{prefix}.self_attn.qkv_proj.weight").grad
+            assert qkv is not None and qkv.abs().max() > 0, f"zero gradient for {prefix}.qkv_proj"
+            q_out = HEADS * HEAD_DIM
+            kv_out = KV_HEADS * HEAD_DIM
+            parts = {
+                "self_attn.q_proj": qkv[:q_out],
+                "self_attn.k_proj": qkv[q_out:q_out + kv_out],
+                "self_attn.v_proj": qkv[q_out + kv_out:],
+                "self_attn.o_proj": model.get_parameter(f"{prefix}.self_attn.o_proj.weight").grad,
+            }
+            gate_up = model.get_parameter(f"{prefix}.mlp.gate_up_proj.weight").grad
+            assert gate_up is not None and gate_up.abs().max() > 0, f"zero gradient for {prefix}.gate_up_proj"
+            parts["mlp.gate_proj"] = gate_up[:FFN]
+            parts["mlp.up_proj"] = gate_up[FFN:]
+            parts["mlp.down_proj"] = model.get_parameter(f"{prefix}.mlp.down_proj.weight").grad
+            for linear in LINEARS:
+                grad = parts[linear]
+                assert grad is not None and grad.abs().max() > 0, f"zero gradient for {prefix}.{linear}"
+                expected[f"grad.{prefix}.{linear}.weight"] = grad.contiguous()
+        else:
+            for linear in LINEARS:
+                weight = f"model.layers.{layer}.{linear}.weight"
+                grad = model.get_parameter(weight).grad
+                assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
+                expected[f"grad.{weight}"] = grad.contiguous()
 
     weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
     if tied:
