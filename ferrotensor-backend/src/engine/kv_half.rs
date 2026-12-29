@@ -2,7 +2,7 @@
 //! it back to f32 (see kv_cache_f16.wgsl), and the check that a layer's cache
 //! can be f16.
 
-use super::{decode_split, immediate_params, uniform, ComputeEngine, Kernel};
+use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
 /// Threads of a workgroup, fixed by the shader.
@@ -111,9 +111,7 @@ impl ComputeEngine {
         ) else {
             return false;
         };
-        decode_split::half_cache_shape_ok(heads, kv_heads, head_dim)
-            && self.decode_split_fits()
-            && self.decode_split_kernels(ctx, true).is_some()
+        self.decode_split_reads_f16(ctx, (heads, kv_heads, head_dim))
             && self.kv_half_kernels(ctx).is_some()
     }
 
