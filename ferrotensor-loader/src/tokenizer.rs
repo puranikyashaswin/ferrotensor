@@ -1314,7 +1314,7 @@ impl Tokenizer {
             let whole_preserved = reply_slice.contains(wanted_text)
                 || ["<think>\r\n", "<think>\n", "<think>"].iter().any(|tag| {
                     p_true.ends_with(tag)
-                        && text
+                        && wanted_text
                             .strip_prefix(tag)
                             .is_some_and(|rest| reply_slice.contains(rest.trim()))
                 });

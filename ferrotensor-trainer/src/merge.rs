@@ -91,15 +91,17 @@ pub(crate) fn resolve_training_chat_template(
 }
 
 /// Whether `model_dir` already ships a chat template in any form, including
-/// `chat_template.jinja` (even empty or non-UTF-8), `chat_template.json` (even
+/// non-blank (or non-UTF-8) `chat_template.jinja`, `chat_template.json` (even
 /// broken JSON or named-only), an unreadable/broken `tokenizer_config.json`, or
 /// a non-null `"chat_template"` key in `tokenizer_config.json` (including a
-/// `tool_use`-only list, object, or empty string).
+/// `tool_use`-only list, object, or empty string). A blank `chat_template.jinja`
+/// counts as no file.
 ///
 /// When this returns `true`, `merge_adapter` preserves every base template file
 /// byte-for-byte.
 pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
-    if model_dir.join("chat_template.jinja").exists()
+    let jinja = model_dir.join("chat_template.jinja");
+    if (jinja.exists() && !std::fs::read_to_string(&jinja).is_ok_and(|s| s.trim().is_empty()))
         || model_dir.join("chat_template.json").exists()
     {
         return true;
@@ -742,6 +744,8 @@ pub fn merge_adapter(
                 }
             }
             std::fs::write(out_dir.join(name), serde_json::to_string_pretty(&tok_cfg)?)?;
+        } else if name == "chat_template.jinja" && override_jinja.is_some() {
+            continue;
         } else if from.is_file() {
             std::fs::copy(&from, out_dir.join(name))?;
         }

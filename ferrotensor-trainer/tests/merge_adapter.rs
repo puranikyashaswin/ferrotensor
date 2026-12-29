@@ -604,6 +604,16 @@ fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_preserves_all_base_tem
         "tokenizer_config.json must stay untouched when chat_template.json exists"
     );
     std::fs::remove_file(base_dir.path().join("chat_template.json")).unwrap();
+
+    // 5. Blank chat_template.jinja counts as no file in merge: writes trained template and drops blank file.
+    std::fs::write(base_dir.path().join("chat_template.jinja"), "   \n").unwrap();
+    let out_blank = TempDir::new("merge-chat-tpl-blank-jinja-out");
+    merge_adapter(base_dir.path(), &ckpt, out_blank.path()).expect("merge blank jinja");
+    assert!(!out_blank.path().join("chat_template.jinja").exists());
+    let blank_cfg =
+        std::fs::read_to_string(out_blank.path().join("tokenizer_config.json")).unwrap();
+    assert!(blank_cfg.contains("<|im_start|>"), "{blank_cfg}");
+    std::fs::remove_file(base_dir.path().join("chat_template.jinja")).unwrap();
 }
 
 #[test]
