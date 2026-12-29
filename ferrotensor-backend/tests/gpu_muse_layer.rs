@@ -354,3 +354,91 @@ fn wrong_sizes_are_refused_before_anything_runs() {
         )
         .is_err());
 }
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn muse_layer_kernels_propagate_nan_and_infinities() {
+    let g = Gpu::new();
+    let shape = MuseRows {
+        head_dim: 16,
+        q_heads: 2,
+        kv_heads: 1,
+        rows: 2,
+    };
+    let mut joined = vec![1.0f32; shape.rows * shape.width()];
+    // Row 0 query head 0 has NaN; row 1 query head 0 has +inf; gate col 0 has NaN,
+    // gate col 1 has +inf, gate col 2 has -inf.
+    joined[0] = f32::NAN;
+    joined[shape.width()] = f32::INFINITY;
+    let gate_off = shape.q_width() + 2 * shape.kv_width();
+    joined[gate_off] = f32::NAN;
+    joined[gate_off + 1] = f32::INFINITY;
+    joined[gate_off + 2] = f32::NEG_INFINITY;
+    let joined_t = g.upload(&joined, &[1, shape.rows, shape.width()]);
+    let q = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);
+    let key = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
+    let value = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
+    let heads = MuseHeads {
+        pos: 0,
+        cache_row: 0,
+        theta: None,
+        q_scale: 1.0,
+        k_scale: 1.0,
+        eps: 1e-5,
+    };
+    g.engine
+        .muse_qkv_split(&g.ctx, &joined_t, (&shape, &heads), &q, (&key, &value))
+        .unwrap();
+    let got_q = g.read(&q);
+    assert!(got_q[0].is_nan(), "muse_qkv_split NaN must propagate");
+    assert!(
+        got_q[shape.q_width()].is_nan(),
+        "muse_qkv_split +inf RMSNorm yields NaN (inf / inf)"
+    );
+    // Clean query head 1 on row 0 stays finite.
+    assert!(got_q[shape.head_dim].is_finite());
+
+    let attended = vec![2.0f32; shape.rows * shape.q_width()];
+    let gated = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);
+    g.engine
+        .muse_gate(
+            &g.ctx,
+            &g.upload(&attended, &[1, shape.rows, shape.q_width()]),
+            (&joined_t, &shape),
+            &gated,
+        )
+        .unwrap();
+    let got_g = g.read(&gated);
+    assert!(got_g[0].is_nan(), "muse_gate NaN gate must propagate");
+    assert!((got_g[1] - 2.0).abs() < 1e-6, "muse_gate +inf gate -> 1.0");
+    assert_eq!(got_g[2], 0.0, "muse_gate -inf gate -> 0.0");
+
+    let n = 16usize;
+    let mut a = vec![1.0f32; 2 * n];
+    a[0] = f32::NAN;
+    a[n] = f32::INFINITY;
+    let x = vec![1.0f32; 2 * n];
+    let ones = vec![1.0f32; n];
+    let (sum, normed) = (
+        UnifiedTensor::zeros(&g.ctx, &[1, 2, n]),
+        UnifiedTensor::zeros(&g.ctx, &[1, 2, n]),
+    );
+    g.engine
+        .muse_sandwich(
+            &g.ctx,
+            [
+                &g.upload(&a, &[1, 2, n]),
+                &g.upload(&x, &[1, 2, n]),
+                &sum,
+                &normed,
+            ],
+            (&g.upload(&ones, &[n]), 1e-5),
+            (&g.upload(&ones, &[n]), 1e-5),
+            (2, n),
+        )
+        .unwrap();
+    let got_sum = g.read(&sum);
+    let got_norm = g.read(&normed);
+    assert!(got_sum[0].is_nan() && got_norm[0].is_nan());
+    assert!(got_sum[n].is_nan() && got_norm[n].is_nan());
+}

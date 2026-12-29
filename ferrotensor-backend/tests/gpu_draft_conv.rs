@@ -119,3 +119,68 @@ fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
         assert!(half.is_err());
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn draft_conv_propagates_nan_and_infinities() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    assert!(engine.draft_conv_ready(&ctx), "{}", ctx.adapter_info());
+    let args = DraftConvArgs {
+        hidden: 16,
+        block: 4,
+        group: 4,
+        side: 0,
+    };
+    let rows = 4usize;
+    let hidden = 16usize;
+    let groups = hidden / args.group;
+    let mut x = vec![1.0f32; rows * hidden];
+    x[0] = f32::NAN;
+    x[1] = f32::INFINITY;
+    x[2] = f32::NEG_INFINITY;
+    let base = vec![0.5f32; 4 * hidden];
+    let share = vec![0.25f32; rows * 4 * groups];
+    let out = UnifiedTensor::empty(&ctx, &[1, rows, hidden]);
+    engine
+        .draft_conv(
+            &ctx,
+            &args,
+            &UnifiedTensor::new(&ctx, &x, &[1, rows, hidden]),
+            (
+                &UnifiedTensor::new(&ctx, &base, &[2, 2, hidden]),
+                &UnifiedTensor::new(&ctx, &share, &[1, rows, 4 * groups]),
+            ),
+            None,
+            &out,
+        )
+        .unwrap();
+    let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    assert!(
+        got[0].is_nan(),
+        "row 0 col 0 NaN must propagate: {}",
+        got[0]
+    );
+    assert!(
+        got[1].is_infinite() && got[1].is_sign_positive(),
+        "row 0 col 1 +inf must propagate: {}",
+        got[1]
+    );
+    assert!(
+        got[2].is_infinite() && got[2].is_sign_negative(),
+        "row 0 col 2 -inf must propagate: {}",
+        got[2]
+    );
+    // Row 1 reads row 0 via tap 1, so NaN and infinities must propagate there too.
+    assert!(got[hidden].is_nan(), "row 1 tap1 NaN must propagate");
+    assert!(
+        got[hidden + 1].is_infinite() && got[hidden + 1].is_sign_positive(),
+        "row 1 tap1 +inf must propagate"
+    );
+    assert!(
+        got[hidden + 2].is_infinite() && got[hidden + 2].is_sign_negative(),
+        "row 1 tap1 -inf must propagate"
+    );
+    // Unaffected channel stays finite.
+    assert!(got[3].is_finite());
+}

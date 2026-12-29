@@ -90,6 +90,7 @@ impl ComputeEngine {
                     t.dtype
                 ));
             }
+            ctx.check_storage_buffer(t.buffer(), name)?;
         }
         if rows == 0 {
             return Ok(());

@@ -214,6 +214,10 @@ impl ComputeEngine {
         let cached = key.shape.iter().product::<usize>();
         holds("the key cache", key, cached)?;
         holds("the value cache", value, cached)?;
+        ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
+        ctx.check_storage_buffer(q.buffer(), "the queries")?;
+        ctx.check_storage_buffer(key.buffer(), "the key cache")?;
+        ctx.check_storage_buffer(value.buffer(), "the value cache")?;
         if (heads.cache_row + rows.rows) * rows.kv_width() > cached {
             return Err(format!(
                 "{} rows from row {} do not fit a cache of {cached} values",
@@ -275,6 +279,9 @@ impl ComputeEngine {
         let values = rows.rows * rows.q_width();
         holds("the attention's output", attended, values)?;
         holds("the gated output", out, values)?;
+        ctx.check_storage_buffer(attended.buffer(), "the attention's output")?;
+        ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
+        ctx.check_storage_buffer(out.buffer(), "the gated output")?;
         let kernels = self.muse_layer_or_err(ctx)?;
         if values == 0 {
             return Ok(());
@@ -332,6 +339,7 @@ impl ComputeEngine {
             ("the second norm's weight", pre, n),
         ] {
             holds(name, t, want)?;
+            ctx.check_storage_buffer(t.buffer(), name)?;
         }
         to_u32(rows * n)?;
         let kernel = self
@@ -415,5 +423,21 @@ mod tests {
         };
         assert_eq!((rows.q_width(), rows.kv_width()), (4096, 256));
         assert_eq!(rows.width(), 8704);
+    }
+
+    #[test]
+    fn storage_binding_limit_rejects_oversized_buffers() {
+        assert!(crate::WgpuContext::check_storage_binding_limit(
+            (128 << 20) + 4,
+            128 << 20,
+            "the joined rows"
+        )
+        .is_err());
+        assert!(crate::WgpuContext::check_storage_binding_limit(
+            128 << 20,
+            128 << 20,
+            "the joined rows"
+        )
+        .is_ok());
     }
 }
