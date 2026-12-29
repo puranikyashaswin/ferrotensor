@@ -240,9 +240,19 @@ impl Reader<'_> {
             }
             return slots.write_slot_bytes(self.0, slot, &bytes);
         }
-        let mut gate_up = self.values(&name("w1"))?.0;
-        gate_up.extend(self.values(&name("w3"))?.0);
-        slots.write_expert_f32(self.0, slot, &gate_up, &self.values(&name("w2"))?.0)
+        // The slot has f16 values.
+        let exact = |w: &str| {
+            let name = name(w);
+            let read = self.1.values(&name)?;
+            if read.exact_in_f16 {
+                Ok(read.values)
+            } else {
+                Err(format!("{name} has values that f16 does not hold"))
+            }
+        };
+        let mut gate_up = exact("w1")?;
+        gate_up.extend(exact("w3")?);
+        slots.write_expert_f32(self.0, slot, &gate_up, &exact("w2")?)
     }
 }
 
@@ -291,6 +301,14 @@ impl DeepseekText {
             c.engram_vocab_size,
             &rows?,
         )?;
+        if multipliers.len() != c.engram_layer_ids.len()
+            || multipliers
+                .iter()
+                .any(|m| m.len() != c.engram_max_ngram_size)
+        {
+            return Err("one row of max_ngram multipliers for each lookup layer".into());
+        }
+        shapes(checkpoint, c, layers.clone())?;
         let r = Reader(ctx, checkpoint);
         let head = (layers.end == c.n_layers).then(|| {
             let norm = r.tensor("norm.weight")?;
@@ -352,6 +370,13 @@ impl DeepseekText {
     ) -> Result<UnifiedTensor, String> {
         if self.first != 0 {
             return Err(format!("the model starts at layer {}", self.first));
+        }
+        if ids.is_empty() || compressed.len() != ids.len() {
+            return Err(format!(
+                "{} ids and {} compressed ones",
+                ids.len(),
+                compressed.len()
+            ));
         }
         let hashes = self.hashes(compressed, pad);
         let handed = self.run(self.start(ids)?, &hashes, rounded, see)?;
@@ -709,6 +734,54 @@ impl DeepseekText {
 /// The name of a layer's lookup table.
 fn table(l: usize) -> String {
     format!("layers.{l}.engram.embed.weight")
+}
+
+/// Holds the shapes of the weights of `layers` against the settings.
+fn shapes(checkpoint: &MxCheckpoint, c: &TextConfig, layers: Range<usize>) -> Result<(), String> {
+    let mut want = vec![("embed.weight".to_string(), vec![c.vocab_size, c.dim])];
+    if layers.end == c.n_layers {
+        want.push(("head.weight".into(), vec![c.vocab_size, c.dim]));
+        want.push(("norm.weight".into(), vec![c.dim]));
+    }
+    let (query, inner) = (c.n_heads * c.head_dim, c.o_groups * c.o_lora_rank);
+    for l in layers {
+        let mut add =
+            |name: &str, shape: &[usize]| want.push((format!("layers.{l}.{name}"), shape.to_vec()));
+        add("attn.wq_a.weight", &[c.q_lora_rank, c.dim]);
+        add("attn.wq_b.weight", &[query, c.q_lora_rank]);
+        add("attn.wkv.weight", &[c.head_dim, c.dim]);
+        add("attn.wo_a.weight", &[inner, query / c.o_groups]);
+        add("attn.wo_b.weight", &[c.dim, inner]);
+        add("ffn.gate.weight", &[c.n_routed_experts, c.dim]);
+        add("ffn.gate.bias", &[c.n_routed_experts]);
+        add("attn_norm.weight", &[c.dim]);
+        add("ffn_norm.weight", &[c.dim]);
+        let experts = (0..c.n_routed_experts).map(|e| format!("experts.{e}"));
+        for of in experts.chain(["shared_experts".to_string()]) {
+            add(&format!("ffn.{of}.w1.weight"), &[c.moe_inter_dim, c.dim]);
+            add(&format!("ffn.{of}.w3.weight"), &[c.moe_inter_dim, c.dim]);
+            add(&format!("ffn.{of}.w2.weight"), &[c.dim, c.moe_inter_dim]);
+        }
+        for part in ["attn", "ffn"] {
+            add(
+                &format!("hc_{part}_fn"),
+                &[DEEPSEEK_MIXES, c.hc_mult * c.dim],
+            );
+        }
+        if c.engram_layer_ids.contains(&l) {
+            add("engram.q_weight", &[c.hc_mult, c.dim]);
+            add("engram.k_weight", &[c.hc_mult, c.dim]);
+        }
+    }
+    for (name, want) in want {
+        let shape = checkpoint
+            .shape(&name)
+            .ok_or_else(|| format!("{name} is missing"))?;
+        if shape != want {
+            return Err(format!("{name} has shape {shape:?} and not {want:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn layer(r: &Reader<'_>, c: &TextConfig, l: usize, experts: usize) -> Result<Layer, String> {

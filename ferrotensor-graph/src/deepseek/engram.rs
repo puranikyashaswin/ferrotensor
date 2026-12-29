@@ -142,14 +142,26 @@ impl EngramLayout {
         let mut seen = std::collections::HashSet::new();
         let mut layers = Vec::with_capacity(layer_ids.len());
         for (&layer_id, &rows) in layer_ids.iter().zip(num_embeddings) {
-            let mut primes = Vec::with_capacity((max_ngram - 1) * heads);
+            let mut primes = Vec::new();
+            let mut total = 0u64;
             for _ in 0..max_ngram - 1 {
                 let mut current = vocab - 1;
                 for _ in 0..heads {
-                    current += 1;
-                    while !is_prime(current) || seen.contains(&current) {
-                        current += 1;
-                    }
+                    let mut next = || {
+                        current = current.checked_add(1)?;
+                        Some(current)
+                    };
+                    let prime = loop {
+                        match next() {
+                            Some(n) if is_prime(n) && !seen.contains(&n) => break Some(n),
+                            Some(_) => {}
+                            None => break None,
+                        }
+                    };
+                    let sum = prime.and_then(|p| total.checked_add(p));
+                    total = sum.filter(|sum| *sum <= rows).ok_or_else(|| {
+                        format!("Engram layer {layer_id}: the primes add up to more than the {rows} rows of the configuration")
+                    })?;
                     seen.insert(current);
                     primes.push(current);
                 }
@@ -162,7 +174,6 @@ impl EngramLayout {
                     Some(start)
                 })
                 .collect();
-            let total: u64 = primes.iter().sum();
             if total != rows {
                 return Err(format!(
                     "Engram layer {layer_id}: the primes add up to {total} rows, the configuration says {rows}"

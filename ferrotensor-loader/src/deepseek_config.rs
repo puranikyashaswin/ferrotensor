@@ -72,6 +72,20 @@ impl TextConfig {
                 c.n_heads, c.head_dim, c.o_groups
             ));
         }
+        let turned = c.rope_head_dim;
+        if turned == 0 || !turned.is_multiple_of(2) || turned > c.head_dim {
+            return Err(format!("{turned} turned values in heads of {}", c.head_dim));
+        }
+        if c.n_layers == 0 || c.window_size == 0 {
+            return Err(format!(
+                "{} layers with a window of {}",
+                c.n_layers, c.window_size
+            ));
+        }
+        if !(1..=c.n_routed_experts).contains(&c.n_activated_experts) {
+            let (some, all) = (c.n_activated_experts, c.n_routed_experts);
+            return Err(format!("{some} of {all} experts at once"));
+        }
         Ok(config)
     }
 }

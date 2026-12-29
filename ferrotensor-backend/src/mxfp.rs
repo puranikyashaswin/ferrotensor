@@ -131,7 +131,7 @@ fn exact_f16(v: f32, row: usize, col: usize) -> Result<f16, MxError> {
         return Err(MxError::NaN { row, col });
     }
     let h = f16::from_f32(v);
-    if h.to_f32() == v {
+    if h.is_finite() && h.to_f32() == v {
         Ok(h)
     } else {
         Err(MxError::NotExactInF16 { row, col, value: v })

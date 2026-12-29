@@ -111,7 +111,13 @@ impl MxCheckpoint {
                 serde_json::from_value(entry).map_err(|e| broken(path, format!("{name}: {e}")))?;
             let (first, end) = entry.data_offsets;
             let there = first <= end && end <= file.len() - start;
-            if !there || bytes(&entry) != Some(end - first) {
+            // An FP4 weight has two values a byte along its last axis.
+            let pairs = !is_fp4(&entry)
+                || entry
+                    .shape
+                    .last()
+                    .is_some_and(|n| n.checked_mul(2).is_some());
+            if !there || !pairs || bytes(&entry) != Some(end - first) {
                 return Err(broken(
                     path,
                     format!("{name}: {entry:?} is not in the file"),
@@ -252,6 +258,9 @@ impl MxCheckpoint {
     /// As [`values`](Self::values), and for a row the table does not have.
     pub fn rows(&self, name: &str, ids: &[u64]) -> Result<Vec<f32>, String> {
         let view = self.view(name)?;
+        if let Some(id) = ids.iter().find(|id| **id >= view.rows as u64) {
+            return Err(format!("{name} has {} rows and not {id}", view.rows));
+        }
         let mut out = vec![0f32; ids.len() * view.cols];
         for (&id, out) in ids.iter().zip(out.chunks_mut(view.cols)) {
             let row = usize::try_from(id).ok().filter(|row| *row < view.rows);
@@ -311,7 +320,11 @@ impl View<'_> {
                 }
             }
         }
-        out.iter().all(|&v| f16::from_f32(v).to_f32() == v)
+        let exact = |&v: &f32| {
+            let h = f16::from_f32(v);
+            h.is_finite() && h.to_f32() == v
+        };
+        out.iter().all(exact)
     }
 }
 
