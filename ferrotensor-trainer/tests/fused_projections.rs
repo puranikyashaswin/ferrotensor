@@ -614,6 +614,7 @@ fn save_and_merge_write_the_original_layout_from_a_fused_model() {
         target_modules: Vec::new(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     };
     let save = |model: &Lfm2Model, file: &str| {
         let path = dir.path().join(file);

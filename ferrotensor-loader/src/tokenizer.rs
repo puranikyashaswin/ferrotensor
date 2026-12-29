@@ -48,6 +48,50 @@ impl ChatTemplate {
         }
     }
 
+    /// Short identifier stored in adapter metadata.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ChatMl => "chatml",
+            Self::Llama3 => "llama3",
+            Self::Zephyr => "zephyr",
+            Self::Mistral => "mistral",
+        }
+    }
+
+    /// Parses a template identifier written by [`slug`](Self::slug).
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "chatml" => Some(Self::ChatMl),
+            "llama3" => Some(Self::Llama3),
+            "zephyr" => Some(Self::Zephyr),
+            "mistral" => Some(Self::Mistral),
+            _ => None,
+        }
+    }
+
+    /// Jinja chat template matching [`format_messages`](Self::format_messages)
+    /// and [`Tokenizer::encode_templated`] for `tokenizer_config.json` and GGUF
+    /// `tokenizer.chat_template`.
+    #[must_use]
+    pub const fn jinja(self) -> &'static str {
+        match self {
+            Self::ChatMl => {
+                "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
+            }
+            Self::Llama3 => {
+                "{{ bos_token }}{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{'<|start_header_id|>assistant<|end_header_id|>\\n\\n'}}{% endif %}"
+            }
+            Self::Zephyr => {
+                "{{ bos_token }}{% for message in messages %}{{'<|' + message['role'] + '|>\\n' + message['content'] + '</s>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|assistant|>\\n'}}{% endif %}"
+            }
+            Self::Mistral => {
+                "{{ bos_token }}{% set ns = namespace(sys='', has_sys=false, last_user=-1) %}{%- for m in messages -%}{%- if m['role'] == 'system' -%}{%- if ns.has_sys -%}{%- set ns.sys = ns.sys + '\\n\\n' + m['content'] -%}{%- else -%}{%- set ns.sys = m['content'] -%}{%- endif -%}{%- set ns.has_sys = true -%}{%- endif -%}{%- if m['role'] == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}{%- endfor -%}{%- for m in messages -%}{%- if m['role'] == 'user' and loop.index0 == ns.last_user and ns.has_sys -%}{{'[INST] ' + ns.sys + '\\n\\n' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'user' -%}{{'[INST] ' + m['content'] + '[/INST]'}}{%- elif m['role'] == 'assistant' -%}{{' ' + m['content'] + '</s>'}}{%- endif -%}{%- endfor -%}"
+            }
+        }
+    }
+
     /// Special token that ends an assistant turn in this template.
     #[must_use]
     pub const fn stop_token(self) -> &'static str {
@@ -2789,6 +2833,16 @@ mod tests {
         assert_eq!(ChatTemplate::Llama3.stop_token(), "<|eot_id|>");
         assert_eq!(ChatTemplate::Zephyr.stop_token(), "</s>");
         assert_eq!(ChatTemplate::Mistral.stop_token(), "</s>");
+        for template in [
+            ChatTemplate::ChatMl,
+            ChatTemplate::Llama3,
+            ChatTemplate::Zephyr,
+            ChatTemplate::Mistral,
+        ] {
+            assert_eq!(ChatTemplate::from_slug(template.slug()), Some(template));
+            assert!(!template.jinja().is_empty());
+        }
+        assert_eq!(ChatTemplate::from_slug("none"), None);
     }
 
     #[test]
@@ -3040,6 +3094,570 @@ mod tests {
             Tokenizer::from_json_text(Path::new("pair_trunc.json"), &pair_json.to_string(), None)?;
         assert_eq!(pair_tok.encode("abcdefgh")?.len(), 7);
         assert_eq!(pair_tok.encode_continuation("abcdefgh")?.len(), 7);
+        Ok(())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TestJinjaVal {
+        Str(String),
+        Int(i64),
+        Bool(bool),
+    }
+
+    impl TestJinjaVal {
+        fn truthy(&self) -> bool {
+            match self {
+                Self::Str(s) => !s.is_empty(),
+                Self::Int(n) => *n != 0,
+                Self::Bool(b) => *b,
+            }
+        }
+    }
+
+    enum TestJinjaTok {
+        Text(String),
+        Expr(String),
+        Tag(String),
+    }
+
+    enum TestJinjaNode {
+        Text(String),
+        Expr(String),
+        For {
+            var: String,
+            body: Vec<Self>,
+        },
+        If {
+            branches: Vec<(String, Vec<Self>)>,
+            else_body: Vec<Self>,
+        },
+        SetNs {
+            name: String,
+            fields: Vec<(String, String)>,
+        },
+        SetAttr {
+            obj: String,
+            field: String,
+            expr: String,
+        },
+    }
+
+    struct TestJinjaEnv<'a> {
+        bos_token: &'a str,
+        messages: &'a [(&'a str, &'a str)],
+        add_generation_prompt: bool,
+        loop_var: Option<(&'a str, (&'a str, &'a str), i64)>,
+        namespaces: HashMap<String, HashMap<String, TestJinjaVal>>,
+    }
+
+    fn find_jinja_close(src: &str, open_end: usize, close: &str) -> Result<usize, String> {
+        let bytes = src.as_bytes();
+        let close_bytes = close.as_bytes();
+        let mut i = open_end;
+        let mut in_single = false;
+        while i + close_bytes.len() <= bytes.len() {
+            if in_single {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if &bytes[i..i + close_bytes.len()] == close_bytes {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(format!("unclosed Jinja delimiter {close} in {src}"))
+    }
+
+    fn lex_test_jinja(src: &str) -> Result<Vec<TestJinjaTok>, String> {
+        let mut tokens = Vec::new();
+        let mut rest = src;
+        let mut trim_next = false;
+        while !rest.is_empty() {
+            let next_expr = rest.find("{{");
+            let next_tag = rest.find("{%");
+            let next = match (next_expr, next_tag) {
+                (Some(a), Some(b)) => Some((a.min(b), a < b)),
+                (Some(a), None) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            let Some((pos, is_expr)) = next else {
+                let text = if trim_next { rest.trim_start() } else { rest };
+                if !text.is_empty() {
+                    tokens.push(TestJinjaTok::Text(text.to_string()));
+                }
+                break;
+            };
+            let close = if is_expr { "}}" } else { "%}" };
+            let end = find_jinja_close(rest, pos + 2, close)?;
+            let inner = &rest[pos + 2..end];
+            let trim_prev = inner.starts_with('-');
+            let trim_after = inner.ends_with('-');
+            let mut prefix = &rest[..pos];
+            if trim_next {
+                prefix = prefix.trim_start();
+            }
+            if trim_prev {
+                prefix = prefix.trim_end();
+            }
+            if !prefix.is_empty() {
+                tokens.push(TestJinjaTok::Text(prefix.to_string()));
+            }
+            let trimmed = inner.strip_prefix('-').unwrap_or(inner);
+            let body = trimmed
+                .strip_suffix('-')
+                .unwrap_or(trimmed)
+                .trim()
+                .to_string();
+            tokens.push(if is_expr {
+                TestJinjaTok::Expr(body)
+            } else {
+                TestJinjaTok::Tag(body)
+            });
+            trim_next = trim_after;
+            rest = &rest[end + 2..];
+        }
+        Ok(tokens)
+    }
+
+    fn split_top_level<'a>(expr: &'a str, sep: &str) -> Vec<&'a str> {
+        let mut parts = Vec::new();
+        let bytes = expr.as_bytes();
+        let sep_bytes = sep.as_bytes();
+        let mut in_single = false;
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_single {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'\'' => {
+                    in_single = true;
+                    i += 1;
+                }
+                b'(' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ if depth == 0
+                    && i + sep_bytes.len() <= bytes.len()
+                    && &bytes[i..i + sep_bytes.len()] == sep_bytes =>
+                {
+                    parts.push(expr[start..i].trim());
+                    i += sep_bytes.len();
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        parts.push(expr[start..].trim());
+        parts
+    }
+
+    fn parse_test_jinja_block(
+        tokens: &[TestJinjaTok],
+        pos: &mut usize,
+        stop_tags: &[&str],
+    ) -> Result<(Vec<TestJinjaNode>, Option<String>), String> {
+        let mut nodes = Vec::new();
+        while *pos < tokens.len() {
+            match &tokens[*pos] {
+                TestJinjaTok::Text(t) => {
+                    nodes.push(TestJinjaNode::Text(t.clone()));
+                    *pos += 1;
+                }
+                TestJinjaTok::Expr(e) => {
+                    nodes.push(TestJinjaNode::Expr(e.clone()));
+                    *pos += 1;
+                }
+                TestJinjaTok::Tag(tag) => {
+                    if stop_tags
+                        .iter()
+                        .any(|s| tag == *s || tag.starts_with(&format!("{s} ")))
+                    {
+                        let found = tag.clone();
+                        *pos += 1;
+                        return Ok((nodes, Some(found)));
+                    }
+                    if let Some(rest) = tag.strip_prefix("for ") {
+                        let var = rest
+                            .strip_suffix(" in messages")
+                            .ok_or_else(|| format!("unsupported for tag: {tag}"))?
+                            .trim()
+                            .to_string();
+                        *pos += 1;
+                        let (body, end) = parse_test_jinja_block(tokens, pos, &["endfor"])?;
+                        if end.as_deref() != Some("endfor") {
+                            return Err("missing endfor".to_string());
+                        }
+                        nodes.push(TestJinjaNode::For { var, body });
+                    } else if let Some(cond) = tag.strip_prefix("if ") {
+                        *pos += 1;
+                        let mut branches = Vec::new();
+                        let mut cur_cond = cond.trim().to_string();
+                        let mut else_body = Vec::new();
+                        loop {
+                            let (body, stop) =
+                                parse_test_jinja_block(tokens, pos, &["elif", "else", "endif"])?;
+                            let Some(stop) = stop else {
+                                return Err("missing endif".to_string());
+                            };
+                            branches.push((cur_cond, body));
+                            if stop == "endif" {
+                                break;
+                            } else if stop == "else" {
+                                let (eb, end) = parse_test_jinja_block(tokens, pos, &["endif"])?;
+                                if end.as_deref() != Some("endif") {
+                                    return Err("missing endif after else".to_string());
+                                }
+                                else_body = eb;
+                                break;
+                            } else if let Some(next_cond) = stop.strip_prefix("elif ") {
+                                cur_cond = next_cond.trim().to_string();
+                            } else {
+                                return Err(format!("unexpected tag in if: {stop}"));
+                            }
+                        }
+                        nodes.push(TestJinjaNode::If {
+                            branches,
+                            else_body,
+                        });
+                    } else if let Some(rest) = tag.strip_prefix("set ") {
+                        let (lhs, rhs) = rest
+                            .split_once('=')
+                            .ok_or_else(|| format!("malformed set tag: {tag}"))?;
+                        let lhs = lhs.trim();
+                        let rhs = rhs.trim();
+                        if let Some(inner) = rhs
+                            .strip_prefix("namespace(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            let mut fields = Vec::new();
+                            for item in split_top_level(inner, ",") {
+                                let (k, v) = item
+                                    .split_once('=')
+                                    .ok_or_else(|| format!("malformed namespace field: {item}"))?;
+                                fields.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                            nodes.push(TestJinjaNode::SetNs {
+                                name: lhs.to_string(),
+                                fields,
+                            });
+                        } else if let Some((obj, field)) = lhs.split_once('.') {
+                            nodes.push(TestJinjaNode::SetAttr {
+                                obj: obj.trim().to_string(),
+                                field: field.trim().to_string(),
+                                expr: rhs.to_string(),
+                            });
+                        } else {
+                            return Err(format!("unsupported set target: {tag}"));
+                        }
+                        *pos += 1;
+                    } else {
+                        return Err(format!("unsupported Jinja tag: {tag}"));
+                    }
+                }
+            }
+        }
+        Ok((nodes, None))
+    }
+
+    fn eval_test_jinja_expr(expr: &str, env: &TestJinjaEnv<'_>) -> Result<TestJinjaVal, String> {
+        let expr = expr.trim();
+        let and_parts = split_top_level(expr, " and ");
+        if and_parts.len() > 1 {
+            for part in and_parts {
+                if !eval_test_jinja_expr(part, env)?.truthy() {
+                    return Ok(TestJinjaVal::Bool(false));
+                }
+            }
+            return Ok(TestJinjaVal::Bool(true));
+        }
+        let eq_parts = split_top_level(expr, " == ");
+        if eq_parts.len() == 2 {
+            return Ok(TestJinjaVal::Bool(
+                eval_test_jinja_expr(eq_parts[0], env)? == eval_test_jinja_expr(eq_parts[1], env)?,
+            ));
+        }
+        let add_parts = split_top_level(expr, " + ");
+        if add_parts.len() > 1 {
+            let mut out = String::new();
+            for part in add_parts {
+                match eval_test_jinja_expr(part, env)? {
+                    TestJinjaVal::Str(s) => out.push_str(&s),
+                    other => return Err(format!("expected string in +, got {other:?}")),
+                }
+            }
+            return Ok(TestJinjaVal::Str(out));
+        }
+        if let Some(inner) = expr.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('\\') => out.push('\\'),
+                        Some('\'') => out.push('\''),
+                        other => return Err(format!("unsupported escape \\{other:?}")),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            return Ok(TestJinjaVal::Str(out));
+        }
+        if expr == "true" {
+            return Ok(TestJinjaVal::Bool(true));
+        }
+        if expr == "false" {
+            return Ok(TestJinjaVal::Bool(false));
+        }
+        if let Ok(n) = expr.parse::<i64>() {
+            return Ok(TestJinjaVal::Int(n));
+        }
+        if expr == "bos_token" {
+            return Ok(TestJinjaVal::Str(env.bos_token.to_string()));
+        }
+        if expr == "add_generation_prompt" {
+            return Ok(TestJinjaVal::Bool(env.add_generation_prompt));
+        }
+        if expr == "loop.index0" {
+            let (_, _, idx) = env
+                .loop_var
+                .ok_or_else(|| "loop.index0 outside loop".to_string())?;
+            return Ok(TestJinjaVal::Int(idx));
+        }
+        if let Some((var, key)) = expr
+            .split_once("['")
+            .and_then(|(v, rest)| rest.strip_suffix("']").map(|k| (v.trim(), k)))
+        {
+            let (loop_name, (role, content), _) = env
+                .loop_var
+                .ok_or_else(|| format!("subscript {expr} outside loop"))?;
+            if var != loop_name {
+                return Err(format!("unknown loop variable {var}"));
+            }
+            return match key {
+                "role" => Ok(TestJinjaVal::Str(role.to_string())),
+                "content" => Ok(TestJinjaVal::Str(content.to_string())),
+                _ => Err(format!("unknown message key {key}")),
+            };
+        }
+        if let Some((obj, field)) = expr.split_once('.') {
+            return env
+                .namespaces
+                .get(obj.trim())
+                .and_then(|m| m.get(field.trim()))
+                .cloned()
+                .ok_or_else(|| format!("unknown namespace field {expr}"));
+        }
+        Err(format!("unsupported Jinja expression: {expr}"))
+    }
+
+    fn eval_test_jinja_nodes<'a>(
+        nodes: &'a [TestJinjaNode],
+        env: &mut TestJinjaEnv<'a>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        for node in nodes {
+            match node {
+                TestJinjaNode::Text(t) => out.push_str(t),
+                TestJinjaNode::Expr(e) => match eval_test_jinja_expr(e, env)? {
+                    TestJinjaVal::Str(s) => out.push_str(&s),
+                    TestJinjaVal::Int(n) => out.push_str(&n.to_string()),
+                    TestJinjaVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                },
+                TestJinjaNode::For { var, body } => {
+                    let prev = env.loop_var;
+                    for (idx, &msg) in env.messages.iter().enumerate() {
+                        env.loop_var = Some((var.as_str(), msg, idx as i64));
+                        eval_test_jinja_nodes(body, env, out)?;
+                    }
+                    env.loop_var = prev;
+                }
+                TestJinjaNode::If {
+                    branches,
+                    else_body,
+                } => {
+                    let mut matched = false;
+                    for (cond, body) in branches {
+                        if eval_test_jinja_expr(cond, env)?.truthy() {
+                            eval_test_jinja_nodes(body, env, out)?;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        eval_test_jinja_nodes(else_body, env, out)?;
+                    }
+                }
+                TestJinjaNode::SetNs { name, fields } => {
+                    let mut map = HashMap::new();
+                    for (k, v) in fields {
+                        map.insert(k.clone(), eval_test_jinja_expr(v, env)?);
+                    }
+                    env.namespaces.insert(name.clone(), map);
+                }
+                TestJinjaNode::SetAttr { obj, field, expr } => {
+                    let val = eval_test_jinja_expr(expr, env)?;
+                    env.namespaces
+                        .get_mut(obj)
+                        .ok_or_else(|| format!("unknown namespace {obj}"))?
+                        .insert(field.clone(), val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn render_exported_jinja(
+        src: &str,
+        bos_token: &str,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+    ) -> Result<String, String> {
+        let tokens = lex_test_jinja(src)?;
+        let mut pos = 0;
+        let (nodes, extra) = parse_test_jinja_block(&tokens, &mut pos, &[])?;
+        if let Some(tag) = extra {
+            return Err(format!("unexpected closing tag {tag}"));
+        }
+        let mut env = TestJinjaEnv {
+            bos_token,
+            messages,
+            add_generation_prompt,
+            loop_var: None,
+            namespaces: HashMap::new(),
+        };
+        let mut out = String::new();
+        eval_test_jinja_nodes(&nodes, &mut env, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn exported_jinja_templates_match_encode_templated_token_ids() -> Result<(), String> {
+        let cases: &[(&[&str], bool, Option<&str>, ChatTemplate)] = &[
+            (
+                &["<|im_start|>", "<|im_end|>"],
+                false,
+                None,
+                ChatTemplate::ChatMl,
+            ),
+            (&LLAMA3_SPECIALS, true, None, ChatTemplate::Llama3),
+            (
+                &LLAMA3_SPECIALS,
+                true,
+                Some("<|begin_of_text|>"),
+                ChatTemplate::Llama3,
+            ),
+            (
+                &["<|user|>", "<|assistant|>"],
+                false,
+                None,
+                ChatTemplate::Zephyr,
+            ),
+            (
+                &["<|user|>", "<|assistant|>"],
+                false,
+                Some("<s>"),
+                ChatTemplate::Zephyr,
+            ),
+            (&["[INST]", "[/INST]"], false, None, ChatTemplate::Mistral),
+            (
+                &["[INST]", "[/INST]"],
+                false,
+                Some("<s>"),
+                ChatTemplate::Mistral,
+            ),
+        ];
+        let conversations: &[&[(&str, &str)]] = &[
+            &[("user", "Hi")],
+            &[("system", "Be brief."), ("user", "Hi")],
+            &[
+                ("system", "Rule one."),
+                ("system", "Rule two."),
+                ("user", "Hi"),
+                ("assistant", "Hey"),
+                ("user", "Bye"),
+            ],
+        ];
+        for &(specials, llama3, post_bos, template) in cases {
+            let tok = templated(specials, llama3, post_bos)?;
+            assert_eq!(tok.chat_template(), Some(template));
+            let bos_token = tok
+                .id_to_token
+                .get(&tok.bos_token_id)
+                .ok_or("missing bos token string")?;
+            // The engine that reads a merged model back.
+            let (engine, _) =
+                crate::chat_template::ChatTemplate::from_texts(Some(template.jinja()), None, None)
+                    .map_err(|e| format!("cannot parse the {template:?} template: {e}"))?
+                    .ok_or_else(|| format!("no engine template for {template:?}"))?;
+            let engine = engine.with_tokens(vec![(
+                "bos_token".to_string(),
+                crate::chat_template::Value::str(bos_token),
+            )]);
+            for &msgs in conversations {
+                let rendered = render_exported_jinja(template.jinja(), bos_token, msgs, true)?;
+                let jinja_ids = tok.encode_continuation(&rendered)?;
+                let templated_ids =
+                    tok.encode_templated(template, &template.format_messages(msgs))?;
+                assert_eq!(
+                    jinja_ids, templated_ids,
+                    "token id mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); rendered={rendered:?}"
+                );
+                let list = msgs
+                    .iter()
+                    .map(|&(role, content)| {
+                        crate::chat_template::Value::dict([
+                            ("role", crate::chat_template::Value::str(role)),
+                            ("content", crate::chat_template::Value::str(content)),
+                        ])
+                    })
+                    .collect();
+                // `render` sets `add_generation_prompt` to true.
+                let engine_rendered = engine
+                    .render(crate::chat_template::Value::list(list), None, Vec::new())
+                    .map_err(|e| {
+                        format!(
+                            "cannot render {template:?} (post_bos={post_bos:?}, msgs={msgs:?}): {e}"
+                        )
+                    })?;
+                assert_eq!(
+                    engine_rendered, rendered,
+                    "engine text mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); engine={engine_rendered:?} interpreter={rendered:?}"
+                );
+            }
+        }
         Ok(())
     }
 
