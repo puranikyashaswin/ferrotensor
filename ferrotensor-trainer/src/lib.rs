@@ -731,7 +731,7 @@ impl Trainer {
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             backward_pass(&loss, &self.model.params(), &self.engine)?;
-            if self.defer_loss_readback {
+            if self.defer_loss_readback && self.step_in_accum + sequences < self.grad_accum_steps {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
@@ -787,6 +787,7 @@ impl Trainer {
         }
         let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        self.backward_mark = None;
         // The partial sums came last.
         let norm = partials
             .and_then(|_| read.pop())

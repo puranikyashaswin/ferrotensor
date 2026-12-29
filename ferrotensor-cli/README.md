@@ -818,7 +818,7 @@ sequences) and at the highest point seen so far in the run. The rows:
 | other | Buffers created outside these phases (e.g. gradient-norm partial sums) |
 | pool slack (larger buffers) | Bytes a pooled buffer has beyond what its tensor asked for: the rounding up to a size class, or an idle buffer of a larger class (up to four times) that served the request. The rows above count what the tensors asked for |
 | total (live tensors) | The sum of the rows above, which is the bytes of the live buffers |
-| pool idle (cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
+| pool idle (base cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Active-cycle working-set buffers stay pooled across consecutive readback cycles when shapes match; stale buffers untouched for a full cycle, completed earlier-cycle buffers on a new-cycle miss, and buffers at an explicit synchronize or caller-set cap are trimmed down to the base cap shown (see below) |
 | total held (live + pool idle) | The highest live plus pool-idle bytes of the phase, and of the run so far |
 | freed, awaiting GPU | Buffers Ferrotensor has dropped but wgpu may not have destroyed yet (see below); the highest of the phase and of the run |
 | total incl. awaiting GPU | The highest live plus pool-idle plus awaiting-GPU bytes of the phase and of the run: the closest figure to what the GPU holds |
@@ -842,13 +842,15 @@ were dropped has finished; the report counts them as awaiting GPU until
 that is known (at a later submission, or at the latest the next wait for
 the GPU).
 
-Pool overflow: dropping a buffer frees nothing until the GPU has finished
-the work recorded before the drop, so freed tensor buffers beyond the
-pool's cap are kept for reuse until then, and only then dropped (and
-destroyed at once). A later op that needs a buffer of the same size takes
-one of them instead of allocating a new one. Results are the same either
-way. Set `FERROTENSOR_POOL_OVERFLOW=0` to drop buffers beyond the cap as
-they are freed instead, e.g. to compare the two with `--memory-report`.
+Pool overflow and cycle retention: dropping a buffer frees nothing until the
+GPU has finished the work recorded before the drop, so freed tensor buffers
+beyond the base cap stay reusable while the GPU runs, and active-cycle
+working-set buffers stay pooled for the next cycle so steady-state steps reuse
+them and their cached bind groups. On a new-cycle miss, when buffers go
+untouched for a full cycle, or on an explicit synchronize, completed buffers
+are trimmed down to the base cap (128 MiB by default). Results are the same
+either way. Set `FERROTENSOR_POOL_OVERFLOW=0` to drop buffers beyond the cap
+as they are freed instead, e.g. to compare the two with `--memory-report`.
 
 With `--memory-report`, every point where the report samples (after the
 model load, before the first step and after each reported step) waits for

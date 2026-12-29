@@ -344,7 +344,7 @@ impl MemoryReport {
         );
         row("total (live tensors)", p.live_bytes, o.live_bytes, None);
         row(
-            &format!("pool idle (cap {:.0} MiB)", mib(self.pool_cap_bytes)),
+            &format!("pool idle (base cap {:.0} MiB)", mib(self.pool_cap_bytes)),
             p.pool_idle_bytes,
             o.pool_idle_bytes,
             None,
