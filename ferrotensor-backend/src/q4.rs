@@ -193,7 +193,8 @@ fn nib_words(k: usize, n: usize, group: Q4Group) -> usize {
 /// [`Q4Error::WrongPacked`] when `k` is not a multiple of the group size or
 /// a slice has the wrong length, [`Q4Error::NonFinite`] for a scale or offset
 /// that is not finite (at the group's first weight), and
-/// [`Q4Error::OutOfF16Range`] when `offset * scale` is beyond f16.
+/// [`Q4Error::OutOfF16Range`] when `offset * scale` or `(offset + 15) * scale`
+/// is beyond f16.
 pub fn pack_fractional(
     codes: &[u8],
     scales: &[half::f16],
@@ -211,9 +212,12 @@ pub fn pack_fractional(
             k.next_multiple_of(g),
         );
     }
-    let groups = k * n / g;
-    if codes.len() != k * n / 2 {
-        return wrong("code bytes", codes.len(), k * n / 2);
+    let Some(elements) = k.checked_mul(n) else {
+        return wrong("elements (k * n overflows usize)", codes.len(), usize::MAX);
+    };
+    let groups = elements / g;
+    if codes.len() != elements / 2 {
+        return wrong("code bytes", codes.len(), elements / 2);
     }
     if scales.len() != groups {
         return wrong("scales", scales.len(), groups);
@@ -221,7 +225,7 @@ pub fn pack_fractional(
     if offsets.len() != groups {
         return wrong("offsets", offsets.len(), groups);
     }
-    let mut words = Vec::with_capacity(k * n / 8 + groups);
+    let mut words = Vec::with_capacity(elements / 8 + groups);
     let (quads, _) = codes.as_chunks::<4>();
     words.extend(quads.iter().map(|b| u32::from_le_bytes(*b)));
     for (i, (s, o)) in scales.iter().zip(offsets).enumerate() {
@@ -1251,6 +1255,12 @@ mod tests {
         assert!(matches!(
             pack_fractional(&codes, &[s5k, one], &[z, z], 256, 2, group),
             Err(Q4Error::OutOfF16Range { group: 0, max, .. }) if (max - 75000.0).abs() < 100.0
+        ));
+        // k * n overflow must return WrongPacked instead of wrapping to 0 or panicking.
+        let huge = 1usize << 40;
+        assert!(matches!(
+            pack_fractional(&[], &[], &[], huge, huge, group),
+            Err(Q4Error::WrongPacked { .. })
         ));
     }
 }

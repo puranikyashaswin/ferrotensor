@@ -529,31 +529,30 @@ impl Coop {
         self.autotuned_weight(
             ctx,
             transposed_b,
-            WeightKind::F16,
+            (WeightKind::F16, 0),
             kinds,
             false,
             dims,
             static_cfg,
-            &|t| self.fits(t, transposed_b),
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "carries exact Probe 2 eligibility bits alongside tuner key inputs and tile filter"
+        reason = "carries exact Probe 2 eligibility bits alongside tuner key inputs"
     )]
     fn autotuned_weight(
         &self,
         ctx: &WgpuContext,
         sb_t: bool,
-        weight: WeightKind,
+        (weight, q4_group): (WeightKind, u32),
         kinds: (LoaderKind, EpilogueKind),
         is_store: bool,
         dims: (u32, u32, u32),
         static_cfg: CoopConfig,
-        tile_fits: &dyn Fn(CoopTile) -> bool,
     ) -> (CoopConfig, Option<u64>) {
         let (m, _, n) = dims;
+        let tile_fits = |t: CoopTile| self.fits(t, sb_t);
         let eligible = calibration_applies_to_matmul(weight, sb_t, kinds, is_store, dims);
         let usable = |c: CoopConfig| tile_fits(c.tile) && grid_fits(c.tile, m, n, c.split);
         let Some(mut tuner) = self.tuner() else {
@@ -567,7 +566,7 @@ impl Coop {
             );
             return (picked, None);
         };
-        let key = TuneKey::with_weight(sb_t, weight, kinds, dims);
+        let key = TuneKey::with_weight(sb_t, (weight, q4_group), kinds, dims);
         if tuner.wants_samples() {
             for (sample, time) in ctx.take_tune_samples() {
                 tuner.record(sample, time);
@@ -575,7 +574,7 @@ impl Coop {
         }
         let seeded_base =
             select_calibrated_coop_config(m, static_cfg, &self.calibrated, eligible, true, &usable);
-        let list = || candidates(dims, key.m_bucket(), self.target, tile_fits);
+        let list = || candidates(dims, key.m_bucket(), self.target, &tile_fits);
         let pick = tuner.pick(key, m, seeded_base, &usable, &list);
         (pick.config, pick.sample)
     }
@@ -1018,15 +1017,15 @@ impl ComputeEngine {
         let Some(config) = planned else {
             return false;
         };
+        let q4_group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
         let (config, tune) = coop.autotuned_weight(
             ctx,
             sb_t,
-            weight,
+            (weight, q4_group),
             (loader, EpilogueKind::AlphaBeta),
             ep.beta == 0.0,
             dims,
             config,
-            &fits,
         );
         self.matmul_coop_run(
             ctx,
