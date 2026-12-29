@@ -1944,8 +1944,28 @@ fn load_json_sft(
     Ok(ds)
 }
 
-// ---------------------------------------------------------------------------
-// eval
+fn training_chat_template_metadata(
+    task: Task,
+    no_chat_template: bool,
+    tokenizer: &Tokenizer,
+) -> String {
+    if task != Task::Pretrain && !no_chat_template {
+        tokenizer.training_chat_template_slug().to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+fn build_sample_prompt(tokenizer: &Tokenizer, config: &Lfm2Config, prompt: &str) -> Result<Prompt> {
+    if tokenizer.has_released_chat_template() {
+        let ids = tokenizer.encode_chat(None, prompt)?;
+        Ok(Prompt::for_model_chat(tokenizer, config, ids))
+    } else {
+        let template = tokenizer.chat_template_or_chatml();
+        let ids = tokenizer.encode_conversation_with(template, None, &[prompt])?;
+        Ok(Prompt::for_template(tokenizer, config, template, ids))
+    }
+}
 
 /// Token-weighted mean loss over (at most `limit`) examples of `ds`.
 async fn evaluate(
@@ -3452,11 +3472,11 @@ async fn train_with_options(
     fs::create_dir_all(&args.out)
         .map_err(|e| unmet(format!("cannot create {}: {e}", args.out.display())))?;
     let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
-    let trained_chat_template = if args.data.task != Task::Pretrain && !args.data.no_chat_template {
-        Some(base.tokenizer.training_chat_template_slug().to_string())
-    } else {
-        Some("none".to_string())
-    };
+    let trained_chat_template = Some(training_chat_template_metadata(
+        args.data.task,
+        args.data.no_chat_template,
+        &base.tokenizer,
+    ));
     let meta = LoraMetadata {
         rank: args.lora_rank,
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
@@ -4337,16 +4357,7 @@ async fn train_with_options(
     }
 
     if let Some(prompt) = &args.sample_prompt {
-        let mut sample_prompt = if base.tokenizer.has_released_chat_template() {
-            let ids = base.tokenizer.encode_chat(None, prompt)?;
-            Prompt::for_model_chat(&base.tokenizer, &base.config, ids)
-        } else {
-            let template = base.tokenizer.chat_template_or_chatml();
-            let ids = base
-                .tokenizer
-                .encode_conversation_with(template, None, &[prompt])?;
-            Prompt::for_template(&base.tokenizer, &base.config, template, ids)
-        };
+        let mut sample_prompt = build_sample_prompt(&base.tokenizer, &base.config, prompt)?;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
@@ -7682,5 +7693,69 @@ mod tests {
         };
         untracked.apply_lite();
         assert_eq!((untracked.lora_rank, untracked.lora_alpha), (4, 32.0));
+    }
+
+    #[test]
+    fn train_records_model_slug_and_sample_prompt_uses_released_template() {
+        let mut tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let vocab = tok_json["model"]["vocab"].as_object_mut().unwrap();
+        let mut added = Vec::new();
+        for (id, tok) in [
+            (259_u64, "<|user|>"),
+            (260, "<|assistant|>"),
+            (261, "<|end|>"),
+            (262, "<|endoftext|>"),
+        ] {
+            vocab.insert(tok.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": tok, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        tok_json["added_tokens"] = serde_json::Value::Array(added);
+        let cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|endoftext|>",
+            "add_bos_token": false,
+            "chat_template": "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>\n{{ m['content'] }}<|end|>\n{% else %}<|assistant|>\n{{ m['content'] }}<|end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("phi.json"),
+            &tok_json.to_string(),
+            Some(&cfg.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            training_chat_template_metadata(Task::Sft, false, &tok),
+            "model"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Dpo, false, &tok),
+            "model"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Sft, true, &tok),
+            "none"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Pretrain, false, &tok),
+            "none"
+        );
+
+        let model_cfg: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 263,
+        }))
+        .unwrap();
+        let prompt = build_sample_prompt(&tok, &model_cfg, "hello").unwrap();
+        assert_eq!(prompt.ids, tok.encode_chat(None, "hello").unwrap());
+        assert!(
+            prompt.stop.contains(&261),
+            "released template stop token <|end|> (261) must stop --sample-prompt"
+        );
     }
 }

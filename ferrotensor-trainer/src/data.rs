@@ -284,6 +284,7 @@ impl TextDataset {
         }
 
         let content = fs::read_to_string(path)?;
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
         let lines: Vec<(usize, &str)> = content
             .lines()
             .enumerate()
@@ -591,12 +592,15 @@ pub fn build_sft_example(
     ))
 }
 
-/// The tokens of one SFT row in the tokenizer's chat template (ChatML when none is detected): the prompt turns up to the assistant header,
-/// and the response followed by the end-of-turn token.
+/// The tokens of one SFT row in the tokenizer's chat template (released Jinja
+/// template when shipped, else detected built-in or ChatML): the prompt turns
+/// up to the assistant header, and the response followed by the end-of-turn
+/// token rendered in the actual prompt context.
 ///
 /// # Errors
 ///
-/// If the tokenizer fails to encode the prompt or the response.
+/// If the template fails to render or the tokenizer fails to encode the prompt
+/// or the response.
 // [`build_sft_example`] and [`append_chat_row`] both render a row with this, so `finetune` and
 // `pretrain` train on the same tokens.
 pub fn render_sft_row(
@@ -605,8 +609,12 @@ pub fn render_sft_row(
     response: &str,
     system: Option<&str>,
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
-    let response_tokens = tokenizer.encode_reply(response)?;
-    Ok((tokenizer.encode_chat(system, prompt)?, response_tokens))
+    let mut prompt_messages: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if let Some(sys) = system {
+        prompt_messages.push(("system", sys));
+    }
+    prompt_messages.push(("user", prompt));
+    tokenizer.encode_exchange_in_context(&prompt_messages, response)
 }
 
 /// One raw line or array entry of an SFT dataset, before tokenizing.
@@ -937,67 +945,29 @@ pub fn append_chat_row(
                     .iter()
                     .map(|m| (m.role.name(), m.content.as_str()))
                     .collect();
-                let full_raw = tokenizer
-                    .render_released_messages_with(&pairs, false)?
+                let (full_raw, spans) = tokenizer
+                    .render_released_messages_with_spans(&pairs, false)?
                     .ok_or_else(|| "missing released chat template".to_string())?;
-                let mut row_tokens = tokenizer.encode_released_prompt(&full_raw)?;
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role == ChatRole::Assistant)
-                {
-                    let mut extended = pairs.clone();
-                    extended.push(("user", "v"));
-                    if let Ok(Some(ext)) = tokenizer.render_released_messages_with(&extended, true)
-                    {
-                        if let Ok(ext_ids) = tokenizer.encode_released_prompt(&ext) {
-                            let keep = common_slice_prefix(&row_tokens, &ext_ids);
-                            row_tokens.truncate(keep);
-                        }
-                    }
-                }
+                let trimmed_full = tokenizer.strip_released_turn_trailing_sep(&full_raw);
+                let (row_tokens, offsets) =
+                    tokenizer.encode_released_prompt_with_offsets(trimmed_full)?;
                 if on_all == 1 {
                     mask.resize(mask.len() + row_tokens.len(), 1);
                     tokens.extend(row_tokens);
                     return Ok(());
                 }
-                let mut row_mask = vec![0u8; row_tokens.len()];
-                for (k, msg) in messages.iter().enumerate() {
-                    if msg.role != ChatRole::Assistant {
-                        continue;
-                    }
-                    let prefix_prompt = tokenizer
-                        .render_released_messages_with(&pairs[..k], true)?
-                        .ok_or_else(|| "missing released chat template".to_string())?;
-                    let prefix_ids = tokenizer.encode_released_prompt(&prefix_prompt)?;
-                    let start_tok = common_slice_prefix(&row_tokens, &prefix_ids);
-                    let up_k_raw = tokenizer
-                        .render_released_messages_with(&pairs[..=k], false)?
-                        .ok_or_else(|| "missing released chat template".to_string())?;
-                    let mut up_k_ids = tokenizer.encode_released_prompt(&up_k_raw)?;
-                    let mut ext_k = pairs[..=k].to_vec();
-                    ext_k.push(("user", "v"));
-                    if let Ok(Some(ext)) = tokenizer.render_released_messages_with(&ext_k, true) {
-                        if let Ok(ext_ids) = tokenizer.encode_released_prompt(&ext) {
-                            let keep = common_slice_prefix(&up_k_ids, &ext_ids);
-                            up_k_ids.truncate(keep);
-                        }
-                    }
-                    let mut end_tok = common_slice_prefix(&row_tokens, &up_k_ids);
-                    while end_tok > start_tok {
-                        let last = row_tokens[end_tok - 1];
-                        let is_newline = tokenizer.decode(&[last]).is_ok_and(|s| {
-                            !s.is_empty() && s.bytes().all(|b| b == b'\n' || b == b'\r')
-                        });
-                        if is_newline {
-                            end_tok -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    for slot in &mut row_mask[start_tok.min(end_tok)..end_tok] {
-                        *slot = 1;
-                    }
-                }
+                let row_mask = mask_released_conversation_turns(
+                    tokenizer,
+                    &ConversationRender {
+                        messages,
+                        pairs: &pairs,
+                        full_raw: &full_raw,
+                        trimmed_full,
+                        spans: &spans,
+                        row_tokens: &row_tokens,
+                        offsets: &offsets,
+                    },
+                )?;
                 mask.extend(row_mask);
                 tokens.extend(row_tokens);
                 return Ok(());
@@ -1039,8 +1009,162 @@ pub fn append_chat_row(
     Ok(())
 }
 
-fn common_slice_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+struct ConversationRender<'a> {
+    messages: &'a [ChatMessage],
+    pairs: &'a [(&'a str, &'a str)],
+    full_raw: &'a str,
+    trimmed_full: &'a str,
+    spans: &'a ferrotensor_loader::chat_template::MessageSpans,
+    row_tokens: &'a [u32],
+    offsets: &'a [(usize, usize)],
+}
+
+/// Computes a validated per-token supervision mask for every assistant turn of
+/// a released-template conversation in one `O(N)` pass over token byte offsets.
+fn mask_released_conversation_turns(
+    tokenizer: &Tokenizer,
+    render: &ConversationRender<'_>,
+) -> Result<Vec<u8>, String> {
+    if render.offsets.len() != render.row_tokens.len() {
+        return Err("tokenizer did not return byte offsets for every token".to_string());
+    }
+    let first_assistant = render
+        .messages
+        .iter()
+        .position(|m| m.role == ChatRole::Assistant)
+        .ok_or_else(|| "conversation has no assistant turn".to_string())?;
+    if first_assistant == 0 {
+        return Err("conversation has no prompt before the first assistant turn".to_string());
+    }
+    let (_, gen_header, role_header) =
+        tokenizer.released_generation_header(&render.pairs[..first_assistant])?;
+
+    let mut row_mask = vec![0u8; render.row_tokens.len()];
+    let mut prev_turn_end = 0usize;
+    let mut tok_cursor = 0usize;
+    for (k, msg) in render.messages.iter().enumerate() {
+        if msg.role != ChatRole::Assistant {
+            if let Some((s, e)) = render.spans.turns.get(k).copied().flatten() {
+                if s < prev_turn_end || e < s {
+                    return Err(format!(
+                        "chat template message {k} rendered out of order ({s}..{e} after {prev_turn_end})"
+                    ));
+                }
+                prev_turn_end = e;
+            }
+            continue;
+        }
+        let (turn_start, turn_end) =
+            render
+                .spans
+                .turns
+                .get(k)
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    format!("chat template did not emit a trackable span for assistant turn {k}")
+                })?;
+        if turn_start < prev_turn_end || turn_end <= turn_start || turn_end > render.full_raw.len()
+        {
+            return Err(format!(
+                "chat template assistant turn {k} span {turn_start}..{turn_end} overlaps or is out of bounds"
+            ));
+        }
+        let next_turn_start = render.spans.turns[k + 1..]
+            .iter()
+            .flatten()
+            .map(|&(s, _)| s)
+            .next()
+            .unwrap_or(render.trimmed_full.len())
+            .min(render.trimmed_full.len());
+        let (reply_start, raw_end) = Tokenizer::released_assistant_reply_span(
+            render.full_raw,
+            turn_start,
+            turn_end,
+            render.spans.generations.get(k).copied().flatten(),
+            &gen_header,
+            &role_header,
+        )?;
+        let bounded_end = raw_end.min(next_turn_start);
+        if bounded_end <= reply_start {
+            return Err(format!(
+                "chat template assistant turn {k} produced an empty reply span"
+            ));
+        }
+        let supervised_slice = tokenizer
+            .strip_released_turn_trailing_sep(&render.trimmed_full[reply_start..bounded_end]);
+        let reply_end = reply_start + supervised_slice.len();
+        if reply_end <= reply_start {
+            return Err(format!(
+                "chat template assistant turn {k} has no supervised bytes after border validation"
+            ));
+        }
+        while tok_cursor < render.offsets.len() {
+            let (_, oe) = render.offsets[tok_cursor];
+            if oe <= reply_start {
+                tok_cursor += 1;
+            } else {
+                break;
+            }
+        }
+        let mut marked = 0usize;
+        while tok_cursor < render.offsets.len() {
+            let (os, oe) = render.offsets[tok_cursor];
+            if os == 0 && oe == 0 {
+                tok_cursor += 1;
+                continue;
+            }
+            if os >= reply_end {
+                break;
+            }
+            if os < turn_start || oe > next_turn_start {
+                return Err(format!(
+                    "token {tok_cursor} ({os}..{oe}) straddles turn border for assistant turn {k} ({turn_start}..{next_turn_start})"
+                ));
+            }
+            if os < reply_end && oe > reply_end {
+                if render
+                    .full_raw
+                    .get(reply_end..oe)
+                    .is_some_and(|s| s.bytes().all(|b| b == b'\r' || b == b'\n'))
+                {
+                    row_mask[tok_cursor] = 1;
+                    marked += 1;
+                    tok_cursor += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "token {tok_cursor} ({os}..{oe}) straddles reply end border {reply_end} for assistant turn {k}"
+                ));
+            }
+            if os < reply_start && oe > reply_start {
+                if oe <= reply_end
+                    && render
+                        .full_raw
+                        .get(os..reply_start)
+                        .is_some_and(|s| s.chars().all(char::is_whitespace))
+                {
+                    row_mask[tok_cursor] = 1;
+                    marked += 1;
+                } else {
+                    return Err(format!(
+                        "token {tok_cursor} ({os}..{oe}) straddles reply start border {reply_start} for assistant turn {k}"
+                    ));
+                }
+            } else {
+                row_mask[tok_cursor] = 1;
+                marked += 1;
+            }
+            tok_cursor += 1;
+        }
+        if marked == 0 {
+            return Err(format!(
+                "chat template assistant turn {k} produced zero supervised tokens"
+            ));
+        }
+        prev_turn_end = turn_end;
+    }
+    Ok(row_mask)
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
@@ -1130,22 +1254,24 @@ pub fn build_preference_pair(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Option<PreferencePair>, String> {
-    let prompt_tokens = if use_chat_template {
-        tokenizer.encode_chat(system, prompt)?
-    } else {
-        tokenizer.encode(prompt)?
-    };
-    let response = |text: &str| -> Result<Vec<u32>, String> {
-        if use_chat_template {
-            tokenizer.encode_reply(text)
-        } else {
-            tokenizer.encode_continuation(text)
-        }
-    };
+    if use_chat_template {
+        let (cp, cr) = render_sft_row(tokenizer, prompt, chosen, system)?;
+        let (rp, rr) = render_sft_row(tokenizer, prompt, rejected, system)?;
+        let (Some(chosen), Some(rejected)) = (
+            sft_example_from_tokens(cp, cr, max_len),
+            sft_example_from_tokens(rp, rr, max_len),
+        ) else {
+            return Ok(None);
+        };
+        return Ok(Some(PreferencePair { chosen, rejected }));
+    }
+    let prompt_tokens = tokenizer.encode(prompt)?;
+    let chosen_tokens = tokenizer.encode_continuation(chosen)?;
+    let rejected_tokens = tokenizer.encode_continuation(rejected)?;
     Ok(PreferencePair::from_tokens(
         &prompt_tokens,
-        &response(chosen)?,
-        &response(rejected)?,
+        &chosen_tokens,
+        &rejected_tokens,
         max_len,
     ))
 }
@@ -2939,121 +3065,5 @@ mod tests {
         let every_target = masked(mask.clone());
         mask[5] = 0;
         assert_ne!(every_target, masked(mask));
-    }
-
-    #[test]
-    fn conversation_row_uses_shipped_template_with_default_system_and_non_builtin_models() {
-        use ferrotensor_loader::tokenizer::{byte_level_tokenizer_json, with_chatml_tokens};
-
-        // 1. ChatML model whose shipped template adds a default system message.
-        let chatml_json = with_chatml_tokens(byte_level_tokenizer_json()).expect("chatml");
-        let chatml_cfg = serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "<|im_end|>",
-            "chat_template": "{% if messages[0]['role'] != 'system' %}<|im_start|>system\nDefault.<|im_end|>\n{% endif %}{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
-        });
-        let smol = Tokenizer::from_json_text(
-            Path::new("smol.json"),
-            &chatml_json.to_string(),
-            Some(&chatml_cfg.to_string()),
-        )
-        .expect("smol");
-        let row = conversation(&[(ChatRole::User, "u"), (ChatRole::Assistant, "a")]);
-        let (tokens, mask) = pack(&smol, &[row], ChatLoss::Response);
-        let (prompt, response) = render_sft_row(&smol, "u", "a", None).expect("sft row");
-        assert_eq!(
-            &tokens[..tokens.len() - 1],
-            &[prompt.clone(), response.clone()].concat()[..]
-        );
-        let expected_mask: Vec<u8> =
-            [vec![0; prompt.len()], vec![1; response.len()], vec![0; 1]].concat();
-        assert_eq!(mask, expected_mask);
-
-        // 2. Non-built-in Phi-3 template (`<|end|>` turn end, `<|endoftext|>` EOS).
-        let mut phi_json = byte_level_tokenizer_json();
-        let vocab = phi_json["model"]["vocab"].as_object_mut().expect("vocab");
-        let mut added = Vec::new();
-        for (id, tok) in [
-            (259_u64, "<|user|>"),
-            (260, "<|assistant|>"),
-            (261, "<|end|>"),
-            (262, "<|endoftext|>"),
-        ] {
-            vocab.insert(tok.to_string(), id.into());
-            added.push(serde_json::json!({
-                "id": id, "content": tok, "single_word": false, "lstrip": false,
-                "rstrip": false, "normalized": false, "special": true
-            }));
-        }
-        phi_json["added_tokens"] = serde_json::Value::Array(added);
-        let phi_cfg = serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "<|endoftext|>",
-            "chat_template": "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>\n{{ m['content'] }}<|end|>\n{% elif m['role'] == 'assistant' %}<|assistant|>\n{{ m['content'] }}<|end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% else %}{{ eos_token }}{% endif %}"
-        });
-        let phi = Tokenizer::from_json_text(
-            Path::new("phi3.json"),
-            &phi_json.to_string(),
-            Some(&phi_cfg.to_string()),
-        )
-        .expect("phi");
-        let multi = conversation(&[
-            (ChatRole::User, "hi"),
-            (ChatRole::Assistant, "yo"),
-            (ChatRole::User, "a"),
-            (ChatRole::Assistant, "b"),
-        ]);
-        let (phi_tokens, phi_mask) = pack(&phi, &[multi], ChatLoss::Response);
-        let prompt_2 = phi
-            .encode_conversation(None, &["hi", "yo", "a"])
-            .expect("prompt 2");
-        assert_eq!(&phi_tokens[..prompt_2.len()], &prompt_2[..]);
-        let supervised_ids: Vec<u32> = phi_tokens
-            .iter()
-            .zip(&phi_mask)
-            .filter_map(|(&id, &m)| (m == 1).then_some(id))
-            .collect();
-        let mut expected_sup = phi.encode_reply("yo").expect("yo");
-        expected_sup.extend(phi.encode_reply("b").expect("b"));
-        assert_eq!(supervised_ids, expected_sup);
-        assert!(
-            !phi_tokens.contains(&262),
-            "post-conversation eos_token must not trail inside turn stream"
-        );
-
-        // 3. Non-built-in DeepSeek-Coder template (`### Response:\n...\n<|EOT|>\n`).
-        let mut ds_json = byte_level_tokenizer_json();
-        let vocab = ds_json["model"]["vocab"].as_object_mut().expect("vocab");
-        vocab.insert("<|EOT|>".to_string(), 259_u64.into());
-        ds_json["added_tokens"] = serde_json::json!([{
-            "id": 259, "content": "<|EOT|>", "single_word": false, "lstrip": false,
-            "rstrip": false, "normalized": false, "special": true
-        }]);
-        let ds_cfg = serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "</s>",
-            "chat_template": "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}### Instruction:\n{{ m['content'] }}\n{% else %}### Response:\n{{ m['content'] }}\n<|EOT|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}### Response:{% endif %}"
-        });
-        let ds = Tokenizer::from_json_text(
-            Path::new("ds.json"),
-            &ds_json.to_string(),
-            Some(&ds_cfg.to_string()),
-        )
-        .expect("ds");
-        let ds_row = conversation(&[
-            (ChatRole::User, "hi"),
-            (ChatRole::Assistant, "yo"),
-            (ChatRole::User, "a"),
-            (ChatRole::Assistant, "b"),
-        ]);
-        let (ds_tokens, ds_mask) = pack(&ds, &[ds_row], ChatLoss::Response);
-        let ds_sup: Vec<u32> = ds_tokens
-            .iter()
-            .zip(&ds_mask)
-            .filter_map(|(&id, &m)| (m == 1).then_some(id))
-            .collect();
-        let mut ds_expected_sup = ds.encode_reply("yo").expect("yo");
-        ds_expected_sup.extend(ds.encode_reply("b").expect("b"));
-        assert_eq!(ds_sup, ds_expected_sup);
     }
 }

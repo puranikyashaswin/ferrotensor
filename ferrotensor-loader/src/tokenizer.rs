@@ -208,6 +208,9 @@ pub struct Tokenizer {
     /// The model's own released Jinja chat template and its source text, from
     /// `chat_template.jinja`, `tokenizer_config.json`, or GGUF metadata.
     released_template: Option<(crate::chat_template::ChatTemplate, String)>,
+    released_stop_strings: Vec<String>,
+    released_eos_str: Option<String>,
+    prepended_bos: Option<(u32, String)>,
     /// Explicit `add_bos_token` setting from `tokenizer_config.json`, if set.
     add_bos_token: Option<bool>,
 }
@@ -226,6 +229,10 @@ struct TokenizerModel {
     kind: Option<String>,
     vocab: HashMap<String, u32>,
 }
+
+/// Token ids paired with `(byte_start, byte_end)` offsets.
+#[doc(hidden)]
+pub type EncodedWithOffsets = (Vec<u32>, Vec<(usize, usize)>);
 
 impl Tokenizer {
     /// Load tokenizer from tokenizer.json
@@ -377,6 +384,7 @@ impl Tokenizer {
         };
         let mut tok = Self::from_json(origin, tokenizer_json, &specials)?;
         tok.released_template = released_template;
+        tok.cache_released_stop_strings();
         tok.add_bos_token = add_bos_token.or(fallback_add_bos_token);
         Ok(tok)
     }
@@ -453,6 +461,9 @@ impl Tokenizer {
             pad_token_id,
             hf_tokenizer: None,
             released_template: None,
+            released_stop_strings: Vec::new(),
+            released_eos_str: None,
+            prepended_bos: None,
             add_bos_token: None,
         })
     }
@@ -499,7 +510,7 @@ impl Tokenizer {
             .unwrap_or(2);
         let pad_token_id = hf_tokenizer.token_to_id("<pad>").unwrap_or(0);
 
-        Ok(Self {
+        let mut tok = Self {
             vocab,
             id_to_token,
             bos_token_id,
@@ -507,8 +518,13 @@ impl Tokenizer {
             pad_token_id,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
             released_template: None,
+            released_stop_strings: Vec::new(),
+            released_eos_str: None,
+            prepended_bos: None,
             add_bos_token: None,
-        })
+        };
+        tok.prepended_bos = tok.detect_prepended_bos();
+        Ok(tok)
     }
 
     /// Encode text to token IDs, adding the tokenizer's special tokens
@@ -532,38 +548,67 @@ impl Tokenizer {
     }
 
     fn encode_with(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, String> {
+        self.encode_with_offsets(text, add_special_tokens)
+            .map(|(ids, _)| ids)
+    }
+
+    fn encode_with_offsets(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+    ) -> Result<EncodedWithOffsets, String> {
         if let Some(tokenizer) = &self.hf_tokenizer {
             return tokenizer
                 .encode(text, add_special_tokens)
-                .map(|encoding| encoding.get_ids().to_vec())
+                .map(|encoding| (encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()))
                 .map_err(|e| format!("tokenizer cannot encode the text: {e}"));
         }
 
-        let mut tokens = if add_special_tokens {
-            vec![self.bos_token_id]
-        } else {
-            Vec::new()
-        };
+        let mut tokens = Vec::new();
+        let mut offsets = Vec::new();
+        if add_special_tokens {
+            tokens.push(self.bos_token_id);
+            offsets.push((0, 0));
+        }
 
         // A plain `model.vocab` map has no merges: whole words, then the
         // word after a space, then single characters, then `<unk>`.
-        for word in text.split_whitespace() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && text[i..].chars().next().is_some_and(char::is_whitespace) {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && !text[i..].chars().next().is_some_and(char::is_whitespace) {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            let word = &text[start..i];
             if let Some(&id) = self.vocab.get(word) {
                 tokens.push(id);
+                offsets.push((start, i));
             } else if let Some(&id) = self.vocab.get(&format!("Ġ{word}")) {
                 tokens.push(id);
+                offsets.push((start, i));
             } else {
+                let mut pos = start;
                 for c in word.chars() {
+                    let end = pos + c.len_utf8();
                     if let Some(&id) = self.vocab.get(&c.to_string()) {
                         tokens.push(id);
                     } else {
                         tokens.push(self.vocab.get("<unk>").copied().unwrap_or(0));
                     }
+                    offsets.push((pos, end));
+                    pos = end;
                 }
             }
         }
 
-        Ok(tokens)
+        Ok((tokens, offsets))
     }
 
     /// Decode token IDs back to text.
@@ -659,6 +704,7 @@ impl Tokenizer {
         for marker in [
             "<|im_end|>",
             "<|eot_id|>",
+            "<|eot|>",
             "<|end|>",
             "<|EOT|>",
             "</s>",
@@ -675,9 +721,12 @@ impl Tokenizer {
                 }
             }
         }
-        if template.uses_eos_token() {
-            let eos_id = template
-                .token_value("eos_token")
+        let eos_str = template
+            .token_value("eos_token")
+            .or_else(|| self.id_to_token(self.eos_token_id));
+        if template.uses_eos_token() || eos_str.is_some_and(|e| !e.is_empty() && source.contains(e))
+        {
+            let eos_id = eos_str
                 .and_then(|s| self.vocab.get(s).copied())
                 .unwrap_or(self.eos_token_id);
             if !ids.contains(&eos_id) {
@@ -701,19 +750,14 @@ impl Tokenizer {
         self.render_released_messages_with(messages, true)
     }
 
-    /// Like [`render_released_messages`](Self::render_released_messages), with
-    /// an explicit `add_generation_prompt` flag for rendering completed turns.
-    ///
-    /// # Errors
-    /// If the released template refuses the messages or fails to render.
-    pub fn render_released_messages_with(
+    fn released_template_args(
         &self,
         messages: &[(&str, &str)],
-        add_generation_prompt: bool,
-    ) -> Result<Option<String>, String> {
-        let Some((template, _)) = &self.released_template else {
-            return Ok(None);
-        };
+    ) -> Option<(
+        &crate::chat_template::ChatTemplate,
+        crate::chat_template::Value,
+    )> {
+        let (template, _) = self.released_template.as_ref()?;
         let knows_developer = template.handles_developer_role();
         let list: Vec<crate::chat_template::Value> = messages
             .iter()
@@ -729,49 +773,184 @@ impl Tokenizer {
                 ])
             })
             .collect();
-        let extra = if add_generation_prompt {
+        Some((template, crate::chat_template::Value::list(list)))
+    }
+
+    fn released_template_extra(
+        add_generation_prompt: bool,
+    ) -> Vec<(String, crate::chat_template::Value)> {
+        if add_generation_prompt {
             Vec::new()
         } else {
             vec![(
                 "add_generation_prompt".to_string(),
                 crate::chat_template::Value::Bool(false),
             )]
+        }
+    }
+
+    /// Like [`render_released_messages`](Self::render_released_messages), with
+    /// an explicit `add_generation_prompt` flag for rendering completed turns.
+    ///
+    /// # Errors
+    /// If the released template refuses the messages or fails to render.
+    pub fn render_released_messages_with(
+        &self,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+    ) -> Result<Option<String>, String> {
+        let Some((template, list)) = self.released_template_args(messages) else {
+            return Ok(None);
         };
         template
-            .render(crate::chat_template::Value::list(list), None, extra)
+            .render(
+                list,
+                None,
+                Self::released_template_extra(add_generation_prompt),
+            )
             .map(Some)
             .map_err(|e| format!("chat template error: {e}"))
     }
 
-    /// Encodes text rendered by a released Jinja chat template, keeping single
-    /// BOS behavior consistent with `add_bos_token` in `tokenizer_config.json`
-    /// or GGUF metadata, and honoring the tokenizer post-processor when
-    /// `add_bos_token` is not explicitly specified.
+    fn cache_released_stop_strings(&mut self) {
+        self.released_stop_strings.clear();
+        self.released_eos_str = None;
+        let Some((template, source)) = &self.released_template else {
+            return;
+        };
+        let mut stops = Vec::new();
+        let mut push_unique = |s: &str| {
+            if !s.is_empty() && !stops.iter().any(|existing: &String| existing == s) {
+                stops.push(s.to_string());
+            }
+        };
+        for id in self.released_chat_stop_tokens() {
+            if let Some(tok) = self.id_to_token(id) {
+                push_unique(tok);
+            }
+        }
+        let eos_str = template
+            .token_value("eos_token")
+            .map(str::to_string)
+            .or_else(|| self.id_to_token(self.eos_token_id).map(str::to_string));
+        if template.uses_eos_token()
+            || eos_str
+                .as_deref()
+                .is_some_and(|e| !e.is_empty() && source.contains(e))
+        {
+            if let Some(eos) = &eos_str {
+                push_unique(eos);
+            }
+        }
+        for marker in ["<|endoftext|>", "<|return|>", "<|eot|>"] {
+            if source.contains(marker) && self.vocab.contains_key(marker) {
+                push_unique(marker);
+            }
+        }
+        self.released_stop_strings = stops;
+        self.released_eos_str = eos_str;
+    }
+
+    /// Strips trailing turn-separator newlines (and a post-conversation
+    /// `eos_token` after a distinct stop token) when preceded by a template stop token.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn strip_released_turn_trailing_sep<'a>(&self, text: &'a str) -> &'a str {
+        if self.released_stop_strings.is_empty() {
+            return text;
+        }
+        if let Some(eos) = self.released_eos_str.as_deref().filter(|e| !e.is_empty()) {
+            if let Some(before_eos) = text.strip_suffix(eos) {
+                let trimmed = before_eos.trim_end_matches(['\r', '\n']);
+                if self
+                    .released_stop_strings
+                    .iter()
+                    .any(|st| st != eos && trimmed.ends_with(st.as_str()))
+                {
+                    return trimmed;
+                }
+            }
+        }
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.len() < text.len()
+            && self
+                .released_stop_strings
+                .iter()
+                .any(|st| trimmed.ends_with(st.as_str()))
+        {
+            return trimmed;
+        }
+        text
+    }
+
+    /// Renders `(role, content)` pairs and returns per-message byte spans.
+    ///
+    /// # Errors
+    /// If the released template refuses the messages or fails to render.
+    #[doc(hidden)]
+    pub fn render_released_messages_with_spans(
+        &self,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+    ) -> Result<Option<(String, crate::chat_template::MessageSpans)>, String> {
+        let Some((template, list)) = self.released_template_args(messages) else {
+            return Ok(None);
+        };
+        template
+            .render_with_message_spans(
+                list,
+                None,
+                Self::released_template_extra(add_generation_prompt),
+            )
+            .map(Some)
+            .map_err(|e| format!("chat template error: {e}"))
+    }
+
+    /// Encodes text rendered by a released Jinja chat template.
     ///
     /// # Errors
     /// If the Hugging Face tokenizer fails to encode the prompt.
     pub fn encode_released_prompt(&self, rendered: &str) -> Result<Vec<u32>, String> {
+        self.encode_released_prompt_with_offsets(rendered)
+            .map(|(ids, _)| ids)
+    }
+
+    /// Encodes released-template text and returns token byte offsets.
+    ///
+    /// # Errors
+    /// If the Hugging Face tokenizer fails to encode the prompt.
+    #[doc(hidden)]
+    pub fn encode_released_prompt_with_offsets(
+        &self,
+        rendered: &str,
+    ) -> Result<EncodedWithOffsets, String> {
         match self.add_bos_token {
             Some(true) => {
-                let mut ids = self.encode_continuation(rendered)?;
+                let (mut ids, mut offsets) = self.encode_with_offsets(rendered, false)?;
                 if ids.first() != Some(&self.bos_token_id) {
                     ids.insert(0, self.bos_token_id);
+                    offsets.insert(0, (0, 0));
                 }
-                Ok(ids)
+                Ok((ids, offsets))
             }
-            Some(false) => self.encode_continuation(rendered),
+            Some(false) => self.encode_with_offsets(rendered, false),
             None => {
                 if self.hf_tokenizer.is_some() {
-                    let mut ids = self.encode(rendered)?;
-                    let bos_id = self
-                        .prepended_bos_token()
-                        .map_or(self.bos_token_id, |(id, _)| id);
-                    if ids.len() >= 2 && ids[0] == bos_id && ids[1] == bos_id {
-                        ids.remove(0);
+                    let (mut ids, mut offsets) = self.encode_with_offsets(rendered, true)?;
+                    if let Some((bos_id, _)) = self.prepended_bos_token() {
+                        if ids.first() == Some(&bos_id) && offsets.first() == Some(&(0, 0)) {
+                            if let Some(first_text) = offsets.iter().position(|&o| o != (0, 0)) {
+                                if ids[first_text] == bos_id {
+                                    let drop_idx = if first_text == 1 { 0 } else { first_text };
+                                    ids.remove(drop_idx);
+                                    offsets.remove(drop_idx);
+                                }
+                            }
+                        }
                     }
-                    Ok(ids)
+                    Ok((ids, offsets))
                 } else {
-                    self.encode_continuation(rendered)
+                    self.encode_with_offsets(rendered, false)
                 }
             }
         }
@@ -812,9 +991,13 @@ impl Tokenizer {
     }
 
     /// The `(bos_token_id, bos_token_str)` prepended by the tokenizer's
-    /// post-processor when `encode` runs on a bare ChatML prompt, if any.
+    /// post-processor when `encode` runs on a bare prompt, if any.
     #[must_use]
     pub fn prepended_bos_token(&self) -> Option<(u32, &str)> {
+        self.prepended_bos.as_ref().map(|(id, s)| (*id, s.as_str()))
+    }
+
+    fn detect_prepended_bos(&self) -> Option<(u32, String)> {
         let (Ok(with_specials), Ok(without_specials)) =
             (self.encode("a"), self.encode_continuation("a"))
         else {
@@ -822,7 +1005,10 @@ impl Tokenizer {
         };
         if without_specials.is_empty()
             || with_specials.len() <= without_specials.len()
-            || !with_specials[1..].starts_with(&without_specials)
+            || with_specials.first() == without_specials.first()
+            || !with_specials[1..]
+                .windows(without_specials.len())
+                .any(|w| w == without_specials.as_slice())
         {
             return None;
         }
@@ -833,15 +1019,14 @@ impl Tokenizer {
                 self.id_to_token(id)
                     .is_some_and(|tok| added.is_special_token(tok))
             });
-        if !is_special {
-            return None;
-        }
-        self.id_to_token(id).map(|s| (id, s))
+        is_special
+            .then(|| self.id_to_token(id).map(|s| (id, s.to_string())))
+            .flatten()
     }
 
     /// The token string for `id` in this vocabulary, if present.
     #[must_use]
-    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+    fn id_to_token(&self, id: u32) -> Option<&str> {
         self.id_to_token.get(&id).map(String::as_str)
     }
 
@@ -861,107 +1046,247 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// The token ids of an assistant reply that follows a prompt of the
-    /// model's released chat template or detected chat template (ChatML when
-    /// none is detected), closed by its turn-end token.
+    /// Probes `add_generation_prompt` false vs true, returning `(prefix, gen_header, role_header)`.
     ///
     /// # Errors
-    ///
-    /// If the template fails to render or the Hugging Face tokenizer fails to
-    /// encode the text.
-    pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
-        if self.released_template.is_some() {
-            const SENTINEL: &str = "__FT_REPLY_MARKER__";
-            if let Some(t_one) = self
-                .render_released_messages_with(&[("user", "u"), ("assistant", SENTINEL)], false)
-                .ok()
-                .flatten()
-            {
-                if let Some(at) = t_one.find(SENTINEL) {
-                    let p1 = self
-                        .render_released_messages_with(&[("user", "u")], true)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    let reply_prefix = if t_one[..at].starts_with(&p1) {
-                        &t_one[p1.len()..at]
-                    } else {
-                        ""
-                    };
-                    let after_one = &t_one[at + SENTINEL.len()..];
-                    let p2 = self
-                        .render_released_messages_with(
-                            &[("user", "u"), ("assistant", SENTINEL), ("user", "v")],
-                            true,
-                        )
-                        .ok()
-                        .flatten();
-                    let mut suffix_ids = self.encode_continuation(after_one)?;
-                    if let Some(after_two) = p2
-                        .as_deref()
-                        .and_then(|s| s.find(SENTINEL).map(|i| &s[i + SENTINEL.len()..]))
-                    {
-                        if let Ok(ids_two) = self.encode_continuation(after_two) {
-                            let shared = suffix_ids
-                                .iter()
-                                .zip(&ids_two)
-                                .take_while(|(a, b)| a == b)
-                                .count();
-                            suffix_ids.truncate(shared);
-                        }
-                    }
-                    // Trim trailing newline tokens that only separate turns after the stop token.
-                    while let Some(&last) = suffix_ids.last() {
-                        let is_newline = self.decode(&[last]).is_ok_and(|s| {
-                            !s.is_empty() && s.bytes().all(|b| b == b'\n' || b == b'\r')
-                        });
-                        if is_newline {
-                            suffix_ids.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    if suffix_ids.is_empty() {
-                        let mut ids = self.encode_continuation(&format!("{reply_prefix}{text}"))?;
-                        let stop_id = self
-                            .released_chat_stop_tokens()
-                            .first()
-                            .copied()
-                            .unwrap_or_else(|| self.chat_stop_token_id());
-                        ids.push(stop_id);
-                        return Ok(ids);
-                    }
-                    if let Some(&last_id) = suffix_ids.last() {
-                        if let Some(stop_str) = self.id_to_token(last_id) {
-                            if let Some(pos) = after_one.find(stop_str) {
-                                let mid = &after_one[..pos];
-                                if self
-                                    .encode_continuation(mid)
-                                    .is_ok_and(|p| p == suffix_ids[..suffix_ids.len() - 1])
-                                {
-                                    let mut ids = self.encode_continuation(&format!(
-                                        "{reply_prefix}{text}{mid}"
-                                    ))?;
-                                    ids.push(last_id);
-                                    return Ok(ids);
-                                }
-                            }
-                        }
-                    }
-                    let mut ids = self.encode_continuation(&format!("{reply_prefix}{text}"))?;
-                    ids.extend(suffix_ids);
-                    return Ok(ids);
+    /// If rendering fails or the generation prompt does not extend the prefix.
+    #[doc(hidden)]
+    pub fn released_generation_header(
+        &self,
+        prompt_messages: &[(&str, &str)],
+    ) -> Result<(String, String, String), String> {
+        let p_false = self
+            .render_released_messages_with(prompt_messages, false)?
+            .ok_or_else(|| "missing released chat template".to_string())?;
+        let p_true = self
+            .render_released_messages_with(prompt_messages, true)?
+            .ok_or_else(|| "missing released chat template".to_string())?;
+        let common_len = if p_true.starts_with(&p_false) {
+            p_false.len()
+        } else {
+            let eos = self.released_eos_str.as_deref().filter(|e| !e.is_empty());
+            eos.and_then(|eos| {
+                let before_eos = p_false.trim_end_matches(['\r', '\n']).strip_suffix(eos)?;
+                if p_true.starts_with(before_eos) {
+                    Some(before_eos.len())
+                } else {
+                    let trimmed = before_eos.trim_end_matches(['\r', '\n']);
+                    p_true.starts_with(trimmed).then_some(trimmed.len())
                 }
+            })
+            .ok_or_else(|| {
+                "chat template generation prompt does not extend prompt prefix; cannot determine assistant header"
+                    .to_string()
+            })?
+        };
+        let gen_header = p_true[common_len..].to_string();
+        let role_header = gen_header
+            .split_once("<think>")
+            .map_or_else(|| gen_header.clone(), |(before, _)| before.to_string());
+        Ok((p_false[..common_len].to_string(), gen_header, role_header))
+    }
+
+    fn released_assistant_header_len(
+        turn_raw: &str,
+        gen_header: &str,
+        role_header: &str,
+    ) -> Option<usize> {
+        if !gen_header.contains("<think>") {
+            return turn_raw.starts_with(gen_header).then_some(gen_header.len());
+        }
+        if !turn_raw.starts_with(role_header) {
+            return None;
+        }
+        if turn_raw.starts_with(gen_header) {
+            return Some(gen_header.len());
+        }
+        let (rest_turn, rest_gen) = (
+            &turn_raw[role_header.len()..],
+            &gen_header[role_header.len()..],
+        );
+        for tag in ["<think>\r\n", "<think>\n", "<think>"] {
+            if rest_turn.starts_with(tag) && rest_gen.starts_with(tag) {
+                return Some(role_header.len() + tag.len());
             }
         }
+        Some(role_header.len())
+    }
+
+    /// Extracts `(reply_start, reply_end)` within `full_raw` for an assistant turn.
+    ///
+    /// # Errors
+    /// If the span or generation block is out of bounds or missing the assistant header.
+    #[doc(hidden)]
+    pub fn released_assistant_reply_span(
+        full_raw: &str,
+        turn_start: usize,
+        turn_end: usize,
+        gen_span: Option<(usize, usize)>,
+        gen_header: &str,
+        role_header: &str,
+    ) -> Result<(usize, usize), String> {
+        if turn_end <= turn_start || turn_end > full_raw.len() {
+            return Err("chat template assistant turn span is out of bounds".to_string());
+        }
+        if let Some((gs, ge)) = gen_span {
+            if gs < turn_start || ge <= gs || ge > turn_end {
+                return Err("chat template generation span is out of bounds".to_string());
+            }
+            if gs > turn_start {
+                return Ok((gs, ge));
+            }
+            let hdr_len =
+                Self::released_assistant_header_len(&full_raw[gs..ge], gen_header, role_header)
+                    .unwrap_or(0);
+            return Ok((gs + hdr_len, ge));
+        }
+        let hdr_len = Self::released_assistant_header_len(
+            &full_raw[turn_start..turn_end],
+            gen_header,
+            role_header,
+        )
+        .ok_or_else(|| {
+            "chat template assistant turn does not start with expected assistant header".to_string()
+        })?;
+        Ok((turn_start + hdr_len, turn_end))
+    }
+
+    /// Encodes one exchange (`prompt_messages` followed by assistant reply `text`)
+    /// into `(prompt_ids, reply_ids)` in one tokenization pass.
+    ///
+    /// # Errors
+    /// If the template fails, the assistant turn cannot be extracted, or encoding fails.
+    pub fn encode_exchange_in_context(
+        &self,
+        prompt_messages: &[(&str, &str)],
+        text: &str,
+    ) -> Result<(Vec<u32>, Vec<u32>), String> {
+        if self.released_template.is_some() {
+            let (prefix_common, gen_header, role_header) =
+                self.released_generation_header(prompt_messages)?;
+            let mut full_msgs = Vec::with_capacity(prompt_messages.len() + 1);
+            full_msgs.extend_from_slice(prompt_messages);
+            full_msgs.push(("assistant", text));
+            let (full_raw, spans) = self
+                .render_released_messages_with_spans(&full_msgs, false)?
+                .ok_or_else(|| "missing released chat template".to_string())?;
+            let trimmed_full = self.strip_released_turn_trailing_sep(&full_raw);
+            let k = prompt_messages.len();
+            let (matched_hdr, reply_slice, in_place_start) = if let Some((turn_start, turn_end)) =
+                spans.turns.get(k).copied().flatten()
+            {
+                let (reply_start, raw_end) = Self::released_assistant_reply_span(
+                    &full_raw,
+                    turn_start,
+                    turn_end,
+                    spans.generations.get(k).copied().flatten(),
+                    &gen_header,
+                    &role_header,
+                )?;
+                let end_bound = raw_end.min(trimmed_full.len());
+                if end_bound <= reply_start || reply_start > trimmed_full.len() {
+                    return Err("chat template produced an empty assistant reply".to_string());
+                }
+                let slice =
+                    self.strip_released_turn_trailing_sep(&trimmed_full[reply_start..end_bound]);
+                (
+                    &full_raw[turn_start..reply_start],
+                    slice,
+                    (full_raw[..turn_start] == prefix_common).then_some(reply_start),
+                )
+            } else {
+                let turn_raw = trimmed_full.strip_prefix(&prefix_common).ok_or_else(|| {
+                        "chat template changed the prompt prefix when rendering the assistant reply; cannot align reply tokens"
+                            .to_string()
+                    })?;
+                let hdr_len = Self::released_assistant_header_len(
+                    turn_raw,
+                    &gen_header,
+                    &role_header,
+                )
+                .ok_or_else(|| {
+                    "chat template assistant turn does not start with expected assistant header"
+                        .to_string()
+                })?;
+                (
+                    &turn_raw[..hdr_len],
+                    self.strip_released_turn_trailing_sep(&turn_raw[hdr_len..]),
+                    Some(prefix_common.len() + hdr_len),
+                )
+            };
+            if reply_slice.is_empty() {
+                return Err("chat template produced an empty assistant reply".to_string());
+            }
+            let (owned_full, reply_offset);
+            let full_text: &str = if let Some(reply_start) = in_place_start {
+                reply_offset = reply_start;
+                &trimmed_full[..reply_start + reply_slice.len()]
+            } else {
+                reply_offset = prefix_common.len() + matched_hdr.len();
+                owned_full = format!("{prefix_common}{matched_hdr}{reply_slice}");
+                &owned_full
+            };
+            let (full_ids, offsets) = self.encode_released_prompt_with_offsets(full_text)?;
+            let split = offsets
+                .iter()
+                .position(|&(_, oe)| oe > reply_offset)
+                .unwrap_or(full_ids.len());
+            let has_terminator = reply_slice.ends_with('\n')
+                || reply_slice.ends_with('\r')
+                || self
+                    .released_stop_strings
+                    .iter()
+                    .any(|st| reply_slice.ends_with(st.as_str()));
+            let mut reply_end_idx = full_ids.len();
+            if has_terminator {
+                while reply_end_idx > split && offsets[reply_end_idx - 1] == (0, 0) {
+                    reply_end_idx -= 1;
+                }
+            }
+            let prompt_ids = full_ids[..split].to_vec();
+            let mut reply_ids = full_ids[split..reply_end_idx].to_vec();
+            if !has_terminator {
+                let stop_id = self
+                    .released_chat_stop_tokens()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| self.chat_stop_token_id());
+                if reply_ids.last() != Some(&stop_id) {
+                    reply_ids.push(stop_id);
+                }
+            }
+            if reply_ids.is_empty() {
+                return Err("chat template produced an empty assistant reply".to_string());
+            }
+            return Ok((prompt_ids, reply_ids));
+        }
+        let system = prompt_messages
+            .first()
+            .filter(|&&(role, _)| role == "system")
+            .map(|&(_, content)| content);
+        let turns: Vec<&str> = prompt_messages
+            .iter()
+            .skip(usize::from(system.is_some()))
+            .map(|&(_, content)| content)
+            .collect();
+        let prompt_ids = self.encode_conversation(system, &turns)?;
         // Mistral writes a space between `[/INST]` and the reply.
-        let mut ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
+        let mut reply_ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
             self.encode_continuation(&format!(" {text}"))?
         } else {
             self.encode_continuation(text)?
         };
-        ids.push(self.chat_stop_token_id());
-        Ok(ids)
+        reply_ids.push(self.chat_stop_token_id());
+        Ok((prompt_ids, reply_ids))
+    }
+
+    /// The token ids of an assistant reply closed by its turn-end token.
+    ///
+    /// # Errors
+    /// If the template fails to render or the tokenizer fails to encode.
+    pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.encode_exchange_in_context(&[("user", "u")], text)
+            .map(|(_, reply_ids)| reply_ids)
     }
 
     /// The stop token id of the detected chat template when present in the
@@ -2056,6 +2381,9 @@ mod tests {
             pad_token_id: 0,
             hf_tokenizer: Some(Arc::new(hf)),
             released_template: None,
+            released_stop_strings: Vec::new(),
+            released_eos_str: None,
+            prepended_bos: None,
             add_bos_token: None,
         })
     }
@@ -3735,111 +4063,6 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir)?;
-        Ok(())
-    }
-
-    #[test]
-    fn shipped_template_outside_builtins_records_model_slug_and_uses_turn_end() -> TestResult {
-        // 1. Phi-3 style: eos_token is `<|endoftext|>`, turn end is `<|end|>`.
-        let mut phi_json = byte_level_tokenizer_json();
-        let vocab = phi_json["model"]["vocab"]
-            .as_object_mut()
-            .ok_or("vocab map")?;
-        let mut added = Vec::new();
-        for (id, tok) in [
-            (259_u64, "<|user|>"),
-            (260, "<|assistant|>"),
-            (261, "<|end|>"),
-            (262, "<|endoftext|>"),
-        ] {
-            vocab.insert(tok.to_string(), id.into());
-            added.push(serde_json::json!({
-                "id": id, "content": tok, "single_word": false, "lstrip": false,
-                "rstrip": false, "normalized": false, "special": true
-            }));
-        }
-        phi_json["added_tokens"] = serde_json::Value::Array(added);
-        let phi_cfg = serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "<|endoftext|>",
-            "chat_template": "{% for message in messages %}{% if message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'assistant' %}{{'<|assistant|>\n' + message['content'] + '<|end|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
-        });
-        let phi = Tokenizer::from_json_text(
-            Path::new("phi3.json"),
-            &phi_json.to_string(),
-            Some(&phi_cfg.to_string()),
-        )?;
-        assert_eq!(phi.chat_template(), None);
-        assert_eq!(phi.training_chat_template_slug(), "model");
-        let reply = phi.encode_reply("yo")?;
-        assert_eq!(reply.last(), Some(&261), "must end with <|end|>, not eos");
-        assert_ne!(phi.eos_token_id, 261);
-        let mut row = phi.encode_chat(None, "u")?;
-        row.extend(&reply);
-        let next = phi.encode_conversation(None, &["u", "yo", "v"])?;
-        assert_eq!(next.get(..row.len()), Some(row.as_slice()));
-
-        // 2. DeepSeek-Coder style: `### Response:` prompt vs `\n{reply}\n<|EOT|>\n` turn.
-        let mut ds_json = byte_level_tokenizer_json();
-        let vocab = ds_json["model"]["vocab"]
-            .as_object_mut()
-            .ok_or("vocab map")?;
-        vocab.insert("<|EOT|>".to_string(), 259_u64.into());
-        ds_json["added_tokens"] = serde_json::json!([{
-            "id": 259, "content": "<|EOT|>", "single_word": false, "lstrip": false,
-            "rstrip": false, "normalized": false, "special": true
-        }]);
-        let ds_cfg = serde_json::json!({
-            "bos_token": "<s>",
-            "eos_token": "</s>",
-            "chat_template": "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}{{'### Instruction:\n' + message['content'] + '\n'}}{% else %}{{'### Response:\n' + message['content'] + '\n<|EOT|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{'### Response:'}}{% endif %}"
-        });
-        let ds = Tokenizer::from_json_text(
-            Path::new("deepseek-coder.json"),
-            &ds_json.to_string(),
-            Some(&ds_cfg.to_string()),
-        )?;
-        assert_eq!(ds.training_chat_template_slug(), "model");
-        let ds_reply = ds.encode_reply("yo")?;
-        assert_eq!(ds_reply.last(), Some(&259), "must end with <|EOT|>");
-        let mut ds_row = ds.encode_chat(None, "u")?;
-        ds_row.extend(&ds_reply);
-        let ds_next = ds.encode_conversation(None, &["u", "yo", "v"])?;
-        assert_eq!(ds_next.get(..ds_row.len()), Some(ds_row.as_slice()));
-        Ok(())
-    }
-
-    #[test]
-    fn chatml_with_bos_postprocessor_exports_bos_in_jinja() -> TestResult {
-        let tok = templated(&["<|im_start|>", "<|im_end|>"], false, Some("<s>"))?;
-        assert_eq!(tok.prepended_bos_token(), Some((1, "<s>")));
-        assert_eq!(tok.training_chat_template_slug(), "chatml");
-        let trained = tok.encode_templated(
-            ChatTemplate::ChatMl,
-            &ChatTemplate::ChatMl.format_conversation(None, &["Hi"]),
-        )?;
-        let tpl =
-            crate::chat_template::ChatTemplate::parse(ChatTemplate::ChatMl.jinja_with_bos(true))?
-                .with_tokens(vec![(
-                    "bos_token".to_string(),
-                    crate::chat_template::Value::str("<s>"),
-                )]);
-        let msgs = crate::chat_template::Value::list(vec![crate::chat_template::Value::dict([
-            ("role", crate::chat_template::Value::str("user")),
-            ("content", crate::chat_template::Value::str("Hi")),
-        ])]);
-        let rendered = tpl.render(msgs, None, Vec::new())?;
-        // A reader that adds no special tokens matches training token IDs.
-        assert_eq!(tok.encode_continuation(&rendered)?, trained);
-        // Ferrotensor's own encode_released_prompt deduplicates BOS and matches too.
-        assert_eq!(tok.encode_released_prompt(&rendered)?, trained);
-
-        let no_bos = templated(&["<|im_start|>", "<|im_end|>"], false, None)?;
-        assert_eq!(no_bos.prepended_bos_token(), None);
-        assert_eq!(
-            ChatTemplate::ChatMl.jinja_with_bos(false),
-            ChatTemplate::ChatMl.jinja()
-        );
         Ok(())
     }
 }

@@ -70,6 +70,21 @@ pub struct ChatTemplate {
     tokens: Vec<(String, Value)>,
 }
 
+/// Byte spans printed to the top-level output for each input message dict.
+///
+/// `turns[i]` is the `(start, end)` byte range printed while iterating message
+/// `i` in a `{% for %}` loop, or `None` if that message was not iterated
+/// directly or was rendered more than once. `generations[i]` is the `(start,
+/// end)` byte range printed inside an explicit `{% generation %}` block during
+/// that iteration, when unambiguous.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageSpans {
+    /// Full rendered turn byte span for each input message.
+    pub turns: Vec<Option<(usize, usize)>>,
+    /// Explicit `{% generation %}...{% endgeneration %}` byte span for each input message.
+    pub generations: Vec<Option<(usize, usize)>>,
+}
+
 impl ChatTemplate {
     /// Reads the text of a template.
     ///
@@ -180,6 +195,28 @@ impl ChatTemplate {
         self.render_at(now, messages, tools, extra)
     }
 
+    fn prepare_render(
+        &self,
+        messages: Value,
+        tools: Option<Value>,
+        extra: Vec<(String, Value)>,
+    ) -> (&[Stmt], Vec<(String, Value)>) {
+        let body = match (&self.with_tools, &tools) {
+            (Some(body), Some(_)) => body.as_slice(),
+            _ => self.body.as_slice(),
+        };
+        // A later variable of a name is not seen, so the caller's come first.
+        let mut variables = extra;
+        variables.extend([
+            ("messages".to_string(), messages),
+            ("tools".to_string(), tools.unwrap_or(Value::None)),
+            ("documents".to_string(), Value::None),
+            ("add_generation_prompt".to_string(), Value::Bool(true)),
+        ]);
+        variables.extend(self.tokens.iter().cloned());
+        (body, variables)
+    }
+
     /// [`render`](Self::render) at a given time, in seconds since 1970.
     ///
     /// # Errors
@@ -191,20 +228,39 @@ impl ChatTemplate {
         tools: Option<Value>,
         extra: Vec<(String, Value)>,
     ) -> Result<String, TemplateError> {
-        let body = match (&self.with_tools, &tools) {
-            (Some(body), Some(_)) => body,
-            _ => &self.body,
-        };
-        // A later variable of a name is not seen, so the caller's come first.
-        let mut variables = extra;
-        variables.extend([
-            ("messages".to_string(), messages),
-            ("tools".to_string(), tools.unwrap_or(Value::None)),
-            ("documents".to_string(), Value::None),
-            ("add_generation_prompt".to_string(), Value::Bool(true)),
-        ]);
-        variables.extend(self.tokens.iter().cloned());
+        let (body, variables) = self.prepare_render(messages, tools, extra);
         run(body, &variables, now)
+    }
+
+    /// Like [`render`](Self::render), also returning the byte span `(start, end)`
+    /// printed to the top-level output by each input message dict when iterated in a
+    /// `{% for %}` loop, plus any explicit `{% generation %}` span.
+    ///
+    /// # Errors
+    /// As [`render`](Self::render).
+    pub fn render_with_message_spans(
+        &self,
+        messages: Value,
+        tools: Option<Value>,
+        extra: Vec<(String, Value)>,
+    ) -> Result<(String, MessageSpans), TemplateError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let msg_ptrs = match &messages {
+            Value::List(items) => items
+                .iter()
+                .map(|v| match v {
+                    Value::Dict(arc) => Some(Arc::as_ptr(arc) as usize),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (body, variables) = self.prepare_render(messages, tools, extra);
+        let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
+        let out = machine.run(body)?;
+        Ok((out, machine.take_spans()))
     }
 
     /// Whether any expression in the compiled template names the exact role
@@ -268,6 +324,7 @@ fn any_expr_in_stmts(stmts: &[Stmt], pred: &impl Fn(&Expr) -> bool) -> bool {
         Stmt::With(sets, body) => {
             sets.iter().any(|(_, expr)| any_expr(expr, pred)) || any_expr_in_stmts(body, pred)
         }
+        Stmt::Generation(body) => any_expr_in_stmts(body, pred),
         Stmt::Macro(m) => {
             m.params
                 .iter()

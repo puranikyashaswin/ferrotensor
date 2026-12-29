@@ -487,7 +487,7 @@ fn merged_model_gives_the_logits_of_base_plus_adapter() {
 }
 
 #[test]
-fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_ignores_list_without_default() {
+fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_preserves_all_base_templates() {
     let base_dir = TempDir::new("merge-chat-tpl-bos-base");
     write_tiny_llama(base_dir.path());
     let mut ckpt = adapter(&[(
@@ -552,20 +552,56 @@ fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_ignores_list_without_d
     assert_eq!(reloaded.encode_continuation(&rendered).unwrap(), trained);
     assert_eq!(reloaded.encode_chat(None, "Hi").unwrap(), trained);
 
-    // 2. List chat_template without `default` entry does not block writing the training template.
-    std::fs::write(
-        base_dir.path().join("tokenizer_config.json"),
-        r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools }}"}]}"#,
-    )
-    .unwrap();
+    // 2. List chat_template without `default` entry (e.g. `tool_use` only) is preserved byte-for-byte.
+    let tool_only_cfg = r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools }}"}]}"#;
+    std::fs::write(base_dir.path().join("tokenizer_config.json"), tool_only_cfg).unwrap();
     let out_nodef = TempDir::new("merge-chat-tpl-nodef-out");
     merge_adapter(base_dir.path(), &ckpt, out_nodef.path()).expect("merge no-default list");
-    let nodef_cfg: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(out_nodef.path().join("tokenizer_config.json")).unwrap(),
+    let merged_raw = std::fs::read(out_nodef.path().join("tokenizer_config.json")).unwrap();
+    assert_eq!(
+        merged_raw,
+        tool_only_cfg.as_bytes(),
+        "tool_use-only chat_template list must be preserved byte-for-byte"
+    );
+
+    // 3. Non-UTF-8 chat_template.jinja is preserved byte-for-byte without overwriting tokenizer_config.json.
+    let base_raw_cfg = r#"{"bos_token": "<s>"}"#;
+    std::fs::write(base_dir.path().join("tokenizer_config.json"), base_raw_cfg).unwrap();
+    let non_utf8_bytes: &[u8] = &[0xFF, 0xFE, 0x80, b'x', b'\n'];
+    std::fs::write(base_dir.path().join("chat_template.jinja"), non_utf8_bytes).unwrap();
+    let out_non_utf8 = TempDir::new("merge-chat-tpl-non-utf8-out");
+    merge_adapter(base_dir.path(), &ckpt, out_non_utf8.path()).expect("merge non-utf8 jinja");
+    assert_eq!(
+        std::fs::read(out_non_utf8.path().join("chat_template.jinja")).unwrap(),
+        non_utf8_bytes,
+        "non-UTF-8 chat_template.jinja must be copied byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read(out_non_utf8.path().join("tokenizer_config.json")).unwrap(),
+        base_raw_cfg.as_bytes(),
+        "tokenizer_config.json must stay untouched when chat_template.jinja exists"
+    );
+    std::fs::remove_file(base_dir.path().join("chat_template.jinja")).unwrap();
+
+    // 4. Broken chat_template.json is preserved byte-for-byte without overwriting tokenizer_config.json.
+    let broken_json_bytes = b"{not valid json";
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        broken_json_bytes,
     )
     .unwrap();
+    let out_broken = TempDir::new("merge-chat-tpl-broken-json-out");
+    merge_adapter(base_dir.path(), &ckpt, out_broken.path())
+        .expect("merge broken chat_template.json");
     assert_eq!(
-        nodef_cfg["chat_template"],
-        ferrotensor_loader::ChatTemplate::ChatMl.jinja_with_bos(true)
+        std::fs::read(out_broken.path().join("chat_template.json")).unwrap(),
+        broken_json_bytes,
+        "broken chat_template.json must be copied byte-for-byte"
     );
+    assert_eq!(
+        std::fs::read(out_broken.path().join("tokenizer_config.json")).unwrap(),
+        base_raw_cfg.as_bytes(),
+        "tokenizer_config.json must stay untouched when chat_template.json exists"
+    );
+    std::fs::remove_file(base_dir.path().join("chat_template.json")).unwrap();
 }
