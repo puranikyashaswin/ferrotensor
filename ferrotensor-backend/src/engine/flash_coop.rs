@@ -593,6 +593,7 @@ impl ComputeEngine {
             return;
         };
         flash.runs.0.fetch_add(1, Relaxed);
+        coop.dispatches.fetch_add(1, Relaxed);
         let rows = flash.rows(shape);
         if rows == NARROW {
             flash.narrow_runs.0.fetch_add(1, Relaxed);
@@ -633,6 +634,7 @@ impl ComputeEngine {
             return;
         };
         flash.runs.1.fetch_add(1, Relaxed);
+        coop.dispatches.fetch_add(1, Relaxed);
         let rows = flash.rows(shape);
         if rows == NARROW {
             flash.narrow_runs.1.fetch_add(1, Relaxed);
@@ -677,6 +679,7 @@ impl ComputeEngine {
             return;
         };
         let rows = flash.rows(shape);
+        coop.dispatches.fetch_add(1, Relaxed);
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,

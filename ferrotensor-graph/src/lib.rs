@@ -844,16 +844,15 @@ impl Attention {
     /// Attention of the rows `x` (`[1, rows, hidden]`) of a step over a cache in
     /// pages, whose keys and values join the cache first. For inference: the result
     /// carries no gradient, and there is no dropout.
-    #[expect(
-        clippy::panic,
-        reason = "the cache is made for the model's layers, and the forward pass returns no Result"
-    )]
+    ///
+    /// # Errors
+    /// Returns an error if paged RoPE, store, or attention fails on the GPU backend.
     pub(crate) fn forward_paged(
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
         paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let ctx = &x.ctx;
         let restored = self
             .unfused_qkv(ctx)
@@ -875,26 +874,27 @@ impl Attention {
             self.head_dim,
         );
         let v = v_proj.forward(engine, x);
-        let turned = |t: Tensor| {
+        let turned = |t: Tensor| -> Result<Tensor, String> {
             if !self.rope {
-                return t;
+                return Ok(t);
             }
             let out = UnifiedTensor::empty(ctx, &t.data.shape);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             engine
                 .paged_rope(ctx, rows, (&t.data, &out), freqs)
-                .unwrap_or_else(|e| panic!("the rotation of a step's rows: {e}"));
-            Tensor::frozen(ctx.clone(), out)
+                .map_err(|e| format!("the rotation of a step's rows: {e}"))?;
+            Ok(Tensor::frozen(ctx.clone(), out))
         };
-        let (q, k) = (turned(q), turned(k));
+        let (q, k) = (turned(q)?, turned(k)?);
         let layer = (&cache.key, &cache.value, self.num_kv_heads);
         let out = UnifiedTensor::empty(ctx, &q.data.shape);
         engine
             .paged_store(ctx, rows, (&k.data, &v.data), layer)
             .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
-            .unwrap_or_else(|e| panic!("the attention over pages: {e}"));
-        self.o_proj
-            .forward(engine, &Tensor::frozen(ctx.clone(), out))
+            .map_err(|e| format!("the attention over pages: {e}"))?;
+        Ok(self
+            .o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), out)))
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,

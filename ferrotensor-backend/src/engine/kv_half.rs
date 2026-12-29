@@ -198,6 +198,8 @@ impl ComputeEngine {
                 .as_ref()
                 .ok_or_else(|| "no cooperative-matrix counter on this device".to_string())?;
             let checked = kernels.checked(ctx, self.immediates)?;
+            coop.dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.run(
                 ctx,
                 checked,

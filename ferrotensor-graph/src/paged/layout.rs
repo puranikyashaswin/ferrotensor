@@ -335,14 +335,15 @@ mod tests {
                 while sequence.len() < prompt.len() {
                     let at = sequence.len();
                     let part = &prompt[at..prompt.len().min(at + limits.chunk)];
-                    book.extend(&mut sequence, part.len());
-                    book.advance(&mut sequence, part);
+                    book.extend(&mut sequence, part.len()).expect("extend");
+                    book.advance(&mut sequence, part).expect("advance");
                 }
                 book.keep(&sequence);
                 // A reply that does not come back as it was.
                 for i in 0..100 {
-                    book.extend(&mut sequence, 1);
-                    book.advance(&mut sequence, &[(900_000 + who * 1000 + i) as u32]);
+                    book.extend(&mut sequence, 1).expect("extend");
+                    book.advance(&mut sequence, &[(900_000 + who * 1000 + i) as u32])
+                        .expect("advance");
                 }
                 book.keep(&sequence);
                 book.finish(sequence);

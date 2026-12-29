@@ -11,7 +11,7 @@ use crate::slot_memory::Lent;
 use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use wgpu::Buffer;
@@ -139,6 +139,8 @@ struct TensorData {
     pins: Option<Arc<Pins>>,
     /// The buffer's memory, where the host can write it.
     host: Option<Arc<HostMemory>>,
+    /// Whether the buffer holds raw `u32` indices/ids rather than `f32` floats.
+    is_u32: AtomicBool,
 }
 
 impl TensorData {
@@ -177,6 +179,7 @@ impl TensorData {
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
             host: None,
+            is_u32: AtomicBool::new(false),
         }
     }
 }
@@ -422,21 +425,35 @@ impl UnifiedTensor {
         }
     }
 
+    /// Marks this tensor's underlying buffer as holding `u32` integers.
+    pub(crate) fn mark_u32(&self) {
+        self.data.is_u32.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this tensor's buffer was created or written as `u32` integers.
+    pub(crate) fn is_u32(&self) -> bool {
+        self.data.is_u32.load(Ordering::Relaxed)
+    }
+
     /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
     /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
     pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
-        #[cfg(target_endian = "little")]
-        {
-            Self::from_bytes(context, bytemuck::cast_slice(data), shape)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut bytes = Vec::with_capacity(data.len() * 4);
-            for &v in data {
-                bytes.extend_from_slice(&v.to_le_bytes());
+        let tensor = {
+            #[cfg(target_endian = "little")]
+            {
+                Self::from_bytes(context, bytemuck::cast_slice(data), shape)
             }
-            Self::from_bytes(context, &bytes, shape)
-        }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut bytes = Vec::with_capacity(data.len() * 4);
+                for &v in data {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                Self::from_bytes(context, &bytes, shape)
+            }
+        };
+        tensor.mark_u32();
+        tensor
     }
 
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,

@@ -109,6 +109,18 @@ pub trait PagedModel {
     fn logit_cap(&self) -> Option<f32> {
         None
     }
+
+    /// Maximum supported sequence length (e.g. learned position table size), or
+    /// `None` if unbounded by position tables.
+    fn max_positions(&self) -> Option<usize> {
+        None
+    }
+
+    /// Vocabulary width of the logits [`forward_step`](Self::forward_step) returns
+    /// in one storage buffer, if unsplit.
+    fn vocab_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The rows of a step and the cache they run against.
@@ -135,8 +147,9 @@ pub struct LayerStep<'a> {
 impl<'a> Step<'a> {
     /// What layer `layer` sees of the step, or `None` when the layer's group has zero
     /// rows in this step.
-    fn try_layer(&self, layer: usize) -> Option<LayerStep<'a>> {
-        let (group, column) = self.cache.layout.layers[layer];
+    #[must_use]
+    pub(crate) fn try_layer(&self, layer: usize) -> Option<LayerStep<'a>> {
+        let (group, column) = *self.cache.layout.layers.get(layer)?;
         let rows = self.groups.get(group)?.as_ref()?;
         let pool = self.cache.layout.groups[group].pool;
         Some(LayerStep {
@@ -147,16 +160,12 @@ impl<'a> Step<'a> {
     }
 
     /// What layer `layer` sees of the step.
-    #[expect(
-        clippy::panic,
-        reason = "a step has the groups of every layer that its pass runs"
-    )]
-    #[must_use]
-    pub fn layer(&self, layer: usize) -> LayerStep<'a> {
-        let Some(step) = self.try_layer(layer) else {
-            panic!("the step has no rows for layer {layer}");
-        };
-        step
+    ///
+    /// # Errors
+    /// Returns an error if the step has no rows for `layer`.
+    pub fn layer(&self, layer: usize) -> Result<LayerStep<'a>, String> {
+        self.try_layer(layer)
+            .ok_or_else(|| format!("the step has no rows for layer {layer}"))
     }
 }
 
@@ -253,8 +262,8 @@ impl PagedCache {
             }
             let (ctx, engine) = self.homes[shape.device].on(engine);
             let make = || {
-                // A new buffer reads as zeros. The kernels multiply what lies past a
-                // sequence by a weight of zero, so it must never be an infinity.
+                // A new buffer reads as zeros. The attention kernels guard loads to the
+                // visible range, so unseen slots are not read.
                 let shape = [pages, shape.kv_heads, PAGE, shape.head_dim];
                 UnifiedTensor::empty_unpooled(ctx, &shape, self.dtype)
             };
@@ -362,6 +371,59 @@ pub struct Conversations {
     limits: CacheLimits,
     /// The most pages of each pool.
     caps: Vec<usize>,
+    /// Last observed cooperative f16 overflow count per device home.
+    last_coop_overflows: Vec<Option<u64>>,
+}
+
+/// Resolves the paged KV cache dtype, falling back from `FP16` to `FP32` when
+/// the device cannot run f16 paged attention but can run f32 paged attention.
+fn resolve_paged_cache_dtype(
+    requested: DType,
+    f16_ready: impl FnOnce() -> bool,
+    f32_ready: impl FnOnce() -> bool,
+) -> Result<DType, String> {
+    match requested {
+        DType::FP32 => Ok(DType::FP32),
+        DType::FP16 => {
+            if f16_ready() {
+                Ok(DType::FP16)
+            } else if f32_ready() {
+                log::warn!(
+                    "this device cannot run f16 paged attention; falling back to an f32 paged cache"
+                );
+                Ok(DType::FP32)
+            } else {
+                Ok(DType::FP16)
+            }
+        }
+        other => Err(format!("a cache cannot be stored as {other:?}")),
+    }
+}
+
+/// Checks that `[rows, width]` f32 values fit in a single `max_binding`-byte
+/// storage binding, naming how many rows fit when exceeded.
+fn check_row_binding(
+    what: &str,
+    rows: usize,
+    width: usize,
+    max_binding: u64,
+) -> Result<(), String> {
+    if rows == 0 || width == 0 {
+        return Ok(());
+    }
+    let row_bytes = (width as u64)
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what} width {width} overflows byte count"))?;
+    let max_rows = max_binding / row_bytes;
+    let need = (rows as u64).checked_mul(row_bytes);
+    if need.is_none_or(|bytes| bytes > max_binding) {
+        return Err(format!(
+            "step asks for {rows} rows of {what} ({width} f32 values per row, {} bytes), \
+             exceeding the {max_binding}-byte storage binding limit; at most {max_rows} rows fit in one step",
+            need.map_or_else(|| "overflow".to_string(), |bytes| bytes.to_string())
+        ));
+    }
+    Ok(())
 }
 
 impl Conversations {
@@ -377,6 +439,18 @@ impl Conversations {
         engine: &ComputeEngine,
         limits: CacheLimits,
     ) -> Result<Self, String> {
+        Self::new_with_ready(model, engine, limits, |cache, shape, is_half| {
+            let (ctx, eng) = cache.homes[shape.device].on(engine);
+            eng.paged_attention_ready(ctx, (shape.heads, shape.kv_heads, shape.head_dim), is_half)
+        })
+    }
+
+    fn new_with_ready(
+        model: &dyn PagedModel,
+        _engine: &ComputeEngine,
+        mut limits: CacheLimits,
+        is_ready: impl Fn(&PagedCache, &LayerShape, bool) -> bool,
+    ) -> Result<Self, String> {
         let (homes, shapes) = (Home::of(model), model.layer_shapes()?);
         if shapes.iter().any(|shape| shape.device >= homes.len()) {
             return Err(format!(
@@ -384,16 +458,32 @@ impl Conversations {
                 homes.len()
             ));
         }
-        let cache = PagedCache::new(homes, &shapes, limits.dtype);
-        let half = match limits.dtype {
-            DType::FP32 => false,
-            DType::FP16 => true,
-            other => return Err(format!("a cache cannot be stored as {other:?}")),
-        };
+        if let Some(max_pos) = model.max_positions() {
+            limits.context = limits.context.min(max_pos);
+        }
+        let mut cache = PagedCache::new(homes, &shapes, limits.dtype);
+        let resolved = resolve_paged_cache_dtype(
+            limits.dtype,
+            || {
+                cache
+                    .layout
+                    .shapes
+                    .iter()
+                    .all(|g| is_ready(&cache, g, true))
+            },
+            || {
+                cache
+                    .layout
+                    .shapes
+                    .iter()
+                    .all(|g| is_ready(&cache, g, false))
+            },
+        )?;
+        limits.dtype = resolved;
+        cache.dtype = resolved;
+        let half = resolved == DType::FP16;
         for g in &cache.layout.shapes {
-            let shape = (g.heads, g.kv_heads, g.head_dim);
-            let (ctx, engine) = cache.homes[g.device].on(engine);
-            if !engine.paged_attention_ready(ctx, shape, half) {
+            if !is_ready(&cache, g, half) {
                 return Err(format!(
                     "this device cannot run attention over pages for {} heads of {} values",
                     g.heads, g.head_dim
@@ -413,11 +503,13 @@ impl Conversations {
             ));
         };
         let limits = CacheLimits { context, ..limits };
+        let homes_len = cache.homes.len();
         Ok(Self {
             cache,
             book,
             limits,
             caps,
+            last_coop_overflows: vec![None; homes_len],
         })
     }
 
@@ -472,8 +564,16 @@ impl Conversations {
     ) -> Result<Begin, Refused> {
         let total = total.max(prompt.len());
         let need = self.book.need(total);
-        if total > self.limits.context {
+        if total > self.limits.context || need.iter().zip(&self.caps).any(|(&n, &cap)| n > cap) {
             return Err(Refused::TooLong(need));
+        }
+        if need
+            .iter()
+            .zip(self.book.reserved())
+            .zip(&self.caps)
+            .any(|((&n, r), &cap)| r.saturating_add(n) > cap)
+        {
+            return Err(Refused::Later);
         }
         let want = self.grown(&need);
         if want != self.book.pages() {
@@ -543,15 +643,59 @@ impl Conversations {
         engine: &ComputeEngine,
         parts: &mut [Part<'_>],
     ) -> Result<Option<Tensor>, String> {
+        let mut total_rows = 0usize;
+        let mut total_outputs = 0usize;
         for part in parts.iter() {
-            self.book.goes_on(part.sequence, part.ids.len())?;
+            total_rows = total_rows
+                .checked_add(part.ids.len())
+                .ok_or_else(|| "step row count overflows".to_string())?;
+            if !part.ids.is_empty() {
+                let add = match part.logits {
+                    Wanted::None => 0,
+                    Wanted::Last => 1,
+                    Wanted::All => part.ids.len(),
+                };
+                total_outputs = total_outputs
+                    .checked_add(add)
+                    .ok_or_else(|| "step output row count overflows".to_string())?;
+            }
         }
-        for part in parts.iter_mut() {
-            self.book.extend(part.sequence, part.ids.len());
+        if total_rows > 0 {
+            for shape in &self.cache.layout.shapes {
+                let width = shape
+                    .heads
+                    .checked_mul(shape.head_dim)
+                    .ok_or_else(|| "attention width overflows".to_string())?;
+                let limit =
+                    ComputeEngine::storage_binding_limit(&self.cache.homes[shape.device].ctx);
+                check_row_binding("attention activations", total_rows, width, limit)?;
+            }
+            if total_outputs > 0 {
+                if let Some(vocab) = model.vocab_size() {
+                    let limit = ComputeEngine::storage_binding_limit(model.device());
+                    check_row_binding("logits", total_outputs, vocab, limit)?;
+                }
+            }
+        }
+        for (i, part) in parts.iter_mut().enumerate() {
+            if let Err(err) = self.book.extend(part.sequence, part.ids.len()) {
+                for prev in &mut parts[..i] {
+                    self.book.discard_uncommitted(prev.sequence);
+                }
+                return Err(err);
+            }
         }
         let rows: Vec<(&Sequence, usize)> =
             parts.iter().map(|p| (&*p.sequence, p.ids.len())).collect();
-        let groups = self.rows(&rows, false, |_| true)?;
+        let groups = match self.rows(&rows, false, |_| true) {
+            Ok(groups) => groups,
+            Err(err) => {
+                for part in parts.iter_mut() {
+                    self.book.discard_uncommitted(part.sequence);
+                }
+                return Err(err);
+            }
+        };
         let (mut ids, mut positions, mut outputs) = (Vec::new(), Vec::new(), Vec::new());
         for part in parts.iter() {
             if part.ids.is_empty() {
@@ -571,33 +715,94 @@ impl Conversations {
         if ids.is_empty() {
             return Ok(None);
         }
-        for part in parts.iter_mut() {
-            part.sequence.ran(part.ids.len());
-        }
         let step = Step {
             cache: &self.cache,
             groups: &groups,
             positions: &positions,
         };
-        let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
+        // Track cooperative kernel dispatches on CPU (0 GPU waits when no cooperative
+        // kernel runs, 1 wait per step when one does). On an overflow, permanently
+        // disable cooperative kernels on the overflowing engine(s) with a warning and
+        // rerun forward_step once over the exact same uncommitted KV slots on f32.
+        let run_result: Result<Tensor, String> = (|| {
+            let mut dispatches_before = Vec::with_capacity(self.cache.homes.len());
+            for (h_idx, home) in self.cache.homes.iter().enumerate() {
+                let (ctx, eng) = home.on(engine);
+                let count = eng.coop_dispatches();
+                if self.last_coop_overflows[h_idx].is_none() {
+                    let initial = if count == 0 {
+                        0
+                    } else {
+                        pollster::block_on(eng.coop_f16_overflows(ctx))
+                            .map_err(|e| format!("reading cooperative overflow counter: {e}"))?
+                    };
+                    self.last_coop_overflows[h_idx] = Some(initial);
+                }
+                dispatches_before.push(count);
+            }
+            let mut logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
+            let mut overflowed = false;
+            for (h_idx, &before_dispatches) in dispatches_before.iter().enumerate() {
+                let (ctx, eng) = self.cache.homes[h_idx].on(engine);
+                if eng.coop_dispatches() > before_dispatches {
+                    let after = pollster::block_on(eng.coop_f16_overflows(ctx))
+                        .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
+                    let before = self.last_coop_overflows[h_idx].unwrap_or(0);
+                    self.last_coop_overflows[h_idx] = Some(after);
+                    if after > before {
+                        log::warn!(
+                            "f16 overflow in cooperative-matrix kernel during paged step ({} event(s)); \
+                             disabling cooperative-matrix kernels and repeating the step on the f32 kernels",
+                            after - before
+                        );
+                        eng.disable_coop();
+                        overflowed = true;
+                    }
+                }
+            }
+            if overflowed {
+                logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
+            }
+            Ok(logits)
+        })();
+        let logits = match run_result {
+            Ok(logits) => logits,
+            Err(err) => {
+                for part in parts.iter_mut() {
+                    self.book.discard_uncommitted(part.sequence);
+                }
+                return Err(err);
+            }
+        };
+        for part in parts.iter_mut() {
+            part.sequence.ran_tokens(part.ids);
+        }
         Ok((!outputs.is_empty()).then_some(logits))
     }
 
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their
     /// sequence. What the step wrote for the others is written over by the next.
-    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
-        self.book.advance(sequence, ids);
+    ///
+    /// # Errors
+    /// Returns an error if `sequence` was not begun in this cache or if `ids` did not run
+    /// in the preceding [`run`](Self::run) call.
+    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
+        self.book.advance(sequence, ids)
     }
 
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long
     /// sequence at once: their keys and values are whatever the pages held.
+    ///
+    /// # Errors
+    /// Returns an error if `sequence` cannot be extended through all of `ids`.
     #[doc(hidden)]
-    pub fn pretend(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+    pub fn pretend(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
         for ids in ids.chunks(self.limits.chunk) {
-            self.book.extend(sequence, ids.len());
-            self.book.advance(sequence, ids);
+            self.book.extend(sequence, ids.len())?;
+            self.book.advance(sequence, ids)?;
         }
         sequence.pretend();
+        Ok(())
     }
 
     /// Keeps the pages of `sequence` for the next turn of its conversation.
@@ -608,5 +813,226 @@ impl Conversations {
     /// Ends `sequence`.
     pub fn finish(&mut self, sequence: Sequence) {
         self.book.finish(sequence);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::{
+        check_row_binding, resolve_paged_cache_dtype, CacheLimits, Conversations, LayerShape,
+        PagedModel, Part, Step, Wanted,
+    };
+    use ferrotensor_autograd::Tensor;
+    use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
+    use std::sync::Arc;
+
+    #[test]
+    fn f16_paged_cache_falls_back_to_f32_when_only_f32_is_ready() {
+        assert_eq!(
+            resolve_paged_cache_dtype(DType::FP16, || false, || true),
+            Ok(DType::FP32)
+        );
+        assert_eq!(
+            resolve_paged_cache_dtype(DType::FP16, || true, || true),
+            Ok(DType::FP16)
+        );
+        assert_eq!(
+            resolve_paged_cache_dtype(DType::FP16, || false, || false),
+            Ok(DType::FP16)
+        );
+        assert_eq!(
+            resolve_paged_cache_dtype(DType::FP32, || false, || true),
+            Ok(DType::FP32)
+        );
+        assert!(resolve_paged_cache_dtype(DType::Q4, || true, || true).is_err());
+    }
+
+    #[test]
+    fn step_binding_check_reports_how_many_rows_fit() {
+        // 49,152-vocab logits under a 128 MiB storage binding limit: 682 rows fit, 683 fail.
+        let limit = 128u64 << 20;
+        assert!(check_row_binding("logits", 682, 49_152, limit).is_ok());
+        let err = check_row_binding("logits", 683, 49_152, limit)
+            .expect_err("683 rows of 49,152 f32 logits must exceed 128 MiB");
+        assert!(
+            err.contains("at most 682 rows fit"),
+            "error must state how many rows fit: {err}"
+        );
+    }
+
+    struct SingleLayerPagedModel {
+        ctx: Arc<WgpuContext>,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        vocab: usize,
+    }
+
+    impl PagedModel for SingleLayerPagedModel {
+        fn device(&self) -> &Arc<WgpuContext> {
+            &self.ctx
+        }
+
+        fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+            Ok(vec![LayerShape {
+                heads: self.heads,
+                kv_heads: self.kv_heads,
+                head_dim: self.head_dim,
+                window: None,
+                device: 0,
+                draft: false,
+                page_aux_f32: 0,
+                aux_group_tokens: 0,
+            }])
+        }
+
+        fn vocab_size(&self) -> Option<usize> {
+            Some(self.vocab)
+        }
+
+        fn forward_step(
+            &self,
+            engine: &ComputeEngine,
+            ids: &[u32],
+            step: Step<'_>,
+            outputs: &[u32],
+        ) -> Result<Tensor, String> {
+            let layer = step.layer(0)?;
+            let rows = ids.len();
+            let width = self.heads * self.head_dim;
+            let kv_width = self.kv_heads * self.head_dim;
+            let q_data: Vec<f32> = (0..rows * width)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let kv_data: Vec<f32> = (0..rows * kv_width)
+                .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+                .collect();
+            let q = UnifiedTensor::new(&self.ctx, &q_data, &[rows, width]);
+            let k = UnifiedTensor::new(&self.ctx, &kv_data, &[rows, kv_width]);
+            let v = UnifiedTensor::new(&self.ctx, &kv_data, &[rows, kv_width]);
+            engine.paged_store(
+                &self.ctx,
+                layer.rows,
+                (&k, &v),
+                (&layer.cache.key, &layer.cache.value, self.kv_heads),
+            )?;
+            let out = UnifiedTensor::empty(&self.ctx, &[rows, width]);
+            engine.paged_attention(
+                &self.ctx,
+                layer.rows,
+                &q,
+                (&layer.cache.key, &layer.cache.value, self.kv_heads),
+                &out,
+            )?;
+            if outputs.is_empty() {
+                Ok(Tensor::frozen(self.ctx.clone(), out))
+            } else {
+                let logits = UnifiedTensor::zeros(&self.ctx, &[outputs.len(), self.vocab]);
+                Ok(Tensor::frozen(self.ctx.clone(), logits))
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn runtime_f16_cache_fallback_to_f32_and_wanted_all_binding_limit_on_gpu() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let model = SingleLayerPagedModel {
+            ctx: ctx.clone(),
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            vocab: 256,
+        };
+        let limits = CacheLimits {
+            bytes: 4 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP16,
+            max_states: None,
+        };
+        // Simulate an adapter where f16 paged attention is unavailable while f32 works:
+        // Conversations must fall back to an actual f32 GPU cache and run cleanly.
+        let mut fallback =
+            Conversations::new_with_ready(&model, &engine, limits, |cache, shape, half| {
+                if half {
+                    false
+                } else {
+                    let (c, e) = cache.homes[shape.device].on(&engine);
+                    e.paged_attention_ready(c, (shape.heads, shape.kv_heads, shape.head_dim), false)
+                }
+            })
+            .expect("f16 cache must fall back to f32 at runtime");
+        assert_eq!(fallback.limits().dtype, DType::FP32);
+        assert_eq!(fallback.cache.dtype, DType::FP32);
+
+        let mut seq = fallback
+            .begin(&engine, &[1, 2, 3, 4], 16)
+            .expect("begin")
+            .sequence;
+        let out = fallback
+            .run(
+                &model,
+                &engine,
+                &mut [Part {
+                    sequence: &mut seq,
+                    ids: &[1, 2, 3, 4],
+                    logits: Wanted::Last,
+                }],
+            )
+            .expect("f32 fallback cache must run cleanly")
+            .expect("logits returned");
+        assert_eq!(out.data.shape, [1, 256]);
+        assert_eq!(fallback.cache.pools[0][0].key.dtype, DType::FP32);
+        fallback.advance(&mut seq, &[1, 2, 3, 4]).expect("advance");
+        fallback.finish(seq);
+
+        // Oversized Wanted::All logits must return Err naming how many rows fit before wgpu panics.
+        let limit = ComputeEngine::storage_binding_limit(&ctx);
+        // Choose a large vocab so 4 rows exceed the storage binding limit.
+        let huge_vocab = (limit / 12 + 1) as usize;
+        let big_model = SingleLayerPagedModel {
+            ctx: ctx.clone(),
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            vocab: huge_vocab,
+        };
+        let mut big_cache = Conversations::new(
+            &big_model,
+            &engine,
+            CacheLimits {
+                bytes: 4 << 20,
+                context: PAGE,
+                chunk: PAGE,
+                dtype: DType::FP32,
+                max_states: None,
+            },
+        )
+        .expect("cache");
+        let mut big_seq = big_cache
+            .begin(&engine, &[1, 2, 3, 4], 16)
+            .expect("begin")
+            .sequence;
+        let err = big_cache
+            .run(
+                &big_model,
+                &engine,
+                &mut [Part {
+                    sequence: &mut big_seq,
+                    ids: &[1, 2, 3, 4],
+                    logits: Wanted::All,
+                }],
+            )
+            .expect_err("Wanted::All above storage binding limit must fail cleanly");
+        assert!(
+            err.contains("at most") && err.contains("rows fit"),
+            "expected row limit guidance, got: {err}"
+        );
+        // Failed run must leave zero uncommitted tokens so advance also fails cleanly.
+        assert!(big_cache.advance(&mut big_seq, &[1, 2, 3, 4]).is_err());
+        big_cache.finish(big_seq);
     }
 }

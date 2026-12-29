@@ -11,6 +11,8 @@
 
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "support/mod.rs"]
+mod support;
 
 use ferrotensor_backend::{
     ComputeEngine, DType, PagedHeads, PagedRows, PagedSpan, RopeFreqs, UnifiedTensor, WgpuContext,
@@ -18,6 +20,34 @@ use ferrotensor_backend::{
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
+
+fn max_abs_diff_f64(got: &[f32], want: &[f64]) -> f64 {
+    support::max_abs_diff_f64(got, want)
+}
+
+fn max_abs_diff_f32(got: &[f32], want: &[f32]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let mut worst = 0.0f64;
+    for (&g, &w) in got.iter().zip(want) {
+        let (gf, wf) = (f64::from(g), f64::from(w));
+        if !gf.is_finite() || !wf.is_finite() {
+            return f64::NAN;
+        }
+        let d = (gf - wf).abs();
+        if d > worst {
+            worst = d;
+        }
+    }
+    worst
+}
+
+fn assert_max_abs_diff_le(label: &str, got: &[f32], want: &[f64], tol: f64) {
+    let diff = max_abs_diff_f64(got, want);
+    assert!(
+        diff.is_finite() && diff <= tol,
+        "{label}: max abs diff {diff:.3e} exceeds {tol:.3e}"
+    );
+}
 
 struct Gpu {
     ctx: WgpuContext,
@@ -233,18 +263,23 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
                     for head in 0..heads {
                         let place = (row, s.position + r);
                         let want = reference(&c, &q_host, s, place, window, head, shape);
-                        for (g, w) in got[(row * heads + head) * dim..].iter().zip(&want) {
-                            worst = worst.max((f64::from(*g) - w).abs());
-                        }
+                        let slice = &got[(row * heads + head) * dim..][..dim];
+                        let err = max_abs_diff_f64(slice, &want);
+                        assert!(
+                            err.is_finite(),
+                            "{shape:?}, window {window}, f16 {f16}: non-finite output"
+                        );
+                        worst = worst.max(err);
                     }
                     row += 1;
                 }
             }
             eprintln!("{shape:?}, window {window}, f16 {f16}: within {worst:.2e}");
-            // A device with cooperative matrices takes rows that share their pages of f16
-            // together on those, with queries, scores and sums rounded to f16.
-            let limit = if f16 && most.is_none() { 1e-3 } else { 1e-6 };
-            assert!(worst < limit, "{shape:?}, window {window}: {worst}");
+            let limit = if f16 { 1e-5 } else { 1e-6 };
+            assert!(
+                worst.is_finite() && worst < limit,
+                "{shape:?}, window {window}, f16 {f16}: {worst}"
+            );
         }
     }
 }
@@ -408,9 +443,9 @@ fn joined_rows_are_split_by_their_position_into_their_place() {
                 for p in s.position..s.position + s.rows {
                     let one = &joined[row * width..][..width];
                     let mut near = |got: f32, want: f32, step: f64| {
-                        let err = (f64::from(got) - f64::from(want)).abs();
+                        let err = max_abs_diff_f32(&[got], &[want]);
+                        assert!(err.is_finite() && err < step, "row {row}: {got} for {want}");
                         worst = worst.max(err);
-                        assert!(err < step, "row {row}: {got} for {want}");
                     };
                     // With RoPE active, the angle is an f32 of up to 700 (as in paged_rope above).
                     let rot_step = if theta.is_some() { 2e-4 } else { 2e-6 };
@@ -530,13 +565,313 @@ fn paged_attention_selected_matches_dense_paged_attention_across_chunks() {
                 )
                 .unwrap();
             let (want, got) = (read(&g.ctx, &dense_out), read(&g.ctx, &sel_out));
-            let err = want
-                .iter()
-                .zip(&got)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(err < 1e-4, "half {half} pos {pos}: max diff {err}");
+            let err = max_abs_diff_f32(&got, &want);
+            assert!(
+                err.is_finite() && err < 1e-4,
+                "half {half} pos {pos}: max diff {err}"
+            );
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_selected_matches_independent_sparse_f64_reference() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (12usize, 3usize, 64usize);
+    let pool_pages = 6usize;
+    let shape = [pool_pages, kv_heads, PAGE, head_dim];
+    let pages_host: [u32; 4] = [5, 2, 0, 4];
+    let pages_dev = UnifiedTensor::from_u32(&g.ctx, &pages_host, &[pages_host.len()]);
+    let q_host = values(heads * head_dim, 311);
+    let q = UnifiedTensor::new(&g.ctx, &q_host, &[1, heads * head_dim]);
+    // Non-contiguous, unsorted sparse positions spanning 4 pages and >1 chunk (150 keys).
+    let mut sparse_pos = Vec::with_capacity(150);
+    for i in 0..150u32 {
+        let pos = (i * 37 + 11) % (4 * PAGE as u32);
+        sparse_pos.push(pos);
+    }
+    let selected = UnifiedTensor::from_u32(&g.ctx, &sparse_pos, &[sparse_pos.len()]);
+
+    for half_mode in [false, true] {
+        let mut k_host = values(shape.iter().product(), 312);
+        let mut v_host = values(shape.iter().product(), 313);
+        if half_mode {
+            for x in k_host.iter_mut().chain(&mut v_host) {
+                *x = half(*x);
+            }
+        }
+        let k = if half_mode {
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &k_host, &shape)
+        } else {
+            UnifiedTensor::new(&g.ctx, &k_host, &shape)
+        };
+        let v = if half_mode {
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &v_host, &shape)
+        } else {
+            UnifiedTensor::new(&g.ctx, &v_host, &shape)
+        };
+        let out = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+        g.engine
+            .paged_attention_selected(
+                &g.ctx,
+                (heads, kv_heads, head_dim),
+                (&q, &out),
+                (&k, &v),
+                (&selected, sparse_pos.len()),
+                (&pages_dev, pages_host.len()),
+            )
+            .unwrap();
+        let got = read(&g.ctx, &out);
+
+        // Independent f64 CPU reference over the exact sparse position list.
+        let scale = (head_dim as f64).sqrt().recip();
+        let mut want = vec![0.0f64; heads * head_dim];
+        for h in 0..heads {
+            let kvh = h / (heads / kv_heads);
+            let qh = &q_host[h * head_dim..(h + 1) * head_dim];
+            let mut scores = Vec::with_capacity(sparse_pos.len());
+            let mut max_s = f64::NEG_INFINITY;
+            for &pos in &sparse_pos {
+                let page = pages_host[(pos as usize) / PAGE];
+                let slot = (pos as usize) % PAGE;
+                let base = at(page, kvh, slot, (heads, kv_heads, head_dim));
+                let s: f64 = qh
+                    .iter()
+                    .zip(&k_host[base..base + head_dim])
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum::<f64>()
+                    * scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((s, base));
+            }
+            let mut denom = 0.0f64;
+            for &(s, base) in &scores {
+                let w = (s - max_s).exp();
+                denom += w;
+                for d in 0..head_dim {
+                    want[h * head_dim + d] += w * f64::from(v_host[base + d]);
+                }
+            }
+            for d in 0..head_dim {
+                want[h * head_dim + d] /= denom;
+            }
+        }
+        assert_max_abs_diff_le(
+            &format!("paged_attention_selected sparse f64 (half={half_mode})"),
+            &got,
+            &want,
+            1e-5,
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_selected_rejects_non_u32_index_buffers() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (2usize, 1usize, 16usize);
+    let k = UnifiedTensor::zeros(&g.ctx, &[2, kv_heads, PAGE, head_dim]);
+    let v = UnifiedTensor::zeros(&g.ctx, &[2, kv_heads, PAGE, head_dim]);
+    let q = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let out = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let good_sel = UnifiedTensor::from_u32(&g.ctx, &[0u32], &[1]);
+    let good_pages = UnifiedTensor::from_u32(&g.ctx, &[0u32], &[1]);
+    let bad_f32 = UnifiedTensor::new(&g.ctx, &[0.0f32], &[1]);
+    let bad_f16 = UnifiedTensor::zeros_f16(&g.ctx, &[1]);
+    let bad_q8 = UnifiedTensor::from_f32_as_q8(&g.ctx, &[0.0; 32], &[1, 32]).unwrap();
+
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q, &out),
+            (&k, &v),
+            (&bad_f32, 1),
+            (&good_pages, 1),
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q, &out),
+            (&k, &v),
+            (&good_sel, 1),
+            (&bad_f32, 1),
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q, &out),
+            (&k, &v),
+            (&bad_f16, 1),
+            (&good_pages, 1),
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q, &out),
+            (&k, &v),
+            (&good_sel, 1),
+            (&bad_f16, 1),
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q, &out),
+            (&k, &v),
+            (&bad_q8, 1),
+            (&good_pages, 1),
+        )
+        .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_ignores_stale_nans_in_unseen_and_freed_page_slots() {
+    // Stale NaNs left in freed page slots past `len` or before a sliding window
+    // must never multiply by 0.0 and poison attention output.
+    let (_lock, g) = gpu();
+    let shape = (4usize, 2usize, 32usize);
+    let (heads, kv_heads, dim) = shape;
+    let total_elems = 2 * kv_heads * PAGE * dim;
+    let mut k_host = values(total_elems, 401);
+    let mut v_host = values(total_elems, 402);
+
+    // Poison slots 0..3 (before sliding window for position 10 with window=6 -> sees 5..=10)
+    // AND slots 11..PAGE (past len=11 on page 0, simulating a freed page from an older owner).
+    for kvh in 0..kv_heads {
+        for slot in (0..4).chain(11..PAGE) {
+            let base = at(0, kvh, slot, shape);
+            for d in 0..dim {
+                k_host[base + d] = f32::NAN;
+                v_host[base + d] = f32::NAN;
+            }
+        }
+    }
+
+    let q_host = values(heads * dim, 403);
+    let q = UnifiedTensor::new(&g.ctx, &q_host, &[1, heads, dim]);
+    let seq = Sequence {
+        position: 10,
+        rows: 1,
+        pages: vec![0],
+    };
+    let span = PagedSpan {
+        position: 10,
+        rows: 1,
+        first_page: 0,
+        pages: &[0],
+        block: false,
+    };
+    let window = 6usize;
+    let table = PagedRows::new(&g.ctx, &[span], Some(window as u32), (heads, dim)).unwrap();
+
+    for f16 in [false, true] {
+        let mut kh = k_host.clone();
+        let mut vh = v_host.clone();
+        if f16 {
+            for x in kh.iter_mut().chain(&mut vh) {
+                if x.is_finite() {
+                    *x = half(*x);
+                }
+            }
+        }
+        let k = if f16 {
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &kh, &[2, kv_heads, PAGE, dim])
+        } else {
+            UnifiedTensor::new(&g.ctx, &kh, &[2, kv_heads, PAGE, dim])
+        };
+        let v = if f16 {
+            UnifiedTensor::from_f32_as_f16(&g.ctx, &vh, &[2, kv_heads, PAGE, dim])
+        } else {
+            UnifiedTensor::new(&g.ctx, &vh, &[2, kv_heads, PAGE, dim])
+        };
+        let c = Cache {
+            k,
+            v,
+            k_host: kh,
+            v_host: vh,
+        };
+        let out = UnifiedTensor::zeros(&g.ctx, &[1, heads, dim]);
+        g.engine
+            .paged_attention(&g.ctx, &table, &q, (&c.k, &c.v, kv_heads), &out)
+            .unwrap();
+        let got = read(&g.ctx, &out);
+        for head in 0..heads {
+            let want = reference(&c, &q_host, &seq, (0, 10), window, head, shape);
+            let slice = &got[head * dim..(head + 1) * dim];
+            assert_max_abs_diff_le(
+                &format!("freed-page NaN isolation head {head} f16={f16}"),
+                slice,
+                &want,
+                if f16 { 1e-5 } else { 1e-6 },
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn coop_matmul_overflow_marks_only_the_overflowing_row() {
+    // When row 1 of a shared tile overflows f16 (> 65504), row 0 must stay
+    // exact and finite while row 1 gets NaN and the overflow counter increments.
+    let (_lock, g) = gpu();
+    if !g.engine.coop_matmul_active() {
+        eprintln!(
+            "coop_matmul_overflow_marks_only_the_overflowing_row: skipped (adapter {} has no active cooperative matmul)",
+            g.ctx.adapter_info()
+        );
+        return;
+    }
+    let (m, k, n) = (4usize, 64usize, 32usize);
+    let mut a_host = values(m * k, 501);
+    let b_host: Vec<f32> = values(k * n, 502).into_iter().map(half).collect();
+    // Overflow ONLY row 1 (not row 0, 2, or 3).
+    a_host[k + 7] = 70_000.0;
+
+    let a = UnifiedTensor::new(&g.ctx, &a_host, &[m, k]);
+    let b = UnifiedTensor::from_f32_as_f16(&g.ctx, &b_host, &[k, n]);
+    let c = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+    let ov0 = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    g.engine.matmul(&g.ctx, &a, &b, &c);
+    let ov1 = pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap();
+    assert!(ov1 > ov0, "expected coop overflow counter increment");
+
+    let got = read(&g.ctx, &c);
+    assert!(
+        got[n..2 * n].iter().any(|v| v.is_nan()),
+        "overflowing row 1 must be poisoned with NaN"
+    );
+    for row in [0usize, 2, 3] {
+        let mut want = vec![0.0f64; n];
+        for col in 0..n {
+            let mut acc = 0.0f64;
+            for kk in 0..k {
+                acc += f64::from(half(a_host[row * k + kk])) * f64::from(b_host[kk * n + col]);
+            }
+            want[col] = acc;
+        }
+        assert_max_abs_diff_le(
+            &format!("coop sibling row {row} must stay exact and finite"),
+            &got[row * n..(row + 1) * n],
+            &want,
+            1e-4,
+        );
     }
 }
 
@@ -647,4 +982,124 @@ fn paged_attention_selected_guards_bounds_and_extreme_scores() {
         )
         .unwrap();
     assert_eq!(read(&g.ctx, &out_multi), vec![1.0, 2.0, 3.0, 4.0]);
+
+    // NaN in query or any selected key/value must propagate as NaN (never collapse to 0),
+    // both for <= 128 keys (single chunk) and > 128 keys (multi-chunk reduction).
+    let q_nan = UnifiedTensor::new(&g.ctx, &[f32::NAN, 0.0, 0.0, 0.0], &[1, heads * head_dim]);
+    let sel_2 = UnifiedTensor::from_u32(&g.ctx, &[0u32, 1], &[2]);
+    let out_qnan_1 = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_nan, &out_qnan_1),
+            (&k, &v),
+            (&sel_2, 2),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert!(
+        read(&g.ctx, &out_qnan_1).iter().all(|x| x.is_nan()),
+        "single-chunk NaN query must propagate NaN"
+    );
+
+    let mut sel_130 = vec![0u32; 130];
+    sel_130[0] = 1; // key 1 in chunk 0
+    sel_130[129] = 0; // finite key 0 in chunk 1
+    let sel_130_t = UnifiedTensor::from_u32(&g.ctx, &sel_130, &[130]);
+    let out_qnan_m = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_nan, &out_qnan_m),
+            (&k, &v),
+            (&sel_130_t, 130),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert!(
+        read(&g.ctx, &out_qnan_m).iter().all(|x| x.is_nan()),
+        "multi-chunk NaN query must propagate NaN"
+    );
+
+    // Finite query + NaN in selected key 1 alongside finite key 0 (single-chunk and multi-chunk).
+    let mut k_nan_host = k_host.clone();
+    k_nan_host[4] = f32::NAN; // slot 1 key
+    let k_nan = UnifiedTensor::new(&g.ctx, &k_nan_host, &[2, kv_heads, PAGE, head_dim]);
+    let q_fin = UnifiedTensor::new(&g.ctx, &[1.0, 0.0, 0.0, 0.0], &[1, heads * head_dim]);
+    for (label, sel_t, cnt) in [
+        ("single-chunk", &sel_2, 2usize),
+        ("multi-chunk", &sel_130_t, 130),
+    ] {
+        let out_knan = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+        g.engine
+            .paged_attention_selected(
+                &g.ctx,
+                (heads, kv_heads, head_dim),
+                (&q_fin, &out_knan),
+                (&k_nan, &v),
+                (sel_t, cnt),
+                (&pages_01, 1),
+            )
+            .unwrap();
+        assert!(
+            read(&g.ctx, &out_knan).iter().all(|x| x.is_nan()),
+            "{label} NaN key in paged_attention_selected must propagate NaN"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_propagates_nan_score_and_paged_rope_checks_table_head_dim() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (2usize, 1usize, 16usize);
+
+    // Build a 1-page cache where slot 0 has finite K/V and slot 1 has NaN K with finite V.
+    let mut k_host = vec![0.0f32; kv_heads * PAGE * head_dim];
+    let mut v_host = vec![0.0f32; kv_heads * PAGE * head_dim];
+    for d in 0..head_dim {
+        k_host[d] = 0.5;
+        v_host[d] = 1.0 + d as f32;
+        k_host[head_dim + d] = if d == 0 { f32::NAN } else { 0.5 };
+        v_host[head_dim + d] = 2.0 + d as f32;
+    }
+    let k = UnifiedTensor::new(&g.ctx, &k_host, &[1, kv_heads, PAGE, head_dim]);
+    let v = UnifiedTensor::new(&g.ctx, &v_host, &[1, kv_heads, PAGE, head_dim]);
+    let q = UnifiedTensor::new(
+        &g.ctx,
+        &vec![1.0f32; heads * head_dim],
+        &[1, heads * head_dim],
+    );
+    let out = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let span = PagedSpan {
+        position: 1,
+        rows: 1,
+        first_page: 0,
+        pages: &[0],
+        block: false,
+    };
+    let rows = PagedRows::new(&g.ctx, &[span], None, (heads, head_dim)).unwrap();
+    g.engine
+        .paged_attention(&g.ctx, &rows, &q, (&k, &v, kv_heads), &out)
+        .unwrap();
+    assert!(
+        read(&g.ctx, &out).iter().all(|x| x.is_nan()),
+        "paged_attention must propagate NaN score instead of dropping the key"
+    );
+
+    // paged_rope must reject a RopeFreqs table built for a different head_dim.
+    let wrong_freqs = RopeFreqs::new(&g.ctx, &[1.0, 0.5, 0.25, 0.125], 8).unwrap();
+    let x = UnifiedTensor::new(
+        &g.ctx,
+        &vec![1.0f32; heads * head_dim],
+        &[1, heads * head_dim],
+    );
+    let rot = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    let err = g
+        .engine
+        .paged_rope(&g.ctx, &rows, (&x, &rot), (10_000.0, Some(&wrong_freqs)))
+        .unwrap_err();
+    assert!(err.contains("paged_rope"), "unexpected error: {err}");
 }
