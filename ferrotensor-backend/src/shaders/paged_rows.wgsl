@@ -4,7 +4,7 @@
 // Every row of a step has a position in its own sequence and a place in the
 // cache, page * 128 + slot (pr_places, from the host; see paged_attention.wgsl
 // for the layout of a page). paged_rope rotates rows by their positions, and
-// paged_store writes the keys and values of rows to their places. paged.rs writes
+// paged_store writes the keys and values of rows to their places. engine/paged/shaders.rs writes
 // the declarations of the cache and pr_store_k and pr_store_v, which take one
 // vec4, for a cache in f32 or in f16 pairs.
 

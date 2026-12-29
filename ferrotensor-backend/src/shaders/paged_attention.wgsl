@@ -16,7 +16,7 @@
 // paged_attention_reduce: one workgroup per head of a row combines the pages:
 // out = sum_c exp(m_c - M) o_c / sum_c exp(m_c - M) l_c.
 //
-// paged.rs writes out the loops over a workgroup's heads and over the loads that
+// engine/paged/shaders.rs writes out the loops over a workgroup's heads and over the loads that
 // a thread asks for at once: a compiler that does not unroll a long loop keeps
 // its arrays in memory where they should be registers.
 
@@ -25,7 +25,7 @@ const PA_KEYS: u32 = 128u; // positions of a page, and threads of a workgroup
 const PA_NEG: f32 = -1.0e30;
 const PA_STEP: u32 = 8u; // partial outputs a thread of the reduction asks for at once
 // PA_G, PA_D4 (vec4s of a head), PA_P and PA_B (heads whose partial sums are in
-// workgroup memory at once): written by paged.rs.
+// workgroup memory at once): written by engine/paged/shaders.rs.
 %PA_SHAPE%
 const PA_W: u32 = PA_KEYS / PA_G; // threads that reduce the scores of a head
 const PA_TILE: u32 = max(max(PA_G, PA_P * PA_B) * PA_D4, PA_KEYS);

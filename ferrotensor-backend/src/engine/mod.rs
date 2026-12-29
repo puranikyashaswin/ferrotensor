@@ -53,7 +53,10 @@ mod training;
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
-pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use coop::{
+    AutotuneReport, CoopConfig, CoopOverflowScope, CoopTile, AUTOTUNE_ENV,
+    MIN_ROWS as COOP_MIN_ROWS,
+};
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -463,23 +466,13 @@ fn groups64(n: usize) -> (u32, u32, u32) {
     grid((n as u32).div_ceil(64))
 }
 
-/// Largest storage buffer binding accepted by `ctx`, capped to `u32::MAX`
-/// because WGSL kernels address elements with `u32` indices.
-pub(super) fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
-    let limits = ctx.device.limits();
-    limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size)
-        .min(u64::from(u32::MAX))
-}
-
 /// Checks that a storage buffer of `bytes` fits in one binding of `ctx`.
 pub(super) fn check_storage_binding_bytes(
     ctx: &WgpuContext,
     what: &str,
     bytes: u64,
 ) -> Result<(), String> {
-    let limit = storage_binding_limit(ctx);
+    let limit = ComputeEngine::storage_binding_limit(ctx);
     if bytes > limit {
         return Err(format!(
             "{what} takes {bytes} bytes, above the {limit} of one storage binding"
@@ -502,7 +495,11 @@ impl ComputeEngine {
     /// `u32::MAX` for WGSL `u32` indexing.
     #[must_use]
     pub fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
-        storage_binding_limit(ctx)
+        let limits = ctx.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX))
     }
 }
 
@@ -762,7 +759,7 @@ pub struct ComputeEngine {
     sram_loop: sram_loop::Cache,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
-    /// Reusable 4-byte storage stubs bound where a kernel declares an optional
+    /// Reusable 16-byte storage stubs bound where a kernel declares an optional
     /// buffer that is unused by the current dispatch. Distinct read-write stubs
     /// keep dispatches free of writable aliasing and preserve bind-group cacheability.
     stub_read: OnceLock<Buffer>,

@@ -90,8 +90,9 @@ pub trait PagedModel {
     /// A sentence about what the model has that such a step does not support.
     fn layer_shapes(&self) -> Result<Vec<LayerShape>, String>;
 
-    /// The logits (`[outputs.len(), vocab]`) of the rows `outputs` of a step whose
-    /// tokens are `ids`. The keys and values of every row join the cache.
+    /// The logits of the rows `outputs` of a step whose tokens are `ids`
+    /// (`[outputs.len(), vocab]` or `[1, outputs.len(), vocab]`; ignored when
+    /// `outputs` is empty). The keys and values of every row join the cache.
     ///
     /// # Errors
     /// When a device is lost between two parts of the model.
@@ -119,6 +120,13 @@ pub trait PagedModel {
     /// Vocabulary width of the logits [`forward_step`](Self::forward_step) returns
     /// in one storage buffer, if unsplit.
     fn vocab_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Widest per-row `f32` activation tensor bound in one storage buffer during
+    /// [`forward_step`](Self::forward_step) (for example hidden size or feed-forward
+    /// intermediate width), excluding logits.
+    fn widest_row(&self) -> Option<usize> {
         None
     }
 }
@@ -262,8 +270,9 @@ impl PagedCache {
             }
             let (ctx, engine) = self.homes[shape.device].on(engine);
             let make = || {
-                // A new buffer reads as zeros. The attention kernels guard loads to the
-                // visible range, so unseen slots are not read.
+                // A new buffer reads as zeros. Value loads are guarded to the visible
+                // range `low..len`, and key loads stop at `len` (keys before a sliding
+                // window are read and masked out to `PA_NEG`).
                 let shape = [pages, shape.kv_heads, PAGE, shape.head_dim];
                 UnifiedTensor::empty_unpooled(ctx, &shape, self.dtype)
             };
@@ -371,8 +380,14 @@ pub struct Conversations {
     limits: CacheLimits,
     /// The most pages of each pool.
     caps: Vec<usize>,
-    /// Last observed cooperative f16 overflow count per device home.
-    last_coop_overflows: Vec<Option<u64>>,
+}
+
+/// Validates user-supplied [`CacheLimits`] before building a cache.
+fn validate_cache_limits(limits: &CacheLimits) -> Result<(), String> {
+    if limits.chunk == 0 {
+        return Err("cache chunk size must be at least 1".to_string());
+    }
+    Ok(())
 }
 
 /// Resolves the paged KV cache dtype, falling back from `FP16` to `FP32` when
@@ -439,7 +454,7 @@ impl Conversations {
         engine: &ComputeEngine,
         limits: CacheLimits,
     ) -> Result<Self, String> {
-        Self::new_with_ready(model, engine, limits, |cache, shape, is_half| {
+        Self::new_with_ready(model, limits, |cache, shape, is_half| {
             let (ctx, eng) = cache.homes[shape.device].on(engine);
             eng.paged_attention_ready(ctx, (shape.heads, shape.kv_heads, shape.head_dim), is_half)
         })
@@ -447,10 +462,10 @@ impl Conversations {
 
     fn new_with_ready(
         model: &dyn PagedModel,
-        _engine: &ComputeEngine,
         mut limits: CacheLimits,
         is_ready: impl Fn(&PagedCache, &LayerShape, bool) -> bool,
     ) -> Result<Self, String> {
+        validate_cache_limits(&limits)?;
         let (homes, shapes) = (Home::of(model), model.layer_shapes()?);
         if shapes.iter().any(|shape| shape.device >= homes.len()) {
             return Err(format!(
@@ -503,17 +518,16 @@ impl Conversations {
             ));
         };
         let limits = CacheLimits { context, ..limits };
-        let homes_len = cache.homes.len();
         Ok(Self {
             cache,
             book,
             limits,
             caps,
-            last_coop_overflows: vec![None; homes_len],
         })
     }
 
-    /// The limits it was made with.
+    /// The active cache limits (`context` may be shorter than requested to fit the
+    /// model or memory budget, and `dtype` may have fallen back from `FP16` to `FP32`).
     #[must_use]
     pub fn limits(&self) -> &CacheLimits {
         &self.limits
@@ -562,6 +576,7 @@ impl Conversations {
         prompt: &[u32],
         total: usize,
     ) -> Result<Begin, Refused> {
+        self.book.reclaim_dropped();
         let total = total.max(prompt.len());
         let need = self.book.need(total);
         if total > self.limits.context || need.iter().zip(&self.caps).any(|(&n, &cap)| n > cap) {
@@ -643,6 +658,7 @@ impl Conversations {
         engine: &ComputeEngine,
         parts: &mut [Part<'_>],
     ) -> Result<Option<Tensor>, String> {
+        self.book.reclaim_dropped();
         let mut total_rows = 0usize;
         let mut total_outputs = 0usize;
         for part in parts.iter() {
@@ -660,7 +676,25 @@ impl Conversations {
                     .ok_or_else(|| "step output row count overflows".to_string())?;
             }
         }
+        if let Some(vocab) = model.vocab_size() {
+            for (part_idx, part) in parts.iter().enumerate() {
+                let base_pos = part.sequence.len();
+                for (tok_idx, &id) in part.ids.iter().enumerate() {
+                    if (id as usize) >= vocab {
+                        return Err(format!(
+                            "token id {id} at part {part_idx} index {tok_idx} (position {}) \
+                             is outside vocabulary size {vocab}",
+                            base_pos + tok_idx
+                        ));
+                    }
+                }
+            }
+        }
         if total_rows > 0 {
+            let mut min_limit = ComputeEngine::storage_binding_limit(model.device());
+            for home in &self.cache.homes {
+                min_limit = min_limit.min(ComputeEngine::storage_binding_limit(&home.ctx));
+            }
             for shape in &self.cache.layout.shapes {
                 let width = shape
                     .heads
@@ -670,12 +704,18 @@ impl Conversations {
                     ComputeEngine::storage_binding_limit(&self.cache.homes[shape.device].ctx);
                 check_row_binding("attention activations", total_rows, width, limit)?;
             }
+            if let Some(width) = model.widest_row() {
+                check_row_binding("step activations", total_rows, width, min_limit)?;
+            }
             if total_outputs > 0 {
                 if let Some(vocab) = model.vocab_size() {
                     let limit = ComputeEngine::storage_binding_limit(model.device());
                     check_row_binding("logits", total_outputs, vocab, limit)?;
                 }
             }
+        }
+        for part in parts.iter() {
+            self.book.goes_on(part.sequence, part.ids.len())?;
         }
         for (i, part) in parts.iter_mut().enumerate() {
             if let Err(err) = self.book.extend(part.sequence, part.ids.len()) {
@@ -720,44 +760,34 @@ impl Conversations {
             groups: &groups,
             positions: &positions,
         };
-        // Track cooperative kernel dispatches on CPU (0 GPU waits when no cooperative
-        // kernel runs, 1 wait per step when one does). On an overflow, permanently
-        // disable cooperative kernels on the overflowing engine(s) with a warning and
-        // rerun forward_step once over the exact same uncommitted KV slots on f32.
+        // Scope cooperative f16 overflow detection to this step via GPU-side counter
+        // snapshots (0 GPU waits when no cooperative kernel runs, 1 wait per step when
+        // one does). On an overflow in this step, permanently disable cooperative
+        // kernels on the overflowing engine(s) with a warning and rerun forward_step
+        // once over the exact same uncommitted KV slots on f32.
         let run_result: Result<Tensor, String> = (|| {
-            let mut dispatches_before = Vec::with_capacity(self.cache.homes.len());
-            for (h_idx, home) in self.cache.homes.iter().enumerate() {
-                let (ctx, eng) = home.on(engine);
-                let count = eng.coop_dispatches();
-                if self.last_coop_overflows[h_idx].is_none() {
-                    let initial = if count == 0 {
-                        0
-                    } else {
-                        pollster::block_on(eng.coop_f16_overflows(ctx))
-                            .map_err(|e| format!("reading cooperative overflow counter: {e}"))?
-                    };
-                    self.last_coop_overflows[h_idx] = Some(initial);
-                }
-                dispatches_before.push(count);
-            }
+            let scopes: Vec<_> = self
+                .cache
+                .homes
+                .iter()
+                .map(|home| {
+                    let (ctx, eng) = home.on(engine);
+                    eng.begin_coop_overflow_scope(ctx)
+                })
+                .collect();
             let mut logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
             let mut overflowed = false;
-            for (h_idx, &before_dispatches) in dispatches_before.iter().enumerate() {
-                let (ctx, eng) = self.cache.homes[h_idx].on(engine);
-                if eng.coop_dispatches() > before_dispatches {
-                    let after = pollster::block_on(eng.coop_f16_overflows(ctx))
-                        .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
-                    let before = self.last_coop_overflows[h_idx].unwrap_or(0);
-                    self.last_coop_overflows[h_idx] = Some(after);
-                    if after > before {
-                        log::warn!(
-                            "f16 overflow in cooperative-matrix kernel during paged step ({} event(s)); \
-                             disabling cooperative-matrix kernels and repeating the step on the f32 kernels",
-                            after - before
-                        );
-                        eng.disable_coop();
-                        overflowed = true;
-                    }
+            for (home, scope) in self.cache.homes.iter().zip(scopes) {
+                let (ctx, eng) = home.on(engine);
+                let delta = pollster::block_on(eng.finish_coop_overflow_scope(ctx, scope))
+                    .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
+                if delta > 0 {
+                    log::warn!(
+                        "f16 overflow in cooperative-matrix kernel during paged step ({delta} event(s)); \
+                         disabling cooperative-matrix kernels and repeating the step on the f32 kernels"
+                    );
+                    eng.disable_coop();
+                    overflowed = true;
                 }
             }
             if overflowed {
@@ -806,7 +836,8 @@ impl Conversations {
     }
 
     /// Keeps the pages of `sequence` for the next turn of its conversation.
-    pub fn keep(&mut self, _engine: &ComputeEngine, sequence: &Sequence) {
+    pub fn keep(&mut self, sequence: &Sequence) {
+        self.book.reclaim_dropped();
         let _ = self.book.keep(sequence);
     }
 
@@ -820,8 +851,8 @@ impl Conversations {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::{
-        check_row_binding, resolve_paged_cache_dtype, CacheLimits, Conversations, LayerShape,
-        PagedModel, Part, Step, Wanted,
+        check_row_binding, resolve_paged_cache_dtype, validate_cache_limits, CacheLimits,
+        Conversations, LayerShape, PagedModel, Part, Step, Wanted,
     };
     use ferrotensor_autograd::Tensor;
     use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
@@ -849,6 +880,19 @@ mod tests {
     }
 
     #[test]
+    fn cache_limits_refuse_zero_chunk() {
+        let zero = CacheLimits {
+            bytes: 4 << 20,
+            context: PAGE,
+            chunk: 0,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        assert!(validate_cache_limits(&zero).is_err());
+        assert!(validate_cache_limits(&CacheLimits { chunk: 1, ..zero }).is_ok());
+    }
+
+    #[test]
     fn step_binding_check_reports_how_many_rows_fit() {
         // 49,152-vocab logits under a 128 MiB storage binding limit: 682 rows fit, 683 fail.
         let limit = 128u64 << 20;
@@ -859,6 +903,14 @@ mod tests {
             err.contains("at most 682 rows fit"),
             "error must state how many rows fit: {err}"
         );
+        // 65,536-wide feed-forward under 128 MiB: 512 rows fit, 513 fail.
+        assert!(check_row_binding("step activations", 512, 65_536, limit).is_ok());
+        let ffn_err = check_row_binding("step activations", 513, 65_536, limit)
+            .expect_err("513 rows of 65,536 f32 activations must exceed 128 MiB");
+        assert!(
+            ffn_err.contains("at most 512 rows fit"),
+            "error must state how many rows fit: {ffn_err}"
+        );
     }
 
     struct SingleLayerPagedModel {
@@ -867,6 +919,105 @@ mod tests {
         kv_heads: usize,
         head_dim: usize,
         vocab: usize,
+        widest: usize,
+        head_proj: Vec<f32>,
+    }
+
+    impl SingleLayerPagedModel {
+        fn new(
+            ctx: Arc<WgpuContext>,
+            heads: usize,
+            kv_heads: usize,
+            head_dim: usize,
+            vocab: usize,
+            widest: usize,
+        ) -> Self {
+            let width = heads * head_dim;
+            let head_proj = (0..width * vocab)
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.05)
+                .collect();
+            Self {
+                ctx,
+                heads,
+                kv_heads,
+                head_dim,
+                vocab,
+                widest,
+                head_proj,
+            }
+        }
+
+        fn row_qkv(&self, ids: &[u32], positions: &[u32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let width = self.heads * self.head_dim;
+            let kv_width = self.kv_heads * self.head_dim;
+            let mut q = Vec::with_capacity(ids.len() * width);
+            let mut k = Vec::with_capacity(ids.len() * kv_width);
+            let mut v = Vec::with_capacity(ids.len() * kv_width);
+            for (&id, &pos) in ids.iter().zip(positions) {
+                let base = (id as usize) * 31 + (pos as usize) * 13;
+                for c in 0..width {
+                    q.push((((base + c * 5) % 17) as f32 - 8.0) * 0.1);
+                }
+                for c in 0..kv_width {
+                    k.push((((base + c * 3 + 1) % 15) as f32 - 7.0) * 0.1);
+                    v.push((((base + c * 7 + 2) % 13) as f32 - 6.0) * 0.15);
+                }
+            }
+            (q, k, v)
+        }
+
+        fn cpu_reference(&self, ids: &[u32], positions: &[u32], outputs: &[u32]) -> Vec<f32> {
+            let (q, k, v) = self.row_qkv(ids, positions);
+            let width = self.heads * self.head_dim;
+            let kv_width = self.kv_heads * self.head_dim;
+            let group = self.heads / self.kv_heads;
+            let scale = (self.head_dim as f64).sqrt().recip();
+            let mut attn = vec![0.0f64; ids.len() * width];
+            for r in 0..ids.len() {
+                for h in 0..self.heads {
+                    let kvh = h / group;
+                    let qh = &q[r * width + h * self.head_dim..][..self.head_dim];
+                    let mut scores = Vec::with_capacity(r + 1);
+                    let mut top = f64::NEG_INFINITY;
+                    for t in 0..=r {
+                        let kt = &k[t * kv_width + kvh * self.head_dim..][..self.head_dim];
+                        let s: f64 = qh
+                            .iter()
+                            .zip(kt)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum::<f64>()
+                            * scale;
+                        top = top.max(s);
+                        scores.push(s);
+                    }
+                    let mut denom = 0.0f64;
+                    let dst = &mut attn[r * width + h * self.head_dim..][..self.head_dim];
+                    for (t, &s) in scores.iter().enumerate() {
+                        let w = (s - top).exp();
+                        denom += w;
+                        let vt = &v[t * kv_width + kvh * self.head_dim..][..self.head_dim];
+                        for d in 0..self.head_dim {
+                            dst[d] += w * f64::from(vt[d]);
+                        }
+                    }
+                    for val in dst.iter_mut() {
+                        *val /= denom;
+                    }
+                }
+            }
+            let mut logits = vec![0.0f32; outputs.len() * self.vocab];
+            for (o_idx, &row) in outputs.iter().enumerate() {
+                let row_attn = &attn[row as usize * width..][..width];
+                for col in 0..self.vocab {
+                    let mut acc = 0.0f64;
+                    for c in 0..width {
+                        acc += row_attn[c] * f64::from(self.head_proj[c * self.vocab + col]);
+                    }
+                    logits[o_idx * self.vocab + col] = acc as f32;
+                }
+            }
+            logits
+        }
     }
 
     impl PagedModel for SingleLayerPagedModel {
@@ -891,6 +1042,10 @@ mod tests {
             Some(self.vocab)
         }
 
+        fn widest_row(&self) -> Option<usize> {
+            Some(self.widest)
+        }
+
         fn forward_step(
             &self,
             engine: &ComputeEngine,
@@ -902,15 +1057,10 @@ mod tests {
             let rows = ids.len();
             let width = self.heads * self.head_dim;
             let kv_width = self.kv_heads * self.head_dim;
-            let q_data: Vec<f32> = (0..rows * width)
-                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
-                .collect();
-            let kv_data: Vec<f32> = (0..rows * kv_width)
-                .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
-                .collect();
+            let (q_data, k_data, v_data) = self.row_qkv(ids, step.positions);
             let q = UnifiedTensor::new(&self.ctx, &q_data, &[rows, width]);
-            let k = UnifiedTensor::new(&self.ctx, &kv_data, &[rows, kv_width]);
-            let v = UnifiedTensor::new(&self.ctx, &kv_data, &[rows, kv_width]);
+            let k = UnifiedTensor::new(&self.ctx, &k_data, &[rows, kv_width]);
+            let v = UnifiedTensor::new(&self.ctx, &v_data, &[rows, kv_width]);
             engine.paged_store(
                 &self.ctx,
                 layer.rows,
@@ -928,7 +1078,12 @@ mod tests {
             if outputs.is_empty() {
                 Ok(Tensor::frozen(self.ctx.clone(), out))
             } else {
-                let logits = UnifiedTensor::zeros(&self.ctx, &[outputs.len(), self.vocab]);
+                let out_tensor = Tensor::frozen(self.ctx.clone(), out);
+                let gathered =
+                    Tensor::gather_rows(&out_tensor, outputs, engine).unwrap_or(out_tensor);
+                let proj = UnifiedTensor::new(&self.ctx, &self.head_proj, &[width, self.vocab]);
+                let logits = UnifiedTensor::empty(&self.ctx, &[outputs.len(), self.vocab]);
+                engine.matmul(&self.ctx, &gathered.data, &proj, &logits);
                 Ok(Tensor::frozen(self.ctx.clone(), logits))
             }
         }
@@ -939,13 +1094,7 @@ mod tests {
     fn runtime_f16_cache_fallback_to_f32_and_wanted_all_binding_limit_on_gpu() {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let engine = ComputeEngine::new(&ctx);
-        let model = SingleLayerPagedModel {
-            ctx: ctx.clone(),
-            heads: 4,
-            kv_heads: 2,
-            head_dim: 16,
-            vocab: 256,
-        };
+        let model = SingleLayerPagedModel::new(ctx.clone(), 4, 2, 16, 256, 64);
         let limits = CacheLimits {
             bytes: 4 << 20,
             context: PAGE,
@@ -953,23 +1102,28 @@ mod tests {
             dtype: DType::FP16,
             max_states: None,
         };
+        // chunk == 0 must be refused where the cache is constructed.
+        assert!(
+            Conversations::new(&model, &engine, CacheLimits { chunk: 0, ..limits }).is_err(),
+            "chunk == 0 must be refused by Conversations::new"
+        );
         // Simulate an adapter where f16 paged attention is unavailable while f32 works:
-        // Conversations must fall back to an actual f32 GPU cache and run cleanly.
-        let mut fallback =
-            Conversations::new_with_ready(&model, &engine, limits, |cache, shape, half| {
-                if half {
-                    false
-                } else {
-                    let (c, e) = cache.homes[shape.device].on(&engine);
-                    e.paged_attention_ready(c, (shape.heads, shape.kv_heads, shape.head_dim), false)
-                }
-            })
-            .expect("f16 cache must fall back to f32 at runtime");
+        // Conversations must fall back to an actual f32 GPU cache and produce exact non-zero logits.
+        let mut fallback = Conversations::new_with_ready(&model, limits, |cache, shape, half| {
+            if half {
+                false
+            } else {
+                let (c, e) = cache.homes[shape.device].on(&engine);
+                e.paged_attention_ready(c, (shape.heads, shape.kv_heads, shape.head_dim), false)
+            }
+        })
+        .expect("f16 cache must fall back to f32 at runtime");
         assert_eq!(fallback.limits().dtype, DType::FP32);
         assert_eq!(fallback.cache.dtype, DType::FP32);
 
+        let prompt = [1u32, 2, 3, 4];
         let mut seq = fallback
-            .begin(&engine, &[1, 2, 3, 4], 16)
+            .begin(&engine, &prompt, 16)
             .expect("begin")
             .sequence;
         let out = fallback
@@ -978,7 +1132,7 @@ mod tests {
                 &engine,
                 &mut [Part {
                     sequence: &mut seq,
-                    ids: &[1, 2, 3, 4],
+                    ids: &prompt,
                     logits: Wanted::Last,
                 }],
             )
@@ -986,12 +1140,27 @@ mod tests {
             .expect("logits returned");
         assert_eq!(out.data.shape, [1, 256]);
         assert_eq!(fallback.cache.pools[0][0].key.dtype, DType::FP32);
-        fallback.advance(&mut seq, &[1, 2, 3, 4]).expect("advance");
+        let got = pollster::block_on(out.data.to_vec(&ctx)).expect("readback");
+        let want = model.cpu_reference(&prompt, &[0, 1, 2, 3], &[3]);
+        let max_mag = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_mag > 1e-2,
+            "fallback model must produce non-zero logits (max_mag={max_mag})"
+        );
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst.is_finite() && worst < 2e-5,
+            "f32 fallback output drifted from CPU reference: max abs diff {worst}"
+        );
+        fallback.advance(&mut seq, &prompt).expect("advance");
         fallback.finish(seq);
 
         // Oversized Wanted::All logits must return Err naming how many rows fit before wgpu panics.
         let limit = ComputeEngine::storage_binding_limit(&ctx);
-        // Choose a large vocab so 4 rows exceed the storage binding limit.
         let huge_vocab = (limit / 12 + 1) as usize;
         let big_model = SingleLayerPagedModel {
             ctx: ctx.clone(),
@@ -999,6 +1168,8 @@ mod tests {
             kv_heads: 2,
             head_dim: 16,
             vocab: huge_vocab,
+            widest: 64,
+            head_proj: Vec::new(),
         };
         let mut big_cache = Conversations::new(
             &big_model,
@@ -1013,7 +1184,7 @@ mod tests {
         )
         .expect("cache");
         let mut big_seq = big_cache
-            .begin(&engine, &[1, 2, 3, 4], 16)
+            .begin(&engine, &prompt, 16)
             .expect("begin")
             .sequence;
         let err = big_cache
@@ -1022,7 +1193,7 @@ mod tests {
                 &engine,
                 &mut [Part {
                     sequence: &mut big_seq,
-                    ids: &[1, 2, 3, 4],
+                    ids: &prompt,
                     logits: Wanted::All,
                 }],
             )
@@ -1031,8 +1202,7 @@ mod tests {
             err.contains("at most") && err.contains("rows fit"),
             "expected row limit guidance, got: {err}"
         );
-        // Failed run must leave zero uncommitted tokens so advance also fails cleanly.
-        assert!(big_cache.advance(&mut big_seq, &[1, 2, 3, 4]).is_err());
+        assert!(big_cache.advance(&mut big_seq, &prompt).is_err());
         big_cache.finish(big_seq);
     }
 }

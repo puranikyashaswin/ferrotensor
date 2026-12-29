@@ -1156,6 +1156,26 @@ impl MLP {
         map
     }
 
+    /// Widest per-row `f32` activation tensor bound in a single storage buffer
+    /// during [`forward`](Self::forward) or [`forward_residual`](Self::forward_residual).
+    pub(crate) fn widest_row(&self) -> usize {
+        let mut width = self
+            .up_proj
+            .out_features()
+            .max(self.down_proj.in_features())
+            .max(self.down_proj.out_features());
+        if let Some(gate) = &self.gate_proj {
+            width = width.max(gate.out_features());
+        }
+        if let Some(group) = self.fused.decode.get() {
+            width = width.max(group.widths.iter().sum());
+        }
+        if let Some(group) = self.fused.get() {
+            width = width.max(group.widths().iter().sum());
+        }
+        width
+    }
+
     /// Only the LoRA adapter tensors (what LoRA fine-tuning updates).
     pub fn lora_params(&self) -> Vec<Tensor> {
         let mut p = Vec::new();

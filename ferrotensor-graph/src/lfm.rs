@@ -1826,6 +1826,31 @@ impl PagedModel for Lfm2Model {
         Some(self.lm_head.out_features())
     }
 
+    fn widest_row(&self) -> Option<usize> {
+        let mut width = self
+            .embed_tokens
+            .data
+            .shape
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(self.lm_head.in_features());
+        for layer in &self.layers {
+            if let Lfm2LayerOp::Attention(attn) = &layer.op {
+                width = width
+                    .max(attn.n_heads * attn.head_dim)
+                    .max(attn.num_kv_heads * attn.head_dim)
+                    .max(attn.q_proj.out_features())
+                    .max(attn.k_proj.out_features())
+                    .max(attn.v_proj.out_features())
+                    .max(attn.o_proj.in_features())
+                    .max(attn.o_proj.out_features());
+            }
+            width = width.max(layer.mlp.widest_row());
+        }
+        Some(width)
+    }
+
     fn forward_step(
         &self,
         engine: &ComputeEngine,
@@ -1833,6 +1858,16 @@ impl PagedModel for Lfm2Model {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
+        let embed_vocab = self.embed_tokens.data.shape.first().copied().unwrap_or(0);
+        if let Some((idx, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, &id)| (id as usize) >= embed_vocab)
+        {
+            return Err(format!(
+                "token id {id} at step index {idx} is outside embedding table size {embed_vocab}"
+            ));
+        }
         let ctx = self.embed_tokens.ctx.clone();
         let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
         for (i, layer) in self.layers.iter().enumerate() {
