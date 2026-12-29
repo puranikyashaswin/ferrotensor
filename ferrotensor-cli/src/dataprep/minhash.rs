@@ -82,6 +82,41 @@ pub(crate) struct Permutations {
     b: [u64; HASHES],
 }
 
+/// Sorted, deduplicated XXH64 hashes of the 5-word shingles of `words`.
+pub(crate) fn shingles(words: &[&str]) -> Vec<u64> {
+    if words.len() < SHINGLE {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    let mut out = Vec::with_capacity(words.len() - SHINGLE + 1);
+    for w in words.windows(SHINGLE) {
+        buf.clear();
+        for (i, word) in w.iter().enumerate() {
+            if i != 0 {
+                buf.push(' ');
+            }
+            buf.push_str(word);
+        }
+        out.push(xxh64(buf.as_bytes()));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Sorted, deduplicated 5-word shingles of a prompt and response with a NUL boundary token
+/// between them so moving words across the border changes the shingles.
+pub(crate) fn exchange_shingles(prompt_words: &[&str], response_words: &[&str]) -> Vec<u64> {
+    if prompt_words.len() + response_words.len() < SHINGLE {
+        return Vec::new();
+    }
+    let mut combined = Vec::with_capacity(prompt_words.len() + 1 + response_words.len());
+    combined.extend_from_slice(prompt_words);
+    combined.push("\0");
+    combined.extend_from_slice(response_words);
+    shingles(&combined)
+}
+
 impl Permutations {
     /// DataTrove's `MinhashDedupSignature.parameters` for the default config.
     pub(crate) fn new() -> Self {
@@ -99,19 +134,18 @@ impl Permutations {
 
     /// The signature of `words`, or `None` when there are fewer words than a shingle holds.
     pub(crate) fn signature(&self, words: &[&str]) -> Option<[u64; HASHES]> {
-        if words.len() < SHINGLE {
+        self.signature_from_shingles(&shingles(words))
+    }
+
+    /// The signature of precomputed shingle hashes, or `None` when empty.
+    pub(crate) fn signature_from_shingles(&self, shingles: &[u64]) -> Option<[u64; HASHES]> {
+        if shingles.is_empty() {
             return None;
         }
-        let mut shingles: Vec<u64> = words
-            .windows(SHINGLE)
-            .map(|w| xxh64(w.join(" ").as_bytes()))
-            .collect();
-        shingles.sort_unstable();
-        shingles.dedup();
         let mut sig = [u64::MAX; HASHES];
         for (k, slot) in sig.iter_mut().enumerate() {
             let (a, b) = (self.a[k], self.b[k]);
-            for &s in &shingles {
+            for &s in shingles {
                 // numpy multiplies and adds uint64 with wrapping, then takes the remainder.
                 let v = s.wrapping_mul(a).wrapping_add(b) % MERSENNE;
                 *slot = (*slot).min(v);

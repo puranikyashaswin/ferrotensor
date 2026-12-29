@@ -65,7 +65,7 @@ def texts(path):
 
 
 def broken(text):
-    return any(c == "\ufffd" or (unicodedata.category(c) == "Cc" and c not in "\t\n\r") for c in text)
+    return any(c == "\ufffd" or (unicodedata.category(c) == "Cc" and c not in "\t\n\r\x0c") for c in text)
 
 
 def record_of(value, kind):
@@ -97,6 +97,8 @@ def record_of(value, kind):
         elif value.get("instruction") is not None or value.get("output") is not None:
             if any(wrong(k) for k in ("instruction", "output", "input")) or None in (value.get("instruction"), value.get("output")):
                 return None
+            if not value["instruction"].strip():
+                return None
             extra = value.get("input") or ""
             parts, row_kind = [value["instruction"] + ("\n\n" + extra if extra.strip() else ""), value["output"]], "rows"
         elif value.get("text") is not None:
@@ -109,16 +111,20 @@ def record_of(value, kind):
         return None
     if any(broken(p) for p in parts + ([system] if system is not None else [])):
         return None
-    # The response of a row, which near duplicates must share too.
-    return "\n".join(parts), parts[-1]
+    # Return (full text, prompt or None, response) so exact dedup keeps the prompt/response border.
+    if row_kind == "rows":
+        return "\n".join(parts), parts[0], parts[1]
+    return parts[0], None, parts[0]
 
 
 def usable(paths, kind, min_chars, max_chars):
-    """(id, text, near text) of each row that `ferrotensor data` keeps before deduplication."""
+    """(id, text, prompt, near text) of each row that `ferrotensor data` keeps before deduplication."""
     for path in paths:
         if path.endswith(".json"):
             raw = open(path, "rb").read().removeprefix(b"\xef\xbb\xbf")
-            items = [(f"{path}:#{i}", v) for i, v in enumerate(json.loads(raw) if raw.strip() else [], 1)]
+            if not raw.strip():
+                continue
+            items = [(f"{path}:#{i}", v) for i, v in enumerate(json.loads(raw), 1)]
         else:
             items = []
             with open(path, "rb") as f:
@@ -143,10 +149,10 @@ def usable(paths, kind, min_chars, max_chars):
             found = record_of(value, kind)
             if found is None:
                 continue
-            text, near = found
+            text, prompt, near = found
             if (min_chars is not None and len(text) < min_chars) or (max_chars is not None and len(text) > max_chars):
                 continue
-            yield row_id, text, near
+            yield row_id, text, prompt, near
 
 
 def ferrotensor_clusters(out):
@@ -178,12 +184,17 @@ def datatrove_clusters(work, rows, cfg):
     d = lambda *p: os.path.join(work, "datatrove", *p)
     os.makedirs(d("input"), exist_ok=True)
     with open(d("input", "rows.jsonl"), "w", encoding="utf-8") as f:
-        for row_id, text, near in rows:
-            f.write(json.dumps({"id": row_id, "text": text, "near": near}, ensure_ascii=False) + "\n")
+        for row_id, text, prompt, near in rows:
+            f.write(json.dumps({"id": row_id, "text": text, "prompt": prompt, "near": near}, ensure_ascii=False) + "\n")
     def run(stage, steps, tasks=1):
         LocalPipelineExecutor(pipeline=steps, tasks=tasks, workers=1, logging_dir=d("logs", stage)).run()
 
-    exact = ExactDedupConfig(content_getter=lambda doc: simplify_text(doc.text, cfg))
+    def exact_key(doc):
+        if cfg is ROWS:
+            return simplify_text(doc.metadata["prompt"], cfg) + "\0" + simplify_text(doc.metadata["near"], cfg)
+        return simplify_text(doc.text, cfg)
+
+    exact = ExactDedupConfig(content_getter=exact_key)
     run("exact1", [JsonlReader(d("input")), ExactDedupSignature(d("exact_sigs"), config=exact)])
     run("exact2", [ExactFindDedups(d("exact_sigs"), d("exact_dups"), config=exact)])
     run("exact3", [JsonlReader(d("input")), ExactDedupFilter(d("exact_dups"), config=exact), JsonlWriter(d("exact_out"), compression=None, expand_metadata=True)])
@@ -214,8 +225,9 @@ def datatrove_clusters(work, rows, cfg):
 
     # Exact clusters: DataTrove's hash of DataTrove's normalisation; its filter keeps the first.
     exact_groups = collections.defaultdict(list)
-    for row_id, text, _ in rows:
-        exact_groups[xxhash.xxh64_intdigest(simplify_text(text, cfg))].append(row_id)
+    for row_id, text, prompt, near in rows:
+        key = (simplify_text(prompt, cfg) + "\0" + simplify_text(near, cfg)) if cfg is ROWS else simplify_text(text, cfg)
+        exact_groups[xxhash.xxh64_intdigest(key)].append(row_id)
     exact_clusters = {g[0]: set(g[1:]) for g in exact_groups.values() if len(g) > 1}
     kept_ids = [json.loads(line)["id"] for name in sorted(os.listdir(d("exact_out"))) for line in open(d("exact_out", name), encoding="utf-8")]
     assert kept_ids == [g[0] for g in exact_groups.values()] or set(kept_ids) == {g[0] for g in exact_groups.values()}, "exact filter"
@@ -239,7 +251,7 @@ def run(binary, work, *paths):
     rows = list(usable(paths, kind, report["settings"]["min_chars"], report["settings"]["max_chars"]))
     ours = ferrotensor_clusters(out)
     theirs = datatrove_clusters(work, rows, ROWS if kind == "rows" else DOCUMENTS)
-    texts = {row_id: text for row_id, text, _ in rows}
+    texts = {row_id: text for row_id, text, _, _ in rows}
     from importlib.metadata import version
 
     short = lambda row_id: os.path.basename(row_id)
@@ -273,12 +285,12 @@ def run(binary, work, *paths):
 
 
 class Peak:
-    """The most memory (resident set) that a process and its children held at once."""
+    """Peak PSS and RSS of a process and its children measured together across /proc."""
 
     def __init__(self, pid):
         import threading
 
-        self.pid, self.peak, self.done = pid, 0, False
+        self.pid, self.peak_pss, self.peak_rss, self.done = pid, 0, 0, False
         self.thread = threading.Thread(target=self.watch, daemon=True)
         self.thread.start()
 
@@ -291,33 +303,47 @@ class Peak:
                     children[int(stat.rsplit(")", 1)[1].split()[1])].append(int(entry))
                 except OSError:
                     pass
-        total, todo = 0, [self.pid]
+        total_pss, total_rss, todo = 0, 0, [self.pid]
         while todo:
             pid = todo.pop()
             todo.extend(children.get(pid, []))
+            pss = None
+            try:
+                for line in open(f"/proc/{pid}/smaps_rollup"):
+                    if line.startswith("Pss:"):
+                        pss = int(line.split()[1])
+                        break
+            except OSError:
+                pass
+            rss = 0
             try:
                 for line in open(f"/proc/{pid}/status"):
                     if line.startswith("VmRSS:"):
-                        total += int(line.split()[1])
+                        rss = int(line.split()[1])
+                        break
             except OSError:
                 pass
-        return total
+            total_rss += rss
+            total_pss += pss if pss is not None else rss
+        return total_pss, total_rss
 
     def watch(self):
         import time
 
         while not self.done:
-            self.peak = max(self.peak, self.tree_kib())
+            pss, rss = self.tree_kib()
+            self.peak_pss = max(self.peak_pss, pss)
+            self.peak_rss = max(self.peak_rss, rss)
             time.sleep(0.05)
 
     def stop(self):
         self.done = True
         self.thread.join()
-        return self.peak
+        return self.peak_pss, self.peak_rss
 
 
 def measured(command):
-    """Wall seconds and peak MiB of `command`."""
+    """Wall seconds, peak PSS MiB, and peak RSS MiB of `command`."""
     import time
 
     start = time.perf_counter()
@@ -325,7 +351,8 @@ def measured(command):
     peak = Peak(child.pid)
     if child.wait() != 0:
         raise SystemExit(f"failed: {command}")
-    return time.perf_counter() - start, peak.stop() / 1024
+    pss_kib, rss_kib = peak.stop()
+    return time.perf_counter() - start, pss_kib / 1024, rss_kib / 1024
 
 
 def datatrove_pipeline(work, inputs, tasks, cfg):
@@ -358,9 +385,12 @@ def datatrove_pipeline(work, inputs, tasks, cfg):
 def timing(binary, work, runs, tasks, *paths):
     """Both tools in turns on the same files, DataTrove with TASKS tasks; one JSON line a run."""
     import platform
+    from importlib.metadata import version
 
-    cores = len(os.sched_getaffinity(0))
+    threads = len(os.sched_getaffinity(0))
     model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.processor())
+    dt_ver = version("datatrove")
+    spacy_ver = version("spacy")
     inputs = os.path.dirname(os.path.abspath(paths[0]))
     assert all(os.path.dirname(os.path.abspath(p)) == inputs for p in paths), "the files must share one folder"
     for i in range(int(runs)):
@@ -369,9 +399,9 @@ def timing(binary, work, runs, tasks, *paths):
             if tool == "datatrove":
                 command = [sys.executable, "-I", os.path.abspath(__file__), "datatrove-pipeline", out, inputs, tasks]
             else:
-                command = [binary, "data", *paths, "--out", out, "--json"]
-            seconds, mib = measured(command)
-            print(json.dumps({"tool": tool, "run": i, "seconds": round(seconds, 2), "peak_mib": round(mib), "tasks": int(tasks), "cores": cores, "cpu": model, "files": len(paths)}), flush=True)
+                command = [binary, "data", *paths, "--out", out, "--threads", str(tasks), "--json"]
+            seconds, pss_mib, rss_mib = measured(command)
+            print(json.dumps({"tool": tool, "run": i, "seconds": round(seconds, 2), "peak_pss_mib": round(pss_mib), "peak_rss_mib": round(rss_mib), "tasks": int(tasks), "available_threads": threads, "cpu": model, "files": len(paths), "datatrove": dt_ver, "spacy": spacy_ver}), flush=True)
 
 
 def words(path, out):
@@ -410,8 +440,8 @@ def main():
     elif command == "time":
         timing(*args)
     elif command == "measure":
-        seconds, mib = measured(args)
-        print(json.dumps({"command": args, "seconds": round(seconds, 2), "peak_mib": round(mib)}), flush=True)
+        seconds, pss_mib, rss_mib = measured(args)
+        print(json.dumps({"command": args, "seconds": round(seconds, 2), "peak_pss_mib": round(pss_mib), "peak_rss_mib": round(rss_mib)}), flush=True)
     elif command == "datatrove-pipeline":
         work, inputs, tasks = args
         datatrove_pipeline(work, inputs, int(tasks), DOCUMENTS)

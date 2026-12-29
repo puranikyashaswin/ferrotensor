@@ -3,8 +3,9 @@
 //! CRLF. The first non-empty line names the columns: `prompt`, `response` and an optional
 //! `system`, or `instruction`, an optional `input` and `output`.
 
-use super::input::{checked, Invalid, Kind, Record};
+use super::input::{checked, join_instruction, Invalid, Kind, Record};
 use crate::{unmet, Result};
+use ferrotensor_trainer::data::skip_byte_order_mark;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,6 @@ use std::path::{Path, PathBuf};
 /// What the first line may name, for messages.
 const COLUMNS: &str = "`prompt`, `response` and an optional `system`, or `instruction`, an \
                        optional `input` and `output`";
-
-const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// Which field of a CSV record is what.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,16 +122,7 @@ impl Columns {
             } => {
                 let instruction = take(instruction);
                 let output = take(output);
-                let prompt = if instruction.trim().is_empty() {
-                    instruction
-                } else {
-                    match input.map(&mut take) {
-                        Some(extra) if !extra.trim().is_empty() => {
-                            format!("{instruction}\n\n{extra}")
-                        }
-                        _ => instruction,
-                    }
-                };
+                let prompt = join_instruction(instruction, input.map(&mut take));
                 Record::Exchange {
                     prompt,
                     response: output,
@@ -163,9 +153,7 @@ impl CsvReader<BufReader<File>> {
         let file =
             File::open(path).map_err(|e| unmet(format!("cannot open {}: {e}", path.display())))?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
-        if reader.fill_buf()?.starts_with(BYTE_ORDER_MARK) {
-            reader.consume(BYTE_ORDER_MARK.len());
-        }
+        skip_byte_order_mark(&mut reader)?;
         Self::from_reader(reader, path.to_path_buf())
     }
 }
@@ -315,7 +303,9 @@ mod tests {
     type ParsedRow = (u64, std::result::Result<Record, Invalid>);
 
     fn parse_all(bytes: &[u8]) -> Result<(usize, Vec<ParsedRow>)> {
-        let stripped = bytes.strip_prefix(BYTE_ORDER_MARK).unwrap_or(bytes);
+        let stripped = bytes
+            .strip_prefix(&ferrotensor_trainer::data::BYTE_ORDER_MARK)
+            .unwrap_or(bytes);
         let (columns, mut blanks, mut reader) =
             CsvReader::from_reader(Cursor::new(stripped), PathBuf::from("test.csv"))?;
         let mut out = Vec::new();

@@ -26,15 +26,23 @@ use minhash::{Permutations, BANDS, HASHES, ROWS};
 use normalize::Norm;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Invalid rows the report names by file and line; `dropped.jsonl` holds all of them.
 const NAMED_INVALID: usize = 20;
+/// Prompt/response 5-word shingles appearing in at least this many kept rows are treated as
+/// shared template or boilerplate text and excluded from near-duplicate matching.
+const COMMON_SHINGLE_DF: u32 = 8;
+/// Hard ceiling on `--threads` to prevent thread-creation panics or channel-size overflow.
+const MAX_THREADS: usize = 1024;
+/// Monotonic counter so concurrent runs in the same process get distinct staging file names.
+static NEXT_STAGED: AtomicU64 = AtomicU64::new(0);
 
 /// Options for `ferrotensor data`.
 #[derive(Args, Debug)]
@@ -51,7 +59,9 @@ pub struct PrepareArgs {
     /// dropped.jsonl and report.json; made if missing. None of them may exist yet.
     #[arg(long, value_name = "DIR")]
     out: PathBuf,
-    /// Share of the kept rows that goes to the held-out file, rounded to whole rows.
+    /// Probability that each kept row goes to the held-out file (0 to below 1). Each row's side
+    /// depends only on `--seed` and its normalised text, so adding or removing other rows never
+    /// moves it across the split.
     #[arg(long, default_value = "0.05", value_name = "F")]
     eval_fraction: f64,
     /// Seed of the split: the same input, settings and seed give the same files.
@@ -104,26 +114,49 @@ struct ChunkRows {
     blank_lines: usize,
 }
 
-/// The MinHash signature of a row's text and, for a prompt and response row, of its response.
-struct Signatures {
-    text: [u64; HASHES],
-    /// `None` for a document; `Some(None)` for a response without a shingle.
-    response: Option<Option<[u64; HASHES]>>,
+fn bands_agree(a: &[u64; HASHES], b: &[u64; HASHES]) -> bool {
+    a.as_chunks::<ROWS>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<ROWS>().0)
+        .any(|(x, y)| x == y)
 }
 
-impl Signatures {
-    /// Whether two documents, or two rows whose responses share a band.
-    fn responses_agree(&self, other: &Self) -> bool {
-        match (&self.response, &other.response) {
-            (None, None) => true,
-            (Some(Some(a)), Some(Some(b))) => a
-                .as_chunks::<ROWS>()
-                .0
-                .iter()
-                .zip(b.as_chunks::<ROWS>().0)
-                .any(|(x, y)| x == y),
-            _ => false,
-        }
+/// XXH64 of a prompt and response separated by NUL (rejected in valid text), so shifting words
+/// across the prompt/response boundary never hashes equal.
+fn hash_exchange(prompt: &str, response: &str) -> u64 {
+    let mut buf = Vec::with_capacity(prompt.len() + 1 + response.len());
+    buf.extend_from_slice(prompt.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(response.as_bytes());
+    xxh64::xxh64(&buf)
+}
+
+/// Raw shingles and unfiltered signatures of a candidate prompt/response row before common
+/// boilerplate shingles are removed.
+struct RowCandidateData {
+    shingles: Vec<u64>,
+    full: [u64; HASHES],
+    response: [u64; HASHES],
+}
+
+/// Signatures of a candidate prompt/response row used during near-duplicate clustering.
+struct RowSignatures {
+    full: [u64; HASHES],
+    /// Signature over shingles below [`COMMON_SHINGLE_DF`] (equal to `full` when nothing was
+    /// filtered).
+    filtered: [u64; HASHES],
+    response: [u64; HASHES],
+    was_filtered: bool,
+}
+
+impl RowSignatures {
+    fn full_text_agrees(&self, other: &Self) -> bool {
+        (!self.was_filtered && !other.was_filtered) || bands_agree(&self.full, &other.full)
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        bands_agree(&self.response, &other.response) && self.full_text_agrees(other)
     }
 }
 
@@ -136,43 +169,95 @@ struct Judge {
 }
 
 impl Judge {
-    fn norm(record: &Record) -> Norm {
-        match record {
-            Record::Exchange { .. } => Norm::Rows,
-            Record::Document(_) => Norm::Documents,
-        }
+    /// Full MinHash signature of a plain document, if it has a shingle.
+    fn doc_signature(&self, record: &Record) -> Option<[u64; HASHES]> {
+        let Record::Document(text) = record else {
+            return None;
+        };
+        let simplified = normalize::simplify(text, Norm::Documents);
+        self.permutations
+            .signature(&self.english.words(&simplified))
     }
 
-    /// The full signatures of a row: of its text, and of its response.
-    fn signatures(&self, record: &Record) -> Option<Signatures> {
-        let norm = Self::norm(record);
-        let text = self.signature(&normalize::simplify(&record.text(), norm))?;
-        let response = record
-            .response()
-            .map(|r| self.signature(&normalize::simplify(r, norm)));
-        Some(Signatures { text, response })
+    /// Shingles and unfiltered text/response signatures of a candidate prompt/response row.
+    fn row_candidate(&self, record: &Record) -> Option<RowCandidateData> {
+        let Record::Exchange {
+            prompt, response, ..
+        } = record
+        else {
+            return None;
+        };
+        let p = normalize::simplify(prompt, Norm::Rows);
+        let r = normalize::simplify(response, Norm::Rows);
+        let rw = self.english.words(&r);
+        let response_sig = self.permutations.signature(&rw)?;
+        let pw = self.english.words(&p);
+        let shingles = minhash::exchange_shingles(&pw, &rw);
+        let full = self.permutations.signature_from_shingles(&shingles)?;
+        Some(RowCandidateData {
+            shingles,
+            full,
+            response: response_sig,
+        })
     }
 
-    /// The MinHash signature of a normalised text, if it has a shingle.
-    fn signature(&self, simplified: &str) -> Option<[u64; HASHES]> {
-        self.permutations.signature(&self.english.words(simplified))
+    /// Shingles of a prompt/response row that appear in `probe`, for exact corpus-wide DF counts.
+    fn row_probe_hits(&self, record: &Record, probe: &HashSet<u64>) -> Vec<u64> {
+        let Record::Exchange {
+            prompt, response, ..
+        } = record
+        else {
+            return Vec::new();
+        };
+        let p = normalize::simplify(prompt, Norm::Rows);
+        let r = normalize::simplify(response, Norm::Rows);
+        let pw = self.english.words(&p);
+        let rw = self.english.words(&r);
+        minhash::exchange_shingles(&pw, &rw)
+            .into_iter()
+            .filter(|s| probe.contains(s))
+            .collect()
     }
 
     /// The fate, hash and band keys of a row that was read.
     fn judge(&self, record: &Record) -> (Fate, u64, Option<[u64; BANDS]>) {
-        let chars = record.text().chars().count();
+        let chars = record.char_count();
         if self.min_chars.is_some_and(|min| chars < min) {
             return (Fate::TooShort, 0, None);
         }
         if self.max_chars.is_some_and(|max| chars > max) {
             return (Fate::TooLong, 0, None);
         }
-        let simplified = normalize::simplify(&record.text(), Self::norm(record));
-        let hash = xxh64::xxh64(simplified.as_bytes());
-        let bands = self
-            .signature(&simplified)
-            .map(|sig| minhash::band_keys(&sig));
-        (Fate::Kept, hash, bands)
+        match record {
+            Record::Document(text) => {
+                let simplified = normalize::simplify(text, Norm::Documents);
+                let hash = xxh64::xxh64(simplified.as_bytes());
+                let bands = self
+                    .permutations
+                    .signature(&self.english.words(&simplified))
+                    .map(|sig| minhash::band_keys(&sig));
+                (Fate::Kept, hash, bands)
+            }
+            Record::Exchange {
+                prompt, response, ..
+            } => {
+                let p = normalize::simplify(prompt, Norm::Rows);
+                let r = normalize::simplify(response, Norm::Rows);
+                let hash = hash_exchange(&p, &r);
+                let rw = self.english.words(&r);
+                // A row whose response has fewer than SHINGLE words can never match responses.
+                let bands = if rw.len() < minhash::SHINGLE {
+                    None
+                } else {
+                    let pw = self.english.words(&p);
+                    let shingles = minhash::exchange_shingles(&pw, &rw);
+                    self.permutations
+                        .signature_from_shingles(&shingles)
+                        .map(|sig| minhash::band_keys(&sig))
+                };
+                (Fate::Kept, hash, bands)
+            }
+        }
     }
 }
 
@@ -278,22 +363,22 @@ fn second_pass(chunk: Chunk, start: usize, fates: &[Row], format: Format, kind: 
     out
 }
 
-/// The full signatures of the rows of a chunk that `wanted` marks, and how many rows it held.
-struct Signed {
-    signatures: Vec<(usize, Signatures)>,
+/// Full signatures of candidate documents in a chunk, and how many rows it held.
+struct SignedDocs {
+    signatures: Vec<(usize, [u64; HASHES])>,
     rows: usize,
     error: Option<String>,
 }
 
-fn signature_pass(
+fn doc_signature_pass(
     chunk: Chunk,
     start: usize,
     wanted: &HashSet<usize>,
     format: Format,
     kind: Kind,
     judge: &Judge,
-) -> Signed {
-    let mut out = Signed {
+) -> SignedDocs {
+    let mut out = SignedDocs {
         signatures: Vec::new(),
         rows: 0,
         error: None,
@@ -306,10 +391,99 @@ fn signature_pass(
         }
         match parse() {
             Ok(record) => {
-                if let Some(sig) = judge.signatures(&record) {
+                if let Some(sig) = judge.doc_signature(&record) {
                     out.signatures.push((index, sig));
                 }
             }
+            Err(_) => {
+                out.error
+                    .get_or_insert_with(|| "a row read again is no longer valid".into());
+            }
+        }
+    });
+    out
+}
+
+/// Candidate shingle and signature data for prompt/response rows in a chunk.
+struct SignedRows {
+    candidates: Vec<(usize, RowCandidateData)>,
+    rows: usize,
+    error: Option<String>,
+}
+
+fn row_candidate_pass(
+    chunk: Chunk,
+    start: usize,
+    wanted: &HashSet<usize>,
+    format: Format,
+    kind: Kind,
+    judge: &Judge,
+) -> SignedRows {
+    let mut out = SignedRows {
+        candidates: Vec::new(),
+        rows: 0,
+        error: None,
+    };
+    visit_rows(chunk, format, kind, |_, parse| {
+        let index = start + out.rows;
+        out.rows += 1;
+        if !wanted.contains(&index) {
+            return;
+        }
+        match parse() {
+            Ok(record) => {
+                if let Some(cand) = judge.row_candidate(&record) {
+                    out.candidates.push((index, cand));
+                }
+            }
+            Err(_) => {
+                out.error
+                    .get_or_insert_with(|| "a row read again is no longer valid".into());
+            }
+        }
+    });
+    out
+}
+
+/// Corpus-wide DF probe hits from non-candidate kept rows in a chunk.
+struct ProbeHits {
+    hits: Vec<u64>,
+    rows: usize,
+    error: Option<String>,
+}
+
+/// Inputs shared across chunks when counting corpus-wide DF of candidate shingles.
+struct ProbeCtx<'a> {
+    rows: &'a [Row],
+    candidates: &'a HashSet<usize>,
+    probe: &'a HashSet<u64>,
+    judge: &'a Judge,
+}
+
+fn row_probe_pass(
+    chunk: Chunk,
+    start: usize,
+    format: Format,
+    kind: Kind,
+    ctx: &ProbeCtx<'_>,
+) -> ProbeHits {
+    let mut out = ProbeHits {
+        hits: Vec::new(),
+        rows: 0,
+        error: None,
+    };
+    visit_rows(chunk, format, kind, |_, parse| {
+        let index = start + out.rows;
+        out.rows += 1;
+        if ctx.rows.get(index).map(|r| r.fate) != Some(Fate::Kept)
+            || ctx.candidates.contains(&index)
+        {
+            return;
+        }
+        match parse() {
+            Ok(record) => out
+                .hits
+                .extend(ctx.judge.row_probe_hits(&record, ctx.probe)),
             Err(_) => {
                 out.error
                     .get_or_insert_with(|| "a row read again is no longer valid".into());
@@ -335,17 +509,24 @@ fn ordered_map<T: Send, R: Send>(
     let (work_rx, work) = (&work_rx, &work);
     std::thread::scope(move |scope| {
         for _ in 0..threads {
-            let done_tx = done_tx.clone();
-            scope.spawn(move || loop {
+            let worker_done_tx = done_tx.clone();
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || loop {
                 let job = match work_rx.lock() {
                     Ok(rx) => rx.recv(),
                     Err(_) => return,
                 };
                 let Ok((seq, item)) = job else { return };
-                if done_tx.send((seq, work(item))).is_err() {
+                if worker_done_tx.send((seq, work(item))).is_err() {
                     return;
                 }
             });
+            if let Err(e) = spawned {
+                drop(work_tx);
+                drop(done_tx);
+                return Err(unmet(format!(
+                    "cannot start {threads} worker threads: {e}; pass a smaller --threads"
+                )));
+            }
         }
         drop(done_tx);
         let mut pending = BTreeMap::new();
@@ -480,12 +661,11 @@ impl Clusters {
     }
 }
 
-/// DataTrove's MinhashDedupBuckets and MinhashDedupCluster on the rows with a full signature:
-/// band by band, rows sorted by (band, row) are paired with the row before when their bands
-/// are equal, and the pairs are joined in that order; a pair of prompt and response rows only
-/// when their responses share a band too. Every row of a cluster but its root is a near
-/// duplicate of the root. Returns the clusters.
-fn drop_near(rows: &mut [Row], signatures: &[(usize, Signatures)]) -> usize {
+/// DataTrove's MinhashDedupBuckets and MinhashDedupCluster on plain documents: band by band,
+/// documents sorted by (band, row) are paired with the document before when their bands are
+/// equal, and the pairs are joined in that order. Every row of a cluster but its root is a near
+/// duplicate of the root. Returns the cluster count.
+fn drop_near_documents(rows: &mut [Row], signatures: &[(usize, [u64; HASHES])]) -> usize {
     let n = signatures.len();
     let mut clusters = Clusters {
         parent: (0..n).collect(),
@@ -494,24 +674,118 @@ fn drop_near(rows: &mut [Row], signatures: &[(usize, Signatures)]) -> usize {
     };
     let mut order: Vec<usize> = (0..n).collect();
     for band in 0..BANDS {
-        let key = |j: usize| &signatures[j].1.text[band * ROWS..(band + 1) * ROWS];
+        let key = |j: usize| &signatures[j].1[band * ROWS..(band + 1) * ROWS];
         order.sort_unstable_by(|&x, &y| {
             key(x)
                 .cmp(key(y))
                 .then(signatures[x].0.cmp(&signatures[y].0))
         });
         for pair in order.windows(2) {
-            if key(pair[0]) == key(pair[1])
-                && signatures[pair[0]]
-                    .1
-                    .responses_agree(&signatures[pair[1]].1)
-            {
+            if key(pair[0]) == key(pair[1]) {
                 clusters.union(pair[0], pair[1]);
             }
         }
     }
+    mark_clusters(rows, &mut clusters, |j| signatures[j].0)
+}
+
+/// Joins every agreeing pair inside one filtered-band bucket of prompt/response rows without
+/// letting an intervening row with another response hide a match, and without quadratic scans on
+/// large buckets.
+fn union_row_group(
+    group: &[usize],
+    signatures: &[(usize, RowSignatures)],
+    clusters: &mut Clusters,
+) {
+    if group.len() <= 32 {
+        for (pos, &a) in group.iter().enumerate() {
+            for &b in &group[pos + 1..] {
+                if signatures[a].1.agrees(&signatures[b].1) {
+                    clusters.union(a, b);
+                }
+            }
+        }
+        return;
+    }
+    let mut sub: Vec<usize> = group.to_vec();
+    let mut text_sub: Vec<usize> = Vec::new();
+    for rb in 0..BANDS {
+        let rkey = |j: usize| &signatures[j].1.response[rb * ROWS..(rb + 1) * ROWS];
+        sub.sort_unstable_by(|&x, &y| {
+            rkey(x)
+                .cmp(rkey(y))
+                .then(signatures[x].0.cmp(&signatures[y].0))
+        });
+        for rgroup in sub.chunk_by(|&x, &y| rkey(x) == rkey(y)) {
+            if rgroup.len() < 2 {
+                continue;
+            }
+            if rgroup.len() <= 32 {
+                for (pos, &a) in rgroup.iter().enumerate() {
+                    for &b in &rgroup[pos + 1..] {
+                        if signatures[a].1.full_text_agrees(&signatures[b].1) {
+                            clusters.union(a, b);
+                        }
+                    }
+                }
+            } else {
+                text_sub.clear();
+                text_sub.extend_from_slice(rgroup);
+                for tb in 0..BANDS {
+                    let tkey = |j: usize| &signatures[j].1.full[tb * ROWS..(tb + 1) * ROWS];
+                    text_sub.sort_unstable_by(|&x, &y| {
+                        tkey(x)
+                            .cmp(tkey(y))
+                            .then(signatures[x].0.cmp(&signatures[y].0))
+                    });
+                    for tgroup in text_sub.chunk_by(|&x, &y| tkey(x) == tkey(y)) {
+                        for pair in tgroup.windows(2) {
+                            clusters.union(pair[0], pair[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Near-duplicate clustering for prompt/response rows over shingles below [`COMMON_SHINGLE_DF`].
+/// Every pair inside a filtered-band bucket is compared and merged when its responses and full
+/// texts also share a band.
+fn drop_near_rows(rows: &mut [Row], signatures: &[(usize, RowSignatures)]) -> usize {
+    let n = signatures.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut clusters = Clusters {
+        parent: (0..n).collect(),
+        size: vec![1; n],
+        joined: vec![false; n],
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    for band in 0..BANDS {
+        let key = |j: usize| &signatures[j].1.filtered[band * ROWS..(band + 1) * ROWS];
+        order.sort_unstable_by(|&x, &y| {
+            key(x)
+                .cmp(key(y))
+                .then(signatures[x].0.cmp(&signatures[y].0))
+        });
+        for group in order.chunk_by(|&x, &y| key(x) == key(y)) {
+            if group.len() >= 2 {
+                union_row_group(group, signatures, &mut clusters);
+            }
+        }
+    }
+    mark_clusters(rows, &mut clusters, |j| signatures[j].0)
+}
+
+fn mark_clusters(
+    rows: &mut [Row],
+    clusters: &mut Clusters,
+    row_of: impl Fn(usize) -> usize,
+) -> usize {
     let mut count = 0;
-    for j in 0..n {
+    for j in 0..clusters.joined.len() {
         if !clusters.joined[j] {
             continue;
         }
@@ -519,26 +793,52 @@ fn drop_near(rows: &mut [Row], signatures: &[(usize, Signatures)]) -> usize {
         if root == j {
             count += 1;
         } else {
-            rows[signatures[j].0].fate = Fate::Near(signatures[root].0);
+            rows[row_of(j)].fate = Fate::Near(row_of(root));
         }
     }
     count
 }
 
-/// Gives each kept row its side. The order comes from the seed and the row's normalised text,
-/// not its place, so a row keeps its side when other rows come or go.
+/// Gives each kept row its side from `--seed` and its normalised-text hash alone, so adding or
+/// removing other rows never moves a row between train and eval (for datasets of 2 or more kept
+/// rows). With a single kept row, `--eval-fraction` below 0.5 keeps it in train and 0.5 or above
+/// sends it to eval (which the caller refuses so no empty training file is written).
 fn split(rows: &mut [Row], fraction: f64, seed: u64) {
+    let kept = rows.iter().filter(|r| r.fate == Fate::Kept).count();
+    if kept == 1 {
+        let side = if fraction >= 0.5 {
+            Fate::Eval
+        } else {
+            Fate::Train
+        };
+        for row in rows.iter_mut() {
+            if row.fate == Fate::Kept {
+                row.fate = side;
+            }
+        }
+        return;
+    }
     let salt = splitmix64(seed);
-    let mut keyed: Vec<(u64, usize)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.fate == Fate::Kept)
-        .map(|(i, r)| (splitmix64(r.hash ^ salt), i))
-        .collect();
-    keyed.sort_unstable();
-    let eval = (fraction * keyed.len() as f64).round() as usize;
-    for (j, &(_, i)) in keyed.iter().enumerate() {
-        rows[i].fate = if j < eval { Fate::Eval } else { Fate::Train };
+    let threshold = if fraction <= 0.0 {
+        0u64
+    } else {
+        // 2^64 is exact in f64; for any fraction in (0.0, 1.0) the product stays below 2^64.
+        let scaled = fraction * 18_446_744_073_709_551_616.0_f64;
+        if scaled >= 18_446_744_073_709_551_616.0_f64 {
+            u64::MAX
+        } else {
+            scaled as u64
+        }
+    };
+    for row in rows.iter_mut() {
+        if row.fate == Fate::Kept {
+            let key = splitmix64(row.hash ^ salt);
+            row.fate = if key < threshold {
+                Fate::Eval
+            } else {
+                Fate::Train
+            };
+        }
     }
 }
 
@@ -595,8 +895,7 @@ struct Outputs {
     report: PathBuf,
 }
 
-/// The report: the first eight counts are those of R4.9-6, and the last seven add up to
-/// `rows_read`.
+/// The report: the seven counts after `rows_read` add up to `rows_read`.
 #[derive(Serialize)]
 struct Report {
     rows_read: usize,
@@ -629,46 +928,147 @@ struct Printed<'a> {
     threads: usize,
 }
 
-/// Files written under temporary names, renamed when all are complete and removed otherwise.
+/// Files written under per-run temporary names, placed at their final paths only when all are
+/// complete, and rolled back (both staging files and any final path this run already placed) if
+/// anything fails before commit finishes.
 struct Staged {
-    files: Vec<(PathBuf, PathBuf)>,
+    run_id: String,
+    pending: Vec<(PathBuf, PathBuf)>,
+    committed: Vec<PathBuf>,
 }
 
 impl Staged {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = NEXT_STAGED.fetch_add(1, Ordering::Relaxed);
+        Self {
+            run_id: format!("{}.{nanos}.{seq}", std::process::id()),
+            pending: Vec::new(),
+            committed: Vec::new(),
+        }
+    }
+
     fn create(&mut self, path: &Path) -> Result<BufWriter<File>> {
         let name = path
             .file_name()
             .map_or_else(|| "out".into(), |n| n.to_string_lossy().into_owned());
-        let temp = path.with_file_name(format!(".{name}.partial"));
-        let file =
-            File::create(&temp).map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
-        self.files.push((temp, path.to_path_buf()));
+        let temp = path.with_file_name(format!(".{name}.{}.partial", self.run_id));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
+        self.pending.push((temp, path.to_path_buf()));
         Ok(BufWriter::with_capacity(1 << 20, file))
     }
 
     fn commit(mut self) -> Result<()> {
-        for (temp, path) in std::mem::take(&mut self.files) {
-            fs::rename(&temp, &path).map_err(|e| {
-                format!(
-                    "cannot rename {} to {}: {e}",
-                    temp.display(),
-                    path.display()
-                )
-            })?;
+        while !self.pending.is_empty() {
+            let (temp, path) = self.pending.remove(0);
+            match fs::hard_link(&temp, &path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&temp);
+                    self.committed.push(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let msg = format!(
+                        "{} exists already; give another --out or move it away",
+                        path.display()
+                    );
+                    self.pending.push((temp, path));
+                    return Err(unmet(msg));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    if let Err(re) = fs::rename(&temp, &path) {
+                        let msg = format!(
+                            "cannot rename {} to {}: {re}",
+                            temp.display(),
+                            path.display()
+                        );
+                        self.pending.push((temp, path));
+                        return Err(msg.into());
+                    }
+                    self.committed.push(path);
+                }
+                Err(e) => {
+                    let msg = format!("cannot move {} to {}: {e}", temp.display(), path.display());
+                    self.pending.push((temp, path));
+                    return Err(msg.into());
+                }
+            }
         }
+        self.committed.clear();
         Ok(())
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        for (temp, _) in &self.files {
+        for (temp, _) in &self.pending {
             // Best effort: the run already failed, and its error is the one to report.
             if fs::remove_file(temp).is_err() {
                 log::warn!("could not remove {}", temp.display());
             }
         }
+        for path in &self.committed {
+            if fs::remove_file(path).is_err() {
+                log::warn!("could not remove {}", path.display());
+            }
+        }
     }
+}
+
+fn format_place(place: &Place) -> String {
+    if let Some(line) = place.line {
+        format!("{}:{line}", place.file)
+    } else if let Some(item) = place.item {
+        format!("{}:item {item}", place.file)
+    } else {
+        place.file.clone()
+    }
+}
+
+fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let mut tail = Vec::new();
+    let mut cur = clean.as_path();
+    let base = loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            break canon;
+        }
+        let Some(name) = cur.file_name() else {
+            break cur.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break cur.to_path_buf();
+        };
+        cur = parent;
+    };
+    let mut out = base;
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    Ok(out)
 }
 
 fn place(files: &[InputFile], row: &Row) -> Place {
@@ -699,11 +1099,107 @@ fn check_args(args: &PrepareArgs) -> Result<usize> {
             )));
         }
     }
+    if let Ok(out_real) = resolve_path(&args.out) {
+        for inp in &args.inputs {
+            if inp.is_dir() {
+                if let Ok(inp_real) = fs::canonicalize(inp) {
+                    if out_real.starts_with(&inp_real) {
+                        return Err(unmet(format!(
+                            "--out {} is inside input directory {}; choose an output directory outside the input",
+                            args.out.display(),
+                            inp.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let max_threads = cpus.saturating_mul(4).clamp(64, MAX_THREADS);
     match args.threads {
         Some(0) => Err(unmet("--threads must be at least 1")),
+        Some(n) if n > max_threads => Err(unmet(format!(
+            "--threads must be between 1 and {max_threads}, not {n}"
+        ))),
         Some(n) => Ok(n),
-        None => Ok(std::thread::available_parallelism().map_or(1, usize::from)),
+        None => Ok(cpus),
     }
+}
+
+fn no_rows_error(report: &Report) -> String {
+    let mut msg = format!(
+        "no row is left to write: {} read, {} invalid",
+        report.rows_read, report.invalid
+    );
+    if report.exact_duplicates > 0 || report.near_duplicates > 0 {
+        msg.push_str(&format!(
+            ", {} exact and {} near duplicates",
+            report.exact_duplicates, report.near_duplicates
+        ));
+    }
+    if report.too_short > 0 {
+        msg.push_str(&format!(", {} too short", report.too_short));
+    }
+    if report.too_long > 0 {
+        msg.push_str(&format!(", {} too long", report.too_long));
+    }
+    if report.rows_read == 0 {
+        if report.files.is_empty() {
+            if let Some(first) = report.skipped_files.first() {
+                msg.push_str(&format!(
+                    "; no readable input file found (first skipped: {}: {})",
+                    first.path, first.reason
+                ));
+            } else {
+                msg.push_str("; no .jsonl, .json, .csv or .txt files found");
+            }
+        } else {
+            msg.push_str("; the input files hold no rows");
+        }
+        return msg;
+    }
+    if report.invalid > 0 {
+        let mut reasons: Vec<(&'static str, usize)> = report
+            .invalid_reasons
+            .iter()
+            .filter(|(_, &n)| n > 0)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let list: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        msg.push_str(" (");
+        msg.push_str(&list.join(", "));
+        if let Some(first) = report.first_invalid.first() {
+            msg.push_str(&format!(
+                "; first {} [{}]",
+                format_place(&first.place),
+                first.reason
+            ));
+        }
+        msg.push(')');
+        let top = if report.invalid_reasons.get("not_utf8").copied().unwrap_or(0) > 0
+            && report
+                .first_invalid
+                .first()
+                .is_some_and(|f| f.reason == "not_utf8")
+        {
+            "not_utf8"
+        } else {
+            reasons.first().map_or("", |(k, _)| *k)
+        };
+        let hint = match top {
+            "not_utf8" => "save the file as UTF-8 (UTF-16 and Latin-1 are not supported)",
+            "not_an_object" => "each .jsonl line must be one JSON object (use .json for a JSON array); expected prompt/response, instruction/output, single-exchange messages, or text",
+            "long_conversation" => "messages takes one user and one assistant turn (optional system first); chats with more than one exchange are left out",
+            "broken_text" => "text holds U+FFFD or a control character other than tab, line feed, carriage return and form feed",
+            "empty" => "prompt, response, instruction and document text must not be blank",
+            "wrong_columns" => "each CSV row must have the same number of columns as the header",
+            _ => "expected prompt/response (optional system), instruction/output (optional input), single-exchange messages (one user and one assistant turn), or text",
+        };
+        msg.push_str("; ");
+        msg.push_str(hint);
+    }
+    msg
 }
 
 /// The one kind the files hold, from the first row of a known shape in each.
@@ -852,29 +1348,138 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     let exact_clusters = drop_exact(&mut rows);
     let candidates = near_candidates(&rows, &bands);
     drop(bands);
-    // The band keys only find candidates; their full signatures, computed again from the text,
-    // give DataTrove's pairs and their order.
-    let mut signatures = Vec::with_capacity(candidates.len());
-    reread(
-        threads,
-        &files,
-        &chunk_rows,
-        |i, start, chunk| signature_pass(chunk, start, &candidates, files[i].format, kind, &judge),
-        |i, expected, signed| {
-            if let Some(e) = signed.error {
-                return Err(format!("{}: {e}", files[i].path.display()).into());
+    let near_clusters = if candidates.is_empty() {
+        0
+    } else if kind == Kind::Documents {
+        // The band keys only find candidates; their full signatures, computed again from the text,
+        // give DataTrove's exact pairs and order.
+        let mut signatures = Vec::with_capacity(candidates.len());
+        reread(
+            threads,
+            &files,
+            &chunk_rows,
+            |i, start, chunk| {
+                doc_signature_pass(chunk, start, &candidates, files[i].format, kind, &judge)
+            },
+            |i, expected, signed| {
+                if let Some(e) = signed.error {
+                    return Err(format!("{}: {e}", files[i].path.display()).into());
+                }
+                if signed.rows != expected {
+                    return Err(
+                        format!("{} changed while it was read", files[i].path.display()).into(),
+                    );
+                }
+                signatures.extend(signed.signatures);
+                Ok(())
+            },
+        )?;
+        drop_near_documents(&mut rows, &signatures)
+    } else {
+        let mut raw_candidates = Vec::with_capacity(candidates.len());
+        let mut shingle_df: HashMap<u64, u32> = HashMap::new();
+        reread(
+            threads,
+            &files,
+            &chunk_rows,
+            |i, start, chunk| {
+                row_candidate_pass(chunk, start, &candidates, files[i].format, kind, &judge)
+            },
+            |i, expected, signed| {
+                if let Some(e) = signed.error {
+                    return Err(format!("{}: {e}", files[i].path.display()).into());
+                }
+                if signed.rows != expected {
+                    return Err(
+                        format!("{} changed while it was read", files[i].path.display()).into(),
+                    );
+                }
+                for (idx, cand) in signed.candidates {
+                    for &s in &cand.shingles {
+                        let entry = shingle_df.entry(s).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    raw_candidates.push((idx, cand));
+                }
+                Ok(())
+            },
+        )?;
+        let kept_total = rows.iter().filter(|r| r.fate == Fate::Kept).count();
+        let probe: HashSet<u64> = shingle_df
+            .iter()
+            .filter(|(_, &n)| (2..COMMON_SHINGLE_DF).contains(&n))
+            .map(|(&s, _)| s)
+            .collect();
+        if !probe.is_empty() && kept_total > candidates.len() {
+            let ctx = ProbeCtx {
+                rows: &rows,
+                candidates: &candidates,
+                probe: &probe,
+                judge: &judge,
+            };
+            reread(
+                threads,
+                &files,
+                &chunk_rows,
+                |i, start, chunk| row_probe_pass(chunk, start, files[i].format, kind, &ctx),
+                |i, expected, probed| {
+                    if let Some(e) = probed.error {
+                        return Err(format!("{}: {e}", files[i].path.display()).into());
+                    }
+                    if probed.rows != expected {
+                        return Err(format!(
+                            "{} changed while it was read",
+                            files[i].path.display()
+                        )
+                        .into());
+                    }
+                    for s in probed.hits {
+                        if let Some(entry) = shingle_df.get_mut(&s) {
+                            *entry = entry.saturating_add(1);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let common: HashSet<u64> = shingle_df
+            .into_iter()
+            .filter(|(_, n)| *n >= COMMON_SHINGLE_DF)
+            .map(|(s, _)| s)
+            .collect();
+        let mut row_sigs = Vec::with_capacity(raw_candidates.len());
+        for (idx, cand) in raw_candidates {
+            if !common.is_empty() && cand.shingles.iter().any(|s| common.contains(s)) {
+                let rare: Vec<u64> = cand
+                    .shingles
+                    .into_iter()
+                    .filter(|s| !common.contains(s))
+                    .collect();
+                if let Some(filtered) = judge.permutations.signature_from_shingles(&rare) {
+                    row_sigs.push((
+                        idx,
+                        RowSignatures {
+                            full: cand.full,
+                            filtered,
+                            response: cand.response,
+                            was_filtered: true,
+                        },
+                    ));
+                }
+            } else {
+                row_sigs.push((
+                    idx,
+                    RowSignatures {
+                        full: cand.full,
+                        filtered: cand.full,
+                        response: cand.response,
+                        was_filtered: false,
+                    },
+                ));
             }
-            if signed.rows != expected {
-                return Err(
-                    format!("{} changed while it was read", files[i].path.display()).into(),
-                );
-            }
-            signatures.extend(signed.signatures);
-            Ok(())
-        },
-    )?;
-    let near_clusters = drop_near(&mut rows, &signatures);
-    drop(signatures);
+        }
+        drop_near_rows(&mut rows, &row_sigs)
+    };
     split(&mut rows, args.eval_fraction, args.seed);
 
     let count = |f: &dyn Fn(Fate) -> bool| rows.iter().filter(|r| f(r.fate)).count();
@@ -938,14 +1543,19 @@ pub fn run(args: PrepareArgs) -> Result<()> {
         out: outputs,
     };
     if report.written_train + report.written_eval == 0 {
+        return Err(unmet(no_rows_error(&report)));
+    }
+    if report.written_train == 0 {
         return Err(unmet(format!(
-            "no row is left to write: {} read, {} invalid, {} exact and {} near duplicates, {} too short, {} too long",
-            report.rows_read, report.invalid, report.exact_duplicates, report.near_duplicates, too_short, too_long
+            "no row is left for training: all {} kept row{} went to eval with --eval-fraction {}; lower --eval-fraction (or use 0) or add more rows",
+            report.written_eval,
+            if report.written_eval == 1 { "" } else { "s" },
+            args.eval_fraction
         )));
     }
 
     // Second pass: the kept rows, read again and written in their input order.
-    let mut staged = Staged { files: Vec::new() };
+    let mut staged = Staged::new();
     let mut train = staged.create(&report.out.train)?;
     let mut eval = staged.create(&report.out.eval)?;
     reread(
@@ -1008,6 +1618,22 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     } else {
         print_summary(&report, seconds);
     }
+    if report.rows_read > 0 && report.near_duplicates * 5 > report.rows_read {
+        let pct = 100.0 * report.near_duplicates as f64 / report.rows_read as f64;
+        if let Some((dup, kept)) = rows.iter().find_map(|r| match r.fate {
+            Fate::Near(k) => Some((place(&files, r), place(&files, &rows[k]))),
+            _ => None,
+        }) {
+            eprintln!(
+                "WARNING: dropped {} of {} rows ({pct:.1}%) as near duplicates; example pair: {} matched {} (see {})",
+                report.near_duplicates,
+                report.rows_read,
+                format_place(&dup),
+                format_place(&kept),
+                report.out.dropped.display(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1040,4 +1666,77 @@ fn print_summary(report: &Report, seconds: f64) {
         report.out.dropped.display(),
         report.out.report.display()
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_cleans_up_committed_and_pending_files_on_later_commit_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-staged-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let first = dir.join("train.jsonl");
+        let second = dir.join("eval.jsonl");
+        let third = dir.join("report.json");
+        // Block the second destination with a directory so placing it fails after the first succeeds.
+        fs::create_dir(&second).expect("create blocking dir");
+
+        let mut staged = Staged::new();
+        staged
+            .create(&first)
+            .expect("stage first")
+            .write_all(b"first\n")
+            .expect("write first");
+        staged
+            .create(&second)
+            .expect("stage second")
+            .write_all(b"second\n")
+            .expect("write second");
+        staged
+            .create(&third)
+            .expect("stage third")
+            .write_all(b"third\n")
+            .expect("write third");
+        assert!(staged.commit().is_err());
+
+        // Nothing from the failed run remains: neither train.jsonl nor any .partial file.
+        let left: Vec<String> = fs::read_dir(&dir)
+            .expect("list dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["eval.jsonl"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_depends_only_on_the_row_hash() {
+        let make = |hashes: &[u64]| -> Vec<Row> {
+            hashes
+                .iter()
+                .enumerate()
+                .map(|(i, &hash)| Row {
+                    file: 0,
+                    line: i as u64 + 1,
+                    hash,
+                    fate: Fate::Kept,
+                })
+                .collect()
+        };
+        let all_hashes: Vec<u64> = (1u64..=1000).map(splitmix64).collect();
+        let mut full = make(&all_hashes);
+        split(&mut full, 0.1, 42);
+        let mut subset = make(&all_hashes[100..900]);
+        split(&mut subset, 0.1, 42);
+        for (a, b) in full[100..900].iter().zip(&subset) {
+            assert_eq!(a.fate, b.fate);
+        }
+    }
 }

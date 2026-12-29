@@ -37,6 +37,8 @@ pub(crate) struct English {
     units: HashSet<&'static str>,
     /// The most characters a suffix other than dots has.
     longest_suffix: usize,
+    /// The longest byte length of any entry in `SPECIAL_CASES`.
+    max_special_len: usize,
 }
 
 fn first_char(s: &str) -> Option<char> {
@@ -78,6 +80,11 @@ impl English {
             .map(|s| s.chars().count())
             .max()
             .unwrap_or(0);
+        let max_special_len = SPECIAL_CASES
+            .iter()
+            .map(|(k, _)| k.len())
+            .max()
+            .unwrap_or(0);
         Self {
             special,
             matched,
@@ -85,6 +92,7 @@ impl English {
             currency: CURRENCY.iter().copied().collect(),
             units: UNITS.iter().copied().collect(),
             longest_suffix,
+            max_special_len,
         }
     }
 
@@ -101,12 +109,16 @@ impl English {
     }
 
     fn is_special(&self, s: &str) -> bool {
-        self.special.contains_key(s)
+        s.len() <= self.max_special_len && self.special.contains_key(s)
     }
 
     /// Pushes the tokens of the special case `range` of `text`, if it is one.
     fn push_special(&self, text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) -> bool {
-        let Some(parts) = self.special.get(&text[range.clone()]) else {
+        let s = &text[range.clone()];
+        if s.len() > self.max_special_len {
+            return false;
+        }
+        let Some(parts) = self.special.get(s) else {
             return false;
         };
         let mut at = range.start;
@@ -252,12 +264,17 @@ impl English {
     fn find_suffix(&self, s: &str) -> usize {
         let trailing_dots = s.bytes().rev().take_while(|&b| b == b'.').count();
         let dots_at = (trailing_dots >= 2).then(|| s.len() - trailing_dots);
-        let count = s.chars().count();
-        let from = count.saturating_sub(self.longest_suffix);
-        let other = s
+        let window_start = if self.longest_suffix == 0 {
+            s.len()
+        } else {
+            s.char_indices()
+                .rev()
+                .nth(self.longest_suffix - 1)
+                .map_or(0, |(i, _)| i)
+        };
+        let other = s[window_start..]
             .char_indices()
-            .skip(from)
-            .map(|(i, _)| i)
+            .map(|(off, _)| window_start + off)
             .find(|&i| self.suffix_at(s, i));
         let start = match (dots_at, other) {
             (Some(d), Some(o)) => Some(d.min(o)),
@@ -585,6 +602,22 @@ mod tests {
         }
         assert!(url_match("www.example.com"));
         assert!(!url_match("lower.Upper"));
+    }
+
+    #[test]
+    fn long_runs_of_punctuation_stay_linear() {
+        let english = English::new();
+        let bangs = "!".repeat(100_000);
+        let words = english.words(&bangs);
+        assert_eq!(words.len(), 100_000);
+        assert!(words.iter().all(|&w| w == "!"));
+
+        let brackets = "\"('".repeat(40_000);
+        let bwords = english.words(&brackets);
+        assert_eq!(bwords.len(), 120_000);
+
+        let dots = ".".repeat(100_000);
+        assert_eq!(english.words(&dots), [dots.as_str()]);
     }
 
     #[test]

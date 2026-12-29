@@ -263,9 +263,10 @@ a dataset with no usable examples or with a line that does not parse (`error` na
 refusing its request (an input that does not exist, a file given by name that is not `.jsonl`, `.json`,
 `.csv` or `.txt`, a `.json` file that is not one array, a `.csv` file that is empty, not UTF-8, has
 other columns or broken RFC 4180 quoting, files that begin with
-different kinds (rows and documents), an output file in `--out` that exists already, an
-`--eval-fraction` outside 0 to below 1, `--min-chars` above `--max-chars`, `--threads 0`, or no
-row left to write; invalid rows themselves are counted and skipped); no GPU adapter;
+different kinds (rows and documents), `--out` inside an input directory, an output file in `--out`
+that exists already, an `--eval-fraction` outside 0 to below 1, `--min-chars` above `--max-chars`,
+`--threads` of 0 or above the worker limit, no row left to write, or no row left for training;
+invalid rows themselves are counted and skipped); no GPU adapter;
 `info --check` when the adapter it would use is a software rasteriser (device
 type `Cpu`: llvmpipe, lavapipe, WARP) and `--allow-software` is not given, or
 when no adapter could be selected;

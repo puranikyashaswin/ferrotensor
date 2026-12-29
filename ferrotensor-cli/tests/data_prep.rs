@@ -49,7 +49,7 @@ fn lines(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The seven counts of R4.9-6 after `rows_read` add up to it.
+/// The seven counts after `rows_read` add up to it.
 fn assert_sum(report: &serde_json::Value) {
     let keys = [
         "invalid",
@@ -73,7 +73,7 @@ fn row(prompt: &str, response: &str) -> String {
 
 #[test]
 fn every_row_is_counted_with_its_reason() {
-    let dir = common::TempDir::new("wp-d-counts");
+    let dir = common::TempDir::new("data-prep-counts");
     let a = dir.path().join("a.jsonl");
     let lines_a = [
         // Line 1, after a byte order mark: kept.
@@ -252,7 +252,7 @@ fn many_rows(path: &Path) -> usize {
 
 #[test]
 fn the_same_input_and_seed_give_the_same_bytes_on_any_number_of_threads() {
-    let dir = common::TempDir::new("wp-d-threads");
+    let dir = common::TempDir::new("data-prep-threads");
     let input = dir.path().join("rows.jsonl");
     many_rows(&input);
     let names = ["train.jsonl", "eval.jsonl", "dropped.jsonl", "report.json"];
@@ -284,7 +284,7 @@ fn the_same_input_and_seed_give_the_same_bytes_on_any_number_of_threads() {
 
 #[test]
 fn no_duplicate_lies_on_both_sides_of_the_split() {
-    let dir = common::TempDir::new("wp-d-sides");
+    let dir = common::TempDir::new("data-prep-sides");
     let input = dir.path().join("rows.jsonl");
     let groups = many_rows(&input);
     let out = dir.path().join("out");
@@ -308,7 +308,11 @@ fn no_duplicate_lies_on_both_sides_of_the_split() {
         }
     }
     assert_eq!(side.len(), groups);
-    assert_eq!(report["written_eval"], 600, "{report}");
+    let eval = report["written_eval"].as_u64().expect("written_eval");
+    assert!(
+        (500..=700).contains(&eval),
+        "expected ~20% of 3000 rows in eval, got {eval}: {report}"
+    );
     let duplicates = (0..3000).filter(|g| g % 3 == 0 || g % 7 == 0).count() as u64 * 2;
     assert_eq!(report["exact_duplicates"].as_u64(), Some(duplicates));
 }
@@ -334,20 +338,22 @@ fn clusters(out: &Path, reason: &str) -> Vec<(String, Vec<String>)> {
     kept.into_iter().collect()
 }
 
-/// The clusters that DataTrove 0.11.0 made of a fixture (`scripts/data_vs_datatrove.py run`).
-/// `documents.jsonl` holds synthetic documents that form seven near-duplicate clusters there and
-/// twenty-five that form none, with a byte order mark, an exact duplicate in other case, accents,
-/// punctuation and spacing, a broken line and a blank one; `rows.jsonl` holds written rows.
-fn datatrove_clusters(name: &str, reason: &str) -> Vec<(String, Vec<String>)> {
+/// Expected clusters from a fixture JSON file. For documents (`documents.datatrove.json`), the
+/// reference was produced by DataTrove 0.11.0 directly; for prompt/response rows
+/// (`rows.expected.json`), the fixture reflects the prompt/response boundary separator, response
+/// band agreement and common-shingle filtering.
+fn fixture_clusters(name: &str, reason: &str, check_datatrove: bool) -> Vec<(String, Vec<String>)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/wp_d")
+        .join("tests/fixtures/data_prep")
         .join(name);
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
-    assert_eq!(
-        json["made_by"],
-        "datatrove 0.11.0, spacy 3.8.21, numpy 2.6.0"
-    );
+    if check_datatrove {
+        assert_eq!(
+            json["made_by"],
+            "datatrove 0.11.0, spacy 3.8.21, numpy 2.6.0"
+        );
+    }
     let mut out: Vec<(String, Vec<String>)> =
         serde_json::from_value(json[reason].clone()).expect("clusters");
     out.sort();
@@ -356,21 +362,21 @@ fn datatrove_clusters(name: &str, reason: &str) -> Vec<(String, Vec<String>)> {
 
 #[test]
 fn near_and_exact_clusters_are_datatroves() {
-    for (name, expected) in [
-        ("documents.jsonl", "documents.datatrove.json"),
-        ("rows.jsonl", "rows.datatrove.json"),
+    for (name, expected, check_datatrove) in [
+        ("documents.jsonl", "documents.datatrove.json", true),
+        ("rows.jsonl", "rows.expected.json", false),
     ] {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wp_d")
+            .join("tests/fixtures/data_prep")
             .join(name);
-        let dir = common::TempDir::new("wp-d-datatrove");
+        let dir = common::TempDir::new("data-prep-datatrove");
         let out = dir.path().join("out");
         let report = data(&[&fixture], &out, &["--eval-fraction", "0.1"]);
         assert_sum(&report);
         for reason in ["exact_duplicate", "near_duplicate"] {
             assert_eq!(
                 clusters(&out, reason),
-                datatrove_clusters(expected, reason),
+                fixture_clusters(expected, reason, check_datatrove),
                 "{name}: {reason}"
             );
         }
@@ -388,23 +394,41 @@ fn near_and_exact_clusters_are_datatroves() {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap_or(serde_json::Value::Null))
             .collect();
-        let text_of = |at: &str| {
+        let row_at = |at: &str| -> &serde_json::Value {
             let line: usize = at
                 .rsplit(':')
                 .next()
                 .and_then(|n| n.parse().ok())
                 .expect("line");
-            let row = &source[line - 1];
-            row["text"].as_str().map_or_else(
-                || row["response"].as_str().expect("response").to_string(),
-                str::to_string,
-            )
+            &source[line - 1]
+        };
+        let written_rows: Vec<serde_json::Value> = if report["kind"] == "rows" {
+            written
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("written row json"))
+                .collect()
+        } else {
+            Vec::new()
         };
         for reason in ["exact_duplicate", "near_duplicate"] {
             for (kept, dropped) in clusters(&out, reason) {
-                assert_eq!(written.matches(&text_of(&kept)).count(), 1, "{kept}");
-                for d in dropped {
-                    assert!(!written.contains(&text_of(&d)), "{d} was written");
+                let kept_row = row_at(&kept);
+                if let Some(doc) = kept_row["text"].as_str() {
+                    assert_eq!(written.matches(doc).count(), 1, "{kept}");
+                    for d in dropped {
+                        let d_doc = row_at(&d)["text"].as_str().expect("doc text");
+                        assert!(!written.contains(d_doc), "{d} was written");
+                    }
+                } else {
+                    assert_eq!(
+                        written_rows.iter().filter(|r| *r == kept_row).count(),
+                        1,
+                        "{kept}"
+                    );
+                    for d in dropped {
+                        let d_row = row_at(&d);
+                        assert!(!written_rows.contains(d_row), "{d} was written");
+                    }
                 }
             }
         }
@@ -413,7 +437,7 @@ fn near_and_exact_clusters_are_datatroves() {
 
 #[test]
 fn rows_that_differ_in_numbers_case_punctuation_or_accents_all_stay() {
-    let dir = common::TempDir::new("wp-d-differ");
+    let dir = common::TempDir::new("data-prep-differ");
     let input = dir.path().join("rows.jsonl");
     let pairs = [
         ("Calculate the sum of 2+2.", "4"),
@@ -439,7 +463,7 @@ fn rows_that_differ_in_numbers_case_punctuation_or_accents_all_stay() {
 
 #[test]
 fn documents_become_text_lines() {
-    let dir = common::TempDir::new("wp-d-docs");
+    let dir = common::TempDir::new("data-prep-docs");
     let txt = dir.path().join("docs.txt");
     // Documents are compared as DataTrove compares them, but numbers count.
     std::fs::write(
@@ -471,7 +495,7 @@ fn documents_become_text_lines() {
 
 #[test]
 fn refuses_before_reading_and_leaves_no_file() {
-    let dir = common::TempDir::new("wp-d-refuse");
+    let dir = common::TempDir::new("data-prep-refuse");
     let rows = dir.path().join("rows.jsonl");
     std::fs::write(&rows, format!("{}\n", row("p", "r"))).expect("write rows");
     let docs = dir.path().join("docs.txt");
@@ -489,7 +513,7 @@ fn refuses_before_reading_and_leaves_no_file() {
     std::fs::create_dir(&busy).expect("mkdir busy");
     std::fs::write(busy.join("train.jsonl"), "keep me\n").expect("write busy");
     let missing = dir.path().join("missing.jsonl");
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 10] = [
         (&[s(&rows), s(&docs)], "one run takes one kind"),
         (&[s(&csv), s(&docs)], "one run takes one kind"),
         (&[s(&tsv)], "not .jsonl, .json, .csv or .txt"),
@@ -502,6 +526,7 @@ fn refuses_before_reading_and_leaves_no_file() {
             "--min-chars",
         ),
         (&[s(&rows), "--threads", "0"], "--threads"),
+        (&[s(&rows), "--threads", "100000"], "--threads"),
     ];
     for (args, message) in cases {
         let mut all = vec!["data", "--out", s(&out), "--json"];
@@ -542,7 +567,7 @@ fn refuses_before_reading_and_leaves_no_file() {
 
 #[test]
 fn csv_rows_are_cleaned_deduplicated_and_split() {
-    let dir = common::TempDir::new("wp-d-csv");
+    let dir = common::TempDir::new("data-prep-csv");
     common::write_tiny_tokenizer(dir.path());
     let prompt_csv = dir.path().join("a.csv");
     // BOM, CRLF, quoted comma, doubled quotes, embedded newline, empty system cell, blank line,
@@ -672,7 +697,7 @@ fn csv_rows_are_cleaned_deduplicated_and_split() {
 
 #[test]
 fn csv_syntax_errors_exit_with_code_2_and_leave_no_file() {
-    let dir = common::TempDir::new("wp-d-csv-bad");
+    let dir = common::TempDir::new("data-prep-csv-bad");
     let out = dir.path().join("out");
     let cases: [(&str, &[u8], &str); 4] = [
         (
@@ -732,7 +757,7 @@ fn tiny_rows(path: &Path) {
 
 #[test]
 fn finetune_reads_the_output_with_no_edit() {
-    let dir = common::TempDir::new("wp-d-reader");
+    let dir = common::TempDir::new("data-prep-reader");
     common::write_tiny_tokenizer(dir.path());
     let input = dir.path().join("raw.jsonl");
     tiny_rows(&input);
@@ -750,16 +775,19 @@ fn finetune_reads_the_output_with_no_edit() {
                 .unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(Some(rows.len() as u64), report[key].as_u64(), "{file}");
     }
-    assert_eq!(report["written_eval"], 10, "{report}");
+    let written_train = report["written_train"].as_u64().expect("written_train");
+    let written_eval = report["written_eval"].as_u64().expect("written_eval");
+    assert_eq!(written_train + written_eval, 40, "{report}");
+    assert!(written_train > 0 && written_eval > 0, "{report}");
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn finetune_trains_on_the_output() {
-    let model = common::TempDir::new("wp-d-model");
+    let model = common::TempDir::new("data-prep-model");
     common::write_tiny_llama(model.path());
     common::write_tiny_tokenizer(model.path());
-    let dir = common::TempDir::new("wp-d-train");
+    let dir = common::TempDir::new("data-prep-train");
     let input = dir.path().join("raw.jsonl");
     tiny_rows(&input);
     let data_dir = dir.path().join("data");
@@ -796,5 +824,405 @@ fn finetune_trains_on_the_output() {
     assert!(
         json["eval_loss_after"].as_f64().is_some_and(f64::is_finite),
         "{json}"
+    );
+}
+
+#[test]
+fn prompt_and_response_boundary_keeps_shifted_rows_apart() {
+    let dir = common::TempDir::new("data-prep-boundary");
+    let input = dir.path().join("rows.jsonl");
+    let body = [
+        row("a b", "c"),
+        row("a", "b c"),
+        row("Complete: the cat sat on", "the mat."),
+        row("Complete: the cat sat on the", "mat."),
+        row(
+            "alpha beta gamma delta epsilon zeta",
+            "eta theta iota kappa lambda mu",
+        ),
+        row(
+            "alpha beta gamma delta epsilon",
+            "zeta eta theta iota kappa lambda mu",
+        ),
+    ]
+    .join("\n");
+    std::fs::write(&input, format!("{body}\n")).expect("write rows");
+    let out = dir.path().join("out");
+    let report = data(&[&input], &out, &["--eval-fraction", "0"]);
+    assert_sum(&report);
+    assert_eq!(report["exact_duplicates"], 0, "{report}");
+    assert_eq!(report["near_duplicates"], 0, "{report}");
+    assert_eq!(report["written_train"], 6, "{report}");
+}
+
+#[test]
+fn shared_template_and_context_rows_stay_and_heavy_near_dups_warn() {
+    let dir = common::TempDir::new("data-prep-boilerplate");
+    let vocab: Vec<String> = (0..150).map(word).collect();
+    let mut state = 7u64;
+    let mut next_words = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                vocab[(state >> 33) as usize % vocab.len()].as_str()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Shared 100-word instruction + 15 unique words + sentence label: every row must stay.
+    let inst = next_words(100);
+    let c2_file = dir.path().join("c2.jsonl");
+    let c2_lines: Vec<String> = (0..200)
+        .map(|i| {
+            let label = if i % 2 == 0 { "positive" } else { "negative" };
+            row(
+                &format!("{inst}\n\nReview: {}", next_words(15)),
+                &format!("The sentiment of this review is {label}."),
+            )
+        })
+        .collect();
+    std::fs::write(&c2_file, format!("{}\n", c2_lines.join("\n"))).expect("write c2");
+    let c2_rep = data(
+        &[&c2_file],
+        &dir.path().join("out-c2"),
+        &["--eval-fraction", "0"],
+    );
+    assert_eq!(c2_rep["near_duplicates"], 0, "{c2_rep}");
+    assert_eq!(c2_rep["written_train"], 200, "{c2_rep}");
+
+    // Shared 300-word passage + unique questions + identical refusal: every row must stay.
+    let ctx = next_words(300);
+    let c5_file = dir.path().join("c5.jsonl");
+    let c5_lines: Vec<String> = (0..120)
+        .map(|_| {
+            row(
+                &format!("{ctx}\n\nQuestion: {}?", next_words(9)),
+                "I do not know, the text does not say it.",
+            )
+        })
+        .collect();
+    std::fs::write(&c5_file, format!("{}\n", c5_lines.join("\n"))).expect("write c5");
+    let c5_rep = data(
+        &[&c5_file],
+        &dir.path().join("out-c5"),
+        &["--eval-fraction", "0"],
+    );
+    assert_eq!(c5_rep["near_duplicates"], 0, "{c5_rep}");
+    assert_eq!(c5_rep["written_train"], 120, "{c5_rep}");
+
+    // True near-duplicate pairs (1 word of 60 changed) are still caught and trigger stderr warning.
+    let n1_file = dir.path().join("n1.jsonl");
+    let mut n1_lines = Vec::new();
+    for _ in 0..100 {
+        let p = next_words(20);
+        let r = next_words(60);
+        let mut r2: Vec<&str> = r.split_whitespace().collect();
+        let replacement = next_words(1);
+        r2[30] = replacement.as_str();
+        n1_lines.push(row(&p, &r));
+        n1_lines.push(row(&p, &r2.join(" ")));
+    }
+    std::fs::write(&n1_file, format!("{}\n", n1_lines.join("\n"))).expect("write n1");
+    let out_n1 = dir.path().join("out-n1");
+    let run = ferrotensor(&[
+        "data",
+        s(&n1_file),
+        "--out",
+        s(&out_n1),
+        "--eval-fraction",
+        "0",
+        "--json",
+    ]);
+    assert!(run.status.success(), "stderr: {}", text(&run.stderr));
+    let n1_rep: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("json");
+    let found = n1_rep["exact_duplicates"].as_u64().expect("exact")
+        + n1_rep["near_duplicates"].as_u64().expect("near");
+    assert!(found >= 95, "expected >= 95 duplicates found, got {n1_rep}");
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("WARNING:")
+            && stderr.contains("near duplicates")
+            && stderr.contains("matched"),
+        "expected loud stderr warning with example pair, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn bucket_compares_all_rows_even_with_unrelated_middle_row() {
+    let dir = common::TempDir::new("data-prep-bucket");
+    let passage = "The river rises in the hills north of the town, runs through three villages \
+                   and the old stone mill, passes under the arched bridge built by the monks, \
+                   and reaches the sea at a wide estuary where fishing boats have moored for \
+                   four hundred years.";
+    let answer_a = "It rises in the hills north of the town and flows past the old mill under \
+                    the stone bridge built by the monks before reaching the wide estuary.";
+    let answer_b = "Completely unrelated reply about baking bread with flour, water, yeast, \
+                    and salt until the crust turns golden brown inside a hot oven.";
+    let answer_c = "It rises in the hills north of the town and flows past the old mill under \
+                    the stone bridge built by the monks before reaching the broad estuary.";
+    let input = dir.path().join("abc.jsonl");
+    let body = [
+        row(&format!("{passage} Question: trace the river?"), answer_a),
+        row(&format!("{passage} Question: how to bake?"), answer_b),
+        row(&format!("{passage} Question: trace the river?"), answer_c),
+    ]
+    .join("\n");
+    std::fs::write(&input, format!("{body}\n")).expect("write abc");
+    let out = dir.path().join("out");
+    let report = data(&[&input], &out, &["--eval-fraction", "0"]);
+    assert_eq!(report["near_duplicates"], 1, "{report}");
+    assert_eq!(report["written_train"], 2, "{report}");
+}
+
+#[test]
+fn split_keeps_rows_on_the_same_side_when_rows_are_added_or_removed() {
+    let dir = common::TempDir::new("data-prep-split-stable");
+    let full_rows: Vec<String> = (0..2000)
+        .map(|i| {
+            row(
+                &format!("Prompt number {} {}", i, word(i)),
+                &format!("Answer {} {}", i, word(i + 500)),
+            )
+        })
+        .collect();
+    let f1 = dir.path().join("full.jsonl");
+    std::fs::write(&f1, format!("{}\n", full_rows.join("\n"))).expect("write full");
+    let f2 = dir.path().join("subset.jsonl");
+    std::fs::write(&f2, format!("{}\n", full_rows[200..].join("\n"))).expect("write subset");
+
+    let out1 = dir.path().join("out1");
+    let out2 = dir.path().join("out2");
+    data(&[&f1], &out1, &["--eval-fraction", "0.1", "--seed", "7"]);
+    data(&[&f2], &out2, &["--eval-fraction", "0.1", "--seed", "7"]);
+
+    let side = |out: &Path, name: &str| -> BTreeSet<String> {
+        std::fs::read_to_string(out.join(name))
+            .expect("read split")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let e1 = side(&out1, "eval.jsonl");
+    let t1 = side(&out1, "train.jsonl");
+    let e2 = side(&out2, "eval.jsonl");
+    let t2 = side(&out2, "train.jsonl");
+    assert!(e1.is_disjoint(&t2), "eval rows moved to train");
+    assert!(t1.is_disjoint(&e2), "train rows moved to eval");
+    assert!(!e2.is_empty() && !t2.is_empty());
+}
+
+#[test]
+fn folder_input_skips_hidden_symlink_loops_and_blank_json_and_refuses_nested_out() {
+    let dir = common::TempDir::new("data-prep-folder");
+    let input = dir.path().join("in");
+    std::fs::create_dir_all(input.join("sub")).expect("mkdir");
+    std::fs::create_dir_all(input.join(".hidden_dir")).expect("mkdir hidden");
+    std::fs::write(
+        input.join("a.jsonl"),
+        format!("{}\n", row("first prompt", "first answer")),
+    )
+    .expect("write a");
+    std::fs::write(
+        input.join("sub/b.jsonl"),
+        format!("{}\n", row("second prompt", "second answer")),
+    )
+    .expect("write b");
+    std::fs::write(
+        input.join(".hidden.jsonl"),
+        format!("{}\n", row("secret", "row")),
+    )
+    .expect("write hidden");
+    std::fs::write(
+        input.join(".hidden_dir/x.jsonl"),
+        format!("{}\n", row("h", "d")),
+    )
+    .expect("write hidden dir");
+    std::fs::write(input.join("notes.md"), "# readme\n").expect("write md");
+    std::fs::write(input.join("blank.json"), "  \n").expect("write blank json");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", input.join("loop1")).expect("symlink 1");
+        std::os::unix::fs::symlink(".", input.join("loop2")).expect("symlink 2");
+    }
+
+    // --out inside the input directory is refused before writing anything.
+    let nested_out = input.join("out");
+    let nested = ferrotensor(&["data", s(&input), "--out", s(&nested_out), "--json"]);
+    assert_eq!(nested.status.code(), Some(2));
+    assert!(text(&nested.stdout).contains("inside input directory"));
+    assert!(!nested_out.exists());
+
+    let out = dir.path().join("out");
+    let report = data(&[&input], &out, &["--eval-fraction", "0"]);
+    assert_eq!(report["rows_read"], 2, "{report}");
+    assert_eq!(report["written_train"], 2, "{report}");
+    let skipped = report["skipped_files"].as_array().expect("skipped_files");
+    let has_skipped = |needle: &str, reason: &str| {
+        skipped.iter().any(|s| {
+            s["path"].as_str().is_some_and(|p| p.ends_with(needle))
+                && s["reason"].as_str().is_some_and(|r| r.contains(reason))
+        })
+    };
+    assert!(has_skipped(".hidden.jsonl", "hidden"), "{skipped:?}");
+    assert!(has_skipped(".hidden_dir", "hidden"), "{skipped:?}");
+    assert!(has_skipped("notes.md", "not .jsonl"), "{skipped:?}");
+    assert!(has_skipped("blank.json", "empty .json"), "{skipped:?}");
+    #[cfg(unix)]
+    {
+        assert!(has_skipped("loop1", "already visited"), "{skipped:?}");
+        assert!(has_skipped("loop2", "already visited"), "{skipped:?}");
+    }
+}
+
+#[test]
+fn form_feed_max_chars_empty_instruction_and_diagnostics() {
+    let dir = common::TempDir::new("data-prep-misc");
+    // Form feed is accepted as whitespace; --max-chars drops long rows; empty instruction with
+    // non-empty input is rejected in .json, .jsonl and .csv alike.
+    let f = dir.path().join("rows.jsonl");
+    std::fs::write(
+        &f,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            row("page 1\x0cpage 2", "ok"),
+            row("short", "reply"),
+            row(
+                "this prompt is much longer than thirty characters",
+                "response"
+            ),
+            serde_json::json!({"instruction": "", "input": "Paris is big.", "output": "yes"})
+        ),
+    )
+    .expect("write rows");
+    let out = dir.path().join("out");
+    let report = data(&[&f], &out, &["--max-chars", "30", "--eval-fraction", "0"]);
+    assert_eq!(report["invalid_reasons"]["broken_text"], 0, "{report}");
+    assert_eq!(report["invalid_reasons"]["empty"], 1, "{report}");
+    assert_eq!(report["too_long"], 1, "{report}");
+    assert_eq!(report["dropped_length"], 1, "{report}");
+    assert_eq!(report["written_train"], 2, "{report}");
+
+    // Empty instruction with input in .json is refused as empty, matching .csv.
+    let empty_inst_json = dir.path().join("empty_inst.json");
+    std::fs::write(
+        &empty_inst_json,
+        serde_json::json!([{"instruction": "", "input": "Paris", "output": "yes"}]).to_string(),
+    )
+    .expect("write json");
+    let run = ferrotensor(&[
+        "data",
+        s(&empty_inst_json),
+        "--out",
+        s(&dir.path().join("out-empty-inst")),
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(2));
+    assert!(
+        text(&run.stdout).contains("empty: 1"),
+        "{}",
+        text(&run.stdout)
+    );
+
+    // Refuses when all kept rows go to eval (no empty training file).
+    let one = dir.path().join("one.jsonl");
+    std::fs::write(
+        &one,
+        format!("{}\n", row("single prompt", "single response")),
+    )
+    .expect("write one");
+    let out_one = dir.path().join("out-one");
+    let run_one = ferrotensor(&[
+        "data",
+        s(&one),
+        "--out",
+        s(&out_one),
+        "--eval-fraction",
+        "0.5",
+        "--json",
+    ]);
+    assert_eq!(run_one.status.code(), Some(2));
+    assert!(
+        text(&run_one.stdout).contains("no row is left for training"),
+        "{}",
+        text(&run_one.stdout)
+    );
+    // With 1 row and default --eval-fraction (0.05 < 0.5), it stays in training.
+    let one_rep = data(&[&one], &dir.path().join("out-one-ok"), &[]);
+    assert_eq!(one_rep["written_train"], 1, "{one_rep}");
+    assert_eq!(one_rep["written_eval"], 0, "{one_rep}");
+
+    // Rich diagnostics when no row is left to write: multi-turn, unknown keys, UTF-16, JSON array.
+    let chats = dir.path().join("chats.jsonl");
+    let chat_line = serde_json::json!({"messages": [
+        {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"}
+    ]})
+    .to_string();
+    std::fs::write(&chats, format!("{chat_line}\n{chat_line}\n")).expect("write chats");
+    let r_chat = ferrotensor(&[
+        "data",
+        s(&chats),
+        "--out",
+        s(&dir.path().join("o-chat")),
+        "--json",
+    ]);
+    assert_eq!(r_chat.status.code(), Some(2));
+    let chat_err = text(&r_chat.stdout);
+    assert!(
+        chat_err.contains("long_conversation: 2") && chat_err.contains("chats.jsonl:1"),
+        "{chat_err}"
+    );
+
+    let keys = dir.path().join("keys.jsonl");
+    std::fs::write(&keys, "{\"question\": \"a\", \"answer\": \"b\"}\n").expect("write keys");
+    let r_keys = ferrotensor(&[
+        "data",
+        s(&keys),
+        "--out",
+        s(&dir.path().join("o-keys")),
+        "--json",
+    ]);
+    assert_eq!(r_keys.status.code(), Some(2));
+    let keys_err = text(&r_keys.stdout);
+    assert!(
+        keys_err.contains("unknown_shape: 1") && keys_err.contains("prompt/response"),
+        "{keys_err}"
+    );
+
+    let arr = dir.path().join("arr.jsonl");
+    std::fs::write(&arr, format!("[{}]\n", row("a", "b"))).expect("write arr");
+    let r_arr = ferrotensor(&[
+        "data",
+        s(&arr),
+        "--out",
+        s(&dir.path().join("o-arr")),
+        "--json",
+    ]);
+    assert_eq!(r_arr.status.code(), Some(2));
+    let arr_err = text(&r_arr.stdout);
+    assert!(
+        arr_err.contains("not_an_object: 1") && arr_err.contains(".json"),
+        "{arr_err}"
+    );
+
+    let utf16 = dir.path().join("utf16.jsonl");
+    let u16_bytes: Vec<u8> = [0xFFu8, 0xFE]
+        .into_iter()
+        .chain(row("hi", "there").encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    std::fs::write(&utf16, u16_bytes).expect("write utf16");
+    let r_u16 = ferrotensor(&[
+        "data",
+        s(&utf16),
+        "--out",
+        s(&dir.path().join("o-u16")),
+        "--json",
+    ]);
+    assert_eq!(r_u16.status.code(), Some(2));
+    let u16_err = text(&r_u16.stdout);
+    assert!(
+        u16_err.contains("not_utf8") && u16_err.contains("UTF-8"),
+        "{u16_err}"
     );
 }

@@ -405,8 +405,8 @@ reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
 ## Clean and split raw data: `data`
 
 `data` turns raw files into a training file and a held-out file that
-`finetune`, `train` and `pretrain` read with no edit, and counts every row it
-reads.
+`finetune` and `train` read with no edit (and `train.txt` for `pretrain`), and
+counts every row it reads.
 
 ```bash
 ferrotensor data raw1.jsonl raw2.json more/ --out data/ --eval-fraction 0.05 --seed 0
@@ -416,15 +416,18 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
 - Input: `.jsonl` (one object a line) and `.json` (one array) with
   `prompt`/`response`[/`system`], `instruction`[/`input`]/`output` (the
   prompt is the instruction, then a blank line and the input when there is
-  one), `messages` (one user and one assistant turn, an optional system turn
+  one; a blank `instruction` is invalid even when `input` is filled),
+  `messages` (one user and one assistant turn, an optional system turn
   first), or `text`; `.csv` (RFC 4180, UTF-8) whose first line names
   `prompt`, `response` and an optional `system`, or `instruction`, an
   optional `input` and `output` (in any order, no other columns; broken
   quoting, invalid UTF-8, an empty file or another header exits with 2 and
   names the line); `.txt` with one document a line. A folder stands for
-  every such file in it and its subfolders, in path order; other files there
-  are listed in the report as `skipped_files`. A byte order mark at the start
-  of a file is skipped.
+  every such file in it and its subfolders, in path order; hidden entries,
+  other extensions, blank `.json` files and already-visited symlinked folders
+  are left out and listed in the report as `skipped_files` (no folder is
+  followed twice). `--out` inside an input folder is refused with exit 2. A
+  UTF-8 byte order mark at the start of a file is skipped.
 - Rows with a prompt and a response are written as `train.jsonl` and
   `eval.jsonl`, `{"prompt", "response"[, "system"]}` a line. Documents are
   written as `train.txt` and `eval.txt`, each followed by a line feed (a
@@ -433,31 +436,31 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   a file is invalid (`other_kind`).
 - A row stops at the first step that drops it: invalid, too short or too long
   (`--min-chars`, `--max-chars`, both off by default), an exact duplicate, a
-  near duplicate. There is no language filter (`dropped_language` is 0): a
-  small word-list filter without an external model file lost 15% of short
-  English rows in testing, and a fastText-equivalent table would add over
-  1 MB of word lists.
+  near duplicate. There is no language filter (`dropped_language` is 0).
 - An invalid row is counted, skipped and named, and the run goes on: raw
   data often holds a few broken lines, and stopping at the first would leave
-  a folder of raw text unusable. The reasons are `not_utf8`, `not_json`,
-  `not_an_object`, `unknown_shape`, `missing_field`, `not_text` (a field that
-  is not a string), `empty` (a blank prompt, response or document),
-  `bad_conversation`, `long_conversation` (more than one exchange; `finetune`
-  reads one), `other_kind`, `broken_text` (U+FFFD, the mark of a wrong
-  decoding, or a control character other than tab, line feed and carriage
-  return) and `wrong_columns` (a CSV row with fewer or more fields than its
-  header). A blank line is not a row; `blank_lines` counts them.
+  a folder of raw text unusable. When no row survives, exit 2 names the
+  invalid reasons with their counts, the first file and line, and the
+  expected shape. The reasons are `not_utf8`, `not_json`, `not_an_object`,
+  `unknown_shape`, `missing_field`, `not_text` (a field that is not a
+  string), `empty` (a blank prompt, instruction, response or document),
+  `bad_conversation`, `long_conversation` (chats of more than one exchange
+  are left out; `finetune` trains on one exchange), `other_kind`,
+  `broken_text` (`U+FFFD` replacement characters or control characters other
+  than tab, line feed, carriage return and form feed `\x0c`) and
+  `wrong_columns` (a CSV row with fewer or more fields than its header). A
+  blank line is not a row; `blank_lines` counts them.
 - Exact duplicates have the same XXH64 hash of their normalised text, as in
-  DataTrove 0.11.0's exact deduplication with `simplify_text` and that
-  setting. Rows of a prompt and a response are compared on the prompt and the
-  response on two lines (the system prompt is left out, since many rows share
-  one) with only the whitespace collapsed: case, punctuation, accents and
+  DataTrove 0.11.0's exact deduplication with `simplify_text`. Rows of a
+  prompt and a response are compared on the normalised prompt and normalised
+  response with a NUL boundary between them (the system prompt is left out,
+  and moving words across the prompt/response border never collapses two
+  rows) with only whitespace collapsed: case, punctuation, accents and
   numbers count, as `x < y` and `x > y`, or `TRUE` and `True`, are different
   answers. Documents are compared as DataTrove compares them, in lower case,
   with punctuation made spaces, whitespace collapsed and accents removed
-  (`TextNormConfig(norm_numbers=False)`), but numbers count there too: with
-  DataTrove's default every number is `0`, and "the sum of 8+5" is a
-  duplicate of "the sum of 2+2". The first row of a cluster is kept.
+  (`TextNormConfig(norm_numbers=False)`), keeping numbers. The first row of a
+  cluster is kept.
 - Near duplicates are found by MinHash with DataTrove 0.11.0's
   `MinhashConfig()`: the normalised text is split into words as spaCy's blank
   English tokenizer splits it (its prefix, suffix, infix, URL and
@@ -466,15 +469,25 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   bands of 8, and rows that share a band are joined in DataTrove's order
   (band by band, by band value, union by size); the first row of the first
   pair wins a tie and is kept. A text of fewer than five words has no
-  shingle and is never a near duplicate. A pair of prompt and response rows
-  counts only when their responses share a band too, so rows that share a
-  long context or a task template but answer something else stay, and so do
-  rows that give the same short answer to different questions.
-- The split is seeded: the same input, settings and seed give the same bytes
-  in every file, with any `--threads` (default: all cores). The held-out
-  share is `--eval-fraction` of the kept rows, rounded. A row's side comes
-  from the seed and its normalised text, not from its place, so it keeps its
-  side when other rows come or go. Kept rows are written in input order.
+  shingle and is never a near duplicate. For prompt and response rows, a
+  boundary token separates prompt and response shingles, 5-word shingles
+  appearing in 8 or more kept rows (shared task instructions, reading
+  passages or boilerplate replies) are ignored during pairing, every pair in
+  a candidate band bucket is checked, and a pair merges only when their
+  responses and full texts also share a band. Plain documents keep exact
+  DataTrove rules. Whenever more than a fifth (`> 20%`) of rows are dropped
+  as near duplicates, stderr prints a warning with the count and one example
+  pair.
+- The split is seeded and row-independent: the same input, settings and seed
+  give the same bytes in every file, with any valid `--threads` (default: all
+  available CPUs, refused above the worker limit). For two or more kept rows,
+  each row goes to the held-out file independently when its seeded hash falls
+  below `--eval-fraction`, so the held-out share stays close to
+  `--eval-fraction` and a row keeps its side whenever other rows are added or
+  removed. With a single kept row, `--eval-fraction` below 0.5 writes it to
+  training and 0.5 or above is refused; any run where no row lands on the
+  training side exits with 2 and writes nothing. Kept rows are written in
+  input order.
 - `dropped.jsonl` holds one line per row that was not written: `file`,
   `line` (or `item` in a `.json` array), `reason` (an invalid reason,
   `too_short`, `too_long`, `exact_duplicate` or `near_duplicate`), and for a
@@ -483,17 +496,30 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   the row its cluster keeps, which is written. `report.json` holds the report
   (`--json` prints it with `seconds` and `threads`). Nothing is written when
   an output file exists already, and nothing is left behind on an error:
-  files are written under temporary names and renamed at the end.
-- Only a few numbers per row stay in memory, not its text; the kept rows are
-  read again from the files when they are written. A `.json` array is read
-  whole. Measured on one 32-core AMD EPYC 7513 node on 356,317 English C4
-  shard-00000 documents (821 MB uncompressed, 32 files, median of three
-  alternating runs, 32 threads/tasks): `ferrotensor data` took 12.81 s and
-  458 MiB peak RSS against DataTrove 0.11.0 at 167.77 s and 5,179 MiB
-  (13.1x faster, 11.3x less memory). On a single file at 1/4, 1/2 and full
-  shard (89,079, 178,158 and 356,317 rows), peak RSS scaled linearly from
-  233 MiB to 316 MiB to 515 MiB (about 1.1 KiB per row above ~140 MiB fixed
-  thread-buffer overhead, roughly 4.8 GB for 10 GB of similar documents).
+  files are written under unique per-run temporary names and placed into
+  their final paths only after all four are complete, rolling back any placed
+  file if a later move fails.
+- Limits:
+  - Chats with more than one user/assistant exchange (`messages` longer than
+    one turn pair plus optional system message) are left out as
+    `long_conversation`.
+  - Near-duplicate detection uses spaCy's blank English word splitting, which
+    splits on spaces and punctuation; in scripts without spaces between words
+    such as Chinese, Japanese and Thai, only exact duplicates are found.
+  - There is no language filter (`dropped_language` is always `0`).
+  - A `.json` array is read into memory in full, and pass 1 keeps per-row
+    hashes, band keys and thread chunk buffers in memory (plus signatures for
+    near-duplicate candidates). On a 64-core AMD EPYC 7513 host with 32
+    threads, single-file peak RSS on 1/4, 1/2 and full English C4
+    shard-00000 (89,079, 178,158 and 356,317 documents) measured 233 MiB,
+    316 MiB and 515 MiB (linearly projected to roughly 4.8 GB for 10 GB of
+    similar documents). On 32 files of that same 356,317-document shard with
+    32 threads/tasks, median wall time over three alternating runs was
+    12.81 s against DataTrove 0.11.0 at 167.77 s (13.1x faster); per-process
+    RSS sums are not directly comparable across DataTrove's multi-process
+    worker tree because shared pages are counted per worker, so
+    `scripts/data_vs_datatrove.py` measures proportional set size (PSS)
+    across the whole process tree.
 
 ## Fine-tune in one command: `finetune`
 

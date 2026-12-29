@@ -3,8 +3,10 @@
 
 use super::csv::{Columns, CsvReader};
 use crate::{unmet, Result};
+use ferrotensor_trainer::data::skip_byte_order_mark;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -12,7 +14,6 @@ use std::path::{Path, PathBuf};
 /// Lines per chunk that one thread works on; a chunk also ends after [`CHUNK_BYTES`].
 const CHUNK_LINES: usize = 1024;
 const CHUNK_BYTES: usize = 8 << 20;
-const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// What one run reads and writes: prompt and response rows, or plain documents.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -125,26 +126,14 @@ impl Record {
         }
     }
 
-    /// The text that duplicates and length are judged on: the prompt and the response on two
-    /// lines, or the document. A system prompt is left out: many rows share one, and it would
-    /// make rows that differ in all else look alike.
-    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+    /// Number of characters used by `--min-chars` and `--max-chars`: prompt, one separator line
+    /// break, and response together for an exchange, or the document itself.
+    pub(crate) fn char_count(&self) -> usize {
         match self {
             Self::Exchange {
                 prompt, response, ..
-            } => format!("{prompt}\n{response}").into(),
-            Self::Document(text) => text.as_str().into(),
-        }
-    }
-
-    /// The response of a row: a pair of rows is a near duplicate only when their responses
-    /// are alike too. Rows that share a long context or a task template but ask and answer
-    /// something else are no duplicates, and neither are rows that give the same short
-    /// answer to different questions.
-    pub(crate) fn response(&self) -> Option<&str> {
-        match self {
-            Self::Exchange { response, .. } => Some(response),
-            Self::Document(_) => None,
+            } => prompt.chars().count() + 1 + response.chars().count(),
+            Self::Document(text) => text.chars().count(),
         }
     }
 
@@ -197,9 +186,26 @@ pub(crate) struct Listing {
     pub(crate) skipped: Vec<(PathBuf, String)>,
 }
 
+/// Whether `path` holds nothing but optional UTF-8 BOM and ASCII whitespace.
+fn is_blank_file(path: &Path) -> Result<bool> {
+    let mut reader = open(path)?;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(true);
+        }
+        if !buf.trim_ascii().is_empty() {
+            return Ok(false);
+        }
+        let n = buf.len();
+        reader.consume(n);
+    }
+}
+
 /// The files that `paths` stand for, in order: a file as given, a folder with every file in
-/// it and its subfolders, sorted by path. Files in a folder that are not read are returned
-/// apart, with the reason.
+/// it and its subfolders, sorted by path. Files or folders that are not read (unsupported
+/// extensions, hidden entries, already-visited symlinked folders, or blank `.json` files) are
+/// returned apart, with the reason.
 ///
 /// # Errors
 ///
@@ -208,13 +214,23 @@ pub(crate) struct Listing {
 pub(crate) fn list_files(paths: &[PathBuf]) -> Result<Listing> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     for path in paths {
         if path.is_dir() {
+            let canon = std::fs::canonicalize(path)
+                .map_err(|e| unmet(format!("cannot open {}: {e}", path.display())))?;
+            if !visited_dirs.insert(canon) {
+                skipped.push((path.clone(), "directory already visited".to_string()));
+                continue;
+            }
             let mut found = Vec::new();
-            walk(path, &mut found)?;
+            walk(path, &mut visited_dirs, &mut found, &mut skipped)?;
             found.sort();
             for file in found {
                 match format_of(&file) {
+                    Ok(Format::JsonArray) if is_blank_file(&file)? => {
+                        skipped.push((file, "empty .json file".to_string()));
+                    }
                     Ok(format) => files.push(InputFile { path: file, format }),
                     Err(why) => skipped.push((file, why)),
                 }
@@ -222,32 +238,59 @@ pub(crate) fn list_files(paths: &[PathBuf]) -> Result<Listing> {
         } else if path.is_file() {
             let format =
                 format_of(path).map_err(|why| unmet(format!("{}: {why}", path.display())))?;
-            files.push(InputFile {
-                path: path.clone(),
-                format,
-            });
+            if format == Format::JsonArray && is_blank_file(path)? {
+                skipped.push((path.clone(), "empty .json file".to_string()));
+            } else {
+                files.push(InputFile {
+                    path: path.clone(),
+                    format,
+                });
+            }
         } else {
             return Err(unmet(format!("{} does not exist", path.display())));
         }
     }
+    skipped.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Listing { files, skipped })
 }
 
-fn walk(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+}
+
+fn walk(
+    dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+    skipped: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| unmet(format!("cannot list {}: {e}", dir.display())))?;
+    let mut paths = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        // Hidden files (editor backups, `.DS_Store`) are not data.
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
+        paths.push(entry?.path());
+    }
+    paths.sort();
+    for path in paths {
+        // Hidden files and directories (editor backups, `.DS_Store`, `.git`) are skipped by name.
+        if is_hidden(&path) {
+            let reason = if path.is_dir() {
+                "hidden directory"
+            } else {
+                "hidden file"
+            };
+            skipped.push((path, reason.to_string()));
             continue;
         }
         if path.is_dir() {
-            walk(&path, found)?;
+            let canon = std::fs::canonicalize(&path)
+                .map_err(|e| unmet(format!("cannot list {}: {e}", path.display())))?;
+            if !visited_dirs.insert(canon) {
+                skipped.push((path, "directory already visited".to_string()));
+                continue;
+            }
+            walk(&path, visited_dirs, found, skipped)?;
         } else if path.is_file() {
             found.push(path);
         }
@@ -342,6 +385,18 @@ fn exchange_of_messages(messages: Value) -> std::result::Result<Record, Invalid>
     }
 }
 
+/// Builds the prompt from `instruction` and optional `input`. A blank instruction is returned as
+/// is so `checked` rejects it as `empty` in `.json`, `.jsonl` and `.csv` alike.
+pub(crate) fn join_instruction(instruction: String, input: Option<String>) -> String {
+    if instruction.trim().is_empty() {
+        return instruction;
+    }
+    match input {
+        Some(extra) if !extra.trim().is_empty() => format!("{instruction}\n\n{extra}"),
+        _ => instruction,
+    }
+}
+
 impl TryFrom<RawRow> for Record {
     type Error = Invalid;
 
@@ -362,10 +417,7 @@ impl TryFrom<RawRow> for Record {
         if row.instruction.is_some() || row.output.is_some() {
             let instruction = required(row.instruction)?;
             let response = required(row.output)?;
-            let prompt = match string(row.input)? {
-                Some(input) if !input.trim().is_empty() => format!("{instruction}\n\n{input}"),
-                _ => instruction,
-            };
+            let prompt = join_instruction(instruction, string(row.input)?);
             return Ok(Self::Exchange {
                 prompt,
                 response,
@@ -380,10 +432,10 @@ impl TryFrom<RawRow> for Record {
 }
 
 /// Text that came through a wrong decoding (U+FFFD) or holds control characters other than
-/// tab, line feed and carriage return.
+/// tab, line feed, carriage return and form feed.
 fn is_broken(text: &str) -> bool {
     text.chars()
-        .any(|c| c == '\u{FFFD}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
+        .any(|c| c == '\u{FFFD}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c')))
 }
 
 pub(crate) fn checked(record: Record, kind: Kind) -> std::result::Result<Record, Invalid> {
@@ -478,9 +530,7 @@ fn open(path: &Path) -> Result<BufReader<File>> {
     let file =
         File::open(path).map_err(|e| unmet(format!("cannot open {}: {e}", path.display())))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
-    if reader.fill_buf()?.starts_with(BYTE_ORDER_MARK) {
-        reader.consume(BYTE_ORDER_MARK.len());
-    }
+    skip_byte_order_mark(&mut reader)?;
     Ok(reader)
 }
 
@@ -661,6 +711,14 @@ mod tests {
         assert_eq!(
             rows("{\"prompt\": \"p\", \"response\": \"a\\u0093b\"}"),
             Err(Invalid::BrokenText)
+        );
+        assert_eq!(
+            rows(r#"{"instruction": "", "input": "only input", "output": "o"}"#),
+            Err(Invalid::Empty)
+        );
+        assert_eq!(
+            rows("{\"prompt\": \"p\", \"response\": \"page 1\\fpage 2\"}"),
+            Ok(exchange("p", "page 1\x0cpage 2", None))
         );
         assert_eq!(
             parse_line(b"caf\xe9", Format::Text, Kind::Documents),
