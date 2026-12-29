@@ -41,7 +41,7 @@ mod autotune;
 pub(crate) mod autotune_cache;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
-mod emulate;
+pub(in crate::engine) mod emulate;
 mod epilogue;
 mod fused;
 mod loader;
