@@ -2016,7 +2016,7 @@ fn zero_host_readbacks_in_moe_and_nan_logit_rejection() {
         logits: Wanted::None,
     }];
     let _ = cache_f16.run(&model_f16, &engine, &mut warm).expect("warm");
-    cache_f16.advance(&mut seq1, &[1]);
+    cache_f16.advance(&mut seq1, &[1]).expect("advance warm");
 
     // 1-row f16 step: matvec does not dispatch coop -> 0 readbacks.
     let d0 = engine.coop_dispatches();
@@ -2027,7 +2027,7 @@ fn zero_host_readbacks_in_moe_and_nan_logit_rejection() {
         logits: Wanted::None,
     }];
     let _ = cache_f16.run(&model_f16, &engine, &mut one).expect("1-row");
-    cache_f16.advance(&mut seq1, &[2]);
+    cache_f16.advance(&mut seq1, &[2]).expect("advance 1-row");
     let f16_1row_reads = ctx.gpu_counters().readbacks - r0;
     let f16_1row_coop = engine.coop_dispatches() - d0;
     assert_eq!(
@@ -2977,8 +2977,8 @@ fn paged_model_two_conversation_overflow_retries_cleanly() {
             .run(&model, &f32_eng, &mut parts)
             .unwrap()
             .unwrap();
-        cache_ref.advance(&mut sa_ref, &ids_a);
-        cache_ref.advance(&mut sb_ref, &ids_b);
+        cache_ref.advance(&mut sa_ref, &ids_a).unwrap();
+        cache_ref.advance(&mut sb_ref, &ids_b).unwrap();
         model.read_logits(&t).unwrap()
     };
     let want_a_next = step_and_advance(&f32_eng, &model, &mut cache_ref, &mut sa_ref, &follow_a);
@@ -3004,8 +3004,8 @@ fn paged_model_two_conversation_overflow_retries_cleanly() {
             .run(&model, &coop_eng, &mut parts)
             .expect("coop overflow must retry cleanly")
             .unwrap();
-        cache_coop.advance(&mut sa, &ids_a);
-        cache_coop.advance(&mut sb, &ids_b);
+        cache_coop.advance(&mut sa, &ids_a).unwrap();
+        cache_coop.advance(&mut sb, &ids_b).unwrap();
         model
             .read_logits(&t)
             .expect("retried logits must be finite")
@@ -3094,8 +3094,8 @@ fn paged_model_head_only_overflow_retries_cleanly() {
             .run(&model, &f32_eng, &mut parts)
             .unwrap()
             .unwrap();
-        cache_ref.advance(&mut sa_ref, &ids_a);
-        cache_ref.advance(&mut sb_ref, &ids_b);
+        cache_ref.advance(&mut sa_ref, &ids_a).unwrap();
+        cache_ref.advance(&mut sb_ref, &ids_b).unwrap();
         model.read_logits(&t).unwrap()
     };
 
@@ -3121,8 +3121,8 @@ fn paged_model_head_only_overflow_retries_cleanly() {
             .run(&model, &coop_eng, &mut parts)
             .unwrap()
             .is_none());
-        cache_coop.advance(&mut sa, &ids_a[..2]);
-        cache_coop.advance(&mut sb, &ids_b[..2]);
+        cache_coop.advance(&mut sa, &ids_a[..2]).unwrap();
+        cache_coop.advance(&mut sb, &ids_b[..2]).unwrap();
     }
     assert_eq!(
         pollster::block_on(coop_eng.coop_f16_overflows(&ctx)).unwrap(),
@@ -3150,8 +3150,8 @@ fn paged_model_head_only_overflow_retries_cleanly() {
             .run(&model, &coop_eng, &mut parts)
             .expect("head-only overflow must retry cleanly")
             .unwrap();
-        cache_coop.advance(&mut sa, &ids_a[2..]);
-        cache_coop.advance(&mut sb, &ids_b[2..]);
+        cache_coop.advance(&mut sa, &ids_a[2..]).unwrap();
+        cache_coop.advance(&mut sb, &ids_b[2..]).unwrap();
         model.read_logits(&t).expect("retried head logits finite")
     };
     let ov1 = pollster::block_on(coop_eng.coop_f16_overflows(&ctx)).unwrap();
@@ -3353,8 +3353,8 @@ fn paged_model_draft_overflow_returns_empty_and_recovers() {
             },
         ];
         let _ = cache_ref.run(&model, &f32_eng, &mut parts).unwrap();
-        cache_ref.advance(&mut sa, &ids_a);
-        cache_ref.advance(&mut sb, &ids_b);
+        cache_ref.advance(&mut sa, &ids_a).unwrap();
+        cache_ref.advance(&mut sb, &ids_b).unwrap();
         let pass = cache_ref
             .draft(
                 &model,
@@ -3389,8 +3389,8 @@ fn paged_model_draft_overflow_returns_empty_and_recovers() {
             },
         ];
         let _ = cache_coop.run(&model, &coop_eng, &mut parts).unwrap();
-        cache_coop.advance(&mut sa, &ids_a);
-        cache_coop.advance(&mut sb, &ids_b);
+        cache_coop.advance(&mut sa, &ids_a).unwrap();
+        cache_coop.advance(&mut sb, &ids_b).unwrap();
     }
     assert_eq!(
         pollster::block_on(coop_eng.coop_f16_overflows(&ctx)).unwrap(),

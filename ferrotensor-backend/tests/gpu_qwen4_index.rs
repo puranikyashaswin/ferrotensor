@@ -807,6 +807,11 @@ fn qwen4_index_select_propagates_nan_and_pos_inf() {
                 "group 1 NaN key must produce NaN score, got {}",
                 scores[1]
             );
+            assert_eq!(
+                scores[1].to_bits(),
+                0x7fc0_0000u32,
+                "group 1 NaN score must be canonical +qNaN"
+            );
             assert!(scores[0].is_finite() && scores[2].is_finite() && scores[3].is_finite());
             let kept = idx_nan.kept(g, count);
             assert!(
@@ -840,4 +845,71 @@ fn qwen4_index_select_propagates_nan_and_pos_inf() {
         kept.contains(&4) && kept.contains(&5),
         "+inf group 2 (positions 4,5) must be selected: {kept:?}"
     );
+
+    // Case 3: group 0 receives a -inf key while groups 1, 2, 3 are finite positive ->
+    // ReLU maps -inf to canonical +0.0 (0x00000000) and positive groups win selection.
+    let idx_neginf = Indexer::new(g, shape, 8, &q_w, &k_w);
+    for pos in 0..7usize {
+        let _ = idx_neginf.step(g, &qk_fin, &IDENTITY_ROPE, pos, 1e-6);
+    }
+    let mut keys_neg = idx_neginf.read(g, &idx_neginf.keys);
+    keys_neg[0] = f32::NEG_INFINITY;
+    idx_neginf
+        .keys
+        .write_data(&g.ctx, bytemuck::cast_slice(&keys_neg));
+    let count = idx_neginf
+        .step(g, &qk_fin, &IDENTITY_ROPE, 7, 1e-6)
+        .unwrap();
+    let scores = idx_neginf.read(g, &idx_neginf.scores);
+    assert_eq!(
+        scores[0].to_bits(),
+        0u32,
+        "group 0 -inf key must map to canonical +0.0, got {} ({:#x})",
+        scores[0],
+        scores[0].to_bits()
+    );
+    let kept = idx_neginf.kept(g, count);
+    assert!(
+        !kept.contains(&0) && !kept.contains(&1),
+        "-inf group 0 must not displace positive finite groups: {kept:?}"
+    );
+
+    // Case 4: > 32 heads exercises the second branch of qwen4_index_select on NaN.
+    let wide_shape = Qwen4IndexShape {
+        heads: 36,
+        head_dim: 4,
+        rot_dim: 2,
+        group: 2,
+        budget_groups: 2,
+    };
+    let idx_wide = Indexer::new(g, wide_shape, 8, &q_w, &k_w);
+    let q_wide = [1.0f32; 36 * 4];
+    for pos in 0..8usize {
+        let k = if pos == 2 || pos == 3 {
+            k_nan
+        } else {
+            k_finite
+        };
+        let qk: Vec<f32> = q_wide.into_iter().chain(k).collect();
+        let res = idx_wide.step(g, &qk, &IDENTITY_ROPE, pos, 1e-6);
+        if pos == 7 {
+            let count = res.unwrap();
+            let scores = idx_wide.read(g, &idx_wide.scores);
+            assert!(
+                scores[1].is_nan(),
+                "wide (>32 heads) group 1 NaN key must produce NaN score, got {}",
+                scores[1]
+            );
+            assert_eq!(
+                scores[1].to_bits(),
+                0x7fc0_0000u32,
+                "wide (>32 heads) NaN score must be canonical +qNaN"
+            );
+            let kept = idx_wide.kept(g, count);
+            assert!(
+                kept.contains(&2) && kept.contains(&3),
+                "wide (>32 heads) NaN group 1 must stay visible in selected: {kept:?}"
+            );
+        }
+    }
 }

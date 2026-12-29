@@ -1624,12 +1624,13 @@ impl Conversations {
     /// Returns an error if `sequence` was not begun in this cache or if `ids` did not run
     /// in the preceding [`run`](Self::run) call.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
-        self.book.check_owner(sequence)?;
-        if let (Some(cb), Some([_, to])) = (self.on_state_release.as_ref(), sequence.states()) {
+        let state_to = sequence.states().map(|[_, to]| to);
+        self.book.advance(sequence, ids)?;
+        if let (Some(cb), Some(to)) = (self.on_state_release.as_ref(), state_to) {
             cb(to);
         }
         sequence.set_verify_gen(None);
-        self.book.advance(sequence, ids)
+        Ok(())
     }
 
     /// As [`advance`](Self::advance), replaying partial state updates via
@@ -1637,8 +1638,9 @@ impl Conversations {
     /// strict non-empty prefix of the rows that [`run`](Self::run) just executed.
     ///
     /// # Errors
-    /// When `sequence` does not belong to this cache, the preceding step did not save
-    /// replay scratch, or partial state replay fails on the device.
+    /// When `sequence` does not belong to this cache, `ids` did not run in the preceding
+    /// step, the preceding step did not save replay scratch, or partial state replay fails
+    /// on the device.
     pub fn advance_model(
         &mut self,
         model: &dyn PagedModel,
@@ -1646,7 +1648,20 @@ impl Conversations {
         sequence: &mut Sequence,
         ids: &[u32],
     ) -> Result<(), String> {
-        self.book.check_owner(sequence)?;
+        self.advance_model_with(
+            |commit| no_grad(|| model.commit_partial_states(engine, commit)),
+            sequence,
+            ids,
+        )
+    }
+
+    fn advance_model_with(
+        &mut self,
+        commit_partial: impl FnOnce(PartialStateCommit<'_>) -> Result<(), String>,
+        sequence: &mut Sequence,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        self.book.validate_advance(sequence, ids)?;
         let start_pos = sequence.len();
         let accepted = ids.len();
         let state_to = sequence.states().map(|[_, to]| to);
@@ -1667,14 +1682,15 @@ impl Conversations {
                 prev_tokens: self.prev_tokens_of(sequence),
                 states: &self.cache.states.tensors,
             };
-            no_grad(|| model.commit_partial_states(engine, commit))?;
+            commit_partial(commit)?;
             sequence.ran(accepted);
         }
+        self.book.advance(sequence, ids)?;
         if let (Some(cb), Some(to)) = (self.on_state_release.as_ref(), state_to) {
             cb(to);
         }
         sequence.set_verify_gen(None);
-        self.book.advance(sequence, ids)
+        Ok(())
     }
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long
     /// sequence at once: their keys and values are whatever the pages held.
@@ -1750,11 +1766,11 @@ impl Conversations {
 mod tests {
     use super::{
         check_row_binding, resolve_paged_cache_dtype, CacheLimits, Conversations, LayerShape,
-        PagedModel, Part, Step, Wanted,
+        PageBook, PagedCache, PagedModel, Part, StateShape, Step, Wanted,
     };
     use ferrotensor_autograd::Tensor;
     use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn f16_paged_cache_falls_back_to_f32_when_only_f32_is_ready() {
@@ -1775,6 +1791,142 @@ mod tests {
             Ok(DType::FP32)
         );
         assert!(resolve_paged_cache_dtype(DType::Q4, || true, || true).is_err());
+    }
+
+    #[test]
+    fn advance_errors_preserve_verify_gen_and_state_without_releasing() {
+        let shapes = [LayerShape {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 16,
+            window: None,
+            device: 0,
+            draft: false,
+            page_aux_f32: 0,
+            aux_group_tokens: 0,
+        }];
+        let cache = PagedCache::new(
+            Vec::new(),
+            &shapes,
+            vec![StateShape { values: [4, 4] }],
+            DType::FP32,
+            0,
+        );
+        let book = PageBook::new(&cache.layout.groups, &[4, 4], 16).with_states();
+        let released: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let released_cb = released.clone();
+        let mut convs = Conversations {
+            cache_id: 1,
+            next_verify_gen: 1,
+            cache,
+            book,
+            limits: CacheLimits {
+                bytes: 1 << 20,
+                context: PAGE,
+                chunk: 16,
+                dtype: DType::FP32,
+                max_states: Some(4),
+            },
+            caps: vec![4, 4],
+            max_positions: Some(PAGE),
+            last_coop_overflows: Vec::new(),
+            on_drop: None,
+            on_state_release: Some(Box::new(move |to| {
+                released_cb.lock().unwrap().push(to);
+            })),
+        };
+
+        let mut seq = convs.book.begin(&[10, 20, 30], 16).expect("begin").sequence;
+        let orig_states = seq.states().expect("stateful sequence");
+        convs.book.extend(&mut seq, 3).expect("extend");
+        seq.ran_tokens(&[10, 20, 30]);
+        seq.set_verify_gen(Some(7));
+
+        // Mismatched ids in advance(): must fail without releasing state or clearing verify_gen.
+        assert!(convs.advance(&mut seq, &[10, 99]).is_err());
+        assert_eq!(seq.verify_gen(), Some(7));
+        assert_eq!(seq.states(), Some(orig_states));
+        assert_eq!(seq.ran_end(), 3);
+        assert!(released.lock().unwrap().is_empty());
+
+        // Mismatched ids in advance_model(): must fail BEFORE partial state commit or release.
+        let mut commits = 0usize;
+        assert!(convs
+            .advance_model_with(
+                |_| {
+                    commits += 1;
+                    Ok(())
+                },
+                &mut seq,
+                &[10, 99],
+            )
+            .is_err());
+        assert_eq!(commits, 0, "mismatched ids must not invoke partial commit");
+        assert_eq!(seq.verify_gen(), Some(7));
+        assert_eq!(seq.states(), Some(orig_states));
+        assert_eq!(seq.ran_end(), 3);
+        assert!(released.lock().unwrap().is_empty());
+
+        // Failing partial state commit: must not mutate ran_end, release state, or clear verify_gen.
+        assert!(convs
+            .advance_model_with(
+                |_| {
+                    commits += 1;
+                    Err("simulated device failure".to_string())
+                },
+                &mut seq,
+                &[10, 20],
+            )
+            .is_err());
+        assert_eq!(commits, 1);
+        assert_eq!(seq.len(), 0);
+        assert_eq!(seq.verify_gen(), Some(7));
+        assert_eq!(seq.states(), Some(orig_states));
+        assert_eq!(seq.ran_end(), 3);
+        assert!(released.lock().unwrap().is_empty());
+
+        // Valid partial advance_model(): commits partial state, swaps states, releases pre-swap
+        // target place, and clears verify_gen.
+        convs
+            .advance_model_with(
+                |commit| {
+                    commits += 1;
+                    assert_eq!(commit.verify_gen, 7);
+                    assert_eq!(commit.to_place, orig_states[1]);
+                    assert_eq!(commit.accepted, 2);
+                    Ok(())
+                },
+                &mut seq,
+                &[10, 20],
+            )
+            .expect("valid partial advance_model");
+        assert_eq!(commits, 2);
+        assert_eq!(seq.len(), 2);
+        assert_eq!(seq.verify_gen(), None);
+        assert_eq!(seq.states(), Some([orig_states[1], orig_states[0]]));
+        assert_eq!(*released.lock().unwrap(), vec![orig_states[1]]);
+
+        // After discard_uncommitted: both advance() and advance_model() fail without side effects.
+        convs.book.extend(&mut seq, 2).expect("extend 2");
+        seq.ran_tokens(&[40, 50]);
+        seq.set_verify_gen(Some(11));
+        convs.book.discard_uncommitted(&mut seq);
+        assert!(convs.advance(&mut seq, &[40]).is_err());
+        assert_eq!(seq.verify_gen(), Some(11));
+        assert_eq!(*released.lock().unwrap(), vec![orig_states[1]]);
+        assert!(convs
+            .advance_model_with(
+                |_| {
+                    commits += 1;
+                    Ok(())
+                },
+                &mut seq,
+                &[40],
+            )
+            .is_err());
+        assert_eq!(commits, 2);
+        assert_eq!(seq.verify_gen(), Some(11));
+        assert_eq!(*released.lock().unwrap(), vec![orig_states[1]]);
     }
 
     #[test]

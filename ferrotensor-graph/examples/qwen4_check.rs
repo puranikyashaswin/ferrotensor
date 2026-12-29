@@ -387,7 +387,7 @@ fn run_prefill_once(
     let _ =
         pollster::block_on(UnifiedTensor::read_many(ctx, &[&top])).map_err(|e| e.to_string())?;
     let ms = t0.elapsed().as_secs_f64() * 1e3;
-    cache.advance(&mut seq, tokens);
+    cache.advance(&mut seq, tokens)?;
     cache.finish(seq);
     Ok(ms)
 }

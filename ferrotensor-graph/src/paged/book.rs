@@ -861,20 +861,18 @@ impl PageBook {
         self.rows_at(sequence, (group, position, span_rows, block), pages)
     }
 
-    /// Takes note that a step has put `ids` into the cache for `sequence`, and
-    /// frees the pages that are behind the window now.
+    /// Validates that `ids` can be committed to `sequence` without mutating state.
     ///
     /// # Errors
     /// Returns an error if `sequence` was not begun in this book, if `ids` exceeds
-    /// the uncommitted tokens extended for the preceding step, or if `ids` does not
-    /// match a prefix of the tokens that ran in the preceding step.
-    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
+    /// the uncommitted tokens extended for the preceding step, if `ids` does not
+    /// match a prefix of the tokens that ran in the preceding step, or if advancing
+    /// would exceed `sequence`'s reserved total.
+    pub fn validate_advance(&self, sequence: &Sequence, ids: &[u32]) -> Result<(), String> {
         if sequence.book_id != self.id {
             return Err("a sequence was not begun in this cache".to_string());
         }
         if ids.is_empty() {
-            sequence.pending_rows = 0;
-            sequence.ran_ids = None;
             return Ok(());
         }
         if ids.len() > sequence.pending_rows {
@@ -892,7 +890,7 @@ impl PageBook {
                 );
             }
         }
-        let new_len = sequence
+        sequence
             .ids
             .len()
             .checked_add(ids.len())
@@ -903,7 +901,23 @@ impl PageBook {
                     sequence.total
                 )
             })?;
-        debug_assert_eq!(new_len, sequence.ids.len() + ids.len());
+        Ok(())
+    }
+
+    /// Takes note that a step has put `ids` into the cache for `sequence`, and
+    /// frees the pages that are behind the window now.
+    ///
+    /// # Errors
+    /// Returns an error if `sequence` was not begun in this book, if `ids` exceeds
+    /// the uncommitted tokens extended for the preceding step, or if `ids` does not
+    /// match a prefix of the tokens that ran in the preceding step.
+    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
+        self.validate_advance(sequence, ids)?;
+        if ids.is_empty() {
+            sequence.pending_rows = 0;
+            sequence.ran_ids = None;
+            return Ok(());
+        }
         sequence.ids.extend_from_slice(ids);
         sequence.pending_rows = 0;
         sequence.ran_ids = None;

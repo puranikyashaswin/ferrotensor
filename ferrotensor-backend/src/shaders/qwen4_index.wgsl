@@ -44,17 +44,20 @@ fn qi_is_nan(x: f32) -> bool {
 }
 
 fn qi_relu(x: f32) -> f32 {
-    return select(max(x, 0.0), bitcast<f32>(QI_NAN_BITS), qi_is_nan(x));
+    // Avoid compile-time bitcast<f32>(0x7fc00000u) (OpConstant %float NaN), which
+    // NVIDIA SPIR-V fast-math treats as undef and folds away in OpSelect.
+    return select(max(x, 0.0), x + x, qi_is_nan(x));
 }
 
 // Keep non-negative finite scores and +inf as-is, map -0.0 and negatives to +0.0,
-// and preserve NaN as canonical positive qNaN (0x7fc00000) so bit 31 stays 0 and
-// the 31-bit binary search keeps NaN groups visible instead of dropping them.
-fn qi_order_score(s: f32) -> f32 {
-    if (qi_is_nan(s)) {
-        return bitcast<f32>(QI_NAN_BITS);
-    }
-    return select(0.0, s, s > 0.0);
+// and preserve NaN as canonical positive qNaN (0x7fc00000) in the u32 domain with
+// a runtime zero uniform mask so bit 31 stays 0 and NVIDIA's compiler cannot fold
+// away the NaN selection before the 31-bit binary search.
+fn qi_order_score(s: f32, force_nan: bool, zero_mask: u32) -> f32 {
+    let clean = select(0.0, s, s > 0.0);
+    let is_nan = force_nan || qi_is_nan(s);
+    let nan_bits = QI_NAN_BITS | zero_mask;
+    return bitcast<f32>(select(bitcast<u32>(clean), nan_bits, is_nan));
 }
 
 struct QiParams {
@@ -265,6 +268,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
     let lo = min(lid * block, p.groups);
     let hi = min(lo + block, p.groups);
 
+    let zero_mask = p._pad1 & 1u;
     if (p.heads <= 32u) {
         for (var g = lo; g < hi; g++) {
             let row = qi_group_row(g);
@@ -279,23 +283,27 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
                 }
             }
             var total = 0.0;
+            var any_nan = false;
             for (var h = 0u; h < p.heads; h++) {
+                any_nan = any_nan || qi_is_nan(dots[h]);
                 total += qi_relu(dots[h]);
             }
-            qi_scores[g] = qi_order_score(total * p.scale);
+            qi_scores[g] = qi_order_score(total * p.scale, any_nan, zero_mask);
         }
     } else {
         for (var g = lo; g < hi; g++) {
             let row = qi_group_row(g);
             var total = 0.0;
+            var any_nan = false;
             for (var h = 0u; h < p.heads; h++) {
                 var dots = 0.0;
                 for (var c = 0u; c < d4; c++) {
                     dots += dot(qi_qs[h * d4 + c], qi_kc[row * d4 + c]);
                 }
+                any_nan = any_nan || qi_is_nan(dots);
                 total += qi_relu(dots);
             }
-            qi_scores[g] = qi_order_score(total * p.scale);
+            qi_scores[g] = qi_order_score(total * p.scale, any_nan, zero_mask);
         }
     }
 

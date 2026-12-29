@@ -1542,7 +1542,10 @@ impl Qwen4PagedModel {
                     step_err = Some(e);
                     break;
                 }
-                cache.advance(&mut seq, slice);
+                if let Err(e) = cache.advance(&mut seq, slice) {
+                    step_err = Some(e);
+                    break;
+                }
                 pos += take;
             }
             cache.finish(seq);
@@ -3485,8 +3488,8 @@ mod tests {
                 },
             ];
             let _ = cache.run(model, &engine, &mut parts).unwrap();
-            cache.advance(&mut sa, &[2, 4, 6]);
-            cache.advance(&mut sb, &[3, 5, 7]);
+            cache.advance(&mut sa, &[2, 4, 6]).unwrap();
+            cache.advance(&mut sb, &[3, 5, 7]).unwrap();
             let pass = cache
                 .draft(model, &engine, &mut [(&mut sa, 8), (&mut sb, 9)])
                 .unwrap();
