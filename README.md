@@ -81,12 +81,17 @@ is in the [CLI README](ferrotensor-cli/README.md).
 |---|---|---|
 | 1 | `ferrotensor info --check` | Lists the GPUs wgpu can use and runs the matmul, softmax and RMSNorm kernels on one against a CPU reference |
 | 2 | `ferrotensor plan --model DIR` | Estimates peak GPU memory and picks the batch size, sequence length and checkpointing that fit this machine |
-| 3 | `ferrotensor finetune --model DIR --data train.jsonl --out outputs/run` | Runs LoRA fine-tuning with the settings `plan` chose and writes `lora_adapters.safetensors` |
+| 3 | `ferrotensor finetune --model ORG/NAME --data rows.csv --out outputs/run` | Downloads the model if the cache does not have it, runs LoRA fine-tuning with the settings `plan` chose, and writes the adapter, the merged model in `outputs/run/merged` and its model card |
 | 4 | `ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors` | Talks to the result, one message per line (ChatML, Llama 3 and Mistral v0.3 models) |
-| 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | Folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
+| 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | For an adapter that `finetune` did not merge itself (`train`, `--no-merge`): folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
 | 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes a GPT-2, Llama, Mistral, Phi-3, Qwen2 or Qwen3 model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. On an AMD EPYC 7513 32-core CPU (CPU builds of llama.cpp 1.2.0-dev and Ollama 0.40.26), the files of nine models, from GPT-2 to Phi-3-mini, gave Ferrotensor's token ids: 64 greedy ids on each of 20 prompts, except one near tie on SmolLM2 (prompt 14, token 13) ([what is compared, and what is refused](ferrotensor-cli/README.md#llamacpp-and-ollama-export-gguf)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
 | 8 | `ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors` | Serves the model over the OpenAI chat completions API on `127.0.0.1:8080` (`--host` and `--port` change it), so an editor, an agent or `curl` can use it; the server has no authentication ([details](ferrotensor-cli/README.md#serve-a-model-over-http-serve)) |
+
+Before step 3, `ferrotensor data raw.jsonl --out data/` turns raw files into
+`data/train.jsonl` and `data/eval.jsonl`: invalid rows, exact and near
+duplicates out, a seeded split, and a report of every row
+([details](ferrotensor-cli/README.md#clean-and-split-raw-data-data)).
 
 To run the exported file in Ollama, write a `Modelfile` with the one line
 `FROM ./model.gguf`, then:
@@ -124,6 +129,10 @@ The AMD row ran `info --check` only, with no training and no speed numbers.
 Other AMD GPUs, Intel GPUs and DX12 on a real GPU have not been tested. They
 are reachable through the same Vulkan and DX12 backends, so Ferrotensor may run
 on them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
+
+To check a clean Linux or macOS machine from the build to a GGUF file, run
+`scripts/verify_clean_env.sh` in a checkout. It works in a new temporary folder,
+installs nothing and ends with a table of its steps (`--help` lists the options).
 
 ## Highlights
 
@@ -422,35 +431,41 @@ and a chat template for SFT) and can run short pretraining on `.txt` or packed
 `.bin` token files:
 
 ```bash
-cargo run -p ferrotensor-cli --release -- finetune \
-  --model ./models/SmolLM2-135M \
-  --data ./data/train.jsonl \
-  --out ./outputs/run1
+# raw rows (prompt/response, instruction/input/output, messages or text) to a
+# training file and a held-out file, with invalid rows and duplicates left out
+cargo run -p ferrotensor-cli --release -- data ./raw/rows.json --out ./data
+
+ferrotensor finetune --model HuggingFaceTB/SmolLM2-135M-Instruct \
+  --data rows.csv --hold-out 200 --out outputs/run
 
 # then talk to the result, one message per line
-cargo run -p ferrotensor-cli --release -- chat \
-  --model ./models/SmolLM2-135M \
-  --lora ./outputs/run1/lora_adapters.safetensors
+ferrotensor chat --model outputs/run/merged
 ```
 
-`--model` also takes a Hugging Face model id that is already in the local
-cache (`HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME` or `~/.cache/huggingface/hub`,
-as `hf` uses). Ferrotensor does not download anything:
+`rows.csv` has the columns `prompt` and `response` (and `system`, if you want
+one), or `instruction`, `input` and `output`; JSONL and JSON files with the same
+names work too. `--hold-out 200` keeps 200 of the rows out of the training and
+measures the loss on them before and after. The command says what it is doing
+and stops with a plain message before anything expensive when something is
+wrong. It leaves three things in `outputs/run`: the adapter, the merged model in
+`merged/`, and its model card, `merged/README.md`, with the base model and its
+licence, the settings, the data file and the losses. The merged model takes as
+much room as the base (269 MB for this one, 988 MB for Qwen2.5-0.5B), and the
+download the same again; `--no-merge` leaves it out.
+
+A model that is not in the Hugging Face cache is downloaded with Hugging Face's
+own `hf` program. It comes from pipx, which is `sudo apt-get install -y pipx` on
+Ubuntu and `brew install pipx` on a Mac. After these two lines open a new
+terminal, so that `hf` is found:
 
 ```bash
-hf download HuggingFaceTB/SmolLM2-135M
-cargo run -p ferrotensor-cli --release -- finetune \
-  --model HuggingFaceTB/SmolLM2-135M \
-  --data ./data/train.jsonl
-```
-
-On Ubuntu, get `hf` from pipx, and put `~/.local/bin` on your `PATH`:
-
-```bash
-sudo apt-get install -y pipx
 pipx install "huggingface_hub[cli]"
 pipx ensurepath
 ```
+
+Only `finetune` downloads. The other commands take a model directory, or an id
+that is in the cache already (`HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME` or
+`~/.cache/huggingface/hub`, as `hf` uses).
 
 `chat` uses the model's shipped Jinja chat template (`chat_template.jinja` or
 `tokenizer_config.json`) when present, and otherwise needs a built-in template
@@ -459,8 +474,8 @@ it knows: ChatML (SmolLM2 has it), Llama 3, Mistral v0.3, or `<|user|>` and
 they are not); `generate --raw` works with any model.
 
 `finetune` picks the batch size, sequence length, gradient accumulation and
-block checkpointing that fit this machine's GPU memory, prints that plan,
-then trains. `train` sets nothing for you; use it to choose every setting
+block checkpointing that fit this machine's GPU memory, and prints that plan
+before it trains. `train` sets nothing for you; use it to choose every setting
 by hand.
 
 For scripts and coding agents, `plan`, `finetune`, `train`, `pretrain`, `merge`,

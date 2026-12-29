@@ -1,0 +1,6 @@
+{
+ "kind": "rows",
+ "note": "Expected clusters for rows.jsonl with prompt/response boundary separator, response band agreement, common-shingle filtering, and <= 1 in 20 differing words.",
+ "exact_duplicate": [],
+ "near_duplicate": []
+}

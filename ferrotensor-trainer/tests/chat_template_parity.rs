@@ -326,14 +326,28 @@ fn messages_length_prefix_template_preserves_chat_prompt_and_refuses_untrackable
 
 #[test]
 fn assistant_trim_context_dependence_errors_and_newline_stop_are_honored() {
-    // Template applying trim to assistant content trims " yo " -> "yo".
+    // Template applying trim to assistant content keeps the model's own format
+    // because leading and trailing whitespace trimmed by a template is not lost text.
     let tok_trim = make_tokenizer_with_template(
         "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>{{ m['content'] }}{% else %}<|assistant|>{{ m['content'] | trim }}<|end|>{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}",
         &["<|user|>", "<|assistant|>", "<|end|>"],
     );
-    let (_, reply) = render_sft_row(&tok_trim, "hi", " yo ", None).unwrap();
-    assert_eq!(tok_trim.decode(&reply).unwrap(), "yo");
-    assert_eq!(reply.last(), Some(&261));
+    let trim_path = std::env::temp_dir().join(format!("ft-trim-{}.jsonl", std::process::id()));
+    std::fs::write(&trim_path, "{\"prompt\":\"hi\",\"response\":\" yo \"}\n").unwrap();
+    let (ds_trim, shipped_trim, warn_trim) = ferrotensor_trainer::data::TextDataset::from_sft_file(
+        &trim_path, false, &tok_trim, true, true, 128,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&trim_path);
+    assert!(shipped_trim && warn_trim.is_none());
+    let trim_reply: Vec<u32> = ds_trim.examples()[0]
+        .target_ids
+        .iter()
+        .zip(&ds_trim.examples()[0].loss_mask)
+        .filter_map(|(&t, &m)| (m != 0).then_some(t))
+        .collect();
+    assert_eq!(tok_trim.decode(&trim_reply).unwrap(), "yo");
+    assert_eq!(trim_reply.last(), Some(&261));
 
     // Template requiring >= 2 messages works when [system, user] is passed.
     let tok_two = make_tokenizer_with_template(
@@ -519,113 +533,6 @@ fn bos_post_processor_with_language_marker_or_eos_is_detected_and_deduped() {
         assert_eq!(sr.last(), Some(&260));
         assert!(!sr.contains(&2));
     }
-}
-
-#[test]
-fn real_published_templates_loop_header_reasoning_generation_and_system_work() {
-    // All templates below come verbatim from `ferrotensor-loader/tests/data/published_templates.jsonl`.
-
-    // 1. TinyLlama-1.1B-Chat-v1.0 & OLMo-2-1124-7B-Instruct (`loop.last and add_generation_prompt` inside `for`).
-    for (name, stop_str) in [
-        ("TinyLlama_TinyLlama-1.1B-Chat-v1.0", "</s>"),
-        ("allenai_OLMo-2-1124-7B-Instruct", "<|endoftext|>"),
-    ] {
-        let tok = load_published_tokenizer(name, false);
-        let asst_id = tok.encode_continuation("<|assistant|>").unwrap()[0];
-        let stop_id = tok.encode_continuation(stop_str).unwrap()[0];
-        let (p, r) = render_sft_row(&tok, "hi", "yo", None).unwrap();
-        assert_eq!(p, tok.encode_chat(None, "hi").unwrap(), "{name}");
-        assert!(
-            p.contains(&asst_id),
-            "{name}: prompt must hold assistant header"
-        );
-        assert!(
-            !r.contains(&asst_id),
-            "{name}: reply must not duplicate assistant header"
-        );
-        assert_eq!(tok.decode(&r).unwrap().trim(), "yo", "{name}");
-        assert_eq!(r.last(), Some(&stop_id), "{name}");
-    }
-
-    // 2. DeepSeek-R1-Distill-Qwen-7B (plain + <think> SFT and DPO).
-    let ds_r1 = load_published_tokenizer("deepseek-ai_DeepSeek-R1-Distill-Qwen-7B", false);
-    let (p_plain, r_plain) = render_sft_row(&ds_r1, "2+2?", "4", Some("Be brief.")).unwrap();
-    assert_eq!(
-        p_plain,
-        ds_r1.encode_chat(Some("Be brief."), "2+2?").unwrap()
-    );
-    assert_eq!(ds_r1.decode(&r_plain).unwrap(), "4");
-    let (p_think, r_think) = render_sft_row(
-        &ds_r1,
-        "2+2?",
-        "<think>\ncheck step\n</think>\nFINAL_ANS",
-        None,
-    )
-    .unwrap();
-    assert_eq!(p_think, ds_r1.encode_chat(None, "2+2?").unwrap());
-    let ds_open_think = ds_r1.encode_continuation("<think>").unwrap()[0];
-    let ds_close_think = ds_r1.encode_continuation("</think>").unwrap()[0];
-    let ds_eos = ds_r1.encode_continuation("<｜end▁of▁sentence｜>").unwrap()[0];
-    assert!(!r_think.contains(&ds_open_think));
-    assert!(r_think.contains(&ds_close_think));
-    assert_eq!(r_think.last(), Some(&ds_eos));
-    assert_eq!(ds_r1.decode(&r_think).unwrap(), "check step\n\nFINAL_ANS");
-    assert!(
-        build_preference_pair(&ds_r1, "2+2?", "4", "5", Some("Be brief."), true, 256)
-            .unwrap()
-            .is_some()
-    );
-
-    // 3. Mistral-7B-Instruct-v0.3 with `system` in SFT and DPO keeps `system` in prompt.
-    let mistral = load_published_tokenizer("unsloth_mistral-7b-instruct-v0.3", false);
-    let (mp, mr) = render_sft_row(&mistral, "hi", "yo", Some("Be brief.")).unwrap();
-    assert_eq!(mp, mistral.encode_chat(Some("Be brief."), "hi").unwrap());
-    assert!(mistral.decode(&mp).unwrap().contains("Be brief."));
-    assert_eq!(mistral.decode(&mr).unwrap(), " yo");
-    assert_eq!(mr.last(), Some(&2));
-    assert!(
-        build_preference_pair(&mistral, "hi", "yo", "no", Some("Be brief."), true, 256)
-            .unwrap()
-            .is_some()
-    );
-
-    // 4. Qwen3.5-0.8B plain SFT matches chat; reasoning SFT is refused because chat closes </think>.
-    let qwen35 = load_published_tokenizer("Qwen_Qwen3.5-0.8B", false);
-    let (q35_plain_p, q35_plain_r) = render_sft_row(&qwen35, "2+2?", "4", None).unwrap();
-    assert_eq!(q35_plain_p, qwen35.encode_chat(None, "2+2?").unwrap());
-    assert_eq!(qwen35.decode(&q35_plain_r).unwrap(), "4");
-    let q35_think_err = render_sft_row(&qwen35, "2+2?", "<think>\nstep\n</think>\n\n4", None)
-        .expect_err("Qwen3.5 default chat prompt closes </think> and must refuse <think> SFT rows");
-    assert!(q35_think_err.contains("</think>"), "{q35_think_err}");
-
-    // 5. Qwen3.8-27B (actual published template with `{% generation %}` and open `<think>\n` in prompt).
-    let qwen38 = load_published_tokenizer("Qwen_Qwen3.8-27B", false);
-    let (q38_p, q38_r) = render_sft_row(
-        &qwen38,
-        "2+2?",
-        "<think>\ncheck step\n</think>\n\nFINAL_ANS",
-        None,
-    )
-    .unwrap();
-    assert_eq!(q38_p, qwen38.encode_chat(None, "2+2?").unwrap());
-    let q38_open = qwen38.encode_continuation("<think>").unwrap()[0];
-    let q38_close = qwen38.encode_continuation("</think>").unwrap()[0];
-    let q38_im_end = qwen38.encode_continuation("<|im_end|>").unwrap()[0];
-    assert!(
-        q38_p.contains(&q38_open),
-        "Qwen3.8 prompt must open <think>"
-    );
-    assert!(
-        !q38_r.contains(&q38_open),
-        "Qwen3.8 reply must not duplicate <think>"
-    );
-    assert_eq!(q38_r.iter().filter(|&&id| id == q38_close).count(), 1);
-    assert_eq!(q38_r.last(), Some(&q38_im_end));
-    let q38_txt = qwen38.decode(&q38_r).unwrap();
-    assert!(
-        q38_txt.contains("check step") && q38_txt.contains("FINAL_ANS"),
-        "{q38_txt:?}"
-    );
 }
 
 #[test]
@@ -835,22 +742,36 @@ fn all_28_published_templates_train_cleanly() {
         assert!(tok.decode(&sr).unwrap().contains("yo"), "{}", entry.name);
 
         // Reasoning SFT uses distinct reasoning ("check step") and answer ("FINAL_ANS_99")
-        // so losing either half cannot pass.
-        let think_res = render_sft_row(
-            &tok,
-            "2+2?",
-            "<think>\ncheck step\n</think>\n\nFINAL_ANS_99",
-            None,
-        );
+        // so losing either half cannot pass. Templates that rewrite `<think>` tags/whitespace
+        // or close `</think>` in the generation prompt fall back run-wide to legacy encoding.
+        let think_resp = "<think>\ncheck step\n</think>\n\nFINAL_ANS_99";
+        let think_res = render_sft_row(&tok, "2+2?", think_resp, None);
         if matches!(
             entry.name.as_str(),
-            "Qwen_Qwen3.5-0.8B" | "deepseek-ai_DeepSeek-V3.1"
+            "Qwen_Qwen3.5-0.8B" | "deepseek-ai_DeepSeek-V3.1" | "muse" | "zai-org_GLM-4.5-Air"
         ) {
-            let err = think_res.expect_err(&format!(
-                "{}: default chat prompt closes </think>, so <think> SFT row must be refused",
+            assert!(
+                think_res.is_err(),
+                "{}: template alters/closes <think> so run-wide decision must fall back",
                 entry.name
+            );
+            let path = std::env::temp_dir().join(format!(
+                "ft-think-fallback-{}-{}.jsonl",
+                std::process::id(),
+                entry.name.replace('/', "_")
             ));
-            assert!(err.contains("</think>"), "{}: {err}", entry.name);
+            std::fs::write(
+                &path,
+                serde_json::json!({"prompt": "2+2?", "response": think_resp}).to_string(),
+            )
+            .unwrap();
+            let (ds, used_shipped, _) = ferrotensor_trainer::data::TextDataset::from_sft_file(
+                &path, false, &tok, true, true, 1024,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(!used_shipped, "{}", entry.name);
+            assert_eq!(ds.len(), 1, "{}", entry.name);
         } else {
             let (tp, tr) =
                 think_res.unwrap_or_else(|e| panic!("{}: reasoning SFT failed: {e}", entry.name));
@@ -895,7 +816,7 @@ fn all_28_published_templates_train_cleanly() {
         }
 
         // DPO pair must use the exact same `chat` prompt on both chosen and rejected sides.
-        let pair = build_preference_pair(&tok, "hi", "yo", " no", Some("Be brief."), true, 1024)
+        let pair = build_preference_pair(&tok, "hi", "yo", "no", Some("Be brief."), true, 1024)
             .unwrap_or_else(|e| panic!("{}: DPO failed: {e}", entry.name))
             .expect("pair fits");
         assert_eq!(
@@ -960,7 +881,7 @@ fn shipped_template_slug_stop_markers_and_chatml_bos() {
         Tokenizer::from_json_text(Path::new("bos-chatml.json"), &bos_json.to_string(), None)
             .unwrap();
     assert_eq!(bos_tok.prepended_bos_token(), Some((1, "<s>")));
-    assert_eq!(bos_tok.training_chat_template_slug(), "chatml");
+    assert!(!bos_tok.has_released_chat_template());
     assert_eq!(
         ChatTemplate::ChatMl.jinja_with_bos(false),
         ChatTemplate::ChatMl.jinja()
@@ -1005,7 +926,7 @@ fn shipped_template_slug_stop_markers_and_chatml_bos() {
         &["<|user|>", "<|assistant|>", "<|end|>", "<|endoftext|>"],
     );
     assert_eq!(phi.chat_template(), None);
-    assert_eq!(phi.training_chat_template_slug(), "model");
+    assert!(phi.has_released_chat_template());
     let (_, phi_r) = render_sft_row(&phi, "hi", "yo", None).unwrap();
     assert_eq!(phi_r, [bytes("yo"), vec![261]].concat());
 
@@ -1018,17 +939,35 @@ fn shipped_template_slug_stop_markers_and_chatml_bos() {
 }
 
 #[test]
-fn b2_template_without_generation_prompt_refuses_instead_of_training_assistant_header() {
+fn c4_template_without_generation_prompt_strips_header_and_trains() {
     let tok = make_tokenizer_with_template(
         "{% for m in messages %}<|im_start|>{{m.role}}\n{{m.content}}<|im_end|>\n{% endfor %}",
         &["<|im_start|>", "<|im_end|>"],
     );
-    let err = render_sft_row(&tok, "hi", "yo", None).expect_err(
-        "template without generation prompt must refuse instead of training assistant header as reply",
+    let (p, r) = render_sft_row(&tok, "hi", "yo", None)
+        .expect("template without generation prompt must cut assistant header and train whole");
+    assert_eq!(p, tok.encode_chat(None, "hi").unwrap());
+    let decoded = tok.decode(&r).unwrap();
+    assert_eq!(
+        decoded, "yo",
+        "reply must not train the assistant header: got {decoded:?}"
     );
-    assert!(
-        err.contains("generation prompt") || err.contains("assistant header"),
-        "error must explain missing generation prompt / assistant header, got: {err}"
+    let im_start = tok.encode_continuation("<|im_start|>").unwrap()[0];
+    let im_end = tok.encode_continuation("<|im_end|>").unwrap()[0];
+    assert!(!r.contains(&im_start), "reply leaked <|im_start|>: {r:?}");
+    assert_eq!(r.last(), Some(&im_end));
+
+    // Also works when an explicit {% generation %} block marks the reply after the header.
+    let gen_tok = make_tokenizer_with_template(
+        "{% for m in messages %}<|im_start|>{{m.role}}\n{% if m.role == 'assistant' %}{% generation %}{{m.content}}<|im_end|>{% endgeneration %}{% else %}{{m.content}}<|im_end|>{% endif %}\n{% endfor %}",
+        &["<|im_start|>", "<|im_end|>"],
+    );
+    let (gp, gr) = render_sft_row(&gen_tok, "hi", "yo", None).unwrap();
+    assert_eq!(gp, gen_tok.encode_chat(None, "hi").unwrap());
+    assert_eq!(gen_tok.decode(&gr).unwrap(), "yo");
+    assert_eq!(
+        gr.last(),
+        Some(&gen_tok.encode_continuation("<|im_end|>").unwrap()[0])
     );
 
     // Real Mistral v0.3 has no generation prompt and writes only a space before assistant text.
@@ -1039,44 +978,81 @@ fn b2_template_without_generation_prompt_refuses_instead_of_training_assistant_h
 }
 
 #[test]
-fn b1_response_loss_and_unmatched_closing_think_tag_are_refused() {
-    // B1a: Qwen3 drops leading text before `<think>...</think>` unless refused.
-    let qwen3 = load_published_tokenizer("Qwen_Qwen3-8B", false);
-    let err_prefix = render_sft_row(
-        &qwen3,
-        "2+2?",
-        "Let me check.\n<think>\nA\n</think>\n\n4",
-        None,
-    )
-    .expect_err("Qwen3 must refuse response whose prefix before <think> would be dropped");
-    assert!(
-        err_prefix.contains("</think>")
-            || err_prefix.contains("dropped")
-            || err_prefix.contains("altered"),
-        "expected refusal reason, got: {err_prefix}"
+fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
+    use ferrotensor_trainer::data::{
+        build_preference_pairs_with_format, PreferenceRecord, TextDataset,
+    };
+    let tmp = std::env::temp_dir().join(format!("ft-run-fallback-{}", std::process::id()));
+    let write = |name: &str, body: &str| {
+        let p = tmp.join(name);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let reply_ids = |ex: &ferrotensor_trainer::data::TrainingExample| -> Vec<u32> {
+        ex.target_ids
+            .iter()
+            .zip(&ex.loss_mask)
+            .filter_map(|(&t, &m)| (m != 0).then_some(t))
+            .collect()
+    };
+
+    let qwen3 = load_published_tokenizer("Qwen_Qwen3-8B", true);
+    let clean_p = write(
+        "clean.jsonl",
+        "{\"prompt\":\"hi\",\"response\":\"yo\"}\n{\"prompt\":\"2+2?\",\"response\":\"A\\n</think>\\n\\n4\"}\n",
+    );
+    let (ds_clean, shipped_clean, warn_clean) =
+        TextDataset::from_sft_file(&clean_p, false, &qwen3, true, true, 1024).unwrap();
+    assert!(shipped_clean && warn_clean.is_none() && ds_clean.len() == 2);
+
+    let mixed_p = write(
+        "mixed.jsonl",
+        "{\"prompt\":\"hi\",\"response\":\"yo\"}\n{\"prompt\":\"2+2?\",\"response\":\"A\\n</think>\\n\\n4\"}\n{\"prompt\":\"2+2?\",\"response\":\"Let me check.\\n<think>\\nA\\n</think>\\n\\n4\"}\n",
+    );
+    let (ds_mixed, shipped_mixed, warn_mixed) =
+        TextDataset::from_sft_file(&mixed_p, false, &qwen3, true, true, 1024).unwrap();
+    assert!(!shipped_mixed && ds_mixed.len() == 3);
+    assert!(warn_mixed.unwrap().contains("1 of 3 rows"));
+    assert_eq!(
+        reply_ids(&ds_mixed.examples()[0]),
+        qwen3.encode_reply("yo").unwrap()
     );
 
-    // B1b: Qwen3.8 with closing `</think>` and no opening `<think>` must be refused, not doubled.
-    let qwen38 = load_published_tokenizer("Qwen_Qwen3.8-27B", false);
-    let err_close_only = render_sft_row(&qwen38, "2+2?", "A\n</think>\n\n4", None)
-        .expect_err("Qwen3.8 must refuse response with closing </think> without opening <think>");
-    assert!(err_close_only.contains("</think>"), "{err_close_only}");
+    let partial = make_tokenizer_with_template(
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.role == 'assistant' %}{{ m.content.split('</thought>')[-1] }}{% else %}{{ m.content }}{% endif %}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        &["<|im_start|>", "<|im_end|>"],
+    );
+    let partial_p = write(
+        "partial.jsonl",
+        "{\"prompt\":\"2+2?\",\"response\":\"<thought>secret</thought>4\"}\n",
+    );
+    let (ds_p, shipped_p, _) =
+        TextDataset::from_sft_file(&partial_p, false, &partial, true, true, 1024).unwrap();
+    assert!(!shipped_p);
+    assert_eq!(
+        partial.decode(&reply_ids(&ds_p.examples()[0])).unwrap(),
+        "<thought>secret</thought>4"
+    );
 
-    // Closing `</think>` without opening `<think>` is also refused on Qwen3 and DeepSeek-R1-Distill,
-    // while kept verbatim on a non-thinking template such as SmolLM2.
-    let err_q3_close = render_sft_row(&qwen3, "2+2?", "A\n</think>\n\n4", None)
-        .expect_err("Qwen3 must refuse closing </think> without opening <think>");
-    assert!(err_q3_close.contains("</think>"), "{err_q3_close}");
-
-    let ds = load_published_tokenizer("deepseek-ai_DeepSeek-R1-Distill-Qwen-7B", false);
-    let err_ds_close = render_sft_row(&ds, "2+2?", "A\n</think>\n\n4", None)
-        .expect_err("DeepSeek-R1-Distill must refuse closing </think> without opening <think>");
-    assert!(err_ds_close.contains("</think>"), "{err_ds_close}");
-
-    let smol = load_published_tokenizer("HuggingFaceTB_SmolLM2-135M-Instruct", false);
-    let (_, smol_r) = render_sft_row(&smol, "2+2?", "A\n</think>\n\n4", None)
-        .expect("non-thinking template keeps closing </think> verbatim");
-    assert_eq!(smol.decode(&smol_r).unwrap(), "A\n</think>\n\n4");
+    let dpo_recs = vec![
+        PreferenceRecord {
+            prompt: "hi".into(),
+            chosen: "yo".into(),
+            rejected: "no".into(),
+            system: None,
+        },
+        PreferenceRecord {
+            prompt: "2+2?".into(),
+            chosen: "A\n</think>\n\n4 and </think>".into(),
+            rejected: "5".into(),
+            system: None,
+        },
+    ];
+    let (pairs, shipped_dpo, warn_dpo) =
+        build_preference_pairs_with_format(&dpo_recs, &qwen3, true, true, 1024).unwrap();
+    assert!(!shipped_dpo && pairs.len() == 2 && warn_dpo.unwrap().contains("record 2"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -1128,30 +1104,55 @@ fn b3_gpt2_regex_double_newline_prompt_matches_chat_and_dpo_sides() {
 }
 
 #[test]
-fn b5_muse_escaped_reasoning_keeps_native_format() {
-    let muse = load_published_tokenizer("muse", false);
-    let (p, r) = render_sft_row(
-        &muse,
-        "check",
-        "<think>\nsee <video>, <image>, and <|foo|>\n</think>\n\nfinal answer",
-        None,
-    )
-    .unwrap();
-    assert_eq!(p, muse.encode_chat(None, "check").unwrap());
-    let decoded = muse.decode(&r).unwrap();
+fn trailing_whitespace_and_spaces_only_keep_model_template_format() {
+    use ferrotensor_trainer::data::TextDataset;
+
+    // 10-row dataset covering leading whitespace, trailing line end, trailing spaces, and spaces alone.
+    let llama = load_published_tokenizer("unsloth_Llama-3.2-3B-Instruct", false);
+    let rows = [
+        ("What is 2+2?", "4"),
+        ("Capital of France?", "Paris.\n"),
+        ("Color of the sky?", "Blue.   "),
+        ("Leading space?", " \nLeading space and newline."),
+        ("Spaces only?", "   "),
+        ("Empty?", ""),
+        ("Greeting?", "Hello there."),
+        ("Multi-line?", "Line one.\n\nLine two.\n"),
+        ("Numbers?", "1, 2, 3"),
+        ("Done?", "Yes."),
+    ];
+    let body: String = rows
+        .iter()
+        .map(|(p, r)| format!("{}\n", serde_json::json!({"prompt": p, "response": r})))
+        .collect();
+    let path = std::env::temp_dir().join(format!("ft-trailing-ws-{}.jsonl", std::process::id()));
+    std::fs::write(&path, body).unwrap();
+    let (ds, used_shipped, warn) =
+        TextDataset::from_sft_file(&path, false, &llama, true, true, 1024).unwrap();
+    let _ = std::fs::remove_file(&path);
     assert!(
-        !decoded.contains("<think>") && !decoded.contains("</think>"),
-        "muse must keep its native to=self/to=user format, not switch to raw <think>: {decoded:?}"
+        used_shipped,
+        "trailing whitespace must keep the model's own format"
     );
-    assert!(
-        decoded.contains("to=self")
-            && decoded.contains("< video>")
-            && decoded.contains("< image>")
-            && decoded.contains("< |foo|>")
-            && decoded.contains("to=user")
-            && decoded.contains("final answer"),
-        "muse escaped reasoning and answer missing: {decoded:?}"
+    assert!(warn.is_none(), "expected no warning, got {warn:?}");
+    assert_eq!(ds.len(), 10);
+
+    // Spaces-only and newline-only answers give no error across all 28 published templates
+    // and on a minimal trimming template with neither a generation prompt nor a stop token.
+    for entry in load_published_entries() {
+        let tok = tokenizer_for_published(&entry, false);
+        for ans in ["   ", "\n", "\r\n\t "] {
+            let (p, r) = render_sft_row(&tok, "hi", ans, None)
+                .unwrap_or_else(|e| panic!("{}: spaces-only {ans:?} failed: {e}", entry.name));
+            assert!(!p.is_empty() && !r.is_empty(), "{}: {ans:?}", entry.name);
+        }
+    }
+    let minimal_trim = make_tokenizer_with_template(
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] | trim }}{% endfor %}",
+        &["<|user|>", "<|assistant|>", "<|end|>"],
     );
-    let eot_id = muse.encode_continuation("<|eot|>").unwrap()[0];
-    assert_eq!(r.last(), Some(&eot_id));
+    for ans in ["   ", "\n"] {
+        let (p, r) = render_sft_row(&minimal_trim, "hi", ans, None).unwrap();
+        assert!(!p.is_empty() && !r.is_empty());
+    }
 }

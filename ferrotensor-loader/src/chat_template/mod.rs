@@ -38,7 +38,14 @@ use parse::{Args, Expr, Stmt};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The stack of the thread a template runs on. The interpreter's limits bound
+/// its recursion, but to more than the 2 or 8 MiB a thread usually has. The
+/// deepest template found (40 macro calls, each inside 58 blocks around an
+/// expression 256 deep) needs 119 MiB in a debug build and 15 MiB in release.
+const RENDER_STACK_BYTES: usize = 256 << 20;
 
 /// Why a template could not be read or run: a message for whoever wrote the
 /// template or the conversation.
@@ -105,11 +112,23 @@ impl ChatTemplate {
         self
     }
 
+    fn primary_source_and_config(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+    ) -> Result<(Option<String>, Value), LoaderError> {
+        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
+        let source = jinja_file
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| primary_source_from_config(&config));
+        Ok((source, config))
+    }
+
     /// Extracts the primary chat template text from optional
     /// `chat_template.jinja` and `tokenizer_config.json` contents using the
-    /// loader's exact precedence: `chat_template.jinja` (even if blank), else
-    /// the `"chat_template"` string or `"default"` list entry of
-    /// `tokenizer_config.json`.
+    /// loader's exact precedence: non-blank `chat_template.jinja` (a blank file
+    /// counts as no file), else the `"chat_template"` string or `"default"`
+    /// list entry of `tokenizer_config.json`.
     ///
     /// # Errors
     /// A [`LoaderError`] for invalid JSON in `tokenizer_config`.
@@ -117,20 +136,13 @@ impl ChatTemplate {
         jinja_file: Option<&str>,
         tokenizer_config: Option<&str>,
     ) -> Result<Option<String>, LoaderError> {
-        if let Some(text) = jinja_file {
-            return Ok(Some(text.to_owned()));
-        }
-        let config: Value = match tokenizer_config {
-            Some(text) => serde_json::from_str(text)?,
-            None => Value::None,
-        };
-        Ok(primary_source_from_config(&config))
+        Ok(Self::primary_source_and_config(jinja_file, tokenizer_config)?.0)
     }
 
     /// Reads a model's chat template from optional text sources:
-    /// `chat_template.jinja`, else `tokenizer_config.json`, else a fallback
-    /// template string (such as GGUF `tokenizer.chat_template`), returning both
-    /// the compiled template and its primary source text.
+    /// non-blank `chat_template.jinja`, else `tokenizer_config.json`, else a
+    /// fallback template string (such as GGUF `tokenizer.chat_template`),
+    /// returning both the compiled template and its primary source text.
     ///
     /// # Errors
     /// A [`LoaderError`] for invalid JSON or a template that cannot be parsed.
@@ -139,19 +151,12 @@ impl ChatTemplate {
         tokenizer_config: Option<&str>,
         fallback_template: Option<&str>,
     ) -> Result<Option<(Self, String)>, LoaderError> {
-        let config: Value = match tokenizer_config {
-            Some(text) => serde_json::from_str(text)?,
-            None => Value::None,
-        };
-        let whole = jinja_file
-            .map(str::to_owned)
-            .or_else(|| primary_source_from_config(&config))
-            .or_else(|| fallback_template.map(str::to_owned));
-        let Some(source) = whole else {
+        let (primary, config) = Self::primary_source_and_config(jinja_file, tokenizer_config)?;
+        let Some(source) = primary.or_else(|| fallback_template.map(str::to_owned)) else {
             return Ok(None);
         };
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
-        if jinja_file.is_none() {
+        if jinja_file.is_none_or(|s| s.trim().is_empty()) {
             if let Some(tool_source) = named_template(&config, "tool_use") {
                 match parse::parse(&tool_source) {
                     Ok(stmts) => template.with_tools = Some(Arc::new(stmts)),
@@ -225,6 +230,23 @@ impl ChatTemplate {
         (body, variables)
     }
 
+    fn on_render_thread<T: Send>(
+        work: impl FnOnce() -> Result<T, TemplateError> + Send,
+    ) -> Result<T, TemplateError> {
+        thread::scope(|scope| {
+            let worker = thread::Builder::new()
+                .name("chat-template".to_string())
+                .stack_size(RENDER_STACK_BYTES)
+                .spawn_scoped(scope, work)
+                .map_err(|e| {
+                    TemplateError::new(format!("cannot start the template thread: {e}"))
+                })?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     /// [`render`](Self::render) at a given time, in seconds since 1970.
     ///
     /// # Errors
@@ -237,7 +259,7 @@ impl ChatTemplate {
         extra: Vec<(String, Value)>,
     ) -> Result<String, TemplateError> {
         let (body, variables) = self.prepare_render(messages, tools, extra);
-        run(body, &variables, now)
+        Self::on_render_thread(|| run(body, &variables, now))
     }
 
     /// Like [`render`](Self::render), also returning the byte span `(start, end)`
@@ -266,9 +288,11 @@ impl ChatTemplate {
             _ => Vec::new(),
         };
         let (body, variables) = self.prepare_render(messages, tools, extra);
-        let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
-        let out = machine.run(body)?;
-        Ok((out, machine.take_spans()))
+        Self::on_render_thread(|| {
+            let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
+            let out = machine.run(body)?;
+            Ok((out, machine.take_spans()))
+        })
     }
 
     /// Whether any expression in the compiled template names the exact role

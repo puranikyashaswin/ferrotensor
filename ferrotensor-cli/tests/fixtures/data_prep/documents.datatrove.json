@@ -1,0 +1,62 @@
+{
+ "made_by": "datatrove 0.11.0, spacy 3.8.21, numpy 2.6.0",
+ "kind": "documents",
+ "exact_duplicate": [
+  [
+   "documents.jsonl:1",
+   [
+    "documents.jsonl:6"
+   ]
+  ]
+ ],
+ "near_duplicate": [
+  [
+   "documents.jsonl:22",
+   [
+    "documents.jsonl:23"
+   ]
+  ],
+  [
+   "documents.jsonl:32",
+   [
+    "documents.jsonl:47"
+   ]
+  ],
+  [
+   "documents.jsonl:33",
+   [
+    "documents.jsonl:46"
+   ]
+  ],
+  [
+   "documents.jsonl:34",
+   [
+    "documents.jsonl:35",
+    "documents.jsonl:36",
+    "documents.jsonl:37",
+    "documents.jsonl:43",
+    "documents.jsonl:44"
+   ]
+  ],
+  [
+   "documents.jsonl:38",
+   [
+    "documents.jsonl:45"
+   ]
+  ],
+  [
+   "documents.jsonl:39",
+   [
+    "documents.jsonl:40",
+    "documents.jsonl:48",
+    "documents.jsonl:49"
+   ]
+  ],
+  [
+   "documents.jsonl:41",
+   [
+    "documents.jsonl:42"
+   ]
+  ]
+ ]
+}

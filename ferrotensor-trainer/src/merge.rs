@@ -121,7 +121,7 @@ pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
 pub const MERGED_WEIGHTS_FILE: &str = "model.safetensors";
 
 /// Files copied from the base model directory when they exist.
-const COPIED_FILES: [&str; 11] = [
+pub const COPIED_FILES: [&str; 11] = [
     "config.json",
     "generation_config.json",
     "tokenizer.json",
@@ -996,7 +996,7 @@ pub fn merge_adapter(
     let mut config: serde_json::Value = serde_json::from_str(&config_text)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     for key in ["quantization", "quantization_config"] {
-        if config.get(key).is_some() {
+        if config.get(key).is_some_and(|v| !v.is_null()) {
             return Err(format!(
                 "{} has {key}: the base is quantized; merge needs an F32, F16 or BF16 checkpoint",
                 config_path.display()
@@ -1732,6 +1732,73 @@ mod tests {
         let direct = write_merged("zero.weight", &[], Float::F32, 0, &[], &mut sink).unwrap_err();
         assert!(matches!(direct, WriteError::Data(ref m) if m.contains("zero")));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_quantization_config_counts_as_unquantized_while_non_null_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_null_quant_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let weight = [1.0f32, 2.0, 3.0, 4.0];
+        let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view =
+            safetensors::tensor::TensorView::new(Dtype::F32, vec![2, 2], &weight_bytes).unwrap();
+        let data = safetensors::tensor::serialize(
+            HashMap::from([("model.layers.0.self_attn.q_proj.weight", view)]),
+            &None,
+        )
+        .unwrap();
+        std::fs::write(base.join("model.safetensors"), data).unwrap();
+
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![2, 1], vec![1.0, 0.0]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 2], vec![0.5, 0.25]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+
+        // Null quantization_config and quantization must merge cleanly.
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"model_type":"llama","quantization":null,"quantization_config":null}"#,
+        )
+        .unwrap();
+        let out_ok = dir.join("merged-ok");
+        let report = merge_adapter(&base, &adapter, &out_ok).unwrap();
+        assert_eq!(report.merged, 1);
+        assert!(out_ok.join("model.safetensors").is_file());
+
+        // Non-null quantization_config is still refused.
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"model_type":"llama","quantization_config":{"quant_method":"gptq"}}"#,
+        )
+        .unwrap();
+        let out_err = dir.join("merged-err");
+        let err = merge_adapter(&base, &adapter, &out_err)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quantization_config"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

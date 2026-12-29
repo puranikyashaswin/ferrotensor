@@ -1372,6 +1372,7 @@ fn finetune_on_a_model_id_announces_it_once_and_prints_the_next_commands() {
             "4",
             "--memory-mib",
             "100000",
+            "--no-merge",
         ],
         cache.path(),
         out.path(),
@@ -5551,4 +5552,26 @@ fn train_sample_prompt_refused_by_template_fails_before_training() {
         !out.path().join("metrics.jsonl").exists(),
         "must fail before creating metrics.jsonl"
     );
+}
+
+#[test]
+fn b4_lora_targets_help_mentions_lm_head_and_base_model_stop_counts() {
+    for sub in ["train", "finetune"] {
+        let run = ferrotensor(&[sub, "--help"]);
+        assert_success(&run);
+        let help = text(&run.stdout);
+        let section = help
+            .split("--lora-targets")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{sub} --help missing --lora-targets:\n{help}"));
+        let next_flag = section.find("\n      --").unwrap_or(section.len());
+        let flag_help = &section[..next_flag];
+        assert!(
+            flag_help.contains("lm_head")
+                && flag_help.contains("NVIDIA H100 NVL")
+                && flag_help.contains("1 of 10")
+                && flag_help.contains("10 of 10"),
+            "{sub} --lora-targets help must state lm_head, NVIDIA H100 NVL, and both 1 of 10 and 10 of 10 counts:\n{flag_help}"
+        );
+    }
 }

@@ -46,8 +46,8 @@ pub mod stall;
 
 pub use classify::{ClassifierStepStats, ClassifierTrainer};
 pub use data::{
-    build_sft_example, Batch, DataLoader, Dataset, PreferencePair, PreferenceRecord, TextDataset,
-    TrainingExample,
+    build_sft_example, Batch, DataLoader, Dataset, PreferencePair, PreferenceRecord, SftRow,
+    TextDataset, TrainingExample, SFT_ROW_SHAPE,
 };
 pub use demo::{print_banner, run_demo, DemoConfig};
 pub use dpo::{DpoMeans, DpoStats};
