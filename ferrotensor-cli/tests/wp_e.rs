@@ -423,7 +423,99 @@ fn inputs_inside_merged_and_foreign_files_are_refused() {
     assert!(data_in_merged.is_file());
     std::fs::remove_file(&data_in_merged).expect("remove d.jsonl");
 
-    // 3. A foreign file beside finetune's files in OUT/merged is refused and named.
+    // 3. --eval-data, --resume, and --save-lora inside OUT/merged are refused before training.
+    let eval_in_merged = merged.join("e.jsonl");
+    std::fs::write(&eval_in_merged, rows(0..4)).expect("write e.jsonl");
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("repo"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--eval-data",
+            eval_in_merged.to_str().expect("utf-8 path"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("which finetune replaces"), "{err}");
+    assert!(eval_in_merged.is_file());
+    std::fs::remove_file(&eval_in_merged).expect("remove e.jsonl");
+
+    let resume_in_merged = merged.join("resume.safetensors");
+    std::fs::write(&resume_in_merged, b"stub").expect("write resume stub");
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("repo"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--resume",
+            resume_in_merged.to_str().expect("utf-8 path"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("which finetune replaces"), "{err}");
+    assert!(resume_in_merged.is_file());
+    std::fs::remove_file(&resume_in_merged).expect("remove resume stub");
+
+    // --save-lora inside OUT/merged (both existing and non-existent target dir)
+    // and inside OUT/merged.partial must be refused before training.
+    for (out_dir, save_path) in [
+        ("run", "run/merged/a.safetensors"),
+        ("fresh", "fresh/merged/a.safetensors"),
+        ("fresh", "fresh/merged.partial/a.safetensors"),
+    ] {
+        let err = refused(
+            &hub,
+            &mut hub.command(&[
+                "finetune",
+                "--model",
+                &hub.text("repo"),
+                "--data",
+                &hub.text("rows.jsonl"),
+                "--out",
+                &hub.text(out_dir),
+                "--save-lora",
+                &hub.text(save_path),
+                "--json",
+            ]),
+        );
+        assert!(
+            err.contains("which finetune replaces"),
+            "{save_path}: {err}"
+        );
+    }
+
+    // 4. Base model inside OUT/merged.partial is refused before training, preserving it.
+    let partial = hub.path("run/merged.partial");
+    std::fs::create_dir_all(&partial).expect("create run/merged.partial");
+    common::write_tiny_llama(&partial);
+    common::write_tiny_chatml_tokenizer(&partial);
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("run/merged.partial"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("which finetune replaces"), "{err}");
+    assert!(partial.join("config.json").is_file());
+
+    // 5. A foreign file beside finetune's files in OUT/merged is refused and named.
     let gguf = merged.join("export.gguf");
     std::fs::write(&gguf, b"GGUF").expect("write foreign gguf");
     let err = refused(
@@ -456,6 +548,20 @@ fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
     let error = refused(&hub, &mut hub.finetune(&["--json"]));
     assert!(error.contains("made_up"), "{error}");
     assert!(error.contains("qwen2"), "{error}");
+
+    // Pre-quantized hub checkpoints (GPTQ, AWQ, bitsandbytes) are refused after
+    // fetching config.json, before any weights are downloaded.
+    for quant in ["gptq", "awq", "bitsandbytes"] {
+        let hub = Hub::new(&format!("wp-e-quant-{quant}"));
+        let cfg_path = hub.path("repo/config.json");
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).expect("read config"))
+                .expect("parse config");
+        cfg["quantization_config"] = json!({"quant_method": quant});
+        std::fs::write(&cfg_path, cfg.to_string()).expect("write config");
+        let error = refused(&hub, &mut hub.finetune(&["--json"]));
+        assert!(error.contains("pre-quantized"), "{quant}: {error}");
+    }
 }
 
 /// Vocabulary and width of a model whose f16 `lm_head` is one row larger than
@@ -1261,4 +1367,579 @@ fn a_run_stopped_in_training_and_killed_in_the_merge_ends_like_one_run() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(!hub.path("parts/merged.partial").exists());
     assert_same_outputs(&hub, "whole", "parts");
+}
+
+/// Rows whose prompt does not fit `--seq-len` are counted and reported in both
+/// stderr and the generated model card, and the run does not claim every row
+/// was trained on.
+#[test]
+#[ignore = "needs a GPU"]
+fn overlong_prompt_rows_are_counted_and_reported() {
+    let hub = Hub::new("wp-e-skipped");
+    let long_prompt = vec!["w5"; 40].join(" ");
+    let mut jsonl = rows(0..6);
+    jsonl.push_str(&format!(
+        "{}\n{}\n",
+        json!({"prompt": long_prompt, "response": "w6 w7"}),
+        json!({"prompt": long_prompt, "response": "w8 w9"})
+    ));
+    std::fs::write(hub.path("mixed.jsonl"), &jsonl).expect("write mixed.jsonl");
+    let (json, stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &hub.text("repo"),
+        "--data",
+        &hub.text("mixed.jsonl"),
+        "--out",
+        "run",
+        "--seq-len",
+        "24",
+        "--max-steps",
+        "2",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(json["merged"], json!("run/merged"), "{json}");
+    assert!(
+        stderr.contains("2 rows skipped"),
+        "expected skipped row count on stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("every row is trained on"),
+        "must not claim every row is trained on when rows were skipped:\n{stderr}"
+    );
+    let card = std::fs::read_to_string(hub.path("run/merged/README.md")).expect("read card");
+    assert_eq!(
+        card_row(&card, "Skipped rows"),
+        "2 rows whose prompt did not fit --seq-len"
+    );
+    assert_eq!(card_row(&card, "Training examples"), "6");
+
+    // CSV files count and report overlong prompts the same way.
+    let mut csv = String::from("prompt,response\n");
+    for i in 0..4 {
+        csv.push_str(&format!("w{} w{},w8 w9\n", 4 + i, 10 + i));
+    }
+    csv.push_str(&format!("{long_prompt},w6 w7\n"));
+    std::fs::write(hub.path("mixed.csv"), csv).expect("write mixed.csv");
+    let (_, csv_stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &hub.text("repo"),
+        "--data",
+        &hub.text("mixed.csv"),
+        "--out",
+        "run-csv",
+        "--seq-len",
+        "24",
+        "--max-steps",
+        "2",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert!(csv_stderr.contains("1 row skipped"), "{csv_stderr}");
+    assert!(
+        !csv_stderr.contains("every row is trained on"),
+        "{csv_stderr}"
+    );
+    let csv_card =
+        std::fs::read_to_string(hub.path("run-csv/merged/README.md")).expect("read csv card");
+    assert_eq!(
+        card_row(&csv_card, "Skipped rows"),
+        "1 row whose prompt did not fit --seq-len"
+    );
+    assert_eq!(card_row(&csv_card, "Training examples"), "4");
+}
+
+/// Serializes `(name, shape, f32 values)` tensors into `dir/model.safetensors`.
+fn write_tensors(dir: &Path, tensors: Vec<(String, Vec<usize>, Vec<f32>)>) {
+    let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+        .into_iter()
+        .map(|(n, s, v)| (n, s, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = bytes
+        .iter()
+        .map(|(n, s, b)| {
+            (
+                n.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(dir.join("model.safetensors"), data).expect("write weights");
+}
+
+/// Writes a tiny synthetic checkpoint for any family in
+/// `ferrotensor_graph::family::SUPPORTED_MODEL_TYPES`.
+fn write_tiny_family(dir: &Path, family: &str) {
+    let kv = common::HIDDEN / common::HEADS * common::KV_HEADS;
+    let head_dim = common::HIDDEN / common::HEADS;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut seed = 10u64;
+    let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
+        let n = shape.iter().product();
+        seed += 1;
+        let values = if scale == 0.0 {
+            vec![1.0; n]
+        } else if scale < 0.0 {
+            vec![0.0; n]
+        } else {
+            common::pseudo_random(n, seed, scale)
+        };
+        tensors.push((name.to_string(), shape, values));
+    };
+
+    match family {
+        "llama" | "mistral" | "qwen2" | "qwen3" => {
+            let mut cfg = json!({
+                "model_type": family,
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "vocab_size": common::VOCAB,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": true,
+            });
+            if family == "mistral" {
+                cfg["sliding_window"] = json!(16);
+            }
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                add(
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    vec![kv, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    vec![kv, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                if family == "qwen2" {
+                    add(
+                        &format!("{p}.self_attn.q_proj.bias"),
+                        vec![common::HIDDEN],
+                        0.05,
+                    );
+                    add(&format!("{p}.self_attn.k_proj.bias"), vec![kv], 0.05);
+                    add(&format!("{p}.self_attn.v_proj.bias"), vec![kv], 0.05);
+                }
+                if family == "qwen3" {
+                    add(&format!("{p}.self_attn.q_norm.weight"), vec![head_dim], 0.0);
+                    add(&format!("{p}.self_attn.k_norm.weight"), vec![head_dim], 0.0);
+                }
+                add(
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.up_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.down_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+            }
+            add("model.norm.weight", vec![common::HIDDEN], 0.0);
+        }
+        "lfm2" => {
+            let cfg = json!({
+                "model_type": "lfm2",
+                "layer_types": ["conv", "full_attention"],
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": 2,
+                "vocab_size": common::VOCAB,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            // Layer 0: short conv
+            add(
+                "model.layers.0.operator_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add(
+                "model.layers.0.conv.in_proj.weight",
+                vec![common::HIDDEN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.0.conv.conv.weight",
+                vec![common::HIDDEN, 3],
+                0.2,
+            );
+            add(
+                "model.layers.0.conv.out_proj.weight",
+                vec![common::HIDDEN, common::HIDDEN],
+                0.2,
+            );
+            add("model.layers.0.ffn_norm.weight", vec![common::HIDDEN], 0.0);
+            add(
+                "model.layers.0.feed_forward.w1.weight",
+                vec![common::FFN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.0.feed_forward.w3.weight",
+                vec![common::FFN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.0.feed_forward.w2.weight",
+                vec![common::HIDDEN, common::FFN],
+                0.2,
+            );
+            // Layer 1: full attention
+            add(
+                "model.layers.1.operator_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add(
+                "model.layers.1.self_attn.q_proj.weight",
+                vec![common::HIDDEN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.1.self_attn.k_proj.weight",
+                vec![kv, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.1.self_attn.v_proj.weight",
+                vec![kv, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.1.self_attn.out_proj.weight",
+                vec![common::HIDDEN, common::HIDDEN],
+                0.2,
+            );
+            add("model.layers.1.ffn_norm.weight", vec![common::HIDDEN], 0.0);
+            add(
+                "model.layers.1.feed_forward.w1.weight",
+                vec![common::FFN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.1.feed_forward.w3.weight",
+                vec![common::FFN, common::HIDDEN],
+                0.2,
+            );
+            add(
+                "model.layers.1.feed_forward.w2.weight",
+                vec![common::HIDDEN, common::FFN],
+                0.2,
+            );
+            add("model.embedding_norm.weight", vec![common::HIDDEN], 0.0);
+        }
+        "phi3" => {
+            let cfg = json!({
+                "model_type": "phi3",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "vocab_size": common::VOCAB,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                add(
+                    &format!("{p}.self_attn.qkv_proj.weight"),
+                    vec![common::HIDDEN + 2 * kv, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.gate_up_proj.weight"),
+                    vec![2 * common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.down_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+            }
+            add("model.norm.weight", vec![common::HIDDEN], 0.0);
+        }
+        "gpt2" => {
+            let cfg = json!({
+                "model_type": "gpt2",
+                "n_embd": common::HIDDEN,
+                "n_head": common::HEADS,
+                "n_layer": common::LAYERS,
+                "n_inner": common::FFN,
+                "n_positions": 64,
+                "vocab_size": common::VOCAB,
+                "layer_norm_epsilon": 1e-5,
+                "activation_function": "gelu_new",
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "transformer.wte.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            add("transformer.wpe.weight", vec![64, common::HIDDEN], 0.05);
+            for l in 0..common::LAYERS {
+                let p = format!("transformer.h.{l}");
+                add(&format!("{p}.ln_1.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_1.bias"), vec![common::HIDDEN], -1.0);
+                add(
+                    &format!("{p}.attn.c_attn.weight"),
+                    vec![common::HIDDEN, 3 * common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attn.c_attn.bias"),
+                    vec![3 * common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.attn.c_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.attn.c_proj.bias"), vec![common::HIDDEN], -1.0);
+                add(&format!("{p}.ln_2.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_2.bias"), vec![common::HIDDEN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_fc.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_fc.bias"), vec![common::FFN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_proj.bias"), vec![common::HIDDEN], -1.0);
+            }
+            add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
+            add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
+        }
+        other => panic!("unexpected model family: {other}"),
+    }
+    write_tensors(dir, tensors);
+    common::write_tiny_chatml_tokenizer(dir);
+}
+
+/// Every trainable family in `SUPPORTED_MODEL_TYPES` trains cleanly with
+/// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
+/// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
+/// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
+#[test]
+#[ignore = "needs a GPU"]
+fn every_supported_family_trains_merges_and_reloads() {
+    let hub = Hub::new("wp-e-families");
+    let cases = [
+        ("gpt2", false),
+        ("lfm2", true),
+        ("llama", true),
+        ("mistral", true),
+        ("phi3", false),
+        ("qwen2", true),
+        ("qwen3", true),
+    ];
+    let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
+    assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
+
+    for (family, merges) in cases {
+        let model_dir = hub.path(&format!("model-{family}"));
+        std::fs::create_dir_all(&model_dir).expect("create model dir");
+        write_tiny_family(&model_dir, family);
+        let out_name = format!("out-{family}");
+        let old_merged = hub.path(&out_name).join("merged");
+        if !merges {
+            // Earlier merged directory must survive when the family announces
+            // upfront that its adapter cannot be merged.
+            std::fs::create_dir_all(&old_merged).expect("create old merged");
+            std::fs::write(
+                old_merged.join("README.md"),
+                "---\ntags:\n- ferrotensor\n---\n# Old\n",
+            )
+            .expect("write old card");
+            std::fs::write(old_merged.join("model.safetensors"), b"keep").expect("write marker");
+        }
+        let (json, stderr) = json_of(&mut hub.command(&[
+            "finetune",
+            "--model",
+            model_dir.to_str().expect("utf-8"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--out",
+            &out_name,
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "3",
+            "--lr",
+            "1e-2",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ]));
+        let adapter_path = format!("{out_name}/lora_adapters.safetensors");
+        assert!(hub.path(&adapter_path).is_file(), "{family}: no adapter");
+
+        let eval = |extra: &[&str]| -> f64 {
+            let mut args = vec![
+                "eval",
+                "--data",
+                "held_out.jsonl",
+                "--seq-len",
+                "32",
+                "--f32-weights",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            json_of(&mut hub.command(&args)).0["loss"]
+                .as_f64()
+                .expect("eval loss")
+        };
+        let model_arg = model_dir.to_str().expect("utf-8");
+        let base_loss = eval(&["--model", model_arg]);
+        let adapted_loss = eval(&["--model", model_arg, "--lora", &adapter_path]);
+        assert!(
+            (base_loss - adapted_loss).abs() > 1e-4,
+            "{family}: adapter did not change loss ({base_loss} vs {adapted_loss})"
+        );
+
+        if merges {
+            let merged_dir = format!("{out_name}/merged");
+            assert_eq!(json["merged"], json!(merged_dir), "{family}: {json}");
+            assert_eq!(json["not_merged"], Value::Null, "{family}: {json}");
+            assert!(
+                hub.path(&merged_dir).join("README.md").is_file(),
+                "{family}: no card"
+            );
+            let merged_loss = eval(&["--model", &merged_dir]);
+            assert!(
+                (merged_loss - adapted_loss).abs() < 1e-5,
+                "{family}: merged ({merged_loss}) != base+lora ({adapted_loss})"
+            );
+            let (gen, _) = json_of(&mut hub.command(&[
+                "generate",
+                "--model",
+                &merged_dir,
+                "--raw",
+                "--prompt",
+                "w5 w6",
+                "--max-new-tokens",
+                "2",
+                "--temperature",
+                "0",
+                "--json",
+            ]));
+            assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
+        } else {
+            assert_eq!(json["merged"], Value::Null, "{family}: {json}");
+            assert!(
+                json["not_merged"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("cannot be merged")),
+                "{family}: {json}"
+            );
+            assert!(
+                stderr.contains("no merged model will be written"),
+                "{family}: {stderr}"
+            );
+            assert_eq!(
+                std::fs::read(old_merged.join("model.safetensors")).expect("marker kept"),
+                b"keep",
+                "{family}: earlier OUT/merged was overwritten"
+            );
+            let (gen, _) = json_of(&mut hub.command(&[
+                "generate",
+                "--model",
+                model_arg,
+                "--lora",
+                &adapter_path,
+                "--raw",
+                "--prompt",
+                "w5 w6",
+                "--max-new-tokens",
+                "2",
+                "--temperature",
+                "0",
+                "--json",
+            ]));
+            assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
+        }
+    }
 }

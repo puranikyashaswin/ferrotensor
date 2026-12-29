@@ -142,7 +142,7 @@ impl FerrotensorHub {
         match fs::read_to_string(&refs_main) {
             Ok(hash) => {
                 let hash = hash.trim();
-                if !hash.is_empty() && snapshots_dir.join(hash).is_dir() {
+                if is_plain_name(hash) && snapshots_dir.join(hash).is_dir() {
                     return Ok(snapshots_dir.join(hash));
                 }
             }
@@ -186,8 +186,9 @@ impl FerrotensorHub {
         let reference = self.model_folder(model_id).join("refs").join(revision);
         if reference.is_file() {
             let hash = fs::read_to_string(&reference)?;
-            let snapshot = snapshots.join(hash.trim());
-            return if !hash.trim().is_empty() && snapshot.is_dir() {
+            let hash = hash.trim();
+            let snapshot = snapshots.join(hash);
+            return if is_plain_name(hash) && snapshot.is_dir() {
                 Ok(snapshot)
             } else {
                 Err(not_found())
@@ -257,6 +258,16 @@ impl Default for FerrotensorHub {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether `name` is one plain path component (no slashes, backslashes, `..`,
+/// `.`, or root/drive prefix), so `snapshots.join(name)` stays inside
+/// `snapshots`.
+fn is_plain_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    !name.contains(['/', '\\'])
+        && matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
 }
 
 /// The Hugging Face hub cache directory, in the order Hugging Face documents;
@@ -476,6 +487,24 @@ mod tests {
         for missing in ["gone", "v2", "", "../refs", "..", ".", "/aaa", "a\\b"] {
             assert_eq!(find(missing), None, "{missing:?}");
         }
+
+        // A ref file whose contents try to escape `snapshots/` is refused.
+        let outside = TempCache::new("ref-outside");
+        let outside_str = outside.0.to_str().expect("utf-8 temp path");
+        for (name, target) in [
+            ("abs", outside_str),
+            ("parent", "../snapshots/aaa"),
+            ("dotdot", ".."),
+            ("dot", "."),
+            ("slash", "aaa/sub"),
+            ("backslash", "aaa\\sub"),
+            ("empty", ""),
+        ] {
+            fs::write(refs.join(name), target).expect("write bad ref");
+            assert_eq!(find(name), None, "ref {name} -> {target:?}");
+        }
+        cache.refs_main(outside_str);
+        assert_eq!(cache.latest(), Some(cache.snapshot_path("aaa")));
     }
 
     #[test]

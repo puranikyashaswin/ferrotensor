@@ -540,25 +540,26 @@ enum Failure {
 fn classify(output: &str) -> Failure {
     let text = output.to_lowercase();
     let any = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
-    // A gated repository is also reported as one that cannot be found.
+    // A gated repository is also reported as one that cannot be found, and an
+    // unknown repository can also carry "Invalid username or password".
     if any(&[
         "gatedrepoerror",
         "requires approval",
         "cannot access gated repo",
     ]) {
         Failure::Gated
-    } else if any(&[
-        "invalid user token",
-        "invalid credentials",
-        "invalid username or password",
-    ]) {
-        Failure::BadToken
     } else if any(&["revisionnotfounderror", "revision not found"]) {
         Failure::NoRevision
     } else if any(&["repositorynotfounderror", "repository not found"])
         || text.contains("model '") && text.contains("' not found")
     {
         Failure::NoModel
+    } else if any(&[
+        "invalid user token",
+        "invalid credentials",
+        "invalid username or password",
+    ]) {
+        Failure::BadToken
     } else if any(&["no space left on device", "not enough free disk space"]) {
         Failure::DiskFull
     } else if any(&[
@@ -749,10 +750,31 @@ mod tests {
             Failure::NoRevision
         );
 
-        // Missing model (hf 0.34 and 2.8).
+        // Missing model (hf 0.34, 1.33, and 2.8), including huggingface_hub 1.33
+        // HF_DEBUG=1 output that prints both Repository Not Found and
+        // "Invalid username or password." on a 401 for an unknown repo.
         assert_eq!(
             classify("huggingface_hub.errors.RepositoryNotFoundError: 404 Client Error"),
             Failure::NoModel
+        );
+        assert_eq!(
+            classify(
+                "huggingface_hub.errors.RepositoryNotFoundError: 401 Client Error.\n\
+                 Repository Not Found for url: https://huggingface.co/org/no-such-model/resolve/main/config.json.\n\
+                 Invalid username or password.\n"
+            ),
+            Failure::NoModel
+        );
+        assert_eq!(
+            classify(
+                "Error: Repository not found.\n\
+                 If the repo is private, make sure you are authenticated and your token has the required permissions.\n"
+            ),
+            Failure::NoModel
+        );
+        assert_eq!(
+            classify("Error: Access denied. This repository requires approval.\n"),
+            Failure::Gated
         );
         assert_eq!(
             classify("Error: Repository Not Found for url."),

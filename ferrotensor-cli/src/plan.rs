@@ -1073,6 +1073,12 @@ pub(crate) fn load_validated_checkpoint(
 ) -> Result<ValidatedCheckpoint, Box<dyn std::error::Error>> {
     let source = crate::model_id::open_model(dir)?;
     let config = source.config()?;
+    if let Some(desc) = config.pre_quantized_description() {
+        return Err(crate::unmet(format!(
+            "{}: this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)",
+            source.config_label().display()
+        )));
+    }
     let family = family_spec(&config)
         .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
     Ok(ValidatedCheckpoint {

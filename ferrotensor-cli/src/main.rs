@@ -79,8 +79,8 @@ use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_p
 use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
-    build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
-    FileGradSyncConfig, GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
+    default_head_memory_limit, supervised_head_loss, DataLoader, Dataset, FileGradSyncConfig,
+    GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -1949,16 +1949,13 @@ fn load_json_sft(
             path.display()
         ))
     })?;
-    let mut ds = TextDataset::new();
-    for row in rows {
-        let system = row.system.as_deref();
-        if let Some(ex) =
-            build_sft_example(tokenizer, &row.prompt, &row.response, system, chat, seq)?
-        {
-            ds.add_example(ex);
-        }
-    }
-    Ok(ds)
+    let numbered: Vec<(usize, SftRow)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| (i + 1, row))
+        .collect();
+    TextDataset::from_sft_rows(numbered, tokenizer, chat, seq)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -3333,7 +3330,7 @@ async fn train_with_options(
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
     let limits = base.ctx.device.limits();
     finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
-    let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
+    let (mut dataset, dropped_long, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
             Some(records) => dpo::build_pairs(
                 records,
@@ -3361,21 +3358,40 @@ async fn train_with_options(
             }
             None => None,
         };
-        (TextDataset::new(), pairs, None, eval_pairs)
+        (TextDataset::new(), 0, pairs, None, eval_pairs)
     } else {
         let dataset =
             load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
+        let dropped_long = dataset.dropped_long();
+        if dropped_long > 0 {
+            let noun = if dropped_long == 1 { "row" } else { "rows" };
+            eprintln!(
+                "note:   skipped {dropped_long} {noun} from {} whose prompt did not fit --seq-len {}",
+                args.data.data.display(),
+                args.data.seq_len
+            );
+        }
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(load_dataset_with_family(
+                let ds = load_dataset_with_family(
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
                     &base.family,
-                )?)
+                )?;
+                let eval_dropped = ds.dropped_long();
+                if eval_dropped > 0 {
+                    let noun = if eval_dropped == 1 { "row" } else { "rows" };
+                    eprintln!(
+                        "note:   skipped {eval_dropped} {noun} from {} whose prompt did not fit --seq-len {}",
+                        path.display(),
+                        eval_args.seq_len
+                    );
+                }
+                Some(ds)
             }
             None => None,
         };
@@ -3386,7 +3402,7 @@ async fn train_with_options(
             }
             None => (dataset, eval_ds),
         };
-        (dataset, Vec::new(), eval_ds, None)
+        (dataset, dropped_long, Vec::new(), eval_ds, None)
     };
     // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
     let examples = if dpo_task { pairs.len() } else { dataset.len() };
@@ -4442,6 +4458,7 @@ async fn train_with_options(
             (None, Some(pairs)) => Some(pairs.len()),
             (None, None) => None,
         },
+        dropped_long,
         settings: model_card::RunUsed::settings_of(
             &args,
             &training_state(step, best),

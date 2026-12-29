@@ -59,6 +59,8 @@ pub(crate) struct RunUsed {
     pub(crate) examples: usize,
     /// Held-out examples that were measured; `None` without any.
     pub(crate) held_out_examples: Option<usize>,
+    /// Supervised rows skipped because their prompt did not fit `--seq-len`.
+    pub(crate) dropped_long: usize,
     /// The settings, by the name the card gives them.
     pub(crate) settings: Vec<(&'static str, String)>,
     /// Whether the tokenizer has a chat template, so that `chat` takes the
@@ -182,9 +184,15 @@ impl Licence {
         }
         let mut in_list = false;
         for line in lines.take_while(|line| line.trim_end() != "---") {
-            if let Some(item) = line.trim_start().strip_prefix("- ").filter(|_| in_list) {
-                found.ids.extend(scalar(item));
-                continue;
+            let trimmed = line.trim_start();
+            if in_list {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    found.ids.extend(scalar(item));
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
             }
             in_list = false;
             // An indented key belongs to something else.
@@ -528,6 +536,20 @@ impl Card<'_> {
                 format!("{rows} of the training file, spread evenly over it and not trained on"),
             ));
         }
+        if self.used.dropped_long > 0 {
+            let noun = if self.used.dropped_long == 1 {
+                "row"
+            } else {
+                "rows"
+            };
+            data.push((
+                "Skipped rows",
+                format!(
+                    "{} {noun} whose prompt did not fit --seq-len",
+                    self.used.dropped_long
+                ),
+            ));
+        }
         table(&mut lines, "Data", &data);
         let settings: Vec<_> = self
             .used
@@ -726,6 +748,11 @@ mod tests {
             ["mit", "apache-2.0"]
         );
         assert_eq!(
+            of("---\nlicense:\n- mit\n# second licence\n  # indented comment\n\n- apache-2.0\ntags:\n- z\n---\n")
+                .ids,
+            ["mit", "apache-2.0"]
+        );
+        assert_eq!(
             of("---\n\"license\": mit\n'license': apache-2.0\n---\n").ids,
             ["mit", "apache-2.0"]
         );
@@ -828,5 +855,25 @@ mod tests {
         assert!(is_ours(&card));
         assert!(!is_ours("---\ntags:\n- other\n---\n- ferrotensor\n"));
         assert!(!is_ours("- ferrotensor\n"));
+        assert!(!card.contains("| Skipped rows |"), "{card}");
+
+        let with_skipped = RunUsed {
+            dropped_long: 2,
+            ..RunUsed::default()
+        };
+        let skipped_card = Card {
+            base: &base,
+            data: &data,
+            held_out_data: None,
+            used: &with_skipped,
+            losses: LoggedLosses::default(),
+            held_out_after: None,
+            kept_step: None,
+        }
+        .render();
+        assert!(
+            skipped_card.contains("| Skipped rows | 2 rows whose prompt did not fit --seq-len |"),
+            "{skipped_card}"
+        );
     }
 }

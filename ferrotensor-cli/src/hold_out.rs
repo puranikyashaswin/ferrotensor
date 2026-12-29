@@ -54,12 +54,16 @@ pub(crate) fn split(data: &TextDataset, rows: NonZeroUsize) -> Result<(TextDatas
     Ok((data.select(&rest), data.select(&held_out)))
 }
 
+/// Index of the `i`-th held-out row out of `examples` when holding out `rows`,
+/// computed in 64 bits so large counts cannot overflow on 32-bit targets.
+fn index_of(i: usize, examples: usize, rows: usize) -> usize {
+    ((2 * i as u64 + 1) * examples as u64 / (2 * rows as u64)) as usize
+}
+
 /// The indices below `examples` that are not held out, and those that are: the
 /// middle of each of `rows` equal stretches.
 fn indices(examples: usize, rows: usize) -> (Vec<usize>, Vec<usize>) {
-    let held_out: Vec<usize> = (0..rows)
-        .map(|i| (2 * i + 1) * examples / (2 * rows))
-        .collect();
+    let held_out: Vec<usize> = (0..rows).map(|i| index_of(i, examples, rows)).collect();
     let rest = (0..examples)
         .filter(|i| held_out.binary_search(i).is_err())
         .collect();
@@ -84,6 +88,12 @@ mod tests {
                 assert_eq!(all, (0..examples).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn held_out_index_arithmetic_does_not_overflow_32_bit_products() {
+        // (2 * 32_768 + 1) * 65_536 = 4,295,032,832 > u32::MAX.
+        assert_eq!(index_of(32_768, 65_536, 32_769), 65_535);
     }
 
     #[test]

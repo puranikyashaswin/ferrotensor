@@ -212,6 +212,7 @@ enum Samples {
 #[derive(Clone)]
 pub struct TextDataset {
     samples: Samples,
+    dropped_long: usize,
 }
 
 impl TextDataset {
@@ -219,13 +220,21 @@ impl TextDataset {
     pub fn new() -> Self {
         Self {
             samples: Samples::Owned(Vec::new()),
+            dropped_long: 0,
         }
     }
 
     fn owned(samples: Vec<TrainingExample>) -> Self {
         Self {
             samples: Samples::Owned(samples),
+            dropped_long: 0,
         }
+    }
+
+    /// Supervised rows skipped while loading because their prompt did not fit
+    /// `--seq-len`.
+    pub fn dropped_long(&self) -> usize {
+        self.dropped_long
     }
 
     /// Appends `example`; a packed dataset becomes one example per window
@@ -295,8 +304,13 @@ impl TextDataset {
             row.example(tokenizer, use_chat_template, max_len)
                 .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
         })?;
+        let total = parsed.len();
         let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
-        Ok(Self::owned(samples))
+        let dropped_long = total - samples.len();
+        Ok(Self {
+            samples: Samples::Owned(samples),
+            dropped_long,
+        })
     }
 
     /// Create from rows that are read already, each with the line of its file.
@@ -315,7 +329,13 @@ impl TextDataset {
             row.example(tokenizer, use_chat_template, max_len)
                 .map_err(|e| format!("line {line}: {e}"))
         })?;
-        Ok(Self::owned(built.into_iter().flatten().collect()))
+        let total = built.len();
+        let samples: Vec<TrainingExample> = built.into_iter().flatten().collect();
+        let dropped_long = total - samples.len();
+        Ok(Self {
+            samples: Samples::Owned(samples),
+            dropped_long,
+        })
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -382,6 +402,7 @@ impl TextDataset {
                 count,
                 built: Arc::new(OnceLock::new()),
             }),
+            dropped_long: 0,
         }
     }
 
@@ -432,6 +453,7 @@ impl TextDataset {
                 stride,
                 built: Arc::new(OnceLock::new()),
             }),
+            dropped_long: 0,
         })
     }
 
@@ -583,9 +605,9 @@ struct SftKeys {
     prompt: Option<String>,
     response: Option<String>,
     system: Option<String>,
-    instruction: Option<String>,
-    input: Option<String>,
-    output: Option<String>,
+    instruction: Option<serde_json::Value>,
+    input: Option<serde_json::Value>,
+    output: Option<serde_json::Value>,
 }
 
 impl TryFrom<SftKeys> for SftRow {
@@ -593,21 +615,36 @@ impl TryFrom<SftKeys> for SftRow {
 
     fn try_from(keys: SftKeys) -> Result<Self, String> {
         let missing = |key: &str| format!("missing field `{key}`");
-        match (keys.prompt, keys.response, keys.instruction, keys.output) {
-            (Some(prompt), Some(response), _, _) => Ok(Self {
+        let string_field = |key: &str, value: serde_json::Value| match value {
+            serde_json::Value::String(s) => Ok(s),
+            other => Err(format!(
+                "invalid type for `{key}`: expected a string, got {other}"
+            )),
+        };
+        match (keys.prompt, keys.response) {
+            (Some(prompt), Some(response)) => Ok(Self {
                 prompt,
                 response,
                 system: keys.system,
             }),
-            (None, None, Some(instruction), Some(output)) => {
-                let mut row = Self::from_instruction(instruction, keys.input.as_deref(), output);
-                row.system = keys.system;
-                Ok(row)
-            }
-            (Some(_), None, _, _) => Err(missing("response")),
-            (None, None, Some(_), None) => Err(missing("output")),
-            (None, None, None, Some(_)) => Err(missing("instruction")),
-            (None, _, _, _) => Err(missing("prompt")),
+            (Some(_), None) => Err(missing("response")),
+            (None, Some(_)) => Err(missing("prompt")),
+            (None, None) => match (keys.instruction, keys.output) {
+                (Some(instruction), Some(output)) => {
+                    let instruction = string_field("instruction", instruction)?;
+                    let output = string_field("output", output)?;
+                    let input = match keys.input {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(value) => Some(string_field("input", value)?),
+                    };
+                    let mut row = Self::from_instruction(instruction, input.as_deref(), output);
+                    row.system = keys.system;
+                    Ok(row)
+                }
+                (Some(_), None) => Err(missing("output")),
+                (None, Some(_)) => Err(missing("instruction")),
+                (None, None) => Err(missing("prompt")),
+            },
         }
     }
 }
@@ -2717,7 +2754,15 @@ mod tests {
                 r#"{"prompt":"p","response":"r","system":"s","id":3}"#,
                 row("p", Some("s")),
             ),
+            (
+                r#"{"prompt":"p","response":"r","input":42,"instruction":1,"output":[]}"#,
+                row("p", None),
+            ),
             (r#"{"instruction":"i","output":"r"}"#, row("i", None)),
+            (
+                r#"{"instruction":"i","input":null,"output":"r"}"#,
+                row("i", None),
+            ),
             (
                 r#"{"instruction":"i","input":"","output":"r","system":"s"}"#,
                 row("i", Some("s")),
@@ -2729,6 +2774,12 @@ mod tests {
         ] {
             assert_eq!(read(text), Ok(expected), "{text}");
         }
+        let non_string_input = read(r#"{"instruction":"i","input":42,"output":"r"}"#)
+            .expect_err("non-string input on instruction row");
+        assert!(
+            non_string_input.contains("invalid type for `input`"),
+            "{non_string_input}"
+        );
         for (text, key) in [
             (r#"{"prompt":"p"}"#, "response"),
             (r#"{"response":"r"}"#, "prompt"),
@@ -2745,6 +2796,15 @@ mod tests {
         }
         assert_eq!(SftRow::keys_found(r#"{"q":1,"a":2}"#), " (found: a, q)");
         assert_eq!(SftRow::keys_found("[1]"), "");
+
+        let tok = chatml_byte_tokenizer();
+        let rows = vec![
+            (1, row("hi", None)),
+            (2, row("this prompt is much longer than max_len", None)),
+        ];
+        let ds = TextDataset::from_sft_rows(rows, &tok, false, 8).expect("from_sft_rows");
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds.dropped_long(), 1);
     }
 
     #[test]
