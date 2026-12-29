@@ -2190,18 +2190,16 @@ async fn generate(args: GenerateArgs) -> Result<()> {
         fuse_for_decode(&base, &mut model)?;
     }
     let mut sampler = args.sampling.sampler()?;
-    let mut prompt = if args.raw {
-        let ids = base.tokenizer.encode(&args.prompt)?;
-        Prompt::raw(&base.tokenizer, &base.config, ids)
-    } else {
-        let template = base.tokenizer.chat_template_or_chatml();
-        let ids = base.tokenizer.encode_conversation_with(
-            template,
-            args.system.as_deref(),
-            &[&args.prompt],
-        )?;
-        Prompt::for_template(&base.tokenizer, &base.config, template, ids)
-    };
+    let (mut prompt, fallback_note) = build_generate_prompt(
+        &base.tokenizer,
+        &base.config,
+        args.raw,
+        args.system.as_deref(),
+        &args.prompt,
+    )?;
+    if let Some(note) = fallback_note {
+        eprintln!("{note}");
+    }
     let mut max_new = args.sampling.max_new();
     if let Some(limit) = base.config.max_position_embeddings {
         let fits = new_tokens_within(limit, prompt.ids.len(), max_new).ok_or_else(|| {
@@ -2438,6 +2436,27 @@ struct Prompt {
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+/// Builds the prompt for `ferrotensor generate`, returning an optional stderr
+/// note when formatting fell back to ChatML because the tokenizer neither
+/// provided a released Jinja template nor contained recognized markers.
+fn build_generate_prompt(
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+    raw: bool,
+    system: Option<&str>,
+    text: &str,
+) -> Result<(Prompt, Option<&'static str>)> {
+    if raw {
+        let ids = tokenizer.encode(text)?;
+        return Ok((Prompt::raw(tokenizer, config, ids), None));
+    }
+    let note = (!tokenizer.has_any_chat_template()).then_some(
+        "note: tokenizer defines no chat template; formatting prompt as ChatML (pass --raw to send the prompt unchanged)",
+    );
+    let ids = tokenizer.encode_conversation(system, &[text])?;
+    Ok((Prompt::for_model_chat(tokenizer, config, ids), note))
+}
+
 impl Prompt {
     /// A prompt used as is: the reply ends at the tokenizer's EOS, an
     /// `eos_token_id` of the config or `<|endoftext|>`.
@@ -2483,6 +2502,29 @@ impl Prompt {
             .stop
             .extend(tokenizer.vocab.get(template.stop_token()));
         prompt
+    }
+
+    /// A prompt formatted with the model's released Jinja chat template when
+    /// present, otherwise with the tokenizer's detected template (or ChatML).
+    fn for_model_chat(tokenizer: &Tokenizer, config: &Lfm2Config, ids: Vec<u32>) -> Self {
+        if tokenizer.has_released_chat_template() {
+            let mut prompt = Self::raw(tokenizer, config, ids);
+            for id in tokenizer.released_chat_stop_tokens() {
+                if !prompt.stop.contains(&id) {
+                    prompt.stop.push(id);
+                }
+            }
+            if let Some(builtin) = tokenizer.chat_template() {
+                if let Some(&id) = tokenizer.vocab.get(builtin.stop_token()) {
+                    if !prompt.stop.contains(&id) {
+                        prompt.stop.push(id);
+                    }
+                }
+            }
+            prompt
+        } else {
+            Self::for_template(tokenizer, config, tokenizer.chat_template_or_chatml(), ids)
+        }
     }
 
     /// Whether the caller set the cancel flag.
@@ -7472,6 +7514,38 @@ mod tests {
         let (_, off) = run_with_drafts(&base, &model, &prompt, 12, cache.as_mut(), 0);
         assert_eq!((off.draft_proposed, off.draft_accepted), (0, 0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generate_names_chatml_fallback_when_tokenizer_has_no_template() -> Result<()> {
+        let tok_json = r#"{"model":{"vocab":{"<unk>":0,"<s>":1,"</s>":2,"hi":3}}}"#;
+        let tok = Tokenizer::from_json_text(Path::new("tokenizer.json"), tok_json, None)?;
+        let config: Lfm2Config = serde_json::from_str(
+            r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":4}"#,
+        )?;
+
+        let (_, note) = build_generate_prompt(&tok, &config, false, None, "hi")?;
+        let Some(note) = note else {
+            return Err("must warn when falling back to ChatML".into());
+        };
+        assert!(note.contains("ChatML"), "{note}");
+
+        let (_, raw_note) = build_generate_prompt(&tok, &config, true, None, "hi")?;
+        assert!(raw_note.is_none());
+
+        let with_tpl = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            tok_json,
+            Some(
+                r#"{"chat_template":"{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: "}"#,
+            ),
+        )?;
+        let (_, tpl_note) = build_generate_prompt(&with_tpl, &config, false, None, "hi")?;
+        assert!(
+            tpl_note.is_none(),
+            "no fallback note when model has a Jinja template"
+        );
+        Ok(())
     }
 
     #[test]

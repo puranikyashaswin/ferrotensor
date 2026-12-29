@@ -4001,6 +4001,29 @@ fn export_gguf_warns_when_base_has_no_chat_template() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn generate_names_fallback_template_when_tokenizer_has_none() {
+    let model = model_dir("generate-chatml-note");
+    let run = ferrotensor(&[
+        "generate",
+        "--model",
+        s(model.path()),
+        "--prompt",
+        "w5",
+        "--max-new-tokens",
+        "1",
+        "--temperature",
+        "0",
+    ]);
+    assert_success(&run);
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("ChatML"),
+        "expected stderr note naming ChatML fallback, got: {stderr}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn serve_uses_adapter_packed_inside_ferropack() {
     let model = model_dir("serve-pack-lora");
     let config_path = model.path().join("config.json");
