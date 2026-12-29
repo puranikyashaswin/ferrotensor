@@ -125,6 +125,12 @@ jobs:
           cargo run --release -p ferrotensor-trainer --example lora_finetune_tiny
           cargo run --release -p ferrotensor-trainer --example resume_training
           cargo run --release -p ferrotensor-trainer --example generate_with_kv_cache
+          printf '{"raw":"hello"}\n' > "$RUNNER_TEMP/greedy-prompts.jsonl"
+          cargo run --release -p ferrotensor-trainer --example greedy_ids -- \
+            ferrotensor-trainer/tests/fixtures/gguf/smollm \
+            "$RUNNER_TEMP/greedy-prompts.jsonl" \
+            "$RUNNER_TEMP/greedy-out.jsonl" 4
+          test -s "$RUNNER_TEMP/greedy-out.jsonl"
       # PyTorch and transformers (CPU wheels) for the checks against them. The
       # family fixtures are generated here rather than committed: a tiny random
       # checkpoint per family in scripts/gen_family_fixtures.py, with its logits

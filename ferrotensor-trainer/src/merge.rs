@@ -15,7 +15,7 @@
 use crate::checkpoint::LoraCheckpoint;
 use crate::peft::transpose;
 use ferrotensor_graph::lfm::llama_name_from_legacy;
-use ferrotensor_loader::{ChatTemplate, Lfm2Config, Tokenizer, WeightsContext};
+use ferrotensor_loader::{ChatTemplate, Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use safetensors::tensor::TensorInfo;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -332,15 +332,107 @@ impl LowRank<'_> {
     }
 }
 
+/// Error returned while streaming tensor bytes to an output file: either an
+/// underlying I/O failure or an invalid tensor value (such as NaN, infinity,
+/// or f16 overflow) that names the offending tensor.
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    Io(std::io::Error),
+    Data(String),
+}
+
+impl From<std::io::Error> for WriteError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Fails when any value in `values` is non-finite (NaN or infinity) or would
+/// overflow `target` to infinity (such as a value above 65504 written as f16).
+pub(crate) fn check_float_values(
+    tensor_name: &str,
+    values: &[f32],
+    target: Float,
+    context: &str,
+) -> std::result::Result<(), WriteError> {
+    for &v in values {
+        if !v.is_finite() {
+            return Err(WriteError::Data(format!(
+                "{tensor_name} has a non-finite value ({v}); refusing to write it"
+            )));
+        }
+        if target == Float::F16 && v.abs() >= 65504.0 && !half::f16::from_f32(v).is_finite() {
+            return Err(WriteError::Data(format!(
+                "{tensor_name} has the value {v}, which is above the f16 range; {context}"
+            )));
+        }
+        if target == Float::Bf16 && !half::bf16::from_f32(v).is_finite() {
+            return Err(WriteError::Data(format!(
+                "{tensor_name} has the value {v}, which is above the bf16 range; {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fails when raw encoded `bytes` of dtype `float` contain a NaN or infinity.
+fn check_raw_finite(
+    tensor_name: &str,
+    float: Float,
+    bytes: &[u8],
+) -> std::result::Result<(), WriteError> {
+    match float {
+        Float::F32 => {
+            for c in bytes.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(*c);
+                if !v.is_finite() {
+                    return Err(WriteError::Data(format!(
+                        "{tensor_name} has a non-finite value ({v}); refusing to write it"
+                    )));
+                }
+            }
+        }
+        Float::F16 => {
+            for c in bytes.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(*c);
+                if (bits & 0x7c00) == 0x7c00 {
+                    let v = half::f16::from_bits(bits).to_f32();
+                    return Err(WriteError::Data(format!(
+                        "{tensor_name} has a non-finite value ({v}); refusing to write it"
+                    )));
+                }
+            }
+        }
+        Float::Bf16 => {
+            for c in bytes.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(*c);
+                if (bits & 0x7f80) == 0x7f80 {
+                    let v = half::bf16::from_bits(bits).to_f32();
+                    return Err(WriteError::Data(format!(
+                        "{tensor_name} has a non-finite value ({v}); refusing to write it"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the base weight `bytes` of rows of `cols` values with `adapters`
 /// added, one row at a time, computed in f32 and stored in the base's type.
 fn write_merged(
+    name: &str,
     adapters: &[LowRank<'_>],
     float: Float,
     cols: usize,
     bytes: &[u8],
     out: &mut impl Write,
-) -> std::io::Result<()> {
+) -> std::result::Result<(), WriteError> {
+    if cols == 0 {
+        return Err(WriteError::Data(format!(
+            "{name} has a zero dimension; dimensions must be non-zero"
+        )));
+    }
     let mut row = vec![0.0; cols];
     let mut encoded = Vec::with_capacity(cols * float.width());
     for (index, base_row) in bytes.chunks_exact(cols * float.width()).enumerate() {
@@ -348,6 +440,7 @@ fn write_merged(
         for adapter in adapters {
             adapter.add_to_row(index, &mut row);
         }
+        check_float_values(name, &row, float, "the base weight is f16")?;
         encoded.clear();
         float.encode(&row, &mut encoded);
         out.write_all(&encoded)?;
@@ -396,40 +489,6 @@ impl FusedSizes {
             Some((heads.checked_mul(d)?, kv_heads.checked_mul(d)?))
         });
         let intermediate = (config.intermediate_size > 0).then_some(config.intermediate_size);
-        Self { qkv, intermediate }
-    }
-
-    /// Projection widths derived from raw `config.json` JSON.
-    pub(crate) fn from_json(config: &serde_json::Value) -> Self {
-        let field = |keys: &[&str]| -> Option<&serde_json::Value> {
-            keys.iter()
-                .find_map(|key| config.get(*key).filter(|v| !v.is_null()))
-        };
-        let pos_usize = |v: &serde_json::Value| -> Option<usize> {
-            v.as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n > 0)
-        };
-        let heads = field(&["num_attention_heads", "n_head"]).and_then(pos_usize);
-        let hidden = field(&["hidden_size", "n_embd"]).and_then(pos_usize);
-        let head_dim = match field(&["head_dim"]) {
-            Some(v) => pos_usize(v),
-            None => match (hidden, heads) {
-                (Some(h), Some(n)) if h.is_multiple_of(n) => Some(h / n),
-                _ => None,
-            },
-        };
-        let kv_heads = match field(&["num_key_value_heads"]) {
-            Some(v) => pos_usize(v),
-            None => heads,
-        };
-        let qkv = heads.zip(kv_heads).zip(head_dim).and_then(|((h, kv), d)| {
-            if kv > h || !h.is_multiple_of(kv) {
-                return None;
-            }
-            Some((h.checked_mul(d)?, kv.checked_mul(d)?))
-        });
-        let intermediate = field(&["intermediate_size", "n_inner"]).and_then(pos_usize);
         Self { qkv, intermediate }
     }
 }
@@ -623,6 +682,12 @@ pub(crate) fn adapters_by_target<'a>(
             )
             .into());
         }
+        if in_dim == 0 || out_dim == 0 {
+            return Err(format!(
+                "{name} ({a_shape:?}) or {b_name} ({b_shape:?}) has a zero dimension; dimensions must be non-zero"
+            )
+            .into());
+        }
 
         let mut found = None;
         for candidate in target_candidates(module) {
@@ -651,6 +716,13 @@ pub(crate) fn adapters_by_target<'a>(
         let base = weights
             .get_tensor_info(&source)?
             .ok_or_else(|| format!("{name}: the base model has no tensor {target}"))?;
+        if base.shape.is_empty() || base.shape.contains(&0) {
+            return Err(format!(
+                "{source} has invalid shape {:?}: dimensions must be non-zero",
+                base.shape
+            )
+            .into());
+        }
         let conv1d = is_conv1d(&source);
         let first = match *base.shape.as_slice() {
             [inputs, outputs] if conv1d && inputs == in_dim => part.first(out_dim, outputs, fused),
@@ -793,6 +865,32 @@ pub(crate) fn write_through_temp_file(
     Ok(())
 }
 
+/// Like [`write_through_temp_file`], but returns [`WriteError::Data`] as a
+/// non-I/O error (without wrapping it as an I/O failure) while still removing
+/// the temporary file on any error.
+pub(crate) fn write_through_temp_file_checked(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::result::Result<(), WriteError>,
+) -> Result<()> {
+    let mut data_err: Option<String> = None;
+    let io_res = write_through_temp_file(path, |file| match write(file) {
+        Ok(()) => Ok(()),
+        Err(WriteError::Io(err)) => Err(err),
+        Err(WriteError::Data(msg)) => {
+            data_err = Some(msg);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid tensor values",
+            ))
+        }
+    });
+    if let Some(msg) = data_err {
+        return Err(msg.into());
+    }
+    io_res?;
+    Ok(())
+}
+
 /// The entries beside `path` whose file name starts with `<file name>.tmp`,
 /// sorted: the temporary files a writer of `path` left behind.
 #[cfg(test)]
@@ -821,22 +919,30 @@ fn write_weights(
     header: &[u8],
     entries: &[Entry<'_>],
     weights: &WeightsContext,
-) -> std::io::Result<()> {
+) -> std::result::Result<(), WriteError> {
     out.write_all(&(header.len() as u64).to_le_bytes())?;
     out.write_all(header)?;
     for e in entries {
-        let mut written = Ok(());
+        let mut written: std::result::Result<(), WriteError> = Ok(());
         weights
             .read_bytes(&e.source, |bytes, _| {
                 written = match e.low_ranks.first() {
                     Some(LowRank { float, .. }) => {
                         let cols = e.shape.last().copied().unwrap_or(1);
-                        write_merged(&e.low_ranks, *float, cols, bytes, &mut *out)
+                        write_merged(&e.name, &e.low_ranks, *float, cols, bytes, &mut *out)
                     }
-                    None => out.write_all(bytes),
+                    None => {
+                        if let Some(float) = Float::of(e.dtype) {
+                            if let Err(err) = check_raw_finite(&e.name, float, bytes) {
+                                written = Err(err);
+                                return;
+                            }
+                        }
+                        out.write_all(bytes).map_err(WriteError::from)
+                    }
                 };
             })
-            .map_err(std::io::Error::other)?;
+            .map_err(|e| WriteError::Io(std::io::Error::other(e)))?;
         written?;
     }
     Ok(())
@@ -913,12 +1019,25 @@ pub fn merge_adapter(
         )
         .into());
     }
-    let fused = FusedSizes::from_json(&config);
+    // Minimal unit-test stubs (such as `{}`) only merge whole weights; any real
+    // config parses as `Lfm2Config` and supplies fused slice bounds, while
+    // fused projections refuse `FusedSizes::default()`.
+    let fused = match ModelLoader::config_from_bytes(&config_path, config_text.as_bytes()) {
+        Ok(parsed) => FusedSizes::from_config(&parsed),
+        Err(_) => FusedSizes::default(),
+    };
     let mut adapters = adapters_by_target(adapter, &weights, &fused)?;
 
     let mut entries = Vec::with_capacity(base_names.len() + 1);
     for name in base_names {
         let meta = weights.get_tensor_metadata(name)?;
+        if meta.shape.is_empty() || meta.shape.contains(&0) {
+            return Err(format!(
+                "{name} has invalid shape {:?}: dimensions must be non-zero",
+                meta.shape
+            )
+            .into());
+        }
         entries.push(Entry {
             name: name.to_string(),
             source: name.to_string(),
@@ -952,6 +1071,7 @@ pub fn merge_adapter(
     )?;
 
     // I/O errors keep their type, so callers can tell them from bad input.
+    let created_dir = !out_dir.exists();
     std::fs::create_dir_all(out_dir).map_err(|e| {
         std::io::Error::new(
             e.kind(),
@@ -959,9 +1079,16 @@ pub fn merge_adapter(
         )
     })?;
     let path = out_dir.join(MERGED_WEIGHTS_FILE);
-    write_through_temp_file(&path, |file| {
+    if let Err(err) = write_through_temp_file_checked(&path, |file| {
         write_weights(file, &header, &entries, &weights)
-    })?;
+    }) {
+        if created_dir {
+            if let Err(remove_err) = std::fs::remove_dir(out_dir) {
+                log::warn!("cannot remove {}: {remove_err}", out_dir.display());
+            }
+        }
+        return Err(err);
+    }
 
     let base_has_template = base_dir_has_chat_template(model_dir);
     let bos_info = if base_has_template {
@@ -1086,8 +1213,15 @@ mod tests {
         // 8 bytes of length and 8 of header leave room for 2 of the 4 tensor bytes.
         let mut out = FullAfter { room: 18 };
         let err = write_weights(&mut out, b"12345678", &entries, &weights).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
-        assert_eq!(err.to_string(), "disk full");
+        assert!(
+            matches!(
+                &err,
+                WriteError::Io(io)
+                    if io.kind() == std::io::ErrorKind::StorageFull
+                        && io.to_string() == "disk full"
+            ),
+            "expected StorageFull disk full, got {err:?}"
+        );
         drop(weights);
         std::fs::remove_file(path).unwrap();
     }
@@ -1113,7 +1247,7 @@ mod tests {
         let mut base = Vec::new();
         float.encode(&w, &mut base);
         let mut out = Vec::new();
-        write_merged(&[low_rank], float, 3, &base, &mut out).unwrap();
+        write_merged("test.weight", &[low_rank], float, 3, &base, &mut out).unwrap();
         assert_eq!(out.len(), base.len(), "the dtype is kept");
         let mut values = vec![0.0; 6];
         float.decode(&out, &mut values);
@@ -1147,7 +1281,7 @@ mod tests {
         let mut bytes = Vec::new();
         Float::F32.encode(base, &mut bytes);
         let mut out = Vec::new();
-        write_merged(adapters, Float::F32, cols, &bytes, &mut out).unwrap();
+        write_merged("test.weight", adapters, Float::F32, cols, &bytes, &mut out).unwrap();
         let mut values = vec![0.0; base.len()];
         Float::F32.decode(&out, &mut values);
         values
@@ -1332,7 +1466,7 @@ mod tests {
                 conv1d: false,
             };
             let mut out = Vec::new();
-            write_merged(&[low_rank], Float::F16, 1, &base, &mut out).unwrap();
+            write_merged("test.weight", &[low_rank], Float::F16, 1, &base, &mut out).unwrap();
             let mut value = [0.0];
             Float::F16.decode(&out, &mut value);
             assert_eq!(value[0], expected, "delta {delta}");
@@ -1437,6 +1571,167 @@ mod tests {
         let left = dir.join("model.gguf.tmp.1.0");
         std::fs::write(&left, b"half").unwrap();
         assert_eq!(temp_files_of(&out), vec![left]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_f16_overflow_and_non_finite_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_f16_overflow_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+
+        let write_f16 = |values: &[f32]| {
+            let mut bytes = Vec::new();
+            Float::F16.encode(values, &mut bytes);
+            let view =
+                safetensors::tensor::TensorView::new(Dtype::F16, vec![2, 2], &bytes).unwrap();
+            let file = safetensors::tensor::serialize(
+                [("model.layers.0.self_attn.q_proj.weight", view)],
+                &None,
+            )
+            .unwrap();
+            std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        };
+
+        let make_adapter = |b0: f32| LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![2, 1], vec![1.0, 0.0]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 2], vec![b0, 0.0]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+
+        let out = dir.join("merged");
+        // Post-adapter overflow: 60000 + 10000 = 70000 > f16 max (65504).
+        write_f16(&[60_000.0, 0.0, 0.0, 0.0]);
+        let err = merge_adapter(&dir, &make_adapter(10_000.0), &out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.self_attn.q_proj.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists(), "must not leave output directory on overflow");
+
+        // Source NaN in f16 weight.
+        write_f16(&[f32::NAN, 0.0, 0.0, 0.0]);
+        let err = merge_adapter(&dir, &make_adapter(0.0), &out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.self_attn.q_proj.weight") && err.contains("non-finite"),
+            "{err}"
+        );
+        assert!(!out.exists());
+
+        // Source infinity in f16 weight.
+        write_f16(&[f32::INFINITY, 0.0, 0.0, 0.0]);
+        let err = merge_adapter(&dir, &make_adapter(0.0), &out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.self_attn.q_proj.weight") && err.contains("non-finite"),
+            "{err}"
+        );
+        assert!(!out.exists());
+
+        // Unadapted f16 tensor carrying a source NaN is also refused by name.
+        let mut q_bytes = Vec::new();
+        Float::F16.encode(&[1.0, 0.0, 0.0, 0.0], &mut q_bytes);
+        let mut k_bytes = Vec::new();
+        Float::F16.encode(&[0.0, f32::NAN, 0.0, 0.0], &mut k_bytes);
+        let file = safetensors::tensor::serialize(
+            [
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    safetensors::tensor::TensorView::new(Dtype::F16, vec![2, 2], &q_bytes).unwrap(),
+                ),
+                (
+                    "model.layers.0.self_attn.k_proj.weight",
+                    safetensors::tensor::TensorView::new(Dtype::F16, vec![2, 2], &k_bytes).unwrap(),
+                ),
+            ],
+            &None,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let err = merge_adapter(&dir, &make_adapter(0.0), &out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.self_attn.k_proj.weight") && err.contains("non-finite"),
+            "{err}"
+        );
+        assert!(!out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_zero_dimension_weights_without_panicking() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_zero_dim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+
+        let empty: [u8; 0] = [];
+        let view = safetensors::tensor::TensorView::new(Dtype::F32, vec![8, 0], &empty).unwrap();
+        let file = safetensors::tensor::serialize(
+            [("model.layers.0.self_attn.q_proj.weight", view)],
+            &None,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![0, 2], Vec::new()),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![2, 8], vec![0.0; 16]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 2,
+                alpha: 4.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+
+        let out = dir.join("merged");
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("non-zero") || err.contains("zero"), "{err}");
+        assert!(!out.exists());
+
+        // Direct guard on write_merged with cols == 0 must return Err instead of panicking.
+        let mut sink = Vec::new();
+        let direct = write_merged("zero.weight", &[], Float::F32, 0, &[], &mut sink).unwrap_err();
+        assert!(matches!(direct, WriteError::Data(ref m) if m.contains("zero")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1016,7 +1016,8 @@ names, the dimension order, the reordered query and key rows and the
 metadata keys follow llama.cpp's `convert_hf_to_gguf.py`. `--lora` adds an
 adapter while writing, with the same maths as `merge` (the sum is rounded
 once, to the file's type, not first to the base's). The export runs on the host and streams
-one row at a time, like `merge`. `--json` prints
+one row at a time, like `merge` (one whole tensor at a time for `gpt2`, whose
+weights are stored transposed). `--json` prints
 `{"out_file", "tensors", "merged", "context_length"}`.
 
 `--adapter-only` (with `--lora`) writes the adapter alone, as llama.cpp's
@@ -1089,11 +1090,13 @@ Refused with exit code 2, with no file left behind: an existing `--out`; any oth
 which the LFM2 models that load here do not have); an activation other than the
 one llama.cpp runs (SiLU, and for `gpt2` the tanh form of GELU); `rope_type`
 `llama3` on a model other than `llama` and `mistral`, for which alone llama.cpp
-reads the tensor; a `sliding_attention` entry in the `layer_types` of a `qwen3`
+reads the tensor; a `phi3` model with `partial_rotary_factor` other than `1.0`; a `sliding_attention` entry in the `layer_types` of a `qwen3`
 config; a bias other than those above; a Metaspace pre-tokenizer of another
 `prepend_scheme`, which leaves out a leading `▁` where llama.cpp puts one; a
 `model.ignore_merges` other than llama.cpp's own (true for Llama 3, false for the
-others); an added token with `lstrip` or `single_word`; a quantized base; and
+others); an added token with `lstrip` or `single_word`; a quantized base;
+incomplete or shape-mismatched checkpoints; non-finite weights or values
+overflowing f16 (including after adding an adapter); and
 tensors without a llama.cpp name.
 
 `scripts/check_gguf.py` compares a file with Ferrotensor token by token, in
@@ -1114,11 +1117,13 @@ which decodes as `generate` does and needs a graphics card for a real model;
 `--reference FILE` takes ids that it wrote on another machine.
 
 What it cannot see: a setting that is slightly wrong, moves no greedy id and
-little else. A SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
+little else. On an AMD EPYC 7513 32-core CPU with llama.cpp 1.2.0-dev (CPU
+build), a SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
 passes it, with a largest difference of 0.08 (0.03 for the right file).
 
 Nine models across all six exported families were checked with
-`scripts/check_gguf.py` against llama.cpp 1.2.0-dev (`7b923e60`) and Ollama 0.40.26 (all 20
+`scripts/check_gguf.py` on an AMD EPYC 7513 32-core CPU against CPU builds of
+llama.cpp 1.2.0-dev (`7b923e60`) and Ollama 0.40.26 (all 20
 prompts matched in both programs, except one near tie on SmolLM2, prompt 14,
 token 13): `SmolLM2-135M-Instruct` (`llama`),
 `Llama-3.2-1B-Instruct` (`llama`, llama3 RoPE), `TinyLlama-1.1B-Chat-v1.0`

@@ -21,8 +21,8 @@
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{
-    adapters_by_target, check_output_parent, is_conv1d, write_through_temp_file, Float, FusedSizes,
-    LowRank,
+    adapters_by_target, check_float_values, check_output_parent, is_conv1d,
+    write_through_temp_file_checked, Float, FusedSizes, LowRank, WriteError,
 };
 use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
 use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
@@ -808,14 +808,43 @@ fn tokenizer_metadata(
     // Always write `add_bos_token`: when `tokenizer_config.json` omits it,
     // follow the tokenizer's post-processor (as Ferrotensor and llama.cpp's
     // converter do) so llama.cpp and Ollama do not fall back to a different
-    // default for this tokenizer type.
+    // default for this tokenizer type. When `add_bos_token` is true and neither
+    // config named `bos_token` / `bos_token_id`, emit the post-processor's BOS
+    // id so the file never asks for a BOS without naming one.
+    let mut prepended_bos_cache: Option<Option<(u32, String)>> = None;
+    let mut load_prepended_bos = || -> Result<Option<(u32, String)>> {
+        if let Some(cached) = &prepended_bos_cache {
+            return Ok(cached.clone());
+        }
+        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
+        let bos = tokenizer
+            .prepended_bos_token()
+            .map(|(id, s)| (id, s.to_string()));
+        prepended_bos_cache = Some(bos.clone());
+        Ok(bos)
+    };
     let adds_bos = match tokenizer_config["add_bos_token"].as_bool() {
         Some(declared) => declared,
-        None => {
-            let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
-            tokenizer.prepended_bos_token().is_some()
-        }
+        None => load_prepended_bos()?.is_some(),
     };
+    if adds_bos
+        && !metadata
+            .iter()
+            .any(|(k, _)| k == "tokenizer.ggml.bos_token_id")
+    {
+        let Some((bos_id, _)) = load_prepended_bos()? else {
+            return Err(
+                "tokenizer_config.json sets add_bos_token true, but neither \
+                 tokenizer_config.json, config.json, nor the tokenizer post-processor \
+                 names a bos_token"
+                    .into(),
+            );
+        };
+        metadata.push((
+            "tokenizer.ggml.bos_token_id".to_string(),
+            MetaValue::U32(bos_id),
+        ));
+    }
     for (key, add) in [
         ("add_bos_token", Some(adds_bos)),
         ("add_eos_token", tokenizer_config["add_eos_token"].as_bool()),
@@ -862,6 +891,8 @@ fn tokenizer_metadata(
     let base_has_template = base_template.is_some();
     let bos_info = if base_has_template {
         None
+    } else if let Some(cached) = prepended_bos_cache {
+        cached
     } else {
         crate::merge::base_tokenizer_bos(model_dir)
     };
@@ -954,19 +985,26 @@ fn write_tensor(
     tensor: &GgufTensor<'_>,
     out: &mut impl Write,
     alignment: usize,
-) -> std::io::Result<()> {
+) -> std::result::Result<(), WriteError> {
     if let Some(values) = &tensor.values {
+        check_float_values(
+            &tensor.name,
+            values,
+            tensor.target,
+            "export-gguf stores f16 weights",
+        )?;
         let mut bytes = Vec::with_capacity(tensor.byte_len());
         tensor.target.encode(values, &mut bytes);
         out.write_all(&bytes)?;
-        return write_zeros(out, bytes.len().next_multiple_of(alignment) - bytes.len());
+        write_zeros(out, bytes.len().next_multiple_of(alignment) - bytes.len())?;
+        return Ok(());
     }
-    let mut written = Ok(());
+    let mut written: std::result::Result<(), WriteError> = Ok(());
     weights
         .read_bytes(&tensor.source, |bytes, _| {
             written = write_rows(tensor, bytes, &mut *out, alignment);
         })
-        .map_err(std::io::Error::other)?;
+        .map_err(|e| WriteError::Io(std::io::Error::other(e)))?;
     written
 }
 
@@ -977,21 +1015,17 @@ fn write_rows(
     bytes: &[u8],
     out: &mut impl Write,
     alignment: usize,
-) -> std::io::Result<()> {
-    if tensor.shape.is_empty() || tensor.shape.contains(&0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{} has invalid shape {:?}: dimensions must be non-zero",
-                tensor.name, tensor.shape
-            ),
-        ));
-    }
+) -> std::result::Result<(), WriteError> {
     let cols = tensor.cols();
     let rows = tensor.shape.iter().product::<usize>() / cols;
     if tensor.transposed {
         return write_transposed(tensor, bytes, out, alignment);
     }
+    let label = if tensor.source.is_empty() {
+        tensor.name.as_str()
+    } else {
+        tensor.source.as_str()
+    };
     let row_bytes = cols * tensor.stored.width();
     let mut row = vec![0.0; cols];
     let mut encoded = Vec::with_capacity(cols * tensor.target.width());
@@ -1007,12 +1041,14 @@ fn write_rows(
         for low_rank in &tensor.low_ranks {
             low_rank.add_to_row(source_row, &mut row);
         }
+        check_float_values(label, &row, tensor.target, "export-gguf stores f16 weights")?;
         encoded.clear();
         tensor.target.encode(&row, &mut encoded);
         out.write_all(&encoded)?;
     }
     let len = tensor.byte_len();
-    write_zeros(out, len.next_multiple_of(alignment) - len)
+    write_zeros(out, len.next_multiple_of(alignment) - len)?;
+    Ok(())
 }
 
 /// [`write_rows`] for a tensor the checkpoint stores `[in, out]`, which goes
@@ -1022,16 +1058,12 @@ fn write_transposed(
     bytes: &[u8],
     out: &mut impl Write,
     alignment: usize,
-) -> std::io::Result<()> {
-    if tensor.shape.len() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{} has invalid shape {:?}: transposed weights must be non-empty 2-D",
-                tensor.name, tensor.shape
-            ),
-        ));
-    }
+) -> std::result::Result<(), WriteError> {
+    let label = if tensor.source.is_empty() {
+        tensor.name.as_str()
+    } else {
+        tensor.source.as_str()
+    };
     let (outputs, inputs) = (tensor.shape[0], tensor.cols());
     let mut values = vec![0.0; inputs * outputs];
     tensor.stored.decode(bytes, &mut values);
@@ -1040,6 +1072,12 @@ fn write_transposed(
             low_rank.add_to_row(input, row);
         }
     }
+    check_float_values(
+        label,
+        &values,
+        tensor.target,
+        "export-gguf stores f16 weights",
+    )?;
     let mut encoded = Vec::with_capacity(inputs * tensor.target.width());
     for output in 0..outputs {
         let column: Vec<f32> = (0..inputs).map(|i| values[i * outputs + output]).collect();
@@ -1048,7 +1086,8 @@ fn write_transposed(
         out.write_all(&encoded)?;
     }
     let len = tensor.byte_len();
-    write_zeros(out, len.next_multiple_of(alignment) - len)
+    write_zeros(out, len.next_multiple_of(alignment) - len)?;
+    Ok(())
 }
 
 /// The tensors and metadata of an export, before any byte is written.
@@ -1148,6 +1187,16 @@ fn prepare_export<'a>(
         )
         .into());
     }
+    if arch == Arch::Phi3 {
+        if let Some(factor) = config.unsupported_phi3_partial_rotary_factor() {
+            return Err(format!(
+                "{}: partial_rotary_factor {factor} is not supported for model_type \"phi3\"; \
+                 only 1.0 is supported",
+                config_path.display()
+            )
+            .into());
+        }
+    }
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -1241,6 +1290,7 @@ fn prepare_export<'a>(
             .into());
         }
     }
+    check_tensors_against_config(&config, arch, positions, head_dim, &tensors, &config_path)?;
     let (tokenizer, name) = tokenizer_metadata(model_dir, name, &config, n_vocab, adapter)?;
     let u32_of = |key: &str, value: usize| -> Result<(String, MetaValue)> {
         let v = u32::try_from(value)
@@ -1302,6 +1352,161 @@ fn prepare_export<'a>(
     })
 }
 
+/// Checks before the first byte is written that every tensor required by
+/// `arch` for layers `0..config.num_hidden_layers` is present with the exact
+/// shape `config` gives, and that no extra or duplicate tensor disagrees with
+/// `config`.
+fn check_tensors_against_config(
+    config: &Lfm2Config,
+    arch: Arch,
+    positions: usize,
+    head_dim: usize,
+    tensors: &[GgufTensor<'_>],
+    config_path: &Path,
+) -> Result<()> {
+    let mut by_name: HashMap<&str, &GgufTensor<'_>> = HashMap::with_capacity(tensors.len());
+    for tensor in tensors {
+        if by_name.insert(tensor.name.as_str(), tensor).is_some() {
+            return Err(format!(
+                "the checkpoint has more than one tensor mapping to {}",
+                tensor.name
+            )
+            .into());
+        }
+    }
+    let (hidden, vocab, inter) = (
+        config.hidden_size,
+        config.vocab_size,
+        config.intermediate_size,
+    );
+    let heads = config.num_attention_heads;
+    let kv_heads = config.num_key_value_heads.unwrap_or(heads);
+    let q_rows = heads.saturating_mul(head_dim);
+    let kv_rows = kv_heads.saturating_mul(head_dim);
+
+    let mut required: Vec<(String, Vec<usize>)> = vec![
+        ("token_embd.weight".into(), vec![vocab, hidden]),
+        ("output_norm.weight".into(), vec![hidden]),
+    ];
+    let mut optional: Vec<(String, Vec<usize>)> = vec![
+        ("output.weight".into(), vec![vocab, hidden]),
+        ("rope_freqs.weight".into(), vec![head_dim / 2]),
+    ];
+    if arch == Arch::Gpt2 {
+        required.push(("position_embd.weight".into(), vec![positions, hidden]));
+        required.push(("output_norm.bias".into(), vec![hidden]));
+    }
+    for layer in 0..config.num_hidden_layers {
+        let p = format!("blk.{layer}");
+        match arch {
+            Arch::Gpt2 => {
+                for (suffix, shape) in [
+                    ("attn_norm.weight", vec![hidden]),
+                    ("attn_norm.bias", vec![hidden]),
+                    ("attn_qkv.weight", vec![3 * hidden, hidden]),
+                    ("attn_qkv.bias", vec![3 * hidden]),
+                    ("attn_output.weight", vec![hidden, hidden]),
+                    ("attn_output.bias", vec![hidden]),
+                    ("ffn_norm.weight", vec![hidden]),
+                    ("ffn_norm.bias", vec![hidden]),
+                    ("ffn_up.weight", vec![inter, hidden]),
+                    ("ffn_up.bias", vec![inter]),
+                    ("ffn_down.weight", vec![hidden, inter]),
+                    ("ffn_down.bias", vec![hidden]),
+                ] {
+                    required.push((format!("{p}.{suffix}"), shape));
+                }
+            }
+            Arch::Phi3 => {
+                for (suffix, shape) in [
+                    ("attn_norm.weight", vec![hidden]),
+                    ("attn_qkv.weight", vec![q_rows + 2 * kv_rows, hidden]),
+                    ("attn_output.weight", vec![hidden, q_rows]),
+                    ("ffn_norm.weight", vec![hidden]),
+                    ("ffn_up.weight", vec![2 * inter, hidden]),
+                    ("ffn_down.weight", vec![hidden, inter]),
+                ] {
+                    required.push((format!("{p}.{suffix}"), shape));
+                }
+            }
+            Arch::Llama | Arch::Qwen2 | Arch::Qwen3 => {
+                for (suffix, shape) in [
+                    ("attn_norm.weight", vec![hidden]),
+                    ("attn_q.weight", vec![q_rows, hidden]),
+                    ("attn_k.weight", vec![kv_rows, hidden]),
+                    ("attn_v.weight", vec![kv_rows, hidden]),
+                    ("attn_output.weight", vec![hidden, q_rows]),
+                    ("ffn_norm.weight", vec![hidden]),
+                    ("ffn_gate.weight", vec![inter, hidden]),
+                    ("ffn_up.weight", vec![inter, hidden]),
+                    ("ffn_down.weight", vec![hidden, inter]),
+                ] {
+                    required.push((format!("{p}.{suffix}"), shape));
+                }
+                if arch == Arch::Qwen2 {
+                    for (suffix, shape) in [
+                        ("attn_q.bias", vec![q_rows]),
+                        ("attn_k.bias", vec![kv_rows]),
+                        ("attn_v.bias", vec![kv_rows]),
+                    ] {
+                        optional.push((format!("{p}.{suffix}"), shape));
+                    }
+                }
+                if arch == Arch::Qwen3 {
+                    for suffix in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                        required.push((format!("{p}.{suffix}"), vec![head_dim]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut known = std::collections::HashSet::with_capacity(required.len() + optional.len());
+    for (name, wanted) in &required {
+        known.insert(name.as_str());
+        let tensor = by_name.get(name.as_str()).ok_or_else(|| {
+            format!(
+                "{}: the checkpoint is missing required {} tensor {name}",
+                config_path.display(),
+                arch.name()
+            )
+        })?;
+        if tensor.shape != *wanted {
+            return Err(format!(
+                "{}: tensor {} ({name}) has shape {:?}, which disagrees with config.json ({wanted:?})",
+                config_path.display(),
+                tensor.source,
+                tensor.shape
+            )
+            .into());
+        }
+    }
+    for (name, wanted) in &optional {
+        known.insert(name.as_str());
+        if let Some(tensor) = by_name.get(name.as_str()) {
+            if tensor.shape != *wanted {
+                return Err(format!(
+                    "{}: tensor {} ({name}) has shape {:?}, which disagrees with config.json ({wanted:?})",
+                    config_path.display(),
+                    tensor.source,
+                    tensor.shape
+                )
+                .into());
+            }
+        }
+    }
+    if let Some(extra) = tensors.iter().find(|t| !known.contains(t.name.as_str())) {
+        return Err(format!(
+            "{}: checkpoint holds tensor {} ({}), which config.json does not describe",
+            config_path.display(),
+            extra.source,
+            extra.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Write the model in `model_dir`, with `adapter` added to its weights when
 /// given, to the new GGUF file `out`, named `name`.
 ///
@@ -1311,12 +1516,14 @@ fn prepare_export<'a>(
 /// `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` or `qwen3` or has no
 /// `max_position_embeddings`, when llama.cpp cannot run its settings, when
 /// the base is quantized (`quantization` in `config.json`, `.scales` tensors
-/// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
+/// or a tensor that is not F32, F16 or BF16), when a tensor is missing or
+/// disagrees in shape with `config.json`, when a tensor is not one the
 /// export writes for that architecture (a projection bias in a `llama`
-/// model, say), when the tokenizer is not byte-level BPE with a
-/// pre-tokenizer llama.cpp knows, or when the adapter does not match the
-/// base. I/O errors while writing are returned as they occur, as
-/// `std::io::Error`.
+/// model, say), when the tokenizer is neither byte-level BPE with a
+/// pre-tokenizer llama.cpp knows nor SentencePiece BPE with byte fallback in a
+/// form llama.cpp reproduces, when a weight value is non-finite or overflows
+/// f16, or when the adapter does not match the base. I/O errors while writing
+/// are returned as they occur, as `std::io::Error`.
 pub fn export_gguf(
     model_dir: &Path,
     name: &str,
@@ -1338,7 +1545,7 @@ pub fn export_gguf(
     let has_chat_template = metadata.iter().any(|(k, _)| k == "tokenizer.chat_template");
     let header = gguf_header(&metadata, &tensors, ALIGNMENT);
 
-    write_through_temp_file(out, |file| {
+    write_through_temp_file_checked(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
             write_tensor(&weights, tensor, file, ALIGNMENT)?;
@@ -1514,7 +1721,7 @@ pub fn export_gguf_adapter(
         ("adapter.lora.alpha".to_string(), MetaValue::F32(meta.alpha)),
     ];
     let header = gguf_header(&metadata, &tensors, ALIGNMENT);
-    write_through_temp_file(out, |file| {
+    write_through_temp_file_checked(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
             write_tensor(&weights, tensor, file, ALIGNMENT)?;
@@ -4154,6 +4361,346 @@ mod tests {
                 MetaValue::Bool(false)
             ))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_f16_overflow_non_finite_and_post_adapter_overflow() {
+        let replace_tensor_f32 = |dir: &Path, target: &str, value: f32| {
+            let weights_path = dir.join("model.safetensors");
+            let raw = std::fs::read(&weights_path).unwrap();
+            let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+            let mut owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = st
+                .tensors()
+                .into_iter()
+                .map(|(n, v)| (n, v.dtype(), v.shape().to_vec(), v.data().to_vec()))
+                .collect();
+            for (name, dtype, _, data) in &mut owned {
+                if name == target {
+                    match *dtype {
+                        safetensors::Dtype::F32 => data[..4].copy_from_slice(&value.to_le_bytes()),
+                        safetensors::Dtype::F16 => {
+                            data[..2].copy_from_slice(&half::f16::from_f32(value).to_le_bytes())
+                        }
+                        safetensors::Dtype::BF16 => {
+                            data[..2].copy_from_slice(&half::bf16::from_f32(value).to_le_bytes())
+                        }
+                        other => panic!("unexpected dtype {other:?}"),
+                    }
+                }
+            }
+            let views = owned.iter().map(|(n, dt, sh, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap(),
+                )
+            });
+            std::fs::write(
+                &weights_path,
+                safetensors::tensor::serialize(views, &None).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. f32 weight 70000 overflows f16 in standard write_rows.
+        let dir = write_tiny_model("overflow_f32");
+        replace_tensor_f32(&dir, "model.layers.0.mlp.up_proj.weight", 70_000.0);
+        let out = dir.join("out.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.mlp.up_proj.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 1b. bf16 weight 70000 overflows f16 in standard write_rows.
+        let dir = write_tiny_model("overflow_bf16");
+        {
+            let weights_path = dir.join("model.safetensors");
+            let raw = std::fs::read(&weights_path).unwrap();
+            let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+            let mut owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+            for (name, view) in st.tensors() {
+                if name == "model.layers.0.mlp.up_proj.weight" {
+                    let count = view.shape().iter().product::<usize>();
+                    let mut vals = vec![0.0f32; count];
+                    vals[0] = 70_000.0;
+                    let mut bf16_bytes = Vec::with_capacity(count * 2);
+                    Float::Bf16.encode(&vals, &mut bf16_bytes);
+                    owned.push((
+                        name,
+                        safetensors::Dtype::BF16,
+                        view.shape().to_vec(),
+                        bf16_bytes,
+                    ));
+                } else {
+                    owned.push((
+                        name,
+                        view.dtype(),
+                        view.shape().to_vec(),
+                        view.data().to_vec(),
+                    ));
+                }
+            }
+            let views = owned.iter().map(|(n, dt, sh, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap(),
+                )
+            });
+            std::fs::write(
+                &weights_path,
+                safetensors::tensor::serialize(views, &None).unwrap(),
+            )
+            .unwrap();
+        }
+        let out = dir.join("out.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.mlp.up_proj.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 2. GPT-2 transposed weight 70000 overflows f16 in write_transposed.
+        let dir = changed_fixture("overflow_gpt2", "gpt2", |_| {});
+        replace_tensor_f32(&dir, "transformer.h.0.attn.c_attn.weight", 70_000.0);
+        let out = dir.join("out.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("transformer.h.0.attn.c_attn.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 3. Source NaN and +inf are refused in both F16 and F32 export, naming the tensor.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for prec in [GgufPrecision::F16, GgufPrecision::F32] {
+                let dir = write_tiny_model("nonfinite_src");
+                replace_tensor_f32(&dir, "model.layers.0.self_attn.q_proj.weight", bad);
+                let out = dir.join("out.gguf");
+                let err = export_gguf(&dir, "tiny", None, &out, prec)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("model.layers.0.self_attn.q_proj.weight")
+                        && err.contains("non-finite"),
+                    "{bad} {prec:?}: {err}"
+                );
+                assert!(!out.exists() && temp_files_of(&out).is_empty());
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+
+        // 4. Post-adapter overflow: base value 60000 is within f16, adapter adds +10000 -> 70000.
+        let dir = write_tiny_model("overflow_post_adapter");
+        replace_tensor_f32(&dir, "model.layers.0.self_attn.q_proj.weight", 60_000.0);
+        let mut a_vals = vec![0.0f32; 8];
+        a_vals[0] = 1.0;
+        let mut b_vals = vec![0.0f32; 8];
+        b_vals[0] = 10_000.0;
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![8, 1], a_vals),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 8], b_vals),
+                ),
+            ]),
+            metadata: Some(LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+        let out = dir.join("out.gguf");
+        let err = export_gguf(&dir, "tiny", Some(&adapter), &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("model.layers.0.self_attn.q_proj.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 5. Post-adapter overflow in GPT-2 transposed write_transposed.
+        let dir = changed_fixture("overflow_gpt2_post_adapter", "gpt2", |_| {});
+        replace_tensor_f32(&dir, "transformer.h.0.attn.c_proj.weight", 60_000.0);
+        let mut a_vals = vec![0.0f32; 8];
+        a_vals[0] = 1.0;
+        let mut b_vals = vec![0.0f32; 8];
+        b_vals[0] = 10_000.0;
+        let gpt2_adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.c_proj.lora_A.weight".to_string(),
+                    (vec![8, 1], a_vals),
+                ),
+                (
+                    "model.layers.0.self_attn.c_proj.lora_B.weight".to_string(),
+                    (vec![1, 8], b_vals),
+                ),
+            ]),
+            metadata: Some(LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["c_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+        let out = dir.join("out.gguf");
+        let err = export_gguf(&dir, "tiny", Some(&gpt2_adapter), &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("transformer.h.0.attn.c_proj.weight") && err.contains("f16 range"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writes_bos_token_id_when_post_processor_adds_bos_without_config_bos() {
+        let dir = changed_fixture("bos_id_from_postproc", "mistral", |config| {
+            config.as_object_mut().unwrap().remove("bos_token_id");
+        });
+        let tc_path = dir.join("tokenizer_config.json");
+        let mut tc = read_json(&tc_path).unwrap();
+        let obj = tc.as_object_mut().unwrap();
+        obj.remove("bos_token");
+        obj.remove("add_bos_token");
+        write_json(&tc_path, &tc);
+
+        let out = dir.join("bos.gguf");
+        export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        let meta = parse(&std::fs::read(&out).unwrap()).metadata;
+        assert_eq!(
+            meta.iter()
+                .find(|(k, _)| k == "tokenizer.ggml.add_bos_token"),
+            Some(&(
+                "tokenizer.ggml.add_bos_token".to_string(),
+                MetaValue::Bool(true)
+            ))
+        );
+        assert_eq!(
+            meta.iter()
+                .find(|(k, _)| k == "tokenizer.ggml.bos_token_id"),
+            Some(&("tokenizer.ggml.bos_token_id".to_string(), MetaValue::U32(1)))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_incomplete_or_shape_mismatched_checkpoints() {
+        // 1. GPT-2 without ln_f.bias must fail before writing.
+        let dir = changed_fixture("gpt2_no_ln_f_bias", "gpt2", |_| {});
+        let weights_path = dir.join("model.safetensors");
+        let raw = std::fs::read(&weights_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = st
+            .tensors()
+            .into_iter()
+            .filter(|(n, _)| !n.ends_with("ln_f.bias"))
+            .collect();
+        std::fs::write(
+            &weights_path,
+            safetensors::tensor::serialize(views, &None).unwrap(),
+        )
+        .unwrap();
+        let out = dir.join("gpt2.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_norm.bias"), "{err}");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 2. config.json naming one more layer than the weights must fail naming the missing tensor.
+        let dir = write_tiny_model("extra_layer_config");
+        let mut cfg = tiny_config();
+        cfg["num_hidden_layers"] = 2.into();
+        write_json(&dir.join("config.json"), &cfg);
+        let out = dir.join("llama.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("blk.1."), "{err}");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 3. Phi-3 with config intermediate_size disagreeing with gate_up_proj must fail naming it.
+        let dir = changed_fixture("phi3_bad_inter", "phi3", |config| {
+            config["intermediate_size"] = 16.into();
+        });
+        let out = dir.join("phi3.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("gate_up_proj") || err.contains("ffn_up.weight"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // 4. GPT-2 with config n_inner disagreeing with c_fc must fail naming it.
+        let dir = changed_fixture("gpt2_bad_inner", "gpt2", |config| {
+            config["n_inner"] = 16.into();
+        });
+        let out = dir.join("gpt2.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("c_fc") || err.contains("ffn_up.weight"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_phi3_with_partial_rotary_factor_other_than_one() {
+        let dir = changed_fixture("phi3_partial_rope", "phi3", |config| {
+            config["partial_rotary_factor"] = serde_json::json!(0.5);
+        });
+        let out = dir.join("phi3.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("phi3"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // partial_rotary_factor == 1.0 exports cleanly.
+        let dir = changed_fixture("phi3_full_rope", "phi3", |config| {
+            config["partial_rotary_factor"] = serde_json::json!(1.0);
+        });
+        let out = dir.join("phi3.gguf");
+        export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        assert!(out.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -30,6 +30,7 @@ Needs Python 3.9 and nothing beside it.
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -251,18 +252,32 @@ def check_ollama_text(response, response_logprobs, runner_text, runner_steps):
     if parted is not None:
         step, (pick, ours), (other, theirs) = parted
         where = f"text {step} of /api/generate: {other!r}, its runner {pick!r}"
-        return ["near tie at " + near_tie(where, ours, theirs, pick, other)[0]]
+        return ["near tie at " + near_tie(where, ours, theirs, pick, other, ours_err=Mismatch)[0]]
     if response.replace("\ufffd", "") != runner_text.replace("\ufffd", ""):
         raise Mismatch(f"/api/generate gave {response!r}, not {runner_text!r}")
     return []
 
 
-def near_tie(where, ours, theirs, pick, other):
+def _finite_logprob(value, who, where, err_cls):
+    """Returns `float(value)` when `value` is a finite number, else raises
+    `err_cls` naming `who`, `where`, and the bad value (such as JSON `null`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise err_cls(f"{who} log-probability at {where} is {value!r}, not a finite number")
+    return float(value)
+
+
+def _finite_map(mapping, who, where, err_cls):
+    return {k: _finite_logprob(v, who, f"{where} (token {k!r})", err_cls) for k, v in mapping.items()}
+
+
+def near_tie(where, ours, theirs, pick, other, ours_err=CannotRun):
     """The report of a step where one program picks `pick` by its candidates
     `ours` and the other `other` by `theirs`, with the largest difference; a
     Mismatch when it is no near tie."""
     if not theirs or other not in ours or pick not in theirs:
         raise Mismatch(f"{where}, which is not among the other's {CANDIDATES} best")
+    ours = _finite_map(ours, "reference", where, ours_err)
+    theirs = _finite_map(theirs, "server", where, Mismatch)
     difference = max(abs(ours[i] - theirs[i]) for i in ours.keys() & theirs.keys())
     gap = max(ours[pick] - ours[other], theirs[other] - theirs[pick])
     where += f", gap {gap:.2e}, largest difference {difference:.2e}"
@@ -276,10 +291,6 @@ def compare_reply(reference, program):
     as text, the near ties, the largest log-probability difference seen, and
     the number of steps whose log-probabilities were compared."""
     prompt, ids = reference["prompt_ids"], reference["ids"]
-    if not prompt:
-        raise Mismatch("reference prompt has no tokens")
-    if not ids:
-        raise Mismatch("reference reply has no tokens")
     top = reference["top"]
     if len(top) < len(ids):
         raise Mismatch(f"reference has {len(top)} candidate tables for {len(ids)} tokens")
@@ -296,13 +307,26 @@ def compare_reply(reference, program):
                 f"server returned {len(got)} tokens when at most {len(ids) - done} were requested"
             )
         for token, candidates in zip(got, steps):
-            ours = dict(top[done])
+            step_where = f"token {done + 1}"
+            ours = _finite_map(dict(top[done]), "reference", step_where, CannotRun)
             if token == ids[done]:
                 if candidates:
                     shared = ours.keys() & candidates.keys()
                     if shared:
                         compared += 1
-                        largest = max(largest, max(abs(ours[i] - candidates[i]) for i in shared))
+                        step_diff = max(
+                            abs(
+                                ours[i]
+                                - _finite_logprob(
+                                    candidates[i],
+                                    "server",
+                                    f"{step_where} (token {i!r})",
+                                    Mismatch,
+                                )
+                            )
+                            for i in shared
+                        )
+                        largest = max(largest, step_diff)
                 done += 1
                 continue
             theirs = candidates or program.candidates(prompt + ids[:done]) or {}
@@ -322,10 +346,6 @@ def check(name, prompts, references, program, extra):
     """Runs every prompt in `program` and prints a line for each; `extra` is
     called with what only this program can compare and returns its notes.
     Returns whether all prompts match."""
-    if not prompts:
-        raise CannotRun("no prompts to check")
-    if len(prompts) != len(references):
-        raise CannotRun(f"got {len(references)} replies for {len(prompts)} prompts")
     matched, all_ties, largest, total_compared, total_steps = 0, 0, 0.0, 0, 0
     for number, (prompt, reference) in enumerate(zip(prompts, references), 1):
         try:
@@ -501,7 +521,12 @@ def main(argv=None):
     parser.add_argument("gguf", type=Path)
     parser.add_argument("--prompts", type=Path, default=HERE / "gguf_prompts.jsonl")
     parser.add_argument("--reference", type=Path, help="ids greedy_ids wrote for these prompts")
-    parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument(
+        "--tokens",
+        type=int,
+        default=None,
+        help="greedy tokens per prompt when generating a reference (default: 64; cannot be combined with --reference)",
+    )
     parser.add_argument("--llama-server", metavar="PATH", help="llama.cpp's llama-server")
     parser.add_argument("--ollama", metavar="PATH", help="the ollama program")
     parser.add_argument(
@@ -519,7 +544,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not (args.llama_server or args.ollama):
         parser.error("name --llama-server, --ollama or both")
-    if args.tokens <= 0:
+    if args.reference is not None and args.tokens is not None:
+        parser.error(
+            "--tokens cannot be used with --reference (reply length comes from the reference file)"
+        )
+    tokens = 64 if args.tokens is None else args.tokens
+    if tokens <= 0:
         parser.error("--tokens must be at least 1")
     if args.startup_timeout <= 0:
         parser.error("--startup-timeout must be positive")
@@ -530,7 +560,7 @@ def main(argv=None):
         reference = args.reference
         if reference is None:
             reference = folder / "reference.jsonl"
-            make_reference(args.model.resolve(), args.prompts.resolve(), args.tokens, reference)
+            make_reference(args.model.resolve(), args.prompts.resolve(), tokens, reference)
         prompts = [json.loads(line) for line in args.prompts.read_text("utf-8").splitlines()]
         references = [json.loads(line) for line in reference.read_text("utf-8").splitlines()]
         if not prompts:
@@ -542,6 +572,14 @@ def main(argv=None):
                 raise CannotRun(f"{reference}: prompt {idx} has no prompt_ids")
             if not reply.get("ids"):
                 raise CannotRun(f"{reference}: prompt {idx} has an empty reply")
+            for step_idx, table in enumerate(reply.get("top", []), 1):
+                for tok_id, lp in table:
+                    _finite_logprob(
+                        lp,
+                        "reference",
+                        f"{reference} prompt {idx} step {step_idx} (token {tok_id!r})",
+                        CannotRun,
+                    )
         longest = max(len(r["prompt_ids"]) + len(r["ids"]) for r in references)
         run = (
             args.gguf.resolve(),

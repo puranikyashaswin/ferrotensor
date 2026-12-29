@@ -522,6 +522,11 @@ impl Tokenizer {
             add_bos_token: None,
         };
         tok.prepended_bos = tok.detect_prepended_bos();
+        if specials.bos.is_none() {
+            if let Some((bos_id, _)) = tok.prepended_bos {
+                tok.bos_token_id = bos_id;
+            }
+        }
         Ok(tok)
     }
 
@@ -1028,10 +1033,14 @@ impl Tokenizer {
         }
         let id = with_specials[0];
         let is_special = id == self.bos_token_id
-            || self.hf_tokenizer.as_ref().is_some_and(|hf| {
-                let added = hf.get_added_vocabulary();
-                self.id_to_token(id)
-                    .is_some_and(|tok| added.is_special_token(tok))
+            || self.id_to_token(id).is_some_and(|tok| {
+                matches!(
+                    tok,
+                    "<s>" | "<|begin_of_text|>" | "<|startoftext|>" | "<bos>"
+                ) || self
+                    .hf_tokenizer
+                    .as_ref()
+                    .is_some_and(|hf| hf.get_added_vocabulary().is_special_token(tok))
             });
         is_special
             .then(|| self.id_to_token(id).map(|s| (id, s.to_string())))
@@ -4236,6 +4245,70 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_template_with_bos_postprocessor_keeps_bos_with_pack_flag() -> TestResult {
+        // ChatML vocabulary with `<|im_start|>` (259) and `<s>` (1), where the
+        // post-processor prepends `<s>` (1), `tokenizer_config.json` ships a
+        // ChatML chat_template and omits both `bos_token` and `add_bos_token`.
+        let mut json = byte_level_tokenizer_json();
+        json["model"]["vocab"]["<|im_start|>"] = 259.into();
+        json["model"]["vocab"]["<|im_end|>"] = 260.into();
+        let Some(added) = json["added_tokens"].as_array_mut() else {
+            return Err("added_tokens must be an array".into());
+        };
+        for (id, content) in [(259, "<|im_start|>"), (260, "<|im_end|>")] {
+            added.push(serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        json["post_processor"] = serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "pair": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}}
+            ],
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}
+            }
+        });
+        let cfg = serde_json::json!({
+            "eos_token": "<|im_end|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
+        });
+        let tok_dir = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+        )?;
+        let tok_pack = Tokenizer::from_json_text_with_templates(
+            Path::new("tokenizer.json"),
+            &json.to_string(),
+            Some(&cfg.to_string()),
+            None,
+            None,
+            Some(true),
+        )?;
+        let dir_ids = tok_dir.encode_conversation(None, &["Hi"])?;
+        let pack_ids = tok_pack.encode_conversation(None, &["Hi"])?;
+        assert_eq!(dir_ids.first(), Some(&1), "directory adds <s>: {dir_ids:?}");
+        assert_eq!(
+            pack_ids, dir_ids,
+            "pack with add_bos_token=true must keep the same BOS as the directory"
+        );
         Ok(())
     }
 }

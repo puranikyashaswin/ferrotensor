@@ -448,6 +448,12 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
     }
+    if let Some(factor) = config.unsupported_phi3_partial_rotary_factor() {
+        return Err(BuildError::Other(format!(
+            "partial_rotary_factor {factor} is not supported for model_type \"phi3\"; \
+             only 1.0 is supported"
+        )));
+    }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
     let rope_theta = config
@@ -1439,5 +1445,41 @@ mod tests {
             family_spec(&lfm2_cfg).expect("omitted model_type with layers assumes lfm2");
         assert_eq!(lfm2_family.architecture, Architecture::Lfm2);
         assert_eq!(lfm2_family.assumed_model_type, Some("lfm2"));
+    }
+
+    #[test]
+    fn phi3_partial_rotary_factor_other_than_one_is_refused() {
+        let bad = config(with(
+            llama_config(),
+            serde_json::json!({"model_type": "phi3", "partial_rotary_factor": 0.5}),
+        ));
+        let err = family_spec(&bad)
+            .expect_err("phi3 partial_rotary_factor != 1 must be refused")
+            .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("phi3"),
+            "{err}"
+        );
+
+        let bad_params = config(with(
+            llama_config(),
+            serde_json::json!({
+                "model_type": "phi3",
+                "rope_parameters": {"partial_rotary_factor": 0.25}
+            }),
+        ));
+        let err = family_spec(&bad_params)
+            .expect_err("phi3 rope_parameters.partial_rotary_factor != 1 must be refused")
+            .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("phi3"),
+            "{err}"
+        );
+
+        let ok = config(with(
+            llama_config(),
+            serde_json::json!({"model_type": "phi3", "partial_rotary_factor": 1.0}),
+        ));
+        assert!(family_spec(&ok).is_ok());
     }
 }

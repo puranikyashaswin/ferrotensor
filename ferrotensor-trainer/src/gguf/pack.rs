@@ -16,7 +16,10 @@ use super::{
     MetaValue, PreparedExport, Result,
 };
 use crate::checkpoint::LoraCheckpoint;
-use crate::merge::{adapters_by_target, check_output_parent, write_through_temp_file};
+use crate::merge::{
+    adapters_by_target, check_float_values, check_output_parent, write_through_temp_file_checked,
+    WriteError,
+};
 pub use ferrotensor_loader::pack::{
     read_pack_index, IndexEntry, PackError, PackIndex, PACK_ALIGNMENT,
 };
@@ -182,30 +185,30 @@ fn write_own(tensor: &GgufTensor<'_>, bytes: &[u8], out: &mut impl Write) -> std
     Ok(())
 }
 
-/// Fails when an f16 write of `tensor` would turn a finite value into
-/// infinity, which a bf16 or f32 checkpoint can hold above 65504.
+/// Fails when any value of `tensor` is non-finite (NaN or infinity) or when
+/// an f16 write would turn a finite value above 65504 into infinity.
 fn check_f16_range(
     weights: &ferrotensor_loader::WeightsContext,
     tensor: &GgufTensor<'_>,
 ) -> Result<()> {
-    if tensor.target != super::Float::F16 || tensor.stored == super::Float::F16 {
+    if tensor.values.is_some() {
         return Ok(());
     }
-    let mut overflow = None;
+    let mut bad: Option<String> = None;
     weights.read_bytes(&tensor.source, |bytes, _| {
         let mut values = vec![0.0f32; bytes.len() / tensor.stored.width()];
         tensor.stored.decode(bytes, &mut values);
-        overflow = values
-            .iter()
-            .find(|&&v| v.is_finite() && v.abs() >= 65504.0 && !half::f16::from_f32(v).is_finite())
-            .copied();
+        if let Err(WriteError::Data(msg)) = check_float_values(
+            &tensor.source,
+            &values,
+            tensor.target,
+            "pack stores f16 weights",
+        ) {
+            bad = Some(msg);
+        }
     })?;
-    match overflow {
-        Some(value) => Err(format!(
-            "{} has the value {value}, which is above the f16 range; pack stores f16 weights",
-            tensor.source
-        )
-        .into()),
+    match bad {
+        Some(msg) => Err(msg.into()),
         None => Ok(()),
     }
 }
@@ -415,15 +418,15 @@ pub fn pack(
     tail_header.extend(data_len.to_le_bytes());
     tail_header.resize(TAIL_HEADER_LEN, 0);
 
-    write_through_temp_file(out, |file| {
+    write_through_temp_file_checked(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
             write_tensor(&weights, tensor, file, PACK_ALIGNMENT)?;
         }
         if file.stream_position()? != tail_offset {
-            return Err(std::io::Error::other(
+            return Err(WriteError::Io(std::io::Error::other(
                 "internal error: the data region does not end where the tail starts",
-            ));
+            )));
         }
         file.write_all(&tail_header)?;
         file.write_all(&index)?;
@@ -437,7 +440,7 @@ pub fn pack(
                         .read_bytes(&tensor.source, |bytes, _| {
                             written = write_own(tensor, bytes, &mut *file);
                         })
-                        .map_err(std::io::Error::other)?;
+                        .map_err(|e| WriteError::Io(std::io::Error::other(e)))?;
                     written?;
                 }
                 TailSource::Lora(values) => {
@@ -1297,6 +1300,104 @@ mod tests {
         assert!(parsed
             .metadata
             .contains(&("llama.context_length".to_string(), MetaValue::U32(16))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_preserves_bos_for_chatml_model_with_own_template_and_postprocessor() {
+        let dir = write_tiny_model("pack-chatml-bos");
+        // Model with `<|im_start|>` (id 4), `<|im_end|>` (id 5), `<s>` (id 6),
+        // post-processor prepending `<s>` (id 6), its own ChatML template, and
+        // neither `bos_token` nor `add_bos_token` in configs.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}
+                ],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [6], "tokens": ["<s>"]}
+                }
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "added_tokens": [
+                {"id": 4, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 6, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": {
+                    "a": 0, "b": 1, "c": 2, "d": 3,
+                    "<|im_start|>": 4, "<|im_end|>": 5, "<s>": 6, "e": 7
+                },
+                "merges": []
+            }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+        let tok_cfg = serde_json::json!({
+            "eos_token": "<|im_end|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
+        });
+        std::fs::write(dir.join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
+
+        let out = dir.join("chatml.ft.gguf");
+        pack(&dir, "chatml", None, &out).unwrap();
+        let parsed = parse(&std::fs::read(&out).unwrap());
+        assert!(parsed
+            .metadata
+            .contains(&("tokenizer.ggml.add_bos_token".into(), MetaValue::Bool(true))));
+        assert!(parsed
+            .metadata
+            .contains(&("tokenizer.ggml.bos_token_id".into(), MetaValue::U32(6))));
+
+        let dir_tok = ferrotensor_loader::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let pf = PackFile::open(&out).unwrap();
+        let tok_bytes = pf.blob("tokenizer.json").unwrap().unwrap();
+        let cfg_bytes = pf.blob("tokenizer_config.json").unwrap().unwrap();
+        let model_cfg_bytes = pf.blob("config.json").unwrap().unwrap();
+        let pack_tok = ferrotensor_loader::Tokenizer::from_json_text_with_config_and_templates(
+            &out,
+            std::str::from_utf8(tok_bytes).unwrap(),
+            Some(std::str::from_utf8(cfg_bytes).unwrap()),
+            Some(std::str::from_utf8(model_cfg_bytes).unwrap()),
+            None,
+            pf.chat_template(),
+            pf.add_bos_token(),
+        )
+        .unwrap();
+        let dir_ids = dir_tok.encode_conversation(None, &["a"]).unwrap();
+        let pack_ids = pack_tok.encode_conversation(None, &["a"]).unwrap();
+        assert_eq!(dir_ids.first(), Some(&6), "dir ids: {dir_ids:?}");
+        assert_eq!(pack_ids, dir_ids, "pack lost BOS vs dir");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

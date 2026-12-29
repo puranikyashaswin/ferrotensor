@@ -208,9 +208,10 @@ class CompareAndCheckTests(unittest.TestCase):
         with self.assertRaises(check_gguf.Mismatch):
             check_gguf.compare_reply(ref, DisjointProbsProgram())
 
-    def test_refuses_zero_tokens_and_empty_replies(self):
-        # Pt 9: --tokens 0, empty prompts, empty reference reply, and empty
-        # server reply must all fail with non-zero status.
+    def test_refuses_zero_tokens_conflicting_tokens_and_empty_replies(self):
+        # Refuse --tokens 0, --tokens combined with --reference, empty prompts,
+        # mismatched prompt/reference counts, empty prompt_ids, empty reply,
+        # and empty server reply, asserting exact refusal text in stderr.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prompts_path = root / "prompts.jsonl"
@@ -228,8 +229,6 @@ class CompareAndCheckTests(unittest.TestCase):
                             str(root / "m.gguf"),
                             "--prompts",
                             str(prompts_path),
-                            "--reference",
-                            str(ref_path),
                             "--tokens",
                             "0",
                             "--llama-server",
@@ -237,8 +236,30 @@ class CompareAndCheckTests(unittest.TestCase):
                         ]
                     )
             self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--tokens must be at least 1", stderr.getvalue())
 
-            # Empty reference reply rejected (exit code 2).
+            # --tokens given together with --reference is refused (exit code 2).
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    check_gguf.main(
+                        [
+                            str(root),
+                            str(root / "m.gguf"),
+                            "--prompts",
+                            str(prompts_path),
+                            "--reference",
+                            str(ref_path),
+                            "--tokens",
+                            "16",
+                            "--llama-server",
+                            "/bin/true",
+                        ]
+                    )
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("--tokens cannot be used with --reference", stderr.getvalue())
+
+            # Empty reference reply rejected (exit code 2) with exact reason.
             empty_ref = root / "empty_ref.jsonl"
             empty_ref.write_text(
                 json.dumps({"prompt_ids": [1, 2], "ids": [], "top": []}) + "\n",
@@ -258,9 +279,33 @@ class CompareAndCheckTests(unittest.TestCase):
                         "/bin/true",
                     ]
                 )
-            self.assertNotEqual(rc, 0)
+            self.assertEqual(rc, 2)
+            self.assertIn("has an empty reply", stderr.getvalue())
 
-            # Empty prompts file rejected (exit code 2).
+            # Empty reference prompt_ids rejected (exit code 2) with exact reason.
+            no_prompt_ref = root / "no_prompt_ref.jsonl"
+            no_prompt_ref.write_text(
+                json.dumps({"prompt_ids": [], "ids": [100], "top": [[(100, -0.1)]]}) + "\n",
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_gguf.main(
+                    [
+                        str(root),
+                        str(root / "m.gguf"),
+                        "--prompts",
+                        str(prompts_path),
+                        "--reference",
+                        str(no_prompt_ref),
+                        "--llama-server",
+                        "/bin/true",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("has no prompt_ids", stderr.getvalue())
+
+            # Empty prompts file rejected (exit code 2) with exact reason.
             empty_prompts = root / "empty_prompts.jsonl"
             empty_prompts.write_text("", encoding="utf-8")
             empty_refs = root / "empty_refs.jsonl"
@@ -279,17 +324,111 @@ class CompareAndCheckTests(unittest.TestCase):
                         "/bin/true",
                     ]
                 )
-            self.assertNotEqual(rc, 0)
+            self.assertEqual(rc, 2)
+            self.assertIn("has no prompts", stderr.getvalue())
 
-        # Direct compare_reply checks for empty reference and empty server reply.
+            # Mismatched prompt and reference counts rejected (exit code 2) with exact reason.
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_gguf.main(
+                    [
+                        str(root),
+                        str(root / "m.gguf"),
+                        "--prompts",
+                        str(prompts_path),
+                        "--reference",
+                        str(empty_refs),
+                        "--llama-server",
+                        "/bin/true",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("holds 0 replies to 1 prompts", stderr.getvalue())
+
+        # Direct compare_reply check for empty server reply.
         class EmptyReplyProgram:
             def complete(self, ids, count, **extra):
                 return [], [], ("", [])
 
         with self.assertRaises(check_gguf.Mismatch):
-            check_gguf.compare_reply({"prompt_ids": [1], "ids": [], "top": []}, EmptyReplyProgram())
-        with self.assertRaises(check_gguf.Mismatch):
             check_gguf.compare_reply(_ref_64(), EmptyReplyProgram())
+
+    def test_null_logprob_gives_clear_error_not_type_error(self):
+        # Null log-probability in reference raises CannotRun (not TypeError)
+        # in compare_reply and exits 2 in main().
+        bad_ref = _ref_64()
+        bad_ref["top"][0] = [(100, None), (1100, -0.5)]
+
+        class OkProgram:
+            def tokenize(self, text):
+                return [1, 2, 3]
+
+            def complete(self, ids, count, **extra):
+                out_ids = list(range(100, 100 + count))
+                steps = [{tok: -0.1} for tok in out_ids]
+                return out_ids, steps, ("ok", [])
+
+        with self.assertRaises(check_gguf.CannotRun) as ctx:
+            check_gguf.compare_reply(bad_ref, OkProgram())
+        self.assertIn("not a finite number", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prompts_path = root / "prompts.jsonl"
+            ref_path = root / "null_ref.jsonl"
+            prompts_path.write_text('{"raw": "hi"}\n', encoding="utf-8")
+            ref_path.write_text(json.dumps(bad_ref) + "\n", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_gguf.main(
+                    [
+                        str(root),
+                        str(root / "m.gguf"),
+                        "--prompts",
+                        str(prompts_path),
+                        "--reference",
+                        str(ref_path),
+                        "--llama-server",
+                        "/bin/true",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("not a finite number", stderr.getvalue())
+
+        # Null log-probability from server reports MISMATCH cleanly without
+        # crashing and still checks remaining prompts.
+        class NullFirstPromptProgram:
+            def __init__(self):
+                self.calls = 0
+
+            def tokenize(self, text):
+                return [1, 2, 3]
+
+            def complete(self, ids, count, **extra):
+                self.calls += 1
+                out_ids = list(range(100, 100 + count))
+                if self.calls == 1:
+                    steps = [{tok: (None if i == 0 else -0.1)} for i, tok in enumerate(out_ids)]
+                else:
+                    steps = [{tok: -0.1} for tok in out_ids]
+                return out_ids, steps, ("ok", [])
+
+        good_ref = _ref_64()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = check_gguf.check(
+                "llama.cpp",
+                [{"raw": "one"}, {"raw": "two"}],
+                [good_ref, good_ref],
+                NullFirstPromptProgram(),
+                lambda *_: [],
+            )
+        out = buf.getvalue()
+        self.assertFalse(ok)
+        self.assertIn("prompt 1: MISMATCH:", out)
+        self.assertIn("not a finite number", out)
+        self.assertIn("prompt 2: 3 prompt ids and 64 greedy ids match", out)
+        self.assertIn("1 of 2 prompts match", out)
 
 
 class DeadlineTests(unittest.TestCase):

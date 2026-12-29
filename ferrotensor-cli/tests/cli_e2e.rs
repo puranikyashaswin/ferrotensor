@@ -4141,21 +4141,68 @@ fn merge_and_export_refuse_llama3_3b_adapter_on_phi3_mini_4k_with_2() {
     });
     std::fs::write(model.join("config.json"), config.to_string()).expect("config");
 
-    let header_json = serde_json::json!({
-        "__metadata__": {"format": "pt"},
-        "model.layers.0.self_attn.qkv_proj.weight": {
-            "dtype": "F16",
-            "shape": [9216, 3072],
-            "data_offsets": [0u64, 9216u64 * 3072 * 2]
+    // Minimal valid byte-level BPE tokenizer so export would succeed if the
+    // fused-projection adapter guard were removed.
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": true
+        },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "vocab": {"a": 0},
+            "merges": []
         }
     });
-    let mut header = serde_json::to_vec(&header_json).expect("header");
+    std::fs::write(model.join("tokenizer.json"), tokenizer.to_string()).expect("tokenizer");
+
+    // Complete sparse Phi-3-mini-4k checkpoint (embeddings, final norm, and
+    // all layer-0 weights) so neither merge nor export-gguf can fail for a
+    // missing tensor instead of the adapter mismatch.
+    let specs: &[(&str, &[usize])] = &[
+        ("model.embed_tokens.weight", &[32064, 3072]),
+        ("model.norm.weight", &[3072]),
+        ("model.layers.0.input_layernorm.weight", &[3072]),
+        ("model.layers.0.self_attn.qkv_proj.weight", &[9216, 3072]),
+        ("model.layers.0.self_attn.o_proj.weight", &[3072, 3072]),
+        ("model.layers.0.post_attention_layernorm.weight", &[3072]),
+        ("model.layers.0.mlp.gate_up_proj.weight", &[16384, 3072]),
+        ("model.layers.0.mlp.down_proj.weight", &[3072, 8192]),
+    ];
+    let mut header_map = serde_json::Map::new();
+    header_map.insert(
+        "__metadata__".to_string(),
+        serde_json::json!({"format": "pt"}),
+    );
+    let mut offset = 0u64;
+    for &(name, shape) in specs {
+        let bytes = shape.iter().product::<usize>() as u64 * 2;
+        header_map.insert(
+            name.to_string(),
+            serde_json::json!({
+                "dtype": "F16",
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes]
+            }),
+        );
+        offset += bytes;
+    }
+    let mut header = serde_json::to_vec(&serde_json::Value::Object(header_map)).expect("header");
     header.resize(header.len().next_multiple_of(8), b' ');
     let mut f = std::fs::File::create(model.join("model.safetensors")).expect("create weights");
     f.write_all(&(header.len() as u64).to_le_bytes())
         .expect("len");
     f.write_all(&header).expect("hdr");
-    f.set_len(8 + header.len() as u64 + 9216u64 * 3072 * 2)
+    f.set_len(8 + header.len() as u64 + offset)
         .expect("sparse len");
     drop(f);
 
@@ -4182,6 +4229,21 @@ fn merge_and_export_refuse_llama3_3b_adapter_on_phi3_mini_4k_with_2() {
     let adapter = tmp.path().join("llama3_3b_k.safetensors");
     safetensors::tensor::serialize_to_file(views, &Some(metadata), &adapter).expect("adapter");
 
+    let assert_refusal = |cmd: &str, stderr: &str| {
+        for needle in [
+            "model.layers.0.self_attn.k_proj.lora_A.weight",
+            "[1024, 3072]",
+            "model.layers.0.self_attn.qkv_proj.weight",
+            "does not match",
+            "config.json",
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{cmd} stderr missing {needle:?}: {stderr}"
+            );
+        }
+    };
+
     let merged_out = tmp.path().join("merged");
     let run_merge = ferrotensor(&[
         "merge",
@@ -4192,12 +4254,13 @@ fn merge_and_export_refuse_llama3_3b_adapter_on_phi3_mini_4k_with_2() {
         "--out",
         s(&merged_out),
     ]);
+    let merge_stderr = text(&run_merge.stderr);
     assert_eq!(
         run_merge.status.code(),
         Some(2),
-        "merge stderr: {}",
-        text(&run_merge.stderr)
+        "merge stderr: {merge_stderr}"
     );
+    assert_refusal("merge", &merge_stderr);
     assert!(!merged_out.exists());
 
     let gguf_out = tmp.path().join("phi3.gguf");
@@ -4210,12 +4273,13 @@ fn merge_and_export_refuse_llama3_3b_adapter_on_phi3_mini_4k_with_2() {
         "--out",
         s(&gguf_out),
     ]);
+    let export_stderr = text(&run_export.stderr);
     assert_eq!(
         run_export.status.code(),
         Some(2),
-        "export-gguf stderr: {}",
-        text(&run_export.stderr)
+        "export-gguf stderr: {export_stderr}"
     );
+    assert_refusal("export-gguf", &export_stderr);
     assert!(!gguf_out.exists());
 }
 

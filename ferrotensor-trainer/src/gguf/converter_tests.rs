@@ -7,18 +7,38 @@ use super::{export_gguf, GgufPrecision, MetaValue, NORMAL, TEMPLATE_COMMENT};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Keys that only the converter writes, for every kind: what the model page
-/// says, and flags llama.cpp does not need. `clean_spaces` is only `true`
-/// here, which is llama.cpp's default for `llama-bpe`; a missing
-/// `add_*_token` is false for every pre-tokenizer but `llama-bpe`.
-const THEIRS: [&str; 6] = [
+/// Informational keys that only llama.cpp's converter writes for every kind.
+const THEIRS: [&str; 3] = [
     "general.quantization_version",
     "general.size_label",
     "general.type",
-    "tokenizer.ggml.add_eos_token",
-    "tokenizer.ggml.add_sep_token",
-    "tokenizer.ggml.clean_spaces",
 ];
+
+/// Drops `add_eos_token`, `add_sep_token`, and `clean_spaces` from `theirs`
+/// when `ours` omits them ONLY if `theirs` holds llama.cpp's default value for
+/// a missing key; any non-default value is kept so the equality check fails.
+fn drop_if_llama_cpp_default(
+    ours: &BTreeMap<String, MetaValue>,
+    theirs: &mut BTreeMap<String, MetaValue>,
+) {
+    let pre = match ours.get("tokenizer.ggml.pre") {
+        Some(MetaValue::Str(s)) => s.as_str(),
+        _ => "",
+    };
+    let defaults = [
+        ("tokenizer.ggml.add_eos_token", MetaValue::Bool(false)),
+        ("tokenizer.ggml.add_sep_token", MetaValue::Bool(false)),
+        (
+            "tokenizer.ggml.clean_spaces",
+            MetaValue::Bool(matches!(pre, "llama-bpe" | "gpt-2")),
+        ),
+    ];
+    for (key, default) in defaults {
+        if !ours.contains_key(key) && theirs.get(key) == Some(&default) {
+            theirs.remove(key);
+        }
+    }
+}
 
 /// Keys that only the export writes: the values llama.cpp takes when they are
 /// missing.
@@ -114,6 +134,7 @@ fn compare(kind: &str, theirs_too: &[&str]) {
             theirs.remove(*key);
         }
     }
+    drop_if_llama_cpp_default(&ours, &mut theirs);
     ours.retain(|key, _| {
         let known = OURS.iter().any(|end| key.ends_with(end));
         !known || theirs.contains_key(key)
@@ -168,4 +189,57 @@ fn phi3_is_what_the_converter_writes() {
 #[test]
 fn gpt2_is_what_the_converter_writes() {
     compare("gpt2", &[]);
+}
+
+#[test]
+fn non_default_tokenizer_flags_are_not_dropped() {
+    let mut ours = BTreeMap::new();
+    ours.insert(
+        "tokenizer.ggml.pre".to_string(),
+        MetaValue::Str("llama-bpe".into()),
+    );
+    let mut theirs = BTreeMap::new();
+    theirs.insert(
+        "tokenizer.ggml.add_eos_token".to_string(),
+        MetaValue::Bool(true),
+    );
+    theirs.insert(
+        "tokenizer.ggml.add_sep_token".to_string(),
+        MetaValue::Bool(true),
+    );
+    theirs.insert(
+        "tokenizer.ggml.clean_spaces".to_string(),
+        MetaValue::Bool(false),
+    );
+    drop_if_llama_cpp_default(&ours, &mut theirs);
+    assert_eq!(
+        theirs.get("tokenizer.ggml.add_eos_token"),
+        Some(&MetaValue::Bool(true)),
+        "non-default add_eos_token=true must stay so compare fails"
+    );
+    assert_eq!(
+        theirs.get("tokenizer.ggml.add_sep_token"),
+        Some(&MetaValue::Bool(true)),
+        "non-default add_sep_token=true must stay so compare fails"
+    );
+    assert_eq!(
+        theirs.get("tokenizer.ggml.clean_spaces"),
+        Some(&MetaValue::Bool(false)),
+        "non-default clean_spaces=false for llama-bpe must stay so compare fails"
+    );
+
+    // For a non-llama-bpe / non-gpt-2 pre-tokenizer, clean_spaces=true is non-default.
+    ours.insert(
+        "tokenizer.ggml.pre".to_string(),
+        MetaValue::Str("qwen2".into()),
+    );
+    let mut qwen_theirs = BTreeMap::from([(
+        "tokenizer.ggml.clean_spaces".to_string(),
+        MetaValue::Bool(true),
+    )]);
+    drop_if_llama_cpp_default(&ours, &mut qwen_theirs);
+    assert_eq!(
+        qwen_theirs.get("tokenizer.ggml.clean_spaces"),
+        Some(&MetaValue::Bool(true))
+    );
 }

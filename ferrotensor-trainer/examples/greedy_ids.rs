@@ -67,9 +67,29 @@ fn encode(tokenizer: &Tokenizer, line: &PromptLine) -> Result<(String, Vec<u32>)
 
 /// The [`TOP`] largest of the log-probabilities of `logits`, the largest
 /// first and the lower id first on a tie, as the argmax of `generate`.
-fn top_log_probabilities(logits: &[f32]) -> Vec<(u32, f64)> {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+///
+/// # Errors
+///
+/// Fails when `logits` is empty or holds a `NaN` or infinite value, instead of
+/// skipping it and writing `null` to JSON.
+fn top_log_probabilities(logits: &[f32]) -> Result<Vec<(u32, f64)>> {
+    if logits.is_empty() {
+        return Err("the model gave no logits".into());
+    }
+    let mut max = f32::NEG_INFINITY;
+    for (id, &l) in logits.iter().enumerate() {
+        if !l.is_finite() {
+            return Err(format!("non-finite logit {l} at token id {id}").into());
+        }
+        if l > max {
+            max = l;
+        }
+    }
+    let max = max as f64;
     let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(format!("non-finite log-softmax normalizer ({sum})").into());
+    }
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
     let by_value = |a: &u32, b: &u32| {
         logits[*b as usize]
@@ -81,10 +101,16 @@ fn top_log_probabilities(logits: &[f32]) -> Vec<(u32, f64)> {
         order.truncate(TOP);
     }
     order.sort_unstable_by(by_value);
-    order
-        .into_iter()
-        .map(|id| (id, logits[id as usize] as f64 - max - sum.ln()))
-        .collect()
+    let log_sum = sum.ln();
+    let mut out = Vec::with_capacity(order.len());
+    for id in order {
+        let lp = logits[id as usize] as f64 - max - log_sum;
+        if !lp.is_finite() {
+            return Err(format!("non-finite log-probability {lp} at token id {id}").into());
+        }
+        out.push((id, lp));
+    }
+    Ok(out)
 }
 
 /// The logits after `ids`, of which the first `cached` are in `cache`; the
@@ -156,7 +182,7 @@ fn main() -> Result<()> {
         let mut top = Vec::with_capacity(tokens);
         for _ in 0..tokens {
             let row = last_logits(&engine, &ctx, &model, &ids, cached, cache.as_mut())?;
-            let best = top_log_probabilities(&row);
+            let best = top_log_probabilities(&row)?;
             cached = ids.len();
             ids.push(best.first().ok_or("the model gave no logits")?.0);
             top.push(best);
@@ -169,4 +195,35 @@ fn main() -> Result<()> {
     }
     file.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::top_log_probabilities;
+
+    #[test]
+    fn refuses_nan_and_infinite_logits() {
+        for (bad, label) in [
+            (vec![1.0, f32::NAN, 0.5], "NaN"),
+            (vec![1.0, f32::INFINITY, 0.5], "inf"),
+            (vec![1.0, f32::NEG_INFINITY, 0.5], "-inf"),
+        ] {
+            let err = top_log_probabilities(&bad).unwrap_err().to_string();
+            assert!(
+                err.contains("non-finite") && err.contains("token id 1"),
+                "{label}: {err}"
+            );
+        }
+        assert!(top_log_probabilities(&[]).is_err());
+    }
+
+    #[test]
+    fn finite_logits_return_sorted_finite_log_probabilities() {
+        let top = top_log_probabilities(&[1.0, 3.0, 3.0, 0.0]).unwrap();
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0].0, 1);
+        assert_eq!(top[1].0, 2);
+        assert!(top.iter().all(|(_, lp)| lp.is_finite() && *lp <= 0.0));
+    }
 }
