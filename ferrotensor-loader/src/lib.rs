@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 pub mod admission;
+pub mod chat_template;
 pub mod expert_store;
 pub mod nocache;
 pub mod pack;
@@ -55,6 +56,9 @@ pub enum LoaderError {
     /// A FerroPack file that is damaged, changed or not understood.
     #[error("{0}")]
     Pack(#[from] pack::PackError),
+    /// A chat template that could not be parsed or run.
+    #[error("Chat template error: {0}")]
+    Template(#[from] chat_template::TemplateError),
     /// A requested tensor name is not present in any loaded file.
     #[error("Weight not found: {0}")]
     MissingWeight(String),
