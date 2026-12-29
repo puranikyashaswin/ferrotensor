@@ -1372,6 +1372,7 @@ fn finetune_on_a_model_id_announces_it_once_and_prints_the_next_commands() {
             "4",
             "--memory-mib",
             "100000",
+            "--no-merge",
         ],
         cache.path(),
         out.path(),

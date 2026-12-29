@@ -44,7 +44,8 @@ cargo run -p ferrotensor-cli --release -- info --check
 cargo run -p ferrotensor-cli --release -- plan --model ./data/models/SmolLM2-135M
 
 # The short path: LoRA SFT with batch size, sequence length, gradient
-# accumulation and checkpointing picked to fit this machine (see below)
+# accumulation and checkpointing picked to fit this machine, then the merged
+# model and its card; it also takes a hub id and downloads it (see below)
 cargo run -p ferrotensor-cli --release -- finetune \
   --model ./data/models/SmolLM2-135M \
   --data ./data/alpaca/train.jsonl --out ./data/runs/sft
@@ -116,7 +117,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   without `config.json` exits with 2 and says the download looks incomplete.
 - An id that is not cached exits with 2 and names the cache directory and the
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
-  on older installs). Ferrotensor never runs it and never downloads.
+  on older installs). `finetune` is the one command that runs it for you
+  ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`gpt2`,
   `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, plus `qwen4_moe` on its
   own path) or is not a string exits with 2 before weights load, naming the
@@ -124,10 +126,22 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
   stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
-  `chat` and `merge` commands for this run, with `--model` as given.
+  `chat` and `merge` commands for this run, with `--model` as given (or the
+  snapshot directory when `finetune --revision` was passed), or after a
+  `finetune` that merged, the commands that use the merged model.
 
 - SFT data: `.jsonl` (one object per line) or a `.json` array of
-  `{"prompt": ..., "response": ...}` objects, optional `"system"`.
+  `{"prompt": ..., "response": ...}` objects, optional `"system"`, or of
+  `{"instruction": ..., "input": ..., "output": ...}` objects, where a non-empty
+  `input` follows the instruction after an empty line.
+- SFT data as `.csv`: the same names as columns, in any order, in the first
+  line: `prompt`, `response` and an optional `system`, or `instruction`, an
+  optional `input` and `output`. The form is RFC 4180: commas, a field with a
+  comma, a quote or a line break in double quotes, a quote inside it written
+  twice, LF or CRLF, UTF-8 with or without a byte order mark. Another column, a
+  row with too few or too many fields and an empty prompt or response exit with 2
+  and name the line; nothing is guessed, and rows whose prompt does not fit
+  `--seq-len` are skipped and counted.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
   strings or token ids, or packed little-endian `u32` tokens in `.bin`
   (with `--loss-mask FILE`, one byte per token, 1 where the token is a loss
@@ -239,7 +253,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain`, `data` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
@@ -402,17 +416,181 @@ DPO needs `--train-modules lora` and one process (`--world-size 1`).
 `finetune --task dpo` exits with 2, because the planner does not count the
 reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
 
-## Fine-tune in one command: `finetune`
+## Clean and split raw data: `data`
 
-`finetune` takes every `train` flag plus `--memory-mib`, `--vram-mib` and
-`--force`. It runs the `plan` below for the model, prints the plan to
-stderr, then trains in the same process.
+`data` turns raw files into a training file and a held-out file that
+`finetune` and `train` read with no edit (and `train.txt` for `pretrain`), and
+counts every row it reads.
 
 ```bash
-ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl
-ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq-len 512
+ferrotensor data raw1.jsonl raw2.json more/ --out data/ --eval-fraction 0.05 --seed 0
+ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.jsonl
 ```
 
+- Input: `.jsonl` (one object a line) and `.json` (one array) with
+  `prompt`/`response`[/`system`], `instruction`[/`input`]/`output` (the
+  prompt is the instruction, then a blank line and the input when there is
+  one; a blank `instruction` is invalid even when `input` is filled),
+  `messages` (one user and one assistant turn, an optional system turn
+  first), or `text`; `.csv` (RFC 4180, UTF-8) whose first line names
+  `prompt`, `response` and an optional `system`, or `instruction`, an
+  optional `input` and `output` (in any order, no other columns; broken
+  quoting, invalid UTF-8, an empty file or another header exits with 2 and
+  names the line); `.txt` with one document a line. A folder stands for
+  every such file in it and its subfolders, in path order; hidden entries,
+  other extensions, blank `.json` files and already-visited symlinked folders
+  are left out and listed in the report as `skipped_files` (no folder is
+  followed twice). `--out` inside an input folder is refused with exit 2. A
+  UTF-8 byte order mark at the start of a file is skipped.
+- Rows with a prompt and a response are written as `train.jsonl` and
+  `eval.jsonl`, `{"prompt", "response"[, "system"]}` a line. Documents are
+  written as `train.txt` and `eval.txt`, each followed by a line feed (a
+  document keeps its own line breaks). One run takes one kind: files that
+  begin with different kinds exit with 2, and a row of the other kind inside
+  a file is invalid (`other_kind`).
+- A row stops at the first step that drops it: invalid, too short or too long
+  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate, a
+  near duplicate. There is no language filter (`dropped_language` is 0).
+- An invalid row is counted, skipped and named, and the run goes on: raw
+  data often holds a few broken lines, and stopping at the first would leave
+  a folder of raw text unusable. When no row survives, exit 2 names the
+  invalid reasons with their counts, the first file and line, and the
+  expected shape. The reasons are `not_utf8`, `not_json`, `not_an_object`,
+  `unknown_shape`, `missing_field`, `not_text` (a field that is not a
+  string), `empty` (a blank prompt, instruction, response or document),
+  `bad_conversation`, `long_conversation` (chats of more than one exchange
+  are left out; `finetune` trains on one exchange), `other_kind`,
+  `broken_text` (`U+FFFD` replacement characters or control characters other
+  than tab, line feed, carriage return and form feed `\x0c`) and
+  `wrong_columns` (a CSV row with fewer or more fields than its header). A
+  blank line is not a row; `blank_lines` counts them.
+- Exact duplicates have the same XXH64 hash of their normalised text, as in
+  DataTrove 0.11.0's exact deduplication with `simplify_text`. Rows of a
+  prompt and a response are compared on the normalised prompt and normalised
+  response with a NUL boundary between them (the system prompt is left out,
+  and moving words across the prompt/response border never collapses two
+  rows) with only whitespace collapsed: case, punctuation, accents and
+  numbers count, as `x < y` and `x > y`, or `TRUE` and `True`, are different
+  answers. Documents are compared as DataTrove compares them, in lower case,
+  with punctuation made spaces, whitespace collapsed and accents removed
+  (`TextNormConfig(norm_numbers=False)`), keeping numbers. The first row of a
+  cluster is kept.
+- Near duplicates are found by MinHash with DataTrove 0.11.0's
+  `MinhashConfig()`: the normalised text is split into words as spaCy's blank
+  English tokenizer splits it (its prefix, suffix, infix, URL and
+  special-case rules, taken from spaCy 3.8.21), five words make a shingle,
+  hashed with XXH64, 112 permutations from numpy's `RandomState(1)` make 14
+  bands of 8, and rows that share a band are joined in DataTrove's order
+  (band by band, by band value, union by size); the first row of the first
+  pair wins a tie and is kept. A text of fewer than five words has no
+  shingle and is never a near duplicate. Plain documents keep exact DataTrove
+  rules. Whenever more than a fifth (`> 20%`) of rows are dropped as near
+  duplicates, stderr prints a warning with the count and one example pair.
+
+  For prompt and response rows, a boundary token separates prompt and
+  response shingles, and 5-word shingles appearing in 8 or more kept rows are
+  ignored so shared instructions, passages and boilerplate replies do not
+  merge unrelated rows. Candidate pairs merge only when their responses and
+  full texts each share a band, at most 1 word in 20 differs across the
+  aligned prompts and responses, and any change of more than 2 words in a
+  prompt or response spans at most a quarter of the differing middle after
+  stripping common prefix and suffix words. On purpose, a row that comes back
+  eight times or more, each time with another small change, cannot be told
+  from different rows behind one instruction and is kept. Two questions about
+  the same text that differ in only one or two words and have the same answer
+  count as near duplicates while fewer than eight rows share the text; the
+  warning shows such a pair.
+- The split is seeded and row-independent: the same input, settings and seed
+  give the same bytes in every file, with any valid `--threads` (default: all
+  available CPUs, refused above the worker limit). For two or more kept rows,
+  each row goes to the held-out file independently when its seeded hash falls
+  below `--eval-fraction`, so the held-out share stays close to
+  `--eval-fraction` and a row keeps its side whenever other rows are added or
+  removed. With a single kept row, `--eval-fraction` below 0.5 writes it to
+  training and 0.5 or above is refused; any run where no row lands on the
+  training side exits with 2 and writes nothing. Kept rows are written in
+  input order.
+- `dropped.jsonl` holds one line per row that was not written: `file`,
+  `line` (or `item` in a `.json` array), `reason` (an invalid reason,
+  `too_short`, `too_long`, `exact_duplicate` or `near_duplicate`), and for a
+  duplicate `duplicate_of`: for an exact duplicate the first row with the
+  same text (which a near duplicate can drop in turn), for a near duplicate
+  the row its cluster keeps, which is written. `report.json` holds the report
+  (`--json` prints it with `seconds` and `threads`). Nothing is written when
+  an output file exists already, and nothing is left behind on an error:
+  files are written under unique per-run temporary names and placed into
+  their final paths only after all four are complete, rolling back any placed
+  file if a later move fails.
+- Limits:
+  - Chats with more than one user/assistant exchange (`messages` longer than
+    one turn pair plus optional system message) are left out as
+    `long_conversation`.
+  - Near-duplicate detection uses spaCy's blank English word splitting, which
+    splits on spaces and punctuation; in scripts without spaces between words
+    such as Chinese, Japanese and Thai, only exact duplicates are found.
+  - There is no language filter (`dropped_language` is always `0`).
+  - A `.json` array is read into memory in full, and pass 1 keeps per-row
+    hashes, band keys and thread chunk buffers in memory (plus signatures for
+    near-duplicate candidates). On a dual-socket AMD EPYC 7513 host with 32
+    threads, single-file runs on 1/4, 1/2 and full English C4 shard-00000
+    (89,079, 178,158 and 356,317 documents, 821,282,490 bytes total) took
+    3.95 s, 7.10 s and 13.34 s with peak process-tree PSS of 333 MiB,
+    388 MiB and 441 MiB. On 32 files of that same 356,317-document shard with
+    32 threads/tasks across three alternating runs, `ferrotensor data` ran in
+    13.92 s, 14.10 s and 14.48 s (median 14.10 s; peak PSS 501, 596 and
+    452 MiB, median 501 MiB) against DataTrove 0.11.0 at 157.93 s, 160.44 s
+    and 156.96 s (median 157.93 s; peak PSS 3,576, 3,624 and 3,642 MiB,
+    median 3,624 MiB): 11.2x faster with 7.2x lower PSS, and zero cluster or
+    kept-row differences across all 353,817 usable documents (2/2 exact and
+    1,190/1,190 near-duplicate clusters, 3,330 near duplicates dropped).
+
+## Fine-tune in one command: `finetune`
+
+```bash
+ferrotensor finetune --model HuggingFaceTB/SmolLM2-135M-Instruct --data rows.csv --hold-out 200 --out outputs/run
+ferrotensor chat --model outputs/run/merged
+```
+
+`finetune` goes from a model id and a data file to a merged model with its card,
+and says on stderr which of the six stages begins:
+
+1. `download`: a hub id (`org/name`) that is not in the Hugging Face cache is
+   fetched with the `hf` program: config, tokenizer, README and licence first,
+   then the safetensors weights of the same commit. Files are asked for by name,
+   so no pickle file and no code of the repository reaches the machine.
+   `--revision` takes a branch, a tag or a commit. A second run downloads
+   nothing; one that was killed goes on with the files that are missing.
+   Without `hf`, for a gated model this machine has no access to, and for an
+   unknown model or revision it exits with 2 and says what to do; without a
+   network it exits with 1.
+2. `check`: the model type, the data, whether the GPU can bind the largest
+   weight (`lm_head.weight`, 272 MB for Qwen2.5-0.5B in f16, where the software
+   Vulkan driver takes 134 MB), and the room on the disks for the download, the
+   adapter and the merged model. All of it runs before the weights are fetched.
+3. `plan`: the memory settings, as `plan` below.
+4. `train`: as `train`, whose flags work here except `--lite` and `--task dpo`
+   (both exit with 2).
+5. `merge`: the adapter folded into the base, in `OUT/merged`. It takes as much
+   disk as the base. The `merged` of an earlier run is replaced only once the
+   new one is whole, so a second run into the same `--out` needs room for both
+   (delete `OUT/merged` first or pass `--no-merge` when disk space is tight); a
+   folder with other files in it is refused before training.
+6. `card`: `OUT/merged/README.md` in the form the Hugging Face hub reads, with
+   the base model, its commit and licence, the name and SHA-256 of the data,
+   the settings as the run used them, the steps taken and skipped, the
+   Ferrotensor version, the GPU, and the losses. What was not measured says so.
+
+- `--hold-out ROWS` takes that many rows out of `--data`, spread evenly over the
+  file, does not train on them, and measures the loss on them before and after.
+  Without it (and without `--eval-data`) no rows are held out and every usable
+  row (up to `--max-samples`) is trained on.
+- `--no-merge` stops after training. A pack file, `--train-modules` other than
+  `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
+  before, and one line says why no merged model is written.
+- A run that is stopped and continued with `--resume` ends with the same
+  adapter, merged model and card as one that never stopped.
+- The disk check reads `df`. Where there is none (Windows) one line says that
+  the room was not checked. macOS can count less as free there than Finder does.
 - The plan sets `--batch-size`, `--seq-len`, `--checkpoint-blocks` and
   `--grad-accum` (8 sequences per step), each only when it is not given.
   A given `--batch-size`, `--seq-len` or `--checkpoint-blocks` is kept and
@@ -429,6 +607,7 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
 - After training it prints the estimated peak, the measured peak of the
   GPU buffers Ferrotensor tracks (without the driver context), and the
   difference in percent.
+- `--memory-mib`, `--vram-mib` and `--force` are its own flags for the plan.
 - `--lite` is refused; it sets memory flags itself.
 - When fine-tuning a base model whose chat stop token was not trained during
   pretraining, add `lm_head` to `--lora-targets` (on an NVIDIA H100 NVL with

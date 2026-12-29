@@ -212,6 +212,9 @@ enum Samples {
 #[derive(Clone)]
 pub struct TextDataset {
     samples: Samples,
+    dropped_long: usize,
+    dropped_empty: usize,
+    truncated_rows: usize,
 }
 
 impl TextDataset {
@@ -219,13 +222,36 @@ impl TextDataset {
     pub fn new() -> Self {
         Self {
             samples: Samples::Owned(Vec::new()),
+            dropped_long: 0,
+            dropped_empty: 0,
+            truncated_rows: 0,
         }
     }
 
     fn owned(samples: Vec<TrainingExample>) -> Self {
         Self {
             samples: Samples::Owned(samples),
+            dropped_long: 0,
+            dropped_empty: 0,
+            truncated_rows: 0,
         }
+    }
+
+    /// Supervised rows skipped while loading because their prompt did not fit
+    /// `--seq-len`.
+    pub fn dropped_long(&self) -> usize {
+        self.dropped_long
+    }
+
+    /// Supervised rows skipped while loading because they were empty or had
+    /// only one input token.
+    pub fn dropped_empty(&self) -> usize {
+        self.dropped_empty
+    }
+
+    /// Usable examples omitted by [`truncated`](Self::truncated) (`--max-samples`).
+    pub fn truncated_rows(&self) -> usize {
+        self.truncated_rows
     }
 
     /// Appends `example`; a packed dataset becomes one example per window
@@ -267,8 +293,76 @@ impl TextDataset {
         )
     }
 
-    /// Reads an SFT `.jsonl` or `.json` file with one run-wide chat template decision,
-    /// returning `(dataset, used_shipped_template, optional_fallback_warning)`.
+    /// Create from rows that are read already, each with its 1-based line or row
+    /// number, with one run-wide chat template decision returning
+    /// `(dataset, used_shipped_template, optional_fallback_warning)`.
+    /// A row whose prompt does not fit `max_len` or whose prompt or response is
+    /// empty is left out and counted.
+    ///
+    /// # Errors
+    ///
+    /// If the tokenizer fails on a row even under the legacy path; the message
+    /// names its position.
+    pub fn from_sft_rows_with_format(
+        rows: &[(usize, SftRow)],
+        row_label: &str,
+        tokenizer: &Tokenizer,
+        use_chat: bool,
+        allow_shipped: bool,
+        max_len: usize,
+    ) -> Result<(Self, bool, Option<String>), String> {
+        let (built, shipped, warning) = encode_run_with_template_decision(
+            rows,
+            |_, (n, _)| *n,
+            row_label,
+            tokenizer,
+            use_chat && allow_shipped,
+            |(_, row)| {
+                encode_sft_row(
+                    tokenizer,
+                    &row.prompt,
+                    &row.response,
+                    row.system.as_deref(),
+                    true,
+                    max_len,
+                )
+            },
+            |(_, row)| {
+                let (p, r) = render_legacy_sft_row(
+                    tokenizer,
+                    &row.prompt,
+                    &row.response,
+                    row.system.as_deref(),
+                    use_chat,
+                )?;
+                Ok(sft_example_outcome_from_tokens(p, r, max_len))
+            },
+        )?;
+        let mut samples = Vec::with_capacity(built.len());
+        let mut dropped_long = 0;
+        let mut dropped_empty = 0;
+        for outcome in built {
+            match outcome {
+                SftRowOutcome::Keep(example) => samples.push(example),
+                SftRowOutcome::TooLong => dropped_long += 1,
+                SftRowOutcome::Empty => dropped_empty += 1,
+            }
+        }
+        Ok((
+            Self {
+                samples: Samples::Owned(samples),
+                dropped_long,
+                dropped_empty,
+                truncated_rows: 0,
+            },
+            shipped,
+            warning,
+        ))
+    }
+
+    /// Reads an SFT `.jsonl` or `.json` file of [`SftRow`] objects with one
+    /// run-wide chat template decision, returning
+    /// `(dataset, used_shipped_template, optional_fallback_warning)`.
     ///
     /// # Errors
     /// On I/O failure, malformed JSON/JSONL (`InvalidData`), or a row that fails legacy encoding.
@@ -281,11 +375,11 @@ impl TextDataset {
         max_len: usize,
     ) -> Result<(Self, bool, Option<String>), std::io::Error> {
         let content = fs::read_to_string(path)?;
-        let (records, label): (Vec<(usize, SftRecord)>, &str) = if json_array {
-            let samples: Vec<SftRecord> = serde_json::from_str(&content).map_err(|e| {
+        let (rows, label): (Vec<(usize, SftRow)>, &str) = if json_array {
+            let samples: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}"),
+                    format!("expected a JSON array of {SFT_ROW_SHAPE} objects: {e}"),
                 )
             })?;
             (
@@ -303,56 +397,26 @@ impl TextDataset {
                 .filter(|(_, l)| !l.trim().is_empty())
                 .collect();
             let parsed = try_map(lines, |(n, line)| {
-                serde_json::from_str::<SftRecord>(line)
+                serde_json::from_str::<SftRow>(line)
                     .map(|r| (n + 1, r))
                     .map_err(|e| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!(
-                                "line {}: expected {{\"prompt\": ..., \"response\": ...}}: {e}",
-                                n + 1
+                                "line {}: expected {SFT_ROW_SHAPE}: {e}{}",
+                                n + 1,
+                                SftRow::keys_found(line)
                             ),
                         )
                     })
             })?;
             (parsed, "line")
         };
-        let (examples, shipped, warning) = encode_run_with_template_decision(
-            &records,
-            |_, (n, _)| *n,
-            label,
-            tokenizer,
-            use_chat && allow_shipped,
-            |(_, s)| {
-                build_sft_example(
-                    tokenizer,
-                    &s.prompt,
-                    &s.response,
-                    s.system.as_deref(),
-                    true,
-                    max_len,
-                )
-            },
-            |(_, s)| {
-                let (p, r) = render_legacy_sft_row(
-                    tokenizer,
-                    &s.prompt,
-                    &s.response,
-                    s.system.as_deref(),
-                    use_chat,
-                )?;
-                Ok(sft_example_from_tokens(p, r, max_len))
-            },
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok((
-            Self::owned(examples.into_iter().flatten().collect()),
-            shipped,
-            warning,
-        ))
+        Self::from_sft_rows_with_format(&rows, label, tokenizer, use_chat, allow_shipped, max_len)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
-    /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
+    /// Create from a JSONL instruction dataset of [`SftRow`] objects.
     /// Uses chat-template encoding and response-only loss masks when `use_chat_template`.
     pub fn from_jsonl_sft<P: AsRef<Path>>(
         path: P,
@@ -362,6 +426,33 @@ impl TextDataset {
     ) -> Result<Self, std::io::Error> {
         let (ds, _, warning) =
             Self::from_sft_file(path, false, tokenizer, use_chat_template, true, max_len)?;
+        if let Some(w) = warning {
+            eprintln!("{w}");
+        }
+        Ok(ds)
+    }
+
+    /// Create from rows that are read already, each with the line of its file.
+    /// A row whose prompt does not fit `max_len` or whose prompt or response is
+    /// empty is left out and counted.
+    ///
+    /// # Errors
+    ///
+    /// If the tokenizer fails on a row; the message names its line.
+    pub fn from_sft_rows(
+        rows: Vec<(usize, SftRow)>,
+        tokenizer: &Tokenizer,
+        use_chat_template: bool,
+        max_len: usize,
+    ) -> Result<Self, String> {
+        let (ds, _, warning) = Self::from_sft_rows_with_format(
+            &rows,
+            "line",
+            tokenizer,
+            use_chat_template,
+            true,
+            max_len,
+        )?;
         if let Some(w) = warning {
             eprintln!("{w}");
         }
@@ -432,6 +523,9 @@ impl TextDataset {
                 count,
                 built: Arc::new(OnceLock::new()),
             }),
+            dropped_long: 0,
+            dropped_empty: 0,
+            truncated_rows: 0,
         }
     }
 
@@ -482,6 +576,9 @@ impl TextDataset {
                 stride,
                 built: Arc::new(OnceLock::new()),
             }),
+            dropped_long: 0,
+            dropped_empty: 0,
+            truncated_rows: 0,
         })
     }
 
@@ -578,6 +675,8 @@ impl TextDataset {
 
     /// The first `n` examples (all of them when there are fewer).
     pub fn truncated(mut self, n: usize) -> Self {
+        let removed = self.len().saturating_sub(n);
+        self.truncated_rows += removed;
         match &mut self.samples {
             Samples::Owned(examples) => examples.truncate(n),
             Samples::Packed(packed) => {
@@ -608,6 +707,146 @@ impl TextDataset {
     }
 }
 
+/// One row of supervised data: what is asked, the answer to learn, and an
+/// optional system message. It reads from a JSON object with the keys
+/// `prompt`, `response` and `system`, or with `instruction`, `input` and
+/// `output`, as [`from_instruction`](Self::from_instruction) joins them. Other
+/// keys are ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "SftKeys")]
+pub struct SftRow {
+    /// The user's message.
+    pub prompt: String,
+    /// The answer, the only part with a loss.
+    pub response: String,
+    /// The system message before the prompt.
+    pub system: Option<String>,
+}
+
+/// The keys of an [`SftRow`] in a file, for error messages.
+pub const SFT_ROW_SHAPE: &str =
+    r#"{"prompt": ..., "response": ...} or {"instruction": ..., "output": ...}"#;
+
+#[derive(Deserialize)]
+struct SftKeys {
+    prompt: Option<String>,
+    response: Option<String>,
+    system: Option<String>,
+    instruction: Option<serde_json::Value>,
+    input: Option<serde_json::Value>,
+    output: Option<serde_json::Value>,
+}
+
+impl TryFrom<SftKeys> for SftRow {
+    type Error = String;
+
+    fn try_from(keys: SftKeys) -> Result<Self, String> {
+        let missing = |key: &str| format!("missing field `{key}`");
+        let string_field = |key: &str, value: serde_json::Value| match value {
+            serde_json::Value::String(s) => Ok(s),
+            other => Err(format!(
+                "invalid type for `{key}`: expected a string, got {other}"
+            )),
+        };
+        match (keys.prompt, keys.response) {
+            (Some(prompt), Some(response)) => Ok(Self {
+                prompt,
+                response,
+                system: keys.system,
+            }),
+            (Some(_), None) => Err(missing("response")),
+            (None, Some(_)) => Err(missing("prompt")),
+            (None, None) => match (keys.instruction, keys.output) {
+                (Some(instruction), Some(output)) => {
+                    let instruction = string_field("instruction", instruction)?;
+                    let output = string_field("output", output)?;
+                    let input = match keys.input {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(value) => Some(string_field("input", value)?),
+                    };
+                    let mut row = Self::from_instruction(instruction, input.as_deref(), output);
+                    row.system = keys.system;
+                    Ok(row)
+                }
+                (Some(_), None) => Err(missing("output")),
+                (None, Some(_)) => Err(missing("instruction")),
+                (None, None) => Err(missing("prompt")),
+            },
+        }
+    }
+}
+
+impl SftRow {
+    /// A row in the form of the Alpaca data sets. A non-empty `input`, the text
+    /// the instruction is about, follows it after an empty line.
+    pub fn from_instruction(instruction: String, input: Option<&str>, output: String) -> Self {
+        let prompt = match input.filter(|text| !text.trim().is_empty()) {
+            Some(input) => format!("{instruction}\n\n{input}"),
+            None => instruction,
+        };
+        Self {
+            prompt,
+            response: output,
+            system: None,
+        }
+    }
+
+    /// ` (found: a, b)` with the keys of the JSON object `text`, for an error
+    /// message; empty when it is none.
+    pub fn keys_found(text: &str) -> String {
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text) {
+            Ok(row) => {
+                let keys: Vec<&str> = row.keys().map(String::as_str).collect();
+                format!(" (found: {})", keys.join(", "))
+            }
+            Err(_) => String::new(),
+        }
+    }
+}
+
+/// Result of encoding one supervised row into a training example.
+enum SftRowOutcome {
+    Keep(TrainingExample),
+    /// Prompt or response encoded to zero tokens, or the pair had only one
+    /// input token.
+    Empty,
+    /// Prompt left no room for a supervised response token within `max_len`.
+    TooLong,
+}
+
+impl SftRowOutcome {
+    fn into_example(self) -> Option<TrainingExample> {
+        match self {
+            Self::Keep(example) => Some(example),
+            Self::Empty | Self::TooLong => None,
+        }
+    }
+}
+
+/// Encodes one SFT row and records why it was skipped when it cannot be kept.
+fn encode_sft_row(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    response: &str,
+    system: Option<&str>,
+    use_chat_template: bool,
+    max_len: usize,
+) -> Result<SftRowOutcome, String> {
+    let (prompt_tokens, response_tokens) = if use_chat_template {
+        render_sft_row(tokenizer, prompt, response, system)?
+    } else {
+        (
+            tokenizer.encode(prompt)?,
+            tokenizer.encode_continuation(response)?,
+        )
+    };
+    Ok(sft_example_outcome_from_tokens(
+        prompt_tokens,
+        response_tokens,
+        max_len,
+    ))
+}
+
 /// Tokenize one SFT pair into a response-masked example of at most
 /// `max_len` input tokens.
 ///
@@ -630,20 +869,15 @@ pub fn build_sft_example(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Option<TrainingExample>, String> {
-    let (prompt_tokens, response_tokens) = if use_chat_template {
-        render_sft_row(tokenizer, prompt, response, system)?
-    } else {
-        (
-            tokenizer.encode(prompt)?,
-            tokenizer.encode_continuation(response)?,
-        )
-    };
-
-    Ok(sft_example_from_tokens(
-        prompt_tokens,
-        response_tokens,
+    Ok(encode_sft_row(
+        tokenizer,
+        prompt,
+        response,
+        system,
+        use_chat_template,
         max_len,
-    ))
+    )?
+    .into_example())
 }
 
 fn render_legacy_sft_row(
@@ -1093,20 +1327,19 @@ pub fn append_chat_row(
     Ok(())
 }
 
-/// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
-/// `response_tokens`, response-masked and cut to `max_len` input tokens, or
-/// `None` when the prompt leaves no room for a supervised response token.
-fn sft_example_from_tokens(
+/// The tokenized half of [`build_sft_example`], distinguishing empty
+/// prompt/response rows from prompts that do not fit `max_len`.
+fn sft_example_outcome_from_tokens(
     prompt_tokens: Vec<u32>,
     response_tokens: Vec<u32>,
     max_len: usize,
-) -> Option<TrainingExample> {
+) -> SftRowOutcome {
     if prompt_tokens.is_empty() || response_tokens.is_empty() {
-        return None;
+        return SftRowOutcome::Empty;
     }
     // The first supervised target sits at index prompt_len - 1.
     if max_len < 2 || prompt_tokens.len() > max_len {
-        return None;
+        return SftRowOutcome::TooLong;
     }
 
     let mut example = TrainingExample::from_sft_prompt_response(prompt_tokens, response_tokens);
@@ -1115,10 +1348,13 @@ fn sft_example_from_tokens(
         example.target_ids.truncate(max_len);
         example.loss_mask.truncate(max_len);
     }
-    if example.input_ids.len() < 2 || !example.loss_mask.contains(&1) {
-        return None;
+    if !example.loss_mask.contains(&1) {
+        return SftRowOutcome::TooLong;
     }
-    Some(example)
+    if example.input_ids.len() < 2 {
+        return SftRowOutcome::Empty;
+    }
+    SftRowOutcome::Keep(example)
 }
 
 /// One DPO example: a prompt with a preferred (`chosen`) and a dispreferred
@@ -1149,8 +1385,10 @@ impl PreferencePair {
         max_len: usize,
     ) -> Option<Self> {
         Some(Self {
-            chosen: sft_example_from_tokens(prompt.to_vec(), chosen.to_vec(), max_len)?,
-            rejected: sft_example_from_tokens(prompt.to_vec(), rejected.to_vec(), max_len)?,
+            chosen: sft_example_outcome_from_tokens(prompt.to_vec(), chosen.to_vec(), max_len)
+                .into_example()?,
+            rejected: sft_example_outcome_from_tokens(prompt.to_vec(), rejected.to_vec(), max_len)
+                .into_example()?,
         })
     }
 
@@ -1184,8 +1422,8 @@ pub fn build_preference_pair(
         let (cp, cr) = render_sft_row(tokenizer, prompt, chosen, system)?;
         let (rp, rr) = render_sft_row(tokenizer, prompt, rejected, system)?;
         let (Some(chosen), Some(rejected)) = (
-            sft_example_from_tokens(cp, cr, max_len),
-            sft_example_from_tokens(rp, rr, max_len),
+            sft_example_outcome_from_tokens(cp, cr, max_len).into_example(),
+            sft_example_outcome_from_tokens(rp, rr, max_len).into_example(),
         ) else {
             return Ok(None);
         };
@@ -2768,6 +3006,114 @@ mod tests {
                 .take()
                 .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other)))
         }
+    }
+
+    #[test]
+    fn a_supervised_row_has_one_of_two_sets_of_keys() {
+        let read = |text: &str| serde_json::from_str::<SftRow>(text).map_err(|e| e.to_string());
+        let row = |prompt: &str, system: Option<&str>| SftRow {
+            prompt: prompt.to_string(),
+            response: "r".to_string(),
+            system: system.map(str::to_string),
+        };
+        for (text, expected) in [
+            (r#"{"prompt":"p","response":"r"}"#, row("p", None)),
+            (
+                r#"{"prompt":"p","response":"r","system":"s","id":3}"#,
+                row("p", Some("s")),
+            ),
+            (
+                r#"{"prompt":"p","response":"r","input":42,"instruction":1,"output":[]}"#,
+                row("p", None),
+            ),
+            (r#"{"instruction":"i","output":"r"}"#, row("i", None)),
+            (
+                r#"{"instruction":"i","input":null,"output":"r"}"#,
+                row("i", None),
+            ),
+            (
+                r#"{"instruction":"i","input":"","output":"r","system":"s"}"#,
+                row("i", Some("s")),
+            ),
+            (
+                r#"{"instruction":"i","input":"x","output":"r"}"#,
+                row("i\n\nx", None),
+            ),
+        ] {
+            assert_eq!(read(text), Ok(expected), "{text}");
+        }
+        let non_string_input = read(r#"{"instruction":"i","input":42,"output":"r"}"#)
+            .expect_err("non-string input on instruction row");
+        assert!(
+            non_string_input.contains("invalid type for `input`"),
+            "{non_string_input}"
+        );
+        for (text, key) in [
+            (r#"{"prompt":"p"}"#, "response"),
+            (r#"{"response":"r"}"#, "prompt"),
+            (r#"{"instruction":"i"}"#, "output"),
+            (r#"{"output":"r"}"#, "instruction"),
+            (r#"{"prompt":"p","output":"r"}"#, "response"),
+            (r#"{"question":"q","answer":"r"}"#, "prompt"),
+        ] {
+            let error = read(text).expect_err("a refusal");
+            assert!(
+                error.contains(&format!("missing field `{key}`")),
+                "{text}: {error}"
+            );
+        }
+        assert_eq!(SftRow::keys_found(r#"{"q":1,"a":2}"#), " (found: a, q)");
+        assert_eq!(SftRow::keys_found("[1]"), "");
+
+        let tok = chatml_byte_tokenizer();
+        let rows = vec![
+            (1, row("hi", None)),
+            (2, row("this prompt is much longer than max_len", None)),
+            (
+                3,
+                SftRow {
+                    prompt: "hi".to_string(),
+                    response: String::new(),
+                    system: None,
+                },
+            ),
+            (
+                4,
+                SftRow {
+                    prompt: String::new(),
+                    response: "ok".to_string(),
+                    system: None,
+                },
+            ),
+            (
+                5,
+                SftRow {
+                    prompt: "a".to_string(),
+                    response: "b".to_string(),
+                    system: None,
+                },
+            ),
+        ];
+        let ds = TextDataset::from_sft_rows(rows, &tok, false, 8).expect("from_sft_rows");
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds.dropped_long(), 1);
+        assert_eq!(ds.dropped_empty(), 3);
+        assert_eq!(ds.truncated_rows(), 0);
+
+        let jsonl = temp_file(
+            "sft-counts",
+            "{\"prompt\":\"hi\",\"response\":\"ok\"}\n\
+             {\"prompt\":\"hey\",\"response\":\"yo\"}\n\
+             {\"prompt\":\"this prompt is much longer than max_len\",\"response\":\"ok\"}\n\
+             {\"prompt\":\"hi\",\"response\":\"\"}\n",
+        );
+        let ds_jsonl = TextDataset::from_jsonl_sft(&jsonl, &tok, false, 8)
+            .expect("from_jsonl_sft")
+            .truncated(1);
+        assert_eq!(ds_jsonl.len(), 1);
+        assert_eq!(ds_jsonl.dropped_long(), 1);
+        assert_eq!(ds_jsonl.dropped_empty(), 1);
+        assert_eq!(ds_jsonl.truncated_rows(), 1);
     }
 
     #[test]
