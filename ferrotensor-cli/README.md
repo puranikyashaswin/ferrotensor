@@ -482,7 +482,10 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   prompt or response spans at most a quarter of the differing middle after
   stripping common prefix and suffix words. On purpose, a row that comes back
   eight times or more, each time with another small change, cannot be told
-  from different rows behind one instruction and is kept.
+  from different rows behind one instruction and is kept. Two questions about
+  the same text that differ in only one or two words and have the same answer
+  count as near duplicates while fewer than eight rows share the text; the
+  warning shows such a pair.
 - The split is seeded and row-independent: the same input, settings and seed
   give the same bytes in every file, with any valid `--threads` (default: all
   available CPUs, refused above the worker limit). For two or more kept rows,
