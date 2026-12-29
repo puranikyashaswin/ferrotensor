@@ -4,8 +4,8 @@
 //! is silently wrong.
 
 use super::eval::{
-    binary, compare, fail, lookup_dict, order, upsert_dict, Given, Machine, Result, MAX_COLLECTION,
-    MAX_OUTPUT, STEP,
+    alloc_work, binary, compare, fail, lookup_dict, order, upsert_dict, Given, Machine, Result,
+    MAX_COLLECTION, MAX_OUTPUT, STEP,
 };
 use super::parse::{Binary, Compare};
 use super::value::{JsonStyle, Pairs, Value};
@@ -554,6 +554,7 @@ fn split(
 }
 
 fn replace(machine: &mut Machine<'_>, s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
+    machine.steps.charge(alloc_work(s.len()))?;
     let limit = usize::try_from(most).ok();
     let expected = if new.len() > old.len() {
         let hits = if old.is_empty() {
@@ -572,6 +573,7 @@ fn replace(machine: &mut Machine<'_>, s: &str, old: &str, new: &str, most: i64) 
     } else {
         s.len()
     };
+    machine.steps.check_additional(alloc_work(expected))?;
     machine.check_live_budget(expected)?;
     Ok(match limit {
         Some(most) => Value::str(s.replacen(old, new, most)),
@@ -740,18 +742,22 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
             replace(machine, s, &old, &new, whole(most, -1, name)?)
         }
         "upper" => {
+            machine.steps.charge(alloc_work(s.len()))?;
             machine.check_live_budget(s.len())?;
             Ok(Value::str(s.to_uppercase()))
         }
         "lower" => {
+            machine.steps.charge(alloc_work(s.len()))?;
             machine.check_live_budget(s.len())?;
             Ok(Value::str(s.to_lowercase()))
         }
         "title" => {
+            machine.steps.charge(alloc_work(s.len()))?;
             machine.check_live_budget(s.len())?;
             Ok(Value::str(title(s, |c| !c.is_alphabetic())))
         }
         "capitalize" => {
+            machine.steps.charge(alloc_work(s.len()))?;
             machine.check_live_budget(s.len())?;
             Ok(Value::str(capitalize(s)))
         }
@@ -1220,21 +1226,25 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         "string" => Ok(Value::Str(machine.display_value(&value)?)),
         "upper" => {
             let shown = machine.display_value(&value)?;
+            machine.steps.charge(alloc_work(shown.len()))?;
             machine.check_live_budget(shown.len())?;
             Ok(Value::str(shown.to_uppercase()))
         }
         "lower" => {
             let shown = machine.display_value(&value)?;
+            machine.steps.charge(alloc_work(shown.len()))?;
             machine.check_live_budget(shown.len())?;
             Ok(Value::str(shown.to_lowercase()))
         }
         "capitalize" => {
             let shown = machine.display_value(&value)?;
+            machine.steps.charge(alloc_work(shown.len()))?;
             machine.check_live_budget(shown.len())?;
             Ok(Value::str(capitalize(&shown)))
         }
         "title" => {
             let shown = machine.display_value(&value)?;
+            machine.steps.charge(alloc_work(shown.len()))?;
             machine.check_live_budget(shown.len())?;
             let starts = |c: char| is_space(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
             Ok(Value::str(title(&shown, starts)))
@@ -1242,6 +1252,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         "safe" => Ok(value),
         "escape" | "e" => {
             let s = machine.display_value(&value)?;
+            machine.steps.charge(alloc_work(s.len()))?;
             let mut total = 0usize;
             for c in s.chars() {
                 let add = match c {
@@ -1344,6 +1355,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         "list" => Ok(Value::list(machine.items_of(&value)?)),
         "reverse" => {
             if let Value::Str(ref s) = value {
+                machine.steps.charge(alloc_work(s.len()))?;
                 machine.check_live_budget(s.len())?;
                 return Ok(Value::str(s.chars().rev().collect::<String>()));
             }

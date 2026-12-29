@@ -688,3 +688,17 @@ fn hostile_recursion_dag_comparison_and_alias_nesting_are_stopped() {
         .join()
         .expect("2 MiB thread must not overflow stack");
 }
+
+#[test]
+fn dropped_large_repeat_allocations_hit_work_budget() {
+    let tpl = "{% for i in range(4000) %}{% set x = 'a' * 1000000 %}{% endfor %}ok";
+    let err = render_template(tpl).expect_err("repeated 1 MB dropped repeats must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+}
+
+#[test]
+fn dropped_large_concat_allocations_hit_work_budget() {
+    let tpl = "{% set t = 'a' * 1000000 %}{% for i in range(4000) %}{% set x = t ~ 'abcdefghij' %}{% endfor %}ok";
+    let err = render_template(tpl).expect_err("repeated 1 MB dropped concats must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+}

@@ -1,6 +1,6 @@
 //! The values a chat template works with, and how Python prints them.
 
-use super::eval::{Steps, MAX_COLLECTION, STEP};
+use super::eval::{alloc_work, Steps, MAX_COLLECTION, STEP};
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -628,8 +628,9 @@ impl Value {
             Self::Int(n) => out.push_str(&n.to_string()),
             Self::Float(x) => out.push_str(&python_float(*x)),
             Self::Str(s) => {
-                if !repr_str(s, out, limit) {
-                    return ReprStop::Limit;
+                let stop = repr_str(s, out, limit, steps.as_deref_mut());
+                if stop != ReprStop::Fit {
+                    return stop;
                 }
             }
             Self::List(items) | Self::Tuple(items) => {
@@ -656,8 +657,9 @@ impl Value {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    if !repr_str(key, out, limit) {
-                        return ReprStop::Limit;
+                    let stop = repr_str(key, out, limit, steps.as_deref_mut());
+                    if stop != ReprStop::Fit {
+                        return stop;
                     }
                     out.push_str(": ");
                     let stop = value.repr(out, depth + 1, limit, steps.as_deref_mut());
@@ -734,7 +736,7 @@ impl Value {
                 out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
             }
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => write_json_str(s, style.ascii, limit, out)?,
+            Self::Str(s) => write_json_str(s, style.ascii, limit, steps.as_deref_mut(), out)?,
             Self::List(items) | Self::Tuple(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -760,7 +762,7 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
-                    write_json_str(key, style.ascii, limit, out)?;
+                    write_json_str(key, style.ascii, limit, steps.as_deref_mut(), out)?;
                     out.push_str(&style.key);
                     value.write_json(style, depth + 1, limit, steps.as_deref_mut(), out)?;
                 }
@@ -835,8 +837,17 @@ fn write_json_str(
     text: &str,
     ascii: bool,
     limit: usize,
+    steps: Option<&mut Steps>,
     out: &mut String,
 ) -> Result<(), TemplateError> {
+    if let Some(s) = steps {
+        s.charge(alloc_work(text.len()))?;
+    }
+    out.reserve(
+        text.len()
+            .saturating_add(2)
+            .min(limit.saturating_sub(out.len())),
+    );
     out.push('"');
     for c in text.chars() {
         if out.len() > limit {
@@ -868,7 +879,17 @@ fn write_json_str(
 
 /// Python's `repr` of a string: single quotes, or double ones around a text that
 /// has single quotes and no double ones.
-fn repr_str(text: &str, out: &mut String, limit: usize) -> bool {
+fn repr_str(text: &str, out: &mut String, limit: usize, steps: Option<&mut Steps>) -> ReprStop {
+    if let Some(s) = steps {
+        if let Err(err) = s.charge(alloc_work(text.len())) {
+            return ReprStop::Steps(err);
+        }
+    }
+    out.reserve(
+        text.len()
+            .saturating_add(2)
+            .min(limit.saturating_sub(out.len())),
+    );
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -877,7 +898,7 @@ fn repr_str(text: &str, out: &mut String, limit: usize) -> bool {
     out.push(quote);
     for c in text.chars() {
         if out.len() > limit {
-            return false;
+            return ReprStop::Limit;
         }
         match c {
             '\\' => out.push_str("\\\\"),
@@ -895,10 +916,10 @@ fn repr_str(text: &str, out: &mut String, limit: usize) -> bool {
         }
     }
     if out.len() >= limit {
-        return false;
+        return ReprStop::Limit;
     }
     out.push(quote);
-    true
+    ReprStop::Fit
 }
 
 /// A float as Python's `repr` writes it: the shortest digits that read back as
