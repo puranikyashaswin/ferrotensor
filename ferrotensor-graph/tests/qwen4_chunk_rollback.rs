@@ -8,10 +8,15 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "../../ferrotensor-backend/tests/support/mod.rs"]
+mod support;
+
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
-    required_tensors, ChunkEvent, ChunkStep, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4Source,
+    required_tensors, ChunkEvent, ChunkStep, MtpChainOptions, Qwen4Error, Qwen4Model, Qwen4Options,
+    Qwen4Source,
 };
+use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::q8side::Q8Rows;
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use std::collections::HashMap;
@@ -53,7 +58,7 @@ fn det_values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-fn synthetic_config() -> Qwen4Config {
+fn synthetic_config(mtp_layers: usize) -> Qwen4Config {
     let text = format!(
         r#"{{
             "architectures": ["Qwen4MoeForConditionalGeneration"],
@@ -82,7 +87,7 @@ fn synthetic_config() -> Qwen4Config {
                 "make_ngram_vocab_size_divisible_by": 512,
                 "max_position_embeddings": 256,
                 "moe_intermediate_size": {MOE_INTER},
-                "mtp_num_hidden_layers": 0,
+                "mtp_num_hidden_layers": {mtp_layers},
                 "ngram_size": 3,
                 "ngram_vocab_size_base": 64,
                 "norm_topk_prob": true,
@@ -164,7 +169,7 @@ impl TensorBuilder {
 }
 
 impl SyntheticQwen4Source {
-    fn new(layer1_attn_hc_norm: f32) -> Self {
+    fn new(layer1_attn_hc_norm: f32, with_mtp: bool, mtp_nan_weight: bool) -> Self {
         let mut b = TensorBuilder::new();
         b.add("model.embed_tokens.weight".into(), vec![VOCAB, HIDDEN], 0.2);
         b.add("lm_head.weight".into(), vec![VOCAB, HIDDEN], 0.05);
@@ -307,6 +312,89 @@ impl SyntheticQwen4Source {
         }
         b.add_hc("model.hyper_connection_mixer", false, 0.5);
 
+        if with_mtp {
+            b.add_const("mtp.pre_fc_norm_embedding.weight".into(), vec![HIDDEN], 0.5);
+            b.add_const("mtp.pre_fc_norm_hidden.weight".into(), vec![TOTAL], 0.5);
+            b.add("mtp.fc_embedding.weight".into(), vec![HIDDEN, HIDDEN], 0.05);
+            b.add("mtp.fc_hidden.weight".into(), vec![HIDDEN, HIDDEN], 0.05);
+            let m = "mtp.layers.0";
+            b.add_hc(&format!("{m}.attn_hyper_connection"), true, 0.5);
+            b.add_hc(&format!("{m}.mlp_hyper_connection"), true, 0.5);
+            b.add(
+                format!("{m}.self_attn.q_proj.weight"),
+                vec![HEADS * 2 * HEAD_DIM, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.self_attn.k_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.self_attn.v_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.self_attn.o_proj.weight"),
+                vec![HIDDEN, HEADS * HEAD_DIM],
+                0.05,
+            );
+            b.add_const(format!("{m}.self_attn.q_norm.weight"), vec![HEAD_DIM], 0.5);
+            b.add_const(format!("{m}.self_attn.k_norm.weight"), vec![HEAD_DIM], 0.5);
+            b.add(
+                format!("{m}.self_attn.indexer.index_qk_proj.weight"),
+                vec![(IX_HEADS + 1) * IX_DIM, HIDDEN],
+                0.05,
+            );
+            b.add_const(
+                format!("{m}.self_attn.indexer.q_layernorm.weight"),
+                vec![IX_DIM],
+                0.5,
+            );
+            b.add_const(
+                format!("{m}.self_attn.indexer.k_layernorm.weight"),
+                vec![IX_DIM],
+                0.5,
+            );
+            b.add(format!("{m}.mlp.gate.weight"), vec![EXPERTS, HIDDEN], 0.05);
+            b.add(
+                format!("{m}.mlp.shared_expert_gate.weight"),
+                vec![1, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.mlp.shared_expert.gate_proj.weight"),
+                vec![SHARED_INTER, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.mlp.shared_expert.up_proj.weight"),
+                vec![SHARED_INTER, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.mlp.shared_expert.down_proj.weight"),
+                vec![HIDDEN, SHARED_INTER],
+                0.05,
+            );
+            b.add(
+                format!("{m}.mlp.experts.gate_up_proj"),
+                vec![EXPERTS * 2 * MOE_INTER, HIDDEN],
+                0.05,
+            );
+            b.add(
+                format!("{m}.mlp.experts.down_proj"),
+                vec![EXPERTS * HIDDEN, MOE_INTER],
+                0.05,
+            );
+            b.add_hc(
+                "mtp.hyper_connection_mixer",
+                false,
+                if mtp_nan_weight { f32::NAN } else { 0.5 },
+            );
+        }
+
         Self {
             tensors: b.tensors,
             experts,
@@ -369,6 +457,36 @@ impl Qwen4Source for SyntheticQwen4Source {
         }))
     }
 
+    fn q4_rows(
+        &self,
+        name: &str,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<Q4Rows>, Qwen4Error> {
+        if !matches!(
+            name,
+            "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj"
+        ) {
+            return Ok(None);
+        }
+        let (shape, data) = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Qwen4Error(format!("missing tensor {name}")))?;
+        let cols = shape[1];
+        let slice = &data[first * cols..(first + count) * cols];
+        let group =
+            ferrotensor_backend::q4::Q4Group::new(16).map_err(|e| Qwen4Error(e.to_string()))?;
+        let words = ferrotensor_backend::q4::quantize_rows(slice, count, cols, group)
+            .map_err(|e| Qwen4Error(e.to_string()))?;
+        Ok(Some(Q4Rows {
+            words,
+            rows: count,
+            cols,
+            group: 16,
+        }))
+    }
+
     fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
         self.experts
             .get(&(layer, expert))
@@ -377,15 +495,9 @@ impl Qwen4Source for SyntheticQwen4Source {
     }
 }
 
-fn max_rel_diff(got: &[f32], want: &[f32]) -> f32 {
-    assert_eq!(got.len(), want.len());
-    let scale = want.iter().fold(1e-12f32, |m, v| m.max(v.abs()));
-    let diff = got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    diff / scale
+fn max_rel_diff(got: &[f32], want: &[f32]) -> f64 {
+    let want_f64: Vec<f64> = want.iter().map(|&v| f64::from(v)).collect();
+    support::max_rel_diff_f64(got, &want_f64, 1e-12)
 }
 
 #[test]
@@ -393,13 +505,13 @@ fn max_rel_diff(got: &[f32], want: &[f32]) -> f32 {
 fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
     let ctx = pollster::block_on(WgpuContext::new());
     let Some(coop_engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
-        eprintln!("skipping: adapter lacks f16 shaders");
+        eprintln!("chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow: skipped (adapter lacks f16 shaders)");
         return;
     };
-    let config = synthetic_config();
+    let config = synthetic_config(0);
     // 2.0e5 on layer 1's attn_hc.hc_norm drives > 65,504 into layer 1's Q8 q_proj,
     // overflowing f16 staging on multi-row cooperative matmul while f32 stays finite.
-    let source: Arc<dyn Qwen4Source> = Arc::new(SyntheticQwen4Source::new(2.0e5));
+    let source: Arc<dyn Qwen4Source> = Arc::new(SyntheticQwen4Source::new(2.0e5, false, false));
     for spec in required_tensors(&config).expect("required tensors") {
         let shape = source
             .shape(&spec.name)
@@ -570,7 +682,8 @@ fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
     {
         let coop_d = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine D");
         coop_d.enable_inference_coop_quant();
-        let mut got_model = Qwen4Model::build(&ctx, config, source, opts).expect("got D");
+        let mut got_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), opts).expect("got D");
         let mut saw_rollback = false;
         let err = got_model
             .prefill_chunked_with(&ctx, &coop_d, &prompt[..12], 4, |_, ev| match ev {
@@ -589,5 +702,196 @@ fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
             "state must be restored on error after overflow"
         );
         assert!(!coop_d.coop_matmul_active());
+    }
+
+    // Case E: returning ChunkStep::Stop on ChunkEvent::Rollback stops without replaying.
+    {
+        let coop_e = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine E");
+        coop_e.enable_inference_coop_quant();
+        let mut got_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), opts).expect("got E");
+        let mut ran_after_rollback = 0usize;
+        let mut saw_rollback = false;
+        let out = got_model
+            .prefill_chunked_with(&ctx, &coop_e, &prompt[..12], 4, |_, ev| match ev {
+                ChunkEvent::Ran(n) => {
+                    if saw_rollback {
+                        ran_after_rollback += n;
+                    }
+                    Ok(ChunkStep::Continue)
+                }
+                ChunkEvent::Rollback => {
+                    saw_rollback = true;
+                    Ok(ChunkStep::Stop)
+                }
+            })
+            .expect("ChunkStep::Stop on Rollback must succeed cleanly");
+        assert!(saw_rollback);
+        assert!(out.is_empty());
+        assert_eq!(ran_after_rollback, 0, "must not replay after Rollback Stop");
+        assert_eq!(got_model.position(), 0);
+        assert!(!coop_e.coop_matmul_active());
+    }
+
+    // Case F: streamed experts (expert_slots = 4 < 8) + pos-0 rollback resets slot LRU
+    // timestamps and counters (`hits`, `misses`, `tick`, `used`), matching reference logits
+    // and keeping post-rollback miss count and resident slot tracking consistent.
+    {
+        let streamed_opts = Qwen4Options {
+            expert_slots: 4,
+            ..opts
+        };
+        let coop_f = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine F");
+        coop_f.enable_inference_coop_quant();
+        let mut got_model =
+            Qwen4Model::build(&ctx, config.clone(), source.clone(), streamed_opts).expect("got F");
+        let mut ref_model = Qwen4Model::build(&ctx, config, source, streamed_opts).expect("ref F");
+
+        // Warm up slot LRU timestamps via an initial pass and reset to pos=0 so stale high
+        // `used` timestamps would linger if pos-0 rollback only zeroed `tick`.
+        for &tok in &prompt[..6] {
+            got_model.advance(&ctx, &coop_f, tok).expect("warm");
+        }
+        got_model.reset(&ctx);
+        assert_eq!(got_model.position(), 0);
+
+        let got = got_model
+            .prefill_chunked(&ctx, &coop_f, &prompt[..12], 4)
+            .expect("streamed pos-0 rollback");
+        let want = ref_model
+            .prefill_chunked(&ctx, &f32_engine, &prompt[..12], 4)
+            .expect("streamed ref");
+        assert!(got_model.take_coop_overflows() > 0);
+        let rel = max_rel_diff(&got, &want);
+        assert!(rel <= 1e-6, "Case F streamed rel_diff {rel:e} > 1e-6");
+        for &tok in &follow {
+            let g = got_model.step(&ctx, &coop_f, tok).expect("got F follow");
+            let w = ref_model
+                .step(&ctx, &f32_engine, tok)
+                .expect("ref F follow");
+            let rel = max_rel_diff(&g, &w);
+            assert!(rel <= 1e-6, "Case F follow rel_diff {rel:e} > 1e-6");
+        }
+        // Pos-0 rollback must reset `hits`, `misses`, `layer_tokens`, and `used` timestamps so
+        // warm slots never evict freshly loaded experts ahead of stale warm-up slots.
+        let got_stats = got_model.expert_stats();
+        let ref_stats = ref_model.expert_stats();
+        assert_eq!(
+            got_stats.layer_tokens, ref_stats.layer_tokens,
+            "pos-0 rollback must reset layer_tokens instead of double-counting rolled-back chunks"
+        );
+        assert_eq!(
+            got_stats.hits + got_stats.misses,
+            ref_stats.hits + ref_stats.misses,
+            "total expert picks must match after pos-0 rollback"
+        );
+        assert!(
+            got_stats.misses <= ref_stats.misses,
+            "stale warm-up LRU timestamps must not cause extra evictions (got misses={} > cold ref misses={})",
+            got_stats.misses,
+            ref_stats.misses
+        );
+        for l in 0..got_model.config().layers {
+            assert_eq!(
+                got_model.resident_experts(l),
+                ref_model.resident_experts(l),
+                "layer {l}: resident experts after replay + follow must match LRU order"
+            );
+        }
+    }
+
+    // Case G: advance_chunked overflow rollback with an active MTP draft head (mtp_layers = 1),
+    // plus MTP draft head rejecting NaN logits cleanly (Ok(None)/Ok(vec![])) instead of Err.
+    {
+        let mtp_cfg = synthetic_config(1);
+        let mtp_src: Arc<dyn Qwen4Source> = Arc::new(SyntheticQwen4Source::new(2.0e5, true, false));
+        let coop_g = ComputeEngine::new_coop_sixteen_or_emulated(&ctx).expect("coop engine G");
+        coop_g.enable_inference_coop_quant();
+
+        let mut got_model =
+            Qwen4Model::build(&ctx, mtp_cfg.clone(), mtp_src.clone(), opts).expect("got G");
+        let mut ref_model = Qwen4Model::build(&ctx, mtp_cfg.clone(), mtp_src, opts).expect("ref G");
+        got_model.enable_mtp(&ctx, 4, false).expect("got mtp");
+        ref_model.enable_mtp(&ctx, 4, false).expect("ref mtp");
+
+        // Seed 4 tokens via step + mtp_next(fill) so MTP KV cache is populated entering pos=4.
+        for pair in prompt[..5].windows(2) {
+            got_model.step(&ctx, &coop_g, pair[0]).expect("seed got");
+            got_model
+                .mtp_next(&ctx, &coop_g, pair[1], false)
+                .expect("seed got mtp");
+            ref_model
+                .step(&ctx, &f32_engine, pair[0])
+                .expect("seed ref");
+            ref_model
+                .mtp_next(&ctx, &f32_engine, pair[1], false)
+                .expect("seed ref mtp");
+        }
+        // Run advance_chunked over a single 4-token chunk (max 1 chunk with MTP enabled),
+        // triggering f16 overflow and RecurrentBackup::Saved rollback, then mtp_fill + mtp_next.
+        got_model
+            .advance_chunked(&ctx, &coop_g, &prompt[4..8], 4)
+            .expect("advance_chunked rollback with mtp");
+        ref_model
+            .advance_chunked(&ctx, &f32_engine, &prompt[4..8], 4)
+            .expect("ref advance_chunked with mtp");
+        assert!(got_model.take_coop_overflows() > 0);
+        got_model
+            .mtp_fill(&ctx, &coop_g, &prompt[5..9])
+            .expect("got mtp_fill");
+        ref_model
+            .mtp_fill(&ctx, &f32_engine, &prompt[5..9])
+            .expect("ref mtp_fill");
+        let g_next = got_model
+            .step(&ctx, &coop_g, prompt[8])
+            .expect("got step after advance_chunked");
+        let r_next = ref_model
+            .step(&ctx, &f32_engine, prompt[8])
+            .expect("ref step after advance_chunked");
+        let rel = max_rel_diff(&g_next, &r_next);
+        assert!(
+            rel.is_finite() && rel <= 1e-6,
+            "Case G advance_chunked+MTP rel_diff {rel:e} > 1e-6"
+        );
+        let g_guess = got_model
+            .mtp_next(&ctx, &coop_g, prompt[9], true)
+            .expect("got mtp guess");
+        let r_guess = ref_model
+            .mtp_next(&ctx, &f32_engine, prompt[9], true)
+            .expect("ref mtp guess");
+        assert_eq!(
+            g_guess, r_guess,
+            "MTP draft guess must match after rollback"
+        );
+
+        // NaN weights in MTP head must drop the draft guess (Ok(None)/Ok(vec![])) rather than Err.
+        let nan_src: Arc<dyn Qwen4Source> = Arc::new(SyntheticQwen4Source::new(0.5, true, true));
+        let mut nan_model = Qwen4Model::build(&ctx, mtp_cfg, nan_src, opts).expect("nan mtp");
+        nan_model
+            .enable_mtp(&ctx, 0, false)
+            .expect("enable nan mtp");
+        nan_model
+            .enable_mtp_chain(
+                &ctx,
+                0..0,
+                MtpChainOptions {
+                    exact: true,
+                    ..MtpChainOptions::default()
+                },
+            )
+            .expect("enable nan chain");
+        nan_model
+            .step(&ctx, &f32_engine, prompt[0])
+            .expect("step 0");
+        assert_eq!(
+            nan_model
+                .mtp_next(&ctx, &f32_engine, prompt[1], true)
+                .expect("NaN draft must return Ok(None), not Err"),
+            None
+        );
+        assert!(nan_model
+            .mtp_chain(&ctx, &f32_engine, &[prompt[1]], 2)
+            .expect("NaN chain draft must return Ok(empty), not Err")
+            .is_empty());
     }
 }

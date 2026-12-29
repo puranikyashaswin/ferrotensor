@@ -7,6 +7,9 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "../../ferrotensor-backend/tests/support/mod.rs"]
+mod support;
+
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{
     DirSource, Layout, MtpChainOptions, PackSource, Qwen4Error, Qwen4Model, Qwen4Options,
@@ -75,41 +78,29 @@ fn read_npy(path: &Path) -> Npy {
     Npy { shape, data }
 }
 
-fn fixture(var: &str) -> Option<PathBuf> {
-    let required = match std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref() {
-        Ok("parity") => matches!(
-            var,
-            "FERROTENSOR_QWEN4_TINY_FIXTURE"
-                | "FERROTENSOR_QWEN4_TINY_PACK"
-                | "FERROTENSOR_QWEN4_ASYM_FIXTURE"
-                | "FERROTENSOR_QWEN4_ASYM_PACK"
-        ),
-        Ok("fast") => matches!(
-            var,
-            "FERROTENSOR_QWEN4_TINY_FIXTURE"
-                | "FERROTENSOR_QWEN4_TINY_PACK"
-                | "FERROTENSOR_QWEN4_DRAFT_FIXTURE"
-        ),
-        _ => false,
+fn fixture_dir(var: &str) -> Option<PathBuf> {
+    support::fixture_dir(var)
+}
+
+fn fixture_file(var: &str) -> Option<PathBuf> {
+    let Some(val) = std::env::var_os(var) else {
+        assert!(
+            std::env::var("FERROTENSOR_REQUIRE_FIXTURES")
+                .ok()
+                .as_deref()
+                != Some("1"),
+            "{var} is required when FERROTENSOR_REQUIRE_FIXTURES=1"
+        );
+        eprintln!("skipped: {var} is not set");
+        return None;
     };
-    match std::env::var(var) {
-        Ok(dir) => {
-            let trimmed = dir.trim();
-            assert!(!trimmed.is_empty(), "{var} is set but empty");
-            let path = PathBuf::from(trimmed);
-            assert!(
-                path.exists(),
-                "{var} points to missing path {}",
-                path.display()
-            );
-            Some(path)
-        }
-        Err(_) if required => panic!("CI requires {var} to be set, but it is missing"),
-        Err(_) => {
-            eprintln!("skipping: set {var}");
-            None
-        }
-    }
+    let path = PathBuf::from(val);
+    assert!(
+        !path.as_os_str().is_empty() && path.is_file(),
+        "{var} does not point to an existing file: {}",
+        path.display()
+    );
+    Some(path)
 }
 
 fn load_config(dir: &Path) -> Qwen4Config {
@@ -117,15 +108,11 @@ fn load_config(dir: &Path) -> Qwen4Config {
     Qwen4Config::from_json(&text).expect("config")
 }
 
-fn max_rel_diff(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
-    assert_eq!(got.len(), want.len());
-    let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let abs = got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    (abs / largest.max(1e-12), abs, largest)
+fn max_rel_diff(got: &[f32], want: &[f32]) -> (f64, f64, f64) {
+    let want_f64: Vec<f64> = want.iter().map(|&v| f64::from(v)).collect();
+    let rel = support::max_rel_diff_f64(got, &want_f64, 1e-12);
+    let largest = want.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
+    (rel, rel * largest.max(1e-12), largest)
 }
 
 fn sink_trace(cfg: &Qwen4Config, ring_records: usize) -> Arc<Trace> {
@@ -171,8 +158,8 @@ fn check_source_parity(
     let mut host_model =
         Qwen4Model::build(&ctx, cfg.clone(), source.clone(), host_opts).expect("build host");
 
-    let mut worst_step_rel = 0.0f32;
-    let mut worst_py_rel = 0.0f64;
+    let mut worst_step_rel = 0.0f64;
+    let mut worst_py_rel: Option<f64> = None;
     for run in 0..runs {
         let want_py = read_npy(&dir.join(format!("logits_{run}.npy")));
         gpu_model.reset(&ctx);
@@ -189,25 +176,21 @@ fn check_source_parity(
             );
             let want = host_model.step(&ctx, &engine, tok).expect("host step");
             let (rel, _, _) = max_rel_diff(&got, &want);
-            worst_step_rel = worst_step_rel.max(rel);
             assert!(
-                rel <= 1e-6,
+                rel.is_finite() && rel <= 1e-6,
                 "{label}: run {run} token {t} step rel_diff {rel:e} > 1e-6"
             );
+            worst_step_rel = worst_step_rel.max(rel);
             if check_py_ref {
                 let py_slice = &want_py.data[t * cfg.vocab..(t + 1) * cfg.vocab];
-                let py_max = py_slice.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                let py_abs = got
-                    .iter()
-                    .zip(py_slice)
-                    .map(|(&g, &w)| (f64::from(g) - w).abs())
-                    .fold(0.0f64, f64::max);
-                let py_rel = py_abs / py_max;
-                worst_py_rel = worst_py_rel.max(py_rel);
+                let py_rel = support::max_rel_diff_f64(&got, py_slice, 1e-12);
+                let py_max = py_slice.iter().fold(1e-12f64, |m, v| m.max(v.abs()));
+                let py_abs = py_rel * py_max;
                 assert!(
-                    py_abs <= 1e-3 * py_max.max(1.0),
+                    py_abs.is_finite() && py_abs <= 1e-3 * py_max.max(1.0),
                     "{label}: py diff {py_abs:e}"
                 );
+                worst_py_rel = Some(worst_py_rel.map_or(py_rel, |cur| cur.max(py_rel)));
             }
         }
     }
@@ -249,7 +232,7 @@ fn check_source_parity(
     let coop_guard_active =
         engine.coop_quant_active() || (gpu_opts.f16_weights && engine.coop_matmul_active());
     let guard_rbs = if coop_guard_active { 2 } else { 0 };
-    let mut worst_chunk_rel = 0.0f32;
+    let mut worst_chunk_rel = 0.0f64;
     for chunk in [2, 5, 12, 16] {
         gpu_model.reset(&ctx);
         host_chunk_model.reset(&ctx);
@@ -268,11 +251,11 @@ fn check_source_parity(
             .prefill_chunked(&ctx, &engine, &seq0, chunk)
             .expect("host prefill_chunked");
         let (rel, abs, largest) = max_rel_diff(&got, &want);
-        worst_chunk_rel = worst_chunk_rel.max(rel);
         assert!(
-            rel <= 1e-6,
+            rel.is_finite() && rel <= 1e-6,
             "{label}: chunk {chunk} rel_diff {rel:e} (abs={abs:e}, largest={largest:e}) > 1e-6"
         );
+        worst_chunk_rel = worst_chunk_rel.max(rel);
     }
 
     gpu_model.reset(&ctx);
@@ -299,8 +282,8 @@ fn check_source_parity(
         Qwen4Model::build(&ctx, cfg.clone(), source.clone(), gpu_opts).expect("build wide_ref");
     host_wide_ref.set_trace(Some(sink_trace(&cfg, 128)));
 
-    let mut worst_wide_host_rel = 0.0f32;
-    let mut worst_wide_step_rel = 0.0f32;
+    let mut worst_wide_host_rel = 0.0f64;
+    let mut worst_wide_step_rel = 0.0f64;
     for &(rows, kept) in &[
         (1, 0),
         (4, 0),
@@ -351,7 +334,7 @@ fn check_source_parity(
             // batches mixer projections across `rows`, so check `<= 2e-5` across 4 layers here and
             // `<= 1e-6` on 1-row, multi-row chunks, and full-rollback parity.
             assert!(
-                rel_h <= 2e-5,
+                rel_h.is_finite() && rel_h <= 2e-5,
                 "{label}: wide_step(rows={rows}) vs host multirow rel_diff {rel_h:e} (abs={abs_h:e}, max={max_h:e}) > 2e-5"
             );
         }
@@ -376,7 +359,7 @@ fn check_source_parity(
             worst_wide_step_rel = worst_wide_step_rel.max(rel);
             let tol = if rows == 1 { 1e-6 } else { 2e-5 };
             assert!(
-                rel <= tol,
+                rel.is_finite() && rel <= tol,
                 "{label}: wide_step(rows={rows}, kept={kept}) row {r} rel_diff {rel:e} (abs={abs:e}, largest={largest:e}) > {tol:e}"
             );
         }
@@ -387,15 +370,15 @@ fn check_source_parity(
             let got = gpu_model.step(&ctx, &engine, tok).expect("after wide");
             let want = step_ref.step(&ctx, &engine, tok).expect("after ref");
             let (rel, abs, largest) = max_rel_diff(&got, &want);
+            assert!(
+                rel.is_finite() && rel <= post_tol,
+                "{label}: post-rollback step(rows={rows}, kept={kept}) rel_diff {rel:e} (abs={abs:e}, largest={largest:e}) > {post_tol:e}"
+            );
             if kept == 0 || rows == 1 {
                 worst_step_rel = worst_step_rel.max(rel);
             } else {
                 worst_wide_step_rel = worst_wide_step_rel.max(rel);
             }
-            assert!(
-                rel <= post_tol,
-                "{label}: post-rollback step(rows={rows}, kept={kept}) rel_diff {rel:e} (abs={abs:e}, largest={largest:e}) > {post_tol:e}"
-            );
         }
     }
 
@@ -447,15 +430,19 @@ fn check_source_parity(
         }
     }
 
+    let py_text = worst_py_rel.map_or_else(|| "not_checked".to_string(), |v| format!("{v:.3e}"));
     eprintln!(
-        "{label}: max_rel_step={worst_step_rel:.3e}, max_rel_chunk={worst_chunk_rel:.3e}, max_rel_wide_host={worst_wide_host_rel:.3e}, max_rel_wide_1row={worst_wide_step_rel:.3e}, max_rel_py={worst_py_rel:.3e}"
+        "{label}: max_rel_step={worst_step_rel:.3e}, max_rel_chunk={worst_chunk_rel:.3e}, max_rel_wide_host={worst_wide_host_rel:.3e}, max_rel_wide_1row={worst_wide_step_rel:.3e}, max_rel_py={py_text}"
     );
 }
 
 #[test]
-#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE + FERROTENSOR_QWEN4_TINY_PACK"]
 fn resident_gpu_routing_matches_host_and_reference_on_tiny_checkpoint_and_pack() {
-    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture_dir("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+        return;
+    };
+    let Some(pack) = fixture_file("FERROTENSOR_QWEN4_TINY_PACK") else {
         return;
     };
     let dir_src: Arc<dyn Qwen4Source> = Arc::new(DirSource::open(&dir).expect("checkpoint"));
@@ -472,28 +459,29 @@ fn resident_gpu_routing_matches_host_and_reference_on_tiny_checkpoint_and_pack()
         true,
     );
 
-    if let Some(pack) = fixture("FERROTENSOR_QWEN4_TINY_PACK") {
-        let pack_src: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
-        check_source_parity(
-            "tiny_pack_q4_f16",
-            &dir,
-            pack_src,
-            Qwen4Options {
-                f16_weights: true,
-                positions: 64,
-                q4_experts: true,
-                q4_hyper: true,
-                ..Qwen4Options::default()
-            },
-            false,
-        );
-    }
+    let pack_src: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    check_source_parity(
+        "tiny_pack_q4_f16",
+        &dir,
+        pack_src,
+        Qwen4Options {
+            f16_weights: true,
+            positions: 64,
+            q4_experts: true,
+            q4_hyper: true,
+            ..Qwen4Options::default()
+        },
+        false,
+    );
 }
 
 #[test]
-#[ignore = "needs a GPU and FERROTENSOR_QWEN4_ASYM_FIXTURE"]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_ASYM_FIXTURE + FERROTENSOR_QWEN4_ASYM_PACK"]
 fn resident_gpu_routing_handles_asymmetric_shared_inter_and_unnormalised_topk() {
-    let Some(dir) = fixture("FERROTENSOR_QWEN4_ASYM_FIXTURE") else {
+    let Some(dir) = fixture_dir("FERROTENSOR_QWEN4_ASYM_FIXTURE") else {
+        return;
+    };
+    let Some(pack) = fixture_file("FERROTENSOR_QWEN4_ASYM_PACK") else {
         return;
     };
     let cfg = load_config(&dir);
@@ -514,27 +502,25 @@ fn resident_gpu_routing_handles_asymmetric_shared_inter_and_unnormalised_topk() 
         true,
     );
 
-    if let Some(pack) = fixture("FERROTENSOR_QWEN4_ASYM_PACK") {
-        let pack_src: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
-        check_source_parity(
-            "asym_pack_q4",
-            &dir,
-            pack_src,
-            Qwen4Options {
-                f16_weights: false,
-                positions: 64,
-                q4_experts: true,
-                ..Qwen4Options::default()
-            },
-            false,
-        );
-    }
+    let pack_src: Arc<dyn Qwen4Source> = Arc::new(PackSource::open(&pack).expect("pack"));
+    check_source_parity(
+        "asym_pack_q4",
+        &dir,
+        pack_src,
+        Qwen4Options {
+            f16_weights: false,
+            positions: 64,
+            q4_experts: true,
+            ..Qwen4Options::default()
+        },
+        false,
+    );
 }
 
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_DRAFT_FIXTURE"]
 fn resident_mtp_head_routes_on_gpu_without_router_readbacks() {
-    let Some(dir) = fixture("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
+    let Some(dir) = fixture_dir("FERROTENSOR_QWEN4_DRAFT_FIXTURE") else {
         return;
     };
     let ctx = pollster::block_on(WgpuContext::new());
@@ -718,7 +704,7 @@ impl Qwen4Source for ExpandedExpertsSource {
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
 fn oversized_expert_count_falls_back_cleanly_to_host_routing() {
-    let Some(dir) = fixture("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
+    let Some(dir) = fixture_dir("FERROTENSOR_QWEN4_TINY_FIXTURE") else {
         return;
     };
     let ctx = pollster::block_on(WgpuContext::new());

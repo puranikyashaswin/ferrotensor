@@ -852,7 +852,9 @@ impl Qwen4Model {
             } else {
                 chain.log.read_with(ctx, 1, &parts).map_err(Qwen4Error)?
             };
-            super::reject_nan_logits(&values)?;
+            if super::reject_nan_logits(&values).is_err() {
+                break;
+            }
             let best = argmax(&values) as usize;
             token = match special {
                 Some((first, _)) if best >= shared => first + (best - shared) as u32,
@@ -973,7 +975,9 @@ impl Qwen4Model {
             let part = proj.forward(ctx, engine, &input);
             let values =
                 pollster::block_on(part.to_vec(ctx)).map_err(|e| Qwen4Error(e.to_string()))?;
-            super::reject_nan_logits(&values)?;
+            if super::reject_nan_logits(&values).is_err() {
+                return Ok(None);
+            }
             for (i, &v) in values.iter().enumerate() {
                 if v > best.1 {
                     best = (base + u32::try_from(i).unwrap_or(u32::MAX), v);

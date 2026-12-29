@@ -82,9 +82,24 @@ struct Args {
     allow_software: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
-    let model = PathBuf::from(it.next().ok_or_else(|| USAGE.to_string())?);
+#[derive(Debug)]
+enum CliError {
+    Help(String),
+    BadArg(String),
+}
+
+fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<Args, CliError> {
+    let mut it = args.into_iter();
+    let first = it
+        .next()
+        .ok_or_else(|| CliError::BadArg(USAGE.to_string()))?;
+    if first == "-h" || first == "--help" {
+        return Err(CliError::Help(USAGE.to_string()));
+    }
+    if first.starts_with('-') {
+        return Err(CliError::BadArg(format!("unknown flag {first}\n{USAGE}")));
+    }
+    let model = PathBuf::from(first);
     let mut quick = false;
     let mut pieces = None;
     let mut len = None;
@@ -98,12 +113,33 @@ fn parse_args() -> Result<Args, String> {
     let mut allow_software = false;
 
     while let Some(flag) = it.next() {
-        let mut next_val = || it.next().ok_or_else(|| format!("{flag} requires a value"));
+        let mut next_val = || {
+            it.next()
+                .ok_or_else(|| CliError::BadArg(format!("{flag} requires a value")))
+        };
         match flag.as_str() {
             "--corpus" => corpus = Some(PathBuf::from(next_val()?)),
-            "--pieces" => pieces = Some(next_val()?.parse().map_err(|e| format!("pieces: {e}"))?),
-            "--len" => len = Some(next_val()?.parse().map_err(|e| format!("len: {e}"))?),
-            "--runs" => runs = Some(next_val()?.parse().map_err(|e| format!("runs: {e}"))?),
+            "--pieces" => {
+                pieces = Some(
+                    next_val()?
+                        .parse()
+                        .map_err(|e| CliError::BadArg(format!("pieces: {e}")))?,
+                )
+            }
+            "--len" => {
+                len = Some(
+                    next_val()?
+                        .parse()
+                        .map_err(|e| CliError::BadArg(format!("len: {e}")))?,
+                )
+            }
+            "--runs" => {
+                runs = Some(
+                    next_val()?
+                        .parse()
+                        .map_err(|e| CliError::BadArg(format!("runs: {e}")))?,
+                )
+            }
             "--profile" => profile = true,
             "--speed-only" => speed_only = true,
             "--save-ref" => save_ref = Some(PathBuf::from(next_val()?)),
@@ -111,17 +147,36 @@ fn parse_args() -> Result<Args, String> {
             "--out" => out = Some(PathBuf::from(next_val()?)),
             "--quick" => quick = true,
             "--allow-software" => allow_software = true,
-            "-h" | "--help" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+            "-h" | "--help" => return Err(CliError::Help(USAGE.to_string())),
+            other => return Err(CliError::BadArg(format!("unknown flag {other}\n{USAGE}"))),
         }
+    }
+
+    let pieces: usize = pieces.unwrap_or(if quick { 2 } else { 8 });
+    let len: usize = len.unwrap_or(if quick { 64 } else { 640 });
+    let runs: usize = runs.unwrap_or(if quick { 2 } else { 5 });
+    if pieces == 0 {
+        return Err(CliError::BadArg("--pieces must be at least 1".to_string()));
+    }
+    if runs == 0 {
+        return Err(CliError::BadArg("--runs must be at least 1".to_string()));
+    }
+    let min_len = if speed_only { 1 } else { 2 };
+    if len < min_len {
+        return Err(CliError::BadArg(format!(
+            "--len must be at least {min_len}"
+        )));
+    }
+    if pieces.checked_mul(len).is_none() {
+        return Err(CliError::BadArg("pieces * len overflows".to_string()));
     }
 
     Ok(Args {
         model,
         corpus,
-        pieces: pieces.unwrap_or(if quick { 2 } else { 8 }),
-        len: len.unwrap_or(if quick { 64 } else { 640 }),
-        runs: runs.unwrap_or(if quick { 2 } else { 5 }),
+        pieces,
+        len,
+        runs,
         profile,
         speed_only,
         save_ref,
@@ -130,6 +185,10 @@ fn parse_args() -> Result<Args, String> {
         quick,
         allow_software,
     })
+}
+
+fn parse_args() -> Result<Args, CliError> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 fn load_model_files(path: &Path) -> Result<(Qwen4Config, Tokenizer, Arc<dyn Qwen4Source>), String> {
@@ -206,7 +265,12 @@ fn build_pieces(
     if ids.is_empty() {
         return Err("corpus encoded to zero tokens".to_string());
     }
-    let need = pieces * len;
+    if pieces == 0 || len == 0 {
+        return Err("pieces and len must be positive".to_string());
+    }
+    let need = pieces
+        .checked_mul(len)
+        .ok_or_else(|| format!("pieces ({pieces}) * len ({len}) overflows"))?;
     let base = ids.clone();
     while ids.len() < need {
         ids.extend_from_slice(&base);
@@ -221,7 +285,8 @@ fn save_ref_tsv(path: &Path, series: &[Vec<(f64, u32)>]) -> Result<(), String> {
     for (pi, piece) in series.iter().enumerate() {
         for (pos, &(nll, top1)) in piece.iter().enumerate() {
             use std::fmt::Write as _;
-            let _ = writeln!(buf, "{pi}\t{pos}\t{:016x}\t{top1}", nll.to_bits());
+            writeln!(buf, "{pi}\t{pos}\t{:016x}\t{top1}", nll.to_bits())
+                .map_err(|e| format!("format {}: {e}", path.display()))?;
         }
     }
     std::fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
@@ -249,6 +314,9 @@ fn load_ref_tsv(
         let pi: usize = cols[0]
             .parse()
             .map_err(|e| format!("{}:{}: piece: {e}", path.display(), line_no + 1))?;
+        let pos: usize = cols[1]
+            .parse()
+            .map_err(|e| format!("{}:{}: pos: {e}", path.display(), line_no + 1))?;
         let bits = u64::from_str_radix(cols[2], 16)
             .map_err(|e| format!("{}:{}: nll hex: {e}", path.display(), line_no + 1))?;
         let top1: u32 = cols[3]
@@ -261,7 +329,23 @@ fn load_ref_tsv(
                 line_no + 1
             ));
         }
-        out[pi].push((f64::from_bits(bits), top1));
+        let want_pos = out[pi].len();
+        if pos != want_pos {
+            return Err(format!(
+                "{}:{}: piece {pi} expected position {want_pos}, got {pos}",
+                path.display(),
+                line_no + 1
+            ));
+        }
+        let nll = f64::from_bits(bits);
+        if !nll.is_finite() {
+            return Err(format!(
+                "{}:{}: non-finite nll {nll}",
+                path.display(),
+                line_no + 1
+            ));
+        }
+        out[pi].push((nll, top1));
     }
     for (pi, v) in out.iter().enumerate() {
         if v.len() != per_piece {
@@ -321,8 +405,90 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = parse_args()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateVerdict {
+    Pass,
+    Fail,
+    NotJudged,
+}
+
+impl GateVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::NotJudged => "not judged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GateOutcome {
+    se: f64,
+    abs_delta_over_se: Option<f64>,
+    within_0_005: bool,
+    within_2_se: bool,
+    verdict: GateVerdict,
+}
+
+fn evaluate_nll_gate(
+    piece_deltas: &[f64],
+    delta: f64,
+    speed_overflows: u64,
+    nll_overflows: u64,
+) -> GateOutcome {
+    let se = if piece_deltas.len() >= 2 {
+        let m = piece_deltas.iter().sum::<f64>() / piece_deltas.len() as f64;
+        let var = piece_deltas.iter().map(|&x| (x - m) * (x - m)).sum::<f64>()
+            / (piece_deltas.len() - 1) as f64;
+        (var / piece_deltas.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+    let within_0_005 = delta.is_finite() && delta.abs() <= 0.005;
+    let within_2_se = piece_deltas.len() >= 4
+        && delta.is_finite()
+        && se.is_finite()
+        && delta.abs() <= (2.0 * se).max(1e-7);
+    let abs_delta_over_se = (se > 0.0 && delta.is_finite()).then(|| delta.abs() / se);
+    let hard_fail = !delta.is_finite() || speed_overflows > 0 || nll_overflows > 0;
+    let verdict = if hard_fail {
+        GateVerdict::Fail
+    } else if piece_deltas.len() < 4 {
+        GateVerdict::NotJudged
+    } else if within_0_005 && within_2_se {
+        GateVerdict::Pass
+    } else {
+        GateVerdict::Fail
+    };
+    GateOutcome {
+        se,
+        abs_delta_over_se,
+        within_0_005,
+        within_2_se,
+        verdict,
+    }
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(CliError::Help(msg)) => {
+            println!("{msg}");
+            return;
+        }
+        Err(CliError::BadArg(msg)) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(err) = run(args) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (config, tokenizer, source) = load_model_files(&args.model)?;
     let pieces = build_pieces(&tokenizer, args.corpus.as_deref(), args.pieces, args.len)?;
     let ctx_len = if args.quick {
@@ -444,14 +610,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         0.0
     };
+    let gpu_timed = args.profile && ctx.kernel_timing_mode().is_some();
+    let timed_gpu_per_step = gpu_timed.then_some(timed_gpu_ms / args.runs as f64);
+    let timed_gpu_str = timed_gpu_per_step.map_or_else(
+        || "not measured".to_string(),
+        |ms| format!("{ms:.2}ms/step"),
+    );
     println!(
-        "prefill {} tok ({} runs): median={:.2}ms mean={:.2}ms tok/s={:.1} timed_gpu={:.2}ms/step overflows={}",
+        "prefill {} tok ({} runs): median={:.2}ms mean={:.2}ms tok/s={:.1} timed_gpu={} overflows={}",
         args.len,
         args.runs,
         med_ms,
         mean_ms,
         tok_per_s,
-        timed_gpu_ms / args.runs.max(1) as f64,
+        timed_gpu_str,
         speed_overflows,
     );
     if args.profile {
@@ -478,8 +650,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "prefill_ms_median": med_ms,
         "prefill_ms_mean": mean_ms,
         "prefill_tok_per_s": tok_per_s,
-        "timed_gpu_ms_total": timed_gpu_ms,
-        "timed_gpu_ms_per_step": timed_gpu_ms / args.runs.max(1) as f64,
+        "timed_gpu_ms_total": gpu_timed.then_some(timed_gpu_ms),
+        "timed_gpu_ms_per_step": timed_gpu_per_step,
         "speed_coop_f16_overflows": speed_overflows,
         "top_kernels": kernel_rows,
     });
@@ -563,26 +735,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
+    if total_pos == 0 {
+        return Err("no scored positions".into());
+    }
     let mean_ref = sum_ref / total_pos as f64;
     let mean_paged = sum_paged / total_pos as f64;
     let delta = mean_paged - mean_ref;
-    let se = if piece_deltas.len() >= 2 {
-        let m = piece_deltas.iter().sum::<f64>() / piece_deltas.len() as f64;
-        let var = piece_deltas.iter().map(|&x| (x - m) * (x - m)).sum::<f64>()
-            / (piece_deltas.len() - 1) as f64;
-        (var / piece_deltas.len() as f64).sqrt()
-    } else {
-        0.0
-    };
+    let gate = evaluate_nll_gate(&piece_deltas, delta, speed_overflows, nll_overflows);
     let mean_abs_place = sum_abs / total_pos as f64;
     let top1_pct = 100.0 * top1_agree as f64 / total_pos as f64;
-    let within_0_005 = delta.abs() <= 0.005;
-    let within_2_se = piece_deltas.len() < 4 || delta.abs() <= (2.0 * se).max(1e-7);
-    let passed = within_0_005 && within_2_se && speed_overflows == 0 && nll_overflows == 0;
 
+    let passed_json: Option<bool> = match gate.verdict {
+        GateVerdict::Pass => Some(true),
+        GateVerdict::Fail => Some(false),
+        GateVerdict::NotJudged => None,
+    };
     println!(
-        "loss ({total_pos} places, {} pieces): ref={mean_ref:.6} paged={mean_paged:.6} delta={delta:+.6} se={se:.6} mean_abs_place={mean_abs_place:.5} top1={top1_pct:.2}% overflows={nll_overflows} pass={passed}",
+        "loss ({total_pos} places, {} pieces): ref={mean_ref:.6} paged={mean_paged:.6} delta={delta:+.6} se={:.6} mean_abs_place={mean_abs_place:.5} top1={top1_pct:.2}% overflows={nll_overflows} verdict={}",
         args.pieces,
+        gate.se,
+        gate.verdict.as_str(),
     );
 
     report["nll"] = json!({
@@ -591,15 +763,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mean_nll_ref": mean_ref,
         "mean_nll_paged": mean_paged,
         "delta_mean_nll": delta,
-        "se_over_pieces": se,
-        "abs_delta_over_se": if se > 0.0 { delta.abs() / se } else { 0.0 },
+        "se_over_pieces": gate.se,
+        "abs_delta_over_se": gate.abs_delta_over_se,
         "mean_abs_place_diff": mean_abs_place,
         "top1_agree": top1_agree,
         "top1_agree_pct": top1_pct,
         "nll_coop_f16_overflows": nll_overflows,
-        "within_0_005": within_0_005,
-        "within_2_se": within_2_se,
-        "passed": passed,
+        "within_0_005": gate.within_0_005,
+        "within_2_se": gate.within_2_se,
+        "verdict": gate.verdict.as_str(),
+        "passed": passed_json,
         "per_piece": per_piece_json,
     });
 
@@ -607,9 +780,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(out, serde_json::to_string_pretty(&report)?)?;
     }
 
-    if !passed {
+    if gate.verdict == GateVerdict::Fail {
         return Err(format!(
-            "check failed: delta={delta:+.6} se={se:.6} speed_ov={speed_overflows} nll_ov={nll_overflows}"
+            "check failed: delta={delta:+.6} se={:.6} pieces={} within_2_se={} speed_ov={speed_overflows} nll_ov={nll_overflows}",
+            gate.se,
+            piece_deltas.len(),
+            gate.within_2_se,
         )
         .into());
     }

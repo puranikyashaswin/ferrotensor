@@ -86,7 +86,7 @@ pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
-pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
+pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable};
 pub use qwen4_step::{
     DeltaCore, DeltaList, HyperKeep, HyperMixOut, HyperPending, HyperWeights, DELTA_CORE_ROWS,
     HYPER_MIX_ROWS,

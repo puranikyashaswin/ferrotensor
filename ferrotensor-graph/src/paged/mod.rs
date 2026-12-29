@@ -177,6 +177,17 @@ pub trait PagedModel {
 
     /// Drops any transient verification scratch stashed by the most recent step.
     fn clear_verification_scratch(&self) {}
+    /// Optional callback run when a [`Conversations`] with `cache_id` drops, freeing
+    /// model-held scratch scoped to that cache without disturbing sibling caches.
+    fn verification_scratch_cleanup(&self, _cache_id: u64) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+
+    /// Optional callback run when a sequence in `cache_id` finishes or advances past its
+    /// verification step, freeing scratch keyed by its target state place `to_place`.
+    fn state_scratch_cleanup(&self, _cache_id: u64) -> Option<Box<dyn Fn(u32) + Send>> {
+        None
+    }
 }
 
 /// Context passed to [`PagedModel::commit_partial_states`] when speculative verification
@@ -704,12 +715,76 @@ pub struct Conversations {
     limits: CacheLimits,
     /// The most pages of each pool.
     caps: Vec<usize>,
+    /// Model's maximum position count when bounded.
+    max_positions: Option<usize>,
     /// Last observed cooperative f16 overflow count per device home.
     last_coop_overflows: Vec<Option<u64>>,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    on_state_release: Option<Box<dyn Fn(u32) + Send>>,
+}
+
+impl Drop for Conversations {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
 }
 
 /// Resolves the paged KV cache dtype, falling back from `FP16` to `FP32` when
 /// the device cannot run f16 paged attention but can run f32 paged attention.
+fn coop_dispatches_snapshot(
+    homes: &[Home],
+    last_overflows: &mut [Option<u64>],
+    engine: &ComputeEngine,
+) -> Result<Vec<u64>, String> {
+    let mut dispatches_before = Vec::with_capacity(homes.len());
+    for (h_idx, home) in homes.iter().enumerate() {
+        let (ctx, eng) = home.on(engine);
+        let count = eng.coop_dispatches();
+        if last_overflows[h_idx].is_none() {
+            let initial = if count == 0 {
+                0
+            } else {
+                pollster::block_on(eng.coop_f16_overflows(ctx))
+                    .map_err(|e| format!("reading cooperative overflow counter: {e}"))?
+            };
+            last_overflows[h_idx] = Some(initial);
+        }
+        dispatches_before.push(count);
+    }
+    Ok(dispatches_before)
+}
+
+fn check_coop_overflows(
+    homes: &[Home],
+    last_overflows: &mut [Option<u64>],
+    engine: &ComputeEngine,
+    dispatches_before: &[u64],
+    what: &str,
+) -> Result<bool, String> {
+    let mut overflowed = false;
+    for (h_idx, &before_dispatches) in dispatches_before.iter().enumerate() {
+        let (ctx, eng) = homes[h_idx].on(engine);
+        if eng.coop_dispatches() > before_dispatches {
+            let after = pollster::block_on(eng.coop_f16_overflows(ctx))
+                .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
+            let before = last_overflows[h_idx].unwrap_or(0);
+            last_overflows[h_idx] = Some(after);
+            if after > before {
+                log::warn!(
+                    "f16 overflow in cooperative-matrix kernel during {what} ({} event(s)); \
+                     disabling cooperative-matrix kernels and repeating on the f32 kernels",
+                    after - before
+                );
+                eng.disable_coop();
+                overflowed = true;
+            }
+        }
+    }
+    Ok(overflowed)
+}
+
 fn resolve_paged_cache_dtype(
     requested: DType,
     f16_ready: impl FnOnce() -> bool,
@@ -795,8 +870,14 @@ impl Conversations {
                 homes.len()
             ));
         }
-        if let Some(max_pos) = model.max_positions() {
-            limits.context = limits.context.min(max_pos);
+        let max_positions = model.max_positions();
+        if let Some(max_pos) = max_positions {
+            if limits.context > max_pos {
+                return Err(format!(
+                    "cache context {} exceeds the model limit of {max_pos} positions",
+                    limits.context
+                ));
+            }
         }
         let mut cache = PagedCache::new(
             homes,
@@ -860,15 +941,27 @@ impl Conversations {
         };
         let limits = CacheLimits { context, ..limits };
         let homes_len = cache.homes.len();
+        let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+        let on_drop = model.verification_scratch_cleanup(cache_id);
+        let on_state_release = model.state_scratch_cleanup(cache_id);
         Ok(Self {
-            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            cache_id,
             next_verify_gen: 1,
             cache,
             book,
             limits,
             caps,
+            max_positions,
             last_coop_overflows: vec![None; homes_len],
+            on_drop,
+            on_state_release,
         })
+    }
+
+    /// Unique identifier of this cache instance.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.cache_id
     }
 
     /// The limits it was made with.
@@ -1187,49 +1280,25 @@ impl Conversations {
             positions: &positions,
         };
         // Track cooperative kernel dispatches on CPU (0 GPU waits when no cooperative
-        // kernel runs, 1 wait per step when one does). On an overflow, permanently
-        // disable cooperative kernels on the overflowing engine(s) with a warning and
-        // rerun forward_step once over the exact same uncommitted KV slots on f32.
+        // kernel runs, 1 wait per step after forward_step, including the output head,
+        // when one does). On an overflow, permanently disable cooperative kernels on the
+        // overflowing engine(s) with a warning and rerun forward_step once on f32.
         let run_result: Result<Tensor, String> = (|| {
-            let mut dispatches_before = Vec::with_capacity(self.cache.homes.len());
-            for (h_idx, home) in self.cache.homes.iter().enumerate() {
-                let (ctx, eng) = home.on(engine);
-                let count = eng.coop_dispatches();
-                if self.last_coop_overflows[h_idx].is_none() {
-                    let initial = if count == 0 {
-                        0
-                    } else {
-                        pollster::block_on(eng.coop_f16_overflows(ctx))
-                            .map_err(|e| format!("reading cooperative overflow counter: {e}"))?
-                    };
-                    self.last_coop_overflows[h_idx] = Some(initial);
-                }
-                dispatches_before.push(count);
-            }
-            let mut logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
-            let mut overflowed = false;
-            for (h_idx, &before_dispatches) in dispatches_before.iter().enumerate() {
-                let (ctx, eng) = self.cache.homes[h_idx].on(engine);
-                if eng.coop_dispatches() > before_dispatches {
-                    let after = pollster::block_on(eng.coop_f16_overflows(ctx))
-                        .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
-                    let before = self.last_coop_overflows[h_idx].unwrap_or(0);
-                    self.last_coop_overflows[h_idx] = Some(after);
-                    if after > before {
-                        log::warn!(
-                            "f16 overflow in cooperative-matrix kernel during paged step ({} event(s)); \
-                             disabling cooperative-matrix kernels and repeating the step on the f32 kernels",
-                            after - before
-                        );
-                        eng.disable_coop();
-                        overflowed = true;
-                    }
-                }
-            }
+            let dispatches_before =
+                coop_dispatches_snapshot(&self.cache.homes, &mut self.last_coop_overflows, engine)?;
+            let first_res = no_grad(|| model.forward_step(engine, &ids, step, &outputs));
+            let overflowed = check_coop_overflows(
+                &self.cache.homes,
+                &mut self.last_coop_overflows,
+                engine,
+                &dispatches_before,
+                "paged step",
+            )?;
             if overflowed {
-                logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
+                no_grad(|| model.forward_step(engine, &ids, step, &outputs))
+            } else {
+                first_res
             }
-            Ok(logits)
         })();
         let logits = match run_result {
             Ok(logits) => logits,
@@ -1240,8 +1309,14 @@ impl Conversations {
                 return Err(err);
             }
         };
-        for part in parts.iter_mut().filter(|p| !p.ids.is_empty()) {
+        for (part, &is_verify) in parts
+            .iter_mut()
+            .filter(|p| !p.ids.is_empty())
+            .zip(&verify_mask)
+        {
             part.sequence.ran_tokens(part.ids);
+            part.sequence
+                .set_verify_gen(is_verify.then_some(verify_gen));
         }
         Ok((!outputs.is_empty()).then_some(logits))
     }
@@ -1303,6 +1378,11 @@ impl Conversations {
             for (i, (sequence, _)) in blocks.iter_mut().enumerate() {
                 if sequence.is_empty() {
                     continue;
+                }
+                if let Some(max_pos) = self.max_positions {
+                    if sequence.len().saturating_add(depths.saturating_sub(1)) > max_pos {
+                        continue;
+                    }
                 }
                 let mut fit = match self.book.extend_draft(sequence, depths, runs) {
                     Ok(fit) => fit,
@@ -1385,6 +1465,8 @@ impl Conversations {
             let positions: Vec<u32> = (0..depths)
                 .flat_map(|d| seqs.iter().map(move |s| (s.len() - 1 + d) as u32))
                 .collect();
+            let dispatches_before =
+                coop_dispatches_snapshot(&self.cache.homes, &mut self.last_coop_overflows, engine)?;
             let step = Step {
                 cache: &self.cache,
                 groups: &[],
@@ -1395,16 +1477,34 @@ impl Conversations {
                 verify_gen: 0,
                 positions: &positions,
             };
-            let result = no_grad(|| drafter.draft_step(engine, &active_last, step));
+            let draft_res = no_grad(|| drafter.draft_step(engine, &active_last, step));
+            let overflow_res = check_coop_overflows(
+                &self.cache.homes,
+                &mut self.last_coop_overflows,
+                engine,
+                &dispatches_before,
+                "draft pass",
+            );
             for &i in &included {
                 self.book.discard_uncommitted(blocks[i].0);
             }
-            let tensors = result?;
+            if overflow_res? {
+                return Ok(DraftPass {
+                    tensors: Vec::new(),
+                    included: Vec::new(),
+                });
+            }
+            let tensors = draft_res?;
             return Ok(DraftPass { tensors, included });
         }
         let mut included = Vec::with_capacity(blocks.len());
         let mut extend_err = None;
         for (i, (sequence, _)) in blocks.iter_mut().enumerate() {
+            if let Some(max_pos) = self.max_positions {
+                if sequence.len().saturating_add(rows) > max_pos {
+                    continue;
+                }
+            }
             let mut fit = match self.book.extend_draft(sequence, rows, runs) {
                 Ok(fit) => fit,
                 Err(err) => {
@@ -1478,6 +1578,8 @@ impl Conversations {
             .iter()
             .flat_map(|(s, _)| (s.len()..s.len() + rows).map(|p| p as u32))
             .collect();
+        let dispatches_before =
+            coop_dispatches_snapshot(&self.cache.homes, &mut self.last_coop_overflows, engine)?;
         let step = Step {
             cache: &self.cache,
             groups: &groups,
@@ -1488,13 +1590,26 @@ impl Conversations {
             verify_gen: 0,
             positions: &positions,
         };
-        let result = no_grad(|| drafter.draft_step(engine, &last, step));
+        let draft_res = no_grad(|| drafter.draft_step(engine, &last, step));
+        let overflow_res = check_coop_overflows(
+            &self.cache.homes,
+            &mut self.last_coop_overflows,
+            engine,
+            &dispatches_before,
+            "draft pass",
+        );
         // Release temporary draft pages unconditionally so borrowed free pages return
         // to the pool immediately for sibling conversations and never get pinned by `keep`.
         for &i in &included {
             self.book.discard_uncommitted(blocks[i].0);
         }
-        let tensors = result?;
+        if overflow_res? {
+            return Ok(DraftPass {
+                tensors: Vec::new(),
+                included: Vec::new(),
+            });
+        }
+        let tensors = draft_res?;
         Ok(DraftPass { tensors, included })
     }
 
@@ -1505,9 +1620,58 @@ impl Conversations {
     /// Returns an error if `sequence` was not begun in this cache or if `ids` did not run
     /// in the preceding [`run`](Self::run) call.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
+        self.book.check_owner(sequence)?;
+        if let (Some(cb), Some([_, to])) = (self.on_state_release.as_ref(), sequence.states()) {
+            cb(to);
+        }
+        sequence.set_verify_gen(None);
         self.book.advance(sequence, ids)
     }
 
+    /// As [`advance`](Self::advance), replaying partial state updates via
+    /// [`PagedModel::commit_partial_states`] when `sequence` is stateful and `ids` is a
+    /// strict non-empty prefix of the rows that [`run`](Self::run) just executed.
+    ///
+    /// # Errors
+    /// When `sequence` does not belong to this cache, the preceding step did not save
+    /// replay scratch, or partial state replay fails on the device.
+    pub fn advance_model(
+        &mut self,
+        model: &dyn PagedModel,
+        engine: &ComputeEngine,
+        sequence: &mut Sequence,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        self.book.check_owner(sequence)?;
+        let start_pos = sequence.len();
+        let accepted = ids.len();
+        let state_to = sequence.states().map(|[_, to]| to);
+        if self.cache.has_states() && accepted > 0 && start_pos + accepted < sequence.ran_end() {
+            let verify_gen = sequence.verify_gen().ok_or_else(|| {
+                "cannot commit partial state: preceding run() did not save verification scratch (requires Wanted::All with more than one token)".to_string()
+            })?;
+            let [from, to] = sequence
+                .states()
+                .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
+            let commit = PartialStateCommit {
+                cache_id: self.cache_id,
+                verify_gen,
+                from_place: (start_pos > 0).then_some(from),
+                to_place: to,
+                start_pos,
+                accepted,
+                prev_tokens: self.prev_tokens_of(sequence),
+                states: &self.cache.states.tensors,
+            };
+            no_grad(|| model.commit_partial_states(engine, commit))?;
+            sequence.ran(accepted);
+        }
+        if let (Some(cb), Some(to)) = (self.on_state_release.as_ref(), state_to) {
+            cb(to);
+        }
+        sequence.set_verify_gen(None);
+        self.book.advance(sequence, ids)
+    }
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long
     /// sequence at once: their keys and values are whatever the pages held.
     ///
@@ -1568,6 +1732,11 @@ impl Conversations {
 
     /// Ends `sequence`.
     pub fn finish(&mut self, sequence: Sequence) {
+        if self.book.check_owner(&sequence).is_ok() {
+            if let (Some(cb), Some([_, to])) = (self.on_state_release.as_ref(), sequence.states()) {
+                cb(to);
+            }
+        }
         self.book.finish(sequence);
     }
 }

@@ -25,8 +25,8 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
     q8, qwen4_index_rope, ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct,
-    MoeBlock, PagedRowSpan, PagedRows, PagedSpan, Qwen4IndexArgs, Qwen4IndexShape, RopeFreqs,
-    StateRows, StateSpan, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
+    MoeBlock, PagedRowSpan, PagedRows, PagedSpan, Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable,
+    RopeFreqs, StateRows, StateSpan, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
 };
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
@@ -167,7 +167,23 @@ fn load_permuted_proj(
             });
         }
     }
+    if let Some(shape) = source.shape(name) {
+        if shape != [total_rows, cols] {
+            return Err(Qwen4Error(format!(
+                "{name}: expected shape [{total_rows}, {cols}], got {shape:?}"
+            )));
+        }
+    }
     let data = source.rows(name, 0, total_rows)?;
+    let expected = total_rows
+        .checked_mul(cols)
+        .ok_or_else(|| Qwen4Error(format!("{name}: shape {total_rows} x {cols} overflows")))?;
+    if data.len() != expected {
+        return Err(Qwen4Error(format!(
+            "{name}: expected {total_rows} x {cols} ({expected} values), got {}",
+            data.len()
+        )));
+    }
     let mut picked = Vec::with_capacity(row_indices.len() * cols);
     for &r in row_indices {
         picked.extend_from_slice(&data[r * cols..(r + 1) * cols]);
@@ -384,7 +400,7 @@ impl PagedIndexer {
         qk_row: &UnifiedTensor,
         krows: &UnifiedTensor,
         aux: &UnifiedTensor,
-        (pages_dev, pages_host): (&UnifiedTensor, &[u32]),
+        pages: &Qwen4PageTable,
         pos: usize,
     ) -> Result<Option<(usize, UnifiedTensor)>, Qwen4Error> {
         let groups = (pos + 1) / self.shape.group;
@@ -408,7 +424,7 @@ impl PagedIndexer {
                     q: &q,
                     krows,
                     keys: aux,
-                    pages: Some((pages_dev, pages_host)),
+                    pages: Some(pages),
                     scores: &scores,
                     selected: &selected,
                     pos,
@@ -650,7 +666,7 @@ impl PagedAttn {
         let ix_dim = ix.shape.head_dim;
         let mut row_cursor = 0usize;
         for (s, span) in layer_step.rows.spans().iter().enumerate() {
-            let pages_dev = UnifiedTensor::from_u32(ctx, &span.pages, &[span.pages.len().max(1)]);
+            let page_table = Qwen4PageTable::new(ctx, &span.pages);
             let state_slot = match krows_mode {
                 KrowsMode::State(kctx) => {
                     let (from, to) = kctx.places[s];
@@ -682,15 +698,8 @@ impl PagedAttn {
                 let pos = span.position + r;
                 let qk_row = UnifiedTensor::empty(ctx, &[qk_width]);
                 engine.copy_from_flat(ctx, &qk, row_idx * qk_width, &qk_row);
-                let selected = ix.run_one(
-                    (ctx, engine),
-                    &qk_row,
-                    krows,
-                    aux,
-                    (&pages_dev, &span.pages),
-                    pos,
-                )?;
-                on_row(row_idx, pos, span, &pages_dev, selected)?;
+                let selected = ix.run_one((ctx, engine), &qk_row, krows, aux, &page_table, pos)?;
+                on_row(row_idx, pos, span, page_table.device(), selected)?;
             }
             if let Some((slot, to, ref k)) = state_slot {
                 store_krows(ctx, engine, k, slot, to);
@@ -1254,10 +1263,11 @@ pub struct Qwen4PagedModel {
     krows_offsets: Vec<usize>,
     /// Index in `self.layers` carrying the optional PLE layer.
     ple_layer_index: Option<usize>,
+    positions: usize,
     qsa: bool,
     weight_bytes: u64,
-    verify_scratch: Mutex<HashMap<u64, VerificationScratch>>,
-    nll_tap: Mutex<Option<NllTap>>,
+    verify_scratch: Arc<Mutex<HashMap<u64, VerificationScratch>>>,
+    nll_tap: Mutex<HashMap<u64, NllTap>>,
 }
 
 impl Qwen4PagedModel {
@@ -1434,6 +1444,7 @@ impl Qwen4PagedModel {
             f16,
             mtp.is_some(),
             MAX_FLOAT_GPU_EMBED,
+            binding_limit,
         )?;
         let embed = match target_gpu_embed {
             Some(table) => EmbedStore::Device(table),
@@ -1466,10 +1477,11 @@ impl Qwen4PagedModel {
             attn_layer_indices,
             krows_offsets,
             ple_layer_index,
+            positions: options.positions,
             qsa,
             weight_bytes,
-            verify_scratch: Mutex::new(HashMap::new()),
-            nll_tap: Mutex::new(None),
+            verify_scratch: Arc::new(Mutex::new(HashMap::new())),
+            nll_tap: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1489,13 +1501,20 @@ impl Qwen4PagedModel {
             return Ok(Vec::new());
         }
         let step = chunk.max(1);
+        let cache_id = cache.id();
         {
             let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some(NllTap {
-                tokens: tokens.to_vec(),
-                pos: 0,
-                out: Vec::with_capacity(tokens.len() - 1),
-            });
+            if guard.contains_key(&cache_id) {
+                return Err(format!("prefill_nll is already active on cache {cache_id}"));
+            }
+            guard.insert(
+                cache_id,
+                NllTap {
+                    tokens: tokens.to_vec(),
+                    pos: 0,
+                    out: Vec::with_capacity(tokens.len() - 1),
+                },
+            );
         }
         let run_res = (|| -> Result<(), String> {
             let begin = cache
@@ -1536,7 +1555,7 @@ impl Qwen4PagedModel {
             .nll_tap
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .remove(&cache_id);
         run_res?;
         Ok(tap.map_or_else(Vec::new, |t| t.out))
     }
@@ -1594,10 +1613,61 @@ impl Qwen4PagedModel {
         Ok(values)
     }
 
+    /// Maximum logical positions configured for this executor.
+    #[must_use]
+    pub fn positions(&self) -> usize {
+        self.positions
+    }
+
+    /// Number of caches currently holding verification scratch tensors on this model.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn verification_scratch_count(&self) -> usize {
+        let guard = self
+            .verify_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.len()
+    }
+
     /// Total resident GPU weight bytes held by this model on the device.
     #[must_use]
     pub fn weight_bytes(&self) -> u64 {
         self.weight_bytes
+    }
+
+    fn embed_host_rows(&self, ids: &[u32]) -> Result<UnifiedTensor, Qwen4Error> {
+        let hidden = self.config.hidden;
+        let rows = ids.len();
+        let mut data = Vec::with_capacity(rows * hidden);
+        let EmbedStore::Host(cache) = &self.embed else {
+            return Err(Qwen4Error(
+                "embed_host_rows called while target embeddings reside on the device".to_string(),
+            ));
+        };
+        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        for &tok in ids {
+            let row = cache.row(self.source.as_ref(), tok)?;
+            data.extend_from_slice(row);
+        }
+        Ok(UnifiedTensor::new(&self.ctx, &data, &[rows, hidden]))
+    }
+
+    fn embed_mtp_rows(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+    ) -> Result<UnifiedTensor, Qwen4Error> {
+        if let Some(table) = &self.gpu_embed {
+            let rows = ids.len();
+            let ids_dev = UnifiedTensor::from_u32(&self.ctx, ids, &[rows]);
+            let emb = UnifiedTensor::empty(&self.ctx, &[rows, self.config.hidden]);
+            engine
+                .embedding_gather_table(&self.ctx, table, &ids_dev, &emb)
+                .map_err(Qwen4Error)?;
+            return Ok(emb);
+        }
+        self.embed_host_rows(ids)
     }
 
     fn embed_streams(
@@ -1760,14 +1830,7 @@ impl Qwen4PagedModel {
             }
             dst_row += count;
         }
-        let table = self.gpu_embed.as_ref().ok_or_else(|| {
-            Qwen4Error("MTP requires a device-resident embedding table".to_string())
-        })?;
-        let ids_dev = UnifiedTensor::from_u32(&self.ctx, &mtp_tokens, &[mtp_rows]);
-        let emb = UnifiedTensor::empty(&self.ctx, &[mtp_rows, mtp.hidden]);
-        engine
-            .embedding_gather_table(&self.ctx, table, &ids_dev, &emb)
-            .map_err(Qwen4Error)?;
+        let emb = self.embed_mtp_rows(engine, &mtp_tokens)?;
         let x0 = mtp.base.fuse_inputs(
             &self.ctx,
             engine,
@@ -1873,9 +1936,14 @@ fn head_chunk_rows(
     Ok(rows)
 }
 
-/// Loads target and draft embedding stores. Target uses a device table only when raw `q4`
-/// embeddings are already stored in the source, so enabling MTP never silently quantizes
-/// the target model's embeddings.
+/// Loads target and draft embedding stores while respecting `binding_limit`. Target uses
+/// a device table only when raw `q4` embeddings are already stored in the source and fit
+/// within `binding_limit`, so enabling MTP never silently quantizes target embeddings and
+/// large tables fall back to host rows instead of exceeding adapter binding limits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "device context, config, source, precision, MTP need, float cap, and binding cap"
+)]
 fn load_embed_stores(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
@@ -1884,12 +1952,18 @@ fn load_embed_stores(
     f16: bool,
     need_for_mtp: bool,
     max_float_elems: usize,
+    binding_limit: u64,
 ) -> Result<(Option<UnifiedTensor>, Option<UnifiedTensor>), Qwen4Error> {
     let (vocab, hidden) = (config.vocab, config.hidden);
     let q4_ready = engine.embedding_gather_ready(ctx, DType::Q4);
     let fp16_ready = engine.embedding_gather_ready(ctx, DType::FP16);
     if let Some(q) = source.q4_rows("model.embed_tokens.weight", 0, vocab)? {
-        if q.rows == vocab && q.cols == hidden && q4_ready {
+        let q4_bytes = (q.words.len() as u64).checked_mul(4);
+        if q.rows == vocab
+            && q.cols == hidden
+            && q4_ready
+            && q4_bytes.is_some_and(|b| b <= binding_limit)
+        {
             let group = Q4Group::new(q.group).map_err(|e| Qwen4Error(e.to_string()))?;
             let table = UnifiedTensor::from_q4_words(ctx, &q.words, [hidden, vocab], group)
                 .map_err(|e| Qwen4Error(e.to_string()))?;
@@ -1899,24 +1973,47 @@ fn load_embed_stores(
     if !need_for_mtp {
         return Ok((None, None));
     }
+    let elems = vocab.checked_mul(hidden);
+    let fp16_bytes = elems.and_then(|n| (n as u64).checked_mul(2));
+    let fp32_bytes = elems.and_then(|n| (n as u64).checked_mul(4));
+    let fits_float = elems.is_some_and(|n| n <= max_float_elems);
+    let q4_group = q4_ready
+        .then(|| {
+            [64usize, 32, 16].into_iter().find(|&g| {
+                hidden.is_multiple_of(g)
+                    && Q4Group::new(g).ok().is_some_and(|group| {
+                        let words = ferrotensor_backend::q4::packed_words(hidden, vocab, group);
+                        (words as u64)
+                            .checked_mul(4)
+                            .is_some_and(|b| b <= binding_limit)
+                    })
+            })
+        })
+        .flatten();
+    let can_fp16 = fp16_ready && fp16_bytes.is_some_and(|b| b <= binding_limit);
+    let can_fp32 = fp32_bytes.is_some_and(|b| b <= binding_limit);
+    if !((fits_float && (can_fp16 || can_fp32)) || q4_group.is_some() || can_fp16 || can_fp32) {
+        return Ok((None, None));
+    }
     let data = source.rows("model.embed_tokens.weight", 0, vocab)?;
-    let fits_float = vocab
-        .checked_mul(hidden)
-        .is_some_and(|n| n <= max_float_elems);
-    let table = if fits_float {
-        if f16 && fp16_ready {
+    let expected = elems.ok_or_else(|| Qwen4Error("embedding table size overflows".to_string()))?;
+    if data.len() != expected {
+        return Err(Qwen4Error(format!(
+            "model.embed_tokens.weight: expected {vocab} x {hidden} ({expected} values), got {}",
+            data.len()
+        )));
+    }
+    let table = if fits_float && ((f16 && can_fp16) || (!f16 && can_fp32)) {
+        if f16 && can_fp16 {
             UnifiedTensor::from_f32_as_f16(ctx, &data, &[vocab, hidden])
         } else {
             UnifiedTensor::new(ctx, &data, &[vocab, hidden])
         }
-    } else if let Some(group) = q4_ready
-        .then(|| [64, 32, 16].into_iter().find(|&g| hidden.is_multiple_of(g)))
-        .flatten()
-    {
-        let group = Q4Group::new(group).map_err(|e| Qwen4Error(e.to_string()))?;
+    } else if let Some(g) = q4_group {
+        let group = Q4Group::new(g).map_err(|e| Qwen4Error(e.to_string()))?;
         UnifiedTensor::from_f32_transposed_as_q4(ctx, &data, vocab, hidden, group)
             .map_err(|e| Qwen4Error(e.to_string()))?
-    } else if fp16_ready {
+    } else if can_fp16 {
         UnifiedTensor::from_f32_as_f16(ctx, &data, &[vocab, hidden])
     } else {
         UnifiedTensor::new(ctx, &data, &[vocab, hidden])
@@ -1993,12 +2090,41 @@ impl PagedModel for Qwen4PagedModel {
         self.mtp.as_ref().map(|_| self as &dyn Drafter)
     }
 
+    fn max_positions(&self) -> Option<usize> {
+        Some(if self.config.max_positions > 0 {
+            self.positions.min(self.config.max_positions)
+        } else {
+            self.positions
+        })
+    }
+
     fn clear_verification_scratch(&self) {
         let mut guard = self
             .verify_scratch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.clear();
+    }
+
+    fn verification_scratch_cleanup(&self, cache_id: u64) -> Option<Box<dyn FnOnce() + Send>> {
+        let scratch = Arc::clone(&self.verify_scratch);
+        Some(Box::new(move || {
+            let mut guard = scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&cache_id);
+        }))
+    }
+
+    fn state_scratch_cleanup(&self, cache_id: u64) -> Option<Box<dyn Fn(u32) + Send>> {
+        let scratch = Arc::clone(&self.verify_scratch);
+        Some(Box::new(move |to_place| {
+            let mut guard = scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&cache_id) {
+                entry.sequences.remove(&to_place);
+                if entry.sequences.is_empty() {
+                    guard.remove(&cache_id);
+                }
+            }
+        }))
     }
 
     fn forward_step(
@@ -2015,6 +2141,16 @@ impl PagedModel for Qwen4PagedModel {
             return Err(format!(
                 "token {bad} is outside vocabulary of {}",
                 self.config.vocab
+            ));
+        }
+        if let Some(&bad_pos) = step
+            .positions
+            .iter()
+            .find(|&&pos| pos as usize >= self.positions)
+        {
+            return Err(format!(
+                "position {bad_pos} reaches the model limit of {} positions; load Qwen4PagedModel with larger options.positions",
+                self.positions
             ));
         }
         let total_rows = ids.len();
@@ -2143,7 +2279,7 @@ impl PagedModel for Qwen4PagedModel {
                         .forward_rows(&self.ctx, engine, &gated, total_rows)
                 }
                 PagedMixer::Attention(attn) => {
-                    let layer_step = step.layer(attn_idx);
+                    let layer_step = step.layer(attn_idx)?;
                     let krows_off = self.krows_offsets.get(attn_idx).copied().unwrap_or(0);
                     attn_idx += 1;
                     let mut saved_keys = (self.qsa && scratch.is_some()).then(Vec::new);
@@ -2239,23 +2375,28 @@ impl PagedModel for Qwen4PagedModel {
             guard.insert(step.cache_id(), sc);
         }
 
+        let step_pos = step.positions.first().copied().unwrap_or(0) as usize;
         let tap_targets = {
-            let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.as_mut().map(|tap| {
-                let avail = tap.tokens.len().saturating_sub(1).saturating_sub(tap.pos);
+            let guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(&step.cache_id()).map(|tap| {
+                let avail = tap.tokens.len().saturating_sub(1).saturating_sub(step_pos);
                 let take = avail.min(total_rows);
-                let targets = tap.tokens[tap.pos + 1..tap.pos + 1 + take].to_vec();
-                tap.pos += total_rows;
-                targets
+                if take > 0 {
+                    tap.tokens[step_pos + 1..step_pos + 1 + take].to_vec()
+                } else {
+                    Vec::new()
+                }
             })
         };
-        if let Some(targets) = tap_targets {
+        if let Some(targets) = tap_targets.filter(|t| !t.is_empty()) {
             let mut scored = Vec::with_capacity(targets.len());
             self.score_nll_streams(engine, &x, &targets, &mut scored)
                 .map_err(|e| e.0)?;
             let mut guard = self.nll_tap.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(tap) = guard.as_mut() {
+            if let Some(tap) = guard.get_mut(&step.cache_id()) {
+                tap.out.truncate(step_pos);
                 tap.out.extend(scored);
+                tap.pos = step_pos.saturating_add(total_rows);
             }
         }
 
@@ -2525,15 +2666,18 @@ impl Drafter for Qwen4PagedModel {
         if batch == 0 || depths == 0 {
             return Ok(Vec::new());
         }
+        if step
+            .positions
+            .iter()
+            .any(|&pos| pos as usize >= self.positions)
+        {
+            return Ok(Vec::new());
+        }
         let aux_step = step.state(self.gdn_count)?;
         let spans = aux_step.rows.spans();
         if spans.len() != batch || spans.iter().any(|s| s.from.is_none()) {
             return Ok(Vec::new());
         }
-        let gpu_embed = self
-            .gpu_embed
-            .as_ref()
-            .ok_or_else(|| "MTP drafter requires a device-resident embedding table".to_string())?;
         let width = mtp.hidden * mtp.streams;
         let aux_tensor = &aux_step.state[1];
         let row_elems = aux_tensor.shape[1];
@@ -2571,7 +2715,11 @@ impl Drafter for Qwen4PagedModel {
             None => Vec::new(),
         };
 
-        let mut ids_dev = UnifiedTensor::from_u32(&self.ctx, last, &[batch]);
+        let mut ids_dev = self
+            .gpu_embed
+            .is_some()
+            .then(|| UnifiedTensor::from_u32(&self.ctx, last, &[batch]));
+        let mut host_ids = self.gpu_embed.is_none().then(|| last.to_vec());
         let mut tops = Vec::with_capacity(depths);
         let asks = vec![
             TopAsk {
@@ -2582,8 +2730,16 @@ impl Drafter for Qwen4PagedModel {
         ];
         for d in 0..depths {
             let layer_step = step.draft_layer(mtp_layer_idx, d)?;
-            let emb = UnifiedTensor::empty(&self.ctx, &[batch, mtp.hidden]);
-            engine.embedding_gather_table(&self.ctx, gpu_embed, &ids_dev, &emb)?;
+            let emb = if let (Some(gpu_embed), Some(dev_ids)) = (&self.gpu_embed, &ids_dev) {
+                let emb = UnifiedTensor::empty(&self.ctx, &[batch, mtp.hidden]);
+                engine.embedding_gather_table(&self.ctx, gpu_embed, dev_ids, &emb)?;
+                emb
+            } else {
+                let cur = host_ids
+                    .as_deref()
+                    .ok_or_else(|| "missing host draft ids".to_string())?;
+                self.embed_host_rows(cur).map_err(|e| e.0)?
+            };
             let x0 = mtp
                 .base
                 .fuse_inputs(
@@ -2639,7 +2795,13 @@ impl Drafter for Qwen4PagedModel {
             if d + 1 < depths {
                 let next_ids = UnifiedTensor::empty(&self.ctx, &[batch]);
                 engine.argmax_rows(&self.ctx, &logits, &next_ids);
-                ids_dev = next_ids;
+                if self.gpu_embed.is_some() {
+                    ids_dev = Some(next_ids);
+                } else {
+                    let words = pollster::block_on(next_ids.to_vec(&self.ctx))
+                        .map_err(|e| e.to_string())?;
+                    host_ids = Some(words.into_iter().map(f32::to_bits).collect());
+                }
                 cur_streams = next_streams;
             }
             tops.push(top);
@@ -2796,5 +2958,555 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "needs GPU"]
+    fn load_permuted_proj_rejects_mismatched_float_column_shapes() {
+        use super::{load_permuted_proj, Qwen4Error, Qwen4Source};
+        use ferrotensor_backend::WgpuContext;
+
+        struct BadFloatSource {
+            shape: Option<Vec<usize>>,
+            data: Vec<f32>,
+        }
+        impl Qwen4Source for BadFloatSource {
+            fn shape(&self, _: &str) -> Option<Vec<usize>> {
+                self.shape.clone()
+            }
+            fn tensor(&self, _: &str) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data.clone())
+            }
+            fn rows(&self, _: &str, _: usize, _: usize) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data.clone())
+            }
+            fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+                Err(Qwen4Error("unused".into()))
+            }
+        }
+
+        let ctx = pollster::block_on(WgpuContext::try_new()).expect("gpu");
+        // Fewer columns than configured (would panic on slice indexing without check).
+        let short = BadFloatSource {
+            shape: None,
+            data: vec![1.0; 4 * 6],
+        };
+        assert!(load_permuted_proj(&ctx, &short, "q", (4, 8), &[0, 1, 2, 3], false).is_err());
+        // More columns than configured (would silently read wrong strides without check).
+        let wide = BadFloatSource {
+            shape: None,
+            data: vec![1.0; 4 * 12],
+        };
+        assert!(load_permuted_proj(&ctx, &wide, "q", (4, 8), &[0, 1, 2, 3], false).is_err());
+        // Explicit shape header mismatch is rejected too.
+        let wrong_shape = BadFloatSource {
+            shape: Some(vec![4, 12]),
+            data: vec![1.0; 4 * 8],
+        };
+        assert!(load_permuted_proj(&ctx, &wrong_shape, "q", (4, 8), &[0, 1, 2, 3], false).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs GPU"]
+    fn load_embed_stores_falls_back_to_host_when_table_exceeds_binding_limit() {
+        use super::{load_embed_stores, Qwen4Error, Qwen4Source};
+        use ferrotensor_backend::{q4::Q4Group, ComputeEngine, WgpuContext};
+        use ferrotensor_loader::q4pack::Q4Rows;
+        use ferrotensor_loader::qwen4_config::Qwen4Config;
+
+        let cfg = Qwen4Config::from_json(
+            r#"{
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "tie_word_embeddings": false,
+                "text_config": {
+                    "bos_token_id": 1, "eos_token_id": 1, "full_attention_interval": 2,
+                    "hc_count": 2, "hc_lowrank": 16, "head_dim": 64, "heads_per_ngram": 8,
+                    "hidden_size": 128, "indexer_budget": 8, "indexer_compress_ratio": 4,
+                    "indexer_head_dim": 64, "indexer_kv_heads": 1, "indexer_n_heads": 1,
+                    "layer_types": ["linear_attention", "indexed_attention"],
+                    "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16,
+                    "linear_num_key_heads": 2, "linear_num_value_heads": 2,
+                    "linear_value_head_dim": 16, "make_ngram_vocab_size_divisible_by": 512,
+                    "max_position_embeddings": 256, "moe_intermediate_size": 16,
+                    "mtp_num_hidden_layers": 1, "ngram_size": 3, "ngram_vocab_size_base": 64,
+                    "norm_topk_prob": true, "num_attention_heads": 1, "num_experts": 8,
+                    "num_experts_per_tok": 2, "num_hidden_layers": 2, "num_key_value_heads": 1,
+                    "partial_rotary_factor": 0.5, "ple_conv_kernel_size": 4, "ple_embed_dim": 32,
+                    "ple_layer_ids": [1], "rms_norm_eps": 1e-5,
+                    "rope_parameters": { "partial_rotary_factor": 0.5, "rope_theta": 10000.0 },
+                    "shared_expert_intermediate_size": 16, "split_ngram_parts": 1,
+                    "tie_word_embeddings": false, "vocab_size": 256
+                }
+            }"#,
+        )
+        .unwrap();
+
+        struct Q4EmbedSource {
+            vocab: usize,
+            hidden: usize,
+            data: Vec<f32>,
+            q4_words: Vec<u32>,
+        }
+        impl Qwen4Source for Q4EmbedSource {
+            fn shape(&self, _: &str) -> Option<Vec<usize>> {
+                Some(vec![self.vocab, self.hidden])
+            }
+            fn tensor(&self, _: &str) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data.clone())
+            }
+            fn rows(&self, _: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+                Ok(self.data[first * self.hidden..(first + count) * self.hidden].to_vec())
+            }
+            fn q4_rows(
+                &self,
+                _: &str,
+                first: usize,
+                count: usize,
+            ) -> Result<Option<Q4Rows>, Qwen4Error> {
+                assert_eq!((first, count), (0, self.vocab));
+                Ok(Some(Q4Rows {
+                    words: self.q4_words.clone(),
+                    rows: self.vocab,
+                    cols: self.hidden,
+                    group: 64,
+                }))
+            }
+            fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+                Err(Qwen4Error("unused".into()))
+            }
+        }
+
+        let ctx = pollster::block_on(WgpuContext::try_new()).expect("gpu");
+        let engine = ComputeEngine::new(&ctx);
+        let data = vec![0.1f32; cfg.vocab * cfg.hidden];
+        let group = Q4Group::new(64).unwrap();
+        let q4_words =
+            vec![0u32; ferrotensor_backend::q4::packed_words(cfg.hidden, cfg.vocab, group)];
+        let q4_bytes = (q4_words.len() as u64) * 4;
+        let src = Q4EmbedSource {
+            vocab: cfg.vocab,
+            hidden: cfg.hidden,
+            data,
+            q4_words,
+        };
+
+        // Binding cap strictly smaller than Q4 table forces host fallback without error.
+        let (target, mtp) = load_embed_stores(
+            &ctx,
+            &engine,
+            &cfg,
+            &src,
+            true,
+            true,
+            super::MAX_FLOAT_GPU_EMBED,
+            q4_bytes - 4,
+        )
+        .unwrap();
+        assert!(target.is_none());
+        assert!(mtp.is_none());
+
+        // Binding cap matching Q4 table uploads Q4 device table when Q4 gather is supported.
+        let (target_ok, mtp_ok) = load_embed_stores(
+            &ctx,
+            &engine,
+            &cfg,
+            &src,
+            true,
+            true,
+            super::MAX_FLOAT_GPU_EMBED,
+            q4_bytes,
+        )
+        .unwrap();
+        if engine.embedding_gather_ready(&ctx, ferrotensor_backend::DType::Q4) {
+            assert!(target_ok.is_some());
+            assert!(mtp_ok.is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs GPU"]
+    fn draft_from_host_rows_matches_device_embed_table() {
+        use super::{
+            ComputeEngine, Conversations, DType, Part, Qwen4Config, Qwen4Error, Qwen4PagedModel,
+            Qwen4PagedOptions, Qwen4Source, UnifiedTensor, Wanted, WgpuContext,
+        };
+        use crate::paged::CacheLimits;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const V: usize = 64;
+        const H: usize = 32;
+        const S: usize = 4;
+        const T: usize = S * H;
+        const LR: usize = 16;
+        const HD: usize = 64;
+        const MI: usize = 16;
+        const E: usize = 4;
+
+        fn det(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+
+        struct MiniMtpSource {
+            tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
+            experts: HashMap<(usize, usize), (Vec<f32>, Vec<f32>)>,
+        }
+        impl Qwen4Source for MiniMtpSource {
+            fn shape(&self, name: &str) -> Option<Vec<usize>> {
+                self.tensors.get(name).map(|(s, _)| s.clone())
+            }
+            fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+                self.tensors
+                    .get(name)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| Qwen4Error(format!("missing {name}")))
+            }
+            fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+                let (shape, data) = self
+                    .tensors
+                    .get(name)
+                    .ok_or_else(|| Qwen4Error(format!("missing {name}")))?;
+                let cols = shape[1];
+                Ok(data[first * cols..(first + count) * cols].to_vec())
+            }
+            fn expert(&self, l: usize, e: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+                self.experts
+                    .get(&(l, e))
+                    .cloned()
+                    .ok_or_else(|| Qwen4Error(format!("missing expert ({l},{e})")))
+            }
+        }
+
+        let cfg = Qwen4Config::from_json(&format!(
+            r#"{{
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "tie_word_embeddings": false,
+                "text_config": {{
+                    "bos_token_id": 1, "eos_token_id": 1, "full_attention_interval": 2,
+                    "hc_count": {S}, "hc_lowrank": {LR}, "head_dim": {HD}, "heads_per_ngram": 8,
+                    "hidden_size": {H}, "indexer_budget": 8, "indexer_compress_ratio": 4,
+                    "indexer_head_dim": 64, "indexer_kv_heads": 1, "indexer_n_heads": 1,
+                    "layer_types": ["linear_attention", "indexed_attention"],
+                    "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16,
+                    "linear_num_key_heads": 2, "linear_num_value_heads": 2,
+                    "linear_value_head_dim": 16, "make_ngram_vocab_size_divisible_by": 512,
+                    "max_position_embeddings": 128, "moe_intermediate_size": {MI},
+                    "mtp_num_hidden_layers": 1, "ngram_size": 3, "ngram_vocab_size_base": 64,
+                    "norm_topk_prob": true, "num_attention_heads": 1, "num_experts": {E},
+                    "num_experts_per_tok": 2, "num_hidden_layers": 2, "num_key_value_heads": 1,
+                    "partial_rotary_factor": 0.5, "ple_conv_kernel_size": 4, "ple_embed_dim": 32,
+                    "ple_layer_ids": [], "rms_norm_eps": 1e-5,
+                    "rope_parameters": {{ "partial_rotary_factor": 0.5, "rope_theta": 10000.0 }},
+                    "shared_expert_intermediate_size": {MI}, "split_ngram_parts": 1,
+                    "tie_word_embeddings": false, "vocab_size": {V}
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        struct MiniBuilder {
+            tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
+            seed: u64,
+        }
+        impl MiniBuilder {
+            fn add(&mut self, name: String, shape: Vec<usize>, scale: f32) {
+                let n: usize = shape.iter().product();
+                self.seed += 1;
+                self.tensors.insert(name, (shape, det(n, self.seed, scale)));
+            }
+            fn add_c(&mut self, name: String, shape: Vec<usize>, val: f32) {
+                let n: usize = shape.iter().product();
+                self.tensors.insert(name, (shape, vec![val; n]));
+            }
+        }
+        let mut b = MiniBuilder {
+            tensors: HashMap::new(),
+            seed: 300,
+        };
+        let mut experts: HashMap<(usize, usize), (Vec<f32>, Vec<f32>)> = HashMap::new();
+        b.add("model.embed_tokens.weight".into(), vec![V, H], 0.2);
+        b.add("lm_head.weight".into(), vec![V, H], 0.05);
+        for l in 0..2 {
+            let p = format!("model.layers.{l}");
+            for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                b.add_c(format!("{p}.{hc}.hc_norm.weight"), vec![T], 0.5);
+                b.add(
+                    format!("{p}.{hc}.input_mix_weight_down.weight"),
+                    vec![LR, T],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.{hc}.input_mix_weight_up.weight"),
+                    vec![T, LR],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.{hc}.block_inject_weight.weight"),
+                    vec![S, T],
+                    0.05,
+                );
+            }
+            if l == 0 {
+                let conv_ch = 2 * 32 + 32;
+                b.add(
+                    format!("{p}.linear_attn.in_proj_qkv.weight"),
+                    vec![conv_ch, H],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.linear_attn.in_proj_z.weight"),
+                    vec![32, H],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.linear_attn.in_proj_b.weight"),
+                    vec![2, H],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.linear_attn.in_proj_a.weight"),
+                    vec![2, H],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.linear_attn.out_proj.weight"),
+                    vec![H, 32],
+                    0.05,
+                );
+                b.add(
+                    format!("{p}.linear_attn.conv1d.weight"),
+                    vec![conv_ch, 1, 4],
+                    0.05,
+                );
+                b.add_c(format!("{p}.linear_attn.A_log"), vec![2], -1.0);
+                b.add_c(format!("{p}.linear_attn.dt_bias"), vec![2], 0.1);
+                b.add_c(format!("{p}.linear_attn.norm.weight"), vec![16], 1.0);
+            } else {
+                b.add(
+                    format!("{p}.self_attn.q_proj.weight"),
+                    vec![2 * HD, H],
+                    0.05,
+                );
+                b.add(format!("{p}.self_attn.k_proj.weight"), vec![HD, H], 0.05);
+                b.add(format!("{p}.self_attn.v_proj.weight"), vec![HD, H], 0.05);
+                b.add(format!("{p}.self_attn.o_proj.weight"), vec![H, HD], 0.05);
+                b.add_c(format!("{p}.self_attn.q_norm.weight"), vec![HD], 0.5);
+                b.add_c(format!("{p}.self_attn.k_norm.weight"), vec![HD], 0.5);
+            }
+            b.add(format!("{p}.mlp.gate.weight"), vec![E, H], 0.05);
+            b.add(
+                format!("{p}.mlp.shared_expert_gate.weight"),
+                vec![1, H],
+                0.05,
+            );
+            b.add(
+                format!("{p}.mlp.shared_expert.gate_proj.weight"),
+                vec![MI, H],
+                0.05,
+            );
+            b.add(
+                format!("{p}.mlp.shared_expert.up_proj.weight"),
+                vec![MI, H],
+                0.05,
+            );
+            b.add(
+                format!("{p}.mlp.shared_expert.down_proj.weight"),
+                vec![H, MI],
+                0.05,
+            );
+            for e in 0..E {
+                b.seed += 3;
+                experts.insert(
+                    (l, e),
+                    (det(2 * MI * H, b.seed, 0.05), det(H * MI, b.seed + 1, 0.05)),
+                );
+            }
+        }
+        b.add_c(
+            "model.hyper_connection_mixer.hc_norm.weight".into(),
+            vec![T],
+            0.5,
+        );
+        b.add(
+            "model.hyper_connection_mixer.input_mix_weight_down.weight".into(),
+            vec![LR, T],
+            0.05,
+        );
+        b.add(
+            "model.hyper_connection_mixer.input_mix_weight_up.weight".into(),
+            vec![T, LR],
+            0.05,
+        );
+        // MTP draft layer weights.
+        b.add_c("mtp.pre_fc_norm_embedding.weight".into(), vec![H], 0.5);
+        b.add_c("mtp.pre_fc_norm_hidden.weight".into(), vec![T], 0.5);
+        b.add("mtp.fc_embedding.weight".into(), vec![H, H], 0.05);
+        b.add("mtp.fc_hidden.weight".into(), vec![H, H], 0.05);
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            b.add_c(format!("mtp.layers.0.{hc}.hc_norm.weight"), vec![T], 0.5);
+            b.add(
+                format!("mtp.layers.0.{hc}.input_mix_weight_down.weight"),
+                vec![LR, T],
+                0.05,
+            );
+            b.add(
+                format!("mtp.layers.0.{hc}.input_mix_weight_up.weight"),
+                vec![T, LR],
+                0.05,
+            );
+            b.add(
+                format!("mtp.layers.0.{hc}.block_inject_weight.weight"),
+                vec![S, T],
+                0.05,
+            );
+        }
+        b.add_c(
+            "mtp.hyper_connection_mixer.hc_norm.weight".into(),
+            vec![T],
+            0.5,
+        );
+        b.add(
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight".into(),
+            vec![LR, T],
+            0.05,
+        );
+        b.add(
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight".into(),
+            vec![T, LR],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.self_attn.q_proj.weight".into(),
+            vec![2 * HD, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.self_attn.k_proj.weight".into(),
+            vec![HD, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.self_attn.v_proj.weight".into(),
+            vec![HD, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.self_attn.o_proj.weight".into(),
+            vec![H, HD],
+            0.05,
+        );
+        b.add_c("mtp.layers.0.self_attn.q_norm.weight".into(), vec![HD], 0.5);
+        b.add_c("mtp.layers.0.self_attn.k_norm.weight".into(), vec![HD], 0.5);
+        b.add("mtp.layers.0.mlp.gate.weight".into(), vec![E, H], 0.05);
+        b.add(
+            "mtp.layers.0.mlp.shared_expert_gate.weight".into(),
+            vec![1, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.mlp.shared_expert.gate_proj.weight".into(),
+            vec![MI, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.mlp.shared_expert.up_proj.weight".into(),
+            vec![MI, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.mlp.shared_expert.down_proj.weight".into(),
+            vec![H, MI],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.mlp.experts.gate_up_proj".into(),
+            vec![E, 2 * MI, H],
+            0.05,
+        );
+        b.add(
+            "mtp.layers.0.mlp.experts.down_proj".into(),
+            vec![E, H, MI],
+            0.05,
+        );
+
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let src: Arc<dyn Qwen4Source> = Arc::new(MiniMtpSource {
+            tensors: b.tensors,
+            experts,
+        });
+        let opts = Qwen4PagedOptions {
+            f16_weights: false,
+            positions: 11,
+            draft: true,
+            draft_depth: 3,
+            ..Qwen4PagedOptions::default()
+        };
+        let dev_model =
+            Qwen4PagedModel::load(ctx.clone(), &engine, cfg.clone(), src.clone(), opts).unwrap();
+        assert!(dev_model.gpu_embed.is_some());
+        let mut host_model = Qwen4PagedModel::load(ctx.clone(), &engine, cfg, src, opts).unwrap();
+        host_model.embed =
+            super::EmbedStore::Host(std::sync::Mutex::new(super::EmbeddingRows::default()));
+        host_model.gpu_embed = None;
+
+        let limits = CacheLimits {
+            bytes: 32 << 20,
+            context: 11,
+            chunk: 11,
+            dtype: DType::FP32,
+            max_states: Some(8),
+        };
+        let draft_for = |model: &Qwen4PagedModel| {
+            let mut cache = Conversations::new(model, &engine, limits).unwrap();
+            let mut sa = cache.begin(&engine, &[2, 4, 6], 11).unwrap().sequence;
+            let mut sb = cache.begin(&engine, &[3, 5, 7], 11).unwrap().sequence;
+            let mut parts = [
+                Part {
+                    sequence: &mut sa,
+                    ids: &[2, 4, 6],
+                    logits: Wanted::Last,
+                },
+                Part {
+                    sequence: &mut sb,
+                    ids: &[3, 5, 7],
+                    logits: Wanted::Last,
+                },
+            ];
+            let _ = cache.run(model, &engine, &mut parts).unwrap();
+            cache.advance(&mut sa, &[2, 4, 6]);
+            cache.advance(&mut sb, &[3, 5, 7]);
+            let pass = cache
+                .draft(model, &engine, &mut [(&mut sa, 8), (&mut sb, 9)])
+                .unwrap();
+            assert_eq!(pass.included, vec![0, 1]);
+            assert_eq!(pass.tensors.len(), 3);
+            let refs: Vec<&UnifiedTensor> = pass.tensors.iter().collect();
+            let read = pollster::block_on(UnifiedTensor::read_many(&ctx, &refs)).unwrap();
+            let props = pass.choose(model, &[8, 9], &read);
+            cache.finish(sa);
+            cache.finish(sb);
+            props
+        };
+        let want = draft_for(&dev_model);
+        let got = draft_for(&host_model);
+        assert_eq!(want.len(), 2);
+        assert_eq!(want[0].len(), 3);
+        assert_eq!(want[1].len(), 3);
+        assert_eq!(
+            got, want,
+            "host-row MTP drafting must match GPU embed table"
+        );
     }
 }

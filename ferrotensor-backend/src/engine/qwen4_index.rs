@@ -94,6 +94,54 @@ impl Qwen4IndexShape {
     }
 }
 
+/// Host and device page table for a single sequence span, uploaded once so both
+/// [`ComputeEngine::qwen4_index`] and [`ComputeEngine::paged_attention_selected`]
+/// read the exact same GPU buffer without per-row re-uploads or host/device drift.
+pub struct Qwen4PageTable {
+    host: Vec<u32>,
+    device: UnifiedTensor,
+}
+
+impl Qwen4PageTable {
+    /// Uploads `pages` once to `ctx` and keeps a matching host copy for bounds validation.
+    #[must_use]
+    pub fn new(ctx: &WgpuContext, pages: &[u32]) -> Self {
+        let device = if pages.is_empty() {
+            UnifiedTensor::from_u32(ctx, &[0u32], &[1])
+        } else {
+            UnifiedTensor::from_u32(ctx, pages, &[pages.len()])
+        };
+        Self {
+            host: pages.to_vec(),
+            device,
+        }
+    }
+
+    /// Physical page IDs on the host.
+    #[must_use]
+    pub fn host(&self) -> &[u32] {
+        &self.host
+    }
+
+    /// Matching `u32` page table buffer on the device.
+    #[must_use]
+    pub fn device(&self) -> &UnifiedTensor {
+        &self.device
+    }
+
+    /// Number of physical pages in this table.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.host.len()
+    }
+
+    /// Whether the page table is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.host.is_empty()
+    }
+}
+
 /// The tensors of one [`ComputeEngine::qwen4_index`] call for the token at
 /// position `pos`.
 #[derive(Clone, Copy)]
@@ -120,9 +168,9 @@ pub struct Qwen4IndexArgs<'a> {
     /// `pages` is `None`, or page-indexed `[pool_pages, PAGE / group, head_dim]`
     /// when `pages` is `Some`.
     pub keys: &'a UnifiedTensor,
-    /// Physical page IDs `(device, host)` of this sequence when `keys` is
+    /// Validated host + device physical page table of this sequence when `keys` is
     /// page-indexed, or `None` for contiguous `keys`.
-    pub pages: Option<(&'a UnifiedTensor, &'a [u32])>,
+    pub pages: Option<&'a Qwen4PageTable>,
     /// The score of every group, f32 `[capacity_groups]`; written only when
     /// the call selects.
     pub scores: &'a UnifiedTensor,
@@ -201,18 +249,21 @@ impl ComputeEngine {
             .qwen4_index_kernels(ctx)
             .ok_or_else(|| "this device cannot build the Qwen4 indexer kernels".to_string())?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
-        let seen = args.pos + 1;
+        let seen = args
+            .pos
+            .checked_add(1)
+            .ok_or_else(|| "token position overflows".to_string())?;
         let groups = seen / shape.group;
         let tail = seen % shape.group;
         let selects = groups > shape.budget_groups;
         let scale = (shape.head_dim as f32).sqrt().recip();
         let group_idx = args.pos / shape.group;
         let (group_at, pages_buf) = match args.pages {
-            Some((pages_device, pages_host)) => {
-                let page_id = pages_host[group_idx / page_groups] as usize;
+            Some(table) => {
+                let page_id = table.host()[group_idx / page_groups] as usize;
                 (
                     page_id * page_groups + (group_idx % page_groups),
-                    pages_device.buffer(),
+                    table.device().buffer(),
                 )
             }
             None => (group_idx, self.stub_read(ctx)),
@@ -340,7 +391,11 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
             a.selected.shape
         ));
     }
-    let Some((pages_device, pages_host)) = a.pages else {
+    let seen = a
+        .pos
+        .checked_add(1)
+        .ok_or_else(|| "token position overflows".to_string())?;
+    let Some(table) = a.pages else {
         let capacity_groups = len(a.keys) / d;
         for (name, tensor, count) in [
             ("keys", a.keys, capacity_groups * d),
@@ -364,6 +419,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
         }
         return Ok(0);
     };
+    let pages_host = table.host();
     if !PAGE.is_multiple_of(group) {
         return Err(format!("group size {group} must divide page size {PAGE}"));
     }
@@ -378,12 +434,11 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
     }
     let pool_pages = aux_elems / per_page;
     let need_pages = a.pos / PAGE + 1;
-    if pages_host.len() < need_pages || len(pages_device) < need_pages {
+    if pages_host.len() < need_pages {
         return Err(format!(
-            "token {} needs {need_pages} sequence pages, got {} host and {} device",
+            "token {} needs {need_pages} sequence pages, got {}",
             a.pos,
-            pages_host.len(),
-            len(pages_device)
+            pages_host.len()
         ));
     }
     if let Some(&bad) = pages_host[..need_pages]
@@ -394,7 +449,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
             "page id {bad} lies outside keys of {pool_pages} pages"
         ));
     }
-    let need_groups = (a.pos + 1) / group;
+    let need_groups = seen / group;
     if a.scores.dtype != DType::FP32 || len(a.scores) < need_groups {
         return Err(format!(
             "scores must hold at least {need_groups} f32 values, got {:?} {:?}",

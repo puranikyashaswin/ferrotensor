@@ -14,8 +14,20 @@ mod gpu_lock;
 
 use ferrotensor_backend::{
     qwen4_index_rope, qwen4_rope_table, ComputeEngine, Qwen4AttnArgs, Qwen4AttnShape,
-    Qwen4IndexArgs, Qwen4IndexShape, UnifiedTensor, WgpuContext,
+    Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable, UnifiedTensor, WgpuContext,
 };
+
+fn max_abs_diff_f64(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let mut worst = 0.0f64;
+    for (&a, &b) in got.iter().zip(want) {
+        if !a.is_finite() || !b.is_finite() {
+            return f64::NAN;
+        }
+        worst = worst.max((f64::from(a) - b).abs());
+    }
+    worst
+}
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
@@ -385,16 +397,12 @@ fn check_selection(shape: Qwen4IndexShape, n: usize, seed: u64) {
         }
     }
     let device = ix.read(g, &ix.scores);
-    let worst = scores
-        .iter()
-        .zip(&device)
-        .map(|(a, &b)| (a - f64::from(b)).abs())
-        .fold(0.0, f64::max);
+    let worst = max_abs_diff_f64(&device[..scores.len()], &scores);
     eprintln!(
         "indexer {}x{}, {n} tokens, {groups} groups: largest score error {worst:.3e}, threshold {threshold:.4}",
         shape.heads, shape.head_dim
     );
-    assert!(worst < 1e-3, "score error {worst}");
+    assert!(worst.is_finite() && worst < 1e-3, "score error {worst}");
 }
 
 #[test]
@@ -595,16 +603,12 @@ fn attention_over_a_list_matches_the_f64_reference_on_those_keys() {
     kept.push(pos as u32);
     let got = run_attention(g, &seq, pos, Some(&kept));
     let want = reference_attention(&seq, pos, &kept);
-    let err = got
-        .iter()
-        .zip(&want)
-        .map(|(&a, b)| (f64::from(a) - b).abs())
-        .fold(0.0, f64::max);
+    let err = max_abs_diff_f64(&got, &want);
     eprintln!(
         "selected attention over {} keys: max error {err:.3e}",
         kept.len()
     );
-    assert!(err < 2e-4, "max error {err}");
+    assert!(err.is_finite() && err < 2e-4, "max error {err}");
 }
 
 #[test]
@@ -673,7 +677,7 @@ fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
         .collect();
     let contig = Indexer::new(g, shape, n, &q_w, &k_w);
     let pages_host: [u32; 3] = [3, 0, 2];
-    let pages_dev = UnifiedTensor::from_u32(ctx, &pages_host, &[pages_host.len()]);
+    let page_table = Qwen4PageTable::new(ctx, &pages_host);
     let page_groups = PAGE / shape.group;
     let aux = UnifiedTensor::zeros(ctx, &[5, page_groups, shape.head_dim]);
     let krows = UnifiedTensor::zeros(ctx, &[shape.group, shape.head_dim]);
@@ -698,7 +702,7 @@ fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
                     q: &q_buf,
                     krows: &krows,
                     keys: &aux,
-                    pages: Some((&pages_dev, &pages_host)),
+                    pages: Some(&page_table),
                     scores: &scores_buf,
                     selected: &selected_buf,
                     pos,
@@ -715,4 +719,53 @@ fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
             assert_eq!(contig.kept(g, count), p_kept, "pos {pos}");
         }
     }
+
+    // Reject out-of-range page IDs and undersized page lists cleanly.
+    let qk_t = UnifiedTensor::new(ctx, &tokens[0], &[tokens[0].len()]);
+    let rope_vals = qwen4_index_rope(1.0e7, shape.rot_dim, 0, shape.group);
+    let rope_t = UnifiedTensor::new(ctx, &rope_vals, &[2, shape.rot_dim]);
+    let bad_pages = Qwen4PageTable::new(ctx, &[3u32, 99, 2]);
+    let short_pages = Qwen4PageTable::new(ctx, &pages_host[..1]);
+    assert!(g
+        .engine
+        .qwen4_index(
+            ctx,
+            shape,
+            &Qwen4IndexArgs {
+                qk: &qk_t,
+                q_norm: &contig.q_norm,
+                k_norm: &contig.k_norm,
+                rope: &rope_t,
+                q: &q_buf,
+                krows: &krows,
+                keys: &aux,
+                pages: Some(&bad_pages),
+                scores: &scores_buf,
+                selected: &selected_buf,
+                pos: PAGE,
+                eps: 1e-6,
+            },
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .qwen4_index(
+            ctx,
+            shape,
+            &Qwen4IndexArgs {
+                qk: &qk_t,
+                q_norm: &contig.q_norm,
+                k_norm: &contig.k_norm,
+                rope: &rope_t,
+                q: &q_buf,
+                krows: &krows,
+                keys: &aux,
+                pages: Some(&short_pages),
+                scores: &scores_buf,
+                selected: &selected_buf,
+                pos: PAGE,
+                eps: 1e-6,
+            },
+        )
+        .is_err());
 }

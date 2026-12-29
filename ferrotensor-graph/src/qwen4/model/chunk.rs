@@ -24,7 +24,7 @@ enum RecurrentBackup {
     Saved {
         pos: usize,
         layer_tokens: u64,
-        table_stats: Vec<(u64, u64, u64)>,
+        table_stats: Vec<(u64, u64, u64, Vec<u64>)>,
         ple_histories: Vec<Vec<u32>>,
         gdn_waiting: Vec<Option<usize>>,
         tensors: Vec<UnifiedTensor>,
@@ -725,15 +725,12 @@ impl Qwen4Model {
                     if let Some(e) = cb_err {
                         return Err(e);
                     }
-                    rollback_res?;
-                    if stopped_early {
-                        if ran_tokens == 0 {
-                            return Ok(Vec::new());
-                        }
-                        if ran_tokens < active.len() {
-                            active = &active[..ran_tokens];
-                            need_logits = false;
-                        }
+                    if matches!(rollback_res?, ChunkStep::Stop) {
+                        return Ok(Vec::new());
+                    }
+                    if stopped_early && ran_tokens < active.len() {
+                        active = &active[..ran_tokens];
+                        need_logits = false;
                     }
                     retried = true;
                     continue;
@@ -766,6 +763,7 @@ impl Qwen4Model {
                 layer.moe.table.hits,
                 layer.moe.table.misses,
                 layer.moe.table.tick,
+                layer.moe.table.used.clone(),
             ));
             if let Some(ple) = &layer.ple {
                 ple_histories.push(ple.hasher().history().to_vec());
@@ -837,6 +835,7 @@ impl Qwen4Model {
                     layer.moe.table.hits = 0;
                     layer.moe.table.misses = 0;
                     layer.moe.table.tick = 0;
+                    layer.moe.table.used.fill(0);
                 }
                 Ok(())
             }
@@ -852,10 +851,11 @@ impl Qwen4Model {
                 let mut h_idx = 0usize;
                 let mut t_idx = 0usize;
                 let mut g_idx = 0usize;
-                for (layer, &(hits, misses, tick)) in self.layers.iter_mut().zip(table_stats) {
-                    layer.moe.table.hits = hits;
-                    layer.moe.table.misses = misses;
-                    layer.moe.table.tick = tick;
+                for (layer, (hits, misses, tick, used)) in self.layers.iter_mut().zip(table_stats) {
+                    layer.moe.table.hits = *hits;
+                    layer.moe.table.misses = *misses;
+                    layer.moe.table.tick = *tick;
+                    layer.moe.table.used.clone_from(used);
                     if let Some(ple) = &mut layer.ple {
                         ple.hasher_mut().set_history(&ple_histories[h_idx])?;
                         h_idx += 1;

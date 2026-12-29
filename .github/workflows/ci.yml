@@ -227,6 +227,8 @@ jobs:
       FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
+      FERROTENSOR_QWEN4_ASYM_FIXTURE: ${{ github.workspace }}/qwen4-asym
+      FERROTENSOR_QWEN4_ASYM_PACK: ${{ github.workspace }}/qwen4-asym.ft.gguf
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Runner image id
@@ -252,6 +254,9 @@ jobs:
           "$venv/bin/python" -I scripts/gen_qwen4_fixture.py "$FERROTENSOR_QWEN4_TINY_FIXTURE"
           cargo run --release -p ferrotensor-cli -- pack \
             --model "$FERROTENSOR_QWEN4_TINY_FIXTURE" --out "$FERROTENSOR_QWEN4_TINY_PACK"
+          "$venv/bin/python" -I scripts/gen_qwen4_fixture.py "$FERROTENSOR_QWEN4_ASYM_FIXTURE" --asym
+          cargo run --release -p ferrotensor-cli -- pack \
+            --model "$FERROTENSOR_QWEN4_ASYM_FIXTURE" --out "$FERROTENSOR_QWEN4_ASYM_PACK"
       - name: Qwen4 kernels
         run: >
           cargo test --release -p ferrotensor-backend
@@ -264,6 +269,19 @@ jobs:
           -- --ignored --test-threads=1
           --skip chunked_prompts_past_the_dense_limit
           --skip a_saved_state_gives_the_logits_of_the_run_it_came_from
+      - name: Qwen4 paged parity and GPU routing
+        run: |
+          cargo test --release -p ferrotensor-graph --test qwen4_paged \
+            -- --ignored --test-threads=1 \
+            single_sequence_parity_vs_qwen4_model \
+            single_sequence_parity_asym_fixture \
+            default_f16_weights_parity_vs_qwen4_model \
+            zero_host_readbacks_in_moe_and_nan_logit_rejection \
+            paged_model_two_conversation_overflow_retries_cleanly \
+            paged_model_head_only_overflow_retries_cleanly
+          cargo test --release -p ferrotensor-graph --test qwen4_gpu_routing \
+            -- --ignored --test-threads=1 \
+            --skip resident_mtp_head_routes_on_gpu_without_router_readbacks
       - name: Qwen4 generate
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
@@ -325,7 +343,25 @@ jobs:
           cargo test --release -p ferrotensor-graph
           --test qwen4_expert_fetch --test qwen4_decode_counts
           --test qwen4_resident --test qwen4_late --test qwen4_wide
+          --test qwen4_chunk_rollback
           -- --ignored --test-threads=1
+      - name: Qwen4 paged draft, QSA and resident MTP routing
+        run: |
+          cargo test --release -p ferrotensor-graph --test qwen4_paged \
+            -- --ignored --test-threads=1 \
+            concurrent_four_sequences_prefix_cache_and_page_boundary \
+            drafter_partial_acceptance_all_counts_and_empty_guard \
+            qsa_sparse_indexer_and_partial_rollback_match_qwen4_model \
+            paged_verify_embed_and_bounds_regressions \
+            long_prompt_past_dense_limit_refuses_without_indexer_and_selects_with_indexer \
+            concurrent_prefill_nll_isolation_and_verify_scratch_cleanup \
+            draft_near_context_limit_returns_empty_without_failing_siblings \
+            paged_model_draft_overflow_returns_empty_and_recovers
+          cargo test --release -p ferrotensor-graph --lib qwen4::paged::tests \
+            -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-graph --test qwen4_gpu_routing \
+            -- --ignored --test-threads=1 \
+            resident_mtp_head_routes_on_gpu_without_router_readbacks
       - name: Guesses of the next tokens
         run: cargo test --release -p ferrotensor-cli --bin ferrotensor qwen4_drafts -- --ignored --test-threads=1
       - name: generate --fast

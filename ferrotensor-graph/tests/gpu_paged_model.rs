@@ -644,12 +644,28 @@ fn conversations_enforces_limits_ownership_growth_full_cache_and_overflow_isolat
     let pos_table =
         UnifiedTensor::new(&gpu.ctx, &pseudo_random(32 * HIDDEN, 9, 0.5), &[32, HIDDEN]);
     let gpt2 = gpt2.with_learned_positions(Tensor::frozen(gpu.ctx.clone(), pos_table));
+    // Context exceeding GPT-2's 32-entry learned position table must be refused upfront.
+    assert!(
+        Conversations::new(
+            &gpt2,
+            &gpu.engine,
+            CacheLimits {
+                bytes: 64 << 20,
+                context: 100,
+                chunk: 64,
+                dtype: DType::FP32,
+                max_states: None,
+            },
+        )
+        .is_err(),
+        "context exceeding GPT-2's 32-entry position table must be refused when creating the cache"
+    );
     let mut gpt2_cache = Conversations::new(
         &gpt2,
         &gpu.engine,
         CacheLimits {
             bytes: 64 << 20,
-            context: 100,
+            context: 32,
             chunk: 64,
             dtype: DType::FP32,
             max_states: None,
