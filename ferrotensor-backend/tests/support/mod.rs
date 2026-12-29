@@ -72,7 +72,6 @@ pub fn fixture_dirs(var: &str) -> Option<Vec<PathBuf>> {
         }
     }
 }
-
 /// Resolves a single fixture directory from `var` (see [`fixture_dirs`]).
 pub fn fixture_dir(var: &str) -> Option<PathBuf> {
     fixture_dirs(var).map(|mut dirs| {

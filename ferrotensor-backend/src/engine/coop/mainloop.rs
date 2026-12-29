@@ -5,7 +5,7 @@ use super::loader::{
     load_step, q4_coords, q4_load, q4_store, q4_type, stage_q8_words, LoaderKind, WeightKind,
     Q4_PREAMBLE,
 };
-use super::{CoopKey, Frag};
+use super::{mark_row_ov, CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
 /// `sb`: loads of `a` and `b`, then every multiply-add of the subgroup's
@@ -374,14 +374,16 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
     let mut s = format!("    {{\n    let k0 = {k0};\n");
     for i in 0..na {
         let off = i * nt;
+        let mark = mark_row_ov(key.tile.bm, "r");
         s.push_str(&if key.a_vec4 {
             let q = bk / 4;
             format!(
                 "    {{
       let v = pa{i};
       let idx = li + {off}u;
-      let o = (idx / {q}u) * AP + (idx % {q}u) * 4u;
-      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ overflow = true; }}
+      let r = idx / {q}u;
+      let o = r * AP + (idx % {q}u) * 4u;
+      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ {mark} }}
       let h = vec4<f16>(clamp(v, vec4<f32>(-F16_MAX), vec4<f32>(F16_MAX)));
       {sa}[o] = h.x;
       {sa}[o + 1u] = h.y;
@@ -395,8 +397,9 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
                 "    {{
       let v = pa{i};
       let idx = li + {off}u;
-      if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
-      {sa}[(idx / BK) * AP + idx % BK] = f16(clamp(v, -F16_MAX, F16_MAX));
+      let r = idx / BK;
+      if (!(abs(v) <= F16_MAX)) {{ {mark} }}
+      {sa}[r * AP + idx % BK] = f16(clamp(v, -F16_MAX, F16_MAX));
     }}
 "
             )

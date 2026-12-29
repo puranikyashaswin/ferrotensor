@@ -134,10 +134,22 @@ jobs:
           "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
           "$venv/bin/pip" install -q transformers==5.20.2 peft==0.21.2 safetensors==0.8.0
           "$venv/bin/python" scripts/gen_family_fixtures.py "$RUNNER_TEMP/family-fixtures"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/bin/python" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
       - name: GPU suites (ignored tests)
         env:
           FERROTENSOR_FAMILY_FIXTURES: ${{ runner.temp }}/family-fixtures
         run: cargo test --release --workspace -- --ignored --test-threads=1
+      - name: Muse fixture parity
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}/muse-tiny-f32:${{ runner.temp }}/muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}/muse-tiny-draft
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: >
+          cargo test --release -p ferrotensor-graph
+          --test gpu_muse_tiny --test gpu_muse_draft
+          -- --ignored --test-threads=1
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and
       # the model `merge` writes from it the same logits in transformers. The
@@ -358,9 +370,28 @@ jobs:
       - name: GPU suites (CLI)
         if: ${{ !cancelled() && matrix.slice == 'cli' }}
         run: cargo test --release -p ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Tiny Muse fixtures
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: |
+          venv="$RUNNER_TEMP/muse-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install -q numpy==2.2.6
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/bin/python" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
       - name: GPU suites (workspace without CLI)
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Muse fixture parity
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}/muse-tiny-f32:${{ runner.temp }}/muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}/muse-tiny-draft
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: >
+          cargo test --release -p ferrotensor-graph
+          --test gpu_muse_tiny --test gpu_muse_draft
+          --no-fail-fast -- --ignored --test-threads=1
       - name: Autograd finite-difference checks
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
@@ -452,11 +483,30 @@ jobs:
       # skipped (they run on Metal and Vulkan), and the rest of the suite runs
       # on main and develop, weekly and by hand; a pull request splits the
       # kernel subset across slices 1/4 through 4/4 below.
+      - name: Tiny Muse fixtures
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
+        run: |
+          venv="$RUNNER_TEMP/muse-venv"
+          python -m venv "$venv"
+          "$venv/Scripts/pip.exe" install -q numpy==2.2.6
+          "$venv/Scripts/python.exe" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/Scripts/python.exe" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/Scripts/python.exe" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
       - name: GPU suites (ignored tests)
         if: ${{ !cancelled() && matrix.slice == 'full' }}
         run: |
           echo "skipping the ferrotensor-cli end-to-end tests on DX12 (see the comment in ci.yml)"
           cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Muse fixture parity
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}\muse-tiny-f32;${{ runner.temp }}\muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}\muse-tiny-draft
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: >
+          cargo test --release -p ferrotensor-graph
+          --test gpu_muse_tiny --test gpu_muse_draft
+          --no-fail-fast -- --ignored --test-threads=1
       - name: GPU kernels (small_m, multirow, split_decode)
         if: ${{ !cancelled() && matrix.slice == '1/4, small-m and tensor API' }}
         run: |

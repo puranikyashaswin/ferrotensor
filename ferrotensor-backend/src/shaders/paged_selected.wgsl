@@ -27,6 +27,13 @@ var<workgroup> ps_sc: array<f32, 1024>;
 var<workgroup> ps_m: array<f32, 8>;
 var<workgroup> ps_l: array<f32, 8>;
 var<workgroup> ps_ok: array<u32, 128>;
+var<workgroup> ps_any: u32;
+
+// True for any non-zero or NaN denominator, false only for exact +/-0.0 written
+// by chunks with zero valid keys.
+fn ps_chunk_valid(l: f32) -> bool {
+    return (bitcast<u32>(l) & 0x7fffffffu) != 0u;
+}
 
 @compute @workgroup_size(128, 1, 1)
 fn paged_selected_decode(
@@ -103,6 +110,9 @@ fn paged_selected_decode(
             }
         }
         ps_m[lid] = m;
+        if (lid == 0u) {
+            ps_any = select(0u, 1u, found);
+        }
     }
     workgroupBarrier();
 
@@ -110,7 +120,8 @@ fn paged_selected_decode(
         let g = i / chunk_len;
         let j = i % chunk_len;
         if (ps_ok[j] != 0u) {
-            ps_sc[g * PS_CHUNK + j] = exp(ps_sc[g * PS_CHUNK + j] - ps_m[g]);
+            let s = ps_sc[g * PS_CHUNK + j];
+            ps_sc[g * PS_CHUNK + j] = select(exp(s - ps_m[g]), 0.0, bitcast<u32>(s) == 0xff800000u);
         } else {
             ps_sc[g * PS_CHUNK + j] = 0.0;
         }
@@ -145,15 +156,18 @@ fn paged_selected_decode(
         for (var g = 0u; g < g_n; g++) {
             let bh = q_row0 + g;
             if (chunks == 1u) {
-                let denom = ps_l[g];
-                ps_o[bh * d4 + lid] = select(vec4<f32>(0.0), acc[g] / denom, denom > 0.0);
+                ps_o[bh * d4 + lid] = select(vec4<f32>(0.0), acc[g] / ps_l[g], ps_any != 0u);
             } else {
                 ps_opart[(bh * chunks + wg.x) * d4 + lid] = acc[g];
             }
         }
     }
     if (chunks > 1u && lid < g_n) {
-        ps_ml[(q_row0 + lid) * chunks + wg.x] = vec2<f32>(ps_m[lid], ps_l[lid]);
+        ps_ml[(q_row0 + lid) * chunks + wg.x] = select(
+            vec2<f32>(PS_NEG_MAX, 0.0),
+            vec2<f32>(ps_m[lid], ps_l[lid]),
+            ps_any != 0u,
+        );
     }
 }
 
@@ -167,16 +181,19 @@ fn paged_selected_reduce(
     if (lid >= d4) { return; }
     let bh = wg.x;
     var found = false;
+    var seen_neg_inf = false;
     var m = PS_NEG_MAX;
     for (var c = 0u; c < chunks; c++) {
         let ml = ps_ml[bh * chunks + c];
-        if (ml.y > 0.0) {
+        if (ps_chunk_valid(ml.y)) {
             if (!found) {
                 m = ml.x;
                 found = true;
             } else {
                 m = max(m, ml.x);
             }
+        } else if (bitcast<u32>(ml.x) == 0xff800000u) {
+            seen_neg_inf = true;
         }
     }
     var l_sum = 0.0;
@@ -184,12 +201,14 @@ fn paged_selected_reduce(
     if (found) {
         for (var c = 0u; c < chunks; c++) {
             let ml = ps_ml[bh * chunks + c];
-            if (ml.y > 0.0) {
+            if (ps_chunk_valid(ml.y)) {
                 let w = exp(ml.x - m);
                 l_sum = fma(ml.y, w, l_sum);
                 o += ps_opart[(bh * chunks + c) * d4 + lid] * w;
             }
         }
     }
-    ps_o[bh * d4 + lid] = select(vec4<f32>(0.0), o / l_sum, l_sum > 0.0);
+    let nan_bits = 0x7fc00000u | (ps_params[1].w & 0u);
+    let fallback = bitcast<vec4<f32>>(select(vec4<u32>(0u), vec4<u32>(nan_bits), vec4<bool>(seen_neg_inf)));
+    ps_o[bh * d4 + lid] = select(fallback, o / l_sum, found);
 }

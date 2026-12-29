@@ -8,7 +8,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use ferrotensor_backend::{ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext};
+use support::max_abs_diff_f64;
+
+fn assert_max_abs_diff_le(label: &str, got: &[f32], want: &[f64], tol: f64) {
+    let diff = max_abs_diff_f64(got, want);
+    assert!(
+        diff.is_finite() && diff <= tol,
+        "{label}: max abs diff {diff:.3e} exceeds {tol:.3e}"
+    );
+}
 
 struct Gpu {
     ctx: WgpuContext,
@@ -67,15 +79,6 @@ fn rotated(x: &[f64], pos: usize, theta: f64) -> Vec<f64> {
 
 fn to_f64(x: &[f32]) -> Vec<f64> {
     x.iter().map(|&v| f64::from(v)).collect()
-}
-
-/// The largest |got - want|.
-fn max_diff(got: &[f32], want: &[f64]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| (f64::from(*g) - w).abs())
-        .fold(0.0, f64::max)
 }
 
 #[test]
@@ -148,18 +151,23 @@ fn the_joined_row_splits_into_normed_and_rotated_heads_and_fills_the_cache() {
                 want_v[to..to + kv_width]
                     .copy_from_slice(&to_f64(&joined[v_first..v_first + kv_width]));
             }
+            let got_q = g.read(&q);
+            let got_k = g.read(&key);
+            let got_v = g.read(&value);
             let (dq, dk) = (
-                max_diff(&g.read(&q), &want_q),
-                max_diff(&g.read(&key), &want_k),
+                max_abs_diff_f64(&got_q, &want_q),
+                max_abs_diff_f64(&got_k, &want_k),
             );
             eprintln!("{shape:?} theta {theta:?}: q within {dq:.2e}, keys within {dk:.2e}");
             // The angle's own f32 rounding, at most a few 1e-6 at these
             // positions, times values of up to 3.87 * sqrt(head_dim).
-            assert!(dq < 1e-4 && dk < 3e-5, "{shape:?} {theta:?}: {dq} {dk}");
-            assert_eq!(
-                max_diff(&g.read(&value), &want_v),
+            assert_max_abs_diff_le(&format!("{shape:?} {theta:?} q"), &got_q, &want_q, 1e-4);
+            assert_max_abs_diff_le(&format!("{shape:?} {theta:?} k"), &got_k, &want_k, 3e-5);
+            assert_max_abs_diff_le(
+                &format!("{shape:?} {theta:?} v (exact copy)"),
+                &got_v,
+                &want_v,
                 0.0,
-                "values are copied as they are"
             );
         }
     }
@@ -205,9 +213,10 @@ fn the_gate_scales_the_attention_output_by_a_sigmoid() {
                 f64::from(attended[i]) / (1.0 + (-gate).exp())
             })
             .collect();
-        let diff = max_diff(&g.read(&out), &want);
+        let got = g.read(&out);
+        let diff = max_abs_diff_f64(&got, &want);
         eprintln!("{shape:?}: gated output within {diff:.2e}");
-        assert!(diff < 1e-6, "{shape:?}: {diff}");
+        assert_max_abs_diff_le(&format!("{shape:?} gate"), &got, &want, 1e-6);
     }
 }
 
@@ -261,12 +270,20 @@ fn the_sandwich_is_a_norm_a_sum_and_a_norm() {
             want_normed.extend(out.iter().zip(&pre).map(|(v, w)| v * f64::from(*w)));
             want_sum.extend(h);
         }
+        let got_sum = g.read(&sum);
+        let got_normed = g.read(&normed);
         let (ds, dn) = (
-            max_diff(&g.read(&sum), &want_sum),
-            max_diff(&g.read(&normed), &want_normed),
+            max_abs_diff_f64(&got_sum, &want_sum),
+            max_abs_diff_f64(&got_normed, &want_normed),
         );
         eprintln!("{rows} rows of {n}: sum within {ds:.2e}, normed within {dn:.2e}");
-        assert!(ds < 2e-6 && dn < 2e-6, "{rows} x {n}: {ds} {dn}");
+        assert_max_abs_diff_le(&format!("{rows}x{n} sum"), &got_sum, &want_sum, 2e-6);
+        assert_max_abs_diff_le(
+            &format!("{rows}x{n} normed"),
+            &got_normed,
+            &want_normed,
+            2e-6,
+        );
     }
 }
 
@@ -311,7 +328,13 @@ fn wrong_sizes_are_refused_before_anything_runs() {
         head_dim: 30,
         ..rows
     };
-    assert!(split(&t(2 * odd.width()), &odd, &heads, &q, (&key, &value)).is_err());
+    let q_odd = t(2 * odd.q_width());
+    let odd_err = split(&t(2 * odd.width()), &odd, &heads, &q_odd, (&key, &value))
+        .expect_err("heads that are not whole vec4s must be refused");
+    assert!(
+        odd_err.contains("not a layer"),
+        "expected layer shape error for head_dim=30, got: {odd_err}"
+    );
     let out = t(2 * rows.q_width());
     assert!(g
         .engine
@@ -330,4 +353,92 @@ fn wrong_sizes_are_refused_before_anything_runs() {
             (1, 6)
         )
         .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn muse_layer_kernels_propagate_nan_and_infinities() {
+    let g = Gpu::new();
+    let shape = MuseRows {
+        head_dim: 16,
+        q_heads: 2,
+        kv_heads: 1,
+        rows: 2,
+    };
+    let mut joined = vec![1.0f32; shape.rows * shape.width()];
+    // Row 0 query head 0 has NaN; row 1 query head 0 has +inf; gate col 0 has NaN,
+    // gate col 1 has +inf, gate col 2 has -inf.
+    joined[0] = f32::NAN;
+    joined[shape.width()] = f32::INFINITY;
+    let gate_off = shape.q_width() + 2 * shape.kv_width();
+    joined[gate_off] = f32::NAN;
+    joined[gate_off + 1] = f32::INFINITY;
+    joined[gate_off + 2] = f32::NEG_INFINITY;
+    let joined_t = g.upload(&joined, &[1, shape.rows, shape.width()]);
+    let q = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);
+    let key = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
+    let value = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
+    let heads = MuseHeads {
+        pos: 0,
+        cache_row: 0,
+        theta: None,
+        q_scale: 1.0,
+        k_scale: 1.0,
+        eps: 1e-5,
+    };
+    g.engine
+        .muse_qkv_split(&g.ctx, &joined_t, (&shape, &heads), &q, (&key, &value))
+        .unwrap();
+    let got_q = g.read(&q);
+    assert!(got_q[0].is_nan(), "muse_qkv_split NaN must propagate");
+    assert!(
+        got_q[shape.q_width()].is_nan(),
+        "muse_qkv_split +inf RMSNorm yields NaN (inf / inf)"
+    );
+    // Clean query head 1 on row 0 stays finite.
+    assert!(got_q[shape.head_dim].is_finite());
+
+    let attended = vec![2.0f32; shape.rows * shape.q_width()];
+    let gated = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);
+    g.engine
+        .muse_gate(
+            &g.ctx,
+            &g.upload(&attended, &[1, shape.rows, shape.q_width()]),
+            (&joined_t, &shape),
+            &gated,
+        )
+        .unwrap();
+    let got_g = g.read(&gated);
+    assert!(got_g[0].is_nan(), "muse_gate NaN gate must propagate");
+    assert!((got_g[1] - 2.0).abs() < 1e-6, "muse_gate +inf gate -> 1.0");
+    assert_eq!(got_g[2], 0.0, "muse_gate -inf gate -> 0.0");
+
+    let n = 16usize;
+    let mut a = vec![1.0f32; 2 * n];
+    a[0] = f32::NAN;
+    a[n] = f32::INFINITY;
+    let x = vec![1.0f32; 2 * n];
+    let ones = vec![1.0f32; n];
+    let (sum, normed) = (
+        UnifiedTensor::zeros(&g.ctx, &[1, 2, n]),
+        UnifiedTensor::zeros(&g.ctx, &[1, 2, n]),
+    );
+    g.engine
+        .muse_sandwich(
+            &g.ctx,
+            [
+                &g.upload(&a, &[1, 2, n]),
+                &g.upload(&x, &[1, 2, n]),
+                &sum,
+                &normed,
+            ],
+            (&g.upload(&ones, &[n]), 1e-5),
+            (&g.upload(&ones, &[n]), 1e-5),
+            (2, n),
+        )
+        .unwrap();
+    let got_sum = g.read(&sum);
+    let got_norm = g.read(&normed);
+    assert!(got_sum[0].is_nan() && got_norm[0].is_nan());
+    assert!(got_sum[n].is_nan() && got_norm[n].is_nan());
 }

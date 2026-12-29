@@ -3,6 +3,7 @@
 //! gate row with the head norms, the rotation and the cache write; the gate on
 //! the attention's output; and the two norms around a residual sum.
 
+use super::fused_decode::to_u32;
 use super::{grid, groups64, immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
@@ -22,9 +23,9 @@ fn source(steps: usize) -> String {
 pub(super) struct MuseLayerKernels {
     qkv_split: Kernel,
     gate: Kernel,
-    /// The norms around a sum, by the steps of a row, compiled the first time a
-    /// width runs.
-    sandwich: Mutex<HashMap<usize, Arc<Kernel>>>,
+    /// The norms around a sum, by the steps of a row, compiled once per width
+    /// (storing refusals too so an unsupported width is never recompiled).
+    sandwich: Mutex<HashMap<usize, Result<Arc<Kernel>, String>>>,
 }
 
 impl MuseLayerKernels {
@@ -38,7 +39,7 @@ impl MuseLayerKernels {
             gate: Kernel::new(ctx, &module, "muse_gate"),
             sandwich: Mutex::new(HashMap::from([(
                 1,
-                Arc::new(Kernel::new(ctx, &module, "muse_sandwich")),
+                Ok(Arc::new(Kernel::new(ctx, &module, "muse_sandwich"))),
             )])),
         })
     }
@@ -64,14 +65,17 @@ impl MuseLayerKernels {
     ) -> Result<Arc<Kernel>, String> {
         let steps = n.div_ceil(NORM_STEP);
         let mut cache = self.sandwich.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(kernel) = cache.get(&steps) {
-            return Ok(Arc::clone(kernel));
+        if let Some(cached) = cache.get(&steps) {
+            return cached.clone();
         }
-        let module = Self::module(ctx, immediates, steps)?;
-        let kernel = ctx.catch_errors(|| Kernel::new(ctx, &module, "muse_sandwich"))?;
-        let kernel = Arc::new(kernel);
-        cache.insert(steps, Arc::clone(&kernel));
-        Ok(kernel)
+        let built = Self::module(ctx, immediates, steps)
+            .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "muse_sandwich")))
+            .map(Arc::new);
+        if let Err(ref e) = built {
+            log::warn!("muse_sandwich width {n} (steps {steps}) unavailable, falling back: {e}");
+        }
+        cache.insert(steps, built.clone());
+        built
     }
 }
 
@@ -146,10 +150,6 @@ pub(super) fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn to_u32(n: usize) -> Result<u32, String> {
-    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
-}
-
 impl ComputeEngine {
     /// The kernels, compiled on the first call, or `None` when this device
     /// cannot build them.
@@ -170,6 +170,19 @@ impl ComputeEngine {
     /// Compiles them on the first call.
     pub fn muse_layer_ready(&self, ctx: &WgpuContext) -> bool {
         self.muse_layer_kernels(ctx).is_some()
+    }
+
+    /// Whether this device compiles [`muse_sandwich`](Self::muse_sandwich) for
+    /// rows of `width` values (`width > 0` and a multiple of 4). Compiles and
+    /// caches both success and refusal once per width.
+    pub fn muse_sandwich_ready(&self, ctx: &WgpuContext, width: usize) -> bool {
+        if width == 0 || !width.is_multiple_of(4) {
+            return false;
+        }
+        let Some(kernels) = self.muse_layer_kernels(ctx) else {
+            return false;
+        };
+        kernels.sandwich(ctx, self.immediates, width).is_ok()
     }
 
     fn muse_layer_or_err(&self, ctx: &WgpuContext) -> Result<&MuseLayerKernels, String> {
@@ -201,6 +214,10 @@ impl ComputeEngine {
         let cached = key.shape.iter().product::<usize>();
         holds("the key cache", key, cached)?;
         holds("the value cache", value, cached)?;
+        ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
+        ctx.check_storage_buffer(q.buffer(), "the queries")?;
+        ctx.check_storage_buffer(key.buffer(), "the key cache")?;
+        ctx.check_storage_buffer(value.buffer(), "the value cache")?;
         if (heads.cache_row + rows.rows) * rows.kv_width() > cached {
             return Err(format!(
                 "{} rows from row {} do not fit a cache of {cached} values",
@@ -262,6 +279,9 @@ impl ComputeEngine {
         let values = rows.rows * rows.q_width();
         holds("the attention's output", attended, values)?;
         holds("the gated output", out, values)?;
+        ctx.check_storage_buffer(attended.buffer(), "the attention's output")?;
+        ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
+        ctx.check_storage_buffer(out.buffer(), "the gated output")?;
         let kernels = self.muse_layer_or_err(ctx)?;
         if values == 0 {
             return Ok(());
@@ -319,6 +339,7 @@ impl ComputeEngine {
             ("the second norm's weight", pre, n),
         ] {
             holds(name, t, want)?;
+            ctx.check_storage_buffer(t.buffer(), name)?;
         }
         to_u32(rows * n)?;
         let kernel = self
@@ -402,5 +423,21 @@ mod tests {
         };
         assert_eq!((rows.q_width(), rows.kv_width()), (4096, 256));
         assert_eq!(rows.width(), 8704);
+    }
+
+    #[test]
+    fn storage_binding_limit_rejects_oversized_buffers() {
+        assert!(crate::WgpuContext::check_storage_binding_limit(
+            (128 << 20) + 4,
+            128 << 20,
+            "the joined rows"
+        )
+        .is_err());
+        assert!(crate::WgpuContext::check_storage_binding_limit(
+            128 << 20,
+            128 << 20,
+            "the joined rows"
+        )
+        .is_ok());
     }
 }

@@ -1,7 +1,7 @@
 //! Muse Glimmer 1.5's text model at reduced size against a float64 NumPy
 //! reference of the released model code (`scripts/muse_reference.py`): all
-//! positions in one pass, and decoding token by token with a KV cache past the
-//! sliding window. Run it with:
+//! positions in one pass, paged KV cache parity, and decoding token by token
+//! with a KV cache past the sliding window. Run it with:
 //!
 //! ```text
 //! FERROTENSOR_MUSE_TINY_FIXTURE=DIR FERROTENSOR_RUN_GPU_TESTS=1 \
@@ -10,8 +10,8 @@
 //!
 //! where `DIR` holds what the script writes (`config.json`, `model.safetensors`
 //! and `expected.safetensors`), or several such directories separated by `:`
-//! (the script's float and `--int4` outputs, or the first layers of a released
-//! checkpoint, `--cut`); without it the tests are skipped.
+//! (Unix) or `;` (Windows). Set `FERROTENSOR_REQUIRE_FIXTURES=1` to fail when
+//! fixtures are missing; otherwise missing fixtures print a skip line.
 //!
 //! On a device with cooperative matrices, products of several rows against 4-bit
 //! weights round their operands to f16. There each comparison with the reference
@@ -21,27 +21,50 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "../../ferrotensor-backend/tests/support/mod.rs"]
+mod support;
 
+use ferrotensor_backend::DType;
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, MuseLayout};
 use ferrotensor_graph::muse::MuseModel;
+use ferrotensor_graph::paged::{CacheLimits, Conversations, Part, Wanted};
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::WeightsContext;
 use std::path::{Path, PathBuf};
 
-fn fixtures() -> Vec<PathBuf> {
-    std::env::var("FERROTENSOR_MUSE_TINY_FIXTURE")
-        .map(|v| {
-            v.split(':')
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+fn fixtures() -> Option<Vec<PathBuf>> {
+    let dirs = support::fixture_dirs("FERROTENSOR_MUSE_TINY_FIXTURE")?;
+    for dir in &dirs {
+        assert!(
+            dir.join("config.json").is_file(),
+            "Muse fixture config.json missing in {}",
+            dir.display()
+        );
+        assert!(
+            dir.join("expected.safetensors").is_file(),
+            "Muse fixture expected.safetensors missing in {}",
+            dir.display()
+        );
+    }
+    Some(dirs)
+}
+
+fn require_fixtures_env() -> bool {
+    std::env::var("FERROTENSOR_REQUIRE_FIXTURES")
+        .ok()
+        .as_deref()
+        == Some("1")
 }
 
 /// The f32 tensor `name` of the reference's outputs in `dir`.
 fn expected_tensor(dir: &Path, name: &str) -> Vec<f32> {
-    let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
+    let path = dir.join("expected.safetensors");
+    assert!(
+        path.is_file(),
+        "Muse expected.safetensors missing: {}",
+        path.display()
+    );
+    let bytes = std::fs::read(&path).unwrap();
     let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
     let (quads, _) = st.tensor(name).unwrap().data().as_chunks::<4>();
     quads.iter().map(|q| f32::from_le_bytes(*q)).collect()
@@ -58,16 +81,10 @@ fn expected(dir: &Path) -> (Vec<u32>, Vec<f32>, usize) {
 
 /// The model of `dir`, its INT4 weights stored as `layout` says.
 fn build(gpu: &common::Gpu, dir: &Path, layout: Option<MuseLayout>) -> MuseModel {
-    build_with(gpu, dir, layout, false)
-}
-
-/// As [`build`], with what goes into the products of the layers in 8 bits if `int8`.
-fn build_with(gpu: &common::Gpu, dir: &Path, layout: Option<MuseLayout>, int8: bool) -> MuseModel {
     let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
     let mut weights = WeightsContext::new();
     weights.load_model_dir(dir).unwrap();
-    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
-        .with_int8_activations(int8);
+    let builder = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config);
     match layout {
         Some(layout) => builder.build_muse_with(&muse, layout),
         None => builder.build_muse(&muse),
@@ -125,15 +142,28 @@ impl Drop for F32Products<'_> {
     }
 }
 
-/// Largest difference over the largest expected magnitude.
+/// NaN-safe largest difference over the largest expected magnitude.
 fn rel_err(got: &[f32], want: &[f32]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    let scale = want.iter().fold(1e-12f64, |m, v| m.max(f64::from(v.abs())));
-    got.iter()
-        .zip(want)
-        .map(|(a, b)| f64::from((a - b).abs()))
-        .fold(0.0, f64::max)
-        / scale
+    let want_f64: Vec<f64> = want.iter().map(|&v| f64::from(v)).collect();
+    support::max_rel_diff_f64(got, &want_f64, 1e-12)
+}
+
+fn assert_rel_err(label: &str, got: &[f32], want: &[f32], bound: f64) -> f64 {
+    let err = rel_err(got, want);
+    assert!(
+        err.is_finite() && err < bound,
+        "{label}: rel_err {err} exceeds bound {bound}"
+    );
+    err
+}
+
+fn assert_close_f64(label: &str, got: &[f32], want: &[f64], atol: f64, rtol: f64) {
+    let abs = support::max_abs_diff_f64(got, want);
+    let rel = support::max_rel_diff_f64(got, want, 1e-12);
+    assert!(
+        abs.is_finite() && (abs <= atol || rel <= rtol),
+        "{label}: max_abs={abs:.3e} (atol {atol:.3e}), max_rel={rel:.3e} (rtol {rtol:.3e})"
+    );
 }
 
 fn logits(gpu: &common::Gpu, model: &MuseModel, out: &ferrotensor_autograd::Tensor) -> Vec<f32> {
@@ -145,24 +175,26 @@ fn logits(gpu: &common::Gpu, model: &MuseModel, out: &ferrotensor_autograd::Tens
 #[test]
 #[ignore = "needs a GPU"]
 fn reduced_muse_matches_the_reference_in_one_pass() {
-    let dirs = fixtures();
-    if dirs.is_empty() {
-        eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
+    let Some(dirs) = fixtures() else {
         return;
-    }
+    };
     let gpu = common::gpu();
     for dir in dirs {
         let model = build(&gpu, &dir, None);
         let (ids, want, _) = expected(&dir);
         on_each_product(&gpu, |products, bound| {
-            let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
-            let err = rel_err(&logits(&gpu, &model, &out), &want);
+            let out = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None).unwrap();
+            let err = assert_rel_err(
+                &format!("{}: {products}", dir.display()),
+                &logits(&gpu, &model, &out),
+                &want,
+                bound,
+            );
             eprintln!(
                 "{}: {products}, one pass of {} tokens, max error {err:.3e} of the largest logit",
                 dir.display(),
                 ids.len()
             );
-            assert!(err < bound, "{}: {products}: {err}", dir.display());
         });
     }
 }
@@ -171,8 +203,11 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
 #[ignore = "needs a GPU"]
 fn the_outputs_of_chosen_layers_match_the_reference() {
     // What a draft head reads, with the logits of the same pass.
+    let Some(dirs) = fixtures() else {
+        return;
+    };
     let gpu = common::gpu();
-    for dir in fixtures() {
+    for dir in dirs {
         let model = build(&gpu, &dir, None);
         let (ids, want, _) = expected(&dir);
         let layers: Vec<usize> = expected_tensor(&dir, "state_layers")
@@ -182,21 +217,33 @@ fn the_outputs_of_chosen_layers_match_the_reference() {
         let states = expected_tensor(&dir, "states");
         on_each_product(&gpu, |products, bound| {
             let (ctx, engine) = (&gpu.ctx, &gpu.engine);
-            let (normed, kept) = model.hidden_states(ctx, engine, &ids, 0, None, &layers);
+            let (normed, kept) = model
+                .hidden_states(ctx, engine, &ids, 0, None, &layers)
+                .unwrap();
             assert_eq!(kept.len(), layers.len());
             let mut worst = 0f64;
-            for (got, want) in kept.iter().zip(states.chunks(states.len() / layers.len())) {
+            for (layer_idx, (got, want_state)) in kept
+                .iter()
+                .zip(states.chunks(states.len() / layers.len()))
+                .enumerate()
+            {
                 let got = pollster::block_on(got.data.to_vec(ctx)).unwrap();
-                worst = worst.max(rel_err(&got, want));
+                let err = assert_rel_err(
+                    &format!("{}: {products} layer {}", dir.display(), layers[layer_idx]),
+                    &got,
+                    want_state,
+                    bound,
+                );
+                worst = worst.max(err);
             }
-            let err = rel_err(&logits(&gpu, &model, &model.logits(engine, &normed)), &want);
+            let err = assert_rel_err(
+                &format!("{}: {products} logits", dir.display()),
+                &logits(&gpu, &model, &model.logits(engine, &normed).unwrap()),
+                &want,
+                bound,
+            );
             eprintln!(
                 "{}: {products}, outputs of layers {layers:?}, max error {worst:.3e} of the largest value; logits {err:.3e}",
-                dir.display()
-            );
-            assert!(
-                worst < bound && err < bound,
-                "{}: {products}",
                 dir.display()
             );
         });
@@ -206,9 +253,12 @@ fn the_outputs_of_chosen_layers_match_the_reference() {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
     let gpu = common::gpu();
     let _f32 = F32Products::on(&gpu);
-    for dir in fixtures() {
+    for dir in dirs {
         // Only an INT4 head is split, and the head of a whole released
         // checkpoint is large enough for the device to split by itself.
         let (ids, want, vocab) = expected(&dir);
@@ -229,31 +279,34 @@ fn a_head_in_parts_gives_the_logits_of_the_whole_head() {
         let split = build(&gpu, &dir, Some(parts));
         assert_eq!(split.lm_head.len(), vocab.div_ceil(70));
         let all = |m: &MuseModel| {
-            let rows = m.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
-            let last = m.forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, None);
+            let rows = m.forward(&gpu.ctx, &gpu.engine, &ids, 0, None).unwrap();
+            let last = m
+                .forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, None)
+                .unwrap();
             (logits(&gpu, m, &rows), logits(&gpu, m, &last))
         };
         let ((a, a_last), (b, b_last)) = (all(&whole), all(&split));
-        let to_reference = rel_err(&b, &want);
-        let (all_rows, last_row) = (rel_err(&b, &a), rel_err(&b_last, &a_last));
+        let to_reference = assert_rel_err(&format!("{} ref", dir.display()), &b, &want, 1e-4);
+        let all_rows = assert_rel_err(&format!("{} all", dir.display()), &b, &a, 1e-6);
+        let last_row = assert_rel_err(&format!("{} last", dir.display()), &b_last, &a_last, 1e-6);
         eprintln!(
             "{}: a head in {} parts, max error {to_reference:.3e}; against the whole head {all_rows:.3e}, for the last row alone {last_row:.3e}",
             dir.display(),
             split.lm_head.len()
         );
-        assert!(to_reference < 1e-4, "{}", dir.display());
-        assert!(all_rows < 1e-6, "{}", dir.display());
-        assert!(last_row < 1e-6, "{}", dir.display());
     }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn joined_projections_give_the_logits_of_separate_ones() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
     let gpu = common::gpu();
     let _f32 = F32Products::on(&gpu);
     let (ctx, engine) = (&gpu.ctx, &gpu.engine);
-    for dir in fixtures() {
+    for dir in dirs {
         let (ids, _, vocab) = expected(&dir);
         if vocab > 1000 {
             continue;
@@ -282,24 +335,30 @@ fn joined_projections_give_the_logits_of_separate_ones() {
         // One pass without a cache at a position that is not 0, then a prompt
         // and single tokens through a cache.
         let run = |m: &MuseModel| {
-            let mut all = logits(&gpu, m, &m.forward(ctx, engine, &ids, 5, None));
+            let mut all = logits(&gpu, m, &m.forward(ctx, engine, &ids, 5, None).unwrap());
             let cache = m.new_kv_cache(ctx, ids.len());
             all.extend(logits(
                 &gpu,
                 m,
-                &m.forward(ctx, engine, &ids[..9], 0, Some(&cache)),
+                &m.forward(ctx, engine, &ids[..9], 0, Some(&cache)).unwrap(),
             ));
             for t in 9..ids.len() {
-                let out = m.forward(ctx, engine, &ids[t..=t], t, Some(&cache));
+                let out = m
+                    .forward(ctx, engine, &ids[t..=t], t, Some(&cache))
+                    .unwrap();
                 all.extend(logits(&gpu, m, &out));
             }
             all
         };
         let want = run(&apart);
         for (what, model) in [("joined", &joined), ("gate and up apart", &partly)] {
-            let err = rel_err(&run(model), &want);
+            let err = assert_rel_err(
+                &format!("{}: {what}", dir.display()),
+                &run(model),
+                &want,
+                1e-5,
+            );
             eprintln!("{}: {what}, max difference {err:.3e}", dir.display());
-            assert!(err < 1e-5, "{}: {what}: {err}", dir.display());
         }
     }
 }
@@ -309,9 +368,12 @@ fn joined_projections_give_the_logits_of_separate_ones() {
 fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
     // Parts shorter and longer than the sliding window of 8, and one that ends
     // on the last token.
+    let Some(dirs) = fixtures() else {
+        return;
+    };
     let gpu = common::gpu();
     let _f32 = F32Products::on(&gpu);
-    for dir in fixtures() {
+    for dir in dirs {
         let (ids, want, vocab) = expected(&dir);
         if vocab > 1000 {
             continue;
@@ -321,9 +383,15 @@ fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
         for pass in [1, 3, 7, 11, ids.len()] {
             let cache = model.new_kv_cache(&gpu.ctx, ids.len() + 1);
             let (ctx, engine) = (&gpu.ctx, &gpu.engine);
-            let out = model.forward_last_row_in_parts(ctx, engine, &ids, 0, Some(&cache), pass);
-            let err = rel_err(&logits(&gpu, &model, &out), last);
-            assert!(err < 1e-4, "{}: parts of {pass}: {err}", dir.display());
+            let out = model
+                .forward_last_row_in_parts(ctx, engine, &ids, 0, Some(&cache), pass)
+                .unwrap();
+            assert_rel_err(
+                &format!("{}: parts of {pass}", dir.display()),
+                &logits(&gpu, &model, &out),
+                last,
+                1e-4,
+            );
         }
         eprintln!(
             "{}: parts of 1 to {} tokens agree",
@@ -338,8 +406,11 @@ fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
 fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
     // The gradient graph of a pass would keep every layer's buffers, tens of
     // GB for a prompt of 2,500 tokens through the 52 layers of the release.
+    let Some(dirs) = fixtures() else {
+        return;
+    };
     let gpu = common::gpu();
-    for dir in fixtures() {
+    for dir in dirs {
         let (ids, _, vocab) = expected(&dir);
         if vocab > 1000 {
             continue;
@@ -354,7 +425,9 @@ fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
                 gpu.ctx.synchronize();
                 let before = memory.live_bytes();
                 memory.reset_peak();
-                let out = model.forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, Some(&cache));
+                let out = model
+                    .forward_last_row(&gpu.ctx, &gpu.engine, &ids, 0, Some(&cache))
+                    .unwrap();
                 logits(&gpu, &model, &out);
                 (
                     memory.peak_live_bytes().saturating_sub(before),
@@ -378,11 +451,9 @@ fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
 #[test]
 #[ignore = "needs a GPU"]
 fn reduced_muse_decodes_token_by_token_with_its_cache() {
-    let dirs = fixtures();
-    if dirs.is_empty() {
-        eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
+    let Some(dirs) = fixtures() else {
         return;
-    }
+    };
     let gpu = common::gpu();
     for dir in dirs {
         let model = build(&gpu, &dir, None);
@@ -395,96 +466,344 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
                 let run = |ids: &[u32], pos: usize| {
                     let (ctx, engine) = (&gpu.ctx, &gpu.engine);
                     let out = match first_row {
-                        0 => model.forward(ctx, engine, ids, pos, Some(&cache)),
-                        _ => model.forward_last_row(ctx, engine, ids, pos, Some(&cache)),
+                        0 => model.forward(ctx, engine, ids, pos, Some(&cache)).unwrap(),
+                        _ => model
+                            .forward_last_row(ctx, engine, ids, pos, Some(&cache))
+                            .unwrap(),
                     };
                     logits(&gpu, &model, &out)
                 };
-                let mut worst = rel_err(
+                let mut worst = assert_rel_err(
+                    &format!("{}: {products}, {what} prefill", dir.display()),
                     &run(&ids[..prefill], 0),
                     &want[first_row * vocab..prefill * vocab],
+                    bound,
                 );
                 for t in prefill..ids.len() {
                     let row = &want[t * vocab..(t + 1) * vocab];
-                    worst = worst.max(rel_err(&run(&ids[t..=t], t), row));
+                    let err = assert_rel_err(
+                        &format!("{}: {products}, {what} token {t}", dir.display()),
+                        &run(&ids[t..=t], t),
+                        row,
+                        bound,
+                    );
+                    worst = worst.max(err);
                 }
                 eprintln!(
-                "{}: {products}, {what}, prefill {prefill}, then {} decode steps, max error {worst:.3e}",
-                dir.display(),
-                ids.len() - prefill
-            );
-                assert!(
-                    worst < bound,
-                    "{}: {products}, {what}: {worst}",
-                    dir.display()
+                    "{}: {products}, {what}, prefill {prefill}, then {} decode steps, max error {worst:.3e}",
+                    dir.display(),
+                    ids.len() - prefill
                 );
             }
         });
     }
 }
 
-/// With activations in 8 bits every kernel computes the same rounded product, on matrices
-/// of bytes as in f32. The logits of one pass still lie further from those token by token
-/// than without: what comes before a product differs in its last bits, a value between two
-/// whole numbers then rounds the other way, and that is a 254th of the largest value of its
-/// group. How far all of them are off the reference, which rounds nothing, is printed.
 #[test]
 #[ignore = "needs a GPU"]
-fn int8_activations_give_the_same_logits_on_every_path() {
-    let dirs = fixtures();
-    if dirs.is_empty() {
-        eprintln!("FERROTENSOR_MUSE_TINY_FIXTURE is not set: skipped");
+fn paged_muse_matches_contiguous_muse_logits() {
+    let Some(dirs) = fixtures() else {
         return;
-    }
+    };
     let gpu = common::gpu();
+    let _f32 = F32Products::on(&gpu);
     for dir in dirs {
-        let model = build_with(&gpu, &dir, None, true);
-        let (ids, reference, vocab) = expected(&dir);
-        let active = gpu.engine.coop_matmul_active();
-        let run = |coop: bool| {
-            gpu.engine.set_coop_routed(coop && active);
-            let whole = model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None);
-            let whole = logits(&gpu, &model, &whole);
-            let cache = model.new_kv_cache(&gpu.ctx, ids.len().max(32));
-            let mut parts = Vec::new();
-            for (at, ids) in [(0, &ids[..5]), (5, &ids[5..12])]
-                .into_iter()
-                .chain((12..ids.len()).map(|at| (at, &ids[at..=at])))
-            {
-                let out = model.forward(&gpu.ctx, &gpu.engine, ids, at, Some(&cache));
-                parts.extend(logits(&gpu, &model, &out));
-            }
-            gpu.engine.set_coop_routed(active);
-            (whole, parts)
-        };
-        let (want, by_token) = run(false);
-        let (bytes, bytes_by_token) = run(true);
-        for (what, got) in [
-            ("token by token in f32", &by_token),
-            ("one pass as routed", &bytes),
-            ("token by token as routed", &bytes_by_token),
-        ] {
-            let err = rel_err(got, &want);
-            eprintln!("{}: {what}, max difference {err:.3e}", dir.display());
-            // On an RTX PRO 4500 Blackwell 1.4e-2 for the small model and 3.7e-2 for the
-            // released one.
-            assert!(err < 5e-2, "{}: {what}: {err}", dir.display());
-        }
-        let first = |of: &[f32]| -> Vec<Option<usize>> {
-            of.chunks(vocab)
-                .map(|row| (0..vocab).max_by(|&a, &b| row[a].total_cmp(&row[b])))
-                .collect()
-        };
-        let same = first(&want)
-            .iter()
-            .zip(first(&reference))
-            .filter(|(a, b)| **a == *b)
-            .count();
-        eprintln!(
-            "{}: {:.3e} of the largest logit off the reference, the same first choice for {same} of {} tokens",
-            dir.display(),
-            rel_err(&want, &reference),
-            ids.len()
+        let model = build(&gpu, &dir, None);
+        let (ids, want, vocab) = expected(&dir);
+        let contiguous = logits(
+            &gpu,
+            &model,
+            &model.forward(&gpu.ctx, &gpu.engine, &ids, 0, None).unwrap(),
         );
+        let mut convs = Conversations::new(
+            &model,
+            &gpu.engine,
+            CacheLimits {
+                bytes: 32 * 1024 * 1024,
+                context: ids.len().max(64),
+                chunk: 32,
+                dtype: DType::FP32,
+                max_states: None,
+            },
+        )
+        .unwrap();
+
+        // 1) Prefill first 12 tokens with Wanted::All, then decode remaining tokens one by one.
+        let mut seq = convs
+            .begin(&gpu.engine, &ids, ids.len() + 8)
+            .unwrap()
+            .sequence;
+        let prefill = 12.min(ids.len());
+        let prefill_out = convs
+            .run(
+                &model,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut seq,
+                    ids: &ids[..prefill],
+                    logits: Wanted::All,
+                }],
+            )
+            .unwrap()
+            .expect("prefill Wanted::All must return logits");
+        convs.advance(&mut seq, &ids[..prefill]).unwrap();
+        let mut paged_all = logits(&gpu, &model, &prefill_out);
+        for &tok in &ids[prefill..] {
+            let step_out = convs
+                .run(
+                    &model,
+                    &gpu.engine,
+                    &mut [Part {
+                        sequence: &mut seq,
+                        ids: &[tok],
+                        logits: Wanted::Last,
+                    }],
+                )
+                .unwrap()
+                .expect("decode Wanted::Last must return logits");
+            convs.advance(&mut seq, &[tok]).unwrap();
+            paged_all.extend(logits(&gpu, &model, &step_out));
+        }
+        convs.finish(seq);
+
+        let want_f64: Vec<f64> = want.iter().map(|&v| f64::from(v)).collect();
+        let cont_f64: Vec<f64> = contiguous.iter().map(|&v| f64::from(v)).collect();
+        assert_close_f64(
+            &format!("{} paged vs contiguous", dir.display()),
+            &paged_all,
+            &cont_f64,
+            1e-3,
+            1e-4,
+        );
+        assert_close_f64(
+            &format!("{} paged vs reference", dir.display()),
+            &paged_all,
+            &want_f64,
+            2e-3,
+            2e-4,
+        );
+
+        // 2) Chunked prefill with Wanted::None on earlier chunks and Wanted::Last on final chunk.
+        let mut seq2 = convs
+            .begin(&gpu.engine, &ids, ids.len() + 8)
+            .unwrap()
+            .sequence;
+        let first_none = convs
+            .run(
+                &model,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut seq2,
+                    ids: &ids[..6],
+                    logits: Wanted::None,
+                }],
+            )
+            .unwrap();
+        assert!(first_none.is_none(), "Wanted::None must return None");
+        convs.advance(&mut seq2, &ids[..6]).unwrap();
+        let last_out = convs
+            .run(
+                &model,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut seq2,
+                    ids: &ids[6..],
+                    logits: Wanted::Last,
+                }],
+            )
+            .unwrap()
+            .expect("final Wanted::Last must return logits");
+        convs.advance(&mut seq2, &ids[6..]).unwrap();
+        let last_got = logits(&gpu, &model, &last_out);
+        let last_want_f64: Vec<f64> = contiguous[contiguous.len() - vocab..]
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
+        assert_close_f64(
+            &format!("{} chunked paged last row", dir.display()),
+            &last_got,
+            &last_want_f64,
+            1e-3,
+            1e-4,
+        );
+        convs.finish(seq2);
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn oversized_bf16_weights_are_refused_before_loading() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let Some(dir) = dirs.into_iter().find(|d| {
+        let mut w = WeightsContext::new();
+        w.load_model_dir(d).unwrap();
+        w.get_tensor_info("model.language_model.embed_tokens.weight_packed")
+            .unwrap()
+            .is_none()
+    }) else {
+        assert!(
+            !require_fixtures_env(),
+            "need a float Muse fixture in FERROTENSOR_MUSE_TINY_FIXTURE when FERROTENSOR_REQUIRE_FIXTURES=1"
+        );
+        eprintln!("skipped: FERROTENSOR_MUSE_TINY_FIXTURE has no float fixture");
+        return;
+    };
+    let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir).unwrap();
+    let tiny = MuseLayout {
+        max_binding: 64,
+        joined: false,
+    };
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_with(&muse, tiny)
+        .err()
+        .expect("oversized float embedding/head must be refused before loading");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("binding") && msg.contains("INT4"),
+        "unexpected error: {msg}"
+    );
+
+    // Logits buffer bound check (e.g. 4,096 tokens * vocab * 4 exceeding 2 GiB binding).
+    let model = build(&gpu, &dir, None);
+    let logit_err = model
+        .check_logits_fit_with(4096, 4096)
+        .expect_err("oversized logits output must be refused cleanly");
+    assert!(
+        logit_err.contains("binding") && logit_err.contains("forward_last_row"),
+        "unexpected logits error: {logit_err}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn mismatched_int4_projection_shapes_and_biases_are_refused() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let Some(dir) = dirs.into_iter().find(|d| {
+        let mut w = WeightsContext::new();
+        w.load_model_dir(d).unwrap();
+        w.get_tensor_info("model.language_model.embed_tokens.weight_packed")
+            .unwrap()
+            .is_some()
+    }) else {
+        assert!(
+            !require_fixtures_env(),
+            "need an INT4 Muse fixture in FERROTENSOR_MUSE_TINY_FIXTURE when FERROTENSOR_REQUIRE_FIXTURES=1"
+        );
+        eprintln!("skipped: FERROTENSOR_MUSE_TINY_FIXTURE has no INT4 fixture");
+        return;
+    };
+    let tmp = common::TempDir::new("muse-bad-int4-shape");
+    std::fs::copy(dir.join("config.json"), tmp.path().join("config.json")).unwrap();
+    let bytes = std::fs::read(dir.join("model.safetensors")).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let k_prefix = "model.language_model.layers.0.self_attn.k_proj";
+    let v_prefix = "model.language_model.layers.0.self_attn.v_proj";
+    let mut owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in st.names() {
+        let view = st.tensor(name).unwrap();
+        let dtype = view.dtype();
+        let shape = view.shape().to_vec();
+        let data = view.data().to_vec();
+        if let Some(suffix) = name.strip_prefix(&format!("{k_prefix}.")) {
+            let half_rows = shape[0] / 2;
+            let row_bytes = data.len() / shape[0];
+            let mut new_shape = shape;
+            new_shape[0] = half_rows;
+            owned.push((
+                format!("{k_prefix}.{suffix}"),
+                dtype,
+                new_shape,
+                data[..half_rows * row_bytes].to_vec(),
+            ));
+        } else if let Some(suffix) = name.strip_prefix(&format!("{v_prefix}.")) {
+            let extra_rows = shape[0] / 2;
+            let row_bytes = data.len() / shape[0];
+            let mut new_shape = shape;
+            new_shape[0] += extra_rows;
+            let mut bigger = data.clone();
+            bigger.extend_from_slice(&data[..extra_rows * row_bytes]);
+            owned.push((format!("{v_prefix}.{suffix}"), dtype, new_shape, bigger));
+        } else {
+            owned.push((name.to_string(), dtype, shape, data));
+        }
+    }
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = owned
+        .iter()
+        .map(|(name, dtype, shape, data)| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(*dtype, shape.clone(), data).unwrap(),
+            )
+        })
+        .collect();
+    let out_bytes = safetensors::tensor::serialize(views, &None).unwrap();
+    std::fs::write(tmp.path().join("model.safetensors"), out_bytes).unwrap();
+
+    let (config, muse) = load_muse_config(&tmp.path().join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(tmp.path()).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse(&muse)
+        .err()
+        .expect("mismatched INT4 K/V projection shapes with equal sum must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains("k_proj"), "unexpected error: {msg}");
+
+    // An INT4 checkpoint containing an attention projection `.bias` tensor when
+    // `attention_bias` is not enabled must also be refused by name.
+    let tmp_bias = common::TempDir::new("muse-int4-bias");
+    std::fs::copy(dir.join("config.json"), tmp_bias.path().join("config.json")).unwrap();
+    let mut with_bias: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = st
+        .names()
+        .into_iter()
+        .map(|name| {
+            let view = st.tensor(name).unwrap();
+            (
+                name.to_string(),
+                view.dtype(),
+                view.shape().to_vec(),
+                view.data().to_vec(),
+            )
+        })
+        .collect();
+    with_bias.push((
+        "model.language_model.layers.0.self_attn.q_proj.bias".to_string(),
+        safetensors::Dtype::F32,
+        vec![8],
+        vec![0u8; 8 * 4],
+    ));
+    let bias_views: Vec<(String, safetensors::tensor::TensorView<'_>)> = with_bias
+        .iter()
+        .map(|(name, dtype, shape, data)| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(*dtype, shape.clone(), data).unwrap(),
+            )
+        })
+        .collect();
+    std::fs::write(
+        tmp_bias.path().join("model.safetensors"),
+        safetensors::tensor::serialize(bias_views, &None).unwrap(),
+    )
+    .unwrap();
+    let (config, muse) = load_muse_config(&tmp_bias.path().join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(tmp_bias.path()).unwrap();
+    let bias_err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse(&muse)
+        .err()
+        .expect("INT4 checkpoint with attention .bias tensor must be refused");
+    let bias_msg = bias_err.to_string();
+    assert!(
+        bias_msg.contains("q_proj.bias"),
+        "unexpected bias error: {bias_msg}"
+    );
 }

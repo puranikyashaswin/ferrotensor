@@ -4,7 +4,7 @@
 //! cargo test -p ferrotensor-backend --test gpu_top_logits -- --ignored --test-threads=1
 //! ```
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use ferrotensor_backend::{ComputeEngine, TopAsk, TopRow, UnifiedTensor, WgpuContext};
 
@@ -63,21 +63,23 @@ fn the_best_values_of_a_row_are_found_with_the_sum_of_the_row() {
             let mut want: Vec<(u32, f64)> = logits
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| !x.is_nan())
+                .filter(|(_, x)| !x.is_nan() && **x != f32::NEG_INFINITY)
                 .map(|(i, x)| (i as u32, capped(f64::from(*x))))
                 .collect();
             want.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-            let least = ask.values.min(size - 1);
-            // Values more than 32 below the largest are never written.
-            let near = want.iter().filter(|w| want[0].1 - w.1 < 31.9).count();
+            let least = ask.values.min(want.len());
             assert!(
-                row.entries.len() >= least.min(near),
-                "{size}: {}",
+                row.entries.len() >= least,
+                "{size}, {ask:?}: returned {} entries, expected at least {least}",
                 row.entries.len()
             );
             for (got, want) in row.entries.iter().zip(&want) {
                 assert_eq!(got.0, want.0, "{size}, {ask:?}");
-                assert!((f64::from(got.1) - want.1).abs() < 1e-5, "{got:?} {want:?}");
+                let exact_inf = want.1.is_infinite() && f64::from(got.1) == want.1;
+                assert!(
+                    exact_inf || (f64::from(got.1) - want.1).abs() < 1e-5,
+                    "{got:?} {want:?}"
+                );
             }
             if ask.temperature > 0.0 {
                 let t = f64::from(ask.temperature);
@@ -124,4 +126,224 @@ fn the_best_values_of_a_row_are_found_with_the_sum_of_the_row() {
             None
         )
         .is_err());
+
+    // Values more than 32 below the maximum must still be returned when asked for.
+    let wide = UnifiedTensor::new(&ctx, &[0.0f32, -40.0], &[1, 2]);
+    let wide_ask = [TopAsk {
+        values: 2,
+        temperature: 1.0,
+    }];
+    let wide_out = engine.top_logits(&ctx, &wide, &wide_ask, None).unwrap();
+    let wide_rows = TopRow::parse(&pollster::block_on(wide_out.to_vec(&ctx)).unwrap());
+    let wide_row = wide_rows[0]
+        .as_ref()
+        .expect("[0, -40] asking for 2 values must return both");
+    assert_eq!(wide_row.entries, vec![(0, 0.0), (1, -40.0)]);
+
+    // An all-NaN or all--inf row must return None (never Some with empty entries).
+    for fill in [f32::NAN, f32::NEG_INFINITY] {
+        let masked_all = UnifiedTensor::new(&ctx, &[fill; 16], &[1, 16]);
+        let masked_out = engine
+            .top_logits(
+                &ctx,
+                &masked_all,
+                &[TopAsk {
+                    values: 4,
+                    temperature: 1.0,
+                }],
+                None,
+            )
+            .unwrap();
+        let masked_words = pollster::block_on(masked_out.to_vec(&ctx)).unwrap();
+        assert_eq!(TopRow::parse(&masked_words), [None], "fill={fill}");
+        assert_eq!(TopRow::parse_best(&masked_words), [None], "fill={fill}");
+    }
+
+    // Masked rows (grammar/tool-call constraints) with fewer allowed tokens than `wanted`
+    // must return Some with the allowed entries and exact total (not None from -inf overflow).
+    for vocab in [64usize, 2_000usize] {
+        let mut row = vec![f32::NEG_INFINITY; vocab];
+        let allowed = [(3u32, 4.0f32), (17u32, 6.5f32), (51u32, 5.25f32)];
+        for &(idx, val) in &allowed {
+            row[idx as usize] = val;
+        }
+        let t = UnifiedTensor::new(&ctx, &row, &[1, vocab]);
+        let temp = 0.8f32;
+        let out = engine
+            .top_logits(
+                &ctx,
+                &t,
+                &[TopAsk {
+                    values: 64,
+                    temperature: temp,
+                }],
+                None,
+            )
+            .unwrap();
+        let parsed = TopRow::parse(&pollster::block_on(out.to_vec(&ctx)).unwrap());
+        let top_row = parsed[0]
+            .as_ref()
+            .expect("masked row with 3 allowed values out of 64/2000 must return Some");
+        assert_eq!(
+            top_row.entries,
+            vec![(17, 6.5), (51, 5.25), (3, 4.0)],
+            "vocab={vocab}"
+        );
+        let want_total: f64 = [6.5f64, 5.25, 4.0]
+            .iter()
+            .map(|&v| ((v - 6.5) / f64::from(temp)).exp())
+            .sum();
+        let rel = (f64::from(top_row.total) - want_total).abs() / want_total;
+        assert!(
+            rel < 2e-5,
+            "vocab={vocab}: got total {}, want {want_total} (rel err {rel})",
+            top_row.total
+        );
+    }
+
+    // Positive temperatures below 1e-3 must compute the exact softmax denominator.
+    let small_t = 1e-4f32;
+    let close_vals = [0.0f32, -2e-4, -5e-4, -1e-3];
+    let close_t = UnifiedTensor::new(&ctx, &close_vals, &[1, close_vals.len()]);
+    let close_out = engine
+        .top_logits(
+            &ctx,
+            &close_t,
+            &[TopAsk {
+                values: 4,
+                temperature: small_t,
+            }],
+            None,
+        )
+        .unwrap();
+    let close_rows = TopRow::parse(&pollster::block_on(close_out.to_vec(&ctx)).unwrap());
+    let close_row = close_rows[0].as_ref().expect("small temperature row");
+    let want_total: f64 = close_vals
+        .iter()
+        .map(|&x| (f64::from(x) / f64::from(small_t)).exp())
+        .sum();
+    let rel = (f64::from(close_row.total) - want_total).abs() / want_total;
+    assert!(
+        rel < 2e-5,
+        "temperature {small_t}: got total {}, want {want_total} (rel err {rel})",
+        close_row.total
+    );
+
+    // Negative or non-finite temperature must be rejected.
+    assert!(engine
+        .top_logits(
+            &ctx,
+            &close_t,
+            &[TopAsk {
+                values: 1,
+                temperature: -0.1,
+            }],
+            None,
+        )
+        .is_err());
+    assert!(engine
+        .top_logits(
+            &ctx,
+            &close_t,
+            &[TopAsk {
+                values: 1,
+                temperature: f32::NAN,
+            }],
+            None,
+        )
+        .is_err());
+
+    // A row containing +inf must return None from both parse and parse_best, both
+    // uncapped and with a softcap (raw values checked before cap * tanh(x / cap)).
+    for cap in [None, Some(30.0)] {
+        let mut row = vec![1.0f32; 64];
+        row[19] = f32::INFINITY;
+        let t = UnifiedTensor::new(&ctx, &row, &[1, 64]);
+        let out = engine
+            .top_logits(
+                &ctx,
+                &t,
+                &[TopAsk {
+                    values: 4,
+                    temperature: 1.0,
+                }],
+                cap,
+            )
+            .unwrap();
+        let words = pollster::block_on(out.to_vec(&ctx)).unwrap();
+        assert_eq!(TopRow::parse(&words), [None], "cap={cap:?} +inf parse");
+        assert_eq!(
+            TopRow::parse_best(&words),
+            [None],
+            "cap={cap:?} +inf parse_best"
+        );
+    }
+
+    // Softcap must not revive -inf masked tokens into -cap: 3 allowed + 61 masked
+    // with cap=Some(30.0) and wanted=64 must return only the 3 allowed capped entries.
+    {
+        let cap = 30.0f32;
+        let temp = 0.8f32;
+        let mut row = vec![f32::NEG_INFINITY; 64];
+        let allowed = [(3u32, 4.0f32), (17u32, 6.5f32), (51u32, 5.25f32)];
+        for &(idx, val) in &allowed {
+            row[idx as usize] = val;
+        }
+        let t = UnifiedTensor::new(&ctx, &row, &[1, 64]);
+        let out = engine
+            .top_logits(
+                &ctx,
+                &t,
+                &[TopAsk {
+                    values: 64,
+                    temperature: temp,
+                }],
+                Some(cap),
+            )
+            .unwrap();
+        let words = pollster::block_on(out.to_vec(&ctx)).unwrap();
+        let parsed = TopRow::parse(&words);
+        let top_row = parsed[0]
+            .as_ref()
+            .expect("softcapped masked row with 3 allowed tokens must return Some");
+        let capped = |v: f32| (f64::from(cap) * (f64::from(v) / f64::from(cap)).tanh()) as f32;
+        assert_eq!(top_row.entries.len(), 3, "forbidden -inf tokens revived");
+        let expected = [
+            (17u32, capped(6.5)),
+            (51u32, capped(5.25)),
+            (3u32, capped(4.0)),
+        ];
+        for (got, want) in top_row.entries.iter().zip(&expected) {
+            assert_eq!(got.0, want.0);
+            assert!(
+                (got.1 - want.1).abs() < 1e-5,
+                "got {:?}, want {:?}",
+                got,
+                want
+            );
+        }
+        let want_total: f64 = expected
+            .iter()
+            .map(|&(_, v)| ((f64::from(v) - f64::from(expected[0].1)) / f64::from(temp)).exp())
+            .sum();
+        let rel = (f64::from(top_row.total) - want_total).abs() / want_total;
+        assert!(rel < 2e-5, "got total {}, want {want_total}", top_row.total);
+
+        // An all--inf row with softcap must also return None.
+        let all_masked = UnifiedTensor::new(&ctx, &[f32::NEG_INFINITY; 64], &[1, 64]);
+        let masked_out = engine
+            .top_logits(
+                &ctx,
+                &all_masked,
+                &[TopAsk {
+                    values: 4,
+                    temperature: 1.0,
+                }],
+                Some(cap),
+            )
+            .unwrap();
+        let masked_words = pollster::block_on(masked_out.to_vec(&ctx)).unwrap();
+        assert_eq!(TopRow::parse(&masked_words), [None]);
+        assert_eq!(TopRow::parse_best(&masked_words), [None]);
+    }
 }

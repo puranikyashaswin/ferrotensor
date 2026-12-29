@@ -1,6 +1,7 @@
 //! The two-tap convolution around the sublayers of a draft head (see
 //! draft_conv.wgsl).
 
+use super::fused_decode::to_u32;
 use super::{groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
@@ -23,6 +24,26 @@ pub(super) fn source() -> String {
 }
 
 impl ComputeEngine {
+    /// Compiles the draft-head convolution kernel on first call, returning
+    /// whether this device supports [`draft_conv`](Self::draft_conv).
+    pub fn draft_conv_ready(&self, ctx: &WgpuContext) -> bool {
+        self.draft_conv_kernel(ctx).is_ok()
+    }
+
+    fn draft_conv_kernel(&self, ctx: &WgpuContext) -> Result<&Kernel, String> {
+        self.draft_conv
+            .get_or_init(|| {
+                let mut src = source();
+                if self.immediates {
+                    src = immediate_params(&src);
+                }
+                ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "draft_conv", src))
+                    .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "draft_conv")))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// `out[r] = c0 * x[r] + c1 * x[r - 1]`, plus `residual[r]` when there is one, for
     /// the rows of `x` (`[rows, hidden]`), where the first row of a block has none
     /// before it. The coefficients are those of `base` (`[2, 2, hidden]`: side, tap,
@@ -69,23 +90,12 @@ impl ComputeEngine {
                     t.dtype
                 ));
             }
+            ctx.check_storage_buffer(t.buffer(), name)?;
         }
         if rows == 0 {
             return Ok(());
         }
-        let kernel = self
-            .draft_conv
-            .get_or_init(|| {
-                let mut src = source();
-                if self.immediates {
-                    src = immediate_params(&src);
-                }
-                ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "draft_conv", src))
-                    .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "draft_conv")))
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
+        let kernel = self.draft_conv_kernel(ctx)?;
         to_u32(values)?;
         let params = uniform(
             ctx,

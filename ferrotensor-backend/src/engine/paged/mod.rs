@@ -12,7 +12,10 @@ mod shaders;
 
 pub use shaders::PAGE;
 
-use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, RopeFreqs};
+use super::{
+    check_storage_binding_bytes, check_tensor_binding, grid, groups64, immediate_params,
+    storage_binding_limit, uniform, Arg, ComputeEngine, Kernel, RopeFreqs,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use shaders::{rows_source, selected_source, Variant};
 use std::collections::HashMap;
@@ -118,29 +121,64 @@ fn to_u32(n: usize) -> Result<u32, String> {
 }
 
 /// The table for `spans`, whose rows see the `window` positions up to their own,
-/// or all when it is 0, in passes of at most `slots` pages over all rows.
-fn table(spans: &[PagedSpan<'_>], window: usize, slots: usize) -> Result<Table, String> {
+/// or all when it is 0, in passes of at most `slots` pages over all rows, and
+/// at most `max_entries` total `[u32; 4]` rows+items entries.
+fn table(
+    spans: &[PagedSpan<'_>],
+    window: usize,
+    slots: usize,
+    max_entries: usize,
+) -> Result<Table, String> {
     let mut out = Table::default();
     let mut pass = Pass {
         rows: (0, 0),
         items: (0, 0),
         slots: 0,
     };
+    let check_entries = |rows_len: usize, items_len: usize| -> Result<(), String> {
+        let total = rows_len
+            .checked_add(items_len)
+            .ok_or_else(|| "paged row table entry count overflows".to_string())?;
+        if total > max_entries {
+            return Err(format!(
+                "paged row table needs {total} entries ({} bytes), exceeding the device storage buffer limit of {} entries ({} bytes)",
+                (total as u128) * 16,
+                max_entries,
+                (max_entries as u128) * 16
+            ));
+        }
+        to_u32(total)?;
+        Ok(())
+    };
     for (s, span) in spans.iter().enumerate() {
-        let seen = |r: usize| {
-            let next = span.position + r + 1;
+        let span_end = span
+            .position
+            .checked_add(span.rows)
+            .ok_or_else(|| format!("sequence {s} position + rows overflows"))?;
+        let seen = |r: usize| -> Result<(usize, usize), String> {
+            let own = span
+                .position
+                .checked_add(r)
+                .ok_or_else(|| format!("sequence {s} position overflows"))?;
+            let next = own
+                .checked_add(1)
+                .ok_or_else(|| format!("sequence {s} next position overflows"))?;
             let begin = if window == 0 {
                 0
             } else {
                 next.saturating_sub(window)
             };
             if span.block {
-                (begin.min(span.position), span.position + span.rows)
+                Ok((begin.min(span.position), span_end))
             } else {
-                (begin, next)
+                Ok((begin, next))
             }
         };
-        let page_of = |p: usize| span.pages.get(p.wrapping_sub(span.first_page)).copied();
+        let page_of = |p: usize| {
+            p.checked_sub(span.first_page)
+                .and_then(|i| span.pages.get(i))
+                .copied()
+        };
         // The first row of the span that the current pass has.
         let mut first = 0;
         // Rows side by side read the same pages, so these go page by page.
@@ -148,30 +186,34 @@ fn table(spans: &[PagedSpan<'_>], window: usize, slots: usize) -> Result<Table, 
             if from == to {
                 return Ok(());
             }
-            for page in seen(from).0 / PAGE..=(seen(to - 1).1 - 1) / PAGE {
+            let first_page = seen(from)?.0 / PAGE;
+            let last_page = (seen(to - 1)?.1 - 1) / PAGE;
+            for page in first_page..=last_page {
                 let place = page_of(page).ok_or_else(|| {
                     format!("sequence {s} has no page {page}, which its rows need")
                 })?;
+                let page_pos = page
+                    .checked_mul(PAGE)
+                    .ok_or_else(|| format!("page {page} position overflows"))?;
+                let page_pos_u32 = to_u32(page_pos)?;
                 for r in from..to {
-                    let (begin, end) = seen(r);
-                    let number = page.wrapping_sub(begin / PAGE);
-                    if page >= begin / PAGE && page * PAGE < end {
+                    let (begin, end) = seen(r)?;
+                    let begin_page = begin / PAGE;
+                    if page >= begin_page && page_pos < end {
+                        let number = page - begin_page;
                         let row = out.rows.len() - (to - r);
-                        out.items.push([
-                            to_u32(row)?,
-                            to_u32(number)?,
-                            to_u32(page * PAGE)?,
-                            place,
-                        ]);
+                        check_entries(out.rows.len(), out.items.len().saturating_add(1))?;
+                        out.items
+                            .push([to_u32(row)?, to_u32(number)?, page_pos_u32, place]);
                     }
                 }
             }
             Ok(())
         };
         for r in 0..span.rows {
-            let (begin, end) = seen(r);
+            let (begin, end) = seen(r)?;
             let pages = (end - 1) / PAGE - begin / PAGE + 1;
-            let full = pass.slots as usize + pages > slots.min(MAX_GROUPS);
+            let full = (pass.slots as usize).saturating_add(pages) > slots.min(MAX_GROUPS);
             if pass.rows.1 > 0 && full {
                 list(&mut out, (first, r))?;
                 pass.items.1 = to_u32(out.items.len())? - pass.items.0;
@@ -186,10 +228,17 @@ fn table(spans: &[PagedSpan<'_>], window: usize, slots: usize) -> Result<Table, 
             if pages > MAX_GROUPS {
                 return Err(format!("a row sees {pages} pages, more than a grid has"));
             }
-            let own = span.position + r;
+            let own = span
+                .position
+                .checked_add(r)
+                .ok_or_else(|| format!("sequence {s} position overflows"))?;
             let page = page_of(own / PAGE)
                 .ok_or_else(|| format!("sequence {s} has no page for its position {own}"))?;
-            let place = page as usize * PAGE + own % PAGE;
+            let place = (page as usize)
+                .checked_mul(PAGE)
+                .and_then(|base| base.checked_add(own % PAGE))
+                .ok_or_else(|| format!("sequence {s} cache slot index overflows"))?;
+            check_entries(out.rows.len().saturating_add(1), out.items.len())?;
             out.places.extend([to_u32(own)?, to_u32(place)?]);
             out.rows
                 .push([to_u32(begin)?, to_u32(end)?, pass.slots, to_u32(pages)?]);
@@ -236,14 +285,25 @@ impl PagedRows {
         (heads, head_dim): (usize, usize),
         slots: usize,
     ) -> Result<Self, String> {
-        let table = table(spans, window.unwrap_or(0) as usize, slots)?;
+        let max_bind = storage_binding_limit(ctx);
+        let max_entries = usize::try_from(max_bind / 16).unwrap_or(usize::MAX);
+        let table = table(spans, window.unwrap_or(0) as usize, slots, max_entries)?;
         let rows = table.rows.len();
         if rows == 0 {
             return Err("a step has no rows".into());
         }
+        let places_bytes = (rows as u64)
+            .checked_mul(8)
+            .ok_or_else(|| "paged places buffer size overflows".to_string())?;
+        check_storage_binding_bytes(ctx, "paged row places", places_bytes)?;
         let last = |i: usize| table.items.iter().map(|item| item[i] as usize).max();
         let pages = last(3).map_or(0, |place| place + 1);
         let entries = rows + table.items.len();
+        let table_bytes = (entries as u64)
+            .checked_mul(16)
+            .ok_or_else(|| "paged attention table size overflows".to_string())?;
+        check_storage_binding_bytes(ctx, "paged attention table", table_bytes)?;
+        let rows_u32 = to_u32(rows)?;
         let words: Vec<u32> = table
             .rows
             .iter()
@@ -256,7 +316,7 @@ impl PagedRows {
             .passes
             .iter()
             .map(|pass| Pass {
-                items: (pass.items.0 + rows as u32, pass.items.1),
+                items: (pass.items.0 + rows_u32, pass.items.1),
                 ..*pass
             })
             .collect();
@@ -307,7 +367,12 @@ impl PagedRows {
             (DType::FP16, DType::FP16) => true,
             other => return Err(format!("the cache is {other:?}, not f32 or f16")),
         };
-        let need = self.pages * PAGE * kv_heads * self.head_dim;
+        let need = self
+            .pages
+            .checked_mul(PAGE)
+            .and_then(|v| v.checked_mul(kv_heads))
+            .and_then(|v| v.checked_mul(self.head_dim))
+            .ok_or_else(|| "paged cache element count overflows".to_string())?;
         for t in [k, v] {
             let has: usize = t.shape.iter().product();
             if has < need {
@@ -487,8 +552,8 @@ impl ComputeEngine {
     ///
     /// # Errors
     /// When a tensor has the wrong type or size, when the pages lie outside the
-    /// cache, and when this device cannot run the kernels for the shape. Nothing is
-    /// recorded then.
+    /// cache, when storage bindings or dispatch grids exceed device limits, or when
+    /// this device cannot run the kernels for the shape. Nothing is recorded then.
     pub fn paged_attention(
         &self,
         ctx: &WgpuContext,
@@ -519,19 +584,52 @@ impl ComputeEngine {
         rows.holds("the queries", q, heads * head_dim)?;
         rows.holds("the attention's output", out, heads * head_dim)?;
         let half = rows.check(k, v, kv_heads)?;
+        check_tensor_binding(ctx, "paged attention queries", q)?;
+        check_tensor_binding(ctx, "paged attention output", out)?;
+        check_tensor_binding(ctx, "paged attention keys", k)?;
+        check_tensor_binding(ctx, "paged attention values", v)?;
+        check_tensor_binding(ctx, "paged attention table", &rows.table)?;
         let shape = (heads, kv_heads, head_dim);
         let refused = || format!("this device has no attention over pages for {shape:?}");
         let (variant, parts) = self.paged_variant(shape, half, most).ok_or_else(refused)?;
+        let heads_u32 = to_u32(heads)?;
+        let kv_heads_u32 = to_u32(kv_heads)?;
+        let split_x = u32::try_from(kv_heads)
+            .ok()
+            .and_then(|h| h.checked_mul(parts))
+            .ok_or_else(|| format!("kv_heads {kv_heads} * parts {parts} overflows u32"))?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        // Validate every pass before recording any pass so a failure records nothing.
+        let mut planned = Vec::with_capacity(rows.passes.len());
+        for pass in &rows.passes {
+            let slots = (pass.slots as usize).checked_mul(heads).ok_or_else(|| {
+                format!("paged attention slots overflow ({} * {heads})", pass.slots)
+            })?;
+            let part_bytes = (slots as u64)
+                .checked_mul(head_dim as u64)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "paged attention scratch byte size overflows".to_owned())?;
+            let ml_bytes = (slots as u64)
+                .checked_mul(8)
+                .ok_or_else(|| "paged attention ml scratch byte size overflows".to_owned())?;
+            check_storage_binding_bytes(ctx, "paged attention partial output", part_bytes)?;
+            check_storage_binding_bytes(ctx, "paged attention partial stats", ml_bytes)?;
+            if pass.items.1 > 0 {
+                check_workgroups(split_x, pass.items.1, 1, max_wg)?;
+            }
+            let groups = check_workgroups(heads_u32, pass.rows.1, 1, max_wg)?;
+            planned.push((pass, slots, groups));
+        }
         let kernels = self
             .paged_attention_kernels(ctx, variant)
             .ok_or_else(refused)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        for pass in &rows.passes {
+        for (pass, slots, groups) in planned {
             let params = uniform(
                 ctx,
                 bytemuck::cast_slice(&[
-                    to_u32(heads)?,
-                    to_u32(kv_heads)?,
+                    heads_u32,
+                    kv_heads_u32,
                     parts,
                     scale.to_bits(),
                     pass.rows.0,
@@ -540,16 +638,9 @@ impl ComputeEngine {
                     0,
                 ]),
             );
-            let slots = pass.slots as usize * heads;
             let part = UnifiedTensor::empty(ctx, &[slots, head_dim]);
-            let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
             let ml = UnifiedTensor::empty(ctx, &[slots, 2]);
             if pass.items.1 > 0 {
-                let split_x = u32::try_from(kv_heads)
-                    .ok()
-                    .and_then(|h| h.checked_mul(parts))
-                    .ok_or_else(|| format!("kv_heads {kv_heads} * parts {parts} overflows u32"))?;
-                check_workgroups(split_x, pass.items.1, 1, max_wg)?;
                 let entries: [(u32, &dyn Arg); 7] = [
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -568,8 +659,6 @@ impl ComputeEngine {
                 (6, &params),
                 (7, out.buffer()),
             ];
-            let groups = (to_u32(heads)?, pass.rows.1, 1);
-            check_workgroups(groups.0, groups.1, groups.2, max_wg)?;
             self.run(ctx, &kernels.reduce, &reduce, groups);
         }
         Ok(())
@@ -638,6 +727,20 @@ impl ComputeEngine {
                 ));
             }
         }
+        if selected.dtype != DType::FP32 || !selected.is_u32() {
+            return Err(format!(
+                "selected must be a u32 index tensor (from_u32 or qwen4_index), got {:?} (is_u32={})",
+                selected.dtype,
+                selected.is_u32()
+            ));
+        }
+        if pages.dtype != DType::FP32 || !pages.is_u32() {
+            return Err(format!(
+                "pages must be a u32 page-id tensor (from_u32), got {:?} (is_u32={})",
+                pages.dtype,
+                pages.is_u32()
+            ));
+        }
         if checked_len("selected", selected)? < count {
             return Err(format!("selected holds fewer than {count} positions"));
         }
@@ -654,9 +757,13 @@ impl ComputeEngine {
         let scale = (head_dim as f32).sqrt().recip();
         let limits = ctx.device.limits();
         let max_wg = limits.max_compute_workgroups_per_dimension;
-        let max_bind = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+        let max_bind = storage_binding_limit(ctx);
+        check_tensor_binding(ctx, "selected paged attention keys", k)?;
+        check_tensor_binding(ctx, "selected paged attention values", v)?;
+        check_tensor_binding(ctx, "selected paged attention query", q)?;
+        check_tensor_binding(ctx, "selected paged attention output", out)?;
+        check_tensor_binding(ctx, "selected paged attention indices", selected)?;
+        check_tensor_binding(ctx, "selected paged attention pages", pages)?;
         let y_groups = kv_heads
             .checked_mul(parts)
             .ok_or_else(|| "selected paged attention dispatch height overflows".to_string())?;
@@ -731,6 +838,11 @@ impl ComputeEngine {
         rows.holds("the keys", keys, width)?;
         rows.holds("the values", values, width)?;
         let half = rows.check(k, v, kv_heads)?;
+        check_tensor_binding(ctx, "paged_store cache keys", k)?;
+        check_tensor_binding(ctx, "paged_store cache values", v)?;
+        check_tensor_binding(ctx, "paged_store places", &rows.places)?;
+        check_tensor_binding(ctx, "paged_store keys", keys)?;
+        check_tensor_binding(ctx, "paged_store values", values)?;
         let kernels = self.paged_row_kernels(ctx, half)?;
         let params = uniform(
             ctx,
@@ -777,9 +889,17 @@ impl ComputeEngine {
                 "paged_rope needs a nonzero even head_dim, got {head_dim}"
             ));
         }
+        if let Some(freqs) = inv_freq {
+            freqs
+                .check(head_dim)
+                .map_err(|e| format!("paged_rope: {e}"))?;
+        }
         let heads = x.shape.iter().product::<usize>() / (rows.rows * head_dim).max(1);
         rows.holds("the rows to rotate", x, heads * head_dim)?;
         rows.holds("the rotated rows", out, heads * head_dim)?;
+        check_tensor_binding(ctx, "paged_rope places", &rows.places)?;
+        check_tensor_binding(ctx, "paged_rope input", x)?;
+        check_tensor_binding(ctx, "paged_rope output", out)?;
         let kernels = self.paged_row_kernels(ctx, false)?;
         let params = uniform(
             ctx,
@@ -831,7 +951,12 @@ impl ComputeEngine {
         let head_dim = rows.head_dim;
         let end = heads.first + (heads.q_heads + 2 * heads.kv_heads) * head_dim;
         let sized = heads.first.is_multiple_of(4) && heads.width.is_multiple_of(4);
-        if !head_dim.is_multiple_of(8) || !sized || end > heads.width || heads.kv_heads == 0 {
+        if head_dim == 0
+            || !head_dim.is_multiple_of(8)
+            || !sized
+            || end > heads.width
+            || heads.kv_heads == 0
+        {
             return Err(format!(
                 "heads of {head_dim} values from {} on do not fit rows of {}",
                 heads.first, heads.width
@@ -851,6 +976,14 @@ impl ComputeEngine {
             None => return Err("the queries have nowhere to go".into()),
         }
         let half = rows.check(k, v, heads.kv_heads)?;
+        check_tensor_binding(ctx, "paged_split_heads cache keys", k)?;
+        check_tensor_binding(ctx, "paged_split_heads cache values", v)?;
+        check_tensor_binding(ctx, "paged_split_heads places", &rows.places)?;
+        check_tensor_binding(ctx, "paged_split_heads joined", joined)?;
+        check_tensor_binding(ctx, "paged_split_heads norms", heads.norms)?;
+        if let Some(q) = q {
+            check_tensor_binding(ctx, "paged_split_heads queries", q)?;
+        }
         let kernels = self.paged_row_kernels(ctx, half)?;
         let params = uniform(
             ctx,
@@ -958,7 +1091,7 @@ mod tests {
         // A sequence that decodes at position 300 with a window of 200, and two rows
         // of a prompt across the end of a page.
         let spans = [span(300, 1, 0, &[7, 3, 9]), span(127, 2, 0, &[4, 5])];
-        let got = table(&spans, 200, 1000).expect("a table");
+        let got = table(&spans, 200, 1000, usize::MAX).expect("a table");
         assert_eq!(
             got.places,
             [300, 9 * 128 + 44, 127, 4 * 128 + 127, 128, 5 * 128]
@@ -993,7 +1126,7 @@ mod tests {
                 span(900, 1, 0, &pages),
                 span(5, 3, 0, &pages),
             ];
-            let got = table(&spans, window, slots).expect("a table");
+            let got = table(&spans, window, slots, usize::MAX).expect("a table");
             assert_eq!(got.rows.len(), 44);
             let mut row = 0;
             let mut item = 0;
@@ -1029,7 +1162,7 @@ mod tests {
             block: true,
             ..span(127, 3, 0, &[4, 5])
         };
-        let got = table(&[block], 10, 1000).expect("a table");
+        let got = table(&[block], 10, 1000, usize::MAX).expect("a table");
         let own = [127, 4 * 128 + 127, 128, 5 * 128, 129, 5 * 128 + 1];
         assert_eq!(got.places, own);
         assert_eq!(
@@ -1046,7 +1179,7 @@ mod tests {
         ];
         assert_eq!(got.items, items);
         // A window shorter than the block takes none of it away.
-        let got = table(&[block], 2, 1000).expect("a table");
+        let got = table(&[block], 2, 1000, usize::MAX).expect("a table");
         let seen: Vec<[u32; 2]> = got.rows.iter().map(|r| [r[0], r[1]]).collect();
         assert_eq!(seen, [[126, 130], [127, 130], [127, 130]]);
     }
@@ -1054,15 +1187,33 @@ mod tests {
     #[test]
     fn a_missing_page_is_an_error() {
         // With a window the pages before it need not be there.
-        assert!(table(&[span(400, 1, 2, &[1, 2])], 100, 10).is_ok());
+        assert!(table(&[span(400, 1, 2, &[1, 2])], 100, 10, usize::MAX).is_ok());
         for (spans, window) in [
             (span(400, 1, 2, &[1, 2]), 0),
             (span(400, 1, 2, &[1, 2]), 200),
             (span(400, 1, 0, &[1, 2, 3]), 0),
             (span(383, 2, 0, &[1, 2, 3]), 0),
         ] {
-            assert!(table(&[spans], window, 10).is_err(), "{spans:?} {window}");
+            assert!(
+                table(&[spans], window, 10, usize::MAX).is_err(),
+                "{spans:?} {window}"
+            );
         }
+    }
+
+    #[test]
+    fn table_rejects_position_overflow_and_storage_binding_limit() {
+        // Position near usize::MAX must return Err instead of wrapping or panicking.
+        assert!(table(&[span(usize::MAX, 1, 0, &[0])], 0, 10, usize::MAX).is_err());
+        assert!(table(&[span(usize::MAX - 1, 2, 0, &[0])], 0, 10, usize::MAX).is_err());
+        // Oversized row+item entry count must fail cleanly before GPU upload.
+        let pages: Vec<u32> = (0..512).collect();
+        let big = span(0, 1024, 0, &pages);
+        // 1024 rows across 8 pages produce 1024 + ~4608 entries > 500 entries.
+        assert!(table(&[big], 0, 10_000, 500).is_err());
+        // 65,536 causal rows need ~16.8M entries (~257 MiB), exceeding 128 MiB (8,388,608 entries).
+        let huge = span(0, 65_536, 0, &pages);
+        assert!(table(&[huge], 0, 65_535, (128 << 20) / 16).is_err());
     }
 
     #[test]
