@@ -23,7 +23,7 @@
 /// and 14), one value per look-back. The reference draws them with NumPy:
 /// `numpy.random.default_rng(10007 * layer_id).integers(0, bound, size=4,
 /// dtype=int64) * 2 + 1`, where `bound = (i64::MAX / 99_092) / 2` and 99,092 is
-/// the compressed vocabulary size ([`ferrotensor_loader::engram_vocab`]).
+/// the compressed vocabulary size (`engram_compressed_vocab_size`).
 /// Odd, and small enough that `id * multiplier` fits in an `i64` for every
 /// compressed id.
 pub const DEEPSEEK_V41_FLASH_MULTIPLIERS: [[i64; 4]; 2] = [

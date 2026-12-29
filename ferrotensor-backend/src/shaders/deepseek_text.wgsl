@@ -16,7 +16,6 @@
 const DT_HC: u32 = 4u;
 const DT_MIX: u32 = 24u; // (2 + DT_HC) * DT_HC numbers of a row of dt_mixes
 const DT_THREADS: u32 = 128u;
-const DT_LOW: f32 = -1.0e30;
 const DT_NONE: u32 = 0xffffffffu; // an unused place of a table
 const DT_STORE: u32 = 0x80000000u; // this bit: a position of the store
 const DT_MOST: u32 = 1024u; // most positions a query reads
@@ -56,6 +55,34 @@ fn dt_add_up(li: u32, v: vec4<f32>) -> vec4<f32> {
 
 fn dt_sigmoid(v: vec4<f32>) -> vec4<f32> {
     return 1.0 / (1.0 + exp(-v));
+}
+
+fn dt_is_nan(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// Runtime canonical qNaN bits built from dt[1].w (always 0) so SPIR-V never
+// folds a compile-time OpConstant %float NaN.
+fn dt_nan_bits() -> u32 {
+    return 0x7fc00000u | (dt[1].w & 1u);
+}
+
+// Preserves NaN (canonical qNaN) and +/-inf in u32 domain after float ops.
+fn dt_keep_non_finite(orig: f32, rounded: f32) -> f32 {
+    let ob = bitcast<u32>(orig);
+    let abs_b = ob & 0x7fffffffu;
+    let is_nan = abs_b > 0x7f800000u;
+    let is_inf = abs_b == 0x7f800000u;
+    let keep = select(bitcast<u32>(rounded), ob, is_inf);
+    return bitcast<f32>(select(keep, dt_nan_bits(), is_nan));
+}
+
+fn dt_finite_or_zero(v: vec4<f32>) -> vec4<f32> {
+    let fx = select(0.0, v.x, (bitcast<u32>(v.x) & 0x7fffffffu) < 0x7f800000u);
+    let fy = select(0.0, v.y, (bitcast<u32>(v.y) & 0x7fffffffu) < 0x7f800000u);
+    let fz = select(0.0, v.z, (bitcast<u32>(v.z) & 0x7fffffffu) < 0x7f800000u);
+    let fw = select(0.0, v.w, (bitcast<u32>(v.w) & 0x7fffffffu) < 0x7f800000u);
+    return vec4<f32>(fx, fy, fz, fw);
 }
 
 // dt: rows, vec4s of a row of the stream (all copies), rounds of the mixing, 0;
@@ -212,39 +239,59 @@ fn dt_attend(
     let q0 = (row * dt[0].y + head) * width;
     let sink = dt_f[head];
     var most = sink;
+    var has_nan = select(0.0, 1.0, dt_is_nan(sink));
     for (var p = li; p < places; p += DT_THREADS) {
         let at = dt_at[row * places + p];
-        var s = DT_LOW;
+        var s = 0.0;
         if (at != DT_NONE) {
-            s = 0.0;
             for (var c = 0u; c < width; c++) { s += dot(dt_x[q0 + c], dt_value(at, width, c)); }
             s *= bitcast<f32>(dt[1].x);
+            if (dt_is_nan(s)) {
+                has_nan = 1.0;
+            } else {
+                most = select(max(most, s), s, dt_is_nan(most));
+            }
         }
         dt_score[p] = s;
-        most = max(most, s);
     }
-    dt_red[li] = vec4<f32>(most, 0.0, 0.0, 0.0);
+    dt_red[li] = vec4<f32>(most, has_nan, 0.0, 0.0);
     workgroupBarrier();
     for (var s = DT_THREADS / 2u; s > 0u; s >>= 1u) {
-        if (li < s) { dt_red[li].x = max(dt_red[li].x, dt_red[li + s].x); }
+        if (li < s) {
+            dt_red[li].x = max(dt_red[li].x, dt_red[li + s].x);
+            dt_red[li].y = max(dt_red[li].y, dt_red[li + s].y);
+        }
         workgroupBarrier();
     }
     let top = dt_red[0].x;
+    let any_nan = dt_red[0].y > 0.0;
     workgroupBarrier();
     var sum = 0.0;
     for (var p = li; p < places; p += DT_THREADS) {
-        let e = select(0.0, exp(dt_score[p] - top), dt_score[p] > DT_LOW);
+        let at = dt_at[row * places + p];
+        let e = select(0.0, exp(dt_score[p] - top), at != DT_NONE);
         dt_score[p] = e;
         sum += e;
     }
     let all = dt_add_up(li, vec4<f32>(sum, 0.0, 0.0, 0.0)).x + exp(sink - top);
+    let poison = any_nan || dt_is_nan(all);
+    let nan_u = dt_nan_bits();
     for (var c = li; c < width; c += DT_THREADS) {
         var o = vec4<f32>();
         for (var p = 0u; p < places; p++) {
-            let e = dt_score[p];
-            if (e > 0.0) { o += e * dt_value(dt_at[row * places + p], width, c); }
+            let at = dt_at[row * places + p];
+            if (at != DT_NONE) {
+                let e = dt_score[p];
+                if (!(e == 0.0)) { o += e * dt_value(at, width, c); }
+            }
         }
-        dt_h[q0 + c] = o / all;
+        let raw = o / all;
+        dt_h[q0 + c] = vec4<f32>(
+            bitcast<f32>(select(bitcast<u32>(raw.x), nan_u, poison || dt_is_nan(raw.x))),
+            bitcast<f32>(select(bitcast<u32>(raw.y), nan_u, poison || dt_is_nan(raw.y))),
+            bitcast<f32>(select(bitcast<u32>(raw.z), nan_u, poison || dt_is_nan(raw.z))),
+            bitcast<f32>(select(bitcast<u32>(raw.w), nan_u, poison || dt_is_nan(raw.w))),
+        );
     }
 }
 
@@ -285,15 +332,25 @@ fn dt_round(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroup
     if (group >= dt[0].x) { return; }
     let size = dt[0].y;
     var most = vec4<f32>();
-    for (var i = 0u; i < size; i++) { most = max(most, abs(dt_h[group * size + i])); }
+    for (var i = 0u; i < size; i++) {
+        most = max(most, abs(dt_finite_or_zero(dt_h[group * size + i])));
+    }
     let top = max(max(most.x, most.y), max(most.z, most.w));
     if (dt[0].z == 0u) {
         let e = dt_exponent_above(max(top, 1e-4) * (1.0 / 448.0));
         let up = dt_pow2(vec4<i32>(e));
         let down = dt_pow2(vec4<i32>(-e));
         for (var i = 0u; i < size; i++) {
-            let v = clamp(dt_h[group * size + i] * down, vec4<f32>(-448.0), vec4<f32>(448.0));
-            dt_h[group * size + i] = dt_e4m3(v) * up;
+            let orig = dt_h[group * size + i];
+            let fin = dt_finite_or_zero(orig);
+            let v = clamp(fin * down, vec4<f32>(-448.0), vec4<f32>(448.0));
+            let r = dt_e4m3(v) * up;
+            dt_h[group * size + i] = vec4<f32>(
+                dt_keep_non_finite(orig.x, r.x),
+                dt_keep_non_finite(orig.y, r.y),
+                dt_keep_non_finite(orig.z, r.z),
+                dt_keep_non_finite(orig.w, r.w),
+            );
         }
         return;
     }
@@ -305,8 +362,16 @@ fn dt_round(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroup
         scale = dt_e4m3(vec4<f32>(min(max(top, 0.01171875) / 6.0, 448.0))).x;
     }
     for (var i = 0u; i < size; i++) {
-        let v = clamp(dt_h[group * size + i] / scale, vec4<f32>(-6.0), vec4<f32>(6.0));
-        dt_h[group * size + i] = dt_e2m1(v) * scale;
+        let orig = dt_h[group * size + i];
+        let fin = dt_finite_or_zero(orig);
+        let v = clamp(fin / scale, vec4<f32>(-6.0), vec4<f32>(6.0));
+        let r = dt_e2m1(v) * scale;
+        dt_h[group * size + i] = vec4<f32>(
+            dt_keep_non_finite(orig.x, r.x),
+            dt_keep_non_finite(orig.y, r.y),
+            dt_keep_non_finite(orig.z, r.z),
+            dt_keep_non_finite(orig.w, r.w),
+        );
     }
 }
 
@@ -320,13 +385,19 @@ fn dt_scores(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgrou
     let row = i / dt[0].w;
     let key = (i % dt[0].w) * dt[0].z;
     var score = 0.0;
+    var has_nan = false;
     for (var h = 0u; h < dt[0].y; h++) {
         let q = (row * dt[0].y + h) * dt[0].z;
         var s = 0.0;
         for (var c = 0u; c < dt[0].z; c++) { s += dot(dt_x[q + c], dt_w[key + c]); }
-        score += max(s, 0.0) * dt_f[row * dt[0].y + h];
+        let w = dt_f[row * dt[0].y + h];
+        if (dt_is_nan(s) || dt_is_nan(w)) {
+            has_nan = true;
+        }
+        score += max(s, 0.0) * w;
     }
-    dt_out[i] = score;
+    let out_nan = has_nan || dt_is_nan(score);
+    dt_out[i] = bitcast<f32>(select(bitcast<u32>(score), dt_nan_bits(), out_nan));
 }
 
 // dt: groups, rows of a group, values of a row, 0.
@@ -376,7 +447,17 @@ fn dt_lookup(
     let n = f32(4u * width);
     let eps = bitcast<f32>(dt[1].x);
     let match_ = all.x * inverseSqrt(all.y / n + eps) * inverseSqrt(all.z / n + eps) * inverseSqrt(n);
+    let match_nan = dt_is_nan(match_);
     let root = sqrt(max(abs(match_), 1e-6));
     let gate = 1.0 / (1.0 + exp(-select(root, -root, match_ < 0.0)));
-    for (var c = li; c < width; c += DT_THREADS) { dt_h[h0 + c] += gate * dt_x[value0 + c]; }
+    let nan_u = dt_nan_bits();
+    for (var c = li; c < width; c += DT_THREADS) {
+        let updated = dt_h[h0 + c] + gate * dt_x[value0 + c];
+        dt_h[h0 + c] = vec4<f32>(
+            bitcast<f32>(select(bitcast<u32>(updated.x), nan_u, match_nan || dt_is_nan(updated.x))),
+            bitcast<f32>(select(bitcast<u32>(updated.y), nan_u, match_nan || dt_is_nan(updated.y))),
+            bitcast<f32>(select(bitcast<u32>(updated.z), nan_u, match_nan || dt_is_nan(updated.z))),
+            bitcast<f32>(select(bitcast<u32>(updated.w), nan_u, match_nan || dt_is_nan(updated.w))),
+        );
+    }
 }

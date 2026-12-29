@@ -1131,6 +1131,48 @@ impl WgpuContext {
         self.pool.tracker()
     }
 
+    /// Largest single storage buffer binding this device accepts (at most `u32::MAX`).
+    #[must_use]
+    pub fn max_storage_binding_bytes(&self) -> u64 {
+        let limits = self.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX))
+    }
+
+    /// Ensures a single storage binding of `bytes` fits within `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming `what` when `bytes` exceeds `limit`.
+    pub fn check_storage_binding_limit(bytes: u64, limit: u64, what: &str) -> Result<(), String> {
+        if bytes > limit {
+            return Err(format!(
+                "{what} takes {bytes} bytes, above the {limit} of one storage binding"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ensures a single storage binding of `bytes` fits within this device's limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming `what` when `bytes` exceeds [`Self::max_storage_binding_bytes`].
+    pub fn check_storage_binding_bytes(&self, bytes: u64, what: &str) -> Result<(), String> {
+        Self::check_storage_binding_limit(bytes, self.max_storage_binding_bytes(), what)
+    }
+
+    /// Ensures `buffer` fits within one storage binding on this device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming `what` when `buffer.size()` exceeds [`Self::max_storage_binding_bytes`].
+    pub fn check_storage_buffer(&self, buffer: &wgpu::Buffer, what: &str) -> Result<(), String> {
+        self.check_storage_binding_bytes(buffer.size(), what)
+    }
+
     /// Totals of the GPU work recorded and waited for on this context.
     pub fn gpu_counters(&self) -> GpuCounterSnapshot {
         let mut snapshot = self.counters.snapshot();

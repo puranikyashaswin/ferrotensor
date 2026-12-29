@@ -39,6 +39,12 @@ fn grid_2d_rows(what: &str, x: usize, rows: usize) -> Result<(u32, u32, u32), St
     Ok((x as u32, MAX_DISPATCH_DIM as u32, z as u32))
 }
 
+fn f32_bytes(elems: usize, what: &str) -> Result<u64, String> {
+    (elems as u64)
+        .checked_mul(4)
+        .ok_or_else(|| format!("{what}: byte size overflow"))
+}
+
 fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
     let got = t.shape.iter().product::<usize>();
     if t.dtype != DType::FP32 || got != want {
@@ -168,10 +174,30 @@ impl ComputeEngine {
         (projection, coefficients): (&UnifiedTensor, &UnifiedTensor),
         (rounds, eps): (usize, f32),
     ) -> Result<UnifiedTensor, String> {
-        let all = DEEPSEEK_COPIES * s.dim;
-        holds("the stream", stream, s.rows * all)?;
-        holds("the projection", projection, DEEPSEEK_MIXES * all)?;
+        let all = DEEPSEEK_COPIES
+            .checked_mul(s.dim)
+            .ok_or_else(|| "deepseek_mixes: dim overflow".to_string())?;
+        let stream_elems = s
+            .rows
+            .checked_mul(all)
+            .ok_or_else(|| "deepseek_mixes: stream size overflow".to_string())?;
+        let proj_elems = DEEPSEEK_MIXES
+            .checked_mul(all)
+            .ok_or_else(|| "deepseek_mixes: projection size overflow".to_string())?;
+        let out_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_MIXES)
+            .ok_or_else(|| "deepseek_mixes: output size overflow".to_string())?;
+        holds("the stream", stream, stream_elems)?;
+        holds("the projection", projection, proj_elems)?;
         holds("the coefficients", coefficients, 4 + DEEPSEEK_MIXES)?;
+        ctx.check_storage_buffer(stream.buffer(), "deepseek_mixes stream")?;
+        ctx.check_storage_buffer(projection.buffer(), "deepseek_mixes projection")?;
+        ctx.check_storage_buffer(coefficients.buffer(), "deepseek_mixes coefficients")?;
+        ctx.check_storage_binding_bytes(
+            f32_bytes(out_elems, "deepseek_mixes output")?,
+            "deepseek_mixes output",
+        )?;
         let out = UnifiedTensor::empty(ctx, &[s.rows, DEEPSEEK_MIXES]);
         let groups = grid_1d("deepseek_mixes", s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(all / 4)?, to_u32(rounds)?, 0];
@@ -207,9 +233,29 @@ impl ComputeEngine {
         if !s.dim.is_multiple_of(4) {
             return Err(format!("stream dim {} must be a multiple of 4", s.dim));
         }
-        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
-        holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
+        let stream_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_COPIES)
+            .and_then(|n| n.checked_mul(s.dim))
+            .ok_or_else(|| "deepseek_merge: stream size overflow".to_string())?;
+        let mixes_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_MIXES)
+            .ok_or_else(|| "deepseek_merge: mixes size overflow".to_string())?;
+        let out_elems = s
+            .rows
+            .checked_mul(s.dim)
+            .ok_or_else(|| "deepseek_merge: output size overflow".to_string())?;
+        holds("the stream", stream, stream_elems)?;
+        holds("the mixes", mixes, mixes_elems)?;
         holds("the norm", weight, s.dim)?;
+        ctx.check_storage_buffer(stream.buffer(), "deepseek_merge stream")?;
+        ctx.check_storage_buffer(weight.buffer(), "deepseek_merge weight")?;
+        ctx.check_storage_buffer(mixes.buffer(), "deepseek_merge mixes")?;
+        ctx.check_storage_binding_bytes(
+            f32_bytes(out_elems, "deepseek_merge output")?,
+            "deepseek_merge output",
+        )?;
         let out = UnifiedTensor::empty(ctx, &[s.rows, s.dim]);
         let groups = grid_1d("deepseek_merge", s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
@@ -244,9 +290,25 @@ impl ComputeEngine {
         if !s.dim.is_multiple_of(4) {
             return Err(format!("stream dim {} must be a multiple of 4", s.dim));
         }
-        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
-        holds("the mixes", mixes, s.rows * DEEPSEEK_MIXES)?;
-        holds("the output", x, s.rows * s.dim)?;
+        let stream_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_COPIES)
+            .and_then(|n| n.checked_mul(s.dim))
+            .ok_or_else(|| "deepseek_spread: stream size overflow".to_string())?;
+        let mixes_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_MIXES)
+            .ok_or_else(|| "deepseek_spread: mixes size overflow".to_string())?;
+        let x_elems = s
+            .rows
+            .checked_mul(s.dim)
+            .ok_or_else(|| "deepseek_spread: output size overflow".to_string())?;
+        holds("the stream", stream, stream_elems)?;
+        holds("the mixes", mixes, mixes_elems)?;
+        holds("the output", x, x_elems)?;
+        ctx.check_storage_buffer(x.buffer(), "deepseek_spread output")?;
+        ctx.check_storage_buffer(mixes.buffer(), "deepseek_spread mixes")?;
+        ctx.check_storage_buffer(stream.buffer(), "deepseek_spread stream")?;
         let items = s
             .rows
             .checked_mul(s.dim / 4)
@@ -280,11 +342,22 @@ impl ComputeEngine {
         (table, back): (&UnifiedTensor, bool),
         vectors: &UnifiedTensor,
     ) -> Result<(), String> {
-        holds("the vectors", vectors, v.rows * v.each * v.dim)?;
-        holds("the angles", table, v.rows * v.turned)?;
+        let vec_elems = v
+            .rows
+            .checked_mul(v.each)
+            .and_then(|n| n.checked_mul(v.dim))
+            .ok_or_else(|| "deepseek_turn: vector size overflow".to_string())?;
+        let angle_elems = v
+            .rows
+            .checked_mul(v.turned)
+            .ok_or_else(|| "deepseek_turn: angle table size overflow".to_string())?;
+        holds("the vectors", vectors, vec_elems)?;
+        holds("the angles", table, angle_elems)?;
         if v.turned > v.dim || !v.turned.is_multiple_of(2) {
             return Err(format!("{v:?} cannot be turned"));
         }
+        ctx.check_storage_buffer(table.buffer(), "deepseek_turn angles")?;
+        ctx.check_storage_buffer(vectors.buffer(), "deepseek_turn vectors")?;
         let items = v
             .rows
             .checked_mul(v.each)
@@ -329,12 +402,19 @@ impl ComputeEngine {
                 queries.shape, table.shape
             ));
         };
-        holds("the queries", queries, rows * heads * dim)?;
+        let q_elems = rows
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or_else(|| "deepseek_attend: query size overflow".to_string())?;
+        let table_words = rows
+            .checked_mul(places)
+            .ok_or_else(|| "deepseek_attend: table size overflow".to_string())?;
+        let table_bytes = f32_bytes(table_words, "deepseek_attend table")?;
+        holds("the queries", queries, q_elems)?;
         holds("the sinks", sinks, heads)?;
-        if table.size_in_bytes() != (rows * places * 4) as u64 {
+        if table.size_in_bytes() != table_bytes {
             return Err(format!(
-                "table must hold {} u32 words, got {} bytes",
-                rows * places,
+                "table must hold {table_words} u32 words, got {} bytes",
                 table.size_in_bytes()
             ));
         }
@@ -357,6 +437,17 @@ impl ComputeEngine {
                 "{rows} rows of heads of {dim}, a table of {of} x {places}"
             ));
         }
+        ctx.check_storage_buffer(queries.buffer(), "deepseek_attend queries")?;
+        ctx.check_storage_buffer(window.buffer(), "deepseek_attend window")?;
+        if let Some(store) = store {
+            ctx.check_storage_buffer(store.buffer(), "deepseek_attend store")?;
+        }
+        ctx.check_storage_buffer(sinks.buffer(), "deepseek_attend sinks")?;
+        ctx.check_storage_buffer(table.buffer(), "deepseek_attend table")?;
+        ctx.check_storage_binding_bytes(
+            f32_bytes(q_elems, "deepseek_attend output")?,
+            "deepseek_attend output",
+        )?;
         let groups = grid_2d_rows("deepseek_attend", heads, rows)?;
         let out = UnifiedTensor::empty(ctx, &[rows, heads, dim]);
         let words = [
@@ -402,6 +493,7 @@ impl ComputeEngine {
         if !values.shape.last().is_some_and(|n| n.is_multiple_of(size)) {
             return Err(format!("{:?} has no whole groups of {size}", values.shape));
         }
+        ctx.check_storage_buffer(values.buffer(), "deepseek_round values")?;
         let groups = grid_64("deepseek_round", all / size)?;
         let words = [to_u32(all / size)?, to_u32(size / 4)?, code, 0];
         let params = params(ctx, words, [0; 4]);
@@ -432,15 +524,32 @@ impl ComputeEngine {
                 queries.shape, keys.shape
             ));
         };
-        holds("the queries", queries, rows * heads * dim)?;
-        holds("the keys", keys, positions * of)?;
-        holds("the weights of the heads", by_head, rows * heads)?;
+        let q_elems = rows
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or_else(|| "deepseek_index_scores: query size overflow".to_string())?;
+        let k_elems = positions
+            .checked_mul(of)
+            .ok_or_else(|| "deepseek_index_scores: key size overflow".to_string())?;
+        let w_elems = rows
+            .checked_mul(heads)
+            .ok_or_else(|| "deepseek_index_scores: head weight size overflow".to_string())?;
+        holds("the queries", queries, q_elems)?;
+        holds("the keys", keys, k_elems)?;
+        holds("the weights of the heads", by_head, w_elems)?;
         if of != dim || !dim.is_multiple_of(4) {
             return Err(format!("queries of {dim} values and keys of {of}"));
         }
         let items = rows
             .checked_mul(positions)
             .ok_or_else(|| "deepseek_index_scores: work size overflow".to_string())?;
+        ctx.check_storage_buffer(queries.buffer(), "deepseek_index_scores queries")?;
+        ctx.check_storage_buffer(keys.buffer(), "deepseek_index_scores keys")?;
+        ctx.check_storage_buffer(by_head.buffer(), "deepseek_index_scores by_head")?;
+        ctx.check_storage_binding_bytes(
+            f32_bytes(items, "deepseek_index_scores output")?,
+            "deepseek_index_scores output",
+        )?;
         let groups = grid_64("deepseek_index_scores", items)?;
         let out = UnifiedTensor::empty(ctx, &[rows, positions]);
         let words = [
@@ -479,8 +588,11 @@ impl ComputeEngine {
         let &[rows, dim] = &values.shape[..] else {
             return Err(format!("values {:?} to pool", values.shape));
         };
-        holds("the values", values, rows * dim)?;
-        holds("the gates", gates, rows * dim)?;
+        let in_elems = rows
+            .checked_mul(dim)
+            .ok_or_else(|| "deepseek_pool: input size overflow".to_string())?;
+        holds("the values", values, in_elems)?;
+        holds("the gates", gates, in_elems)?;
         let groups = rows.checked_div(ratio).unwrap_or(0);
         if groups == 0 {
             return Err(format!("{rows} rows to pool in groups of {ratio}"));
@@ -488,6 +600,12 @@ impl ComputeEngine {
         let items = groups
             .checked_mul(dim)
             .ok_or_else(|| "deepseek_pool: work size overflow".to_string())?;
+        ctx.check_storage_buffer(values.buffer(), "deepseek_pool values")?;
+        ctx.check_storage_buffer(gates.buffer(), "deepseek_pool gates")?;
+        ctx.check_storage_binding_bytes(
+            f32_bytes(items, "deepseek_pool output")?,
+            "deepseek_pool output",
+        )?;
         let dispatch = grid_64("deepseek_pool", items)?;
         let out = UnifiedTensor::empty(ctx, &[groups, dim]);
         let words = [to_u32(groups)?, to_u32(ratio)?, to_u32(dim)?, 0];
@@ -522,9 +640,25 @@ impl ComputeEngine {
         if !s.dim.is_multiple_of(4) {
             return Err(format!("stream dim {} must be a multiple of 4", s.dim));
         }
-        holds("the stream", stream, s.rows * DEEPSEEK_COPIES * s.dim)?;
-        holds("the lookup", found, s.rows * (DEEPSEEK_COPIES + 1) * s.dim)?;
-        holds("the weights of the match", weight, DEEPSEEK_COPIES * s.dim)?;
+        let stream_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_COPIES)
+            .and_then(|n| n.checked_mul(s.dim))
+            .ok_or_else(|| "deepseek_lookup: stream size overflow".to_string())?;
+        let found_elems = s
+            .rows
+            .checked_mul(DEEPSEEK_COPIES + 1)
+            .and_then(|n| n.checked_mul(s.dim))
+            .ok_or_else(|| "deepseek_lookup: lookup size overflow".to_string())?;
+        let weight_elems = DEEPSEEK_COPIES
+            .checked_mul(s.dim)
+            .ok_or_else(|| "deepseek_lookup: weight size overflow".to_string())?;
+        holds("the stream", stream, stream_elems)?;
+        holds("the lookup", found, found_elems)?;
+        holds("the weights of the match", weight, weight_elems)?;
+        ctx.check_storage_buffer(found.buffer(), "deepseek_lookup found")?;
+        ctx.check_storage_buffer(weight.buffer(), "deepseek_lookup weight")?;
+        ctx.check_storage_buffer(stream.buffer(), "deepseek_lookup stream")?;
         let groups = grid_2d_rows("deepseek_lookup", DEEPSEEK_COPIES, s.rows)?;
         let words = [to_u32(s.rows)?, to_u32(s.dim / 4)?, 0, 0];
         let params = params(ctx, words, [s.eps.to_bits(), 0, 0, 0]);

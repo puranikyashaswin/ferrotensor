@@ -142,7 +142,9 @@ jobs:
           FERROTENSOR_DEEPSEEK_MOE_FIXTURE: ${{ runner.temp }}/deepseek-moe-fixture
           FERROTENSOR_DEEPSEEK_TEXT_FIXTURE: ${{ runner.temp }}/deepseek-text-fixture
           FERROTENSOR_REQUIRE_FIXTURES: "1"
-        run: cargo test --release --workspace -- --ignored --test-threads=1
+        # Skip only the external full-checkpoint parity test, which needs the
+        # published checkpoint on disk and fails under FERROTENSOR_REQUIRE_FIXTURES=1.
+        run: cargo test --release --workspace -- --ignored --test-threads=1 --skip the_published_weights_give_what_the_reference_gives
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and
       # the model `merge` writes from it the same logits in transformers. The

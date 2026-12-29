@@ -19,7 +19,7 @@ fn mo_4bit_dot(w: u32, scale: u32, x0: vec4<f32>, x1: vec4<f32>, x_sum: f32) -> 
     let q1 = mo_fp4((vec4<u32>(w) >> vec4<u32>(16u, 20u, 24u, 28u)));
     let sbits = select(
         select(scale << 23u, 0x00400000u, scale == 0u),
-        0x7fc00000u,
+        0x7fc00000u | (mo_params._pad0 & 1u),
         scale == 255u,
     );
     return (dot(x0, q0) + dot(x1, q1)) * bitcast<f32>(sbits);

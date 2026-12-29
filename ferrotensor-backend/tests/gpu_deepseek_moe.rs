@@ -21,11 +21,14 @@ mod gpu_lock;
 mod st;
 mod support;
 
-use ferrotensor_backend::mxfp::{fp8_blocks_to_f16, mxfp4_to_f16};
+use ferrotensor_backend::mxfp::{e2m1_to_f32, e4m3_to_f32, e8m0_to_f32};
 use ferrotensor_backend::{
-    moe_route_sqrt_softplus, ComputeEngine, ExpertEncoding, ExpertSlots, UnifiedTensor, WgpuContext,
+    moe_route_sqrt_softplus, ComputeEngine, DeepseekRounding, DeepseekStream, DeepseekVectors,
+    ExpertEncoding, ExpertSlots, RowBatch, RowBuffers, RowEntry, UnifiedTensor, WgpuContext,
+    DEEPSEEK_COPIES, DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION,
 };
 use gpu_lock::GpuLock;
+use half::f16;
 use std::sync::OnceLock;
 
 struct Gpu {
@@ -74,8 +77,46 @@ struct Expert {
     down: Vec<f32>,
 }
 
-fn widen(v: Vec<half::f16>) -> Vec<f32> {
-    v.into_iter().map(half::f16::to_f32).collect()
+fn exact_f16_val(v: f32) -> f32 {
+    let h = f16::from_f32(v);
+    assert!(h.is_finite() && h.to_f32() == v, "{v} is not exact in f16");
+    h.to_f32()
+}
+
+fn decode_mxfp4(codes: &[u8], scales: &[u8], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(cols % 32, 0);
+    assert_eq!(codes.len(), rows * cols / 2);
+    assert_eq!(scales.len(), rows * cols / 32);
+    let mut out = Vec::with_capacity(rows * cols);
+    for s in 0..rows * cols {
+        let byte = codes[s / 2];
+        let nibble = if s % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+        out.push(exact_f16_val(
+            e2m1_to_f32(nibble) * e8m0_to_f32(scales[s / 32]),
+        ));
+    }
+    out
+}
+
+fn decode_fp8_blocks(
+    values: &[u8],
+    scales: &[u8],
+    rows: usize,
+    cols: usize,
+    block: usize,
+) -> Vec<f32> {
+    assert_eq!(values.len(), rows * cols);
+    let bc = cols.div_ceil(block);
+    assert_eq!(scales.len(), rows.div_ceil(block) * bc);
+    let mut out = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = e4m3_to_f32(values[r * cols + c]);
+            let s = e8m0_to_f32(scales[(r / block) * bc + c / block]);
+            out.push(exact_f16_val(v * s));
+        }
+    }
+    out
 }
 
 fn mxfp4_expert(
@@ -85,11 +126,11 @@ fn mxfp4_expert(
     hidden: usize,
     inter: usize,
 ) -> Expert {
-    let mut gate_up = widen(mxfp4_to_f16(w1.0, w1.1, inter, hidden).unwrap());
-    gate_up.extend(widen(mxfp4_to_f16(w3.0, w3.1, inter, hidden).unwrap()));
+    let mut gate_up = decode_mxfp4(w1.0, w1.1, inter, hidden);
+    gate_up.extend(decode_mxfp4(w3.0, w3.1, inter, hidden));
     Expert {
         gate_up,
-        down: widen(mxfp4_to_f16(w2.0, w2.1, hidden, inter).unwrap()),
+        down: decode_mxfp4(w2.0, w2.1, hidden, inter),
     }
 }
 
@@ -100,13 +141,11 @@ fn fp8_expert(
     hidden: usize,
     inter: usize,
 ) -> Expert {
-    let mut gate_up = widen(fp8_blocks_to_f16(w1.0, w1.1, inter, hidden, 32).unwrap());
-    gate_up.extend(widen(
-        fp8_blocks_to_f16(w3.0, w3.1, inter, hidden, 32).unwrap(),
-    ));
+    let mut gate_up = decode_fp8_blocks(w1.0, w1.1, inter, hidden, 32);
+    gate_up.extend(decode_fp8_blocks(w3.0, w3.1, inter, hidden, 32));
     Expert {
         gate_up,
-        down: widen(fp8_blocks_to_f16(w2.0, w2.1, hidden, inter, 32).unwrap()),
+        down: decode_fp8_blocks(w2.0, w2.1, hidden, inter, 32),
     }
 }
 
@@ -459,4 +498,578 @@ fn the_layer_matches_the_numpy_float64_fixture() {
     eprintln!("Rust f64 against NumPy {ref_vs_numpy:.3e}; GPU against NumPy {gpu_vs_numpy:.3e}; the reference's FP8 activations move it by {fp8_gap:.3e}");
     assert!(ref_vs_numpy < 1e-6, "{ref_vs_numpy}");
     assert!(gpu_vs_numpy < 2e-5, "{gpu_vs_numpy}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn deepseek_text_kernels_propagate_nan_and_infinities() {
+    let (_lock, g) = gpu();
+    let read = |t: &UnifiedTensor| pollster::block_on(t.to_vec(&g.ctx)).unwrap();
+
+    // 1. dt_attend: NaN query, NaN sink, +inf score, -inf score, all -inf, seen NaN value,
+    //    and unseen NaN value (behind DEEPSEEK_NO_POSITION, must stay finite).
+    {
+        let (rows, heads, dim, places) = (5usize, 1usize, 4usize, 3usize);
+        let q = vec![
+            f32::NAN,
+            1.0,
+            1.0,
+            1.0, // row 0: NaN in query -> NaN
+            f32::INFINITY,
+            1.0,
+            1.0,
+            1.0, // row 1: +inf score -> NaN
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0, // row 2: -inf score on pos 0 (with positive key) + finite sink -> finite
+            1.0,
+            1.0,
+            1.0,
+            1.0, // row 3: finite query reading seen NaN value -> NaN
+            1.0,
+            1.0,
+            1.0,
+            1.0, // row 4: finite query, NaN only in unseen pos 2 -> finite
+        ];
+        // window has 3 positions: pos 0 finite (+1), pos 1 finite (0.5), pos 2 NaN.
+        let window = vec![
+            1.0,
+            1.0,
+            1.0,
+            1.0, // pos 0
+            0.5,
+            0.5,
+            0.5,
+            0.5, // pos 1
+            f32::NAN,
+            1.0,
+            1.0,
+            1.0, // pos 2 (poisoned)
+        ];
+        let table: Vec<u32> = vec![
+            0,
+            1,
+            DEEPSEEK_NO_POSITION, // row 0
+            0,
+            1,
+            DEEPSEEK_NO_POSITION, // row 1
+            0,
+            1,
+            DEEPSEEK_NO_POSITION, // row 2: pos 0 has -inf*1 = -inf, pos 1 has -inf*0.5 = -inf
+            0,
+            2,
+            DEEPSEEK_NO_POSITION, // row 3: sees pos 2 (NaN)
+            0,
+            1,
+            DEEPSEEK_NO_POSITION, // row 4: only sees pos 0, 1 (clean)
+        ];
+        let qt = UnifiedTensor::new(&g.ctx, &q, &[rows, heads, dim]);
+        let wt = UnifiedTensor::new(&g.ctx, &window, &[3, dim]);
+        let sinks = UnifiedTensor::new(&g.ctx, &[0.0f32], &[heads]);
+        let tt = UnifiedTensor::from_u32(&g.ctx, &table, &[rows, places]);
+        let out = g
+            .engine
+            .deepseek_attend(&g.ctx, (&qt, &sinks), (&wt, None), &tt)
+            .unwrap();
+        let got = read(&out);
+        assert!(
+            got[0..4].iter().all(|v| v.is_nan()),
+            "dt_attend NaN query must output NaN, got {:?}",
+            &got[0..4]
+        );
+        assert!(
+            got[4..8].iter().all(|v| v.is_nan()),
+            "dt_attend +inf score must output NaN, got {:?}",
+            &got[4..8]
+        );
+        assert!(
+            got[8..12].iter().all(|v| v.is_finite()),
+            "dt_attend -inf score with finite sink must stay finite, got {:?}",
+            &got[8..12]
+        );
+        assert!(
+            got[12..16].iter().all(|v| v.is_nan()),
+            "dt_attend seen NaN key/value must output NaN, got {:?}",
+            &got[12..16]
+        );
+        assert!(
+            got[16..20].iter().all(|v| v.is_finite()),
+            "dt_attend unseen NaN behind DEEPSEEK_NO_POSITION leaked: {:?}",
+            &got[16..20]
+        );
+
+        // NaN sink -> NaN output; all -inf (including -inf sink) -> NaN output.
+        let q1 = UnifiedTensor::new(&g.ctx, &[1.0, 1.0, 1.0, 1.0], &[1, 1, 4]);
+        let t1 = UnifiedTensor::from_u32(&g.ctx, &[0u32, DEEPSEEK_NO_POSITION], &[1, 2]);
+        let nan_sink = UnifiedTensor::new(&g.ctx, &[f32::NAN], &[1]);
+        let out_nan_sink = g
+            .engine
+            .deepseek_attend(&g.ctx, (&q1, &nan_sink), (&wt, None), &t1)
+            .unwrap();
+        assert!(
+            read(&out_nan_sink).iter().all(|v| v.is_nan()),
+            "dt_attend NaN sink must output NaN"
+        );
+        let ninf_q = UnifiedTensor::new(&g.ctx, &[f32::NEG_INFINITY, 0.0, 0.0, 0.0], &[1, 1, 4]);
+        let ninf_sink = UnifiedTensor::new(&g.ctx, &[f32::NEG_INFINITY], &[1]);
+        let out_all_ninf = g
+            .engine
+            .deepseek_attend(&g.ctx, (&ninf_q, &ninf_sink), (&wt, None), &t1)
+            .unwrap();
+        assert!(
+            read(&out_all_ninf).iter().all(|v| v.is_nan()),
+            "dt_attend all -inf must output NaN"
+        );
+    }
+
+    // 2. dt_round (all 3 formats): preserve NaN, +inf, -inf without clamping or shift garbage.
+    for format in [
+        DeepseekRounding::Fp8,
+        DeepseekRounding::Fp4,
+        DeepseekRounding::Fp4ByFp8,
+    ] {
+        let len = 32usize;
+        let mut vals = vec![1.5f32; len];
+        vals[0] = f32::NAN;
+        vals[1] = f32::INFINITY;
+        vals[2] = f32::NEG_INFINITY;
+        vals[3] = -2.0;
+        let t = UnifiedTensor::new(&g.ctx, &vals, &[1, len]);
+        g.engine.deepseek_round(&g.ctx, format, &t).unwrap();
+        let got = read(&t);
+        assert!(got[0].is_nan(), "{format:?}: NaN became {}", got[0]);
+        assert!(
+            got[1].is_infinite() && got[1].is_sign_positive(),
+            "{format:?}: +inf became {}",
+            got[1]
+        );
+        assert!(
+            got[2].is_infinite() && got[2].is_sign_negative(),
+            "{format:?}: -inf became {}",
+            got[2]
+        );
+        assert!(
+            got[3..].iter().all(|v| v.is_finite()),
+            "{format:?}: finite lanes became non-finite: {:?}",
+            &got[3..8]
+        );
+    }
+
+    // 3. dt_scores: NaN head dot product must not vanish via max(NaN, 0.0); +inf / -inf preserved.
+    {
+        let (rows, heads, dim, positions) = (4usize, 2usize, 4usize, 1usize);
+        let q = vec![
+            // row 0: head 0 has NaN, head 1 finite -> must be NaN
+            f32::NAN,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            // row 1: finite q, NaN by_head -> must be NaN
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            // row 2: head 0 has +inf -> +inf
+            f32::INFINITY,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            // row 3: head 0 has -inf (ReLU -> 0), head 1 has dot 4 * 0.5 = 2.0
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        ];
+        let k = vec![1.0f32; positions * dim];
+        let w = vec![
+            1.0,
+            1.0, // row 0
+            f32::NAN,
+            1.0, // row 1
+            1.0,
+            1.0, // row 2
+            1.0,
+            0.5, // row 3
+        ];
+        let qt = UnifiedTensor::new(&g.ctx, &q, &[rows, heads, dim]);
+        let kt = UnifiedTensor::new(&g.ctx, &k, &[positions, dim]);
+        let wt = UnifiedTensor::new(&g.ctx, &w, &[rows, heads]);
+        let out = g
+            .engine
+            .deepseek_index_scores(&g.ctx, (&qt, &wt), &kt)
+            .unwrap();
+        let got = read(&out);
+        assert!(
+            got[0].is_nan(),
+            "dt_scores NaN head dot swallowed: {}",
+            got[0]
+        );
+        assert!(
+            got[1].is_nan(),
+            "dt_scores NaN head weight swallowed: {}",
+            got[1]
+        );
+        assert!(
+            got[2].is_infinite() && got[2].is_sign_positive(),
+            "dt_scores +inf expected, got {}",
+            got[2]
+        );
+        assert!(
+            (got[3] - 2.0).abs() < 1e-5,
+            "dt_scores -inf ReLU expected 2.0, got {}",
+            got[3]
+        );
+    }
+
+    // 4. dt_lookup: NaN in key or match weight must propagate NaN instead of max(abs(NaN), 1e-6).
+    {
+        let (rows, dim) = (1usize, 1024usize); // width = 256 > DT_THREADS = 128 exercises multi-step loop
+        let s = DeepseekStream {
+            rows,
+            dim,
+            eps: 1e-6,
+        };
+        let stream_vals = vec![0.5f32; rows * DEEPSEEK_COPIES * dim];
+        let mut found_vals = vec![0.25f32; rows * (DEEPSEEK_COPIES + 1) * dim];
+        // Poison copy 0's key with NaN; copy 1's key with +inf; keep copy 2 clean; poison copy 3's weight.
+        found_vals[0] = f32::NAN;
+        found_vals[dim] = f32::INFINITY;
+        let mut weight_vals = vec![1.0f32; DEEPSEEK_COPIES * dim];
+        weight_vals[3 * dim] = f32::NAN;
+
+        let stream = UnifiedTensor::new(&g.ctx, &stream_vals, &[rows, DEEPSEEK_COPIES, dim]);
+        let found = UnifiedTensor::new(&g.ctx, &found_vals, &[rows, DEEPSEEK_COPIES + 1, dim]);
+        let weight = UnifiedTensor::new(&g.ctx, &weight_vals, &[DEEPSEEK_COPIES, dim]);
+        g.engine
+            .deepseek_lookup(&g.ctx, &s, (&found, &weight), &stream)
+            .unwrap();
+        let got = read(&stream);
+        assert!(
+            got[0..dim].iter().all(|v| v.is_nan()),
+            "dt_lookup NaN key must poison copy 0"
+        );
+        assert!(
+            got[dim..2 * dim].iter().all(|v| v.is_nan()),
+            "dt_lookup +inf key with non-zero stream must produce NaN on copy 1"
+        );
+        assert!(
+            got[2 * dim..3 * dim].iter().all(|v| v.is_finite()),
+            "dt_lookup clean copy 2 must stay finite"
+        );
+        assert!(
+            got[3 * dim..4 * dim].iter().all(|v| v.is_nan()),
+            "dt_lookup NaN weight must poison copy 3"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn moe_swiglu_and_scalar_gate_propagate_nan() {
+    let (_lock, g) = gpu();
+    let read = |t: &UnifiedTensor| pollster::block_on(t.to_vec(&g.ctx)).unwrap();
+    let (hidden, inter, experts) = (64usize, 32usize, 2usize);
+    let x_vec: Vec<f32> = (0..2 * hidden)
+        .map(|i| 0.5 + (i % 7) as f32 * 0.1)
+        .collect();
+    let x = UnifiedTensor::new(&g.ctx, &x_vec, &[2, hidden]);
+
+    // 1. mo_swiglu with positive swiglu_limit on F16 single-row and multi-row kernels.
+    for (case, poison_up) in [("nan_gate", false), ("nan_up", true)] {
+        let mut gate_up = vec![0.25f32; 2 * inter * hidden];
+        if poison_up {
+            gate_up[inter * hidden] = f32::NAN;
+        } else {
+            gate_up[0] = f32::NAN;
+        }
+        let down = vec![0.25f32; hidden * inter];
+        let clean_gate_up = vec![0.25f32; 2 * inter * hidden];
+        let slots = ExpertSlots::new(&g.ctx, experts, hidden, inter)
+            .and_then(|s| s.with_swiglu_limit(7.0))
+            .unwrap();
+        slots.write_expert_f32(&g.ctx, 0, &gate_up, &down).unwrap();
+        slots
+            .write_expert_f32(&g.ctx, 1, &clean_gate_up, &down)
+            .unwrap();
+
+        let wt = UnifiedTensor::new(&g.ctx, &[1.0f32], &[1]);
+        let one = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_experts(&g.ctx, &slots, &x, 0, &[0], &wt, &one, false)
+            .unwrap();
+        let one_got = read(&one);
+        assert!(
+            one_got[..hidden].iter().all(|v| v.is_nan()),
+            "{case}: one-row moe_experts with swiglu_limit swallowed NaN: {:?}",
+            &one_got[..4]
+        );
+
+        let batch = RowBatch::from_entries(
+            4,
+            &[vec![1.0f32], vec![1.0f32]],
+            &[vec![
+                RowEntry {
+                    row: 0,
+                    pick: 0,
+                    slot: 0,
+                },
+                RowEntry {
+                    row: 1,
+                    pick: 0,
+                    slot: 1,
+                },
+            ]],
+        )
+        .unwrap();
+        let bufs = RowBuffers::with_capacity(&g.ctx, &slots, 2, 2).unwrap();
+        bufs.fill(&g.ctx, &batch).unwrap();
+        g.engine
+            .moe_experts_rows(&g.ctx, &slots, &x, &batch, &bufs, 0)
+            .unwrap();
+        let rows_out = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &rows_out, false)
+            .unwrap();
+        let rows_got = read(&rows_out);
+        assert!(
+            rows_got[..hidden].iter().all(|v| v.is_nan()),
+            "{case}: multi-row moe_experts_rows with swiglu_limit swallowed NaN: {:?}",
+            &rows_got[..4]
+        );
+        assert!(
+            rows_got[hidden..].iter().all(|v| v.is_finite()),
+            "{case}: clean expert row became non-finite"
+        );
+    }
+
+    // 2. FP4 slot with E8M0 scale = 255 (NaN) under swiglu_limit = 7.0.
+    {
+        let fp4_slots = ExpertSlots::with_encoding(&g.ctx, 1, hidden, inter, ExpertEncoding::Fp4)
+            .and_then(|s| s.with_swiglu_limit(7.0))
+            .unwrap();
+        let codes_g = vec![0x22u8; inter * hidden / 2]; // 1.0 everywhere
+        let mut scales_g = vec![127u8; inter * hidden / 32];
+        scales_g[0] = 255u8; // E8M0 NaN on row 0 gate
+        let codes_u = vec![0x22u8; inter * hidden / 2];
+        let scales_u = vec![127u8; inter * hidden / 32];
+        let codes_d = vec![0x22u8; hidden * inter / 2];
+        let scales_d = vec![127u8; hidden * inter / 32];
+        let bytes: Vec<u8> = [
+            &codes_g[..],
+            &scales_g[..],
+            &codes_u[..],
+            &scales_u[..],
+            &codes_d[..],
+            &scales_d[..],
+        ]
+        .concat();
+        fp4_slots.write_slot_bytes(&g.ctx, 0, &bytes).unwrap();
+        let wt = UnifiedTensor::new(&g.ctx, &[1.0f32], &[1]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_experts(&g.ctx, &fp4_slots, &x, 0, &[0], &wt, &out, false)
+            .unwrap();
+        let got = read(&out);
+        assert!(
+            got[..hidden].iter().all(|v| v.is_nan()),
+            "FP4 E8M0 scale=255 with swiglu_limit swallowed NaN: {:?}",
+            &got[..4]
+        );
+    }
+
+    // 3. moe_scalar_gate via moe_shared_expert: NaN in shared_gate must propagate NaN.
+    {
+        let shared = ExpertSlots::new(&g.ctx, 1, hidden, inter).unwrap();
+        shared
+            .write_expert_f32(
+                &g.ctx,
+                0,
+                &vec![0.25f32; 2 * inter * hidden],
+                &vec![0.25f32; hidden * inter],
+            )
+            .unwrap();
+        let mut sg = vec![0.25f32; hidden];
+        sg[0] = f32::NAN;
+        let shared_gate = UnifiedTensor::new(&g.ctx, &sg, &[hidden]);
+        let out = UnifiedTensor::zeros(&g.ctx, &[2, hidden]);
+        g.engine
+            .moe_shared_expert(&g.ctx, &shared, &shared_gate, &x, 0, &out)
+            .unwrap();
+        let got = read(&out);
+        assert!(
+            got[..hidden].iter().all(|v| v.is_nan()),
+            "moe_shared_expert swallowed NaN in shared_gate: {:?}",
+            &got[..4]
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn deepseek_and_moe_storage_binding_limits_return_err() {
+    let (_lock, g) = gpu();
+    let max_bind = g.ctx.max_storage_binding_bytes();
+    assert!(WgpuContext::check_storage_binding_limit(max_bind, max_bind, "ok").is_ok());
+    assert!(WgpuContext::check_storage_binding_limit(max_bind + 1, max_bind, "over").is_err());
+
+    // Output-size storage-binding checks that run on every adapter without oversized allocations.
+    assert!(ExpertSlots::with_encoding(
+        &g.ctx,
+        (max_bind as usize / (3 * 64 * 64 * 2)) + 2,
+        64,
+        64,
+        ExpertEncoding::F16
+    )
+    .is_err());
+    let slots = ExpertSlots::new(&g.ctx, 2, 64, 32).unwrap();
+    let over_entries = (max_bind as usize / (64 * 4)) + 16;
+    assert!(RowBuffers::with_capacity(&g.ctx, &slots, 2, over_entries).is_err());
+
+    // Oversized output in deepseek_index_scores (rows * positions * 4 > max_bind) with tiny inputs.
+    {
+        let side = ((max_bind / 4) as f64).sqrt().ceil() as usize + 16;
+        let q = UnifiedTensor::empty(&g.ctx, &[side, 1, 4]);
+        let k = UnifiedTensor::empty(&g.ctx, &[side, 4]);
+        let w = UnifiedTensor::empty(&g.ctx, &[side, 1]);
+        let err = g
+            .engine
+            .deepseek_index_scores(&g.ctx, (&q, &w), &k)
+            .unwrap_err();
+        assert!(err.contains("storage binding"), "{err}");
+    }
+
+    // Oversized output in moe_router_logits with modest inputs when router * rows exceeds limit.
+    {
+        let limits = g.ctx.device.limits();
+        if limits.max_buffer_size > max_bind && max_bind <= 256 << 20 {
+            let over_rows = (max_bind as usize / (64 * 4)) + 16;
+            let big_x = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
+            let big_out = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
+            let small_x = UnifiedTensor::zeros(&g.ctx, &[1, 64]);
+            let small_out = UnifiedTensor::zeros(&g.ctx, &[1, 64]);
+            let one_w = UnifiedTensor::new(&g.ctx, &[1.0], &[1]);
+            let router = UnifiedTensor::zeros(&g.ctx, &[4, 64]);
+            let sg = UnifiedTensor::zeros(&g.ctx, &[64]);
+            let shared = ExpertSlots::new(&g.ctx, 1, 64, 32).unwrap();
+            let batch = RowBatch::from_entries(
+                4,
+                &[vec![1.0f32]],
+                &[vec![RowEntry {
+                    row: 0,
+                    pick: 0,
+                    slot: 0,
+                }]],
+            )
+            .unwrap();
+            let bufs = RowBuffers::with_capacity(&g.ctx, &slots, 1, 1).unwrap();
+            bufs.fill(&g.ctx, &batch).unwrap();
+
+            assert!(g
+                .engine
+                .moe_experts(&g.ctx, &slots, &big_x, 0, &[0], &one_w, &small_out, false)
+                .is_err());
+            assert!(g
+                .engine
+                .moe_experts(&g.ctx, &slots, &small_x, 0, &[0], &one_w, &big_out, false)
+                .is_err());
+            assert!(g
+                .engine
+                .moe_experts_rows(&g.ctx, &slots, &big_x, &batch, &bufs, 0)
+                .is_err());
+            assert!(g
+                .engine
+                .moe_combine_rows(&g.ctx, &slots, &batch, &bufs, &big_out, false)
+                .is_err());
+            assert!(g
+                .engine
+                .moe_shared_expert(&g.ctx, &shared, &sg, &big_x, 0, &small_out)
+                .is_err());
+            assert!(g
+                .engine
+                .moe_shared_expert(&g.ctx, &shared, &sg, &small_x, 0, &big_out)
+                .is_err());
+            assert!(g.engine.moe_router_logits(&g.ctx, &router, &big_x).is_err());
+
+            // All 9 deepseek_text entry points reject buffers above max_storage_binding_bytes.
+            let over_stream_rows = (max_bind as usize / (DEEPSEEK_COPIES * 64 * 4)) + 4;
+            let big_stream = UnifiedTensor::empty(&g.ctx, &[over_stream_rows, DEEPSEEK_COPIES, 64]);
+            let big_mixes = UnifiedTensor::empty(&g.ctx, &[over_stream_rows, DEEPSEEK_MIXES]);
+            let proj = UnifiedTensor::zeros(&g.ctx, &[DEEPSEEK_MIXES, DEEPSEEK_COPIES * 64]);
+            let coeff = UnifiedTensor::zeros(&g.ctx, &[4 + DEEPSEEK_MIXES]);
+            let norm = UnifiedTensor::zeros(&g.ctx, &[64]);
+            let ds = DeepseekStream {
+                rows: over_stream_rows,
+                dim: 64,
+                eps: 1e-6,
+            };
+            assert!(g
+                .engine
+                .deepseek_mixes(&g.ctx, &ds, &big_stream, (&proj, &coeff), (2, 1e-6))
+                .is_err());
+            assert!(g
+                .engine
+                .deepseek_merge(&g.ctx, &ds, &big_stream, (&big_mixes, &norm))
+                .is_err());
+            let sub_out = UnifiedTensor::empty(&g.ctx, &[over_stream_rows, 64]);
+            assert!(g
+                .engine
+                .deepseek_spread(&g.ctx, &ds, (&sub_out, &big_mixes), &big_stream)
+                .is_err());
+            let big_angles = UnifiedTensor::empty(&g.ctx, &[over_rows, 16]);
+            let dv = DeepseekVectors {
+                rows: over_rows,
+                each: 1,
+                dim: 64,
+                turned: 16,
+            };
+            assert!(g
+                .engine
+                .deepseek_turn(&g.ctx, &dv, (&big_angles, false), &big_x)
+                .is_err());
+            let big_q = UnifiedTensor::empty(&g.ctx, &[over_rows, 1, 64]);
+            let big_tbl = UnifiedTensor::from_u32(&g.ctx, &vec![0u32; over_rows], &[over_rows, 1]);
+            let sink1 = UnifiedTensor::zeros(&g.ctx, &[1]);
+            assert!(g
+                .engine
+                .deepseek_attend(&g.ctx, (&big_q, &sink1), (&small_x, None), &big_tbl)
+                .is_err());
+            assert!(g
+                .engine
+                .deepseek_round(&g.ctx, DeepseekRounding::Fp8, &big_x)
+                .is_err());
+            assert!(g
+                .engine
+                .deepseek_pool(&g.ctx, (&big_x, &big_out), 2)
+                .is_err());
+            let big_found =
+                UnifiedTensor::empty(&g.ctx, &[over_stream_rows, DEEPSEEK_COPIES + 1, 64]);
+            let lweight = UnifiedTensor::zeros(&g.ctx, &[DEEPSEEK_COPIES, 64]);
+            assert!(g
+                .engine
+                .deepseek_lookup(&g.ctx, &ds, (&big_found, &lweight), &big_stream)
+                .is_err());
+        } else {
+            eprintln!(
+                "skipped: oversized buffer binding test requires max_buffer_size ({}) > max_storage_binding_bytes ({max_bind}) <= 256 MiB",
+                limits.max_buffer_size
+            );
+        }
+    }
 }

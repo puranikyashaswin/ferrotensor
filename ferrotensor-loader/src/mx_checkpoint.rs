@@ -258,13 +258,20 @@ impl MxCheckpoint {
     /// As [`values`](Self::values), and for a row the table does not have.
     pub fn rows(&self, name: &str, ids: &[u64]) -> Result<Vec<f32>, String> {
         let view = self.view(name)?;
-        if let Some(id) = ids.iter().find(|id| **id >= view.rows as u64) {
-            return Err(format!("{name} has {} rows and not {id}", view.rows));
+        let mut row_ids = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let row = usize::try_from(id)
+                .ok()
+                .filter(|row| *row < view.rows)
+                .ok_or_else(|| format!("{name} has {} rows and not {id}", view.rows))?;
+            row_ids.push(row);
         }
-        let mut out = vec![0f32; ids.len() * view.cols];
-        for (&id, out) in ids.iter().zip(out.chunks_mut(view.cols)) {
-            let row = usize::try_from(id).ok().filter(|row| *row < view.rows);
-            let row = row.ok_or_else(|| format!("{name} has {} rows and not {id}", view.rows))?;
+        let elems = row_ids
+            .len()
+            .checked_mul(view.cols)
+            .ok_or_else(|| format!("{name}: row buffer size overflow"))?;
+        let mut out = vec![0f32; elems];
+        for (row, out) in row_ids.into_iter().zip(out.chunks_mut(view.cols)) {
             view.decode(row..row + 1, out);
         }
         Ok(out)

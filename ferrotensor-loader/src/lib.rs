@@ -20,7 +20,6 @@ use thiserror::Error;
 pub mod admission;
 pub mod chat_template;
 pub mod deepseek_config;
-pub mod engram_vocab;
 pub mod expert_store;
 pub mod mx_checkpoint;
 pub mod nocache;

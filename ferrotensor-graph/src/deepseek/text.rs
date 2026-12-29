@@ -54,6 +54,9 @@ pub enum Seen<'a> {
 /// What a run of layers hands to the next one, in the memory of the host.
 #[derive(Debug, Clone, Default)]
 pub struct Handed {
+    /// The next layer index expected to consume this state (`0` after [`DeepseekText::start`],
+    /// `config.n_layers` after the last layer).
+    next_layer: usize,
     /// The residual stream, `[rows, copies, dim]`.
     stream: Vec<f32>,
     /// The numbers of the last sublayer, which merge the copies for the next.
@@ -130,7 +133,7 @@ impl Experts {
             None => ExpertEncoding::F16,
         };
         let size = encoding.slot_bytes(c.dim, c.moe_inter_dim).max(1) as u64;
-        let limit = r.0.profile().max_storage_binding_size / size;
+        let limit = r.0.max_storage_binding_bytes() / size;
         let each = usize::try_from(limit)
             .unwrap_or(count)
             .clamp(1, count.max(1));
@@ -184,8 +187,13 @@ impl Reader<'_> {
     }
 
     /// The weight `name`, stored `[out, in]`, for each of `groups` runs of its outputs. It
-    /// takes f16 where that holds every value.
-    fn weights(&self, name: &str, groups: usize) -> Result<Vec<Weight>, String> {
+    /// takes f16 where that holds every value unless `force_f32` is set.
+    fn weights_with_dtype(
+        &self,
+        name: &str,
+        groups: usize,
+        force_f32: bool,
+    ) -> Result<Vec<Weight>, String> {
         let read = self.1.values(name)?;
         let &[out, inputs] = &read.shape[..] else {
             return Err(format!("{name} has shape {:?}", read.shape));
@@ -193,12 +201,12 @@ impl Reader<'_> {
         if groups == 0 || !out.is_multiple_of(groups) {
             return Err(format!("{name} has {out} outputs for {groups} groups"));
         }
-        let dtype = if read.exact_in_f16 {
+        let dtype = if !force_f32 && read.exact_in_f16 {
             DType::FP16
         } else {
             DType::FP32
         };
-        let limit = self.0.profile().max_storage_binding_size;
+        let limit = self.0.max_storage_binding_bytes();
         let most = limit / (inputs * dtype.size_bytes()).max(1) as u64;
         let most = usize::try_from(most).unwrap_or(usize::MAX).max(1);
         let part = |values: &[f32]| {
@@ -210,8 +218,17 @@ impl Reader<'_> {
         Ok(read.values.chunks(size.max(1)).map(group).collect())
     }
 
+    fn weights(&self, name: &str, groups: usize) -> Result<Vec<Weight>, String> {
+        self.weights_with_dtype(name, groups, false)
+    }
+
     fn weight(&self, name: &str) -> Result<Weight, String> {
         let one = self.weights(name, 1)?.pop();
+        one.ok_or_else(|| format!("{name} is empty"))
+    }
+
+    fn weight_f32(&self, name: &str) -> Result<Weight, String> {
+        let one = self.weights_with_dtype(name, 1, true)?.pop();
         one.ok_or_else(|| format!("{name} is empty"))
     }
 
@@ -287,11 +304,24 @@ impl DeepseekText {
                 c.n_activated_experts
             ));
         }
-        let rows = |l: &usize| {
+        let rows = |l: &usize| -> Result<u64, String> {
             let name = table(*l);
-            let shape = checkpoint.shape(&name);
-            let rows = shape.and_then(|shape| shape.first().copied());
-            rows.map(|n| n as u64).ok_or(format!("{name} is missing"))
+            let shape = checkpoint
+                .shape(&name)
+                .ok_or_else(|| format!("{name} is missing"))?;
+            let &[n, width] = &shape[..] else {
+                return Err(format!(
+                    "{name} has shape {shape:?}, expected [rows, {}]",
+                    c.engram_head_dim
+                ));
+            };
+            if n == 0 || width != c.engram_head_dim {
+                return Err(format!(
+                    "{name} has shape {shape:?}, expected [rows > 0, {}]",
+                    c.engram_head_dim
+                ));
+            }
+            Ok(n as u64)
         };
         let rows: Result<Vec<u64>, String> = c.engram_layer_ids.iter().map(rows).collect();
         let layout = EngramLayout::new(
@@ -333,8 +363,11 @@ impl DeepseekText {
     /// What the first layer takes for `ids`, a sequence from its start.
     ///
     /// # Errors
-    /// For an id that the model does not have.
+    /// For empty `ids` or an id that the model does not have.
     pub fn start(&self, ids: &[u32]) -> Result<Handed, String> {
+        if ids.is_empty() {
+            return Err("ids must not be empty".into());
+        }
         let dim = self.config.dim;
         let ids: Vec<u64> = ids.iter().map(|&id| u64::from(id)).collect();
         let rows = self.checkpoint.rows("embed.weight", &ids)?;
@@ -344,6 +377,7 @@ impl DeepseekText {
             .chunks_mut(DEEPSEEK_MIXES)
             .for_each(|row| row[0] = 1.0);
         Ok(Handed {
+            next_layer: 0,
             stream: rows
                 .chunks(dim)
                 .flat_map(|r| r.repeat(DEEPSEEK_COPIES))
@@ -378,35 +412,124 @@ impl DeepseekText {
                 compressed.len()
             ));
         }
-        let hashes = self.hashes(compressed, pad);
+        let hashes = self.hashes(compressed, pad)?;
         let handed = self.run(self.start(ids)?, &hashes, rounded, see)?;
         self.logits(&handed)
     }
 
     /// The rows that every n-gram has in the tables, `[ids][lookup layers][columns]`.
-    #[must_use]
-    pub fn hashes(&self, compressed: &[i64], pad: i64) -> Vec<u64> {
-        self.layout.hash(compressed, 0, pad, &self.multipliers)
+    ///
+    /// # Errors
+    /// When `compressed` is empty or `pad` is negative.
+    pub fn hashes(&self, compressed: &[i64], pad: i64) -> Result<Vec<u64>, String> {
+        if compressed.is_empty() {
+            return Err("compressed tokens must not be empty".into());
+        }
+        if pad < 0 {
+            return Err(format!("pad id {pad} must be non-negative"));
+        }
+        Ok(self.layout.hash(compressed, 0, pad, &self.multipliers))
+    }
+
+    fn coop_overflows_before(&self) -> Result<Option<u64>, String> {
+        if self.engine.coop_matmul_active() {
+            let count = pollster::block_on(self.engine.coop_f16_overflows(&self.ctx))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(count))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn coop_overflowed(&self, before: Option<u64>) -> Result<bool, String> {
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        if !self.engine.coop_matmul_active() {
+            return Ok(false);
+        }
+        let now = pollster::block_on(self.engine.coop_f16_overflows(&self.ctx))
+            .map_err(|e| e.to_string())?;
+        let grown = now.saturating_sub(before);
+        if grown == 0 {
+            return Ok(false);
+        }
+        self.engine.disable_coop();
+        log::warn!(
+            "{grown} values exceeded the f16 range in cooperative matmuls; disabling cooperative kernels and retrying on f32"
+        );
+        Ok(true)
     }
 
     /// The logits of every row after the last layer.
     ///
     /// # Errors
-    /// What the device refuses, and when this run of layers is not the last.
+    /// What the device refuses, when `handed` is not at the final layer, when the output
+    /// exceeds the device's storage-binding limit, and when this run of layers is not the last.
     pub fn logits(&self, handed: &Handed) -> Result<UnifiedTensor, String> {
+        let before = self.coop_overflows_before()?;
+        let result = self.logits_inner(handed);
+        if self.coop_overflowed(before)? {
+            return self.logits_inner(handed);
+        }
+        result
+    }
+
+    fn logits_inner(&self, handed: &Handed) -> Result<UnifiedTensor, String> {
         let (norm, head) = self.head.as_ref().ok_or("these are not the last layers")?;
+        if handed.next_layer != self.config.n_layers {
+            return Err(format!(
+                "handed state is for layer {}, expected final layer {}",
+                handed.next_layer, self.config.n_layers
+            ));
+        }
+        let rows = self.checked_rows(handed)?;
+        let logit_elems = rows
+            .checked_mul(self.config.vocab_size)
+            .ok_or_else(|| "deepseek logits size overflow".to_string())?;
+        let logit_bytes = (logit_elems as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "deepseek logits byte size overflow".to_string())?;
+        self.ctx
+            .check_storage_binding_bytes(logit_bytes, "deepseek logits output")?;
         let (s, stream, mixes) = self.take(handed)?;
         let merged = (&mixes, norm);
         let x = self.engine.deepseek_merge(&self.ctx, &s, &stream, merged)?;
-        Ok(self.product(&x, head))
+        self.product(&x, head)
+    }
+
+    fn checked_rows(&self, h: &Handed) -> Result<usize, String> {
+        if h.mixes.is_empty() || !h.mixes.len().is_multiple_of(DEEPSEEK_MIXES) {
+            return Err(format!(
+                "handed mixes has {} values, expected a non-zero multiple of {DEEPSEEK_MIXES}",
+                h.mixes.len()
+            ));
+        }
+        let rows = h.mixes.len() / DEEPSEEK_MIXES;
+        let expected_stream = rows
+            .checked_mul(DEEPSEEK_COPIES)
+            .and_then(|n| n.checked_mul(self.config.dim))
+            .ok_or_else(|| "deepseek stream size overflow".to_string())?;
+        if h.stream.len() != expected_stream {
+            return Err(format!("{} values for {rows} rows", h.stream.len()));
+        }
+        Ok(rows)
     }
 
     /// The stream and the mixes on the device.
     fn take(&self, h: &Handed) -> Result<(DeepseekStream, UnifiedTensor, UnifiedTensor), String> {
-        let (rows, dim) = (h.mixes.len() / DEEPSEEK_MIXES, self.config.dim);
-        if h.stream.len() != rows * DEEPSEEK_COPIES * dim {
-            return Err(format!("{} values for {rows} rows", h.stream.len()));
-        }
+        let rows = self.checked_rows(h)?;
+        let dim = self.config.dim;
+        let stream_bytes = (h.stream.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "deepseek stream byte size overflow".to_string())?;
+        let mixes_bytes = (h.mixes.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "deepseek mixes byte size overflow".to_string())?;
+        self.ctx
+            .check_storage_binding_bytes(stream_bytes, "deepseek stream")?;
+        self.ctx
+            .check_storage_binding_bytes(mixes_bytes, "deepseek mixes")?;
         let s = DeepseekStream {
             rows,
             dim,
@@ -421,7 +544,8 @@ impl DeepseekText {
     /// sequence ([`hashes`](Self::hashes)).
     ///
     /// # Errors
-    /// What the device refuses, or a tensor of the checkpoint that cannot be read.
+    /// What the device refuses, invalid `handed` or `hashes`, or a tensor of the checkpoint
+    /// that cannot be read.
     pub fn run(
         &self,
         handed: Handed,
@@ -429,7 +553,17 @@ impl DeepseekText {
         rounded: bool,
         see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
     ) -> Result<Handed, String> {
-        no_grad(|| self.pass(handed, hashes, rounded, see))
+        no_grad(|| {
+            let before = self.coop_overflows_before()?;
+            let saved = before.is_some().then(|| handed.clone());
+            let result = self.pass(handed, hashes, rounded, see);
+            if self.coop_overflowed(before)? {
+                if let Some(handed) = saved {
+                    return self.pass(handed, hashes, rounded, see);
+                }
+            }
+            result
+        })
     }
 
     fn pass(
@@ -440,21 +574,77 @@ impl DeepseekText {
         see: &mut dyn FnMut(&str, Seen<'_>) -> Result<(), String>,
     ) -> Result<Handed, String> {
         let (ctx, engine, c) = (&self.ctx, &self.engine, &self.config);
+        if handed.next_layer != self.first {
+            return Err(format!(
+                "handed state is for layer {}, expected layer {}",
+                handed.next_layer, self.first
+            ));
+        }
         let (s, stream, mut before) = self.take(&handed)?;
-        let shape = |(places, values): (usize, Vec<f32>)| {
-            let shape = [places, values.len() / places.max(1)];
-            UnifiedTensor::new(ctx, &values, &shape)
+        let expected_hashes = s
+            .rows
+            .checked_mul(c.engram_layer_ids.len())
+            .and_then(|n| n.checked_mul(self.layout.cols()))
+            .ok_or_else(|| "deepseek hash count overflow".to_string())?;
+        if hashes.len() != expected_hashes {
+            return Err(format!(
+                "expected {expected_hashes} hash ids for {} rows, got {}",
+                s.rows,
+                hashes.len()
+            ));
+        }
+        if !handed.choice.is_empty() && handed.choice.len() != s.rows {
+            return Err(format!(
+                "handed choice has {} rows, expected {}",
+                handed.choice.len(),
+                s.rows
+            ));
+        }
+        let upload_shared = |pair: Option<(usize, Vec<f32>)>,
+                             width: usize,
+                             what: &str|
+         -> Result<Option<UnifiedTensor>, String> {
+            let Some((places, values)) = pair else {
+                return Ok(None);
+            };
+            let elems = places
+                .checked_mul(width)
+                .ok_or_else(|| format!("{what}: size overflow"))?;
+            if places == 0 || values.len() != elems {
+                return Err(format!(
+                    "{what}: got {} values for {places} x {width}",
+                    values.len()
+                ));
+            }
+            let bytes = (values.len() as u64)
+                .checked_mul(4)
+                .ok_or_else(|| format!("{what}: byte size overflow"))?;
+            ctx.check_storage_binding_bytes(bytes, what)?;
+            Ok(Some(UnifiedTensor::new(ctx, &values, &[places, width])))
         };
+        let store_places = handed.store.as_ref().map(|(places, _)| *places);
+        if let (Some(kept), Some(places)) = (&handed.candidates, store_places) {
+            let expected = s
+                .rows
+                .checked_mul(places)
+                .ok_or_else(|| "handed candidates size overflow".to_string())?;
+            if kept.len() != expected {
+                return Err(format!(
+                    "handed candidates has {} entries, expected {expected}",
+                    kept.len()
+                ));
+            }
+        }
         let mut shared = Shared {
-            store: handed.store.map(shape),
-            keys: handed.keys.map(shape),
+            store: upload_shared(handed.store, c.head_dim, "handed store")?,
+            keys: upload_shared(handed.keys, c.index_head_dim, "handed keys")?,
             choice: handed.choice,
             candidates: handed.candidates,
         };
         for (l, layer) in (self.first..).zip(&self.layers) {
             let name = |what: &str| format!("layers.{l}.{what}");
             if let Some((project, weight)) = &layer.lookup {
-                let found = self.product(&self.look_up(l, hashes, s.rows)?, project);
+                let found = self.product(&self.look_up(l, hashes, s.rows)?, project)?;
                 engine.deepseek_lookup(ctx, &s, (&found, weight), &stream)?;
                 see(&name("after_lookup"), Seen::Tensor(&stream))?;
             }
@@ -483,6 +673,7 @@ impl DeepseekText {
             t.map(|t| Ok((t.shape[0], self.read(&t)?))).transpose()
         };
         Ok(Handed {
+            next_layer: self.first + self.layers.len(),
             stream: self.read(&stream)?,
             mixes: self.read(&before)?,
             store: host(shared.store)?,
@@ -493,20 +684,50 @@ impl DeepseekText {
     }
 
     /// `x` (`[rows, in]`) times a weight.
-    fn product(&self, x: &UnifiedTensor, weight: &Weight) -> UnifiedTensor {
+    fn product(&self, x: &UnifiedTensor, weight: &Weight) -> Result<UnifiedTensor, String> {
+        let rows = *x
+            .shape
+            .first()
+            .ok_or_else(|| "deepseek product input has empty shape".to_string())?;
+        self.ctx
+            .check_storage_buffer(x.buffer(), "deepseek product input")?;
+        let mut total_cols = 0usize;
+        for w in &weight.0 {
+            self.ctx
+                .check_storage_buffer(w.buffer(), "deepseek product weight")?;
+            let cols = *w
+                .shape
+                .get(1)
+                .ok_or_else(|| format!("deepseek product weight has shape {:?}", w.shape))?;
+            let part_bytes = (rows as u64)
+                .checked_mul(cols as u64)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "deepseek product output byte size overflow".to_string())?;
+            self.ctx
+                .check_storage_binding_bytes(part_bytes, "deepseek product output part")?;
+            total_cols = total_cols
+                .checked_add(cols)
+                .ok_or_else(|| "deepseek product width overflow".to_string())?;
+        }
+        let total_bytes = (rows as u64)
+            .checked_mul(total_cols as u64)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "deepseek product output byte size overflow".to_string())?;
+        self.ctx
+            .check_storage_binding_bytes(total_bytes, "deepseek product output")?;
         let part = |weight: &UnifiedTensor| {
-            let out = UnifiedTensor::empty(&self.ctx, &[x.shape[0], weight.shape[1]]);
+            let out = UnifiedTensor::empty(&self.ctx, &[rows, weight.shape[1]]);
             let store = Epilogue::STORE;
             self.engine.matmul_into(&self.ctx, x, weight, &out, store);
             out
         };
         if let [whole] = &weight.0[..] {
-            return part(whole);
+            return Ok(part(whole));
         }
         let frozen = |t: UnifiedTensor| Tensor::frozen(self.ctx.clone(), t);
         let parts: Vec<Tensor> = weight.0.iter().map(|w| frozen(part(w))).collect();
         let joined = join_columns(&self.engine, &frozen(x.clone()), &parts);
-        (*joined.data).clone()
+        Ok((*joined.data).clone())
     }
 
     fn normed(&self, norm: &RMSNorm, x: UnifiedTensor) -> UnifiedTensor {
@@ -564,20 +785,21 @@ impl DeepseekText {
             true => engine.deepseek_round(ctx, format, t),
             false => Ok(()),
         };
-        let qr = self.normed(&layer.q_norm, self.product(x, &layer.wq_a));
-        let mut q = self.product(&qr, &layer.wq_b);
+        let qr = self.normed(&layer.q_norm, self.product(x, &layer.wq_a)?);
+        let mut q = self.product(&qr, &layer.wq_b)?;
         q.shape = vec![rows, c.n_heads, c.head_dim];
         self.turn(&q, &turns, false)?;
-        let window = self.normed(&layer.kv_norm, self.product(x, &layer.wkv));
+        let window = self.normed(&layer.kv_norm, self.product(x, &layer.wkv)?);
         self.turn(&window, &turns, false)?;
         round(DeepseekRounding::Fp8, &window)?;
         let store_places = rows.checked_div(ratio).unwrap_or(0);
         if ratio > 0 && store_places > 0 {
             let mut made = None;
             if let Some((values, gates, norm)) = &layer.store {
-                let mut v = self.product(x, values);
+                let mut v = self.product(x, values)?;
                 if let Some(gates) = gates {
-                    v = engine.deepseek_pool(ctx, (&v, &self.product(x, gates)), ratio)?;
+                    let g = self.product(x, gates)?;
+                    v = engine.deepseek_pool(ctx, (&v, &g), ratio)?;
                 }
                 made = Some(self.normed(norm, v));
             }
@@ -585,17 +807,17 @@ impl DeepseekText {
             let firsts = self.angles((0..store_places).map(|p| p * ratio), true);
             if let Some(index) = &layer.index {
                 if let (Some((wk, norm)), Some(made)) = (&index.keys, &made) {
-                    let keys = self.normed(norm, self.product(made, wk));
+                    let keys = self.normed(norm, self.product(made, wk)?);
                     self.turn(&keys, &firsts, false)?;
                     round(DeepseekRounding::Fp4, &keys)?;
                     shared.keys = Some(keys);
                 }
-                let mut q = self.product(&qr, &index.wq_b);
+                let mut q = self.product(&qr, &index.wq_b)?;
                 q.shape = vec![rows, c.index_n_heads, c.index_head_dim];
                 self.turn(&q, &turns, false)?;
                 round(DeepseekRounding::Fp4, &q)?;
                 let scale = ((c.index_head_dim * c.index_n_heads) as f32).sqrt().recip();
-                let by_head = self.product(x, &index.by_head);
+                let by_head = self.product(x, &index.by_head)?;
                 let by_head = Tensor::frozen(ctx.clone(), by_head);
                 let by_head = Tensor::scale(&by_head, scale, engine);
                 let keys = shared.keys.as_ref().ok_or("an index without keys")?;
@@ -620,6 +842,10 @@ impl DeepseekText {
             &[]
         };
         let table = places(c.window_size, rows, from);
+        let table_bytes = (table.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "deepseek attend table byte size overflow".to_string())?;
+        ctx.check_storage_binding_bytes(table_bytes, "deepseek attend table")?;
         let table = UnifiedTensor::from_u32(ctx, &table, &[rows, table.len() / rows]);
         let store = shared
             .store
@@ -629,18 +855,23 @@ impl DeepseekText {
         self.turn(&o, &turns, true)?;
         // Every group of heads has a projection of its own.
         let width = c.n_heads * c.head_dim / c.o_groups;
-        let parts = layer.wo_a.iter().enumerate().map(|(g, weight)| {
+        let part_bytes = (rows as u64)
+            .checked_mul(width as u64)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "deepseek attention group part overflow".to_string())?;
+        ctx.check_storage_binding_bytes(part_bytes, "deepseek attention group part")?;
+        let mut parts = Vec::with_capacity(layer.wo_a.len());
+        for (g, weight) in layer.wo_a.iter().enumerate() {
             let part = UnifiedTensor::empty(ctx, &[rows, width]);
             for row in 0..rows {
                 let from = (row * c.o_groups + g) * width * 4;
                 engine.copy_tensor_slice(ctx, &o, from, &part, row * width * 4, width * 4);
             }
-            Tensor::frozen(ctx.clone(), self.product(&part, weight))
-        });
-        let parts: Vec<Tensor> = parts.collect();
+            parts.push(Tensor::frozen(ctx.clone(), self.product(&part, weight)?));
+        }
         let first = parts.first().ok_or("no groups of heads")?;
         let joined = join_columns(engine, first, &parts);
-        Ok(self.product(&joined.data, &layer.wo_b))
+        self.product(&joined.data, &layer.wo_b)
     }
 
     /// The experts of layer `l` on every row of `x`.
@@ -651,7 +882,8 @@ impl DeepseekText {
         x: &UnifiedTensor,
     ) -> Result<UnifiedTensor, String> {
         let (ctx, c) = (&self.ctx, &self.config);
-        let logits = self.read(&self.product(x, &layer.router))?;
+        let logits = self.read(&self.product(x, &layer.router)?)?;
+        ctx.check_storage_buffer(x.buffer(), "deepseek experts output")?;
         let out = UnifiedTensor::empty(ctx, &x.shape);
         for (row, logits) in logits.chunks(c.n_routed_experts).enumerate() {
             let k = c.n_activated_experts;
@@ -720,13 +952,45 @@ impl DeepseekText {
     /// side by side.
     fn look_up(&self, l: usize, hashes: &[u64], rows: usize) -> Result<UnifiedTensor, String> {
         let (cols, all) = (self.layout.cols(), &self.config.engram_layer_ids);
-        let of = all.iter().position(|&id| id == l).unwrap_or(0);
-        let rows_of = hashes.chunks(all.len() * cols).take(rows);
-        let ids: Vec<u64> = rows_of
-            .flat_map(|r| r[of * cols..][..cols].to_vec())
+        let of = all
+            .iter()
+            .position(|&id| id == l)
+            .ok_or_else(|| format!("layer {l} has no engram table"))?;
+        let stride = all
+            .len()
+            .checked_mul(cols)
+            .ok_or_else(|| "engram hash stride overflow".to_string())?;
+        let want_hashes = rows
+            .checked_mul(stride)
+            .ok_or_else(|| "engram hash count overflow".to_string())?;
+        if hashes.len() != want_hashes {
+            return Err(format!(
+                "expected {want_hashes} hash ids for {rows} rows, got {}",
+                hashes.len()
+            ));
+        }
+        let ids: Vec<u64> = hashes
+            .chunks_exact(stride)
+            .flat_map(|r| r[of * cols..][..cols].iter().copied())
             .collect();
         let found = self.checkpoint.rows(&table(l), &ids)?;
-        let width = found.len() / rows.max(1);
+        let width = cols
+            .checked_mul(self.config.engram_head_dim)
+            .ok_or_else(|| "engram lookup width overflow".to_string())?;
+        let expected_elems = rows
+            .checked_mul(width)
+            .ok_or_else(|| "engram lookup size overflow".to_string())?;
+        if found.len() != expected_elems {
+            return Err(format!(
+                "engram lookup returned {} values, expected {expected_elems}",
+                found.len()
+            ));
+        }
+        let bytes = (found.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "engram lookup byte size overflow".to_string())?;
+        self.ctx
+            .check_storage_binding_bytes(bytes, "deepseek engram lookup")?;
         Ok(UnifiedTensor::new(&self.ctx, &found, &[rows, width]))
     }
 }
@@ -736,7 +1000,7 @@ fn table(l: usize) -> String {
     format!("layers.{l}.engram.embed.weight")
 }
 
-/// Holds the shapes of the weights of `layers` against the settings.
+/// Holds the shapes of every weight of `layers` against the settings.
 fn shapes(checkpoint: &MxCheckpoint, c: &TextConfig, layers: Range<usize>) -> Result<(), String> {
     let mut want = vec![("embed.weight".to_string(), vec![c.vocab_size, c.dim])];
     if layers.end == c.n_layers {
@@ -744,14 +1008,44 @@ fn shapes(checkpoint: &MxCheckpoint, c: &TextConfig, layers: Range<usize>) -> Re
         want.push(("norm.weight".into(), vec![c.dim]));
     }
     let (query, inner) = (c.n_heads * c.head_dim, c.o_groups * c.o_lora_rank);
+    let engram_cols = c
+        .engram_max_ngram_size
+        .saturating_sub(1)
+        .checked_mul(c.engram_n_heads)
+        .ok_or_else(|| "engram column count overflow".to_string())?;
     for l in layers {
         let mut add =
             |name: &str, shape: &[usize]| want.push((format!("layers.{l}.{name}"), shape.to_vec()));
+        add("attn.attn_sink", &[c.n_heads]);
         add("attn.wq_a.weight", &[c.q_lora_rank, c.dim]);
+        add("attn.q_norm.weight", &[c.q_lora_rank]);
         add("attn.wq_b.weight", &[query, c.q_lora_rank]);
         add("attn.wkv.weight", &[c.head_dim, c.dim]);
+        add("attn.kv_norm.weight", &[c.head_dim]);
         add("attn.wo_a.weight", &[inner, query / c.o_groups]);
         add("attn.wo_b.weight", &[c.dim, inner]);
+        let makes = c.kv_source_layers.contains(&l);
+        if makes {
+            add("attn.compressor.wkv.weight", &[c.head_dim, c.dim]);
+            add("attn.compressor.norm.weight", &[c.head_dim]);
+            if c.compress_ratios[l] > 1 {
+                add("attn.compressor.wgate.weight", &[c.head_dim, c.dim]);
+            }
+        }
+        if c.index_source_layers.contains(&l) {
+            add(
+                "attn.indexer.wq_b.weight",
+                &[c.index_n_heads * c.index_head_dim, c.q_lora_rank],
+            );
+            add(
+                "attn.indexer.weights_proj.weight",
+                &[c.index_n_heads, c.dim],
+            );
+            if makes {
+                add("attn.indexer.wk.weight", &[c.index_head_dim, c.head_dim]);
+                add("attn.indexer.k_norm.weight", &[c.index_head_dim]);
+            }
+        }
         add("ffn.gate.weight", &[c.n_routed_experts, c.dim]);
         add("ffn.gate.bias", &[c.n_routed_experts]);
         add("attn_norm.weight", &[c.dim]);
@@ -767,8 +1061,30 @@ fn shapes(checkpoint: &MxCheckpoint, c: &TextConfig, layers: Range<usize>) -> Re
                 &format!("hc_{part}_fn"),
                 &[DEEPSEEK_MIXES, c.hc_mult * c.dim],
             );
+            add(&format!("hc_{part}_scale"), &[3]);
+            add(&format!("hc_{part}_base"), &[DEEPSEEK_MIXES]);
         }
         if c.engram_layer_ids.contains(&l) {
+            let embed_name = table(l);
+            let embed_shape = checkpoint
+                .shape(&embed_name)
+                .ok_or_else(|| format!("{embed_name} is missing"))?;
+            let &[rows, width] = &embed_shape[..] else {
+                return Err(format!(
+                    "{embed_name} has shape {embed_shape:?}, expected [rows, {}]",
+                    c.engram_head_dim
+                ));
+            };
+            if rows == 0 || width != c.engram_head_dim {
+                return Err(format!(
+                    "{embed_name} has shape {embed_shape:?}, expected [rows > 0, {}]",
+                    c.engram_head_dim
+                ));
+            }
+            add(
+                "engram.wkv.weight",
+                &[c.dim * (c.hc_mult + 1), engram_cols * c.engram_head_dim],
+            );
             add("engram.q_weight", &[c.hc_mult, c.dim]);
             add("engram.k_weight", &[c.hc_mult, c.dim]);
         }
@@ -838,7 +1154,7 @@ fn layer(r: &Reader<'_>, c: &TextConfig, l: usize, experts: usize) -> Result<Lay
         wo_b: r.weight(&attn("wo_b.weight"))?,
         store: store.transpose()?,
         index: index.transpose()?,
-        router: r.weight(&n("ffn.gate.weight"))?,
+        router: r.weight_f32(&n("ffn.gate.weight"))?,
         bias: r.values(&n("ffn.gate.bias"))?.0,
         experts,
         lookup: lookup.transpose()?,
@@ -986,66 +1302,88 @@ mod tests {
     }
 
     #[test]
-    fn shapes_rejects_swapped_wq_b_and_head_weights() {
+    fn shapes_rejects_every_swapped_or_misshapen_weight() {
+        // Every 2D weight has distinct rows != cols so swapping axes always changes its shape.
         let cfg = TextConfig::read(
-            r#"{"vocab_size": 32, "dim": 64, "n_layers": 1, "moe_inter_dim": 32,
+            r#"{"vocab_size": 48, "dim": 64, "n_layers": 1, "moe_inter_dim": 32,
             "n_routed_experts": 2, "n_activated_experts": 1, "route_scale": 1.5,
-            "swiglu_limit": 10.0, "n_heads": 2, "head_dim": 32, "rope_head_dim": 16,
-            "q_lora_rank": 32, "o_groups": 2, "o_lora_rank": 16, "norm_eps": 1e-6,
-            "window_size": 4, "compress_ratios": [0], "kv_source_layers": [],
-            "index_source_layers": [], "rope_theta": 10000, "compress_rope_theta": 160000,
+            "swiglu_limit": 10.0, "n_heads": 4, "head_dim": 24, "rope_head_dim": 16,
+            "q_lora_rank": 32, "o_groups": 2, "o_lora_rank": 20, "norm_eps": 1e-6,
+            "window_size": 4, "compress_ratios": [2], "kv_source_layers": [0],
+            "index_source_layers": [0], "rope_theta": 10000, "compress_rope_theta": 160000,
             "original_seq_len": 16, "rope_factor": 16, "beta_fast": 32, "beta_slow": 1,
-            "index_n_heads": 2, "index_head_dim": 32, "index_topk": 2,
+            "index_n_heads": 3, "index_head_dim": 16, "index_topk": 2,
             "candidate_source_layer": -1, "candidate_topk_blocks": 0, "candidate_block_size": 0,
             "hc_mult": 4, "hc_sinkhorn_iters": 4, "hc_eps": 1e-6, "engram_layer_ids": [0],
             "engram_max_ngram_size": 3, "engram_vocab_size": 20, "engram_n_heads": 2,
-            "engram_head_dim": 8}"#,
+            "engram_head_dim": 12}"#,
         )
         .unwrap();
-        let base: Vec<(&str, &[usize])> = vec![
-            ("embed.weight", &[32, 64]),
-            ("head.weight", &[32, 64]),
-            ("norm.weight", &[64]),
-            ("layers.0.attn.wq_a.weight", &[32, 64]),
-            ("layers.0.attn.wq_b.weight", &[64, 32]),
-            ("layers.0.attn.wkv.weight", &[32, 64]),
-            ("layers.0.attn.wo_a.weight", &[32, 32]),
-            ("layers.0.attn.wo_b.weight", &[64, 32]),
-            ("layers.0.ffn.gate.weight", &[2, 64]),
-            ("layers.0.ffn.gate.bias", &[2]),
-            ("layers.0.attn_norm.weight", &[64]),
-            ("layers.0.ffn_norm.weight", &[64]),
-            ("layers.0.ffn.experts.0.w1.weight", &[32, 64]),
-            ("layers.0.ffn.experts.0.w3.weight", &[32, 64]),
-            ("layers.0.ffn.experts.0.w2.weight", &[64, 32]),
-            ("layers.0.ffn.experts.1.w1.weight", &[32, 64]),
-            ("layers.0.ffn.experts.1.w3.weight", &[32, 64]),
-            ("layers.0.ffn.experts.1.w2.weight", &[64, 32]),
-            ("layers.0.ffn.shared_experts.w1.weight", &[32, 64]),
-            ("layers.0.ffn.shared_experts.w3.weight", &[32, 64]),
-            ("layers.0.ffn.shared_experts.w2.weight", &[64, 32]),
-            ("layers.0.hc_attn_fn", &[DEEPSEEK_MIXES, 256]),
-            ("layers.0.hc_ffn_fn", &[DEEPSEEK_MIXES, 256]),
-            ("layers.0.engram.q_weight", &[4, 64]),
-            ("layers.0.engram.k_weight", &[4, 64]),
+        let base: Vec<(&str, Vec<usize>)> = vec![
+            ("embed.weight", vec![48, 64]),
+            ("head.weight", vec![48, 64]),
+            ("norm.weight", vec![64]),
+            ("layers.0.attn.attn_sink", vec![4]),
+            ("layers.0.attn.wq_a.weight", vec![32, 64]),
+            ("layers.0.attn.q_norm.weight", vec![32]),
+            ("layers.0.attn.wq_b.weight", vec![96, 32]),
+            ("layers.0.attn.wkv.weight", vec![24, 64]),
+            ("layers.0.attn.kv_norm.weight", vec![24]),
+            ("layers.0.attn.wo_a.weight", vec![40, 48]),
+            ("layers.0.attn.wo_b.weight", vec![64, 40]),
+            ("layers.0.attn.compressor.wkv.weight", vec![24, 64]),
+            ("layers.0.attn.compressor.wgate.weight", vec![24, 64]),
+            ("layers.0.attn.compressor.norm.weight", vec![24]),
+            ("layers.0.attn.indexer.wq_b.weight", vec![48, 32]),
+            ("layers.0.attn.indexer.weights_proj.weight", vec![3, 64]),
+            ("layers.0.attn.indexer.wk.weight", vec![16, 24]),
+            ("layers.0.attn.indexer.k_norm.weight", vec![16]),
+            ("layers.0.ffn.gate.weight", vec![2, 64]),
+            ("layers.0.ffn.gate.bias", vec![2]),
+            ("layers.0.attn_norm.weight", vec![64]),
+            ("layers.0.ffn_norm.weight", vec![64]),
+            ("layers.0.ffn.experts.0.w1.weight", vec![32, 64]),
+            ("layers.0.ffn.experts.0.w3.weight", vec![32, 64]),
+            ("layers.0.ffn.experts.0.w2.weight", vec![64, 32]),
+            ("layers.0.ffn.experts.1.w1.weight", vec![32, 64]),
+            ("layers.0.ffn.experts.1.w3.weight", vec![32, 64]),
+            ("layers.0.ffn.experts.1.w2.weight", vec![64, 32]),
+            ("layers.0.ffn.shared_experts.w1.weight", vec![32, 64]),
+            ("layers.0.ffn.shared_experts.w3.weight", vec![32, 64]),
+            ("layers.0.ffn.shared_experts.w2.weight", vec![64, 32]),
+            ("layers.0.hc_attn_fn", vec![DEEPSEEK_MIXES, 256]),
+            ("layers.0.hc_attn_scale", vec![3]),
+            ("layers.0.hc_attn_base", vec![DEEPSEEK_MIXES]),
+            ("layers.0.hc_ffn_fn", vec![DEEPSEEK_MIXES, 256]),
+            ("layers.0.hc_ffn_scale", vec![3]),
+            ("layers.0.hc_ffn_base", vec![DEEPSEEK_MIXES]),
+            ("layers.0.engram.embed.weight", vec![120, 12]),
+            ("layers.0.engram.wkv.weight", vec![320, 48]),
+            ("layers.0.engram.q_weight", vec![4, 64]),
+            ("layers.0.engram.k_weight", vec![4, 64]),
         ];
 
-        let ok_path = write_f32_checkpoint(&base);
+        fn as_slices<'a>(v: &'a [(&'static str, Vec<usize>)]) -> Vec<(&'static str, &'a [usize])> {
+            v.iter().map(|(n, s)| (*n, s.as_slice())).collect()
+        }
+        let ok_path = write_f32_checkpoint(&as_slices(&base));
         let ok_cp = MxCheckpoint::open(&ok_path).unwrap();
         assert!(shapes(&ok_cp, &cfg, 0..1).is_ok());
         let _ = std::fs::remove_file(&ok_path);
 
-        for (target, swapped) in [
-            ("layers.0.attn.wq_b.weight", &[32, 64][..]),
-            ("head.weight", &[64, 32][..]),
-        ] {
-            let mut mutated = base.clone();
-            for (name, shape) in &mut mutated {
-                if *name == target {
-                    *shape = swapped;
+        for idx in 0..base.len() {
+            let (target, orig) = &base[idx];
+            let bad_shape = match *orig.as_slice() {
+                [r, c] => {
+                    assert_ne!(r, c, "{target} must not be square in the swap test");
+                    vec![c, r]
                 }
-            }
-            let bad_path = write_f32_checkpoint(&mutated);
+                [n] => vec![n + 1],
+                _ => unreachable!(),
+            };
+            let mut mutated = base.clone();
+            mutated[idx].1 = bad_shape;
+            let bad_path = write_f32_checkpoint(&as_slices(&mutated));
             let bad_cp = MxCheckpoint::open(&bad_path).unwrap();
             let err = shapes(&bad_cp, &cfg, 0..1).unwrap_err();
             let _ = std::fs::remove_file(&bad_path);
