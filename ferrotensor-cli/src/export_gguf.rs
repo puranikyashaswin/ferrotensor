@@ -83,6 +83,13 @@ pub fn run(args: ExportGgufArgs, json: bool) -> Result<()> {
             unmet(e.to_string())
         }
     })?;
+    if !args.adapter_only && !report.has_chat_template {
+        eprintln!(
+            "warning: {} has no chat_template, so {} carries no tokenizer.chat_template; Ollama and llama.cpp will send unformatted prompts unless configured with a template",
+            args.model.display(),
+            args.out.display()
+        );
+    }
     if json && args.adapter_only {
         print_json(&serde_json::json!({
             "out_file": args.out,

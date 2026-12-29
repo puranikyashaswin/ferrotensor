@@ -39,6 +39,7 @@ fn metadata(residual: &Path) -> LoraMetadata {
         target_modules: targets(),
         trained_modules: None,
         pissa_base: Some(residual.to_path_buf()),
+        chat_template: None,
     }
 }
 
