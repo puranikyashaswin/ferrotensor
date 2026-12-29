@@ -1706,7 +1706,9 @@ fn saved_metadata(lora: &LoraMetadata, train_modules: &str) -> LoraMetadata {
     if train_modules.eq_ignore_ascii_case("lora") {
         lora.clone()
     } else {
-        LoraMetadata::trained_weights(&train_modules.to_ascii_lowercase())
+        let mut meta = LoraMetadata::trained_weights(&train_modules.to_ascii_lowercase());
+        meta.chat_template = lora.chat_template.clone();
+        meta
     }
 }
 
@@ -3408,12 +3410,18 @@ async fn train_with_options(
     fs::create_dir_all(&args.out)
         .map_err(|e| unmet(format!("cannot create {}: {e}", args.out.display())))?;
     let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
+    let trained_chat_template = if args.data.task != Task::Pretrain && !args.data.no_chat_template {
+        Some(base.tokenizer.chat_template_or_chatml().slug().to_string())
+    } else {
+        Some("none".to_string())
+    };
     let meta = LoraMetadata {
         rank: args.lora_rank,
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
         target_modules: args.lora_targets.clone(),
         trained_modules: None,
         pissa_base: residual_path.clone(),
+        chat_template: trained_chat_template,
     };
     // PiSSA: factor the targeted weights, or take the residual weights of the
     // adapter that is resumed. `fresh_residual` is the file to remove when
@@ -5432,6 +5440,7 @@ mod tests {
             target_modules: vec!["q_proj".into()],
             trained_modules: None,
             pissa_base: None,
+            chat_template: None,
         }
     }
 

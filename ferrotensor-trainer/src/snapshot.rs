@@ -854,6 +854,7 @@ mod tests {
                 target_modules: vec!["q".to_string()],
                 trained_modules: None,
                 pissa_base: None,
+                chat_template: None,
             },
             kept,
             training_state,
