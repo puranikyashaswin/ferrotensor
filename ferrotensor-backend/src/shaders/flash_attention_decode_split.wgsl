@@ -199,7 +199,7 @@ fn flash_attention_decode_split(
         for (var j = slot; j < FDS_MAX_C; j += FDS_W) {
             if (j < chunk_len) {
                 let score = fds_sc[vector * FDS_MAX_C + j];
-                let e = select(0.0, exp(score - m), score > FDS_NEG);
+                let e = select(exp(score - m), 0.0, score == FDS_NEG);
                 fds_sc[vector * FDS_MAX_C + j] = e;
                 local_sum += e;
             }
