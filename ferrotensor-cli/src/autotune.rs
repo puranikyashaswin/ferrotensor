@@ -839,6 +839,7 @@ fn run_candidate_trial(
         target_modules: train_args.lora_targets.clone(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     });
 
     base.ctx.try_synchronize()?;

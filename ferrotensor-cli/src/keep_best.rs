@@ -55,8 +55,18 @@ impl Tracker {
 
     /// Records the held-out `loss` measured after `step` and returns whether it is a new best:
     /// strictly lower than every earlier one.
-    // A loss that is not finite is never the best.
+    // A loss that is not finite is never the best. Re-evaluating a step that is
+    // already the kept best (possible after resuming from an earlier `.last`
+    // checkpoint) resets the patience counter without replacing the kept file.
     pub(crate) fn observe(&mut self, step: usize, loss: f32) -> bool {
+        if loss.is_finite()
+            && self
+                .best
+                .is_some_and(|(best_step, best)| best_step == step && loss >= best)
+        {
+            self.since_best = 0;
+            return false;
+        }
         let improved = loss.is_finite() && self.best.is_none_or(|(_, best)| loss < best);
         if improved {
             self.best = Some((step, loss));
@@ -427,6 +437,38 @@ mod tests {
         assert_eq!(t.best(), None);
         assert_eq!(t.state().evals_since_best, 1);
         assert!(line.contains("has no best step yet"), "{line}");
+    }
+
+    #[test]
+    fn reevaluating_the_already_kept_best_step_resets_patience_without_replacing_it() {
+        let saved = record(20, 2.0, 0);
+        let mut t = Tracker::restore(Some(2), &saved);
+        // After resuming from an earlier `.last` checkpoint (for example step 10),
+        // reaching step 15 counts toward patience until step 20 is reached again.
+        assert!(!t.observe(15, 2.4));
+        assert_eq!(t.state().evals_since_best, 1);
+        // Reaching the already-kept step 20 with the same (or slightly higher)
+        // finite loss must not replace the kept best or age patience.
+        assert!(!t.observe(20, 2.0));
+        assert_eq!(t.best(), Some((20, 2.0)));
+        assert_eq!(t.state().evals_since_best, 0);
+        assert!(!t.should_stop());
+        // A slightly higher finite loss at the same step also resets patience.
+        assert!(!t.observe(25, 2.3));
+        assert_eq!(t.state().evals_since_best, 1);
+        assert!(!t.observe(20, 2.05));
+        assert_eq!(t.best(), Some((20, 2.0)));
+        assert_eq!(t.state().evals_since_best, 0);
+        // A strictly lower loss at the same step still improves and replaces.
+        assert!(t.observe(20, 1.9));
+        assert_eq!(t.best(), Some((20, 1.9)));
+        assert_eq!(t.state().evals_since_best, 0);
+        // A non-finite loss at the same step still counts against patience.
+        assert!(!t.observe(20, f32::NAN));
+        assert_eq!(t.state().evals_since_best, 1);
+        assert!(!t.observe(20, f32::INFINITY));
+        assert_eq!(t.state().evals_since_best, 2);
+        assert!(t.should_stop());
     }
 
     #[test]
