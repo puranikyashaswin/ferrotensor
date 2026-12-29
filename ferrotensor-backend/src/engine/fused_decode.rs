@@ -9,7 +9,7 @@ use crate::{DType, RopeFreqs, UnifiedTensor, WgpuContext};
 
 /// The WGSL of the split kernels, which is a module of its own.
 pub(super) fn source() -> String {
-    include_str!("../shaders/fused_decode.wgsl").to_string()
+    include_str!("../shaders/fused_decode.wgsl").replace("\r\n", "\n")
 }
 
 /// The WGSL of the kernels that write the KV cache: the text of the split
@@ -18,7 +18,7 @@ pub(super) fn kv_source() -> String {
     format!(
         "{}\n{}",
         source(),
-        include_str!("../shaders/fused_decode_kv.wgsl")
+        include_str!("../shaders/fused_decode_kv.wgsl").replace("\r\n", "\n")
     )
 }
 
@@ -492,9 +492,9 @@ mod tests {
 
     #[test]
     fn the_cache_kernel_rounds_like_the_store_kernel() {
-        let store = include_str!("../shaders/kv_cache_f16.wgsl");
+        let store = include_str!("../shaders/kv_cache_f16.wgsl").replace("\r\n", "\n");
         let ours = function(&kv_source(), "kd_f16_bits_rne").replace("kd_f16", "kv_f16");
-        assert_eq!(ours, function(store, "kv_f16_bits_rne"));
+        assert_eq!(ours, function(&store, "kv_f16_bits_rne"));
     }
 
     #[test]

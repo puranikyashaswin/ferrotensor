@@ -636,12 +636,12 @@ impl ComputeEngine {
         };
         // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
         // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
-        // Q4 products, such as chunked prefill of up to 16 rows.
+        // Q4 products, such as chunked prefill (see `q4_rows_routes`).
         let keep_q4_rows = || {
             b.dtype == DType::Q4
                 && matches!(layout, Layout::Plain)
                 && ep == Epilogue::STORE
-                && self.q4_rows_routes(ctx, b, (m, k), 16)
+                && self.q4_rows_routes(ctx, b, (m, k))
         };
         if let Some(transposed_b) =
             coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
@@ -700,7 +700,7 @@ impl ComputeEngine {
         }
         if matches!(layout, Layout::Plain)
             && ep == Epilogue::STORE
-            && self.q4_rows_routes(ctx, b, (m, k), 16)
+            && self.q4_rows_routes(ctx, b, (m, k))
         {
             self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
             return None;
@@ -868,12 +868,13 @@ impl ComputeEngine {
         ep: Epilogue,
     ) {
         if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
-            if apple_subgroups(ctx) {
+            let group = b.q4_group().map_or(64, |g| g.size() as u32);
+            if group == 64 && apple_subgroups(ctx) {
                 self.matvec_q4_open(ctx, (k, n), [a, b, out]);
                 return;
             }
-            let config = self.q4_fast_config(ctx, n);
-            self.matvec_q4_fast_with(ctx, config, (k, n), [a, b, out]);
+            let config = self.q4_fast_config(ctx, n, group);
+            self.matvec_q4_fast_unchecked(ctx, config, (k, n), [a, b, out]);
             return;
         }
         let (kernel, columns_per_group, log2_group) = match b.dtype {
