@@ -113,13 +113,28 @@ pub struct ServeArgs {
 }
 
 /// How the messages of a request become a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Template {
     /// Auto-detected chat template (ChatML, Llama 3, Zephyr or Mistral).
     Chat(ChatTemplate),
+    /// The model's own released Jinja chat template, held by its tokenizer.
+    Model(Arc<ferrotensor_loader::Tokenizer>),
     /// The chat template of Qwen4, with tools.
     Qwen4,
 }
+
+impl PartialEq for Template {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Chat(a), Self::Chat(b)) => a == b,
+            (Self::Model(a), Self::Model(b)) => Arc::ptr_eq(a, b),
+            (Self::Qwen4, Self::Qwen4) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Template {}
 
 /// The sampling settings a request gets when it sets none.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,9 +211,20 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         return Err(unmet("--prompt-cache is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
-    let Some(chat_template) = base.tokenizer.chat_template() else {
+    let (chat_template, template_label, serve_template) = if base
+        .tokenizer
+        .has_released_chat_template()
+    {
+        (
+            None,
+            "model",
+            Template::Model(Arc::new(base.tokenizer.clone())),
+        )
+    } else if let Some(t) = base.tokenizer.chat_template() {
+        (Some(t), t.name(), Template::Chat(t))
+    } else {
         return Err(unmet(
-            "serve found no supported chat template (ChatML, Llama 3, Zephyr or Mistral) in the tokenizer",
+            "serve found no supported chat template (chat_template.jinja, tokenizer_config.json, GGUF metadata, or ChatML, Llama 3, Zephyr, Mistral markers) in the tokenizer",
         ));
     };
     let mut model = build_with_adapter(&base, args.lora.as_deref())?;
@@ -206,10 +232,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     // keeps the separate weights.
     fuse_for_decode(&base, &mut model)?;
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
-    defaults.template = Template::Chat(chat_template);
+    defaults.template = serve_template;
     let (shared, jobs, acceptor) =
         start_listener(listener, model_name(&args.model.model), defaults)?;
-    eprintln!("chat template: {}", chat_template.name());
+    eprintln!("chat template: {template_label}");
     eprintln!("listening on http://{addr}");
     let mut engine = Engine {
         base: &base,
@@ -614,10 +640,9 @@ fn message_text(content: Option<&Value>, index: usize) -> ApiResult<String> {
     }
 }
 
-/// The conversation formatted with `template`, ending with the open assistant
-/// turn.
-fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
-    let mut pairs: Vec<(&str, String)> = Vec::with_capacity(messages.len());
+/// Validates the request's `messages` array into `(role, content)` pairs.
+fn parse_chat_messages(messages: &[Value]) -> ApiResult<Vec<(&'static str, String)>> {
+    let mut pairs: Vec<(&'static str, String)> = Vec::with_capacity(messages.len());
     let mut last_role = "";
     for (index, message) in messages.iter().enumerate() {
         let Some(message) = message.as_object() else {
@@ -626,13 +651,14 @@ fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<S
             )));
         };
         let role = match message.get("role").and_then(Value::as_str) {
-            Some("system" | "developer") => "system",
+            Some("system") => "system",
+            Some("developer") => "developer",
             Some("user") => "user",
             Some("assistant") => "assistant",
             Some(other) => {
                 return Err(ApiError::invalid(format!(
-                "messages[{index}].role {other:?} is not supported; use system, user or assistant"
-            )))
+                    "messages[{index}].role {other:?} is not supported; use system, developer, user or assistant"
+                )));
             }
             None => {
                 return Err(ApiError::invalid(format!(
@@ -649,8 +675,31 @@ fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<S
             "the last message must have the role user",
         ));
     }
-    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    Ok(pairs)
+}
+
+/// The conversation formatted with `template`, ending with the open assistant
+/// turn.
+fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<String> {
+    let pairs = parse_chat_messages(messages)?;
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(r, t)| (if *r == "developer" { "system" } else { *r }, t.as_str()))
+        .collect();
     Ok(template.format_messages(&refs))
+}
+
+/// The conversation formatted with the model's released Jinja chat template.
+fn format_model_prompt(
+    tokenizer: &ferrotensor_loader::Tokenizer,
+    messages: &[Value],
+) -> ApiResult<String> {
+    let pairs = parse_chat_messages(messages)?;
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
+    tokenizer
+        .render_released_messages(&refs)
+        .map_err(ApiError::invalid)?
+        .ok_or_else(|| ApiError::new(500, "model has no released chat template"))
 }
 
 /// The stop strings of a request: one string or up to four; empty ones are
@@ -778,11 +827,16 @@ impl ChatRequest {
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let response_format_type = check_common_unsupported_fields(obj)?;
-        let (prompt, schemas) = match defaults.template {
+        let (prompt, schemas) = match &defaults.template {
             Template::Chat(t) => {
                 check_chat_without_tools(obj)?;
                 reject_non_text_response_format(response_format_type)?;
-                (format_chat_prompt(t, messages)?, None)
+                (format_chat_prompt(*t, messages)?, None)
+            }
+            Template::Model(tok) => {
+                check_chat_without_tools(obj)?;
+                reject_non_text_response_format(response_format_type)?;
+                (format_model_prompt(tok, messages)?, None)
             }
             Template::Qwen4 => {
                 reject_non_text_response_format(response_format_type)?;
@@ -1412,9 +1466,9 @@ struct Engine<'a> {
     model: &'a Lfm2Model,
     kv_dtype: KvCacheDtype,
     cache: Option<DecodeCache>,
-    /// The chat template of the tokenizer, the one the requests are
-    /// formatted with.
-    template: ChatTemplate,
+    /// Built-in chat template when the model has no released Jinja template;
+    /// `None` when requests were rendered by the model's own Jinja template.
+    template: Option<ChatTemplate>,
     ids: IdGenerator,
     /// The context length for a model whose config has none.
     context: usize,
@@ -1475,21 +1529,22 @@ impl Engine<'_> {
 
     /// Encodes the prompt and fits the reply into the model's context.
     fn prepare(&self, request: &ChatRequest) -> ApiResult<(Prompt, usize)> {
-        let ids = self
-            .base
-            .tokenizer
-            .encode_templated(self.template, &request.prompt)
-            .map_err(|e| ApiError::new(500, e))?;
+        let ids = match self.template {
+            Some(t) => self.base.tokenizer.encode_templated(t, &request.prompt),
+            None => self.base.tokenizer.encode_released_prompt(&request.prompt),
+        }
+        .map_err(|e| ApiError::new(500, e))?;
         let limit = self
             .base
             .config
             .max_position_embeddings
             .unwrap_or(self.context);
         let max_new = fit_reply(limit, ids.len(), request.max_tokens)?;
-        Ok((
-            Prompt::for_template(&self.base.tokenizer, &self.base.config, self.template, ids),
-            max_new,
-        ))
+        let prompt = match self.template {
+            Some(t) => Prompt::for_template(&self.base.tokenizer, &self.base.config, t, ids),
+            None => Prompt::for_model_chat(&self.base.tokenizer, &self.base.config, ids),
+        };
+        Ok((prompt, max_new))
     }
 
     /// Makes the KV cache once; later requests reuse and grow it. A model
@@ -2778,6 +2833,38 @@ mod tests {
 
         let with_text = completion_json_with_tools(&ids(), "checking", &calls, "tool_calls", 10, 4);
         assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
+    }
+
+    #[test]
+    fn model_jinja_template_renders_developer_role_as_system() -> std::result::Result<(), String> {
+        let tok_json = r#"{"model":{"vocab":{"<unk>":0,"<s>":1,"</s>":2,"hi":3}}}"#;
+        let cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'system' %}[SYS]{{ m.content }}[/SYS]{% elif m.role == 'user' %}[USR]{{ m.content }}[/USR]{% endif %}{% endfor %}[AST]"
+        });
+        let tok = Tokenizer::from_json_text(
+            std::path::Path::new("tokenizer.json"),
+            tok_json,
+            Some(&cfg.to_string()),
+        )?;
+        let mut defs = defaults();
+        defs.template = Template::Model(Arc::new(tok));
+        let body = r#"{"messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
+        let req = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
+        assert_eq!(req.prompt, "[SYS]Be brief.[/SYS][USR]Hi[/USR][AST]");
+
+        // A template that explicitly handles `developer` receives it untouched.
+        let dev_cfg = serde_json::json!({
+            "chat_template": "{% for m in messages %}{% if m.role == 'developer' %}[DEV]{{ m.content }}[/DEV]{% elif m.role == 'user' %}[USR]{{ m.content }}[/USR]{% endif %}{% endfor %}[AST]"
+        });
+        let tok_dev = Tokenizer::from_json_text(
+            std::path::Path::new("tokenizer.json"),
+            tok_json,
+            Some(&dev_cfg.to_string()),
+        )?;
+        defs.template = Template::Model(Arc::new(tok_dev));
+        let req_dev = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
+        assert_eq!(req_dev.prompt, "[DEV]Be brief.[/DEV][USR]Hi[/USR][AST]");
+        Ok(())
     }
 
     #[test]

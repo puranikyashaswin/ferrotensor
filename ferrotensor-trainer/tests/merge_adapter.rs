@@ -32,6 +32,7 @@ fn metadata() -> LoraMetadata {
         target_modules: Vec::new(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     }
 }
 
@@ -304,6 +305,132 @@ fn build(gpu: &Gpu, dir: &Path, lora: Option<LoRaConfig>) -> Lfm2Model {
     }
     .build()
     .expect("build")
+}
+
+#[test]
+fn merge_writes_training_chat_template_only_when_missing_and_preserves_existing_byte_for_byte() {
+    let base_dir = TempDir::new("merge-chat-tpl-base");
+    write_tiny_llama(base_dir.path());
+    // 1. Base without any chat_template receives the adapter's training template.
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"bos_token": "<s>"}"#,
+    )
+    .unwrap();
+    let mut ckpt = adapter(&[("model.layers.0.self_attn.q_proj".into(), HIDDEN, HIDDEN)]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+
+    let out_bare = TempDir::new("merge-chat-tpl-bare-out");
+    merge_adapter(base_dir.path(), &ckpt, out_bare.path()).expect("merge bare");
+    let cfg_bare: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_bare.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_bare["bos_token"], "<s>");
+    assert_eq!(
+        cfg_bare["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja()
+    );
+
+    let mut llama3_ckpt = adapter(&[("model.layers.0.self_attn.q_proj".into(), HIDDEN, HIDDEN)]);
+    llama3_ckpt.metadata.as_mut().unwrap().chat_template = Some("llama3".to_string());
+    let out_bare_llama3 = TempDir::new("merge-chat-tpl-bare-llama3-out");
+    merge_adapter(base_dir.path(), &llama3_ckpt, out_bare_llama3.path()).expect("merge llama3");
+    let cfg_llama3: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_bare_llama3.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_llama3["chat_template"],
+        ferrotensor_loader::ChatTemplate::Llama3.jinja()
+    );
+    assert!(cfg_llama3["chat_template"]
+        .as_str()
+        .unwrap()
+        .starts_with("{{ bos_token }}"));
+
+    // 2. Base with a string chat_template of another kind and chat_template.jinja keeps both byte for byte.
+    let string_cfg_bytes =
+        b"{\n  \"bos_token\":  \"<s>\",\n  \"chat_template\": \"{% for m in messages %}<|user|>{{ m['content'] }}{% endfor %}\"\n}\n";
+    let jinja_bytes = b"{% for m in messages %}<|user|>{{ m['content'] }}{% endfor %}\n";
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        string_cfg_bytes,
+    )
+    .unwrap();
+    std::fs::write(base_dir.path().join("chat_template.jinja"), jinja_bytes).unwrap();
+    let out_string = TempDir::new("merge-chat-tpl-string-out");
+    merge_adapter(base_dir.path(), &ckpt, out_string.path()).expect("merge string");
+    assert_eq!(
+        std::fs::read(out_string.path().join("tokenizer_config.json")).unwrap(),
+        string_cfg_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_string.path().join("chat_template.jinja")).unwrap(),
+        jinja_bytes
+    );
+    std::fs::remove_file(base_dir.path().join("chat_template.jinja")).unwrap();
+
+    // 3. Base whose tokenizer_config.json carries a list chat_template keeps it byte for byte.
+    let list_cfg_bytes = br#"{
+  "bos_token": "<s>",
+  "chat_template": [
+    {"name": "default", "template": "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}"},
+    {"name": "tool_use", "template": "{{ tools }}"}
+  ]
+}
+"#;
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        list_cfg_bytes,
+    )
+    .unwrap();
+    let out_list = TempDir::new("merge-chat-tpl-list-out");
+    merge_adapter(base_dir.path(), &ckpt, out_list.path()).expect("merge list");
+    assert_eq!(
+        std::fs::read(out_list.path().join("tokenizer_config.json")).unwrap(),
+        list_cfg_bytes
+    );
+
+    // 4. Base that ships only chat_template.json keeps both tokenizer_config.json and chat_template.json byte for byte.
+    let no_key_cfg_bytes = b"{  \"bos_token\": \"<s>\"  }\n";
+    let tpl_json_bytes =
+        b"{\n  \"chat_template\": \"{{ bos_token }}{{ messages[0]['content'] }}\"\n}\n";
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        no_key_cfg_bytes,
+    )
+    .unwrap();
+    std::fs::write(base_dir.path().join("chat_template.json"), tpl_json_bytes).unwrap();
+    let out_json = TempDir::new("merge-chat-tpl-json-out");
+    merge_adapter(base_dir.path(), &ckpt, out_json.path()).expect("merge json");
+    assert_eq!(
+        std::fs::read(out_json.path().join("tokenizer_config.json")).unwrap(),
+        no_key_cfg_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_json.path().join("chat_template.json")).unwrap(),
+        tpl_json_bytes
+    );
+
+    // 5. Empty chat_template.json still falls through to detect a template in tokenizer_config.json.
+    let empty_tpl_json = b"{}\n";
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        string_cfg_bytes,
+    )
+    .unwrap();
+    std::fs::write(base_dir.path().join("chat_template.json"), empty_tpl_json).unwrap();
+    let out_fallthrough = TempDir::new("merge-chat-tpl-fallthrough-out");
+    merge_adapter(base_dir.path(), &ckpt, out_fallthrough.path()).expect("merge fallthrough");
+    assert_eq!(
+        std::fs::read(out_fallthrough.path().join("tokenizer_config.json")).unwrap(),
+        string_cfg_bytes
+    );
+    assert_eq!(
+        std::fs::read(out_fallthrough.path().join("chat_template.json")).unwrap(),
+        empty_tpl_json
+    );
 }
 
 #[test]
