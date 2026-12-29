@@ -137,6 +137,7 @@ jobs:
       - name: GPU suites (ignored tests)
         env:
           FERROTENSOR_FAMILY_FIXTURES: ${{ runner.temp }}/family-fixtures
+          FERROTENSOR_CHAT_TEMPLATE_CASES: ${{ github.workspace }}/ferrotensor-loader/tests/data/chat_templates.json
         run: cargo test --release --workspace -- --ignored --test-threads=1
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and
@@ -358,6 +359,8 @@ jobs:
         run: cargo test --release -p ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
       - name: GPU suites (workspace without CLI)
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        env:
+          FERROTENSOR_CHAT_TEMPLATE_CASES: ${{ github.workspace }}/ferrotensor-loader/tests/data/chat_templates.json
         run: cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
       - name: Autograd finite-difference checks
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
@@ -452,6 +455,8 @@ jobs:
       # kernel subset across slices 1/4 through 4/4 below.
       - name: GPU suites (ignored tests)
         if: ${{ !cancelled() && matrix.slice == 'full' }}
+        env:
+          FERROTENSOR_CHAT_TEMPLATE_CASES: ${{ github.workspace }}/ferrotensor-loader/tests/data/chat_templates.json
         run: |
           echo "skipping the ferrotensor-cli end-to-end tests on DX12 (see the comment in ci.yml)"
           cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1

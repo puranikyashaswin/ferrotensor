@@ -34,17 +34,21 @@ pub(super) const MAX_COLLECTION: usize = 1_000_000;
 /// share one counter with statement and expression steps.
 pub(super) const STEP: usize = 64;
 
-/// Chosen on an AMD EPYC 9R14 release build so an empty loop ends after about
-/// two seconds while long real conversations (such as 4,001-message agent
+/// Chosen on an AMD EPYC 9R14 release build so an empty loop ends within
+/// three seconds while long real conversations (such as 4,001-message agent
 /// sessions) finish.
 pub(super) const MAX_WORK: usize = 25_000_000 * STEP;
 
-/// Work units charged for newly allocating or scanning `bytes` of text or
-/// container storage. At 1 work unit per 2 bytes (`MAX_WORK = 1.6e9`), a single
-/// render may allocate at most ~3.2 GB across its lifetime even when values are
-/// dropped immediately.
+/// Work units charged for newly allocating `bytes` of text or container
+/// storage against the render's work budget.
 pub(super) fn alloc_work(bytes: usize) -> usize {
     bytes / 2
+}
+
+/// Work units charged for scanning `bytes` of text character-by-character or
+/// byte-by-byte against the render's work budget.
+pub(super) fn scan_work(bytes: usize) -> usize {
+    bytes.saturating_mul(4)
 }
 
 /// Shared work counter for a single render.
@@ -147,6 +151,14 @@ type Scope = super::value::Pairs;
 /// Exclusive `String` buffers backing `ns.attr` slots while grown in place.
 type PendingStrings = HashMap<(usize, Arc<str>), (Weak<Mutex<Pairs>>, String)>;
 
+/// Guards an in-progress `ns.attr = ns.attr + ...` statement against a macro on
+/// the right-hand side mutating `ns.attr` before the append finishes.
+struct ActiveAppend {
+    ns_ptr: usize,
+    attr: Arc<str>,
+    saved: Option<Value>,
+}
+
 fn assign(scope: &mut Scope, name: &Arc<str>, value: Value) {
     match scope.iter_mut().find(|(k, _)| k == name) {
         Some(slot) => slot.1 = value,
@@ -206,6 +218,7 @@ pub(super) struct Machine<'a> {
     /// Weak references to namespaces created during this render, cleared on
     /// exit if still live and checked on nested namespace mutations.
     namespaces: Vec<Weak<Mutex<Pairs>>>,
+    next_ns_prune: usize,
     calls: usize,
     eval_depth: usize,
     pub(super) steps: Steps,
@@ -213,10 +226,12 @@ pub(super) struct Machine<'a> {
     live_estimate: usize,
     next_alloc_prune: usize,
     active_output_bytes: usize,
+    active_loop_bytes: usize,
     /// Exclusive `String` buffers backing `ns.attr` slots while grown in place;
     /// materialized into `Value::Str` on any read outside self-append.
     pending_strings: PendingStrings,
     pending_string_bytes: usize,
+    active_appends: Vec<ActiveAppend>,
     /// Seconds since 1970, for `strftime_now`.
     now: u64,
 }
@@ -228,6 +243,7 @@ impl<'a> Machine<'a> {
             scopes: vec![Scope::new()],
             saved_outer_scopes: Vec::new(),
             namespaces: Vec::new(),
+            next_ns_prune: 4096,
             calls: 0,
             eval_depth: 0,
             steps: Steps::new(),
@@ -235,45 +251,56 @@ impl<'a> Machine<'a> {
             live_estimate: 0,
             next_alloc_prune: 4096,
             active_output_bytes: 0,
+            active_loop_bytes: 0,
             pending_strings: HashMap::new(),
             pending_string_bytes: 0,
+            active_appends: Vec::new(),
             now,
         }
     }
 
-    fn compact_live_bytes(&mut self) {
-        self.tracked_allocs.retain(|_, entry| entry.weak.is_alive());
-        self.live_estimate = self
+    fn compact_live_bytes(&mut self) -> Result<()> {
+        let work = self
             .tracked_allocs
-            .values()
-            .fold(0usize, |acc, entry| acc.saturating_add(entry.bytes));
+            .len()
+            .saturating_add(self.pending_strings.len())
+            .saturating_mul(16);
+        self.steps.charge(work)?;
+        let mut live = 0usize;
+        self.tracked_allocs.retain(|_, entry| {
+            let alive = entry.weak.is_alive();
+            if alive {
+                live = live.saturating_add(entry.bytes);
+            }
+            alive
+        });
+        self.live_estimate = live;
         self.next_alloc_prune = self.tracked_allocs.len().saturating_mul(2).max(4096);
-        self.pending_strings
-            .retain(|_, (weak, _)| weak.strong_count() > 0);
-        self.pending_string_bytes = self
-            .pending_strings
-            .values()
-            .fold(0usize, |acc, (_, buf)| acc.saturating_add(buf.capacity()));
+        let mut pending = 0usize;
+        self.pending_strings.retain(|_, (weak, buf)| {
+            let alive = weak.strong_count() > 0;
+            if alive {
+                pending = pending.saturating_add(buf.capacity());
+            }
+            alive
+        });
+        self.pending_string_bytes = pending;
+        Ok(())
     }
 
     pub(super) fn check_live_budget(&mut self, incoming: usize) -> Result<()> {
-        if self
-            .live_estimate
-            .saturating_add(self.active_output_bytes)
-            .saturating_add(self.pending_string_bytes)
-            .saturating_add(incoming)
-            <= MAX_RENDER_BYTES
-        {
+        let live_now = |this: &Self| {
+            this.live_estimate
+                .saturating_add(this.active_output_bytes)
+                .saturating_add(this.active_loop_bytes)
+                .saturating_add(this.pending_string_bytes)
+                .saturating_add(incoming)
+        };
+        if live_now(self) <= MAX_RENDER_BYTES {
             return Ok(());
         }
-        self.compact_live_bytes();
-        if self
-            .live_estimate
-            .saturating_add(self.active_output_bytes)
-            .saturating_add(self.pending_string_bytes)
-            .saturating_add(incoming)
-            > MAX_RENDER_BYTES
-        {
+        self.compact_live_bytes()?;
+        if live_now(self) > MAX_RENDER_BYTES {
             return fail("the template uses too much memory");
         }
         Ok(())
@@ -291,16 +318,19 @@ impl<'a> Machine<'a> {
                 VALUE_TAG_SEQ,
                 Arc::as_ptr(arc) as usize,
                 TrackedWeak::Seq(Arc::downgrade(arc)),
-                arc.len().saturating_mul(std::mem::size_of::<Value>()),
+                arc.len()
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .max(std::mem::size_of::<Vec<Value>>()),
             ),
             Value::Dict(arc) => (
                 VALUE_TAG_DICT,
                 Arc::as_ptr(arc) as usize,
                 TrackedWeak::Dict(Arc::downgrade(arc)),
-                dict_bytes(arc),
+                dict_bytes(arc).max(std::mem::size_of::<Pairs>()),
             ),
             Value::Namespace(ns) => {
-                let bytes = dict_bytes(&ns.0.lock().unwrap_or_else(PoisonError::into_inner));
+                let bytes = dict_bytes(&ns.0.lock().unwrap_or_else(PoisonError::into_inner))
+                    .saturating_add(std::mem::size_of::<Mutex<Pairs>>());
                 (
                     VALUE_TAG_NS,
                     Arc::as_ptr(&ns.0) as usize,
@@ -320,7 +350,7 @@ impl<'a> Machine<'a> {
         self.steps.charge(alloc_work(bytes))?;
         self.check_live_budget(bytes)?;
         if self.tracked_allocs.len() >= self.next_alloc_prune {
-            self.compact_live_bytes();
+            self.compact_live_bytes()?;
         }
         if let Some(prev) = self.tracked_allocs.insert(
             (tag, ptr),
@@ -386,12 +416,60 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn snapshot_active_append(&mut self, ns: &Namespace, attr: &Arc<str>) -> Result<()> {
+        if self.active_appends.is_empty() {
+            return Ok(());
+        }
+        let ns_ptr = Arc::as_ptr(&ns.0) as usize;
+        if !self
+            .active_appends
+            .iter()
+            .any(|entry| entry.ns_ptr == ns_ptr && entry.attr == *attr && entry.saved.is_none())
+        {
+            return Ok(());
+        }
+        self.flush_pending_string(ns, attr)?;
+        let current = {
+            let attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+            attrs
+                .iter()
+                .find(|(k, _)| k == attr)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        for entry in &mut self.active_appends {
+            if entry.ns_ptr == ns_ptr && entry.attr == *attr && entry.saved.is_none() {
+                entry.saved = Some(current.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_shared_namespace(&mut self, ns: &Namespace, has_children: bool) -> Result<()> {
+        // Held by its variable and `ns` alone (the render list holds only a Weak),
+        // it lies inside no other value, so the child check already covers below it.
+        if has_children && Arc::strong_count(&ns.0) > 2 {
+            self.steps
+                .charge(self.namespaces.len().saturating_mul(STEP))?;
+            Value::check_roots(
+                &self.scopes,
+                &self.saved_outer_scopes,
+                &self.namespaces,
+                &mut self.steps,
+                |tag, ptr| clean_height_in(&self.tracked_allocs, tag, ptr),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn new_namespace(&mut self, attributes: Scope) -> Result<Value> {
-        let bytes = dict_bytes(&attributes);
+        let bytes = dict_bytes(&attributes).saturating_add(std::mem::size_of::<Mutex<Pairs>>());
         self.check_live_budget(bytes)?;
         let ns = Namespace(Arc::new(Mutex::new(attributes)));
-        if self.namespaces.len() >= 65_536 {
+        if self.namespaces.len() >= self.next_ns_prune {
+            self.steps.charge(self.namespaces.len().saturating_mul(8))?;
             self.namespaces.retain(|w| w.strong_count() > 0);
+            self.next_ns_prune = self.namespaces.len().saturating_mul(2).max(4096);
         }
         self.namespaces.push(Arc::downgrade(&ns.0));
         let value = Value::Namespace(ns);
@@ -431,10 +509,48 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn checked_str_char_len(&mut self, s: &str) -> Result<usize> {
+        if s.len() / 4 > MAX_COLLECTION {
+            return fail("a text is too long to iterate over");
+        }
+        self.steps.charge(scan_work(s.len()))?;
+        let count = if s.is_ascii() {
+            s.len()
+        } else {
+            s.chars().take(MAX_COLLECTION + 1).count()
+        };
+        if count > MAX_COLLECTION {
+            return fail("a text is too long to iterate over");
+        }
+        Ok(count)
+    }
+
     pub(super) fn items_of(&mut self, value: &Value) -> Result<Vec<Value>> {
-        let items = value.items()?;
-        self.check_live_budget(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
-        Ok(items)
+        match value {
+            Value::Str(s) => {
+                let count = self.checked_str_char_len(s)?;
+                let item_bytes = count.saturating_mul(std::mem::size_of::<Value>() + 32);
+                self.steps.charge(alloc_work(item_bytes))?;
+                self.check_live_budget(item_bytes)?;
+            }
+            Value::List(items) | Value::Tuple(items) => {
+                if items.len() > MAX_COLLECTION {
+                    return fail("a list is too long");
+                }
+                let item_bytes = items.len().saturating_mul(std::mem::size_of::<Value>());
+                self.check_live_budget(item_bytes)?;
+            }
+            Value::Dict(pairs) => {
+                if pairs.len() > MAX_COLLECTION {
+                    return fail("a mapping is too long");
+                }
+                let item_bytes = pairs.len().saturating_mul(std::mem::size_of::<Value>());
+                self.steps.charge(alloc_work(item_bytes))?;
+                self.check_live_budget(item_bytes)?;
+            }
+            _ => {}
+        }
+        value.items()
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -496,8 +612,10 @@ impl<'a> Machine<'a> {
         let mut out = String::new();
         let res = self.statements(body, &mut out);
         self.active_output_bytes = self.active_output_bytes.saturating_sub(out.len());
+        self.active_loop_bytes = 0;
         self.pending_strings.clear();
         self.pending_string_bytes = 0;
+        self.active_appends.clear();
         for weak in self.namespaces.drain(..) {
             if let Some(arc) = weak.upgrade() {
                 arc.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -537,6 +655,7 @@ impl<'a> Machine<'a> {
             Target::Attr(name, attribute) => match self.lookup(name) {
                 Value::Namespace(ref ns) => {
                     let ns_ptr = Arc::as_ptr(&ns.0) as usize;
+                    self.snapshot_active_append(ns, attribute)?;
                     self.drop_pending_string(ns_ptr, attribute);
                     value.check_nesting(Some(ns_ptr), &mut self.steps, |tag, ptr| {
                         clean_height_in(&self.tracked_allocs, tag, ptr)
@@ -546,21 +665,7 @@ impl<'a> Machine<'a> {
                         let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
                         assign(&mut attributes, attribute, value);
                     }
-                    // Held by its variable and `ns` alone (the render list holds
-                    // only a Weak), it lies inside no other value, and the check
-                    // of `value` above covers all that is below it.
-                    if has_children && Arc::strong_count(&ns.0) > 2 {
-                        self.steps
-                            .charge(self.namespaces.len().saturating_mul(STEP))?;
-                        Value::check_roots(
-                            &self.scopes,
-                            &self.saved_outer_scopes,
-                            &self.namespaces,
-                            &mut self.steps,
-                            |tag, ptr| clean_height_in(&self.tracked_allocs, tag, ptr),
-                        )?;
-                    }
-                    Ok(())
+                    self.check_shared_namespace(ns, has_children)
                 }
                 other => fail(format!(
                     "{name}.{attribute} cannot be set: {name} is {}, not a namespace",
@@ -611,9 +716,6 @@ impl<'a> Machine<'a> {
                 Flow::Next => {}
                 other => return Ok(other),
             }
-            if out.len() > MAX_OUTPUT {
-                return fail("the template prints too much text");
-            }
         }
         Ok(Flow::Next)
     }
@@ -655,28 +757,50 @@ impl<'a> Machine<'a> {
                         }
                         return self.repeat(target, arc, body, out);
                     }
+                    if let Value::Str(ref text) = iter_val {
+                        return self.repeat_str(target, text, body, otherwise, out);
+                    }
                 }
                 self.charge_value(&iter_val)?;
+                let item_size = std::mem::size_of::<Value>()
+                    + if matches!(iter_val, Value::Str(_)) {
+                        32
+                    } else {
+                        0
+                    };
                 let mut items = self.items_of(&iter_val)?;
-                if let Some(filter) = filter {
-                    let mut kept = Vec::with_capacity(items.len());
-                    for item in items {
-                        self.tick()?;
-                        self.scopes.push(Scope::new());
-                        let keep = self
-                            .set(target, item.clone())
-                            .and_then(|()| self.eval(filter));
-                        self.scopes.pop();
-                        if keep?.truthy() {
-                            kept.push(item);
+                let mut held_bytes = items.len().saturating_mul(item_size);
+                self.check_live_budget(held_bytes)?;
+                self.active_loop_bytes = self.active_loop_bytes.saturating_add(held_bytes);
+                let res = (|| -> Result<Flow> {
+                    if let Some(filter) = filter {
+                        let mut kept = Vec::new();
+                        for item in items {
+                            self.tick()?;
+                            self.scopes.push(Scope::new());
+                            let keep = self
+                                .set(target, item.clone())
+                                .and_then(|()| self.eval(filter));
+                            self.scopes.pop();
+                            if keep?.truthy() {
+                                kept.push(item);
+                            }
                         }
+                        items = kept;
+                        let new_bytes = items.len().saturating_mul(item_size);
+                        self.active_loop_bytes = self
+                            .active_loop_bytes
+                            .saturating_sub(held_bytes)
+                            .saturating_add(new_bytes);
+                        held_bytes = new_bytes;
                     }
-                    items = kept;
-                }
-                if items.is_empty() {
-                    return self.scoped(Scope::new(), otherwise, out);
-                }
-                return self.repeat(target, &items, body, out);
+                    if items.is_empty() {
+                        return self.scoped(Scope::new(), otherwise, out);
+                    }
+                    self.repeat(target, &items, body, out)
+                })();
+                self.active_loop_bytes = self.active_loop_bytes.saturating_sub(held_bytes);
+                return res;
             }
             Stmt::Set(target, value) => {
                 if !self.try_append_in_place(target, value)? {
@@ -817,6 +941,95 @@ impl<'a> Machine<'a> {
             if let Some(scope) = self.scopes.last_mut() {
                 scope.clear();
             }
+            match flow {
+                Ok(Flow::Break) => break,
+                Ok(Flow::Next | Flow::Continue) => {}
+                Err(e) => {
+                    self.scopes.pop();
+                    return Err(e);
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(Flow::Next)
+    }
+
+    fn repeat_str(
+        &mut self,
+        target: &Target,
+        text: &Arc<str>,
+        body: &[Stmt],
+        otherwise: &[Stmt],
+        out: &mut String,
+    ) -> Result<Flow> {
+        let count = self.checked_str_char_len(text)?;
+        if count == 0 {
+            return self.scoped(Scope::new(), otherwise, out);
+        }
+        let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let name: Arc<str> = Arc::from("loop");
+        let keys: [Arc<str>; 9] = [
+            Arc::from("index"),
+            Arc::from("index0"),
+            Arc::from("first"),
+            Arc::from("last"),
+            Arc::from("length"),
+            Arc::from("revindex"),
+            Arc::from("revindex0"),
+            Arc::from("previtem"),
+            Arc::from("nextitem"),
+        ];
+        let mut state_arc = Arc::new(
+            keys.iter()
+                .map(|k| (k.clone(), Value::Undefined))
+                .collect::<Pairs>(),
+        );
+        let char_val = |c: char| {
+            let mut one = [0_u8; 4];
+            Value::str(c.encode_utf8(&mut one))
+        };
+        let mut chars = text.chars();
+        let mut next_cur = chars.next().map(char_val);
+        let mut prev = Value::Undefined;
+        let mut i = 0usize;
+        self.scopes.push(Vec::with_capacity(2));
+        while let Some(cur) = next_cur.take() {
+            if let Err(e) = self.tick() {
+                self.scopes.pop();
+                return Err(e);
+            }
+            next_cur = chars.next().map(char_val);
+            let next = next_cur.clone().unwrap_or(Value::Undefined);
+            let vals = [
+                int(i + 1),
+                int(i),
+                Value::Bool(i == 0),
+                Value::Bool(i + 1 == count),
+                int(count),
+                int(count - i),
+                int(count - i - 1),
+                prev,
+                next,
+            ];
+            prev = cur.clone();
+            if let Some(pairs) = Arc::get_mut(&mut state_arc) {
+                for (slot, val) in pairs.iter_mut().zip(vals) {
+                    slot.1 = val;
+                }
+            } else {
+                state_arc = Arc::new(keys.iter().cloned().zip(vals).collect());
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.clear();
+                scope.push((name.clone(), Value::Dict(state_arc.clone())));
+            }
+            let flow = self
+                .set(target, cur)
+                .and_then(|()| self.statements(body, out));
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.clear();
+            }
+            i += 1;
             match flow {
                 Ok(Flow::Break) => break,
                 Ok(Flow::Next | Flow::Continue) => {}
@@ -1071,8 +1284,9 @@ impl<'a> Machine<'a> {
 
     /// Appends to an exclusively owned `ns.attr` string or list in place for
     /// `{% set ns.attr = ns.attr + ... %}` (or `~`), avoiding quadratic copying
-    /// on long conversation builders while charging every newly appended byte
-    /// and preserving value semantics whenever another reference exists.
+    /// on long conversation builders (including calls and macros on the right
+    /// side) while charging every newly appended byte and preserving exact value
+    /// semantics whenever a call mutates `ns.attr` or another reference exists.
     fn try_append_in_place(&mut self, target: &Target, expr: &Expr) -> Result<bool> {
         let Target::Attr(ns_name, attr) = target else {
             return Ok(false);
@@ -1092,272 +1306,278 @@ impl<'a> Machine<'a> {
         if !matches!(base.as_ref(), Expr::Name(n) if n == ns_name) || field != attr {
             return Ok(false);
         }
-        if tail.iter().any(|(_, e)| expr_has_call(e)) {
-            return Ok(false);
-        }
         let ns = match self.lookup(ns_name) {
             Value::Namespace(ref ns) => ns.clone(),
             _ => return Ok(false),
         };
-        tail.reverse();
-        let mut vals = Vec::with_capacity(tail.len());
-        for (op, e) in tail {
-            self.tick()?;
-            vals.push((op, self.eval(e)?));
-        }
         let ns_ptr = Arc::as_ptr(&ns.0) as usize;
         let key = (ns_ptr, attr.clone());
-
-        let pending_alive = self
+        let initially_pending = self
             .pending_strings
             .get(&key)
             .is_some_and(|(w, _)| w.strong_count() > 0);
-        let string_rhs_ok = vals
-            .iter()
-            .all(|(op, v)| *op == Binary::Concat || matches!(v, Value::Str(_)));
-        if string_rhs_ok {
-            let unique_str = if pending_alive {
-                true
-            } else {
-                let attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                attrs
+        let initial_is_str = if initially_pending {
+            true
+        } else {
+            let attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match attrs.iter().find(|(k, _)| k == attr).map(|(_, v)| v) {
+                Some(Value::Str(a)) if Arc::strong_count(a) == 1 => true,
+                Some(Value::List(a))
+                    if Arc::strong_count(a) == 1
+                        && tail.iter().all(|(op, _)| *op == Binary::Add) =>
+                {
+                    false
+                }
+                _ => return Ok(false),
+            }
+        };
+
+        tail.reverse();
+        self.active_appends.push(ActiveAppend {
+            ns_ptr,
+            attr: attr.clone(),
+            saved: None,
+        });
+        let eval_res = (|| -> Result<Vec<(Binary, Value)>> {
+            let mut vals = Vec::with_capacity(tail.len());
+            for (op, e) in tail {
+                self.tick()?;
+                let val = self.eval(e)?;
+                let incompatible = if initial_is_str {
+                    op == Binary::Add && !matches!(val, Value::Str(_))
+                } else {
+                    !matches!(val, Value::List(_))
+                };
+                vals.push((op, val));
+                if incompatible {
+                    break;
+                }
+            }
+            Ok(vals)
+        })();
+        let saved = self.active_appends.pop().and_then(|entry| entry.saved);
+        let vals = eval_res?;
+
+        if saved.is_none() {
+            self.snapshot_active_append(&ns, attr)?;
+            let pending_alive = self
+                .pending_strings
+                .get(&key)
+                .is_some_and(|(w, _)| w.strong_count() > 0);
+            if initial_is_str {
+                let string_rhs_ok = vals
                     .iter()
-                    .find(|(k, _)| k == attr)
-                    .is_some_and(|(_, v)| matches!(v, Value::Str(a) if Arc::strong_count(a) == 1))
-            };
-            if unique_str {
-                let mut parts = Vec::with_capacity(vals.len());
-                for (op, v) in &vals {
-                    match (op, v) {
-                        (_, Value::Str(s)) => parts.push(s.clone()),
-                        (Binary::Concat, other) => parts.push(self.display_value(other)?),
-                        _ => unreachable!(),
+                    .all(|(op, v)| *op == Binary::Concat || matches!(v, Value::Str(_)));
+                if string_rhs_ok {
+                    let unique_str = if pending_alive {
+                        true
+                    } else {
+                        let attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        attrs.iter().find(|(k, _)| k == attr).is_some_and(
+                            |(_, v)| matches!(v, Value::Str(a) if Arc::strong_count(a) == 1),
+                        )
+                    };
+                    if unique_str {
+                        let mut parts = Vec::with_capacity(vals.len());
+                        for (op, v) in &vals {
+                            if let Value::Str(s) = v {
+                                parts.push(s.clone());
+                            } else if *op == Binary::Concat {
+                                parts.push(self.display_value(v)?);
+                            }
+                        }
+                        let added = parts
+                            .iter()
+                            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+                        if !pending_alive {
+                            let Some(existing) = ({
+                                let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                attrs
+                                    .iter_mut()
+                                    .find(|(k, _)| k == attr)
+                                    .map(|(_, v)| std::mem::take(v))
+                            }) else {
+                                return fail("unexpected namespace state");
+                            };
+                            let Value::Str(ref arc) = existing else {
+                                return fail("unexpected namespace state");
+                            };
+                            let total = arc.len().saturating_add(added);
+                            if total > MAX_OUTPUT {
+                                let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                assign(&mut attrs, attr, existing);
+                                return fail("a text is too long");
+                            }
+                            if let Err(err) = self
+                                .steps
+                                .charge(alloc_work(total))
+                                .and_then(|()| self.check_live_budget(total))
+                            {
+                                let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                                assign(&mut attrs, attr, existing);
+                                return Err(err);
+                            }
+                            let mut buf = String::with_capacity(total);
+                            buf.push_str(arc);
+                            for s in &parts {
+                                buf.push_str(s);
+                            }
+                            drop(existing);
+                            let cap = buf.capacity();
+                            if self.pending_strings.len() >= self.next_alloc_prune {
+                                self.compact_live_bytes()?;
+                            }
+                            if let Some((_, old)) = self
+                                .pending_strings
+                                .insert(key, (Arc::downgrade(&ns.0), buf))
+                            {
+                                self.pending_string_bytes =
+                                    self.pending_string_bytes.saturating_sub(old.capacity());
+                            }
+                            self.pending_string_bytes =
+                                self.pending_string_bytes.saturating_add(cap);
+                            self.check_live_budget(0)?;
+                            return Ok(true);
+                        }
+                        let (cur_len, cur_cap) = self
+                            .pending_strings
+                            .get(&key)
+                            .map_or((0, 0), |(_, buf)| (buf.len(), buf.capacity()));
+                        let new_len = cur_len.saturating_add(added);
+                        if new_len > MAX_OUTPUT {
+                            return fail("a text is too long");
+                        }
+                        self.steps.charge(alloc_work(added))?;
+                        let growth_check = if new_len > cur_cap { new_len } else { added };
+                        self.check_live_budget(growth_check)?;
+                        let mut grew = false;
+                        if let Some((_, buf)) = self.pending_strings.get_mut(&key) {
+                            let old_cap = buf.capacity();
+                            for s in &parts {
+                                buf.push_str(s);
+                            }
+                            let new_cap = buf.capacity();
+                            if new_cap != old_cap {
+                                grew = new_cap > old_cap;
+                                self.pending_string_bytes = self
+                                    .pending_string_bytes
+                                    .saturating_sub(old_cap)
+                                    .saturating_add(new_cap);
+                            }
+                        }
+                        if grew {
+                            self.check_live_budget(0)?;
+                        }
+                        return Ok(true);
                     }
                 }
-                let added = parts
+            } else if !pending_alive
+                && vals
                     .iter()
-                    .fold(0usize, |acc, s| acc.saturating_add(s.len()));
-                if !pending_alive {
-                    let Some(existing) = ({
-                        let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        attrs
-                            .iter_mut()
-                            .find(|(k, _)| k == attr)
-                            .map(|(_, v)| std::mem::take(v))
-                    }) else {
-                        return fail("unexpected namespace state");
-                    };
-                    let Value::Str(ref arc) = existing else {
-                        return fail("unexpected namespace state");
-                    };
-                    let total = arc.len().saturating_add(added);
-                    if total > MAX_OUTPUT {
+                    .all(|(op, v)| *op == Binary::Add && matches!(v, Value::List(_)))
+            {
+                let taken = {
+                    let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    attrs
+                        .iter_mut()
+                        .find(|(k, _)| k == attr)
+                        .filter(|(_, v)| matches!(v, Value::List(a) if Arc::strong_count(a) == 1))
+                        .map(|(_, v)| std::mem::take(v))
+                };
+                if let Some(mut existing) = taken {
+                    let added_items: usize = vals.iter().fold(0usize, |acc, (_, v)| {
+                        acc.saturating_add(v.as_list().map_or(0, <[Value]>::len))
+                    });
+                    let cur_len = existing.as_list().map_or(0, <[Value]>::len);
+                    let total = cur_len.saturating_add(added_items);
+                    if total > MAX_COLLECTION {
                         let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
                         assign(&mut attrs, attr, existing);
-                        return fail("a text is too long");
+                        return fail("a list is too long");
                     }
-                    if let Err(err) = self
-                        .steps
-                        .charge(alloc_work(total))
-                        .and_then(|()| self.check_live_budget(total))
-                    {
+                    let added_bytes = added_items.saturating_mul(std::mem::size_of::<Value>());
+                    let mut rhs_clean = self.clean_height_of(&existing);
+                    let mut any_children = false;
+                    let check = (|| -> Result<()> {
+                        self.steps.charge(
+                            added_items
+                                .saturating_mul(3)
+                                .saturating_add(alloc_work(added_bytes)),
+                        )?;
+                        self.check_live_budget(added_bytes)?;
+                        for (_, v) in &vals {
+                            let (h, has_ns) =
+                                v.check_nesting(Some(ns_ptr), &mut self.steps, |tag, ptr| {
+                                    clean_height_in(&self.tracked_allocs, tag, ptr)
+                                })?;
+                            if !has_ns {
+                                rhs_clean =
+                                    rhs_clean.zip(u16::try_from(h).ok()).map(|(a, b)| a.max(b));
+                            } else {
+                                rhs_clean = None;
+                            }
+                            if let Some(items) = v.as_list() {
+                                if items.iter().any(value_has_children) {
+                                    any_children = true;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = check {
                         let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
                         assign(&mut attrs, attr, existing);
                         return Err(err);
                     }
-                    let mut buf = String::with_capacity(total);
-                    buf.push_str(arc);
-                    for s in &parts {
-                        buf.push_str(s);
-                    }
-                    drop(existing);
-                    let cap = buf.capacity();
-                    if self.pending_strings.len() >= self.next_alloc_prune {
-                        self.compact_live_bytes();
-                    }
-                    if let Some((_, old)) = self
-                        .pending_strings
-                        .insert(key, (Arc::downgrade(&ns.0), buf))
-                    {
-                        self.pending_string_bytes =
-                            self.pending_string_bytes.saturating_sub(old.capacity());
-                    }
-                    self.pending_string_bytes = self.pending_string_bytes.saturating_add(cap);
-                    self.check_live_budget(0)?;
-                    return Ok(true);
-                }
-                let (cur_len, cur_cap) = self
-                    .pending_strings
-                    .get(&key)
-                    .map_or((0, 0), |(_, buf)| (buf.len(), buf.capacity()));
-                let new_len = cur_len.saturating_add(added);
-                if new_len > MAX_OUTPUT {
-                    return fail("a text is too long");
-                }
-                self.steps.charge(alloc_work(added))?;
-                let growth_check = if new_len > cur_cap { new_len } else { added };
-                self.check_live_budget(growth_check)?;
-                let mut grew = false;
-                if let Some((_, buf)) = self.pending_strings.get_mut(&key) {
-                    let old_cap = buf.capacity();
-                    for s in &parts {
-                        buf.push_str(s);
-                    }
-                    let new_cap = buf.capacity();
-                    if new_cap != old_cap {
-                        grew = new_cap > old_cap;
-                        self.pending_string_bytes = self
-                            .pending_string_bytes
-                            .saturating_sub(old_cap)
-                            .saturating_add(new_cap);
-                    }
-                }
-                if grew {
-                    self.check_live_budget(0)?;
-                }
-                return Ok(true);
-            }
-        }
-
-        let list_rhs_ok = vals
-            .iter()
-            .all(|(op, v)| *op == Binary::Add && matches!(v, Value::List(_)));
-        if list_rhs_ok && !pending_alive {
-            let taken = {
-                let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                attrs
-                    .iter_mut()
-                    .find(|(k, _)| k == attr)
-                    .filter(|(_, v)| matches!(v, Value::List(a) if Arc::strong_count(a) == 1))
-                    .map(|(_, v)| std::mem::take(v))
-            };
-            if let Some(mut existing) = taken {
-                let added_items: usize = vals.iter().fold(0usize, |acc, (_, v)| {
-                    acc.saturating_add(v.as_list().map_or(0, <[Value]>::len))
-                });
-                let cur_len = existing.as_list().map_or(0, <[Value]>::len);
-                let total = cur_len.saturating_add(added_items);
-                if total > MAX_COLLECTION {
-                    let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    assign(&mut attrs, attr, existing);
-                    return fail("a list is too long");
-                }
-                let added_bytes = added_items.saturating_mul(std::mem::size_of::<Value>());
-                let mut rhs_clean = self.clean_height_of(&existing);
-                let mut any_children = false;
-                let check = (|| -> Result<()> {
-                    self.steps.charge(
-                        added_items
-                            .saturating_mul(3)
-                            .saturating_add(alloc_work(added_bytes)),
-                    )?;
-                    self.check_live_budget(added_bytes)?;
-                    for (_, v) in &vals {
-                        let (h, has_ns) =
-                            v.check_nesting(Some(ns_ptr), &mut self.steps, |tag, ptr| {
-                                clean_height_in(&self.tracked_allocs, tag, ptr)
-                            })?;
-                        if !has_ns {
-                            rhs_clean = rhs_clean.zip(u16::try_from(h).ok()).map(|(a, b)| a.max(b));
-                        } else {
-                            rhs_clean = None;
+                    if let Value::List(ref mut arc) = existing {
+                        let old_key = (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize);
+                        if let Some(prev) = self.tracked_allocs.remove(&old_key) {
+                            self.live_estimate = self.live_estimate.saturating_sub(prev.bytes);
                         }
-                        if let Some(items) = v.as_list() {
-                            if items.iter().any(value_has_children) {
-                                any_children = true;
+                        let vec = Arc::make_mut(arc);
+                        for (_, v) in vals {
+                            if let Value::List(ref items) = v {
+                                vec.extend(items.iter().cloned());
                             }
                         }
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = check {
-                    let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    assign(&mut attrs, attr, existing);
-                    return Err(err);
-                }
-                if let Value::List(ref mut arc) = existing {
-                    let old_key = (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize);
-                    if let Some(prev) = self.tracked_allocs.remove(&old_key) {
-                        self.live_estimate = self.live_estimate.saturating_sub(prev.bytes);
-                    }
-                    let vec = Arc::make_mut(arc);
-                    for (_, v) in &vals {
-                        if let Value::List(items) = v {
-                            vec.extend(items.iter().cloned());
+                        let new_bytes = vec
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Value>())
+                            .max(std::mem::size_of::<Vec<Value>>());
+                        let new_key = (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize);
+                        if let Some(prev) = self.tracked_allocs.insert(
+                            new_key,
+                            TrackedAlloc {
+                                weak: TrackedWeak::Seq(Arc::downgrade(arc)),
+                                bytes: new_bytes,
+                                clean_height: rhs_clean,
+                            },
+                        ) {
+                            self.live_estimate = self.live_estimate.saturating_sub(prev.bytes);
                         }
+                        self.live_estimate = self.live_estimate.saturating_add(new_bytes);
                     }
-                    let new_bytes = vec.len().saturating_mul(std::mem::size_of::<Value>());
-                    let new_key = (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize);
-                    if let Some(prev) = self.tracked_allocs.insert(
-                        new_key,
-                        TrackedAlloc {
-                            weak: TrackedWeak::Seq(Arc::downgrade(arc)),
-                            bytes: new_bytes,
-                            clean_height: rhs_clean,
-                        },
-                    ) {
-                        self.live_estimate = self.live_estimate.saturating_sub(prev.bytes);
+                    {
+                        let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        assign(&mut attrs, attr, existing);
                     }
-                    self.live_estimate = self.live_estimate.saturating_add(new_bytes);
+                    self.check_shared_namespace(&ns, any_children)?;
+                    return Ok(true);
                 }
-                {
-                    let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    assign(&mut attrs, attr, existing);
-                }
-                if any_children && Arc::strong_count(&ns.0) > 2 {
-                    self.steps
-                        .charge(self.namespaces.len().saturating_mul(STEP))?;
-                    Value::check_roots(
-                        &self.scopes,
-                        &self.saved_outer_scopes,
-                        &self.namespaces,
-                        &mut self.steps,
-                        |tag, ptr| clean_height_in(&self.tracked_allocs, tag, ptr),
-                    )?;
-                }
-                return Ok(true);
             }
         }
 
-        // Fallback: another alias exists or operand types need normal evaluation.
-        let mut acc = attribute(self, &Value::Namespace(ns), attr)?;
+        // Fallback: a call mutated `ns.attr`, another alias exists, or operand
+        // types need normal evaluation.
+        let mut acc = match saved {
+            Some(prev) => prev,
+            None => attribute(self, &Value::Namespace(ns), attr)?,
+        };
         for (op, val) in vals {
             acc = binary(self, op, &acc, &val)?;
         }
         self.set(target, acc)?;
         Ok(true)
-    }
-}
-
-fn expr_has_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::Const(_) | Expr::Name(_) => false,
-        Expr::Call(_, _) => true,
-        Expr::List(xs) | Expr::Tuple(xs) => xs.iter().any(expr_has_call),
-        Expr::Dict(pairs) => pairs
-            .iter()
-            .any(|(k, v)| expr_has_call(k) || expr_has_call(v)),
-        Expr::Attr(base, _) | Expr::Not(base) | Expr::Neg(base) | Expr::Plus(base) => {
-            expr_has_call(base)
-        }
-        Expr::Item(a, b) | Expr::Binary(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-            expr_has_call(a) || expr_has_call(b)
-        }
-        Expr::Slice(base, parts) => {
-            expr_has_call(base) || parts.iter().flatten().any(|p| expr_has_call(p))
-        }
-        Expr::Filter(base, _, args) => {
-            base.as_deref().is_some_and(expr_has_call)
-                || args.positional.iter().any(expr_has_call)
-                || args.named.iter().any(|(_, v)| expr_has_call(v))
-        }
-        Expr::Test(base, _, args) => expr_has_call(base) || args.iter().any(expr_has_call),
-        Expr::If(a, b, c) => {
-            expr_has_call(a) || expr_has_call(b) || c.as_deref().is_some_and(expr_has_call)
-        }
-        Expr::Compare(first, rest) => {
-            expr_has_call(first) || rest.iter().any(|(_, r)| expr_has_call(r))
-        }
     }
 }
 
@@ -1575,6 +1795,7 @@ fn slice_inner(
             {
                 return fail("a text is too long to slice");
             }
+            machine.steps.charge(scan_work(s.len()))?;
             machine.check_live_budget(s.len().saturating_mul(4))?;
             let chars: Vec<char> = s.chars().collect();
             let text: String = picks(chars.len())
@@ -1805,7 +2026,10 @@ fn contains(container: &Value, value: &Value, steps: &mut Steps) -> Result<bool>
     match container {
         Value::Undefined => Ok(false),
         Value::Str(text) => match value {
-            Value::Str(part) => Ok(text.contains(&**part)),
+            Value::Str(part) => {
+                steps.charge(scan_work(text.len()))?;
+                Ok(text.contains(&**part))
+            }
             other => fail(format!("{} cannot be in a string", other.kind())),
         },
         Value::List(items) | Value::Tuple(items) => {

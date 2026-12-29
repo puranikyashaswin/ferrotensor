@@ -56,13 +56,17 @@ fn templates_print_what_jinja2_prints() {
 }
 
 /// The released templates of models, rendered by Jinja2 into files of cases:
-/// `FERROTENSOR_CHAT_TEMPLATE_CASES` names the files, with colons between them; without
-/// it the test fails when `FERROTENSOR_REQUIRE_FIXTURES=1` and prints a skip line otherwise.
+/// `FERROTENSOR_CHAT_TEMPLATE_CASES` names the files (separated by the
+/// platform path separator, `:` on Unix and `;` on Windows); without it the
+/// test fails when `FERROTENSOR_REQUIRE_FIXTURES=1` and prints a skip line
+/// otherwise.
 #[test]
 #[ignore = "needs files of cases made from released templates"]
 fn released_templates_print_what_jinja2_prints() {
-    let files = std::env::var("FERROTENSOR_CHAT_TEMPLATE_CASES").unwrap_or_default();
-    let paths: Vec<&str> = files.split(':').filter(|file| !file.is_empty()).collect();
+    let files = std::env::var_os("FERROTENSOR_CHAT_TEMPLATE_CASES").unwrap_or_default();
+    let paths: Vec<_> = std::env::split_paths(&files)
+        .filter(|file| !file.as_os_str().is_empty())
+        .collect();
     if paths.is_empty() {
         assert!(
             std::env::var("FERROTENSOR_REQUIRE_FIXTURES")
@@ -75,7 +79,7 @@ fn released_templates_print_what_jinja2_prints() {
         return;
     }
     for file in paths {
-        check(Path::new(file));
+        check(&file);
     }
 }
 
@@ -701,4 +705,322 @@ fn dropped_large_concat_allocations_hit_work_budget() {
     let tpl = "{% set t = 'a' * 1000000 %}{% for i in range(4000) %}{% set x = t ~ 'abcdefghij' %}{% endfor %}ok";
     let err = render_template(tpl).expect_err("repeated 1 MB dropped concats must stop");
     assert!(err.to_string().contains("too many steps"), "{err}");
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+fn sample_messages(n: usize) -> Value {
+    Value::list(
+        (0..n)
+            .map(|i| {
+                let role = match i % 4 {
+                    0 => "user",
+                    1 | 3 => "assistant",
+                    _ => "tool",
+                };
+                Value::dict([
+                    ("role", Value::from(role)),
+                    (
+                        "content",
+                        Value::from(format!("{i} some words of a normal message").as_str()),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn stepwise_builders_with_calls_and_macros_preserve_exact_semantics() {
+    // Compare exact appended content, reads between appends, and alias immutability.
+    let content_and_alias = "{% set ns = namespace(t='') %}\
+        {% set ns.t = ns.t + 'alpha' %}\
+        {% set mid = ns.t %}\
+        {% set ns.t = ns.t + '-' + 'beta' %}\
+        {% set snap = ns.t %}\
+        {% set ns.t = ns.t ~ ':' ~ 3 %}\
+        {{ mid }}|{{ snap }}|{{ ns.t }}";
+    assert_eq!(
+        render_template(content_and_alias).expect("content, mid-read, and alias"),
+        "alpha|alpha-beta|alpha-beta:3"
+    );
+
+    // Macro reading `ns.t` during an append sees the pre-append text.
+    let macro_reads = "{% set ns = namespace(t='hi') %}\
+        {% macro peek() %}[{{ ns.t }}]{% endmacro %}\
+        {% set ns.t = ns.t + '!' %}\
+        {% set ns.t = ns.t + peek() %}\
+        {{ ns.t }}";
+    assert_eq!(
+        render_template(macro_reads).expect("macro read during append"),
+        "hi![hi!]"
+    );
+
+    // Macro mutating `ns.t` (directly, via alias, recursively, and with a later reader)
+    // must match Jinja2's left-to-right value semantics.
+    let macro_mutates = "{% set ns = namespace(t='start') %}\
+        {% set other = ns %}\
+        {% macro clobber() %}{% set other.t = 'MUTATED' %}X{% endmacro %}\
+        {% macro read_t() %}{{ ns.t }}{% endmacro %}\
+        {% set ns.t = ns.t + '-1' %}\
+        {% set ns.t = ns.t + clobber() + ':' + read_t() %}\
+        {{ ns.t }}";
+    assert_eq!(
+        render_template(macro_mutates).expect("macro mutation during append"),
+        "start-1X:MUTATED"
+    );
+
+    let macro_recursive = "{% set ns = namespace(t='0') %}\
+        {% macro rec(n) %}{% if n > 0 %}{% set ns.t = ns.t + rec(n - 1) %}{% endif %}x{% endmacro %}\
+        {% set ns.t = ns.t + rec(2) %}\
+        {{ ns.t }}";
+    assert_eq!(
+        render_template(macro_recursive).expect("recursive macro append"),
+        "0x"
+    );
+
+    // Type error on an earlier `+` short-circuits before evaluating later RHS calls.
+    let short_circuit = "{% set ns = namespace(t='hi') %}\
+        {% set ns.t = ns.t + 1 + raise_exception('later') %}";
+    let err = render_template(short_circuit).expect_err("type error must precede later call");
+    assert!(err.to_string().contains("+ does not work"), "{err}");
+
+    // Macro returning a list that mutates `ns.l` or creates a cycle stays exact and safe.
+    let list_mutates = "{% set ns = namespace(l=[1]) %}\
+        {% macro boom() %}{% set ns.l = [99] %}ok{% endmacro %}\
+        {% set ns.l = ns.l + [boom()] %}\
+        {{ ns.l }}";
+    assert_eq!(
+        render_template(list_mutates).expect("list append with mutating RHS"),
+        "[1, 'ok']"
+    );
+    let list_cycle = "{% set ns = namespace(l=[]) %}\
+        {% set ns.l = ns.l + [ns] %}ok";
+    let err = render_template(list_cycle).expect_err("cycle through in-place list append");
+    assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+    // Stepwise conversation builders: `.strip()`, `| trim` with `~`,
+    // macro calls on the right side, and char-by-char traversal across 1k, 5k, and 20k messages.
+    let stripped = "{% set ns = namespace(t='') %}{% for m in messages %}{% set ns.t = ns.t + m.content.strip() %}{% endfor %}{{ ns.t }}";
+    let trimmed = "{% set ns = namespace(t='') %}{% for m in messages %}{% set ns.t = ns.t ~ m.role ~ (m.content | trim) ~ '\\n' %}{% endfor %}{{ ns.t }}";
+    let macroed = "{% macro say(m) %}<|{{ m.role }}|>{{ m.content | trim }}\n{% endmacro %}{% set ns = namespace(t='') %}{% for m in messages %}{% set ns.t = ns.t + say(m) %}{% endfor %}{{ ns.t }}";
+    let chars = "{% for m in messages %}{% for c in m.content %}{% if c == '<' %}x{% endif %}{% endfor %}{{ m.content }}{% endfor %}";
+
+    let cases: [(&str, &str, usize, usize, u64); 10] = [
+        ("strip 1k", stripped, 1000, 33_890, 0xa1ff_09d5_f580_a929),
+        ("strip 5k", stripped, 5000, 173_890, 0xb2ec_e0a5_982d_5c51),
+        ("strip 20k", stripped, 20000, 708_890, 0xc210_e81d_c04f_a4bd),
+        ("trim 1k", trimmed, 1000, 41_390, 0xd453_dcad_d3c9_04f9),
+        ("trim 5k", trimmed, 5000, 211_390, 0xfdb5_04a0_561e_0521),
+        ("trim 20k", trimmed, 20000, 858_890, 0xe24a_5239_165d_5c69),
+        ("macro 1k", macroed, 1000, 45_390, 0x9af5_b35f_5e0c_eb59),
+        ("macro 5k", macroed, 5000, 231_390, 0x68f5_8037_6a94_1841),
+        ("macro 20k", macroed, 20000, 938_890, 0x2357_af0b_1932_44e9),
+        ("chars 5k", chars, 5000, 173_890, 0xb2ec_e0a5_982d_5c51),
+    ];
+    for (label, source, n, want_len, want_hash) in cases {
+        let out = ChatTemplate::parse(source)
+            .expect("parse")
+            .render(sample_messages(n), None, Vec::new())
+            .unwrap_or_else(|e| panic!("{label} ({n} messages) failed: {e}"));
+        assert_eq!(out.len(), want_len, "{label} length");
+        assert_eq!(fnv1a_hash(&out), want_hash, "{label} hash");
+    }
+}
+
+#[test]
+fn many_kept_namespaces_stay_bounded() {
+    // 99,000 and 300,000 kept namespaces amortize namespace pruning.
+    let ns_99k = "{% set ns = namespace(l=[]) %}{% for i in range(99000) %}{% set ns.l = ns.l + [namespace(a=i)] %}{% endfor %}{{ ns.l|length }}";
+    assert_eq!(
+        render_template(ns_99k).expect("99,000 kept namespaces"),
+        "99000"
+    );
+    let ns_300k = "{% set ns = namespace(l=[]) %}{% for j in range(4) %}{% for i in range(75000) %}{% set ns.l = ns.l + [namespace(a=i)] %}{% endfor %}{% endfor %}{{ ns.l|length }}";
+    assert_eq!(
+        render_template(ns_300k).expect("300,000 kept namespaces"),
+        "300000"
+    );
+}
+
+#[test]
+fn repeated_compaction_walks_hit_work_budget() {
+    // Repeated live-budget compaction walks over many kept empty lists charge work.
+    let keep_n = 200_000usize;
+    let keep_bytes = keep_n * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<Value>>());
+    let pad_len = (260 << 20) - keep_bytes - 200_000;
+    let compaction_churn = format!(
+        "{{% set keep = namespace(l=[]) %}}\
+         {{% for _ in range(1000) %}}{{% for _ in range(200) %}}{{% set keep.l = keep.l + [[]] %}}{{% endfor %}}{{% endfor %}}\
+         {{% set pad = 'a' * {pad_len} %}}\
+         {{% for _ in range(1000) %}}{{% for _ in range(50) %}}{{% set x = 'a' * 120000 %}}{{% set x = 0 %}}{{% endfor %}}{{% endfor %}}ok"
+    );
+    let err = render_template(&compaction_churn)
+        .expect_err("repeated compaction walks over many kept values must hit work budget");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+}
+
+#[test]
+fn nested_and_repeated_string_loops_and_retained_splits_stay_bounded() {
+    let nested_str_loop = |k: usize, n: usize| {
+        let mut s = format!("{{% set t = 'a' * {n} %}}");
+        for i in 0..k {
+            s += &format!("{{% for x{i} in t %}}");
+        }
+        s += "z";
+        for _ in 0..k {
+            s += "{% break %}{% endfor %}";
+        }
+        s + "ok"
+    };
+
+    // Oversized text loops and `| list` fail immediately.
+    for (label, tpl) in [
+        (
+            "100 MB loop",
+            "{% set t = 'a' * 100000000 %}{% for c in t %}{% break %}{% endfor %}ok".to_string(),
+        ),
+        (
+            "20 MB loop",
+            "{% set t = 'a' * 20000000 %}{% for c in t %}{% break %}{% endfor %}ok".to_string(),
+        ),
+        ("30 nested 2 MB loops", nested_str_loop(30, 2_000_000)),
+        ("12 nested 5 MB loops", nested_str_loop(12, 5_000_000)),
+        (
+            "100 MB as list",
+            "{% set t = 'a' * 100000000 %}{% set l = t|list %}{{ l|length }}".to_string(),
+        ),
+    ] {
+        let err = render_template(&tpl).expect_err(label);
+        assert!(err.to_string().contains("too long"), "{label}: {err}");
+    }
+
+    // Retained split lists hit live memory budget.
+    for (label, tpl) in [
+        (
+            "split lengthened and kept",
+            "{% set ns = namespace(l=[]) %}{% set s = 'ab ' * 100000 %}{% for i in range(2000) %}{% set x = s.split(' ') %}{% set x = x + ['z'] %}{% set ns.l = ns.l + [x] %}{% endfor %}{{ ns.l|length }}",
+        ),
+        (
+            "split kept",
+            "{% set ns = namespace(l=[]) %}{% set s = 'ab ' * 100000 %}{% for i in range(2000) %}{% set x = s.split(' ') %}{% set ns.l = ns.l + [x] %}{% endfor %}{{ ns.l|length }}",
+        ),
+    ] {
+        let err = render_template(tpl).expect_err(label);
+        assert!(err.to_string().contains("too much memory"), "{label}: {err}");
+    }
+
+    // Nested 1M-char loops run lazily with bounded memory while
+    // repeated 1M-char loops with early break charge their scan.
+    assert_eq!(
+        render_template(&nested_str_loop(50, 1_000_000)).expect("50 nested 1M string loops"),
+        "zok"
+    );
+    assert_eq!(
+        render_template(&nested_str_loop(20, 1_000_000)).expect("20 nested 1M string loops"),
+        "zok"
+    );
+    let repeat_break = "{% set s = 'a' * 1000000 %}{% for i in range(100000) %}{% for c in s %}{% break %}{% endfor %}{% endfor %}ok";
+    let err = render_template(repeat_break).expect_err("100k loops over 1M text must hit work");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // Filtered nested 1M-char loops account for materialized characters in live memory.
+    let mut filtered_nest = String::from("{% set t = 'a' * 1000000 %}");
+    for i in 0..10 {
+        filtered_nest += &format!("{{% for x{i} in t if true %}}");
+    }
+    filtered_nest += "z";
+    for _ in 0..10 {
+        filtered_nest += "{% break %}{% endfor %}";
+    }
+    let err = render_template(&filtered_nest)
+        .expect_err("nested filtered 1M string loops must hit memory or work budget");
+    assert!(
+        err.to_string().contains("too much memory") || err.to_string().contains("too many steps"),
+        "{err}"
+    );
+}
+
+#[test]
+fn repeated_large_string_search_and_case_scans_hit_work_budget() {
+    // Large search and case-test scans pay per byte.
+    for (label, tpl) in [
+        (
+            "count 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% set x = s.count('a') %}{% endfor %}ok",
+        ),
+        (
+            "find 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% set x = s.find('b') %}{% endfor %}ok",
+        ),
+        (
+            "rfind 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% set x = s.rfind('b') %}{% endfor %}ok",
+        ),
+        (
+            "index 50 MB",
+            "{% set s = 'a' * 49999999 + 'z' %}{% for i in range(2000) %}{% set x = s.index('z') %}{% endfor %}ok",
+        ),
+        (
+            "is lower 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% if s is lower %}{% endif %}{% endfor %}ok",
+        ),
+        (
+            "is upper 50 MB",
+            "{% set s = 'A' * 50000000 %}{% for i in range(2000) %}{% if s is upper %}{% endif %}{% endfor %}ok",
+        ),
+    ] {
+        let err = render_template(tpl).expect_err(label);
+        assert!(err.to_string().contains("too many steps"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn repeated_large_string_predicate_wordcount_strip_and_slice_scans_hit_bounds() {
+    for (label, tpl) in [
+        (
+            "islower method 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% set x = s.islower() %}{% endfor %}ok",
+        ),
+        (
+            "isdigit method 50 MB",
+            "{% set s = '1' * 50000000 %}{% for i in range(2000) %}{% set x = s.isdigit() %}{% endfor %}ok",
+        ),
+        (
+            "wordcount 50 MB",
+            "{% set s = 'a' * 50000000 %}{% for i in range(2000) %}{% set x = s | wordcount %}{% endfor %}ok",
+        ),
+        (
+            "strip spaces 50 MB",
+            "{% set s = ' ' * 50000000 %}{% for i in range(2000) %}{% set x = s.strip() %}{% endfor %}ok",
+        ),
+        (
+            "slice 1 MB 100k times",
+            "{% set s = 'a' * 1000000 %}{% for i in range(100000) %}{% set x = s[0:1] %}{% endfor %}ok",
+        ),
+    ] {
+        let err = render_template(tpl).expect_err(label);
+        assert!(err.to_string().contains("too many steps"), "{label}: {err}");
+    }
+
+    // Cross-call block/loop recursion hits runtime eval depth on a 2 MiB stack
+    // even when parser depth stays well under 60.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let block_rec = format!(
+                "{{% macro m() %}}{}{{{{ m() }}}}{}{{% endmacro %}}{{{{ m() }}}}",
+                "{% for _ in [1] %}{% if true %}".repeat(8),
+                "{% endif %}{% endfor %}".repeat(8)
+            );
+            let err = render_template(&block_rec).expect_err("recursive block macro must stop");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
 }

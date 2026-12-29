@@ -4,8 +4,8 @@
 //! is silently wrong.
 
 use super::eval::{
-    alloc_work, binary, compare, fail, lookup_dict, order, upsert_dict, Given, Machine, Result,
-    MAX_COLLECTION, MAX_OUTPUT, STEP,
+    alloc_work, binary, compare, fail, lookup_dict, order, scan_work, upsert_dict, Given, Machine,
+    Result, MAX_COLLECTION, MAX_OUTPUT, STEP,
 };
 use super::parse::{Binary, Compare};
 use super::value::{JsonStyle, Pairs, Value};
@@ -402,10 +402,12 @@ fn strip(
     chars: Option<Value>,
     (start, end): (bool, bool),
 ) -> Result<Value> {
+    machine.steps.charge(scan_work(s.len()))?;
     let set = match chars {
         None | Some(Value::None) => None,
         Some(chars) => {
             let chars = text(chars, "strip")?;
+            machine.steps.charge(scan_work(chars.len()))?;
             let mut ascii = [0_u64; 2];
             let mut extra: Option<HashSet<char>> = None;
             if chars.is_ascii() {
@@ -445,9 +447,10 @@ fn strip(
 /// memory budget.
 fn tracked_string_seq(machine: &mut Machine<'_>, pieces: &[&str], tuple: bool) -> Result<Value> {
     const INDIVIDUAL_THRESHOLD: usize = 256;
-    let total_str_bytes: usize = pieces
-        .iter()
-        .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+    const ARC_OVERHEAD: usize = 16;
+    let total_str_bytes: usize = pieces.iter().fold(0usize, |acc, p| {
+        acc.saturating_add(p.len().saturating_add(ARC_OVERHEAD))
+    });
     machine.check_live_budget(
         pieces
             .len()
@@ -461,7 +464,7 @@ fn tracked_string_seq(machine: &mut Machine<'_>, pieces: &[&str], tuple: bool) -
         if piece.len() >= INDIVIDUAL_THRESHOLD {
             machine.track_value(&v)?;
         } else {
-            small_bytes = small_bytes.saturating_add(piece.len());
+            small_bytes = small_bytes.saturating_add(piece.len().saturating_add(ARC_OVERHEAD));
         }
         out.push(v);
     }
@@ -490,6 +493,7 @@ fn split(
     most: i64,
     last: bool,
 ) -> Result<Value> {
+    machine.steps.charge(scan_work(s.len()))?;
     let most = usize::try_from(most).unwrap_or(usize::MAX);
     let pieces: Vec<&str> = match separator {
         None | Some(Value::None) => {
@@ -644,6 +648,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         }
         "splitlines" => {
             let [] = args.bind(name, [])?;
+            machine.steps.charge(scan_work(s.len()))?;
             if s.is_empty() {
                 return Ok(Value::list(Vec::new()));
             }
@@ -689,6 +694,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         "partition" | "rpartition" => {
             let [separator] = args.bind(name, ["sep"])?;
             let separator = text(separator.unwrap_or_default(), name)?;
+            machine.steps.charge(scan_work(s.len()))?;
             let last = name == "rpartition";
             let cut = if last {
                 s.rsplit_once(&*separator)
@@ -711,7 +717,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
             };
             for one in wanted {
                 let one = text(one, name)?;
-                machine.steps.charge(s.len().min(one.len()) / 16)?;
+                machine.steps.charge(alloc_work(s.len().min(one.len())))?;
                 let found = if name == "startswith" {
                     s.starts_with(&*one)
                 } else {
@@ -726,6 +732,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         "removeprefix" | "removesuffix" => {
             let [part] = args.bind(name, ["part"])?;
             let part = text(part.unwrap_or_default(), name)?;
+            machine.steps.charge(alloc_work(s.len().min(part.len())))?;
             let left = if name == "removeprefix" {
                 s.strip_prefix(&*part)
             } else {
@@ -764,6 +771,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         "find" | "rfind" | "index" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
+            machine.steps.charge(scan_work(s.len()))?;
             let at = if name == "rfind" {
                 s.rfind(&*part)
             } else {
@@ -778,6 +786,7 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         "count" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
+            machine.steps.charge(scan_work(s.len()))?;
             Ok(count(s.matches(&*part).count()))
         }
         "join" => {
@@ -790,16 +799,52 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
                 .collect::<Result<Vec<_>>>()?;
             join_bounded(machine, &parts, s)
         }
-        "isdigit" => Ok(all(char::is_numeric)),
-        "isalpha" => Ok(all(char::is_alphabetic)),
-        "isalnum" => Ok(all(char::is_alphanumeric)),
-        "isspace" => Ok(all(is_space)),
-        "isupper" => Ok(Value::Bool(
-            s.chars().any(char::is_uppercase) && !s.chars().any(char::is_lowercase),
-        )),
-        "islower" => Ok(Value::Bool(
-            s.chars().any(char::is_lowercase) && !s.chars().any(char::is_uppercase),
-        )),
+        "isdigit" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            Ok(all(char::is_numeric))
+        }
+        "isalpha" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            Ok(all(char::is_alphabetic))
+        }
+        "isalnum" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            Ok(all(char::is_alphanumeric))
+        }
+        "isspace" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            Ok(all(is_space))
+        }
+        "isupper" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            let ok = if s.is_ascii() {
+                let mut upper = false;
+                let mut lower = false;
+                for &b in s.as_bytes() {
+                    upper |= b.is_ascii_uppercase();
+                    lower |= b.is_ascii_lowercase();
+                }
+                upper && !lower
+            } else {
+                s.chars().any(char::is_uppercase) && !s.chars().any(char::is_lowercase)
+            };
+            Ok(Value::Bool(ok))
+        }
+        "islower" => {
+            machine.steps.charge(scan_work(s.len()))?;
+            let ok = if s.is_ascii() {
+                let mut lower = false;
+                let mut upper = false;
+                for &b in s.as_bytes() {
+                    lower |= b.is_ascii_lowercase();
+                    upper |= b.is_ascii_uppercase();
+                }
+                lower && !upper
+            } else {
+                s.chars().any(char::is_lowercase) && !s.chars().any(char::is_uppercase)
+            };
+            Ok(Value::Bool(ok))
+        }
         other => fail(format!("a string has no method {other}")),
     }
 }
@@ -861,11 +906,27 @@ pub(super) fn test(
         "divisibleby" => divided(whole(args.first().cloned(), 0, name)?, 0)?,
         "lower" => {
             let shown = machine.display_value(value)?;
-            shown.to_lowercase() == *shown
+            machine.steps.charge(scan_work(shown.len()))?;
+            if shown.is_ascii() {
+                !shown.bytes().any(|b| b.is_ascii_uppercase())
+            } else {
+                shown.chars().all(|c| {
+                    let mut it = c.to_lowercase();
+                    it.next() == Some(c) && it.next().is_none()
+                })
+            }
         }
         "upper" => {
             let shown = machine.display_value(value)?;
-            shown.to_uppercase() == *shown
+            machine.steps.charge(scan_work(shown.len()))?;
+            if shown.is_ascii() {
+                !shown.bytes().any(|b| b.is_ascii_lowercase())
+            } else {
+                shown.chars().all(|c| {
+                    let mut it = c.to_uppercase();
+                    it.next() == Some(c) && it.next().is_none()
+                })
+            }
         }
         other => return fail(format!("the test {other} is not supported")),
     })
@@ -878,6 +939,7 @@ pub(super) fn test(
 /// re-render `path` on every element.
 fn parse_path(machine: &mut Machine<'_>, path: &Value) -> Result<Vec<String>> {
     let text = machine.display_value(path)?;
+    machine.steps.charge(scan_work(text.len()))?;
     let slices: Vec<&str> = text.split('.').take(MAX_COLLECTION + 1).collect();
     if slices.len() > MAX_COLLECTION {
         return fail("an attribute path is too long");
@@ -1200,11 +1262,17 @@ pub(super) fn filter(
         ("list" | "reverse", _) => machine.clean_height_of(&value),
         _ => None,
     };
+    let is_str_list = name == "list" && matches!(value, Value::Str(_));
     machine.enter_call("filters nest too deeply")?;
     let res = filter_inner(machine, name, value, args);
     machine.leave_call();
     let out = res?;
     machine.leave_op(&out)?;
+    if is_str_list {
+        if let Some(items) = out.as_list() {
+            machine.add_tracked_bytes(&out, items.len().saturating_mul(24))?;
+        }
+    }
     if let Some(h) = clean {
         machine.set_clean_height(&out, h);
     }
@@ -1333,14 +1401,19 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         }
         "length" | "count" => match &value {
             Value::Undefined => Ok(Value::Int(0)),
-            Value::Str(s) => Ok(count(s.chars().count())),
+            Value::Str(s) => {
+                machine.steps.charge(scan_work(s.len()))?;
+                Ok(count(s.chars().count()))
+            }
             Value::List(items) | Value::Tuple(items) => Ok(count(items.len())),
             Value::Dict(pairs) => Ok(count(pairs.len())),
             other => fail(format!("{} has no length", other.kind())),
         },
-        "wordcount" => Ok(count(
-            machine.display_value(&value)?.split_whitespace().count(),
-        )),
+        "wordcount" => {
+            let shown = machine.display_value(&value)?;
+            machine.steps.charge(scan_work(shown.len()))?;
+            Ok(count(shown.split_whitespace().count()))
+        }
         "default" | "d" => {
             let [default, falsy] = args.bind(name, ["default_value", "boolean"])?;
             let missing = matches!(value, Value::Undefined) || (is_true(falsy) && !value.truthy());
@@ -1504,6 +1577,9 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         },
         "int" => {
             let [default] = args.bind(name, ["default"])?;
+            if let Value::Str(s) = &value {
+                machine.steps.charge(scan_work(s.len()))?;
+            }
             let whole = value.integer().or_else(|| match &value {
                 Value::Str(s) => s.trim().parse().ok(),
                 _ => None,
@@ -1520,6 +1596,9 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         }
         "float" => {
             let [default] = args.bind(name, ["default"])?;
+            if let Value::Str(s) = &value {
+                machine.steps.charge(scan_work(s.len()))?;
+            }
             Ok(match number_of(&value) {
                 Some(x) => Value::Float(x),
                 None => default.unwrap_or(Value::Float(0.0)),
