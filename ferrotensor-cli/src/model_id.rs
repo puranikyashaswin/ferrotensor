@@ -6,7 +6,17 @@ use ferrotensor_hub::{FerrotensorHub, HubError};
 use ferrotensor_loader::pack::PackFile;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+
+/// What [`pin`] fixed for this process: a model id and its snapshot.
+static PINNED: OnceLock<(String, PathBuf)> = OnceLock::new();
+
+/// Makes `id` mean `snapshot` for the rest of the process. `finetune` resolves
+/// a model several times, and all of them have to mean the commit it chose
+/// (`--revision`), also when another process moves `refs/main` meanwhile.
+pub(crate) fn pin(id: &str, snapshot: &Path) {
+    PINNED.get_or_init(|| (id.to_string(), snapshot.to_path_buf()));
+}
 
 /// The directory `--model arg` names. An existing directory wins; otherwise
 /// an id such as `HuggingFaceTB/SmolLM2-135M` resolves to its cached
@@ -246,6 +256,9 @@ fn finish_snapshot(id: &str, snapshot: PathBuf) -> Result<PathBuf> {
 }
 
 fn resolve_cached_id(id: &str, hub: &FerrotensorHub, require_cached: bool) -> Result<PathBuf> {
+    if let Some((_, snapshot)) = PINNED.get().filter(|(pinned, _)| pinned == id) {
+        return finish_snapshot(id, snapshot.clone());
+    }
     match hub.find_latest_snapshot(id) {
         Ok(snapshot) => finish_snapshot(id, snapshot),
         Err(HubError::ModelNotFound(_)) if require_cached => Err(unmet(format!(
@@ -267,14 +280,14 @@ fn resolve_cached_optional(id: &str, hub: &FerrotensorHub) -> Result<Option<Path
 
 /// Whether `part` is made of the characters Hugging Face allows in one segment
 /// of a repository name.
-fn is_id_segment(part: &str) -> bool {
+pub(crate) fn is_id_segment(part: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     !part.is_empty() && part.chars().all(allowed)
 }
 
 /// Whether `arg` is `org/name`, each part made of the characters Hugging Face
 /// allows in a repository name.
-fn is_model_id(arg: &str) -> bool {
+pub(crate) fn is_model_id(arg: &str) -> bool {
     !arg.starts_with('.')
         && arg
             .split_once('/')

@@ -28,11 +28,13 @@ mod export_gguf;
 mod finetune;
 mod fused_optim;
 mod http;
+mod hub_download;
 mod info;
 mod keep_best;
 mod lora_variants;
 mod memory_report;
 mod merge;
+mod model_card;
 mod model_id;
 mod pack;
 mod plan;
@@ -45,6 +47,7 @@ mod qwen4_fast;
 mod qwen4_run;
 mod reply_text;
 mod serve;
+mod sha256;
 mod speculate;
 mod tune;
 
@@ -2983,6 +2986,9 @@ struct TrainSummary {
     /// out without `--keep-best`.
     #[serde(flatten)]
     keep_best: Option<keep_best::Record>,
+    /// What the run used, for the model card of `finetune`.
+    #[serde(skip)]
+    used: model_card::RunUsed,
 }
 
 /// What the cooperative-matrix autotuner did during a run.
@@ -3175,7 +3181,20 @@ pub(crate) fn configure_trainer(
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_options(args, &interrupted, true, &Preemption::default(), true).await
+    let summary =
+        train_with_options(args, &interrupted, true, &Preemption::default(), true).await?;
+    print_next(&summary.used.next);
+    Ok(summary)
+}
+
+/// Prints the commands a run ends with, none for a run that has no advice.
+pub(crate) fn print_next(commands: &[String]) {
+    if !commands.is_empty() {
+        eprintln!("next:");
+    }
+    for command in commands {
+        eprintln!("  {command}");
+    }
 }
 
 /// Runs `train` after the caller (`finetune`) has already emitted any
@@ -4376,19 +4395,35 @@ async fn train_with_options(
         }
         stream_text("\n", args.json)?;
     }
-    if is_root && lora_on && !args.json {
-        let hints = next_hints(
+    let chat = base.tokenizer.chat_template().is_some();
+    let next = if is_root && lora_on && !args.json {
+        next_hints(
             &args.model.model,
             &adapter_path,
             &args.out,
             base.is_pack,
-            base.tokenizer.chat_template().is_some(),
-        );
-        eprintln!("next:");
-        for line in hints {
-            eprintln!("  {line}");
-        }
-    }
+            chat,
+        )
+    } else {
+        Vec::new()
+    };
+    let used = model_card::RunUsed {
+        gpu: base.ctx.adapter_info(),
+        held_out_examples: match (&eval_ds, &eval_pairs) {
+            (Some(ds), _) => Some(ds.len()),
+            (None, Some(pairs)) => Some(pairs.len()),
+            (None, None) => None,
+        },
+        settings: model_card::RunUsed::settings_of(
+            &args,
+            &training_state(step, best),
+            &meta,
+            warmup,
+            examples,
+        ),
+        chat,
+        next,
+    };
     let mut loss_scaler = None;
     if let Some(scaler) = trainer.scaler.as_ref() {
         loss_scaler = Some(LossScalerRecord {
@@ -4425,6 +4460,7 @@ async fn train_with_options(
         autotune,
         dpo: last_dpo,
         keep_best: keep.as_ref().map(|t| t.record(stopped_early)),
+        used,
     })
 }
 
@@ -5799,6 +5835,7 @@ mod tests {
             autotune: None,
             dpo: None,
             keep_best: None,
+            used: model_card::RunUsed::default(),
         };
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),

@@ -160,6 +160,47 @@ impl FerrotensorHub {
         snapshots.into_iter().min().ok_or_else(not_found)
     }
 
+    /// Find the snapshot of a model at `revision`: a branch, a tag or a commit.
+    /// A name resolves through `refs/<revision>`, as `hf download --revision`
+    /// records it; a commit is the name of the snapshot directory itself.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::ModelNotFound`] when the cache has no snapshot for it, or
+    /// when `revision` is not a name that can be looked up below `refs`.
+    pub fn find_snapshot(&self, model_id: &str, revision: &str) -> HubResult<PathBuf> {
+        let not_found = || {
+            HubError::ModelNotFound(format!(
+                "Model {model_id} at revision {revision} not found. Download with: \
+                 hf download {model_id} --revision {revision}"
+            ))
+        };
+        // The name becomes a path below the model's folder and must stay there.
+        let plain = revision
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', ':']));
+        if !plain {
+            return Err(not_found());
+        }
+        let snapshots = self.get_model_path(model_id);
+        let reference = self.model_folder(model_id).join("refs").join(revision);
+        if reference.is_file() {
+            let hash = fs::read_to_string(&reference)?;
+            let snapshot = snapshots.join(hash.trim());
+            return if !hash.trim().is_empty() && snapshot.is_dir() {
+                Ok(snapshot)
+            } else {
+                Err(not_found())
+            };
+        }
+        let snapshot = snapshots.join(revision);
+        if !revision.contains('/') && snapshot.is_dir() {
+            Ok(snapshot)
+        } else {
+            Err(not_found())
+        }
+    }
+
     /// Load model configuration.
     pub fn load_config(&self, model_id: &str) -> HubResult<ModelConfig> {
         let snapshot = self.find_latest_snapshot(model_id)?;
@@ -413,6 +454,28 @@ mod tests {
         assert_eq!(cache.latest(), Some(cache.snapshot_path("bbb")));
         cache.refs_main("");
         assert_eq!(cache.latest(), Some(cache.snapshot_path("bbb")));
+    }
+
+    #[test]
+    fn a_revision_is_a_name_in_refs_or_a_commit() {
+        let cache = TempCache::new("revision");
+        cache.snapshot("aaa");
+        cache.snapshot("bbb");
+        cache.refs_main("aaa");
+        let refs = cache.0.join("models--org--name/refs");
+        fs::create_dir_all(refs.join("refs/pr")).expect("create refs");
+        fs::write(refs.join("v1.0"), "bbb").expect("write tag");
+        fs::write(refs.join("refs/pr/1"), "bbb\n").expect("write pull request");
+        fs::write(refs.join("gone"), "ccc").expect("write stale ref");
+        let hub = FerrotensorHub::with_cache_dir(cache.0.clone());
+        let find = |revision: &str| hub.find_snapshot("org/name", revision).ok();
+        assert_eq!(find("main"), Some(cache.snapshot_path("aaa")));
+        assert_eq!(find("v1.0"), Some(cache.snapshot_path("bbb")));
+        assert_eq!(find("refs/pr/1"), Some(cache.snapshot_path("bbb")));
+        assert_eq!(find("bbb"), Some(cache.snapshot_path("bbb")));
+        for missing in ["gone", "v2", "", "../refs", "..", ".", "/aaa", "a\\b"] {
+            assert_eq!(find(missing), None, "{missing:?}");
+        }
     }
 
     #[test]

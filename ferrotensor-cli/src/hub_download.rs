@@ -1,0 +1,620 @@
+//! Fetches a model from the Hugging Face hub for `ferrotensor finetune`, by
+//! running the `hf` program: the small files first, so that a model that
+//! cannot be trained is refused before its weights are fetched, then the
+//! weights of the same commit.
+//!
+//! Files are asked for by name, so nothing else of a repository reaches the
+//! machine: no pickle file and no code. `hf` keeps what it has not finished
+//! under another name (`blobs/*.incomplete`) and a file appears in the
+//! snapshot when it is whole; a snapshot counts as complete when it holds
+//! every weights file its index lists.
+
+use crate::{unmet, Result, MIB};
+use ferrotensor_hub::{FerrotensorHub, HubError};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// The files of a repository besides its weights that Ferrotensor reads,
+/// copies into a merged model, or takes the licence from.
+const SMALL_FILES: [&str; 20] = [
+    "config.json",
+    "generation_config.json",
+    INDEX_FILE,
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    "chat_template.json",
+    "README.md",
+    LICENCE_FILES[0],
+    LICENCE_FILES[1],
+    LICENCE_FILES[2],
+    LICENCE_FILES[3],
+    LICENCE_FILES[4],
+    LICENCE_FILES[5],
+    LICENCE_FILES[6],
+];
+
+/// Names under which a repository keeps its licence; they go with a merged
+/// model.
+pub(crate) const LICENCE_FILES: [&str; 7] = [
+    "LICENSE",
+    "LICENSE.txt",
+    "LICENSE.md",
+    "NOTICE",
+    "NOTICE.txt",
+    "NOTICE.md",
+    "USE_POLICY.md",
+];
+
+const INDEX_FILE: &str = "model.safetensors.index.json";
+const WEIGHTS_FILE: &str = "model.safetensors";
+/// What the loader reads when there is neither of the two; never asked for.
+const CONSOLIDATED_FILE: &str = "consolidated.safetensors";
+
+/// How often a long download says how far it is.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// How much of the end of what `hf` prints is kept to explain a failure.
+const KEPT_OUTPUT: usize = 64 * 1024;
+
+/// A model named by its hub id, at one revision.
+pub(crate) struct HubModel {
+    id: String,
+    revision: Option<String>,
+    hub: FerrotensorHub,
+}
+
+impl HubModel {
+    /// The hub model `--model arg` names, or `None` when `arg` is a directory
+    /// or a file, or no id of the form `org/name`: those are resolved as in
+    /// every other command.
+    ///
+    /// # Errors
+    ///
+    /// When `--revision` is given for something that is not a hub id, or is
+    /// not the name of a branch, a tag or a commit.
+    pub(crate) fn from_args(arg: &Path, revision: Option<&str>) -> Result<Option<Self>> {
+        let id = arg
+            .to_str()
+            .filter(|text| !arg.exists() && crate::model_id::is_model_id(text))
+            // `hf` would read it as an option.
+            .filter(|text| !text.starts_with('-') && !crate::model_id::has_gguf_extension(arg));
+        let Some(id) = id else {
+            return match revision {
+                Some(_) => Err(unmet(format!(
+                    "--revision picks a commit of a hub model, and --model {} is not a hub id (org/name)",
+                    arg.display()
+                ))),
+                None => Ok(None),
+            };
+        };
+        if let Some(revision) = revision {
+            let allowed =
+                |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+');
+            if revision.is_empty() || !revision.chars().all(allowed) || revision.contains("..") {
+                return Err(unmet(format!(
+                    "--revision {revision:?} is not the name of a branch, a tag or a commit"
+                )));
+            }
+        }
+        Ok(Some(Self {
+            id: id.to_string(),
+            revision: revision.map(str::to_string),
+            hub: FerrotensorHub::new(),
+        }))
+    }
+
+    /// The hub id.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The Hugging Face cache the files go to.
+    pub(crate) fn cache_dir(&self) -> &Path {
+        self.hub.cache_dir()
+    }
+
+    /// The snapshot of the asked revision in the cache, whatever it holds.
+    ///
+    /// # Errors
+    ///
+    /// When the cache cannot be read.
+    pub(crate) fn snapshot(&self) -> Result<Option<PathBuf>> {
+        let found = match &self.revision {
+            Some(revision) => self.hub.find_snapshot(&self.id, revision),
+            None => self.hub.find_latest_snapshot(&self.id),
+        };
+        match found {
+            Ok(dir) => Ok(Some(dir)),
+            Err(HubError::ModelNotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Fetches everything but the weights and returns the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Exit code 2 when `hf` is not installed, the model or the revision does
+    /// not exist, the model is gated and this machine has no access, or the
+    /// repository has no `config.json` or `tokenizer.json`; a runtime error
+    /// when the download fails for another reason.
+    pub(crate) fn fetch_small_files(&self) -> Result<PathBuf> {
+        self.run_hf(self.revision.as_deref(), &SMALL_FILES, None)?;
+        let dir = self.snapshot()?.ok_or_else(|| {
+            format!(
+                "`hf download` ended without an error, but the cache {} has no snapshot of {}",
+                self.cache_dir().display(),
+                self.id
+            )
+        })?;
+        for name in ["config.json", "tokenizer.json"] {
+            if !dir.join(name).is_file() {
+                return Err(unmet(format!(
+                    "{} has no {name}, which Ferrotensor needs; pick a model whose files list \
+                     config.json, tokenizer.json and *.safetensors",
+                    self.id
+                )));
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Fetches the weights that `snapshot` lacks, `expected` bytes in all as
+    /// far as known, from the commit the snapshot was made of.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch_small_files`](Self::fetch_small_files), and when a file is
+    /// still missing afterwards.
+    pub(crate) fn fetch_weights(&self, snapshot: &Path, expected: Option<u64>) -> Result<()> {
+        let commit = commit_of(snapshot);
+        let missing = missing_weights(snapshot)?;
+        // `hf` takes one name for a file that must exist, and several for a
+        // choice from the repository's list. The second is wanted here, to say
+        // in our own words that a repository has no safetensors file.
+        let mut names: Vec<&str> = vec!["config.json"];
+        names.extend(missing.iter().map(String::as_str));
+        self.run_hf(commit.or(self.revision.as_deref()), &names, expected)?;
+        match missing_weights(snapshot)?.first() {
+            None => Ok(()),
+            Some(name) if name == WEIGHTS_FILE => Err(unmet(format!(
+                "{} has no {WEIGHTS_FILE} and no {INDEX_FILE}; Ferrotensor loads safetensors \
+                 weights only and never reads pickle files (*.bin, *.pt, *.pth)",
+                self.id
+            ))),
+            Some(name) => Err(unmet(format!(
+                "{} lists the weights file {name}, but the repository does not hold it",
+                self.id
+            ))),
+        }
+    }
+
+    /// Runs `hf download` for `files`, and says every few seconds how much
+    /// has arrived.
+    fn run_hf(&self, revision: Option<&str>, files: &[&str], expected: Option<u64>) -> Result<()> {
+        let mut command = Command::new("hf");
+        command.args(["download", &self.id]).args(files);
+        if let Some(revision) = revision {
+            command.arg(format!("--revision={revision}"));
+        }
+        // Said outright, because `hf` also reads variables Ferrotensor does not.
+        command.arg("--cache-dir").arg(self.cache_dir());
+        command
+            .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                unmet(format!(
+                    "model {id} is not in the Hugging Face cache {cache}, and the program `hf` that \
+                     downloads it is not installed; install it with `pipx install \
+                     \"huggingface_hub[cli]\"` and run this command again, or fetch the model \
+                     yourself with `hf download {id}`",
+                    id = self.id,
+                    cache = self.cache_dir().display()
+                ))
+            } else {
+                format!("cannot run `hf`: {e}").into()
+            }
+        })?;
+        // Read beside the wait: a full pipe would stop `hf`.
+        let reader = child
+            .stderr
+            .take()
+            .map(|pipe| std::thread::spawn(move || read_tail(pipe)));
+        let blobs = self.hub.get_model_path(&self.id).with_file_name("blobs");
+        let before = bytes_in(&blobs);
+        let mut said = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            if said.elapsed() >= PROGRESS_EVERY {
+                said = Instant::now();
+                let done = bytes_in(&blobs).saturating_sub(before);
+                eprintln!("{}", progress_line(done, expected));
+            }
+        };
+        let output = match reader.map(std::thread::JoinHandle::join) {
+            Some(Ok(output)) => output?,
+            _ => String::new(),
+        };
+        if status.success() {
+            return Ok(());
+        }
+        Err(self.failure(status, revision, &output))
+    }
+
+    /// The error for a run of `hf` that ended with `status` and printed
+    /// `output`.
+    fn failure(
+        &self,
+        status: ExitStatus,
+        revision: Option<&str>,
+        output: &str,
+    ) -> Box<dyn std::error::Error> {
+        let id = &self.id;
+        match classify(output) {
+            Failure::Gated => unmet(format!(
+                "{id} is a gated model and this machine has no access to it: accept its terms at \
+                 https://huggingface.co/{id}, sign in with `hf auth login`, and run this command again"
+            )),
+            Failure::BadToken => unmet(format!(
+                "the hub refused the access token of this machine; sign in again with `hf auth \
+                 login` (or correct HF_TOKEN), and run this command again to download {id}"
+            )),
+            Failure::NoRevision => unmet(format!(
+                "{id} has no revision {}; its branches, tags and commits are listed at \
+                 https://huggingface.co/{id}/commits/main",
+                revision.unwrap_or("main")
+            )),
+            Failure::NoModel => unmet(format!(
+                "the hub has no model {id} that this machine can see; check the name at \
+                 https://huggingface.co/{id}, and sign in with `hf auth login` if it is private"
+            )),
+            Failure::DiskFull => unmet(format!(
+                "the disk ran full while downloading {id} into {}; free some space, or set \
+                 HF_HOME to a folder on a larger disk, and run this command again",
+                self.cache_dir().display()
+            )),
+            Failure::Network => format!(
+                "cannot reach the Hugging Face hub to download {id} ({}); check the network and \
+                 run this command again",
+                last_line(output)
+            )
+            .into(),
+            Failure::Other => format!(
+                "`hf download {id}` failed ({status}): {}; run this command again, which goes on \
+                 with the files that are missing",
+                last_line(output)
+            )
+            .into(),
+        }
+    }
+}
+
+/// The commit a snapshot directory of the cache was made of: its name.
+pub(crate) fn commit_of(snapshot: &Path) -> Option<&str> {
+    let in_cache = snapshot
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "snapshots");
+    snapshot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|_| in_cache)
+}
+
+/// The weights files that the model in `dir` lacks: those of its index that
+/// are not there, or `model.safetensors` when there is neither an index nor a
+/// weights file.
+///
+/// # Errors
+///
+/// Exit code 2 when the index does not parse or lists something else than
+/// safetensors files inside the repository.
+pub(crate) fn missing_weights(dir: &Path) -> Result<Vec<String>> {
+    let Some(index) = read_index(dir)? else {
+        let single = [WEIGHTS_FILE, CONSOLIDATED_FILE];
+        let found = single.iter().any(|name| dir.join(name).is_file());
+        return Ok(if found {
+            Vec::new()
+        } else {
+            vec![WEIGHTS_FILE.to_string()]
+        });
+    };
+    Ok(index
+        .files
+        .into_iter()
+        .filter(|name| !dir.join(name).is_file())
+        .collect())
+}
+
+/// Checks that every weights file of the model in `dir` is as long as its own
+/// header says. A file that was copied or synced halfway has the right name,
+/// so the name alone does not make a model complete.
+///
+/// # Errors
+///
+/// Exit code 2 when a file is missing, cut short or no safetensors file.
+pub(crate) fn check_weights_whole(dir: &Path) -> Result<()> {
+    if let Some(name) = missing_weights(dir)?.first() {
+        return Err(unmet(format!(
+            "{} has no weights file {name}; fetch the model again",
+            dir.display()
+        )));
+    }
+    let names = match read_index(dir)? {
+        Some(index) => index.files,
+        None if dir.join(WEIGHTS_FILE).is_file() => vec![WEIGHTS_FILE.to_string()],
+        None => vec![CONSOLIDATED_FILE.to_string()],
+    };
+    for name in names {
+        let path = dir.join(&name);
+        let (has, needs) =
+            safetensors_length(&path).map_err(|e| unmet(format!("{}: {e}", path.display())))?;
+        if has < needs {
+            return Err(unmet(format!(
+                "{} is cut short: it has {has} of {needs} bytes, so its download or copy was \
+                 interrupted; delete it, fetch it again and run this command again",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The length of the safetensors file at `path` and the length its header
+/// gives.
+fn safetensors_length(path: &Path) -> std::io::Result<(u64, u64)> {
+    let invalid = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let mut file = std::fs::File::open(path)?;
+    let has = file.metadata()?.len();
+    let mut length = [0u8; 8];
+    if has < 8 {
+        return Ok((has, 8));
+    }
+    file.read_exact(&mut length)?;
+    let header_end = u64::from_le_bytes(length)
+        .checked_add(8)
+        .ok_or_else(|| invalid("not a safetensors file"))?;
+    // The format allows headers of up to 100 MB.
+    if header_end > 100_000_008 {
+        return Err(invalid("not a safetensors file"));
+    }
+    if has < header_end {
+        return Ok((has, header_end));
+    }
+    let mut header = Vec::new();
+    file.take(header_end - 8).read_to_end(&mut header)?;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&header).map_err(|_| invalid("not a safetensors file"))?;
+    let data = header
+        .values()
+        .filter_map(|tensor| tensor.pointer("/data_offsets/1")?.as_u64())
+        .max()
+        .unwrap_or(0);
+    Ok((has, header_end.saturating_add(data)))
+}
+
+/// What `model.safetensors.index.json` says about the weights.
+struct Index {
+    /// The weights files, sorted.
+    files: Vec<String>,
+    /// The bytes of all tensors, when it states them.
+    total_size: Option<u64>,
+}
+
+fn read_index(dir: &Path) -> Result<Option<Index>> {
+    let path = dir.join(INDEX_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let refuse = |why: String| unmet(format!("{}: {why}", path.display()));
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| refuse(format!("not valid JSON: {e}")))?;
+    let map = json
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| refuse("no weight_map".to_string()))?;
+    let mut files = Vec::new();
+    for value in map.values() {
+        // The names go to `hf`, which reads `*` and `?` as patterns and a
+        // leading `-` as an option.
+        let plain = |name: &&str| {
+            name.ends_with(".safetensors")
+                && !name.starts_with('-')
+                && name
+                    .split('/')
+                    .all(|part| !part.starts_with('.') && crate::model_id::is_id_segment(part))
+        };
+        let name = value
+            .as_str()
+            .filter(plain)
+            .ok_or_else(|| refuse(format!("{value} is not the name of a safetensors file")))?;
+        files.push(name.to_string());
+    }
+    files.sort_unstable();
+    files.dedup();
+    if files.is_empty() {
+        return Err(refuse("weight_map lists no weights".to_string()));
+    }
+    Ok(Some(Index {
+        files,
+        total_size: json
+            .pointer("/metadata/total_size")
+            .and_then(serde_json::Value::as_u64),
+    }))
+}
+
+/// The bytes of the weights as the index of the model in `dir` states them.
+///
+/// # Errors
+///
+/// As [`missing_weights`].
+pub(crate) fn stated_weight_bytes(dir: &Path) -> Result<Option<u64>> {
+    Ok(read_index(dir)?.and_then(|index| index.total_size))
+}
+
+/// Why `hf` failed, as far as its text tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Gated,
+    BadToken,
+    NoRevision,
+    NoModel,
+    DiskFull,
+    Network,
+    Other,
+}
+
+/// Reads the reason from the text of `hf`, which has no exit codes for it. The
+/// phrases are those of huggingface_hub 0.34 (which prints the exception) and
+/// 2.8 (one line per error).
+fn classify(output: &str) -> Failure {
+    let text = output.to_lowercase();
+    let any = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    // A gated repository is also reported as one that cannot be found.
+    if any(&[
+        "gatedrepoerror",
+        "requires approval",
+        "cannot access gated repo",
+    ]) {
+        Failure::Gated
+    } else if any(&[
+        "invalid user token",
+        "invalid credentials",
+        "invalid username or password",
+    ]) {
+        Failure::BadToken
+    } else if any(&["revisionnotfounderror", "revision not found"]) {
+        Failure::NoRevision
+    } else if any(&["repositorynotfounderror", "repository not found"])
+        || text.contains("model '") && text.contains("' not found")
+    {
+        Failure::NoModel
+    } else if any(&["no space left on device", "not enough free disk space"]) {
+        Failure::DiskFull
+    } else if any(&[
+        "name resolution",
+        "internet connection",
+        "connection",
+        "timed out",
+        "timeout",
+        "offline",
+        "unreachable",
+    ]) {
+        Failure::Network
+    } else {
+        Failure::Other
+    }
+}
+
+/// The last line of `output` that says something, for an error message:
+/// without terminal codes, without an access token, and not over 300
+/// characters.
+fn last_line(output: &str) -> String {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty() && !line.contains("HF_DEBUG") && !line.contains("Hint:"))
+        .unwrap_or("it printed no reason");
+    let mut plain = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // A colour code: ESC [ ... letter.
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else if !c.is_control() {
+            plain.push(c);
+        }
+    }
+    let secrets = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].map(|name| std::env::var(name).ok());
+    let plain = without_tokens(&plain, secrets.iter().flatten().map(String::as_str));
+    plain.chars().take(300).collect()
+}
+
+/// `text` with every one of `secrets` and everything that looks like a hub
+/// token (`hf_` and letters or digits) replaced.
+fn without_tokens<'a>(text: &str, secrets: impl Iterator<Item = &'a str>) -> String {
+    let mut text = text.to_string();
+    for secret in secrets.map(str::trim).filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret, "***");
+    }
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("hf_") {
+        let (before, token) = rest.split_at(at);
+        let len = token
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(token.len());
+        out.push_str(before);
+        // Shorter ones are names such as `hf_transfer`.
+        out.push_str(if len >= 20 { "***" } else { &token[..len] });
+        rest = &token[len..];
+    }
+    out + rest
+}
+
+/// The end of what `pipe` gives, at most [`KEPT_OUTPUT`] bytes.
+fn read_tail(mut pipe: impl Read) -> std::io::Result<String> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(String::from_utf8_lossy(&kept).into_owned()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        kept.extend_from_slice(&chunk[..n]);
+        kept.drain(..kept.len().saturating_sub(KEPT_OUTPUT));
+    }
+}
+
+/// The bytes the files in `dir` take. A file that cannot be read counts as
+/// nothing: `hf` renames them while they are counted, and the number is only
+/// shown.
+fn bytes_in(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| entry.metadata())
+        .map(|meta| bytes_on_disk(&meta))
+        .sum()
+}
+
+/// What a file takes on the disk. A download may set the length of a file
+/// before it has the bytes.
+#[cfg(unix)]
+fn bytes_on_disk(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn bytes_on_disk(meta: &std::fs::Metadata) -> u64 {
+    meta.len()
+}
+
+fn progress_line(done: u64, expected: Option<u64>) -> String {
+    match expected {
+        Some(all) => format!("  {} of {} MiB", done / MIB, all.div_ceil(MIB)),
+        None => format!("  {} MiB", done / MIB),
+    }
+}
