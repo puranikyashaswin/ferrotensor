@@ -686,6 +686,94 @@ impl PageBook {
         Ok(())
     }
 
+    /// Whether `sequence` was created by this book.
+    pub(crate) fn check_owner(&self, sequence: &Sequence) -> Result<(), String> {
+        if sequence.book_id != self.id || sequence.places.len() != self.groups.len() {
+            return Err("a sequence was not begun in this cache".to_string());
+        }
+        Ok(())
+    }
+
+    /// Tries to give `sequence` temporary pages for a draft block of `rows` tokens across
+    /// the layer groups matching `runs`, taking free physical pages (evicting kept states
+    /// if needed) without blocking on reservations. Returns `Ok(true)` if every needed
+    /// page was acquired, or `Ok(false)` (with this call's allocations rolled back) when a
+    /// pool has no free physical page right now.
+    pub(crate) fn extend_draft(
+        &mut self,
+        sequence: &mut Sequence,
+        rows: usize,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<bool, String> {
+        self.check_owner(sequence)?;
+        let total = sequence
+            .len()
+            .checked_add(rows)
+            .ok_or_else(|| "sequence length overflows".to_string())?;
+        if rows > self.chunk
+            && self
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(g, grp)| runs(g) && grp.window.is_some())
+        {
+            return Err(format!(
+                "a draft block of {rows} tokens is more than the {} of a step",
+                self.chunk
+            ));
+        }
+        let mut added: Vec<(usize, usize)> = Vec::new();
+        for g in 0..self.groups.len() {
+            if !runs(g) {
+                continue;
+            }
+            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
+            while sequence.places[g].len() < pages {
+                let Some(place) = self.try_take(g) else {
+                    for (ag, count) in added.into_iter().rev() {
+                        for _ in 0..count {
+                            if let Some(Some(p)) = sequence.places[ag].pop() {
+                                self.pools[self.groups[ag].pool].release(p);
+                            }
+                        }
+                    }
+                    return Ok(false);
+                };
+                sequence.places[g].push(Some(place));
+                if let Some(last) = added.last_mut().filter(|(ag, _)| *ag == g) {
+                    last.1 += 1;
+                } else {
+                    added.push((g, 1));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Additional physical pages per pool needed by `sequence` to hold `rows` draft tokens
+    /// across the layer groups matching `runs`.
+    pub(crate) fn draft_shortage(
+        &self,
+        sequence: &Sequence,
+        rows: usize,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<Vec<usize>, String> {
+        self.check_owner(sequence)?;
+        let total = sequence
+            .len()
+            .checked_add(rows)
+            .ok_or_else(|| "sequence length overflows".to_string())?;
+        let mut need = vec![0usize; self.pools.len()];
+        for (g, places) in sequence.places.iter().enumerate() {
+            if !runs(g) {
+                continue;
+            }
+            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
+            need[self.groups[g].pool] += pages.saturating_sub(places.len());
+        }
+        Ok(need)
+    }
+
     /// Releases every page of `sequence` past its committed length (`sequence.len()`),
     /// discarding pages allocated by an aborted pass.
     pub fn discard_uncommitted(&mut self, sequence: &mut Sequence) {
@@ -813,6 +901,14 @@ impl PageBook {
                 match place.take() {
                     Some(place) => pool.release(place),
                     None => break,
+                }
+            }
+            // Release any trailing temporary pages allocated past the committed length
+            // (for example from a draft pass or unaccepted speculative tokens).
+            let keep = filled.div_ceil(PAGE);
+            while places.len() > keep {
+                if let Some(Some(place)) = places.pop() {
+                    pool.release(place);
                 }
             }
         }
@@ -1735,5 +1831,45 @@ mod tests {
         assert!(book_a.advance(&mut seq_b, &[5, 6]).is_err());
         book_a.finish(seq);
         book_b.finish(seq_b);
+    }
+
+    #[test]
+    fn extend_draft_takes_free_page_even_when_reservations_are_full() {
+        let groups = [Group {
+            window: None,
+            pool: 0,
+            draft: false,
+        }];
+        // 8 pages total; two conversations each reserve 4 pages (reservations 100% full).
+        let mut book = PageBook::new(&groups, &[8], 16);
+        let mut a = book.begin(&[1], 4 * PAGE).expect("a").sequence;
+        let mut b = book.begin(&[2], 4 * PAGE).expect("b").sequence;
+        assert_eq!(book.reserved(), vec![8]);
+        // Advance `a` to 505 tokens (4 pages held) while `b` stays at 1 token (1 page held -> 3 free).
+        for chunk in vec![1u32; 4 * PAGE - 7].chunks(16) {
+            book.extend(&mut a, chunk.len()).expect("a within total");
+            book.advance(&mut a, chunk).expect("advance a");
+        }
+        book.extend(&mut b, 1).expect("b within total");
+        book.advance(&mut b, &[2]).expect("advance b");
+        // `a` needs a 5th temporary page for an 8-token draft block; free physical pages exist.
+        assert!(book.extend_draft(&mut a, 8, |_| true).expect("draft a"));
+        assert_eq!(a.places[0].len(), 5);
+        // Advancing `a` by 1 committed token releases the temporary 5th page.
+        book.extend(&mut a, 1).expect("a extend 1");
+        book.advance(&mut a, &[9]).expect("advance a 1");
+        assert_eq!(a.places[0].len(), 4);
+        // Now fill `b` to 4 pages too so 0 physical pages are free; `a` gets false while `b` fits.
+        for chunk in vec![2u32; 3 * PAGE + 1].chunks(16) {
+            book.extend(&mut b, chunk.len()).expect("b within total");
+            book.advance(&mut b, chunk).expect("advance b");
+        }
+        assert_eq!(book.held(), vec![8]);
+        assert!(!book.extend_draft(&mut a, 8, |_| true).expect("a short"));
+        assert_eq!(a.places[0].len(), 4);
+        assert!(book.extend_draft(&mut b, 8, |_| true).expect("b fits"));
+        book.finish(a);
+        book.finish(b);
+        assert_eq!(book.held(), vec![0]);
     }
 }

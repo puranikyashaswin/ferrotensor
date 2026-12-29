@@ -165,6 +165,38 @@ pub struct Proposal {
     pub sure: f32,
 }
 
+/// The result of [`Conversations::draft`]: the device tensors for the conversations that
+/// had room for a draft block, and which indices of `blocks` ran.
+pub struct DraftPass {
+    /// Device tensors returned by [`Drafter::draft_step`] for the included sequences
+    /// (empty when no sequence had room for a draft block).
+    pub tensors: Vec<UnifiedTensor>,
+    /// Indices into the `blocks` slice that ran in this draft pass, in order.
+    pub included: Vec<usize>,
+}
+
+impl DraftPass {
+    /// Maps `drafter.choose` over the included sequences back to one `Vec<Proposal>` per
+    /// entry in `blocks_last` (empty for any sequence skipped due to full pages).
+    #[must_use]
+    pub fn choose(
+        &self,
+        drafter: &dyn Drafter,
+        blocks_last: &[u32],
+        read: &[Vec<f32>],
+    ) -> Vec<Vec<Proposal>> {
+        let mut out = vec![Vec::new(); blocks_last.len()];
+        if self.included.is_empty() || read.is_empty() {
+            return out;
+        }
+        let active_last: Vec<u32> = self.included.iter().map(|&i| blocks_last[i]).collect();
+        for (&idx, props) in self.included.iter().zip(drafter.choose(&active_last, read)) {
+            out[idx] = props;
+        }
+        out
+    }
+}
+
 /// The rows of a step and the cache they run against.
 #[derive(Clone, Copy)]
 pub struct Step<'a> {
@@ -187,11 +219,11 @@ pub struct LayerStep<'a> {
 }
 
 impl<'a> Step<'a> {
-    /// What layer `layer` sees of the step, or `None` when the layer's group has zero
-    /// rows in this step.
+    /// What layer `layer` sees of the step, or `None` when `layer` is out of range or
+    /// its group has zero rows in this step.
     #[must_use]
     pub(crate) fn try_layer(&self, layer: usize) -> Option<LayerStep<'a>> {
-        let (group, column) = *self.cache.layout.layers.get(layer)?;
+        let &(group, column) = self.cache.layout.layers.get(layer)?;
         let rows = self.groups.get(group)?.as_ref()?;
         let pool = self.cache.layout.groups[group].pool;
         Some(LayerStep {
@@ -822,30 +854,119 @@ impl Conversations {
         Ok((!outputs.is_empty()).then_some(logits))
     }
 
-    /// Runs `drafter` over one block for each `(sequence, last_token)` in `blocks`,
-    /// returning the device tensors that [`Drafter::choose`] turns into proposals.
+    /// Runs `drafter` over one block for each `(sequence, last_token)` in `blocks` that
+    /// can obtain temporary pages (taking free physical pages or growing within memory
+    /// caps). A sequence that cannot get a page goes without a draft while sibling
+    /// sequences still draft.
     ///
     /// # Errors
-    /// A sentence when a sequence cannot extend or the device refuses a kernel.
+    /// A sentence when a sequence does not belong to this cache, the drafter's layers do
+    /// not match this cache, the block size is invalid, or the device refuses a kernel.
     pub fn draft(
         &mut self,
         drafter: &dyn Drafter,
         engine: &ComputeEngine,
         blocks: &mut [(&mut Sequence, u32)],
-    ) -> Result<Vec<UnifiedTensor>, String> {
+    ) -> Result<DraftPass, String> {
         if blocks.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DraftPass {
+                tensors: Vec::new(),
+                included: Vec::new(),
+            });
         }
         let layers = drafter.layers();
-        let of = &self.cache.layout.layers[layers];
-        let runs = |g| of.iter().any(|(group, _)| *group == g);
-        let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
+        let of = self
+            .cache
+            .layout
+            .layers
+            .get(layers.clone())
+            .ok_or_else(|| {
+                format!(
+                    "the drafter reads layers {layers:?} of a cache with {} layers",
+                    self.cache.layout.layers.len()
+                )
+            })?
+            .to_vec();
         let rows = drafter.block();
-        for (sequence, _) in blocks.iter_mut() {
-            self.book.extend(sequence, rows);
+        if rows == 0 {
+            return Err("the drafter block size must be at least 1".into());
         }
-        let parts: Vec<(&Sequence, usize)> = blocks.iter().map(|(s, _)| (&**s, rows)).collect();
-        let groups = self.rows(&parts, true, runs)?;
+        for (sequence, _) in blocks.iter() {
+            self.book.check_owner(sequence)?;
+        }
+        let runs = |g| of.iter().any(|(group, _)| *group == g);
+        let mut included = Vec::with_capacity(blocks.len());
+        let mut extend_err = None;
+        for (i, (sequence, _)) in blocks.iter_mut().enumerate() {
+            let mut fit = match self.book.extend_draft(sequence, rows, runs) {
+                Ok(fit) => fit,
+                Err(err) => {
+                    extend_err = Some(err);
+                    break;
+                }
+            };
+            if !fit && self.book.pages() != self.caps {
+                let shortage = match self.book.draft_shortage(sequence, rows, runs) {
+                    Ok(shortage) => shortage,
+                    Err(err) => {
+                        extend_err = Some(err);
+                        break;
+                    }
+                };
+                let want: Vec<usize> = self
+                    .book
+                    .pages()
+                    .iter()
+                    .zip(&self.caps)
+                    .zip(&shortage)
+                    .map(|((&cur, &cap), &need)| {
+                        if need == 0 {
+                            cur
+                        } else {
+                            (cur + need).max(cur * 2).min(cap)
+                        }
+                    })
+                    .collect();
+                if want != self.book.pages() {
+                    self.cache.grow(engine, &want);
+                    self.book.grow(&want);
+                    fit = match self.book.extend_draft(sequence, rows, runs) {
+                        Ok(fit) => fit,
+                        Err(err) => {
+                            extend_err = Some(err);
+                            break;
+                        }
+                    };
+                }
+            }
+            if fit {
+                included.push(i);
+            }
+        }
+        if let Some(err) = extend_err {
+            for &j in &included {
+                self.book.discard_uncommitted(blocks[j].0);
+            }
+            return Err(err);
+        }
+        if included.is_empty() {
+            return Ok(DraftPass {
+                tensors: Vec::new(),
+                included,
+            });
+        }
+        let last: Vec<u32> = included.iter().map(|&i| blocks[i].1).collect();
+        let parts: Vec<(&Sequence, usize)> =
+            included.iter().map(|&i| (&*blocks[i].0, rows)).collect();
+        let groups = match self.rows(&parts, true, runs) {
+            Ok(groups) => groups,
+            Err(err) => {
+                for &i in &included {
+                    self.book.discard_uncommitted(blocks[i].0);
+                }
+                return Err(err);
+            }
+        };
         let positions: Vec<u32> = parts
             .iter()
             .flat_map(|(s, _)| (s.len()..s.len() + rows).map(|p| p as u32))
@@ -855,7 +976,14 @@ impl Conversations {
             groups: &groups,
             positions: &positions,
         };
-        no_grad(|| drafter.draft_step(engine, &last, step))
+        let result = no_grad(|| drafter.draft_step(engine, &last, step));
+        // Release temporary draft pages unconditionally so borrowed free pages return
+        // to the pool immediately for sibling conversations and never get pinned by `keep`.
+        for &i in &included {
+            self.book.discard_uncommitted(blocks[i].0);
+        }
+        let tensors = result?;
+        Ok(DraftPass { tensors, included })
     }
 
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their

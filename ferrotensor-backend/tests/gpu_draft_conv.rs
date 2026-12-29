@@ -1,4 +1,4 @@
-//! The convolution of a draft head against the same sum on the host:
+//! The convolution of a draft head against the same sum on the host in f64:
 //!
 //! ```text
 //! cargo test -p ferrotensor-backend --test gpu_draft_conv -- --ignored --test-threads=1
@@ -6,7 +6,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use ferrotensor_backend::{ComputeEngine, DType, DraftConvArgs, UnifiedTensor, WgpuContext};
+
+fn assert_max_abs_diff_le(label: &str, got: &[f32], want: &[f64], tol: f64) {
+    let diff = support::max_abs_diff_f64(got, want);
+    assert!(
+        diff.is_finite() && diff <= tol,
+        "{label}: max abs diff {diff:.3e} exceeds {tol:.3e}"
+    );
+}
 
 fn random(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_mul(6_364_136_223_846_793_005) | 1;
@@ -24,9 +35,15 @@ fn random(n: usize, seed: u64) -> Vec<f32> {
 fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
-    // Blocks of 4 rows, whose 48 channels go in groups of 8 and of 16, and blocks of one.
-    for (block, blocks, group) in [(4, 3, 8), (4, 70, 16), (1, 5, 16)] {
-        let (hidden, rows) = (48, block * blocks);
+    assert!(engine.draft_conv_ready(&ctx), "{}", ctx.adapter_info());
+    // Small cases (blocks of 4 with group 8/16, blocks of 1) and production width (6656, block 16).
+    for (hidden, block, blocks, group) in [
+        (48, 4, 3, 8),
+        (48, 4, 70, 16),
+        (48, 1, 5, 16),
+        (6656, 16, 2, 16),
+    ] {
+        let rows = block * blocks;
         let groups = hidden / group;
         let x = random(rows * hidden, 1);
         let (share, base) = (random(rows * 4 * groups, 2), random(4 * hidden, 3));
@@ -56,24 +73,24 @@ fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
                     )
                     .unwrap();
                 let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
-                for (i, got) in got.iter().enumerate() {
-                    let (r, c) = (i / hidden, i % hidden);
-                    let coefficient = |tap: usize| {
-                        base[(2 * side + tap) * hidden + c]
-                            + share[(r * 4 + 2 * side + tap) * groups + c / group]
-                    };
-                    let mut want = coefficient(0) * x[i];
-                    if r % block > 0 {
-                        want += coefficient(1) * x[i - hidden];
-                    }
-                    if add {
-                        want += residual[i];
-                    }
-                    assert!(
-                        (got - want).abs() < 1e-5,
-                        "{args:?} {add} {i}: {got} {want}"
-                    );
-                }
+                let want: Vec<f64> = (0..rows * hidden)
+                    .map(|i| {
+                        let (r, c) = (i / hidden, i % hidden);
+                        let coefficient = |tap: usize| {
+                            f64::from(base[(2 * side + tap) * hidden + c])
+                                + f64::from(share[(r * 4 + 2 * side + tap) * groups + c / group])
+                        };
+                        let mut v = coefficient(0) * f64::from(x[i]);
+                        if r % block > 0 {
+                            v += coefficient(1) * f64::from(x[i - hidden]);
+                        }
+                        if add {
+                            v += f64::from(residual[i]);
+                        }
+                        v
+                    })
+                    .collect();
+                assert_max_abs_diff_le(&format!("{args:?} add={add}"), &got, &want, 1e-5);
             }
         }
         // What does not fit is refused.
@@ -92,7 +109,10 @@ fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
         };
         assert!(refused(DraftConvArgs { group: 7, ..args }));
         assert!(refused(DraftConvArgs { side: 2, ..args }));
-        assert!(refused(DraftConvArgs { hidden: 24, ..args }));
+        assert!(refused(DraftConvArgs {
+            hidden: hidden / 2,
+            ..args
+        }));
         let half = UnifiedTensor::empty_with_dtype(&ctx, &[1, rows, hidden], DType::FP16);
         let weights = (&base_t, &share_t);
         let half = engine.draft_conv(&ctx, &args, &x_t, weights, None, &half);
