@@ -126,7 +126,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
   stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
-  `chat` and `merge` commands for this run, with `--model` as given, or after a
+  `chat` and `merge` commands for this run, with `--model` as given (or the
+  snapshot directory when `finetune --revision` was passed), or after a
   `finetune` that merged, the commands that use the merged model.
 
 - SFT data: `.jsonl` (one object per line) or a `.json` array of
@@ -139,7 +140,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   comma, a quote or a line break in double quotes, a quote inside it written
   twice, LF or CRLF, UTF-8 with or without a byte order mark. Another column, a
   row with too few or too many fields and an empty prompt or response exit with 2
-  and name the line; nothing is guessed or left out.
+  and name the line; nothing is guessed, and rows whose prompt does not fit
+  `--seq-len` are skipped and counted.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
   strings or token ids, or packed little-endian `u32` tokens in `.bin`
   (with `--loss-mask FILE`, one byte per token, 1 where the token is a loss
@@ -438,7 +440,8 @@ and says on stderr which of the six stages begins:
    Vulkan driver takes 134 MB), and the room on the disks for the download, the
    adapter and the merged model. All of it runs before the weights are fetched.
 3. `plan`: the memory settings, as `plan` below.
-4. `train`: as `train`, whose flags all work here.
+4. `train`: as `train`, whose flags work here except `--lite` and `--task dpo`
+   (both exit with 2).
 5. `merge`: the adapter folded into the base, in `OUT/merged`. It takes as much
    disk as the base. The `merged` of an earlier run is replaced; a folder with
    other files in it is refused before training.
@@ -449,10 +452,11 @@ and says on stderr which of the six stages begins:
 
 - `--hold-out ROWS` takes that many rows out of `--data`, spread evenly over the
   file, does not train on them, and measures the loss on them before and after.
-  Without it (and without `--eval-data`) every row is trained on.
+  Without it (and without `--eval-data`) no rows are held out and every usable
+  row (up to `--max-samples`) is trained on.
 - `--no-merge` stops after training. A pack file, `--train-modules` other than
-  `lora` and a GPT-2 model cannot be merged: they train as before, and one line
-  says why no merged model is written.
+  `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
+  before, and one line says why no merged model is written.
 - A run that is stopped and continued with `--resume` ends with the same
   adapter, merged model and card as one that never stopped.
 - The disk check reads `df`. Where there is none (Windows) one line says that

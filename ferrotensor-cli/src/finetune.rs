@@ -147,23 +147,29 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
     ]
 }
 
-/// Token counts of the examples `train` will load, for the memory estimate
-/// (`None` when the data is empty), and how many rows were skipped because
-/// their prompt did not fit `--seq-len`.
+/// Summary of the rows loaded from `--data` at a given sequence length.
+struct DataSummary {
+    lengths: Option<LengthProfile>,
+    dropped_long: usize,
+    dropped_empty: usize,
+    truncated: bool,
+}
+
+/// Token counts and skip counts of the examples `train` will load at
+/// `data.seq_len`, for the memory estimate (`lengths` is `None` when empty).
 ///
 /// # Errors
 ///
 /// When the checkpoint has no readable tokenizer or the dataset does not load.
-fn measure_lengths(
-    data: &DataArgs,
-    ckpt: &plan::ValidatedCheckpoint,
-) -> Result<(Option<LengthProfile>, usize)> {
+fn measure_lengths(data: &DataArgs, ckpt: &plan::ValidatedCheckpoint) -> Result<DataSummary> {
     let tokenizer = ckpt.source.tokenizer()?;
     let dataset = crate::load_dataset_with_family(data, &tokenizer, &ckpt.config, &ckpt.family)?;
-    Ok((
-        LengthProfile::new(dataset.input_lengths()),
-        dataset.dropped_long(),
-    ))
+    Ok(DataSummary {
+        lengths: LengthProfile::new(dataset.input_lengths()),
+        dropped_long: dataset.dropped_long(),
+        dropped_empty: dataset.dropped_empty(),
+        truncated: dataset.truncated_rows() > 0,
+    })
 }
 
 /// The steps of the command, each announced by one line on stderr.
@@ -238,10 +244,9 @@ struct Outputs {
 const MERGED_DIR: &str = "merged";
 
 /// Folds `adapter` into the model in `model_dir` and writes the result with
-/// `card` as its `README.md` to `OUT/merged`. The directory is made under
-/// another name and renamed when it is whole, so a run that is killed leaves
-/// no `merged` that looks finished; the one of an earlier run goes first,
-/// because it does not belong to the new adapter.
+/// `card` as its `README.md` to `OUT/merged`. The directory is made whole under
+/// `OUT/merged.partial` first; an earlier `OUT/merged` is removed only right
+/// before the rename, so a failed or killed merge leaves it intact.
 ///
 /// # Errors
 ///
@@ -258,11 +263,9 @@ fn write_merged(
     stages.begin(&format!("{} into {}", adapter.display(), target.display()));
     model_card::check_replaceable(&target)?;
     let lora = crate::read_adapter(adapter)?;
-    for old in [&target, &partial] {
-        if old.exists() {
-            std::fs::remove_dir_all(old)
-                .map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
-        }
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)
+            .map_err(|e| format!("cannot remove {}: {e}", partial.display()))?;
     }
     let mut write = || -> Result<()> {
         ferrotensor_trainer::merge::merge_adapter(model_dir, &lora, &partial)?;
@@ -277,6 +280,11 @@ fn write_merged(
         stages.begin(&format!("{}", readme.display()));
         std::fs::write(partial.join("README.md"), card.render())
             .map_err(|e| format!("cannot write {}: {e}", readme.display()))?;
+        model_card::check_replaceable(&target)?;
+        if target.exists() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("cannot remove {}: {e}", target.display()))?;
+        }
         std::fs::rename(&partial, &target)
             .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
         Ok(())
@@ -326,7 +334,7 @@ fn fetch_model<T>(
                 model.id(),
                 commit(dir)
             ));
-            crate::model_id::pin(model.id(), dir);
+            crate::model_id::pin(model.id(), dir, model.has_revision());
             return Ok(None);
         }
     }
@@ -346,7 +354,7 @@ fn fetch_model<T>(
     // A cached snapshot whose weights are missing may come from an interrupted
     // download, so its small files may be incomplete too.
     let dir = model.fetch_small_files()?;
-    crate::model_id::pin(model.id(), &dir);
+    crate::model_id::pin(model.id(), &dir, model.has_revision());
     let (prepared, expected) = prepare(&dir)?;
     model.fetch_weights(&dir, expected)?;
     eprintln!("  commit {}", commit(&dir));
@@ -357,8 +365,7 @@ fn fetch_model<T>(
 /// opened the GPU for training.
 struct Checked {
     model: plan::ValidatedCheckpoint,
-    lengths: Option<LengthProfile>,
-    dropped_long: usize,
+    data: DataSummary,
     not_merged: Option<String>,
 }
 
@@ -396,10 +403,7 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     }
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len.
-    let (lengths, dropped_long) = measure_lengths(&args.data, &model)?;
-    if let (Some(rows), Some(lengths)) = (args.hold_out, &lengths) {
-        crate::hold_out::check_enough(lengths.examples(), rows)?;
-    }
+    let data = measure_lengths(&args.data, &model)?;
     if let Some(path) = &args.eval_data {
         let mut held_out = args.data.clone();
         held_out.data = path.clone();
@@ -408,64 +412,43 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     }
     Ok(Checked {
         model,
-        lengths,
-        dropped_long,
+        data,
         not_merged,
     })
 }
 
-/// Resolves `path` to an absolute path with its deepest existing ancestor
-/// canonicalized and `.`/`..` collapsed, so paths that do not exist yet
-/// (such as `--save-lora` or `OUT/merged.partial`) can be compared safely.
-fn normalize_path(path: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return Some(canon);
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let mut clean = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other.as_os_str()),
+/// Re-measures row counts when the planner picked a different `seq_len` than
+/// `args.data.seq_len`, and validates `--hold-out` against the rows that
+/// actually remain usable at `seq_len`.
+fn recheck_for_seq_len(args: &TrainArgs, checked: &mut Checked, seq_len: usize) -> Result<()> {
+    if seq_len != args.data.seq_len {
+        let mut planned_data = args.data.clone();
+        planned_data.seq_len = seq_len;
+        checked.data = measure_lengths(&planned_data, &checked.model)?;
+        if let Some(path) = &args.eval_data {
+            let mut held_out = planned_data;
+            held_out.data = path.clone();
+            held_out.max_samples = Some(args.eval_samples);
+            measure_lengths(&held_out, &checked.model)?;
         }
     }
-    let mut cur = clean.as_path();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(mut canon) = std::fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
-            }
-            return Some(canon);
-        }
-        let name = cur.file_name()?;
-        tail.push(name.to_os_string());
-        cur = cur.parent()?;
+    if let (Some(rows), Some(lengths)) = (args.hold_out, &checked.data.lengths) {
+        crate::hold_out::check_enough(lengths.examples(), rows)?;
     }
+    Ok(())
 }
 
 /// Refuses an input or output path inside `merged` (or `merged.partial`),
-/// because [`write_merged`] removes those folders before it reads the model
-/// or writes the merged copy.
+/// because [`write_merged`] removes `merged.partial` before merging and
+/// replaces `merged` when the merge finishes.
 ///
 /// # Errors
 ///
 /// Exit code 2 when the normalized path of `path` starts with the normalized
-/// path of `merged`; nothing when either cannot be resolved.
+/// path of `merged`.
 fn check_not_inside_merged(path: &Path, merged: &Path) -> Result<()> {
-    let Some(path) = normalize_path(path) else {
-        return Ok(());
-    };
-    let Some(merged) = normalize_path(merged) else {
-        return Ok(());
-    };
+    let path = crate::normalize_path(path);
+    let merged = crate::normalize_path(merged);
     if !path.starts_with(&merged) {
         return Ok(());
     }
@@ -494,7 +477,7 @@ fn plan_run(
         weights_precision(&args.model).0,
         args.lora_rank,
         pins,
-        checked.lengths.as_ref(),
+        checked.data.lengths.as_ref(),
     )?;
     if !planned.plan.fits && !force {
         for line in &planned.lines {
@@ -613,9 +596,11 @@ fn check_room(
         bytes: trained,
     }];
     if checked.not_merged.is_none() {
-        // The merged model of an earlier run is deleted before the new one is
-        // written.
-        let replaced = hub_download::bytes_of_weights(&args.out.join(MERGED_DIR))?;
+        // `write_merged` writes the new model whole into `OUT/merged.partial`
+        // before removing an earlier `OUT/merged`, so only a leftover
+        // `OUT/merged.partial` is freed before the write.
+        let replaced =
+            hub_download::bytes_of_weights(&args.out.join(format!("{MERGED_DIR}.partial")))?;
         needs.push(Need {
             what: "the merged model",
             dir: args.out.clone(),
@@ -721,8 +706,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     let hub_model = HubModel::from_args(&train_args.model.model, revision.as_deref())?;
     let mut stages = Stages::new(!no_merge);
     let ready = fetch_model(&mut stages, hub_model.as_ref(), &train_args, |dir| {
-        let checked = check(&train_args, no_merge)?;
+        let mut checked = check(&train_args, no_merge)?;
         let planned = plan_run(&train_args, &budget, &checked, pins, force)?;
+        recheck_for_seq_len(&train_args, &mut checked, planned.plan.config.seq_len)?;
         let shape = ModelShape::from_config(String::new(), &checked.model.config);
         let bytes = hub_download::bytes_to_fetch(dir, shape.parameters())?;
         let cache = hub_model.as_ref().map(HubModel::cache_dir);
@@ -733,7 +719,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         "model, data ({}) and output directory",
         train_args.data.data.display()
     ));
-    let (checked, planned) = match ready {
+    let (mut checked, planned) = match ready {
         Some((checked, planned)) => (checked, Some(planned)),
         None => (check(&train_args, no_merge)?, None),
     };
@@ -752,35 +738,6 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         .as_deref()
         .map(DataFile::read)
         .transpose()?;
-    if train_args.eval_data.is_none() && train_args.hold_out.is_none() {
-        if checked.dropped_long > 0 {
-            let noun = if checked.dropped_long == 1 {
-                "row"
-            } else {
-                "rows"
-            };
-            eprintln!(
-                "  {} {noun} skipped (prompt did not fit --seq-len {}); no held-out loss is \
-                 measured; --hold-out ROWS or --eval-data FILE does that",
-                checked.dropped_long, train_args.data.seq_len
-            );
-        } else {
-            eprintln!(
-                "  every row is trained on and no held-out loss is measured; --hold-out ROWS or \
-                 --eval-data FILE does that"
-            );
-        }
-    } else if checked.dropped_long > 0 {
-        let noun = if checked.dropped_long == 1 {
-            "row"
-        } else {
-            "rows"
-        };
-        eprintln!(
-            "  {} {noun} skipped (prompt did not fit --seq-len {})",
-            checked.dropped_long, train_args.data.seq_len
-        );
-    }
     if let Some(why) = &checked.not_merged {
         eprintln!("  no merged model will be written: {why}");
     }
@@ -806,14 +763,18 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     stages.begin("memory settings for this machine");
     let planned = match planned {
         Some(planned) => planned,
-        None => plan_run(&train_args, &budget, &checked, pins, force)?,
+        None => {
+            let planned = plan_run(&train_args, &budget, &checked, pins, force)?;
+            recheck_for_seq_len(&train_args, &mut checked, planned.plan.config.seq_len)?;
+            planned
+        }
     };
     for line in &planned.lines {
         eprintln!("{line}");
     }
     check_room(&train_args, &checked, &planned, &model_dir, None)?;
     let Checked {
-        lengths,
+        data: data_summary,
         not_merged,
         ..
     } = checked;
@@ -823,6 +784,14 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         precision.as_str()
     ));
     eprintln!("finetune: {}", settings.join(", "));
+    let supervised = train_args.data.task == crate::Task::Sft;
+    report_data_summary(
+        &data_summary,
+        train_args.data.seq_len,
+        supervised,
+        train_args.eval_data.is_some() || train_args.hold_out.is_some(),
+    );
+    let lengths = data_summary.lengths;
 
     let mut chosen_config = planned.plan.config;
     chosen_config.batch_size = train_args.batch_size;
@@ -881,8 +850,11 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
 
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
-    let model_arg = train_args.model.model.clone();
-    let supervised = train_args.data.task == crate::Task::Sft;
+    let hint_model = if revision.is_some() {
+        model_dir.clone()
+    } else {
+        train_args.model.model.clone()
+    };
     stages.begin(&format!("into {}", train_args.out.display()));
     let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
@@ -909,16 +881,8 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
                 };
                 write_merged(stages, &model_dir, adapter, &train.out_dir, &card)
             };
-            let merged = write(&mut stages).map_err(|e| {
-                format!(
-                    "the adapter {} is saved, but the merged model was not written: {e}; \
-                     `ferrotensor merge --model {} --lora {} --out DIR` merges it without \
-                     training again",
-                    adapter.display(),
-                    model_arg.display(),
-                    adapter.display()
-                )
-            })?;
+            let merged =
+                write(&mut stages).map_err(|e| merge_failure_message(adapter, &hint_model, &e))?;
             if !json {
                 eprintln!("next:");
                 let merged = merged.display();
@@ -969,6 +933,65 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Prints skipped-row counts and any held-out evaluation note using the final
+/// planned `seq_len`.
+fn report_data_summary(summary: &DataSummary, seq_len: usize, supervised: bool, has_eval: bool) {
+    let mut skips = Vec::new();
+    if summary.dropped_long > 0 {
+        let noun = if summary.dropped_long == 1 {
+            "row"
+        } else {
+            "rows"
+        };
+        skips.push(format!(
+            "{} {noun} skipped (prompt did not fit --seq-len {seq_len})",
+            summary.dropped_long
+        ));
+    }
+    if summary.dropped_empty > 0 {
+        let noun = if summary.dropped_empty == 1 {
+            "row"
+        } else {
+            "rows"
+        };
+        skips.push(format!(
+            "{} {noun} skipped (empty prompt or response)",
+            summary.dropped_empty
+        ));
+    }
+    if !has_eval {
+        let eval_hint = if supervised {
+            "--hold-out ROWS or --eval-data FILE does that"
+        } else {
+            "--eval-data FILE does that"
+        };
+        if supervised && skips.is_empty() && !summary.truncated {
+            eprintln!("  every row is trained on and no held-out loss is measured; {eval_hint}");
+        } else if !skips.is_empty() {
+            eprintln!(
+                "  {}; no held-out loss is measured; {eval_hint}",
+                skips.join("; ")
+            );
+        } else {
+            eprintln!("  no held-out loss is measured; {eval_hint}");
+        }
+    } else if !skips.is_empty() {
+        eprintln!("  {}", skips.join("; "));
+    }
+}
+
+/// Error message when `write_merged` fails after the adapter is already saved.
+fn merge_failure_message(adapter: &Path, hint_model: &Path, err: &dyn std::fmt::Display) -> String {
+    format!(
+        "the adapter {} is saved, but the merged model was not written: {err}; \
+         `ferrotensor merge --model {} --lora {} --out DIR` merges it without \
+         training again",
+        adapter.display(),
+        hint_model.display(),
+        adapter.display()
+    )
 }
 
 #[cfg(test)]
@@ -1275,5 +1298,99 @@ mod tests {
         assert!(foreign.is_file(), "foreign file was deleted");
         assert!(merged.join("README.md").is_file(), "old merged was deleted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_merged_preserves_old_merged_when_merge_adapter_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-write-merged-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let merged = dir.join(MERGED_DIR);
+        std::fs::create_dir_all(&merged).expect("create merged");
+        std::fs::write(
+            merged.join("README.md"),
+            "---\ntags:\n- ferrotensor\n---\n# Old\n",
+        )
+        .expect("write card");
+        std::fs::write(merged.join("model.safetensors"), b"old-weights")
+            .expect("write old weights");
+
+        // A valid adapter file paired with a pre-quantized base dir so
+        // `read_adapter` succeeds and `merge_adapter` fails.
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&base_dir).expect("create base");
+        std::fs::write(
+            base_dir.join("config.json"),
+            r#"{"model_type":"llama","quantization_config":{"quant_method":"gptq"}}"#,
+        )
+        .expect("write quantized config");
+
+        let adapter = dir.join("lora_adapters.safetensors");
+        let vals = [1.0f32, 2.0];
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 1], &bytes)
+                .expect("view");
+        let meta = std::collections::HashMap::from([
+            ("format".to_string(), "ferrotensor-lora".to_string()),
+            ("rank".to_string(), "1".to_string()),
+            ("alpha".to_string(), "1".to_string()),
+            ("target_modules".to_string(), "q_proj".to_string()),
+        ]);
+        let st = safetensors::tensor::serialize(
+            std::collections::HashMap::from([(
+                "model.layers.0.self_attn.q_proj.lora_A.weight",
+                view,
+            )]),
+            &Some(meta),
+        )
+        .expect("serialize adapter");
+        std::fs::write(&adapter, st).expect("write adapter");
+
+        let data_path = dir.join("d.jsonl");
+        std::fs::write(&data_path, "{}\n").expect("write data");
+        let base = BaseModel::of_pack(&dir.join("m.pack"));
+        let data = DataFile::read(&data_path).expect("read data");
+        let used = model_card::RunUsed::default();
+        let card = Card {
+            base: &base,
+            data: &data,
+            held_out_data: None,
+            used: &used,
+            losses: LoggedLosses::default(),
+            held_out_after: None,
+            kept_step: None,
+        };
+        let mut stages = Stages::new(true);
+        let err = write_merged(&mut stages, &base_dir, &adapter, &dir, &card)
+            .expect_err("quantized base must fail merge_adapter")
+            .to_string();
+        assert!(err.contains("quantization_config"), "{err}");
+        assert_eq!(
+            std::fs::read(merged.join("model.safetensors")).expect("old merged survived"),
+            b"old-weights"
+        );
+        assert!(
+            !dir.join(format!("{MERGED_DIR}.partial")).exists(),
+            "partial folder must be cleaned up on failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_failure_message_points_to_snapshot_when_revision_was_used() {
+        let msg = merge_failure_message(
+            Path::new("run/lora_adapters.safetensors"),
+            Path::new("/cache/models--org--tiny/snapshots/v1commit"),
+            &"disk full",
+        );
+        assert!(
+            msg.contains(
+                "ferrotensor merge --model /cache/models--org--tiny/snapshots/v1commit --lora run/lora_adapters.safetensors --out DIR"
+            ),
+            "{msg}"
+        );
     }
 }

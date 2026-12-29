@@ -26,6 +26,39 @@ pub(crate) fn validate(rows: Option<NonZeroUsize>, task: Task) -> Result<()> {
     Ok(())
 }
 
+/// Checks that the held-out rows on `--resume` match what the checkpoint was
+/// trained with, so rows that were trained on are never reported as held out.
+///
+/// # Errors
+///
+/// One sentence when `--hold-out` or the held-out rows differ from the saved
+/// training state.
+pub(crate) fn check_resume(
+    saved_rows: Option<usize>,
+    saved_digest: Option<u64>,
+    current_rows: Option<usize>,
+    current_digest: Option<u64>,
+) -> std::result::Result<(), String> {
+    match (saved_rows, current_rows) {
+        (None, None) => Ok(()),
+        (None, Some(rows)) => Err(format!(
+            "checkpoint was trained without --hold-out, so resuming with --hold-out {rows} would evaluate rows it already trained on"
+        )),
+        (Some(saved), None) => Err(format!(
+            "checkpoint was trained with --hold-out {saved}; pass --hold-out {saved} with the same --data to resume"
+        )),
+        (Some(saved), Some(rows)) if saved != rows => Err(format!(
+            "checkpoint was trained with --hold-out {saved}, not --hold-out {rows}; pass --hold-out {saved} with the same --data to resume"
+        )),
+        (Some(saved), Some(_)) if saved_digest.is_some() && saved_digest != current_digest => {
+            Err(format!(
+                "checkpoint held out different rows for --hold-out {saved}; pass the same --data and settings to resume"
+            ))
+        }
+        (Some(_), Some(_)) => Ok(()),
+    }
+}
+
 /// Checks that `rows` can be held out of `examples` and some are left to train.
 ///
 /// # Errors
@@ -106,5 +139,19 @@ mod tests {
         );
         assert!(validate(Some(two), Task::Pretrain).is_err());
         assert!(validate(None, Task::Pretrain).is_ok());
+    }
+
+    #[test]
+    fn resume_refuses_different_hold_out_rows() {
+        assert!(check_resume(None, None, None, None).is_ok());
+        assert!(check_resume(Some(4), Some(99), Some(4), Some(99)).is_ok());
+        assert!(check_resume(None, None, Some(200), Some(1))
+            .is_err_and(|e| e.contains("trained without --hold-out")));
+        assert!(check_resume(Some(200), Some(1), None, None)
+            .is_err_and(|e| e.contains("trained with --hold-out 200")));
+        assert!(check_resume(Some(200), Some(1), Some(100), Some(2))
+            .is_err_and(|e| e.contains("not --hold-out 100")));
+        assert!(check_resume(Some(200), Some(1), Some(200), Some(2))
+            .is_err_and(|e| e.contains("held out different rows")));
     }
 }

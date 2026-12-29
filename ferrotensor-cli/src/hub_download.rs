@@ -18,28 +18,13 @@ use std::time::{Duration, Instant};
 
 /// The files of a repository besides its weights that Ferrotensor reads,
 /// copies into a merged model, or takes the licence from.
-const SMALL_FILES: [&str; 20] = [
-    "config.json",
-    "generation_config.json",
-    INDEX_FILE,
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "tokenizer.model",
-    "special_tokens_map.json",
-    "added_tokens.json",
-    "vocab.json",
-    "merges.txt",
-    "chat_template.jinja",
-    "chat_template.json",
-    "README.md",
-    LICENCE_FILES[0],
-    LICENCE_FILES[1],
-    LICENCE_FILES[2],
-    LICENCE_FILES[3],
-    LICENCE_FILES[4],
-    LICENCE_FILES[5],
-    LICENCE_FILES[6],
-];
+fn small_files() -> Vec<&'static str> {
+    ferrotensor_trainer::merge::COPIED_FILES
+        .into_iter()
+        .chain([INDEX_FILE, "README.md"])
+        .chain(LICENCE_FILES)
+        .collect()
+}
 
 /// Names under which a repository keeps its licence; they go with a merged
 /// model.
@@ -116,6 +101,11 @@ impl HubModel {
         &self.id
     }
 
+    /// Whether `--revision` was explicitly requested.
+    pub(crate) fn has_revision(&self) -> bool {
+        self.revision.is_some()
+    }
+
     /// The Hugging Face cache the files go to.
     pub(crate) fn cache_dir(&self) -> &Path {
         self.hub.cache_dir()
@@ -147,7 +137,8 @@ impl HubModel {
     /// repository has no `config.json` or `tokenizer.json`; a runtime error
     /// when the download fails for another reason.
     pub(crate) fn fetch_small_files(&self) -> Result<PathBuf> {
-        self.run_hf(self.revision.as_deref(), &SMALL_FILES, None)?;
+        let files = small_files();
+        self.run_hf(self.revision.as_deref(), &files, None)?;
         let dir = self.snapshot()?.ok_or_else(|| {
             format!(
                 "`hf download` ended without an error, but the cache {} has no snapshot of {}",
@@ -177,6 +168,7 @@ impl HubModel {
     pub(crate) fn fetch_weights(&self, snapshot: &Path, expected: Option<u64>) -> Result<()> {
         let commit = commit_of(snapshot);
         let missing = missing_weights(snapshot)?;
+        check_download_shards(snapshot, &missing)?;
         // `hf` takes one name for a file that must exist, and several for a
         // choice from the repository's list. The second is wanted here, to say
         // in our own words that a repository has no safetensors file.
@@ -425,6 +417,40 @@ struct Index {
     total_size: Option<u64>,
 }
 
+/// Whether `name` is safe to pass to `hf download` (which reads `*` and `?` as
+/// patterns and a leading `-` as an option) and names a safetensors file.
+fn is_hf_download_shard(name: &str) -> bool {
+    name.ends_with(".safetensors")
+        && !name.starts_with('-')
+        && name
+            .split('/')
+            .all(|part| !part.starts_with('.') && crate::model_id::is_id_segment(part))
+}
+
+/// Refuses shard names that cannot be passed safely to `hf download`.
+fn check_download_shards(dir: &Path, names: &[String]) -> Result<()> {
+    let index_path = dir.join(INDEX_FILE);
+    for name in names {
+        if !is_hf_download_shard(name) {
+            return Err(unmet(format!(
+                "{}: {name:?} is not the name of a safetensors file",
+                index_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is a relative path staying strictly inside its model
+/// directory, matching `ferrotensor-loader`'s shard check.
+fn is_relative_shard_path(name: &str) -> bool {
+    let relative = Path::new(name);
+    relative.components().next().is_some()
+        && relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn read_index(dir: &Path) -> Result<Option<Index>> {
     let path = dir.join(INDEX_FILE);
     if !path.is_file() {
@@ -441,19 +467,14 @@ fn read_index(dir: &Path) -> Result<Option<Index>> {
         .ok_or_else(|| refuse("no weight_map".to_string()))?;
     let mut files = Vec::new();
     for value in map.values() {
-        // The names go to `hf`, which reads `*` and `?` as patterns and a
-        // leading `-` as an option.
-        let plain = |name: &&str| {
-            name.ends_with(".safetensors")
-                && !name.starts_with('-')
-                && name
-                    .split('/')
-                    .all(|part| !part.starts_with('.') && crate::model_id::is_id_segment(part))
-        };
         let name = value
             .as_str()
-            .filter(plain)
-            .ok_or_else(|| refuse(format!("{value} is not the name of a safetensors file")))?;
+            .filter(|name| is_relative_shard_path(name))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{value} is not a relative path inside the model directory"
+                ))
+            })?;
         files.push(name.to_string());
     }
     files.sort_unstable();
@@ -498,7 +519,11 @@ pub(crate) fn bytes_of_weights(dir: &Path) -> Result<u64> {
 ///
 /// As [`missing_weights`], and when `config.json` does not parse.
 pub(crate) fn bytes_to_fetch(dir: &Path, parameters: u64) -> Result<Option<u64>> {
-    let stated = read_index(dir)?.and_then(|index| index.total_size);
+    let index = read_index(dir)?;
+    if let Some(index) = &index {
+        check_download_shards(dir, &index.files)?;
+    }
+    let stated = index.and_then(|index| index.total_size);
     let all = match stated {
         Some(bytes) => Some(bytes),
         None => {
@@ -674,6 +699,7 @@ fn progress_line(done: u64, expected: Option<u64>) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -825,5 +851,83 @@ mod tests {
         // Fallback for unrecognized errors.
         assert_eq!(classify("unexpected internal failure"), Failure::Other);
         assert_eq!(classify(""), Failure::Other);
+    }
+
+    #[test]
+    fn from_args_refuses_revision_on_non_hub_model_and_bad_revision_names() {
+        let local_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let err = HubModel::from_args(local_dir, Some("v1"))
+            .err()
+            .map(|e| e.to_string())
+            .expect("revision on local dir must fail");
+        assert!(err.contains("is not a hub id (org/name)"), "{err}");
+
+        for not_hub in [Path::new("./local/dir"), Path::new("model.ft.gguf")] {
+            let err = HubModel::from_args(not_hub, Some("v1"))
+                .err()
+                .map(|e| e.to_string())
+                .expect("revision on non-hub path must fail");
+            assert!(err.contains("is not a hub id (org/name)"), "{err}");
+        }
+
+        for bad in ["", "../main", "v1..v2", "bad rev", "v1:2", "a\\b"] {
+            let err = HubModel::from_args(Path::new("org/tiny"), Some(bad))
+                .err()
+                .map(|e| e.to_string())
+                .expect("bad revision must fail");
+            assert!(
+                err.contains("is not the name of a branch, a tag or a commit"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        let ok = HubModel::from_args(Path::new("org/tiny"), Some("refs/pr/1"))
+            .expect("valid revision")
+            .expect("hub model");
+        assert!(ok.has_revision());
+        assert_eq!(ok.id(), "org/tiny");
+    }
+
+    #[test]
+    fn local_index_allows_spaces_and_plus_while_download_check_refuses_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-hub-local-shards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join(INDEX_FILE),
+            r#"{"weight_map":{"a":"shard 1.safetensors","b":"shard+2.safetensors"}}"#,
+        )
+        .expect("write index");
+
+        let index = read_index(&dir)
+            .expect("local index with space and plus must load")
+            .expect("index present");
+        assert_eq!(index.files, ["shard 1.safetensors", "shard+2.safetensors"]);
+        assert!(check_download_shards(&dir, &index.files).is_err());
+
+        for unsafe_name in [
+            "-flag.safetensors",
+            "*.safetensors",
+            "pytorch_model.bin",
+            ".hidden.safetensors",
+            "shard 1.safetensors",
+            "shard+2.safetensors",
+        ] {
+            assert!(!is_hf_download_shard(unsafe_name), "{unsafe_name}");
+        }
+        assert!(is_hf_download_shard("model-00001-of-00002.safetensors"));
+
+        // Path traversal is still refused locally.
+        std::fs::write(
+            dir.join(INDEX_FILE),
+            r#"{"weight_map":{"a":"../escape.safetensors"}}"#,
+        )
+        .expect("write traversal index");
+        assert!(read_index(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

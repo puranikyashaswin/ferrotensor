@@ -61,6 +61,8 @@ pub(crate) struct RunUsed {
     pub(crate) held_out_examples: Option<usize>,
     /// Supervised rows skipped because their prompt did not fit `--seq-len`.
     pub(crate) dropped_long: usize,
+    /// Supervised rows skipped because their prompt or response was empty.
+    pub(crate) dropped_empty: usize,
     /// The settings, by the name the card gives them.
     pub(crate) settings: Vec<(&'static str, String)>,
     /// Whether the tokenizer has a chat template, so that `chat` takes the
@@ -536,19 +538,31 @@ impl Card<'_> {
                 format!("{rows} of the training file, spread evenly over it and not trained on"),
             ));
         }
+        let mut skipped = Vec::new();
         if self.used.dropped_long > 0 {
             let noun = if self.used.dropped_long == 1 {
                 "row"
             } else {
                 "rows"
             };
-            data.push((
-                "Skipped rows",
-                format!(
-                    "{} {noun} whose prompt did not fit --seq-len",
-                    self.used.dropped_long
-                ),
+            skipped.push(format!(
+                "{} {noun} whose prompt did not fit --seq-len",
+                self.used.dropped_long
             ));
+        }
+        if self.used.dropped_empty > 0 {
+            let noun = if self.used.dropped_empty == 1 {
+                "row"
+            } else {
+                "rows"
+            };
+            skipped.push(format!(
+                "{} {noun} with an empty prompt or response",
+                self.used.dropped_empty
+            ));
+        }
+        if !skipped.is_empty() {
+            data.push(("Skipped rows", skipped.join("; ")));
         }
         table(&mut lines, "Data", &data);
         let settings: Vec<_> = self
@@ -621,24 +635,11 @@ pub(crate) fn check_replaceable(merged: &Path) -> Result<()> {
 /// Whether `name` is one that `merge_adapter` or `write_merged` writes into
 /// the merged model folder, or the one that Finder leaves in it.
 fn written_by_finetune(name: &str) -> bool {
-    const COPIED: [&str; 11] = [
-        "config.json",
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "tokenizer.model",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "vocab.json",
-        "merges.txt",
-        "chat_template.jinja",
-        "chat_template.json",
-    ];
     if matches!(
         name,
         "README.md" | ".DS_Store" | "model.safetensors" | "model.safetensors.index.json"
     ) || crate::hub_download::LICENCE_FILES.contains(&name)
-        || COPIED.contains(&name)
+        || ferrotensor_trainer::merge::COPIED_FILES.contains(&name)
     {
         return true;
     }
@@ -874,6 +875,51 @@ mod tests {
         assert!(
             skipped_card.contains("| Skipped rows | 2 rows whose prompt did not fit --seq-len |"),
             "{skipped_card}"
+        );
+
+        let with_empty = RunUsed {
+            dropped_empty: 1,
+            ..RunUsed::default()
+        };
+        let empty_card = Card {
+            base: &base,
+            data: &data,
+            held_out_data: None,
+            used: &with_empty,
+            losses: LoggedLosses::default(),
+            held_out_after: None,
+            kept_step: None,
+        }
+        .render();
+        assert!(
+            empty_card.contains("| Skipped rows | 1 row with an empty prompt or response |"),
+            "{empty_card}"
+        );
+        assert!(
+            !empty_card.contains("did not fit --seq-len"),
+            "{empty_card}"
+        );
+
+        let with_both = RunUsed {
+            dropped_long: 2,
+            dropped_empty: 3,
+            ..RunUsed::default()
+        };
+        let both_card = Card {
+            base: &base,
+            data: &data,
+            held_out_data: None,
+            used: &with_both,
+            losses: LoggedLosses::default(),
+            held_out_after: None,
+            kept_step: None,
+        }
+        .render();
+        assert!(
+            both_card.contains(
+                "| Skipped rows | 2 rows whose prompt did not fit --seq-len; 3 rows with an empty prompt or response |"
+            ),
+            "{both_card}"
         );
     }
 }

@@ -753,19 +753,36 @@ fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
         !hub.path("outputs").exists(),
         "a refused run made its folder"
     );
-    // The merged model of an earlier run is deleted first, so its room counts:
-    // what is left to find is the 1 MiB of the adapter.
+    // `write_merged` writes the new model whole into `OUT/merged.partial`
+    // before removing an earlier `OUT/merged`, so an earlier `OUT/merged`
+    // stays on disk during the write and still needs adapter + weights free; a
+    // leftover `OUT/merged.partial` IS removed first, freeing its weights so
+    // only the 1 MiB of the adapter (1,024 KiB) is needed.
     let old = hub.path("outputs/run/merged");
     std::fs::create_dir_all(&old).expect("create folder");
     std::fs::write(old.join("README.md"), "---\ntags:\n- ferrotensor\n---\n").expect("write card");
     let weights = hub.path("repo/model.safetensors");
-    std::fs::copy(weights, old.join("model.safetensors")).expect("copy weights");
+    std::fs::copy(&weights, old.join("model.safetensors")).expect("copy weights");
+    let weights_len = std::fs::metadata(&weights).expect("weights metadata").len();
+    let need_kib = (1_048_576 + weights_len).div_ceil(1024);
+    for (kib, enough) in [
+        ((need_kib - 1).to_string(), false),
+        (need_kib.to_string(), true),
+    ] {
+        let out = run(&mut with_free(&kib, &[]));
+        let stderr = text(&out.stderr);
+        assert_eq!(stderr.contains("train: into"), enough, "{kib}: {stderr}");
+    }
+    assert!(old.join("model.safetensors").is_file(), "deleted too early");
+    let partial = hub.path("outputs/run/merged.partial");
+    std::fs::create_dir_all(&partial).expect("create partial folder");
+    std::fs::copy(&weights, partial.join("model.safetensors")).expect("copy partial weights");
     for (kib, enough) in [("1023", false), ("1024", true)] {
         let out = run(&mut with_free(kib, &[]));
         let stderr = text(&out.stderr);
         assert_eq!(stderr.contains("train: into"), enough, "{kib}: {stderr}");
     }
-    assert!(old.join("model.safetensors").is_file(), "deleted too early");
+    std::fs::remove_dir_all(&partial).expect("remove partial");
     // A folder that somebody else filled is not touched.
     std::fs::write(old.join("README.md"), "# mine\n").expect("write card");
     let out = run(&mut with_free("9999", &[]));
@@ -1942,4 +1959,688 @@ fn every_supported_family_trains_merges_and_reloads() {
             assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
         }
     }
+}
+
+/// Scales every f32 tensor in `path` by `factor`, used to make two cached
+/// revisions of the same hub model produce unmistakably different losses.
+fn scale_f32_safetensors(path: &Path, factor: f32) {
+    let bytes = std::fs::read(path).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let scaled: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            assert_eq!(view.dtype(), safetensors::Dtype::F32);
+            let out: Vec<u8> = view
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|c| (f32::from_le_bytes(*c) * factor).to_le_bytes())
+                .collect();
+            (name, view.shape().to_vec(), out)
+        })
+        .collect();
+    let views: HashMap<String, safetensors::tensor::TensorView<'_>> = scaled
+        .iter()
+        .map(|(n, s, b)| {
+            (
+                n.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, s.clone(), b)
+                    .expect("tensor view"),
+            )
+        })
+        .collect();
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(path, data).expect("write scaled weights");
+}
+
+/// `--revision` refuses non-hub paths and invalid revision names, selects the
+/// requested cached revision when `main` is also cached, and prints follow-up
+/// commands targeting that snapshot instead of bare `org/name`.
+#[test]
+#[ignore = "needs a GPU"]
+fn revision_pins_snapshot_and_next_commands_and_refuses_bad_revisions() {
+    let hub = Hub::new("wp-e-revision");
+
+    // Both refusals in hub_download::HubModel::from_args exit with code 2.
+    let err_local = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("repo"),
+            "--revision",
+            "v1",
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--json",
+        ]),
+    );
+    assert!(err_local.contains("is not a hub id"), "{err_local}");
+
+    let err_bad_rev = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            "org/tiny",
+            "--revision",
+            "../escape",
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--json",
+        ]),
+    );
+    assert!(
+        err_bad_rev.contains("is not the name of a branch, a tag or a commit"),
+        "{err_bad_rev}"
+    );
+
+    // Populate two distinct cached revisions: `main` and `v1`.
+    let main_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let v1_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let model_cache = hub.path("cache/models--org--tiny");
+    let refs = model_cache.join("refs");
+    let main_snap = model_cache.join("snapshots").join(main_commit);
+    let v1_snap = model_cache.join("snapshots").join(v1_commit);
+    std::fs::create_dir_all(&refs).expect("create refs");
+    std::fs::create_dir_all(&main_snap).expect("create main snap");
+    std::fs::create_dir_all(&v1_snap).expect("create v1 snap");
+    for snap in [&main_snap, &v1_snap] {
+        for name in [
+            "config.json",
+            "tokenizer.json",
+            "model.safetensors",
+            "README.md",
+            "LICENSE",
+        ] {
+            std::fs::copy(hub.path("repo").join(name), snap.join(name)).expect("copy model file");
+        }
+    }
+    scale_f32_safetensors(&v1_snap.join("model.safetensors"), 2.0);
+    std::fs::write(refs.join("main"), main_commit).expect("write refs/main");
+    std::fs::write(refs.join("v1"), v1_commit).expect("write refs/v1");
+
+    // 1. --no-merge without --json must print next commands targeting v1's snapshot.
+    let out = run(&mut hub.finetune(&[
+        "--revision",
+        "v1",
+        "--no-merge",
+        "--out",
+        "run-v1-nomerge",
+        "--max-steps",
+        "3",
+        "--lr",
+        "1e-2",
+        "--memory-mib",
+        "100000",
+    ]));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(hub.calls().is_empty(), "cached revision should not call hf");
+    let v1_str = v1_snap.to_str().expect("utf-8 v1 snapshot path");
+    assert!(
+        stderr.contains(&format!(
+            "ferrotensor chat --model {v1_str} --lora run-v1-nomerge/lora_adapters.safetensors"
+        )),
+        "expected chat hint with v1 snapshot:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "ferrotensor merge --model {v1_str} --lora run-v1-nomerge/lora_adapters.safetensors --out run-v1-nomerge-merged"
+        )),
+        "expected merge hint with v1 snapshot:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("ferrotensor chat --model org/tiny "),
+        "must not print bare org/tiny:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("ferrotensor merge --model org/tiny "),
+        "must not print bare org/tiny:\n{stderr}"
+    );
+
+    // Running the printed merge command lands the adapter on v1's weights, not main's.
+    let merge_out = run(&mut hub.command(&[
+        "merge",
+        "--model",
+        v1_str,
+        "--lora",
+        "run-v1-nomerge/lora_adapters.safetensors",
+        "--out",
+        "run-v1-nomerge-merged",
+        "--json",
+    ]));
+    assert_eq!(
+        merge_out.status.code(),
+        Some(0),
+        "{}",
+        text(&merge_out.stderr)
+    );
+    let eval = |extra: &[&str]| -> f64 {
+        let mut args = vec![
+            "eval",
+            "--data",
+            "held_out.jsonl",
+            "--seq-len",
+            "32",
+            "--f32-weights",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        json_of(&mut hub.command(&args)).0["loss"]
+            .as_f64()
+            .expect("eval loss")
+    };
+    let merged_loss = eval(&["--model", "run-v1-nomerge-merged"]);
+    let v1_plus_lora = eval(&[
+        "--model",
+        v1_str,
+        "--lora",
+        "run-v1-nomerge/lora_adapters.safetensors",
+    ]);
+    let main_plus_lora = eval(&[
+        "--model",
+        "org/tiny",
+        "--lora",
+        "run-v1-nomerge/lora_adapters.safetensors",
+    ]);
+    assert!(
+        (merged_loss - v1_plus_lora).abs() < 1e-5,
+        "merged {merged_loss} vs v1+lora {v1_plus_lora}"
+    );
+    assert!(
+        (merged_loss - main_plus_lora).abs() > 1e-2,
+        "v1 and main should have distinct losses: {merged_loss} vs {main_plus_lora}"
+    );
+
+    // 2. Full finetune --revision v1 merges onto v1 and records v1's commit.
+    let (json, _) = json_of(&mut hub.finetune(&[
+        "--revision",
+        "v1",
+        "--out",
+        "run-v1-merged",
+        "--max-steps",
+        "3",
+        "--lr",
+        "1e-2",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(json["revision"], json!(v1_commit), "{json}");
+    assert_eq!(json["merged"], json!("run-v1-merged/merged"), "{json}");
+    let auto_merged = eval(&["--model", "run-v1-merged/merged"]);
+    assert!(
+        (auto_merged - v1_plus_lora).abs() < 1e-5,
+        "auto merged {auto_merged} vs v1+lora {v1_plus_lora}"
+    );
+}
+
+/// Resuming with a different `--hold-out` count or different held-out rows is
+/// refused so rows trained on in an earlier run are never claimed as held out.
+#[test]
+#[ignore = "needs a GPU"]
+fn resume_refuses_mismatched_hold_out_rows() {
+    let hub = Hub::new("wp-e-resume-holdout");
+    let repo = hub.text("repo");
+
+    // Run 1: trained on all rows (no --hold-out).
+    let (json, _) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "rows.jsonl",
+        "--out",
+        "run-all",
+        "--seq-len",
+        "32",
+        "--lora-rank",
+        "4",
+        "--max-steps",
+        "2",
+        "--no-merge",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(json["steps"], json!(2), "{json}");
+
+    // Resuming with --hold-out 4 must be refused with exit code 2.
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &repo,
+            "--data",
+            "rows.jsonl",
+            "--out",
+            "run-all",
+            "--resume",
+            "run-all/lora_adapters.safetensors",
+            "--hold-out",
+            "4",
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "4",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ]),
+    );
+    assert!(err.contains("--hold-out"), "{err}");
+
+    // Run 2: trained with --hold-out 4.
+    let (json, _) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "rows.jsonl",
+        "--out",
+        "run-h4",
+        "--hold-out",
+        "4",
+        "--seq-len",
+        "32",
+        "--lora-rank",
+        "4",
+        "--max-steps",
+        "2",
+        "--no-merge",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(json["steps"], json!(2), "{json}");
+
+    // Changing count, removing --hold-out, or switching data rows must fail with code 2.
+    for (data, extra) in [
+        ("rows.jsonl", &["--hold-out", "2"][..]),
+        ("rows.jsonl", &[][..]),
+        ("held_out.jsonl", &["--hold-out", "4"][..]),
+    ] {
+        let mut cmd = hub.command(&[
+            "finetune",
+            "--model",
+            &repo,
+            "--data",
+            data,
+            "--out",
+            "run-h4",
+            "--resume",
+            "run-h4/lora_adapters.safetensors",
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "4",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ]);
+        cmd.args(extra);
+        let err = refused(&hub, &mut cmd);
+        assert!(err.contains("--hold-out"), "{data} {extra:?}: {err}");
+    }
+
+    // Resuming with the same --hold-out 4 and same rows succeeds.
+    let (resumed, _) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "rows.jsonl",
+        "--out",
+        "run-h4",
+        "--resume",
+        "run-h4/lora_adapters.safetensors",
+        "--hold-out",
+        "4",
+        "--seq-len",
+        "32",
+        "--lora-rank",
+        "4",
+        "--max-steps",
+        "4",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(resumed["steps"], json!(4), "{resumed}");
+    assert_eq!(resumed["merged"], json!("run-h4/merged"), "{resumed}");
+}
+
+/// With `--world-size 2` sharing `--out`, only rank 0 writes `metrics.jsonl`,
+/// so rank 0 reads valid JSONL at the end and writes `OUT/merged`.
+#[test]
+#[ignore = "needs a GPU"]
+fn world_size_two_writes_valid_metrics_and_merges() {
+    let hub = Hub::new("wp-e-world2");
+    let repo = hub.text("repo");
+    let spawn_rank = |rank: &str| {
+        hub.command(&[
+            "finetune",
+            "--model",
+            &repo,
+            "--data",
+            "rows.jsonl",
+            "--out",
+            "run-ddp",
+            "--world-size",
+            "2",
+            "--rank",
+            rank,
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "3",
+            "--log-every",
+            "1",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rank")
+    };
+    let r0 = spawn_rank("0");
+    let r1 = spawn_rank("1");
+    let out0 = r0.wait_with_output().expect("wait rank 0");
+    let out1 = r1.wait_with_output().expect("wait rank 1");
+    assert_eq!(
+        out0.status.code(),
+        Some(0),
+        "rank 0:\n{}\n{}",
+        text(&out0.stdout),
+        text(&out0.stderr)
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "rank 1:\n{}\n{}",
+        text(&out1.stdout),
+        text(&out1.stderr)
+    );
+    let json0: Value = serde_json::from_slice(&out0.stdout).expect("rank 0 json");
+    let json1: Value = serde_json::from_slice(&out1.stdout).expect("rank 1 json");
+    assert_eq!(json0["merged"], json!("run-ddp/merged"), "{json0}");
+    assert_eq!(
+        json0["model_card"],
+        json!("run-ddp/merged/README.md"),
+        "{json0}"
+    );
+    assert!(hub.path("run-ddp/merged/README.md").is_file());
+    assert_eq!(json1["merged"], Value::Null, "{json1}");
+    assert!(
+        json1["not_merged"]
+            .as_str()
+            .is_some_and(|s| s.contains("rank 0 merges")),
+        "{json1}"
+    );
+    let metrics = std::fs::read_to_string(hub.path("run-ddp/metrics.jsonl")).expect("metrics");
+    let lines: Vec<Value> = metrics
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("corrupt metrics line {l:?}: {e}"))
+        })
+        .collect();
+    assert_eq!(lines.len(), 3, "expected 3 rank-0 step lines: {lines:?}");
+}
+
+/// Covers plan-chosen `seq_len = 128` without `--seq-len`, `--max-samples`
+/// omitting "every row is trained on", empty responses under
+/// `--no-chat-template`, and `--task pretrain` not recommending `--hold-out`.
+#[test]
+#[ignore = "needs a GPU"]
+fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
+    let hub = Hub::new("wp-e-b5-b7");
+    let repo = hub.text("repo");
+
+    // 1. Without --seq-len, prompts of ~150 tokens fit 256 but NOT plan-chosen 128.
+    let mid_prompt = vec!["w5"; 150].join(" ");
+    let mut mid = rows(0..6);
+    mid.push_str(&format!(
+        "{}\n{}\n",
+        json!({"prompt": mid_prompt, "response": "w6 w7"}),
+        json!({"prompt": mid_prompt, "response": "w8 w9"})
+    ));
+    std::fs::write(hub.path("mid.jsonl"), &mid).expect("write mid.jsonl");
+
+    // --hold-out 6 would pass at 256 (8 rows) but leaves 0 training rows at 128 (6 rows):
+    // must be refused before weights are fetched.
+    let err_holdout = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            "org/tiny",
+            "--data",
+            "mid.jsonl",
+            "--hold-out",
+            "6",
+            "--memory-mib",
+            "1",
+            "--force",
+            "--json",
+        ]),
+    );
+    assert!(
+        err_holdout.contains("--hold-out 6 leaves nothing to train on: --data has 6 usable rows"),
+        "{err_holdout}"
+    );
+
+    // Without --seq-len, plan chooses 128 and reports the 2 rows skipped at 128.
+    let (json, stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "mid.jsonl",
+        "--out",
+        "run-plan128",
+        "--max-steps",
+        "2",
+        "--memory-mib",
+        "1",
+        "--force",
+        "--json",
+    ]));
+    assert_eq!(json["chosen"]["seq_len"], json!(128), "{json}");
+    assert!(
+        stderr.contains("2 rows skipped (prompt did not fit --seq-len 128)"),
+        "expected plan-chosen seq-len 128 skip count:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("every row is trained on"),
+        "must not claim every row is trained on:\n{stderr}"
+    );
+    let card = std::fs::read_to_string(hub.path("run-plan128/merged/README.md")).expect("card");
+    assert_eq!(
+        card_row(&card, "Skipped rows"),
+        "2 rows whose prompt did not fit --seq-len"
+    );
+    assert_eq!(card_row(&card, "Training examples"), "6");
+
+    // 2. --max-samples omits "every row is trained on".
+    let (_, max_stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "rows.jsonl",
+        "--max-samples",
+        "4",
+        "--out",
+        "run-maxsamples",
+        "--seq-len",
+        "32",
+        "--max-steps",
+        "2",
+        "--no-merge",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert!(
+        !max_stderr.contains("every row is trained on"),
+        "--max-samples must not claim every row is trained on:\n{max_stderr}"
+    );
+
+    // 3. With --no-chat-template, an empty response is counted under its own name.
+    let mut with_empty = rows(0..4);
+    with_empty.push_str(&format!("{}\n", json!({"prompt": "w5 w6", "response": ""})));
+    std::fs::write(hub.path("empty_resp.jsonl"), with_empty).expect("write empty_resp.jsonl");
+    let (_, empty_stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--data",
+        "empty_resp.jsonl",
+        "--no-chat-template",
+        "--out",
+        "run-empty",
+        "--seq-len",
+        "32",
+        "--max-steps",
+        "2",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert!(
+        empty_stderr.contains("1 row skipped (empty prompt or response)"),
+        "expected empty prompt/response skip note:\n{empty_stderr}"
+    );
+    assert!(
+        !empty_stderr.contains("prompt did not fit --seq-len"),
+        "empty response must not be reported as overlong prompt:\n{empty_stderr}"
+    );
+    assert!(
+        !empty_stderr.contains("every row is trained on"),
+        "{empty_stderr}"
+    );
+    let empty_card =
+        std::fs::read_to_string(hub.path("run-empty/merged/README.md")).expect("empty card");
+    assert_eq!(
+        card_row(&empty_card, "Skipped rows"),
+        "1 row with an empty prompt or response"
+    );
+    assert_eq!(card_row(&empty_card, "Training examples"), "4");
+
+    // 4. (B7) finetune --task pretrain must not suggest --hold-out.
+    let corpus = (0..12)
+        .map(|_| "w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20\n")
+        .collect::<String>();
+    std::fs::write(hub.path("corpus.txt"), corpus).expect("write corpus.txt");
+    let (_, pre_stderr) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        &repo,
+        "--task",
+        "pretrain",
+        "--data",
+        "corpus.txt",
+        "--out",
+        "run-pretrain",
+        "--seq-len",
+        "16",
+        "--max-steps",
+        "1",
+        "--no-merge",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert!(pre_stderr.contains("--eval-data FILE"), "{pre_stderr}");
+    assert!(
+        !pre_stderr.contains("--hold-out"),
+        "--task pretrain must not recommend --hold-out:\n{pre_stderr}"
+    );
+}
+
+/// A local sharded model whose shard filenames contain spaces and `+` (and
+/// whose config carries `"quantization_config": null`) loads, trains, and
+/// merges in `finetune`, matching `train`.
+#[test]
+#[ignore = "needs a GPU"]
+fn local_sharded_model_with_spaces_plus_and_null_quant_config_trains_and_merges() {
+    let hub = Hub::new("wp-e-local-shards");
+    let local = hub.path("local-model");
+    std::fs::create_dir_all(&local).expect("create local model");
+    for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+        std::fs::copy(hub.path("repo").join(name), local.join(name)).expect("copy model file");
+    }
+    // Add `"quantization_config": null` to exercise B4 end-to-end.
+    let cfg_path = local.join("config.json");
+    let mut cfg: Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).expect("read config")).expect("parse");
+    cfg["quantization_config"] = Value::Null;
+    std::fs::write(&cfg_path, cfg.to_string()).expect("write config");
+
+    // Split into two shards whose filenames contain a space and a `+`.
+    let whole = local.join("model.safetensors");
+    let bytes = std::fs::read(&whole).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut tensor_names: Vec<String> = tensors.names().into_iter().cloned().collect();
+    tensor_names.sort();
+    let shard_names = ["model shard 1.safetensors", "model+shard2.safetensors"];
+    let mut map = serde_json::Map::new();
+    let mut total = 0;
+    for (file, part) in shard_names
+        .iter()
+        .zip(tensor_names.chunks(tensor_names.len().div_ceil(2)))
+    {
+        let views: HashMap<String, _> = part
+            .iter()
+            .map(|name| (name.clone(), tensors.tensor(name).expect("tensor")))
+            .collect();
+        total += views.values().map(|v| v.data().len()).sum::<usize>();
+        for name in part {
+            map.insert(name.clone(), json!(file));
+        }
+        let data = safetensors::tensor::serialize(views, &None).expect("serialize shard");
+        std::fs::write(local.join(file), data).expect("write shard");
+    }
+    let index = json!({"metadata": {"total_size": total}, "weight_map": map});
+    std::fs::write(
+        local.join("model.safetensors.index.json"),
+        index.to_string(),
+    )
+    .expect("write index");
+    std::fs::remove_file(whole).expect("remove single weights file");
+
+    let (json, _) = json_of(&mut hub.command(&[
+        "finetune",
+        "--model",
+        local.to_str().expect("utf-8 local path"),
+        "--data",
+        "rows.jsonl",
+        "--out",
+        "run-shards",
+        "--seq-len",
+        "32",
+        "--lora-rank",
+        "4",
+        "--max-steps",
+        "2",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(json["merged"], json!("run-shards/merged"), "{json}");
+    assert!(hub.path("run-shards/merged/model.safetensors").is_file());
+    assert!(hub.path("run-shards/merged/README.md").is_file());
 }
