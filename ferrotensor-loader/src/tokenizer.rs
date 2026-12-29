@@ -244,7 +244,16 @@ impl Tokenizer {
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
         let config_text = read_sibling_text(path, "tokenizer_config.json")?;
         let model_config_text = read_sibling_text(path, "config.json").ok().flatten();
-        let jinja_text = read_sibling_text(path, "chat_template.jinja")?;
+        let jinja_text = match read_sibling_text(path, "chat_template.jinja") {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot read chat_template.jinja of {}: {e}",
+                    path.display()
+                );
+                None
+            }
+        };
         let mut content = String::new();
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
@@ -3699,6 +3708,31 @@ mod tests {
         let tok_jinja = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         assert!(!tok_jinja.has_released_chat_template());
         assert_eq!(tok_jinja.decode(&tok_jinja.encode("hello")?)?, "hello");
+
+        // 3. Invalid UTF-8 chat_template.jinja also warns and falls back cleanly.
+        let jinja_path = dir.join("chat_template.jinja");
+        std::fs::write(&jinja_path, [0xff_u8, 0xfe_u8])?;
+        let tok_utf8 = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_utf8.has_released_chat_template());
+        assert_eq!(tok_utf8.chat_template(), Some(ChatTemplate::ChatMl));
+        assert_eq!(tok_utf8.decode(&tok_utf8.encode("hello")?)?, "hello");
+
+        // 4. Unreadable chat_template.jinja (mode 000) warns and falls back cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&jinja_path, "{{ messages[0].content }}")?;
+            std::fs::set_permissions(&jinja_path, std::fs::Permissions::from_mode(0o000))?;
+            let unreadable = std::fs::read_to_string(&jinja_path).is_err();
+            let res = Tokenizer::from_file(dir.join("tokenizer.json"));
+            std::fs::set_permissions(&jinja_path, std::fs::Permissions::from_mode(0o644))?;
+            if unreadable {
+                let tok_perm = res?;
+                assert!(!tok_perm.has_released_chat_template());
+                assert_eq!(tok_perm.chat_template(), Some(ChatTemplate::ChatMl));
+                assert_eq!(tok_perm.decode(&tok_perm.encode("hello")?)?, "hello");
+            }
+        }
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())
