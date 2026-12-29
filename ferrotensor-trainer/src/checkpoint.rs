@@ -97,6 +97,10 @@ pub struct LoraMetadata {
     /// with [`load_lora_checkpoint`] joins it with the directory of the
     /// adapter, so a loaded value is a path that can be opened.
     pub pissa_base: Option<PathBuf>,
+    /// Chat template used during training (`"chatml"`, `"llama3"`, `"zephyr"`,
+    /// `"mistral"`, or `"none"` when trained without a chat template), or
+    /// `None` for adapters saved before this field existed.
+    pub chat_template: Option<String>,
 }
 
 impl LoraMetadata {
@@ -110,6 +114,7 @@ impl LoraMetadata {
             target_modules: Vec::new(),
             trained_modules: Some(trained_modules.to_string()),
             pissa_base: None,
+            chat_template: None,
         }
     }
 
@@ -133,6 +138,9 @@ impl LoraMetadata {
                 name.to_string_lossy().into_owned(),
             );
         }
+        if let Some(template) = self.chat_template.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("chat_template".to_string(), template.to_string());
+        }
         map
     }
 
@@ -154,6 +162,7 @@ impl LoraMetadata {
                 .get("pissa_base")
                 .filter(|m| !m.is_empty())
                 .map(PathBuf::from),
+            chat_template: map.get("chat_template").filter(|m| !m.is_empty()).cloned(),
         })
     }
 }
@@ -231,6 +240,10 @@ pub fn lora_checkpoint_from_pack(
             target_modules,
             trained_modules: None,
             pissa_base: None,
+            chat_template: json["chat_template"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         }),
     }))
 }
@@ -1183,9 +1196,11 @@ mod tests {
             target_modules: vec!["q_proj".into(), "v_proj".into()],
             trained_modules: None,
             pissa_base: None,
+            chat_template: Some("chatml".into()),
         };
         let map = lora.to_map();
         assert_eq!(map["format"], "ferrotensor-lora");
+        assert_eq!(map["chat_template"], "chatml");
         assert!(!map.contains_key("trained_modules"));
         assert_eq!(LoraMetadata::from_map(&map), Some(lora));
 
@@ -1202,7 +1217,9 @@ mod tests {
             ("alpha".to_string(), "8".to_string()),
             ("target_modules".to_string(), "q_proj".to_string()),
         ]);
-        assert_eq!(LoraMetadata::from_map(&old).unwrap().trained_modules, None);
+        let parsed_old = LoraMetadata::from_map(&old).unwrap();
+        assert_eq!(parsed_old.trained_modules, None);
+        assert_eq!(parsed_old.chat_template, None);
     }
 
     /// Writes a one-tensor adapter file whose metadata is `map`.
@@ -1226,6 +1243,7 @@ mod tests {
             target_modules: vec!["q_proj".into()],
             trained_modules: None,
             pissa_base: None,
+            chat_template: None,
         };
         let adapter = dir.join("a.safetensors");
         assert_eq!(read_kept_best(&adapter), Ok(None), "no file, no values");
@@ -1303,6 +1321,7 @@ mod tests {
             target_modules: vec!["q_proj".into()],
             trained_modules: None,
             pissa_base: Some(dir.join("a.safetensors.pissa_base.safetensors")),
+            chat_template: None,
         };
         let map = meta.to_map();
         assert_eq!(map["pissa_base"], "a.safetensors.pissa_base.safetensors");

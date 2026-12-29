@@ -193,6 +193,7 @@ pub fn lora_metadata() -> LoraMetadata {
         target_modules: c.target_modules,
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     }
 }
 

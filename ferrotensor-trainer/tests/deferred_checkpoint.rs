@@ -197,6 +197,7 @@ fn a_resume_after_a_skipped_step_gives_the_same_next_losses() {
             target_modules: lora_config().target_modules,
             trained_modules: None,
             pissa_base: None,
+            chat_template: None,
         },
         kept: None,
         training_state,
