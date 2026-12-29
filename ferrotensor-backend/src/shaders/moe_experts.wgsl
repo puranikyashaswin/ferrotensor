@@ -121,10 +121,15 @@ fn mo_silu(g: f32) -> f32 {
 // silu(gate) * up, with the clamp of swiglu_limit when it is positive.
 fn mo_swiglu(g: f32, u: f32) -> f32 {
     let lim = mo_params.swiglu_limit;
-    if (lim > 0.0) {
-        return mo_silu(min(g, lim)) * clamp(u, -lim, lim);
-    }
-    return mo_silu(g) * u;
+    let gc = select(g, min(g, lim), lim > 0.0);
+    let uc = select(u, clamp(u, -lim, lim), lim > 0.0);
+    let val = mo_silu(gc) * uc;
+    let is_nan = ((bitcast<u32>(g) & 0x7fffffffu) > 0x7f800000u)
+        || ((bitcast<u32>(u) & 0x7fffffffu) > 0x7f800000u);
+    // Select canonical NaN in u32 domain after float arithmetic with a runtime
+    // uniform word (_pad0 == 0) so no OpConstant %float NaN can be folded away.
+    let nan_bits = 0x7fc00000u | (mo_params._pad0 & 1u);
+    return bitcast<f32>(select(bitcast<u32>(val), nan_bits, is_nan));
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -307,7 +312,11 @@ fn moe_scalar_gate(
         workgroupBarrier();
     }
     if (lid == 0u) {
-        mo_gate_out[wg.y] = 1.0 / (1.0 + exp(-clamp(mo_gred[0], -40.0, 40.0)));
+        let raw = mo_gred[0];
+        let is_nan = (bitcast<u32>(raw) & 0x7fffffffu) > 0x7f800000u;
+        let sig = 1.0 / (1.0 + exp(-clamp(raw, -40.0, 40.0)));
+        let nan_bits = 0x7fc00000u | (mo_params._pad0 & 1u);
+        mo_gate_out[wg.y] = bitcast<f32>(select(bitcast<u32>(sig), nan_bits, is_nan));
     }
 }
 

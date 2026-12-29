@@ -201,6 +201,7 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_REQUIRE_FIXTURES: "1"
       FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
@@ -257,6 +258,7 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_REQUIRE_FIXTURES: "1"
       FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
@@ -480,8 +482,12 @@ jobs:
       # split into f32 and f16 slices on pull requests.
       - name: GPU kernels with workgroup memory zeroed (DX12)
         if: ${{ !cancelled() && (matrix.slice == '3/4, zeroed f32' || matrix.slice == '4/4, zeroed f16' || matrix.slice == 'full') }}
+        # WARP compiles a kernel at its first dispatch, inside the wait for the
+        # result. In ten runs that took up to 441 s, close to the default limit
+        # of 600 s.
         env:
           FERROTENSOR_SHADER_CHECKS: ""
+          FERROTENSOR_GPU_TIMEOUT_SECS: "1800"
         run: |
           case "${{ matrix.slice }}" in
             "3/4, zeroed f32") filter=matmul_epilogue_matches_cpu_on_every_path_f32 ;;

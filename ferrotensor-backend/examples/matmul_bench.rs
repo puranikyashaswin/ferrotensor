@@ -38,20 +38,6 @@
 //! bytes over `gpu_ms`, or over `ms` without timestamps) are per product, and
 //! `max_abs_diff` is against `router`.
 //!
-//! `--q4-blocks` times products of several rows against such weights, those of
-//! a block of drafted tokens (2, 4, 8, 16 and 32 rows) and of a prompt (2,471
-//! rows; `--rows A,B,C` sets others), with the projections of a layer that read
-//! the same input joined: what the router picks (`"router"`), the few-row form
-//! of the fast matvec for up to 32 rows (`"rows"`: at most `rows` rows in a
-//! dispatch), and the cooperative kernel with every tile of about that height
-//! and every K split that gives a new number of workgroups (`"coop"`). With `--int8`
-//! the weights take their inputs in 8 bits, with `--in-blocks` their codes stand in blocks
-//! of 64 columns by 64 (only kernels that read those run then). It goes
-//! over copies as `--q4` does. `gbs` is the weight bytes over `us`, the wall
-//! time per product without kernel timestamps, and `max_rel_diff` the largest
-//! difference from the one-row kernel over the largest value, on the first and
-//! the last rows.
-//!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
 //! (and, at 135M, gate and up) forward with a column-split epilogue, their
@@ -88,9 +74,6 @@ struct Options {
     fused: bool,
     q8: bool,
     q4: bool,
-    q4_blocks: bool,
-    int8: bool,
-    in_blocks: bool,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -105,9 +88,6 @@ fn options() -> Options {
         fused: false,
         q8: false,
         q4: false,
-        q4_blocks: false,
-        int8: false,
-        in_blocks: false,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -125,12 +105,6 @@ fn options() -> Options {
                 o.rows = vec![16, 32, 49, 64, 128, 256];
             }
             "--q4" => o.q4 = true,
-            "--q4-blocks" => {
-                o.q4_blocks = true;
-                o.rows = vec![2, 4, 8, 16, 32, 2471];
-            }
-            "--int8" => o.int8 = true,
-            "--in-blocks" => o.in_blocks = true,
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -306,6 +280,21 @@ fn json_f64(v: Option<f64>) -> String {
         .map_or_else(|| "null".to_string(), |v| format!("{v:.6}"))
 }
 
+/// Largest `|g - r|`, returning `f32::NAN` if any element in either slice is non-finite.
+fn max_abs_diff(got: &[f32], reference: &[f32]) -> f32 {
+    let mut diff = 0.0f32;
+    for (&g, &r) in got.iter().zip(reference) {
+        let d = (g - r).abs();
+        if !d.is_finite() {
+            return f32::NAN;
+        }
+        if d > diff {
+            diff = d;
+        }
+    }
+    diff
+}
+
 fn main() {
     env_logger::init();
     let o = options();
@@ -323,10 +312,6 @@ fn main() {
     }
     if o.q4 {
         q4_main(&o);
-        return;
-    }
-    if o.q4_blocks {
-        q4_blocks_main(&o);
         return;
     }
     let ctx = pollster::block_on(WgpuContext::try_new_with_timing(
@@ -417,11 +402,7 @@ fn main() {
                 }
             };
             let got = read(&ctx, &out);
-            let diff = got
-                .iter()
-                .zip(&reference)
-                .map(|(g, r)| (g - r).abs())
-                .fold(0.0f32, f32::max);
+            let diff = max_abs_diff(&got, &reference);
             let SmallMTile { tm, tn, tx, ty, bk } = launch.tile;
             println!(
                 "{{\"kernel\":\"small_m\",{head},\"tile\":{{\"tm\":{tm},\"tn\":{tn},\"tx\":{tx},\"ty\":{ty},\"bk\":{bk}}},\"split\":{},\"ms\":{},\"gpu_ms\":{},\"tflops\":{},\"max_abs_diff\":{}}}",
@@ -554,11 +535,7 @@ fn q8_main(o: &Options) {
                             continue;
                         }
                     };
-                    let diff = read(&ctx, &out)
-                        .iter()
-                        .zip(&reference)
-                        .map(|(g, r)| (g - r).abs())
-                        .fold(0.0f32, f32::max);
+                    let diff = max_abs_diff(&read(&ctx, &out), &reference);
                     let SmallMTile { tm, tn, tx, ty, bk } = launch.tile;
                     println!(
                         "{{\"kernel\":\"{kernel}\",{head},\"tile\":{{\"tm\":{tm},\"tn\":{tn},\"tx\":{tx},\"ty\":{ty},\"bk\":{bk}}},\"split\":{},\"ms\":{},\"gpu_ms\":{},\"gbs\":{},\"max_abs_diff\":{}}}",
@@ -591,199 +568,6 @@ fn q8_main(o: &Options) {
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-/// Name, K and N of the products of a layer of Muse Glimmer 1.5 whose
-/// projections that read the same input are joined, and of its head.
-const Q4_BLOCK_WEIGHTS: [(&str, usize, usize); 5] = [
-    ("attn q, k, v, gate", 6656, 8704),
-    ("attn o", 4096, 6656),
-    ("mlp gate, up", 6656, 39_936),
-    ("mlp down", 19968, 6656),
-    ("head", 6656, 202_048),
-];
-
-/// A kernel `--q4-blocks` times.
-#[derive(Clone, Copy)]
-enum BlockKernel {
-    Router,
-    /// The few-row matvec, at most this many rows in a dispatch.
-    Rows(u32),
-    Coop(CoopConfig),
-}
-
-/// The kernels worth timing for an `m x k x n` product, with `coop` on a device
-/// that has cooperative matrices. A cooperative tile is at most twice as high as
-/// the block (or 32 rows) and, for a prompt, at least 64; its K is whole or
-/// split to give about 160, 320, 640, 1280 and 2560 workgroups of at least two
-/// steps, or a group and a burst of codes on a tile that multiplies them.
-fn block_kernels(
-    (m, k, n): (usize, usize, usize),
-    (coop, in_blocks): (bool, bool),
-) -> Vec<BlockKernel> {
-    let mut out = vec![BlockKernel::Router];
-    if m <= 32 && !in_blocks {
-        out.extend([4, 8, 16].map(BlockKernel::Rows));
-    }
-    if !coop {
-        return out;
-    }
-    let tiles = CoopTile::ALL
-        .into_iter()
-        .chain(CoopTile::PIPELINED)
-        .chain(CoopTile::FEW_ROWS)
-        .chain(CoopTile::CODES);
-    for tile in tiles {
-        let height = tile.bm as usize;
-        if height > (2 * m).max(32) || height < m.min(64) {
-            continue;
-        }
-        let groups = n.div_ceil(tile.bn as usize) * m.div_ceil(height);
-        let bk = tile.bk as usize;
-        let (step, least) = if tile.codes > 0 {
-            let burst = Q4_GROUP.max(bk * tile.codes as usize);
-            (burst, burst)
-        } else {
-            (bk, 2 * bk)
-        };
-        let mut splits = vec![1];
-        for target in [160, 320, 640, 1280, 2560] {
-            let most = (k / least).max(1);
-            let wanted = (target / groups).clamp(1, most) as u32;
-            let split = effective_split(k, step, wanted);
-            if !splits.contains(&split) {
-                splits.push(split);
-            }
-        }
-        out.extend(
-            splits
-                .into_iter()
-                .map(|split| BlockKernel::Coop(CoopConfig { tile, split })),
-        );
-    }
-    out
-}
-
-/// The first and the last of `m` rows, four of each at most.
-fn checked_rows(m: usize) -> Vec<usize> {
-    (0..m).filter(|&r| r < 4 || r + 4 >= m).collect()
-}
-
-fn q4_blocks_main(o: &Options) {
-    let Rig { ctx, engine } = rig(KernelTiming::Off);
-    eprintln!("adapter: {}", ctx.adapter_info());
-    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
-    let quick = [("quick", 512, 320)];
-    let weights: &[(&str, usize, usize)] = if o.quick { &quick } else { &Q4_BLOCK_WEIGHTS };
-    for &(name, k, n) in weights {
-        let bytes = q4::packed_words(k, n, group) * 4;
-        if bytes as u64 > ctx.device.limits().max_storage_buffer_binding_size {
-            eprintln!("{name}: {bytes} bytes do not fit one binding here: skipped");
-            continue;
-        }
-        let words = q4_words(k, n);
-        let copies = if o.quick {
-            1
-        } else {
-            (Q4_SPAN / bytes).clamp(1, 64)
-        };
-        let copies: Vec<UnifiedTensor> = (0..copies)
-            .map(|_| {
-                if o.in_blocks {
-                    UnifiedTensor::from_q4_words_in_blocks(&ctx, &words, [k, n], group)
-                } else {
-                    UnifiedTensor::from_q4_words(&ctx, &words, [k, n], group)
-                }
-                .expect("packed")
-            })
-            .map(|w| if o.int8 { w.with_inputs_in_8_bits() } else { w })
-            .collect();
-        for &m in &o.rows {
-            // A prompt computes the logits of its last row alone.
-            if name == "head" && m > 32 {
-                continue;
-            }
-            let a_data = values(m * k, 1);
-            let a = UnifiedTensor::new(&ctx, &a_data, &[m, k]);
-            let out = UnifiedTensor::zeros(&ctx, &[m, n]);
-            let rows = checked_rows(m);
-            let row = UnifiedTensor::zeros(&ctx, &[1, n]);
-            let want: Vec<Vec<f32>> = rows
-                .iter()
-                .map(|&r| {
-                    let x = UnifiedTensor::new(&ctx, &a_data[r * k..(r + 1) * k], &[1, k]);
-                    engine.matmul_q4b(&ctx, &x, &copies[0], &row);
-                    read(&ctx, &row)
-                })
-                .collect();
-            let peak = want.iter().flatten().fold(0.0f32, |p, v| p.max(v.abs()));
-            for kernel in block_kernels((m, k, n), (engine.coop_matmul_available(), o.in_blocks)) {
-                let run = |w: &UnifiedTensor| -> Result<(), String> {
-                    let dims = (m as u32, k as u32, n as u32);
-                    match kernel {
-                        BlockKernel::Router => engine.matmul_q4b(&ctx, &a, w, &out),
-                        BlockKernel::Rows(rows) => {
-                            let config = engine.q4_fast_config(&ctx, dims.2, Q4_GROUP as u32);
-                            engine.matvec_q4_rows_with(&ctx, (config, rows), dims, [&a, w, &out]);
-                        }
-                        BlockKernel::Coop(config) => {
-                            engine.matmul_coop_config_into(
-                                &ctx,
-                                false,
-                                [&a, w, &out],
-                                Some(config),
-                                Epilogue::STORE,
-                            )?;
-                        }
-                    }
-                    Ok(())
-                };
-                let shape = match kernel {
-                    BlockKernel::Router => "\"kernel\":\"router\"".to_string(),
-                    BlockKernel::Rows(rows) => format!("\"kernel\":\"rows\",\"rows\":{rows}"),
-                    BlockKernel::Coop(c) => format!(
-                        "\"kernel\":\"coop\",\"tile\":\"{}\",\"split\":{}",
-                        c.tile.name(),
-                        c.split
-                    ),
-                };
-                let head = format!("{shape},\"weight\":\"{name}\",\"m\":{m},\"k\":{k},\"n\":{n}");
-                if let Err(e) = run(&copies[0]) {
-                    println!("{{{head},\"error\":\"{}\"}}", e.replace('"', "'"));
-                    continue;
-                }
-                let mut diff = 0.0f32;
-                for (&r, want) in rows.iter().zip(&want) {
-                    engine.copy_tensor_slice(&ctx, &out, r * n * 4, &row, 0, n * 4);
-                    let got = read(&ctx, &row);
-                    diff = got
-                        .iter()
-                        .zip(want)
-                        .map(|(g, w)| (g - w).abs())
-                        .fold(diff, |d, v| if v.is_nan() { f32::NAN } else { d.max(v) });
-                }
-                let mut wall = Vec::new();
-                for _ in 0..o.reps {
-                    let start = Instant::now();
-                    for w in &copies {
-                        run(w).expect("the kernel ran before");
-                    }
-                    ctx.synchronize();
-                    wall.push(start.elapsed().as_secs_f64() * 1e6 / copies.len() as f64);
-                }
-                let us = median(wall);
-                let flops = 2.0 * (m * k) as f64 * n as f64;
-                println!(
-                    "{{{head},\"copies\":{},\"us\":{},\"gbs\":{},\"tflops\":{},\"max_rel_diff\":{}}}",
-                    copies.len(),
-                    json_f64(Some(us)),
-                    json_f64(Some(bytes as f64 / us / 1e3)),
-                    json_f64(Some(flops / us / 1e6)),
-                    json_f64(Some(f64::from(diff / peak))),
-                );
             }
         }
     }
@@ -850,19 +634,21 @@ fn q4_variants(sweep: bool, subgroups: bool) -> Vec<Q4FastConfig> {
 /// Random 4-bit weights `[k, n]`, about `1 / sqrt(k)` in size.
 fn q4_words(k: usize, n: usize) -> Vec<u32> {
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
-    let codes: Vec<u8> = (0..k * n / 16)
-        .flat_map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s.to_le_bytes()
-        })
-        .collect();
     let groups = k * n / Q4_GROUP;
-    let scales = vec![half::f16::from_f32(0.2 / (k as f32).sqrt()); groups];
-    let offsets = vec![half::f16::from_f32(-7.375); groups];
-    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
-    q4::pack_fractional(&codes, &scales, &offsets, k, n, group).expect("whole groups")
+    let nib_words = k * n / 8;
+    let mut words = Vec::with_capacity(nib_words + groups);
+    for _ in 0..nib_words / 2 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        words.push(s as u32);
+        words.push((s >> 32) as u32);
+    }
+    let scale = half::f16::from_f32(0.2 / (k as f32).sqrt());
+    let min = half::f16::from_f32(-7.375 * scale.to_f32());
+    let sm = u32::from(scale.to_bits()) | (u32::from(min.to_bits()) << 16);
+    words.resize(nib_words + groups, sm);
+    words
 }
 
 fn q4_main(o: &Options) {
@@ -906,7 +692,9 @@ fn q4_main(o: &Options) {
             let run = |w: &UnifiedTensor| match variant {
                 None => engine.matmul_q4b(&ctx, &a, w, &out),
                 Some(c) => {
-                    engine.matvec_q4_fast_with(&ctx, c, (k as u32, n as u32), [&a, w, &out]);
+                    engine
+                        .matvec_q4_fast_with(&ctx, c, (k as u32, n as u32), [&a, w, &out])
+                        .expect("ordinary Q4 weight");
                 }
             };
             run(&copies[0]);
@@ -914,11 +702,7 @@ fn q4_main(o: &Options) {
             if variant.is_none() {
                 reference.clone_from(&got);
             }
-            let diff = got
-                .iter()
-                .zip(&reference)
-                .map(|(g, r)| (g - r).abs())
-                .fold(0.0f32, f32::max);
+            let diff = max_abs_diff(&got, &reference);
             let products = (o.calls * copies.len()) as f64;
             let (mut wall, mut gpu) = (Vec::new(), Vec::new());
             for _ in 0..o.reps {

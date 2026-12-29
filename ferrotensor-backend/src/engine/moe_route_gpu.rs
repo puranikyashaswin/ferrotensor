@@ -79,9 +79,18 @@ impl ResidentTable {
                 "{experts} experts in a layer, above the {MAX_ROUTED_EXPERTS} the kernel ranks"
             ));
         }
-        to_u32(layers * experts)?;
+        let count = layers
+            .checked_mul(experts)
+            .ok_or_else(|| "resident table size overflows".to_string())?;
+        to_u32(count)?;
         to_u32(slots)?;
-        let host = vec![NO_SLOT; layers * experts];
+        ctx.check_storage_binding_bytes(
+            (count as u64)
+                .checked_mul(4)
+                .ok_or_else(|| "resident table byte size overflows".to_string())?,
+            "resident table",
+        )?;
+        let host = vec![NO_SLOT; count];
         Ok(Self {
             entries: UnifiedTensor::from_bytes(
                 ctx,
@@ -197,8 +206,18 @@ impl RouteLog {
                 "a routing log of {layers} layers and top_k {top_k}: both above 0, top_k at most {RESIDENT_TOP_K_MAX}"
             ));
         }
-        to_u32(2 * layers * top_k)?;
-        let empty = vec![NO_SLOT; 2 * layers * top_k];
+        let count = layers
+            .checked_mul(top_k)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "routing log size overflows".to_string())?;
+        to_u32(count)?;
+        ctx.check_storage_binding_bytes(
+            (count as u64)
+                .checked_mul(4)
+                .ok_or_else(|| "routing log byte size overflows".to_string())?,
+            "routing log",
+        )?;
+        let empty = vec![NO_SLOT; count];
         Ok(Self {
             entries: UnifiedTensor::from_bytes(
                 ctx,
@@ -507,6 +526,9 @@ impl ComputeEngine {
         if k > experts {
             return Err(format!("top_k {k} of {experts} experts"));
         }
+        ctx.check_storage_buffer(logits.buffer(), "moe_route_resident logits")?;
+        ctx.check_storage_buffer(table.entries.buffer(), "moe_route_resident table")?;
+        ctx.check_storage_buffer(log.entries.buffer(), "moe_route_resident log")?;
         let kernel = self.route_kernel(ctx)?;
         let picks = ResidentPicks {
             ids: UnifiedTensor::empty(ctx, &[2 * k]),
@@ -587,6 +609,8 @@ impl ComputeEngine {
     ) -> Result<RoutedBlock, String> {
         check_resident_block(block, args)?;
         check_values("x", x, block.experts.hidden())?;
+        ctx.check_storage_buffer(x.buffer(), "moe_block_route_resident input x")?;
+        ctx.check_storage_buffer(block.router.buffer(), "moe_block_route_resident router")?;
         // The experts must be there to run: refuse before anything is recorded.
         drop(block.experts.record(args.table.used_slots(args.layer))?);
         let logits = self.moe_router_logits(ctx, block.router, x)?;
@@ -613,6 +637,20 @@ impl ComputeEngine {
         let k = block.top_k;
         check_values("x", x, h)?;
         check_values("out", out, h)?;
+        ctx.check_storage_buffer(x.buffer(), "moe_block_run_routed input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_block_run_routed output")?;
+        ctx.check_storage_buffer(
+            block.shared_gate.buffer(),
+            "moe_block_run_routed shared_gate",
+        )?;
+        ctx.check_storage_buffer(
+            block.experts.weights().buffer(),
+            "moe_block_run_routed expert slots",
+        )?;
+        ctx.check_storage_buffer(
+            block.shared.weights().buffer(),
+            "moe_block_run_routed shared slots",
+        )?;
         let picks = &routed.picks;
         if picks.weights.shape != [k] {
             return Err(format!("{k} experts with {:?} picks", picks.weights.shape));

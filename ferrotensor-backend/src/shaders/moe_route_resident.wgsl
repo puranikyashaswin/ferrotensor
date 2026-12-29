@@ -12,15 +12,16 @@
 //                        0 .. top_k (the layout moe_gate_up reads; moe_down
 //                        reads the first half)
 //   rr_wt   [top_k]      the weights of the picked experts, f32 bits, 0 for
-//                        one without a slot
+//                        one without a slot, or NaN (0x7fc00000) when the
+//                        logits have no order
 //   rr_log  [2 * top_k]  the picks as the router made them: expert and weight
-//                        (f32 bits, the softmax over the top_k) in pairs, the
-//                        best first
+//                        (f32 bits, the softmax over the top_k, or NaN when
+//                        the logits have no order) in pairs, the best first
 //
-// The host routing (moe_route) subtracts the largest logit in f32, takes the
-// exponential in f64 and gives a tie to the lower index. The ranks here
-// compare the same f32 differences, as integers, so that no compiler can
-// turn them back into a comparison of the logits.
+// The host routing (moe_route) and multi-row router (moe_sort_rows) rank the
+// raw f32 logits (treating -0.0 and +0.0 as equal) with ties broken by lowest
+// index, then compute softmax weights from the f32 differences to the largest
+// logit. The ranks here compare the same monotonic raw-logit integer keys.
 //
 // The weights are computed in 64-bit fixed point and rounded once, as f64
 // followed by a cast does, because a weight that is one bit off changes the
@@ -32,10 +33,12 @@
 // Nothing runs in place of an expert without a slot: the expert kernels skip
 // its entry, and the others keep their weights. A NaN or +inf logit has no
 // order, and with every logit at -inf there is nothing to pick: the log then
-// names the expert RR_NONE, which the host reports as an error.
+// names the expert RR_NONE (which the host reports as an error) and both
+// rr_wt and the logged weight are written as NaN (0x7fc00000).
 
 const RR_NONE: u32 = 0xffffffffu;
 const RR_INF: u32 = 0x7f800000u;
+const RR_NAN: u32 = 0x7fc00000u;
 // The most experts a token runs.
 const RR_MAX_K: u32 = 16u;
 
@@ -67,8 +70,8 @@ struct RrParams {
 var<workgroup> rr_largest: atomic<u32>;
 var<workgroup> rr_unordered: atomic<u32>;
 var<workgroup> rr_finite: atomic<u32>;
-// By rank: the complement of the smallest key, 256 minus the expert that has
-// it, its exponential (see rr_exp) and its slot.
+// By rank: the ordered raw logit of the best remaining expert, 256 minus the
+// expert that has it, its exponential (see rr_exp) and its slot.
 var<workgroup> rr_best: array<atomic<u32>, RR_MAX_K>;
 var<workgroup> rr_who: array<atomic<u32>, RR_MAX_K>;
 var<workgroup> rr_pick_exp: array<vec3<u32>, RR_MAX_K>;
@@ -242,6 +245,7 @@ fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
 
     let is_expert = lid < p.experts;
     var logit = 0u;
+    var rank_ord = 0u;
     var slot = RR_NONE;
     if (is_expert) {
         logit = rr_logits[p.logit_off + lid];
@@ -249,12 +253,14 @@ fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
         let magnitude = logit & 0x7fffffffu;
         if (magnitude > RR_INF || logit == RR_INF) { atomicStore(&rr_unordered, 1u); }
         if (magnitude < RR_INF) { atomicStore(&rr_finite, 1u); }
-        atomicMax(&rr_largest, rr_ordered(logit));
+        let norm_bits = select(logit, 0u, logit == 0x80000000u);
+        rank_ord = rr_ordered(norm_bits);
+        atomicMax(&rr_largest, rank_ord);
     }
     workgroupBarrier();
 
-    // One round for each rank: the smallest key of the experts not taken yet,
-    // then the lowest index that has it. A round costs a thread a few
+    // One round for each rank: the highest raw logit of the experts not taken
+    // yet, then the lowest index that has it. A round costs a thread a few
     // operations; a rank counted by every thread costs it a loop over all
     // experts, and one workgroup has only one core of the GPU.
     let key = rr_key(atomicLoad(&rr_largest), logit);
@@ -262,9 +268,9 @@ fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
     var rank = RR_NONE;
     for (var r = 0u; r < p.top_k; r++) {
         let open = is_expert && rank == RR_NONE;
-        if (open) { atomicMax(&rr_best[r], ~key); }
+        if (open) { atomicMax(&rr_best[r], rank_ord); }
         workgroupBarrier();
-        if (open && atomicLoad(&rr_best[r]) == ~key) { atomicMax(&rr_who[r], tag); }
+        if (open && atomicLoad(&rr_best[r]) == rank_ord) { atomicMax(&rr_who[r], tag); }
         workgroupBarrier();
         if (open && atomicLoad(&rr_who[r]) == tag) { rank = r; }
     }
@@ -282,12 +288,14 @@ fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
         let weight = rr_weight(rr_pick_exp[lid], sum);
 
         let ordered = atomicLoad(&rr_unordered) == 0u && atomicLoad(&rr_finite) == 1u;
+        let nan_bits = RR_NAN | (p.pad0 & 1u);
+        let out_weight = select(nan_bits, weight, ordered);
         rr_log[p.log_off + 2u * lid] = select(RR_NONE, 256u - atomicLoad(&rr_who[lid]), ordered);
-        rr_log[p.log_off + 2u * lid + 1u] = weight;
+        rr_log[p.log_off + 2u * lid + 1u] = out_weight;
 
         let slot_of_pick = rr_pick_slot[lid];
         rr_ids[lid] = slot_of_pick;
         rr_ids[p.top_k + lid] = lid;
-        rr_wt[lid] = select(0u, weight, slot_of_pick != RR_NONE);
+        rr_wt[lid] = select(nan_bits, select(0u, weight, slot_of_pick != RR_NONE), ordered);
     }
 }

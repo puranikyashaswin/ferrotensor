@@ -13,11 +13,11 @@ enable wgpu_cooperative_matrix;
 //
 // Sparse tiles (1 <= n < 16) pad rows n..16 with 0.0h in shared memory, read
 // the expert's weights once, execute uniform 16x16 MMA, and guard stores with
-// r < n. Out-of-f16-range or non-finite inputs/decoded weights clamp before
-// f16 conversion, increment mo_ov[0] once per overflowing tile, and poison the
-// tile's first valid output element with NaN.
+// r < n. Out-of-f16-range or non-finite inputs poison only the overflowing row
+// `(start + r)` with NaN while sibling rows stay finite; an overflowing decoded
+// weight poisons every active row `0..n` in the tile; mo_ov[0] increments once
+// per overflowing tile.
 
-const MC_BM: u32 = 16u;
 const MC_BK: u32 = 64u;
 const MC_AP4: u32 = 18u; // 72 f16s = 18 vec4<f16> = 144 B/row (16B aligned)
 const MC_CP4: u32 = 17u; // 68 f32s = 17 vec4<f32> = 272 B/row (16B aligned)
@@ -77,10 +77,13 @@ fn mc_silu(g: f32) -> f32 {
 
 fn mc_swiglu(g: f32, u: f32) -> f32 {
     let lim = mo_params.swiglu_limit;
-    if (lim > 0.0) {
-        return mc_silu(min(g, lim)) * clamp(u, -lim, lim);
-    }
-    return mc_silu(g) * u;
+    let gc = select(g, min(g, lim), lim > 0.0);
+    let uc = select(u, clamp(u, -lim, lim), lim > 0.0);
+    let val = mc_silu(gc) * uc;
+    let is_nan = ((bitcast<u32>(g) & 0x7fffffffu) > MC_INF_BITS)
+        || ((bitcast<u32>(u) & 0x7fffffffu) > MC_INF_BITS);
+    let nan_bits = MC_NAN_BITS | (mo_params._pad0 & 1u);
+    return bitcast<f32>(select(bitcast<u32>(val), nan_bits, is_nan));
 }
 
 // Explicit zeroing of the 16x16 zero template (64 vec4<f32>) and overflow flag (nozeroinit safe).
@@ -149,7 +152,8 @@ fn moe_gate_up_q4_coop_rows(
 
     let zero = coopLoad<coop_mat16x16<f32, C>>(&mc_sc[0], 4u);
     var acc0 = zero;
-    var bad = 0u;
+    var bad_rows = 0u;
+    var bad_w = 0u;
 
     let steps = (p.hidden + MC_BK - 1u) / MC_BK;
     for (var step = 0u; step < steps; step++) {
@@ -163,7 +167,7 @@ fn moe_gate_up_q4_coop_rows(
             if (r < n && gk < p.hidden) {
                 let row_x = mo_tab[p.table_off + start + r];
                 let v = mo_x[row_x * h4 + gk / 4u];
-                if (mc_bad4(v)) { bad = 1u; }
+                if (mc_bad4(v)) { bad_rows |= 1u << r; }
                 h = mc_clamp4(v);
             }
             mc_sa[r * MC_AP4 + c4] = h;
@@ -175,7 +179,7 @@ fn moe_gate_up_q4_coop_rows(
             let is_up = row_sb >= 32u;
             let col = col0 + select(row_sb, row_sb - 32u, is_up);
             let sec = base + select(0u, p.up_words, is_up);
-            mc_stage_q4_pair(sec, codes, row_words, group_shift, col, p.inter, k0 + c8 * 8u, p.hidden, row_sb * MC_AP4 + c8 * 2u, &bad);
+            mc_stage_q4_pair(sec, codes, row_words, group_shift, col, p.inter, k0 + c8 * 8u, p.hidden, row_sb * MC_AP4 + c8 * 2u, &bad_w);
         }
         workgroupBarrier();
         let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
@@ -193,7 +197,8 @@ fn moe_gate_up_q4_coop_rows(
         workgroupBarrier();
     }
 
-    if (bad != 0u) { atomicStore(&mc_ov[0], 1u); }
+    if (bad_rows != 0u) { atomicOr(&mc_ov[0], bad_rows); }
+    if (bad_w != 0u) { atomicStore(&mc_ov[1], 1u); }
     coopStoreT(acc0, &mc_sc[warp * 4u], MC_CP4);
     workgroupBarrier();
 
@@ -208,9 +213,14 @@ fn moe_gate_up_q4_coop_rows(
             mo_act_w[(start + r) * p.inter + col] = mc_swiglu(g, u);
         }
     }
-    if (li == 0u && atomicLoad(&mc_ov[0]) != 0u) {
-        atomicAdd(&mo_ov[0], 1u);
-        if (col0 < p.inter) { mo_act_w[start * p.inter + col0] = bitcast<f32>(MC_NAN_BITS); }
+    workgroupBarrier();
+    storageBarrier();
+    let ov_mask = select(atomicLoad(&mc_ov[0]), (1u << n) - 1u, atomicLoad(&mc_ov[1]) != 0u);
+    if (ov_mask != 0u) {
+        if (li == 0u) { atomicAdd(&mo_ov[0], 1u); }
+        if (li < n && (ov_mask & (1u << li)) != 0u && col0 < p.inter) {
+            mo_act_w[(start + li) * p.inter + col0] = bitcast<f32>(MC_NAN_BITS | (p._pad0 & 1u));
+        }
     }
 }
 
@@ -238,7 +248,8 @@ fn moe_down_q4_coop_rows(
 
     let zero = coopLoad<coop_mat16x16<f32, C>>(&mc_sc[0], 4u);
     var acc0 = zero;
-    var bad = 0u;
+    var bad_rows = 0u;
+    var bad_w = 0u;
 
     let steps = (p.inter + MC_BK - 1u) / MC_BK;
     for (var step = 0u; step < steps; step++) {
@@ -251,7 +262,7 @@ fn moe_down_q4_coop_rows(
             var h = vec4<f16>(0.0h);
             if (r < n && gk < p.inter) {
                 let v = mo_act_r[(start + r) * i4 + gk / 4u];
-                if (mc_bad4(v)) { bad = 1u; }
+                if (mc_bad4(v)) { bad_rows |= 1u << r; }
                 h = mc_clamp4(v);
             }
             mc_sa[r * MC_AP4 + c4] = h;
@@ -260,7 +271,7 @@ fn moe_down_q4_coop_rows(
             let widx = li + s * 128u;
             let row_sb = widx / 8u;
             let c8 = widx % 8u;
-            mc_stage_q4_pair(base, codes, row_words, group_shift, col0 + row_sb, p.hidden, k0 + c8 * 8u, p.inter, row_sb * MC_AP4 + c8 * 2u, &bad);
+            mc_stage_q4_pair(base, codes, row_words, group_shift, col0 + row_sb, p.hidden, k0 + c8 * 8u, p.inter, row_sb * MC_AP4 + c8 * 2u, &bad_w);
         }
         workgroupBarrier();
         let fa0 = coopLoadT<coop_mat16x16<f16, A>>(&mc_sa[0u], MC_AP4);
@@ -278,7 +289,8 @@ fn moe_down_q4_coop_rows(
         workgroupBarrier();
     }
 
-    if (bad != 0u) { atomicStore(&mc_ov[0], 1u); }
+    if (bad_rows != 0u) { atomicOr(&mc_ov[0], bad_rows); }
+    if (bad_w != 0u) { atomicStore(&mc_ov[1], 1u); }
     coopStoreT(acc0, &mc_sc[warp * 4u], MC_CP4);
     workgroupBarrier();
 
@@ -291,8 +303,13 @@ fn moe_down_q4_coop_rows(
             mo_part[(start + r) * p.hidden + col] = mc_sc[r * MC_CP4 + dc / 4u][dc % 4u];
         }
     }
-    if (li == 0u && atomicLoad(&mc_ov[0]) != 0u) {
-        atomicAdd(&mo_ov[0], 1u);
-        if (col0 < p.hidden) { mo_part[start * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS); }
+    workgroupBarrier();
+    storageBarrier();
+    let ov_mask = select(atomicLoad(&mc_ov[0]), (1u << n) - 1u, atomicLoad(&mc_ov[1]) != 0u);
+    if (ov_mask != 0u) {
+        if (li == 0u) { atomicAdd(&mo_ov[0], 1u); }
+        if (li < n && (ov_mask & (1u << li)) != 0u && col0 < p.hidden) {
+            mo_part[(start + li) * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS | (p._pad0 & 1u));
+        }
     }
 }

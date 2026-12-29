@@ -3,7 +3,9 @@
 //! dicts that chat templates call. An unknown one is an error, so that no prompt
 //! is silently wrong.
 
-use super::eval::{binary, compare, fail, namespace, order, Given, Machine, Result, MAX_OUTPUT};
+use super::eval::{
+    binary, compare, fail, order, Given, Machine, Result, MAX_COLLECTION, MAX_OUTPUT,
+};
 use super::parse::{Binary, Compare};
 use super::value::{JsonStyle, Pairs, Value};
 use std::cmp::Ordering;
@@ -13,8 +15,8 @@ use std::sync::Arc;
 const MAX_RANGE: i64 = 100_000;
 
 fn text(value: Value, what: &str) -> Result<Arc<str>> {
-    match value {
-        Value::Str(s) => Ok(s),
+    match &value {
+        Value::Str(s) => Ok(s.clone()),
         other => fail(format!("{what} takes a string, not {}", other.kind())),
     }
 }
@@ -68,7 +70,7 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
         "namespace" | "dict" => {
             let mut pairs = Pairs::new();
             for value in args.positional {
-                match value {
+                match &value {
                     Value::Dict(given) => pairs.extend(given.iter().cloned()),
                     other => return fail(format!("{name} takes a mapping, not {}", other.kind())),
                 }
@@ -79,11 +81,13 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
                     None => pairs.push((key, value)),
                 }
             }
-            Ok(if name == "dict" {
+            let built = if name == "dict" {
                 Value::dict(pairs)
             } else {
-                namespace(pairs)
-            })
+                machine.new_namespace(pairs)
+            };
+            built.check_nesting(None)?;
+            Ok(built)
         }
         "range" => {
             let [a, b, step] = args.bind(name, ["start", "stop", "step"])?;
@@ -270,7 +274,7 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
         Value::Dict(pairs) => match name {
             "items" => {
                 let [] = args.bind(name, [])?;
-                Ok(items(pairs))
+                items(pairs)
             }
             "keys" => Ok(Value::list(value.items()?)),
             "values" => Ok(Value::list(pairs.iter().map(|(_, v)| v.clone()).collect())),
@@ -317,13 +321,15 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
     }
 }
 
-fn items(pairs: &[(Arc<str>, Value)]) -> Value {
-    Value::list(
+fn items(pairs: &[(Arc<str>, Value)]) -> Result<Value> {
+    let built = Value::list(
         pairs
             .iter()
             .map(|(k, v)| Value::tuple(vec![Value::Str(k.clone()), v.clone()]))
             .collect(),
-    )
+    );
+    built.check_nesting(None)?;
+    Ok(built)
 }
 
 /// `text` without the characters `chars` (whitespace by default) at the chosen ends.
@@ -368,10 +374,16 @@ fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec
                         .map(|i| (&rest[..i], rest[i..].trim_start_matches(is_space)))
                 };
                 let (word, others) = cut.unwrap_or((rest, ""));
+                if words.len() >= MAX_COLLECTION {
+                    return fail("a list is too long");
+                }
                 words.push(word);
                 rest = others;
             }
             if !rest.is_empty() {
+                if words.len() >= MAX_COLLECTION {
+                    return fail("a list is too long");
+                }
                 words.push(rest);
             }
             if last {
@@ -385,13 +397,22 @@ fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec
                 return fail("split takes no empty separator");
             }
             let parts = most.saturating_add(1);
-            if last {
-                let mut pieces: Vec<&str> = s.rsplitn(parts, &*separator).collect();
+            let limit = MAX_COLLECTION + 1;
+            let pieces: Vec<&str> = if last {
+                let mut pieces: Vec<&str> = s.rsplitn(parts, &*separator).take(limit).collect();
+                if pieces.len() > MAX_COLLECTION {
+                    return fail("a list is too long");
+                }
                 pieces.reverse();
                 pieces
             } else {
-                s.splitn(parts, &*separator).collect()
-            }
+                let pieces: Vec<&str> = s.splitn(parts, &*separator).take(limit).collect();
+                if pieces.len() > MAX_COLLECTION {
+                    return fail("a list is too long");
+                }
+                pieces
+            };
+            pieces
         }
     };
     Ok(pieces.into_iter().map(Value::str).collect())
@@ -481,11 +502,39 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
         }
         "splitlines" => {
             let [] = args.bind(name, [])?;
-            let normal = s.replace("\r\n", "\n").replace('\r', "\n");
-            let lines = normal.strip_suffix('\n').unwrap_or(&normal);
-            if normal.is_empty() {
+            if s.is_empty() {
                 return Ok(Value::list(Vec::new()));
             }
+            let bytes = s.as_bytes();
+            let mut breaks = 0usize;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        breaks += 1;
+                        if breaks >= MAX_COLLECTION {
+                            return fail("a list is too long");
+                        }
+                    }
+                } else if bytes[i] == b'\n' {
+                    i += 1;
+                    if i < bytes.len() {
+                        breaks += 1;
+                        if breaks >= MAX_COLLECTION {
+                            return fail("a list is too long");
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let normal = s.replace("\r\n", "\n").replace('\r', "\n");
+            let lines = normal.strip_suffix('\n').unwrap_or(&normal);
             Ok(Value::list(lines.split('\n').map(Value::str).collect()))
         }
         "partition" | "rpartition" => {
@@ -506,9 +555,10 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
         }
         "startswith" | "endswith" => {
             let [wanted] = args.bind(name, ["prefix"])?;
-            let wanted = match wanted.unwrap_or_default() {
+            let wanted_val = wanted.unwrap_or_default();
+            let wanted = match &wanted_val {
                 Value::Tuple(several) => several.to_vec(),
-                one => vec![one],
+                _ => vec![wanted_val],
             };
             for one in wanted {
                 let one = text(one, name)?;
@@ -720,7 +770,12 @@ fn json_style(args: Given) -> Result<JsonStyle> {
     };
     style.indent = match indent {
         None | Some(Value::None) => None,
-        Some(Value::Str(s)) => Some(s.to_string()),
+        Some(Value::Str(ref s)) => {
+            if s.len() > 64 {
+                return fail("tojson indent is too long");
+            }
+            Some(s.to_string())
+        }
         Some(n) => {
             let n = whole(Some(n), 0, "tojson")?;
             Some(" ".repeat(usize::try_from(n).unwrap_or(0).min(64)))
@@ -729,12 +784,26 @@ fn json_style(args: Given) -> Result<JsonStyle> {
     if style.indent.is_some() {
         style.item = ",".into();
     }
-    if let Some(Value::List(pair) | Value::Tuple(pair)) = separators {
+    if let Some(Value::List(ref pair) | Value::Tuple(ref pair)) = separators {
         let [item, key] = &pair[..] else {
             return fail("tojson takes two separators");
         };
-        style.item = item.display();
-        style.key = key.display();
+        let checked_sep = |v: &Value| -> Result<String> {
+            match v {
+                Value::Str(s) => {
+                    if s.len() > 64 {
+                        return fail("tojson separator is too long");
+                    }
+                    Ok(s.to_string())
+                }
+                other => fail(format!(
+                    "tojson separator takes a string, not {}",
+                    other.kind()
+                )),
+            }
+        };
+        style.item = checked_sep(item)?;
+        style.key = checked_sep(key)?;
     }
     Ok(style)
 }
@@ -840,12 +909,35 @@ fn number_of(value: &Value) -> Option<f64> {
     }
 }
 
+enum JoinPiece<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl AsRef<str> for JoinPiece<'_> {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
 pub(super) fn filter(
     machine: &mut Machine<'_>,
     name: &str,
     value: Value,
     args: Given,
 ) -> Result<Value> {
+    machine.enter_call("filters nest too deeply")?;
+    let res = filter_inner(machine, name, value, args);
+    machine.leave_call();
+    res
+}
+
+fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given) -> Result<Value> {
     // A filter that reads a string takes the text of any other value.
     let shown = |value: &Value| -> Arc<str> {
         match value {
@@ -868,14 +960,34 @@ pub(super) fn filter(
             Ok(Value::str(title(&shown(&value), starts)))
         }
         "safe" => Ok(value),
-        "escape" | "e" => Ok(Value::str(
-            shown(&value)
-                .replace('&', "&amp;")
-                .replace('>', "&gt;")
-                .replace('<', "&lt;")
-                .replace('\'', "&#39;")
-                .replace('"', "&#34;"),
-        )),
+        "escape" | "e" => {
+            let s = shown(&value);
+            let mut total = 0usize;
+            for c in s.chars() {
+                let add = match c {
+                    '&' => 5,
+                    '>' | '<' => 4,
+                    '\'' | '"' => 5,
+                    _ => c.len_utf8(),
+                };
+                total = total.saturating_add(add);
+                if total > MAX_OUTPUT {
+                    return fail("a text is too long");
+                }
+            }
+            let mut out = String::with_capacity(total);
+            for c in s.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '>' => out.push_str("&gt;"),
+                    '<' => out.push_str("&lt;"),
+                    '\'' => out.push_str("&#39;"),
+                    '"' => out.push_str("&#34;"),
+                    _ => out.push(c),
+                }
+            }
+            Ok(Value::str(out))
+        }
         "replace" => {
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
@@ -885,7 +997,7 @@ pub(super) fn filter(
         "indent" => {
             let [width, first, blank] = args.bind(name, ["width", "first", "blank"])?;
             let pad = match width {
-                Some(Value::Str(s)) => s.to_string(),
+                Some(Value::Str(ref s)) => s.to_string(),
                 other => " ".repeat(
                     usize::try_from(whole(other, 4, name)?)
                         .unwrap_or(0)
@@ -945,19 +1057,34 @@ pub(super) fn filter(
         "join" => {
             let [separator, attribute] = args.bind(name, ["d", "attribute"])?;
             let separator = separator.map(|s| s.display()).unwrap_or_default();
-            let parts: Vec<String> = value
-                .items()?
-                .iter()
-                .map(|item| match &attribute {
-                    Some(path) => by_path(item, path).display(),
-                    None => item.display(),
-                })
-                .collect();
+            let items = value.items()?;
+            let mut total = separator
+                .len()
+                .saturating_mul(items.len().saturating_sub(1));
+            if total > MAX_OUTPUT {
+                return fail("a text is too long");
+            }
+            let mut parts: Vec<JoinPiece<'_>> = Vec::with_capacity(items.len());
+            for item in &items {
+                let piece = match (&attribute, item) {
+                    (None, Value::Str(s)) => JoinPiece::Borrowed(s),
+                    (Some(path), _) => match by_path(item, path) {
+                        Value::Str(ref s) => JoinPiece::Shared(s.clone()),
+                        other => JoinPiece::Owned(other.display()),
+                    },
+                    (None, other) => JoinPiece::Owned(other.display()),
+                };
+                total = total.saturating_add(piece.as_ref().len());
+                if total > MAX_OUTPUT {
+                    return fail("a text is too long");
+                }
+                parts.push(piece);
+            }
             join_bounded(&parts, &separator)
         }
         "items" => match &value {
             Value::Undefined => Ok(Value::list(Vec::new())),
-            Value::Dict(pairs) => Ok(items(pairs)),
+            Value::Dict(pairs) => items(pairs),
             other => fail(format!("items takes a mapping, not {}", other.kind())),
         },
         "dictsort" => {
@@ -967,7 +1094,7 @@ pub(super) fn filter(
             };
             let at = i64::from(by.is_some_and(|by| by.as_str() == Some("value")));
             let cased = is_true(cased);
-            let all = items(pairs).items()?;
+            let all = items(pairs)?.items()?;
             let part = Value::Int(at);
             sorted(all, |pair| key(pair, Some(&part), cased), is_true(reverse))
         }

@@ -84,24 +84,53 @@ impl ComputeEngine {
         if out.dtype != DType::FP32 {
             return Err(format!("the lookup writes f32, not {:?}", out.dtype));
         }
+        if ids.dtype != DType::FP32 {
+            return Err(format!(
+                "the lookup ids must be 32-bit u32 storage (DType::FP32), got {:?}",
+                ids.dtype
+            ));
+        }
         let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
+        let check_output_and_ids = |elements: usize, hidden: usize, ids_len: usize| {
+            if hidden == 0 {
+                return Ok(());
+            }
+            if !elements.is_multiple_of(hidden) {
+                return Err(format!(
+                    "embedding output has {elements} elements, not a multiple of hidden {hidden}"
+                ));
+            }
+            let rows = elements / hidden;
+            if ids_len < rows {
+                return Err(format!(
+                    "embedding lookup needs at least {rows} ids, got {ids_len}"
+                ));
+            }
+            Ok(())
+        };
+        let ids_len = super::delta_rows::checked_product("embedding ids", &ids.shape)?;
+        let elements = super::delta_rows::checked_product("embedding output", &out.shape)?;
+        if table.shape.len() != 2 {
+            return Err(format!(
+                "embedding table must be 2-D, got {:?} {:?}",
+                table.dtype, table.shape
+            ));
+        }
         if table.dtype == DType::FP32 {
+            let hidden = table.shape[1];
+            check_output_and_ids(elements, hidden, ids_len)?;
+            ctx.check_storage_buffer(table.buffer(), "embedding table")?;
+            ctx.check_storage_buffer(ids.buffer(), "embedding ids")?;
+            ctx.check_storage_buffer(out.buffer(), "embedding output")?;
             self.embedding_gather(ctx, table, ids, out);
             return Ok(());
         }
         if table.dtype == DType::Q8 {
             return Err("the lookup does not read an 8-bit table".to_string());
         }
-        if table.shape.len() != 2 || (table.dtype == DType::Q4 && table.q4_in_blocks()) {
-            return Err(format!(
-                "packed embedding table must be row-packed 2-D, got {:?} {:?}",
-                table.dtype, table.shape
-            ));
-        }
         let kernels = self
             .embedding_half_kernel(ctx)
             .ok_or_else(|| "this device cannot build the packed lookup kernel".to_string())?;
-        let elements = out.shape.iter().product::<usize>();
         let (kernel, vocab, hidden, extra_a, extra_b) = match table.dtype {
             DType::FP16 => {
                 let (vocab, hidden) = (table.shape[0], table.shape[1]);
@@ -138,6 +167,10 @@ impl ComputeEngine {
         if elements == 0 || hidden == 0 {
             return Ok(());
         }
+        check_output_and_ids(elements, hidden, ids_len)?;
+        ctx.check_storage_buffer(table.buffer(), "embedding table")?;
+        ctx.check_storage_buffer(ids.buffer(), "embedding ids")?;
+        ctx.check_storage_buffer(out.buffer(), "embedding output")?;
         let words = [
             [to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, extra_a],
             [extra_b, 0, 0, 0],
