@@ -18,6 +18,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod delta_rows;
 mod draft_conv;
 mod elementwise;
 mod embedding_half;
@@ -58,6 +59,7 @@ pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use delta_rows::{StateRows, StateSpan};
 pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
@@ -70,7 +72,7 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots, RowBuffers,
+    PlacedExperts, ResolveSlots, RowBuffers, RowPicks,
 };
 pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
 pub use moe_route_gpu::{
@@ -391,9 +393,10 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode muse_layer paged top_logits draft_conv round_inputs
-                q4_blocks qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
-                lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b fused_adamw_exact
+                q4_lanes q8 fused_decode muse_layer delta_rows moe_picks paged top_logits
+                draft_conv round_inputs q4_blocks qwen4_attn qwen4_idx moe moe_late moe_route coop
+                skinny fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
+                fused_adamw_exact
         )
     }
 
@@ -693,6 +696,10 @@ pub struct ComputeEngine {
     /// The kernels between the products of a Muse Glimmer layer, compiled the
     /// first time one is needed; `None` inside when the device refused them.
     muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
+    /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
+    delta_rows: delta_rows::DeltaRowPool,
+    /// The kernels that choose the experts of many rows on the device.
+    moe_picks: moe::PickCell,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernels that pick the best logits of a row; `None` inside when the device
@@ -926,6 +933,8 @@ impl ComputeEngine {
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             muse_layer: std::sync::OnceLock::new(),
+            delta_rows: delta_rows::DeltaRowPool::default(),
+            moe_picks: moe::PickCell::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),
