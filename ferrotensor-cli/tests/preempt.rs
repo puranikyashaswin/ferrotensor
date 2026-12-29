@@ -1128,7 +1128,9 @@ fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
         "--save-every",
         "4",
     ];
-    let max_steps = 40usize;
+    // The 22 killed runs share these steps, and one with no steps left ends
+    // before its kill. 40 steps were not always enough on Metal.
+    let max_steps = 120usize;
     let max_steps_s = max_steps.to_string();
 
     let mut whole_args = fixture.args("train", "whole", &extra_every1);

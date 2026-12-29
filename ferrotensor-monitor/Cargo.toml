@@ -18,7 +18,7 @@ ratatui = "0.29.0"
 crossterm = "0.28.1"
 sysinfo = "0.33.1"
 anyhow = "1.0.95"
-ferrotensor-trainer = { path = "../ferrotensor-trainer", version = "0.7.6" }
+ferrotensor-trainer = { path = "../ferrotensor-trainer", version = "=0.7.6" }
 
 [lints]
 workspace = true

@@ -1,13 +1,18 @@
 //! The values a chat template works with, and how Python prints them.
 
+use super::eval::MAX_COLLECTION;
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Maximum nesting depth when comparing, formatting, or serializing values.
 pub(super) const MAX_VALUE_DEPTH: usize = 64;
+
+/// Maximum runtime container nesting depth when building values in templates.
+pub(super) const MAX_NESTING: usize = 256;
 
 /// Maximum byte length of a single rendered `repr` or JSON string.
 pub(super) const MAX_VALUE_TEXT: usize = 256 << 20;
@@ -18,7 +23,7 @@ pub(super) const MAX_VALUE_TEXT: usize = 256 << 20;
 /// Objects keep the order of their keys, as Python dicts do, because templates
 /// print tool specifications in that order. A request is read into it with
 /// `serde`, which keeps the order of the text.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub enum Value {
     /// A name or a key that does not exist. It prints as nothing.
     #[default]
@@ -65,6 +70,183 @@ pub enum Callable {
     Function(&'static str),
     /// A method of a value, such as `items` of an object.
     Method(Arc<Value>, Arc<str>),
+}
+
+fn drain_unique_children(value: &mut Value, stack: &mut Vec<Value>) {
+    match value {
+        Value::List(arc) | Value::Tuple(arc) => {
+            if let Some(items) = Arc::get_mut(arc) {
+                stack.append(items);
+            }
+        }
+        Value::Dict(arc) => {
+            if let Some(pairs) = Arc::get_mut(arc) {
+                stack.extend(pairs.drain(..).map(|(_, v)| v));
+            }
+        }
+        Value::Namespace(ns) => {
+            if let Some(mutex) = Arc::get_mut(&mut ns.0) {
+                let pairs = mutex.get_mut().unwrap_or_else(PoisonError::into_inner);
+                stack.extend(pairs.drain(..).map(|(_, v)| v));
+            }
+        }
+        Value::Callable(Callable::Method(arc, _)) => {
+            if let Some(inner) = Arc::get_mut(arc) {
+                stack.push(std::mem::take(inner));
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_unique_children(self, &mut stack);
+        while let Some(mut child) = stack.pop() {
+            drain_unique_children(&mut child, &mut stack);
+        }
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_debug(f, 0)
+    }
+}
+
+impl Value {
+    fn fmt_debug(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth > MAX_VALUE_DEPTH {
+            return f.write_str("...");
+        }
+        match self {
+            Self::Undefined => f.write_str("Undefined"),
+            Self::None => f.write_str("None"),
+            Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Self::Int(n) => f.debug_tuple("Int").field(n).finish(),
+            Self::Float(x) => f.debug_tuple("Float").field(x).finish(),
+            Self::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Self::List(items) => {
+                f.write_str("List([")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    item.fmt_debug(f, depth + 1)?;
+                }
+                f.write_str("])")
+            }
+            Self::Tuple(items) => {
+                f.write_str("Tuple([")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    item.fmt_debug(f, depth + 1)?;
+                }
+                f.write_str("])")
+            }
+            Self::Dict(pairs) => {
+                f.write_str("Dict({")?;
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    fmt::Debug::fmt(k, f)?;
+                    f.write_str(": ")?;
+                    v.fmt_debug(f, depth + 1)?;
+                }
+                f.write_str("})")
+            }
+            Self::Namespace(_) => f.write_str("Namespace(..)"),
+            Self::Callable(Callable::Macro(m)) => f.debug_tuple("Macro").field(&m.name).finish(),
+            Self::Callable(Callable::Function(name)) => {
+                f.debug_tuple("Function").field(name).finish()
+            }
+            Self::Callable(Callable::Method(inner, name)) => {
+                f.write_str("Method(")?;
+                inner.fmt_debug(f, depth + 1)?;
+                f.write_str(", ")?;
+                fmt::Debug::fmt(name, f)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+fn subtree_height(
+    value: &Value,
+    depth: usize,
+    ancestors: &mut HashSet<usize>,
+    memo: &mut HashMap<usize, (usize, bool)>,
+) -> Result<(usize, bool), TemplateError> {
+    if depth > MAX_NESTING {
+        return Err(TemplateError::new("a value nests too deeply"));
+    }
+    let ptr = match value {
+        Value::List(arc) | Value::Tuple(arc) => Arc::as_ptr(arc) as usize,
+        Value::Dict(arc) => Arc::as_ptr(arc) as usize,
+        Value::Namespace(ns) => Arc::as_ptr(&ns.0) as usize,
+        Value::Callable(Callable::Method(arc, _)) => Arc::as_ptr(arc) as usize,
+        _ => return Ok((0, false)),
+    };
+    if ancestors.contains(&ptr) {
+        return Err(TemplateError::new("a value nests too deeply"));
+    }
+    if let Some(&(cached, has_ns)) = memo.get(&ptr) {
+        if depth.saturating_add(cached) > MAX_NESTING {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        return Ok((cached, has_ns));
+    }
+    ancestors.insert(ptr);
+    let res = (|| -> Result<(usize, bool), TemplateError> {
+        let mut max_child = 0usize;
+        let mut has_ns = matches!(value, Value::Namespace(_));
+        match value {
+            Value::List(arc) | Value::Tuple(arc) => {
+                for item in arc.iter() {
+                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    max_child = max_child.max(h);
+                    has_ns |= ns;
+                }
+            }
+            Value::Dict(arc) => {
+                for (_, item) in arc.iter() {
+                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    max_child = max_child.max(h);
+                    has_ns |= ns;
+                }
+            }
+            Value::Namespace(ns) => {
+                let values: Vec<Value> = {
+                    let guard = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.iter().map(|(_, v)| v.clone()).collect()
+                };
+                for item in &values {
+                    let (h, child_ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    max_child = max_child.max(h);
+                    has_ns |= child_ns;
+                }
+            }
+            Value::Callable(Callable::Method(arc, _)) => {
+                let (h, child_ns) = subtree_height(arc, depth + 1, ancestors, memo)?;
+                max_child = max_child.max(h);
+                has_ns |= child_ns;
+            }
+            _ => {}
+        }
+        let height = 1 + max_child;
+        if depth.saturating_add(height) > MAX_NESTING {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        Ok((height, has_ns))
+    })();
+    ancestors.remove(&ptr);
+    let result = res?;
+    memo.insert(ptr, result);
+    Ok(result)
 }
 
 impl Value {
@@ -223,14 +405,68 @@ impl Value {
         })
     }
 
+    /// Checks that container nesting stays within [`MAX_NESTING`] and holds no
+    /// namespace cycle (optionally treating `forbid_ns` as an enclosing
+    /// namespace being assigned into). Returns whether the subtree contains
+    /// any namespace.
+    pub(super) fn check_nesting(&self, forbid_ns: Option<usize>) -> Result<bool, TemplateError> {
+        let mut ancestors = HashSet::new();
+        let mut memo = HashMap::new();
+        let base_depth = if let Some(ptr) = forbid_ns {
+            ancestors.insert(ptr);
+            1
+        } else {
+            0
+        };
+        let (height, has_ns) = subtree_height(self, base_depth, &mut ancestors, &mut memo)?;
+        if base_depth.saturating_add(height) > MAX_NESTING {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        Ok(has_ns)
+    }
+
+    /// Checks all tracked namespaces with one shared memo table so bottom-up
+    /// namespace chaining cannot exceed [`MAX_NESTING`] or form cycles.
+    pub(super) fn check_namespaces(namespaces: &[Namespace]) -> Result<(), TemplateError> {
+        let mut ancestors = HashSet::new();
+        let mut memo = HashMap::new();
+        for ns in namespaces {
+            let ptr = Arc::as_ptr(&ns.0) as usize;
+            if memo.contains_key(&ptr) {
+                continue;
+            }
+            let (height, _) =
+                subtree_height(&Self::Namespace(ns.clone()), 0, &mut ancestors, &mut memo)?;
+            if height > MAX_NESTING {
+                return Err(TemplateError::new("a value nests too deeply"));
+            }
+        }
+        Ok(())
+    }
+
     /// The items a loop runs over: those of a list, the keys of an object, the
     /// characters of a string, and none of an undefined value.
     pub(super) fn items(&self) -> Result<Vec<Value>, TemplateError> {
         match self {
             Self::Undefined => Ok(Vec::new()),
-            Self::List(items) | Self::Tuple(items) => Ok(items.to_vec()),
-            Self::Dict(pairs) => Ok(pairs.iter().map(|(k, _)| Self::Str(k.clone())).collect()),
+            Self::List(items) | Self::Tuple(items) => {
+                if items.len() > MAX_COLLECTION {
+                    return Err(TemplateError::new("a list is too long"));
+                }
+                Ok(items.to_vec())
+            }
+            Self::Dict(pairs) => {
+                if pairs.len() > MAX_COLLECTION {
+                    return Err(TemplateError::new("a mapping is too long"));
+                }
+                Ok(pairs.iter().map(|(k, _)| Self::Str(k.clone())).collect())
+            }
             Self::Str(s) => {
+                if s.len() / 4 > MAX_COLLECTION
+                    || s.chars().take(MAX_COLLECTION + 1).count() > MAX_COLLECTION
+                {
+                    return Err(TemplateError::new("a text is too long to iterate over"));
+                }
                 let mut one = [0_u8; 4];
                 Ok(s.chars()
                     .map(|c| Self::str(c.encode_utf8(&mut one)))
@@ -355,7 +591,7 @@ impl Value {
                 out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
             }
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => write_json_str(s, style.ascii, out),
+            Self::Str(s) => write_json_str(s, style.ascii, out)?,
             Self::List(items) | Self::Tuple(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -381,7 +617,7 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
-                    write_json_str(key, style.ascii, out);
+                    write_json_str(key, style.ascii, out)?;
                     out.push_str(&style.key);
                     value.write_json(style, depth + 1, out)?;
                 }
@@ -442,9 +678,12 @@ impl Default for JsonStyle {
     }
 }
 
-fn write_json_str(text: &str, ascii: bool, out: &mut String) {
+fn write_json_str(text: &str, ascii: bool, out: &mut String) -> Result<(), TemplateError> {
     out.push('"');
     for c in text.chars() {
+        if out.len() > MAX_VALUE_TEXT {
+            return Err(TemplateError::new("the JSON text is too long"));
+        }
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -463,6 +702,10 @@ fn write_json_str(text: &str, ascii: bool, out: &mut String) {
         }
     }
     out.push('"');
+    if out.len() > MAX_VALUE_TEXT {
+        return Err(TemplateError::new("the JSON text is too long"));
+    }
+    Ok(())
 }
 
 /// Python's `repr` of a string: single quotes, or double ones around a text that
@@ -475,6 +718,9 @@ fn repr_str(text: &str, out: &mut String) {
     };
     out.push(quote);
     for c in text.chars() {
+        if out.len() > MAX_VALUE_TEXT {
+            break;
+        }
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
