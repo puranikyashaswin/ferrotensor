@@ -240,6 +240,76 @@ fn a_hub_id_is_downloaded_once_and_only_files_that_are_read() {
     assert_eq!(hub.calls(), calls, "the second run called hf");
 }
 
+/// Runs a `finetune` that has to be refused: code 2, one JSON object, and no
+/// weights fetched. Returns the message.
+fn refused(hub: &Hub, command: &mut Command) -> String {
+    let out = run(command);
+    let stdout = text(&out.stdout);
+    let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}\n{stdout}"));
+    let error = json["error"].as_str().expect("an error").to_string();
+    assert_eq!(out.status.code(), Some(2), "{error}");
+    assert!(
+        !hub.snapshot().join("model.safetensors").exists(),
+        "the weights were fetched before: {error}"
+    );
+    error
+}
+
+/// A model whose `lm_head` is larger than what a shader of this GPU can read of
+/// one buffer. Only the config says so: nothing of that size is made.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
+    let hub = Hub::new("wp-e-binding");
+    let info = run(&mut hub.command(&["info", "--json"]));
+    let info: Value = serde_json::from_slice(&info.stdout).expect("info json");
+    let selected = info["adapters"].as_array().expect("adapters").iter();
+    let limit = selected
+        .filter(|a| a["selected"] == true)
+        .find_map(|a| a["max_storage_buffer_binding_size"].as_u64())
+        .expect("the limit of the selected adapter");
+    let config = hub.path("repo/config.json");
+    let mut json: Value =
+        serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
+    let mut set_vocab = |vocab: u64| {
+        json["vocab_size"] = json!(vocab);
+        std::fs::write(&config, json.to_string()).expect("write config");
+    };
+    let args = ["--json", "--force", "--memory-mib", "100000000"];
+    // Two bytes for each of `vocab` x 32 weights, one row more than fits.
+    let vocab = limit / 64 + 1;
+    set_vocab(vocab);
+    let error = refused(&hub, &mut hub.finetune(&args));
+    let sizes = format!(
+        "its lm_head.weight ({vocab} x 32, f16) takes {} bytes, and a shader here reads at most \
+         {limit} bytes of one buffer",
+        vocab * 64
+    );
+    assert!(error.contains(&sizes), "{sizes}\n{error}");
+    let plan = |model: &str| {
+        let out = run(&mut hub.command(&["plan", "--model", model, "--json"]));
+        let json: Value = serde_json::from_slice(&out.stdout).expect("plan json");
+        (out.status.code(), json)
+    };
+    let (code, planned) = plan(&hub.text("repo"));
+    assert_eq!(code, Some(2), "{planned}");
+    assert_eq!(planned["fits"], false, "{planned}");
+    let note = planned["notes"][0].as_str().expect("a note");
+    assert!(note.contains(&sizes), "{note}");
+
+    // Half of it fits an adapter run and not one that trains the weights
+    // themselves, which holds them in f32.
+    std::fs::remove_dir_all(hub.path("cache/models--org--tiny")).expect("empty the cache");
+    set_vocab(vocab / 2 + 1);
+    let mut trains_base = hub.finetune(&args);
+    trains_base.args(["--train-modules", "attn"]);
+    let error = refused(&hub, &mut trains_base);
+    assert!(error.contains("x 32, f32) takes"), "{error}");
+    let out = run(&mut hub.finetune(&args));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("[4/6] train"), "{stderr}");
+}
+
 /// What the user reads before anything else has to be right for this command,
 /// which downloads where the others do not.
 #[test]

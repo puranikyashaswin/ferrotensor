@@ -3319,6 +3319,8 @@ async fn train_with_options(
     )
     .await?;
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
+    let limits = base.ctx.device.limits();
+    finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
     let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
             Some(records) => dpo::build_pairs(

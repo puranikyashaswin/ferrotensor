@@ -14,9 +14,10 @@ use crate::plan::{
     self, BudgetArgs, Checkpointing, LengthProfile, ModelShape, Pinned, Precision, TrainConfig,
 };
 use crate::tune::calibration_json;
-use crate::{unmet, DataArgs, Result, TrainArgs, TrainSummary};
+use crate::{unmet, DataArgs, ModelArgs, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
+use ferrotensor_loader::Lfm2Config;
 use serde::Serialize;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -355,11 +356,19 @@ struct Checked {
 ///
 /// # Errors
 ///
-/// Exit code 2 when the model type is not supported, the data does not load
-/// or has no usable example, or `OUT/merged` holds something else.
+/// Exit code 2 when the model type is not supported or the GPU cannot bind its
+/// largest weight, the data does not load or has no usable example, or
+/// `OUT/merged` holds something else.
 fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     let model = plan::load_validated_checkpoint(&args.model.model)?;
     crate::note_assumed_model_type(&model.family, false);
+    // The GPU that is picked by default; with `--device cpu` the same check in
+    // `train`, on the opened device, decides.
+    if args.model.device != crate::Device::Cpu {
+        if let Some(limit) = plan::binding_limit() {
+            check_binding(args, &model.config, limit)?;
+        }
+    }
     let not_merged = why_not_merged(args, no_merge, &model);
     if not_merged.is_none() {
         model_card::check_replaceable(&args.out.join(MERGED_DIR))?;
@@ -378,6 +387,36 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
         lengths,
         not_merged,
     })
+}
+
+/// Checks that the GPU can bind the largest weight of the run, `limit` being the
+/// most bytes of one buffer that its shaders read.
+///
+/// # Errors
+///
+/// Exit code 2 when it cannot; wgpu would panic at the first step.
+pub(crate) fn check_binding(args: &TrainArgs, config: &Lfm2Config, limit: u64) -> Result<()> {
+    // A run that trains base weights holds all of them in f32.
+    let precision = if args.train_modules.eq_ignore_ascii_case("lora") {
+        weights_precision(&args.model).0
+    } else {
+        Precision::F32
+    };
+    let shape = ModelShape::from_config(args.model.model.display().to_string(), config);
+    match plan::too_large_to_bind(&shape, precision, limit) {
+        Some(why) => Err(unmet(why)),
+        None => Ok(()),
+    }
+}
+
+/// The precision of the frozen weights, and whether the user chose it.
+fn weights_precision(model: &ModelArgs) -> (Precision, &'static str) {
+    match (model.q4_weights, model.q8_weights, model.f32_weights) {
+        (true, _, _) => (Precision::Q4, "user"),
+        (_, true, _) => (Precision::Q8, "user"),
+        (_, _, true) => (Precision::F32, "user"),
+        _ => (Precision::F16, "default"),
+    }
 }
 
 /// What `finetune --json` prints: the plan, then the `train` summary, then
@@ -463,16 +502,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.data.task == crate::Task::Dpo,
         train_args.world_size,
     )?;
-    let (precision, precision_source) = match (
-        train_args.model.q4_weights,
-        train_args.model.q8_weights,
-        train_args.model.f32_weights,
-    ) {
-        (true, _, _) => (Precision::Q4, "user"),
-        (_, true, _) => (Precision::Q8, "user"),
-        (_, _, true) => (Precision::F32, "user"),
-        _ => (Precision::F16, "default"),
-    };
+    let (precision, precision_source) = weights_precision(&train_args.model);
     let pins = pinned(&train_args, user_set)?;
     let hub_model = HubModel::from_args(&train_args.model.model, revision.as_deref())?;
     let mut stages = Stages::new(!no_merge);

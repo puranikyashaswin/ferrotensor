@@ -317,6 +317,52 @@ impl ModelShape {
     }
 }
 
+/// Why a model of `shape` cannot run on a GPU whose shaders read at most
+/// `limit` bytes of one buffer (`max_storage_buffer_binding_size`), or `None`
+/// when it can. `lm_head` multiplies by its whole weight in one binding, in
+/// training and in decoding, and it is the largest weight of a decoder: the
+/// vocabulary is wider than the MLP. The frozen embedding table of the same size
+/// is looked up on the host. The device is opened with the limit its adapter
+/// reports and wgpu refuses a larger binding, so nothing that would run is
+/// refused here.
+pub(crate) fn too_large_to_bind(
+    shape: &ModelShape,
+    precision: Precision,
+    limit: u64,
+) -> Option<String> {
+    let bytes = |shape: &ModelShape, precision: Precision| {
+        let weights = shape.vocab as f64 * shape.hidden as f64;
+        (weights * precision.lm_head_bytes_per_weight()).ceil() as u64
+    };
+    let needs = bytes(shape, precision);
+    if needs <= limit {
+        return None;
+    }
+    let mut advice = Vec::new();
+    if precision == Precision::F32 && bytes(shape, Precision::F16) <= limit {
+        advice.push("train an adapter without --f32-weights".to_string());
+    }
+    if let Some(smaller) = ModelShape::documented()
+        .iter()
+        .rfind(|smaller| bytes(smaller, precision) <= limit)
+    {
+        advice.push(format!(
+            "use a model with a smaller vocabulary or width, such as HuggingFaceTB/{}",
+            smaller.name
+        ));
+    }
+    advice.push("use another GPU".to_string());
+    Some(format!(
+        "{} cannot run on this GPU: its lm_head.weight ({} x {}, {}) takes {needs} bytes, and a \
+         shader here reads at most {limit} bytes of one buffer; {}",
+        shape.name,
+        shape.vocab,
+        shape.hidden,
+        precision.as_str(),
+        advice.join(", or ")
+    ))
+}
+
 /// One training configuration.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TrainConfig {
@@ -936,6 +982,11 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
         crate::note_assumed_model_type(&ckpt.family, false);
     }
     let (adapter, budget) = machine_budget(&args.budget)?;
+    // --memory-mib plans for another machine, whose limits are not known here.
+    let limit = adapter
+        .as_ref()
+        .filter(|_| args.budget.memory_mib.is_none())
+        .map(|a| a.max_storage_buffer_binding_size);
     let pinned = Pinned {
         seq_len: args.seq_len,
         ..Pinned::default()
@@ -949,11 +1000,15 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
                 args.lora_rank,
                 pinned,
                 None,
-                None,
+                limit,
             )
             .1
         }
-        None => plan_documented(&args, budget.mib, pinned),
+        None => {
+            // --vram-mib asks what a card of that size takes, not this one.
+            let limit = limit.filter(|_| args.budget.vram_mib.is_none());
+            plan_documented(&args, budget.mib, pinned, limit)
+        }
     };
     push_common_notes(&mut report.notes, &budget);
 
@@ -1026,11 +1081,15 @@ pub(crate) fn plan_training_validated(
     ckpt: &ValidatedCheckpoint,
     precision: Precision,
     lora_rank: usize,
-    pinned: Pinned,
+    mut pinned: Pinned,
     lengths: Option<&LengthProfile>,
 ) -> Result<TrainingPlan, Box<dyn std::error::Error>> {
     let (adapter, budget) = machine_budget(flags)?;
     // The run trains on this GPU, where the trainer caps the head bound.
+    let head_bytes = pinned
+        .head_bytes
+        .unwrap_or_else(|| ferrotensor_trainer::default_head_memory_limit(ckpt.config.vocab_size));
+    pinned.head_bytes = Some(head_bytes_on(adapter.as_ref(), head_bytes));
     let (plan, mut report) = plan_model(
         ckpt,
         budget.mib,
@@ -1038,7 +1097,7 @@ pub(crate) fn plan_training_validated(
         lora_rank,
         pinned,
         lengths,
-        adapter.as_ref(),
+        adapter.as_ref().map(|a| a.max_storage_buffer_binding_size),
     );
     push_common_notes(&mut report.notes, &budget);
     Ok(TrainingPlan {
@@ -1055,6 +1114,13 @@ pub(crate) fn head_bytes_on(adapter: Option<&AdapterReport>, limit: u64) -> u64 
     adapter.map_or(limit, |a| {
         ferrotensor_trainer::head_bytes_within_binding(limit, a.max_storage_buffer_binding_size)
     })
+}
+
+/// The most bytes of one buffer that a shader of the selected GPU reads, for
+/// [`too_large_to_bind`]; `None` without a GPU.
+pub(crate) fn binding_limit() -> Option<u64> {
+    let adapter = adapters::list_adapters().into_iter().find(|a| a.selected);
+    adapter.map(|a| a.max_storage_buffer_binding_size)
 }
 
 /// The selected GPU adapter and the memory budget for it, or `None` when
@@ -1341,15 +1407,15 @@ fn plan_model(
     lora_rank: usize,
     mut pinned: Pinned,
     lengths: Option<&LengthProfile>,
-    adapter: Option<&AdapterReport>,
+    limit: Option<u64>,
 ) -> (Plan, Report) {
     let model_arg = ckpt.model_arg.clone();
     let shape = ModelShape::from_config(model_arg.clone(), &ckpt.config);
     let head_bytes = pinned
         .head_bytes
         .unwrap_or_else(|| ferrotensor_trainer::default_head_memory_limit(shape.vocab));
-    pinned.head_bytes = Some(head_bytes_on(adapter, head_bytes));
-    let plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);
+    pinned.head_bytes = Some(head_bytes);
+    let mut plan = choose_for(&shape, budget_mib, precision, lora_rank, pinned, lengths);
     let mut notes: Vec<String> = short_seq_note(&shape.name, plan.config.seq_len)
         .into_iter()
         .collect();
@@ -1374,6 +1440,8 @@ fn plan_model(
             "--checkpoint-blocks took 19% to 39% more time per step in the measured runs".into(),
         );
     }
+    let too_large = |precision| limit.and_then(|limit| too_large_to_bind(&shape, precision, limit));
+    let unbindable = too_large(precision);
     if !plan.fits && precision == Precision::F16 {
         let q8 = choose_for(
             &shape,
@@ -1383,7 +1451,7 @@ fn plan_model(
             pinned,
             lengths,
         );
-        if q8.fits {
+        if q8.fits && too_large(Precision::Q8).is_none() {
             notes.push(format!(
                 "with --weights q8 (the estimate is not calibrated for 8-bit weights) this fits: {}, {} MiB",
                 describe(&q8.config),
@@ -1398,7 +1466,7 @@ fn plan_model(
             pinned,
             lengths,
         );
-        if q4.fits {
+        if q4.fits && too_large(Precision::Q4).is_none() {
             notes.push(format!(
                 "with --weights q4 (experimental, worse held-out loss) this fits: {}, {} MiB",
                 describe(&q4.config),
@@ -1406,8 +1474,16 @@ fn plan_model(
             ));
         }
     }
+    if let Some(why) = &unbindable {
+        plan.fits = false;
+        notes.insert(0, why.clone());
+    }
     let e = &plan.estimate;
-    let verdict = if plan.fits { "fits" } else { "does not fit" };
+    let verdict = match (&unbindable, plan.fits) {
+        (Some(_), _) => "cannot run on this GPU",
+        (None, true) => "fits",
+        (None, false) => "does not fit",
+    };
     let lines = vec![
         format!(
             "model     {} ({} parameters)",
@@ -1441,7 +1517,7 @@ fn plan_model(
     (plan, report)
 }
 
-fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned) -> Report {
+fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned, limit: Option<u64>) -> Report {
     let mut models = Vec::new();
     let mut lines = vec![format!(
         "\n{:<14} {:>10}  {:<58} {:>10}  fits",
@@ -1450,7 +1526,10 @@ fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned) -> Report {
     let mut any_fits = false;
     let mut notes = Vec::new();
     for shape in ModelShape::documented() {
-        let plan = choose(&shape, budget_mib, args.weights, args.lora_rank, pinned);
+        let mut plan = choose(&shape, budget_mib, args.weights, args.lora_rank, pinned);
+        let unbindable = limit.and_then(|limit| too_large_to_bind(&shape, args.weights, limit));
+        plan.fits &= unbindable.is_none();
+        notes.extend(unbindable);
         any_fits |= plan.fits;
         notes.extend(short_seq_note(&shape.name, plan.config.seq_len));
         let model_arg = format!("path/to/{}", shape.name);
@@ -1781,6 +1860,50 @@ mod tests {
         c.precision = Precision::Q4;
         assert_eq!(estimate_peak_mib(&shape, &c).weights_mib, 1440 - 192);
         assert_eq!(estimate_peak_mib(&shape, &c).activations_mib, 2597);
+    }
+
+    /// The sizes that wgpu named when it refused the binding on llvmpipe, whose
+    /// limit is 128 MiB, and the limit an H100 reports.
+    #[test]
+    fn a_head_over_the_binding_limit_is_refused_and_one_at_it_is_not() {
+        let shape = |name: &str, hidden: usize, vocab: usize| ModelShape {
+            name: name.to_string(),
+            hidden,
+            vocab,
+            ..smollm2("SmolLM2-135M")
+        };
+        let qwen = shape("Qwen/Qwen2.5-0.5B-Instruct", 896, 151_936);
+        let llama = shape("llama", 2048, 128_256);
+        let (llvmpipe, h100) = (134_217_728, 2_147_483_644);
+        assert_eq!(
+            too_large_to_bind(&qwen, Precision::F16, llvmpipe).as_deref(),
+            Some(
+                "Qwen/Qwen2.5-0.5B-Instruct cannot run on this GPU: its lm_head.weight (151936 x \
+                 896, f16) takes 272269312 bytes, and a shader here reads at most 134217728 bytes \
+                 of one buffer; use a model with a smaller vocabulary or width, such as \
+                 HuggingFaceTB/SmolLM2-360M, or use another GPU"
+            )
+        );
+        let refused = |shape: &ModelShape, precision, limit| {
+            too_large_to_bind(shape, precision, limit).is_some()
+        };
+        assert!(refused(&llama, Precision::Q4, 525_336_575));
+        assert!(!refused(&llama, Precision::Q4, 525_336_576));
+        for precision in [Precision::F16, Precision::F32, Precision::Q4, Precision::Q8] {
+            assert!(!refused(&qwen, precision, h100));
+            assert!(!refused(&llama, precision, h100));
+        }
+        // 8-bit codes and their f16 scales are one buffer: 17 bytes for 16
+        // weights.
+        assert!(refused(&qwen, Precision::Q8, 144_643_071));
+        assert!(!refused(&qwen, Precision::Q8, 144_643_072));
+        // SmolLM2-360M takes 94 MB in f16 and 189 MB in f32.
+        let small = smollm2("SmolLM2-360M");
+        assert!(!refused(&small, Precision::F16, llvmpipe));
+        let why = too_large_to_bind(&small, Precision::F32, llvmpipe);
+        assert!(why.is_some_and(
+            |w| w.contains("; train an adapter without --f32-weights, or use a model")
+        ));
     }
 
     #[test]
