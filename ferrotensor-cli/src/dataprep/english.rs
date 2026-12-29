@@ -590,7 +590,17 @@ mod tests {
     #[test]
     #[ignore = "needs FERROTENSOR_WORDS_FIXTURE, a file of scripts/data_vs_datatrove.py words"]
     fn splits_as_spacy_does_on_a_corpus() {
-        let path = std::env::var("FERROTENSOR_WORDS_FIXTURE").expect("FERROTENSOR_WORDS_FIXTURE");
+        let Some(path) = std::env::var_os("FERROTENSOR_WORDS_FIXTURE") else {
+            assert!(
+                std::env::var("FERROTENSOR_REQUIRE_FIXTURES")
+                    .ok()
+                    .as_deref()
+                    != Some("1"),
+                "FERROTENSOR_WORDS_FIXTURE is required when FERROTENSOR_REQUIRE_FIXTURES=1"
+            );
+            eprintln!("skipped: FERROTENSOR_WORDS_FIXTURE is not set");
+            return;
+        };
         let english = English::new();
         let text = std::fs::read_to_string(&path).expect("read the fixture");
         let mut lines = 0;
