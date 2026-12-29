@@ -634,6 +634,244 @@ fn print_error_by_seed(ctx: &WgpuContext, engine: &ComputeEngine, spec: LoopSpec
     }
 }
 
+/// Which side computes a part of a step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Kernel,
+    Ops,
+}
+
+/// One step of the loop kernel with neither gate, activation nor residual:
+/// `norm(h) * s @ w + b`.
+fn kernel_linear(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    (h, s, w, b): (&[f32], &[f32], &[f32], &[f32]),
+    eps: f32,
+) -> Vec<f32> {
+    let hidden = s.len();
+    let t = [
+        UnifiedTensor::new(ctx, h, &[h.len() / hidden, hidden]),
+        UnifiedTensor::new(ctx, s, &[hidden]),
+        UnifiedTensor::new(ctx, w, &[hidden, hidden]),
+        UnifiedTensor::new(ctx, b, &[hidden]),
+    ];
+    let one = LoopSpec {
+        eps,
+        ..spec(1, LoopAct::Identity, false)
+    };
+    gpu_forward(ctx, engine, &t, one)
+}
+
+fn identity(hidden: usize) -> Vec<f32> {
+    let mut w = vec![0.0; hidden * hidden];
+    w.iter_mut().step_by(hidden + 1).for_each(|x| *x = 1.0);
+    w
+}
+
+/// The normalized rows of `h`. The kernel's come out of a step whose matrix is
+/// the identity, so its products only add zeros.
+fn norm_by(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    side: Side,
+    case: &Case,
+    h: &[f32],
+) -> Vec<f32> {
+    let hidden = case.hidden;
+    if side == Side::Kernel {
+        let zeros = vec![0.0; hidden];
+        let inputs = (h, &case.values[S][..], &identity(hidden)[..], &zeros[..]);
+        return kernel_linear(ctx, engine, inputs, EPS);
+    }
+    let shape = [h.len() / hidden, hidden];
+    let out = UnifiedTensor::empty(ctx, &shape);
+    let s = UnifiedTensor::new(ctx, &case.values[S], &[hidden]);
+    engine.rms_norm_eps(ctx, &UnifiedTensor::new(ctx, h, &shape), &s, &out, EPS);
+    host(ctx, &out)
+}
+
+/// `n @ w + b`. The kernel gets each row of `n` as the scale of a row of ones,
+/// whose norm without an epsilon is exactly 1.
+fn linear_by(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    side: Side,
+    n: &[f32],
+    (w, b): (&[f32], &[f32]),
+) -> Vec<f32> {
+    let hidden = b.len();
+    if side == Side::Kernel {
+        let ones = vec![1.0; hidden];
+        return n
+            .chunks_exact(hidden)
+            .flat_map(|row| kernel_linear(ctx, engine, (&ones, row, w, b), 0.0))
+            .collect();
+    }
+    let rows = n.len() / hidden;
+    let shape = [rows, hidden];
+    let (product, sum) = (
+        UnifiedTensor::empty(ctx, &shape),
+        UnifiedTensor::empty(ctx, &shape),
+    );
+    let w = UnifiedTensor::new(ctx, w, &[hidden, hidden]);
+    engine.matmul(ctx, &UnifiedTensor::new(ctx, n, &shape), &w, &product);
+    let b = UnifiedTensor::new(ctx, &b.repeat(rows), &shape);
+    engine.add(ctx, &product, &b, &sum);
+    host(ctx, &sum)
+}
+
+/// `relu(silu(g) * a)` by the ordinary ops.
+fn gate_by_ops(ctx: &WgpuContext, engine: &ComputeEngine, g: &[f32], a: &[f32]) -> Vec<f32> {
+    let shape = [a.len()];
+    let (gated, out) = (
+        UnifiedTensor::empty(ctx, &shape),
+        UnifiedTensor::empty(ctx, &shape),
+    );
+    engine.silu_gate_fused(
+        ctx,
+        &UnifiedTensor::new(ctx, g, &shape),
+        &UnifiedTensor::new(ctx, a, &shape),
+        &gated,
+    );
+    engine.relu(ctx, &gated, &out);
+    host(ctx, &out)
+}
+
+/// Prints which sum of a step loses accuracy, over 32 gated ReLU cases: the
+/// error of the norm and of the products of each side on the same inputs, and
+/// the error after eight steps for each pairing of the kernel's and the
+/// ordinary ops' norm and products, with the gate always by the ordinary ops.
+fn print_error_by_part(ctx: &WgpuContext, engine: &ComputeEngine) {
+    const SEEDS: usize = 32;
+    const SIDES: [(Side, &str); 2] = [(Side::Kernel, "kernel"), (Side::Ops, "ops")];
+    let whole = spec(8, LoopAct::Relu, false);
+    // Per side: mean square and largest error of the norm, of the common factor
+    // of a normalized row, and of the products.
+    let mut squares = [[0.0f64; 3]; 2];
+    let mut largest = [[0.0f64; 3]; 2];
+    // Per pairing: the errors after eight steps.
+    let mut chains: [Vec<(f64, f64)>; 4] = Default::default();
+    let (mut exact_ones, mut kernel_bits, mut ops_bits) = (0, 0, 0);
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+    for seed in 0..SEEDS {
+        let case = Case::new(5, 64, true, 11 + 100 * seed as u64);
+        let p = case.reference();
+        let hidden = case.hidden;
+        let matrices = [(W, B), (WG, BG)];
+        let mut state = case.values[H].clone();
+        let zeros = vec![0.0; hidden];
+        for _ in 0..whole.steps {
+            let state64: Vec<f64> = state.iter().map(|&x| f64::from(x)).collect();
+            let rows: Vec<Step> = state64
+                .chunks_exact(hidden)
+                .map(|h| step(&p, h, whole))
+                .collect();
+            let want: Vec<f64> = rows.iter().flat_map(|r| r.n.clone()).collect();
+            // The same input for the products of both sides.
+            let n: Vec<f32> = want.iter().map(|&x| x as f32).collect();
+            let back = linear_by(ctx, engine, Side::Kernel, &n, (&identity(hidden), &zeros));
+            exact_ones += usize::from(same(&back, &n));
+            for (at, (side, _)) in SIDES.into_iter().enumerate() {
+                let mut keep = |part: usize, errors: &[f64]| {
+                    let sum: f64 = errors.iter().map(|e| e * e).sum();
+                    squares[at][part] += sum / errors.len() as f64;
+                    let top = errors.iter().fold(0.0f64, |m, e| m.max(e.abs()));
+                    largest[at][part] = largest[at][part].max(top);
+                };
+                let got = norm_by(ctx, engine, side, &case, &state);
+                let errors: Vec<f64> = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(&got, want)| f64::from(got) - want)
+                    .collect();
+                keep(0, &errors);
+                let factors: Vec<f64> = errors
+                    .chunks_exact(hidden)
+                    .zip(want.chunks_exact(hidden))
+                    .map(|(e, w)| {
+                        let along: f64 = e.iter().zip(w).map(|(e, w)| e * w).sum();
+                        along / w.iter().map(|w| w * w).sum::<f64>()
+                    })
+                    .collect();
+                keep(1, &factors);
+                let mut errors = Vec::new();
+                for (matrix, bias) in matrices {
+                    let weights = (&case.values[matrix][..], &case.values[bias][..]);
+                    let got = linear_by(ctx, engine, side, &n, weights);
+                    for (got, n) in got.chunks_exact(hidden).zip(n.chunks_exact(hidden)) {
+                        let n: Vec<f64> = n.iter().map(|&x| f64::from(x)).collect();
+                        let want = row_matmul(&n, &p[matrix], &p[bias]);
+                        errors.extend(got.iter().zip(&want).map(|(&g, w)| f64::from(g) - w));
+                    }
+                }
+                keep(2, &errors);
+            }
+            state = rows
+                .iter()
+                .flat_map(|r| r.next.iter().map(|&x| x as f32))
+                .collect();
+        }
+        let want = reference_forward(&p, hidden, whole);
+        for (at, chain) in chains.iter_mut().enumerate() {
+            let (norm, products) = (SIDES[at / 2].0, SIDES[at % 2].0);
+            let mut x = case.values[H].clone();
+            for _ in 0..whole.steps {
+                let n = norm_by(ctx, engine, norm, &case, &x);
+                let [a, g] = matrices.map(|(matrix, bias)| {
+                    let weights = (&case.values[matrix][..], &case.values[bias][..]);
+                    linear_by(ctx, engine, products, &n, weights)
+                });
+                x = gate_by_ops(ctx, engine, &g, &a);
+            }
+            chain.push((rms_error(&x, &want), worst(&x, &want)));
+            if at == 0 {
+                let kernel = gpu_forward(ctx, engine, &case.upload(ctx), whole);
+                kernel_bits += usize::from(same(&x, &kernel));
+            } else if at == 3 {
+                ops_bits += usize::from(same(&x, &ordinary_ops(ctx, engine, &case, whole)));
+            }
+        }
+    }
+    let steps = SEEDS * whole.steps as usize;
+    eprintln!("error by part, gated true {whole:?}, {SEEDS} seeds, {steps} single steps:");
+    eprintln!("  the kernel's products got the chosen n exactly: {exact_ones} of {steps}");
+    eprintln!("  kernel parts chained end in the kernel's bits: {kernel_bits} of {SEEDS}");
+    eprintln!("  ops parts chained end in the ops' bits: {ops_bits} of {SEEDS}");
+    for (part, name) in ["norm", "norm, factor of a row", "products"]
+        .into_iter()
+        .enumerate()
+    {
+        let rms = [0, 1].map(|side| (squares[side][part] / steps as f64).sqrt());
+        eprintln!(
+            "  {name}: root mean square (largest), kernel {:.2e} ({:.2e}), ops {:.2e} ({:.2e}), \
+             ratio {:.2}",
+            rms[0],
+            largest[0][part],
+            rms[1],
+            largest[1][part],
+            rms[0] / rms[1]
+        );
+    }
+    for (at, chain) in chains.iter().enumerate() {
+        let ratio: f64 = chain
+            .iter()
+            .zip(&chains[3])
+            .map(|(x, ops)| (x.0 / ops.0).ln())
+            .sum();
+        let worse = chain.iter().zip(&chains[3]).filter(|(x, ops)| x.0 > ops.0);
+        eprintln!(
+            "  eight steps, norm by {}, products by {}: worse than all ops {} of {SEEDS}, \
+             geometric mean of the ratio {:.2}, largest error {:.1e}",
+            SIDES[at / 2].1,
+            SIDES[at % 2].1,
+            worse.count(),
+            (ratio / SEEDS as f64).exp(),
+            chain.iter().fold(0.0f64, |m, x| m.max(x.1))
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn forward_equals_the_ordinary_ops_and_the_reference() {
@@ -664,6 +902,7 @@ fn forward_equals_the_ordinary_ops_and_the_reference() {
     let case = Case::new(5, 64, true, 11);
     print_error_by_step(&ctx, &engine, &case, spec(8, LoopAct::Relu, false));
     print_error_by_seed(&ctx, &engine, spec(8, LoopAct::Relu, false));
+    print_error_by_part(&ctx, &engine);
     // All three are printed before any assert, so a failing run reports them.
     for (what, seen) in [
         ("loop kernel vs ordinary ops", &kernel_to_ops),
