@@ -157,6 +157,9 @@ pub struct Sequence {
     states: Option<[u32; 2]>,
     /// The tokens that the one has gone through, and the other.
     seen: [usize; 2],
+    /// Verification scratch generation saved by the most recent `run()` when this
+    /// sequence ran with `Wanted::All` and more than one token.
+    verify_gen: Option<u64>,
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
     /// The tokens of its prompt.
@@ -187,7 +190,6 @@ impl Sequence {
 
     /// The places of its state as a whole, for a model that has one: that of the state, and
     /// that for what a step makes of it.
-    #[cfg(test)]
     pub(super) fn states(&self) -> Option<[u32; 2]> {
         self.states
     }
@@ -201,6 +203,21 @@ impl Sequence {
     /// Takes note that a step with `rows` more tokens has made the state after them.
     pub(super) fn ran(&mut self, rows: usize) {
         self.seen[1] = self.len() + rows;
+    }
+
+    /// Sequence length after the most recent step (`self.len() + ran_rows`).
+    pub(super) fn ran_end(&self) -> usize {
+        self.seen[1]
+    }
+
+    /// Records the verification scratch generation for the most recent step.
+    pub(super) fn set_verify_gen(&mut self, gen: Option<u64>) {
+        self.verify_gen = gen;
+    }
+
+    /// Verification scratch generation saved by the most recent step, if any.
+    pub(super) fn verify_gen(&self) -> Option<u64> {
+        self.verify_gen
     }
 
     /// The state that the last step made is that of the sequence, if it is the one after
@@ -410,6 +427,7 @@ impl PageBook {
             places: vec![Places::new(); self.groups.len()],
             states: None,
             seen: [0; 2],
+            verify_gen: None,
             reserved: need,
             prompt: prompt.len(),
             turn: self.clock,
@@ -542,6 +560,16 @@ impl PageBook {
                 places.push(Some(self.take(g)));
             }
         }
+    }
+
+    /// Positions already committed in `group` for a sequence of `len` tokens.
+    pub(super) fn group_filled_len(&self, group: usize, len: usize) -> usize {
+        self.groups[group].filled_len(len)
+    }
+
+    /// Physical page at logical index `page` of `group` for `sequence`, if held.
+    pub(super) fn page_at(&self, sequence: &Sequence, group: usize, page: usize) -> Option<u32> {
+        sequence.places.get(group)?.get(page).copied().flatten()
     }
 
     /// Releases every page of `sequence` past its committed length (`sequence.len()`),

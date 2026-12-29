@@ -53,6 +53,8 @@ use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+pub(crate) mod qwen35;
+
 pub use crate::family::Architecture;
 
 /// Whether the parameter `name` (a Hugging Face name such as
@@ -74,7 +76,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
-        "attn" | "attention" => &["self_attn"],
+        "attn" | "attention" => &["self_attn", "linear_attn"],
         "mlp" => &[".mlp.", ".feed_forward."],
         "head" => &["lm_head"],
         other => return name.contains(other),
