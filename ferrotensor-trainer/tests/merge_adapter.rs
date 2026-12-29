@@ -605,3 +605,97 @@ fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_preserves_all_base_tem
     );
     std::fs::remove_file(base_dir.path().join("chat_template.json")).unwrap();
 }
+
+#[test]
+fn b4_export_gguf_ignores_chat_template_json_like_loader() {
+    let base_dir = TempDir::new("b4-gguf-chat-template-json");
+    write_tiny_llama(base_dir.path());
+    let mut cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(base_dir.path().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    cfg["max_position_embeddings"] = serde_json::json!(128);
+    std::fs::write(base_dir.path().join("config.json"), cfg.to_string()).unwrap();
+    let bl = serde_json::json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
+    });
+    let mut vocab = serde_json::Map::new();
+    for id in 0..(VOCAB - 2) {
+        vocab.insert(format!("t{id}"), serde_json::json!(id));
+    }
+    vocab.insert("<|im_start|>".to_string(), serde_json::json!(VOCAB - 2));
+    vocab.insert("<|im_end|>".to_string(), serde_json::json!(VOCAB - 1));
+    let tok_json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "normalizer": null,
+        "pre_tokenizer": bl, "post_processor": bl, "decoder": bl,
+        "added_tokens": [
+            {"id": VOCAB - 2, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": VOCAB - 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
+    });
+    std::fs::write(base_dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"eos_token": "<|im_end|>"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        r#"{"chat_template": "ONLY_JSON_TEMPLATE:{{ messages[0]['content'] }}"}"#,
+    )
+    .unwrap();
+
+    // Loader ignores chat_template.json and trains with built-in ChatML.
+    let loader_tok =
+        ferrotensor_loader::Tokenizer::from_file(base_dir.path().join("tokenizer.json")).unwrap();
+    assert!(!loader_tok.has_released_chat_template());
+    assert_eq!(loader_tok.training_chat_template_slug(), "chatml");
+
+    // Without an adapter, export-gguf must NOT export chat_template.json.
+    let out_base = base_dir.path().join("base.gguf");
+    let base_report = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "b4-base",
+        None,
+        &out_base,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(
+        !base_report.has_chat_template,
+        "base with only chat_template.json must not export a template that the loader never reads"
+    );
+    let base_bytes = std::fs::read(&out_base).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&base_bytes).contains("ONLY_JSON_TEMPLATE"),
+        "GGUF must not carry chat_template.json text"
+    );
+
+    // With a ChatML-trained adapter, export-gguf must export the trained ChatML template, not chat_template.json.
+    let mut ckpt = adapter(&[(
+        "model.layers.0.self_attn.q_proj".to_string(),
+        HIDDEN,
+        HIDDEN,
+    )]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+    let out_lora = base_dir.path().join("lora.gguf");
+    let lora_report = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "b4-lora",
+        Some(&ckpt),
+        &out_lora,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(lora_report.has_chat_template);
+    let lora_text = String::from_utf8_lossy(&std::fs::read(&out_lora).unwrap()).into_owned();
+    assert!(
+        !lora_text.contains("ONLY_JSON_TEMPLATE"),
+        "GGUF with trained adapter must not carry unused chat_template.json text"
+    );
+    assert!(
+        lora_text.contains("<|im_start|>assistant"),
+        "GGUF with trained ChatML adapter must export the trained ChatML template"
+    );
+}

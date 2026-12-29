@@ -105,6 +105,28 @@ impl ChatTemplate {
         self
     }
 
+    /// Extracts the primary chat template text from optional
+    /// `chat_template.jinja` and `tokenizer_config.json` contents using the
+    /// loader's exact precedence: `chat_template.jinja` (even if blank), else
+    /// the `"chat_template"` string or `"default"` list entry of
+    /// `tokenizer_config.json`.
+    ///
+    /// # Errors
+    /// A [`LoaderError`] for invalid JSON in `tokenizer_config`.
+    pub fn primary_source_from_texts(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+    ) -> Result<Option<String>, LoaderError> {
+        if let Some(text) = jinja_file {
+            return Ok(Some(text.to_owned()));
+        }
+        let config: Value = match tokenizer_config {
+            Some(text) => serde_json::from_str(text)?,
+            None => Value::None,
+        };
+        Ok(primary_source_from_config(&config))
+    }
+
     /// Reads a model's chat template from optional text sources:
     /// `chat_template.jinja`, else `tokenizer_config.json`, else a fallback
     /// template string (such as GGUF `tokenizer.chat_template`), returning both
@@ -121,30 +143,16 @@ impl ChatTemplate {
             Some(text) => serde_json::from_str(text)?,
             None => Value::None,
         };
-        let named = config.get("chat_template");
-        // A list holds a template by name for each use.
-        let by_name = |wanted: &str| {
-            let list = named.and_then(Value::as_list).unwrap_or_default();
-            list.iter()
-                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
-                .and_then(|entry| entry.get("template"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let whole = match jinja_file {
-            Some(text) => Some(text.to_owned()),
-            None => named
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| by_name("default"))
-                .or_else(|| fallback_template.map(str::to_owned)),
-        };
+        let whole = jinja_file
+            .map(str::to_owned)
+            .or_else(|| primary_source_from_config(&config))
+            .or_else(|| fallback_template.map(str::to_owned));
         let Some(source) = whole else {
             return Ok(None);
         };
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
         if jinja_file.is_none() {
-            if let Some(tool_source) = by_name("tool_use") {
+            if let Some(tool_source) = named_template(&config, "tool_use") {
                 match parse::parse(&tool_source) {
                     Ok(stmts) => template.with_tools = Some(Arc::new(stmts)),
                     Err(e) => eprintln!("warning: cannot parse tool_use chat template: {e}"),
@@ -382,6 +390,25 @@ fn any_expr(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool {
 /// Runs a template with nothing but `variables`.
 fn run(body: &[Stmt], variables: &[(String, Value)], now: u64) -> Result<String, TemplateError> {
     eval::Machine::new(variables, now).run(body)
+}
+
+fn named_template(config: &Value, wanted: &str) -> Option<String> {
+    config
+        .get("chat_template")
+        .and_then(Value::as_list)?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
+        .and_then(|entry| entry.get("template"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn primary_source_from_config(config: &Value) -> Option<String> {
+    config
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| named_template(config, "default"))
 }
 
 /// The special tokens of a `tokenizer_config.json`: every `..._token` that is a

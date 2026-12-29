@@ -134,48 +134,54 @@ impl<'a> Machine<'a> {
         msg_ptrs: Vec<Option<usize>>,
     ) -> Self {
         let len = msg_ptrs.len();
-        let mut ptrs = HashMap::with_capacity(len);
-        for (idx, p) in msg_ptrs.into_iter().enumerate() {
-            if let Some(addr) = p {
-                ptrs.insert(addr, idx);
-            }
-        }
-        Self {
-            context,
-            scopes: vec![Scope::new()],
-            namespaces: Vec::new(),
-            calls: 0,
-            steps: 0,
-            now,
-            capture_depth: 0,
-            span_tracker: Some(SpanTracker {
-                ptrs,
-                spans: vec![None; len],
-                ambiguous: vec![false; len],
-                generation_spans: vec![None; len],
-                gen_ambiguous: vec![false; len],
-                active_msg: None,
-            }),
-        }
+        let ptrs = msg_ptrs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.map(|addr| (addr, idx)))
+            .collect();
+        let mut m = Self::new(context, now);
+        m.span_tracker = Some(SpanTracker {
+            ptrs,
+            spans: vec![None; len],
+            ambiguous: vec![false; len],
+            generation_spans: vec![None; len],
+            gen_ambiguous: vec![false; len],
+            active_msg: None,
+        });
+        m
     }
 
     pub(super) fn take_spans(&mut self) -> super::MessageSpans {
-        let Some(tracker) = self.span_tracker.take() else {
+        let Some(t) = self.span_tracker.take() else {
             return super::MessageSpans::default();
         };
-        let turns = tracker
-            .spans
-            .into_iter()
-            .zip(tracker.ambiguous)
-            .map(|(span, amb)| if amb { None } else { span })
-            .collect();
-        let generations = tracker
-            .generation_spans
-            .into_iter()
-            .zip(tracker.gen_ambiguous)
-            .map(|(span, amb)| if amb { None } else { span })
-            .collect();
-        super::MessageSpans { turns, generations }
+        let resolve = |spans: Vec<Option<(usize, usize)>>, amb: Vec<bool>| {
+            spans
+                .into_iter()
+                .zip(amb)
+                .map(|(span, a)| (!a).then_some(span).flatten())
+                .collect()
+        };
+        super::MessageSpans {
+            turns: resolve(t.spans, t.ambiguous),
+            generations: resolve(t.generation_spans, t.gen_ambiguous),
+        }
+    }
+
+    fn record_span(
+        slots: &mut [Option<(usize, usize)>],
+        ambiguous: &mut [bool],
+        idx: usize,
+        start: usize,
+        end: usize,
+    ) {
+        if end > start {
+            if slots[idx].is_some() {
+                ambiguous[idx] = true;
+            } else {
+                slots[idx] = Some((start, end));
+            }
+        }
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -382,13 +388,13 @@ impl<'a> Machine<'a> {
                 let flow = self.scoped(Scope::new(), body, out);
                 let end = out.len();
                 if let (Some(idx), Some(tracker)) = (tracked_gen, self.span_tracker.as_mut()) {
-                    if end > start {
-                        if tracker.generation_spans[idx].is_some() {
-                            tracker.gen_ambiguous[idx] = true;
-                        } else {
-                            tracker.generation_spans[idx] = Some((start, end));
-                        }
-                    }
+                    Self::record_span(
+                        &mut tracker.generation_spans,
+                        &mut tracker.gen_ambiguous,
+                        idx,
+                        start,
+                        end,
+                    );
                 }
                 return flow;
             }
@@ -481,13 +487,7 @@ impl<'a> Machine<'a> {
                 tracker.active_msg = prev;
             }
             if let (Some(idx), Some(tracker)) = (tracked_idx, self.span_tracker.as_mut()) {
-                if end > start {
-                    if tracker.spans[idx].is_some() {
-                        tracker.ambiguous[idx] = true;
-                    } else {
-                        tracker.spans[idx] = Some((start, end));
-                    }
-                }
+                Self::record_span(&mut tracker.spans, &mut tracker.ambiguous, idx, start, end);
             }
             if let Flow::Break = flow? {
                 break;

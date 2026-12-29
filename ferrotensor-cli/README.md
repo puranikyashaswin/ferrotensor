@@ -1832,7 +1832,9 @@ query heads per KV head, keeps f32 either way, and so does every layer on a
 device whose adapter lacks the f16 loads in shaders (wgpu's
 `SHADER_F16_IN_F32` downlevel flag).
 
-The chat template is picked from the special tokens of the tokenizer:
+When the model ships a Jinja chat template (`chat_template.jinja` or
+`tokenizer_config.json`), `chat` uses it first; otherwise it picks a built-in
+template from the special tokens of the tokenizer:
 
 | Template | Tokens the tokenizer must have | End of a turn |
 |---|---|---|

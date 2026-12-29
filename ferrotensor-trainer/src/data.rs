@@ -284,7 +284,6 @@ impl TextDataset {
         }
 
         let content = fs::read_to_string(path)?;
-        let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
         let lines: Vec<(usize, &str)> = content
             .lines()
             .enumerate()
@@ -308,7 +307,12 @@ impl TextDataset {
                 use_chat_template,
                 max_len,
             )
-            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {}: {e}", line_no + 1),
+                )
+            })
         })?;
         let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
         Ok(Self::owned(samples))
@@ -557,10 +561,10 @@ impl TextDataset {
 /// Tokenize one SFT pair into a response-masked example of at most
 /// `max_len` input tokens.
 ///
-/// With `use_chat_template` the prompt is wrapped in the tokenizer's chat
-/// template ([`Tokenizer::chat_template_or_chatml`]) and the response is
-/// followed by the end-of-turn token, so the model also
-/// learns where to stop. The response is tokenized without special tokens.
+/// With `use_chat_template` the exchange is formatted with the model's shipped
+/// Jinja chat template when present, else the detected built-in template or
+/// ChatML ([`Tokenizer::encode_exchange_in_context`]), and the response ends
+/// on a chat stop token so the model learns where to stop.
 /// Long examples are truncated at the end (the prompt is kept whole);
 /// examples whose prompt leaves no room for a response token are dropped
 /// (`Ok(None)`).
@@ -907,14 +911,14 @@ pub enum ChatLoss {
 ///
 /// # Errors
 ///
-/// If the tokenizer fails on the row, or (when no released chat template is
-/// present) does not turn `<|im_end|>` into its end-of-turn id or has a
-/// built-in chat template other than ChatML for a conversation row.
+/// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
+/// end-of-turn id, or has a chat template other than ChatML and the row is a
+/// conversation.
 // [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
 //
-// An exchange is rendered with [`render_sft_row`]. A conversation uses the
-// model's released Jinja chat template when present, masking assistant turns;
-// otherwise it is rendered turn by turn in ChatML.
+// An exchange is rendered with [`render_sft_row`]. A conversation is rendered
+// turn by turn as `ferrotensor chat` renders a running ChatML conversation:
+// `<|im_start|>role\ntext<|im_end|>\n` for each message.
 pub fn append_chat_row(
     tokenizer: &Tokenizer,
     row: &ChatRow,
@@ -937,41 +941,6 @@ pub fn append_chat_row(
             tokens.extend(response);
         }
         ChatRow::Conversation(messages) => {
-            if tokenizer.has_released_chat_template() {
-                if messages.is_empty() {
-                    return Ok(());
-                }
-                let pairs: Vec<(&str, &str)> = messages
-                    .iter()
-                    .map(|m| (m.role.name(), m.content.as_str()))
-                    .collect();
-                let (full_raw, spans) = tokenizer
-                    .render_released_messages_with_spans(&pairs, false)?
-                    .ok_or_else(|| "missing released chat template".to_string())?;
-                let trimmed_full = tokenizer.strip_released_turn_trailing_sep(&full_raw);
-                let (row_tokens, offsets) =
-                    tokenizer.encode_released_prompt_with_offsets(trimmed_full)?;
-                if on_all == 1 {
-                    mask.resize(mask.len() + row_tokens.len(), 1);
-                    tokens.extend(row_tokens);
-                    return Ok(());
-                }
-                let row_mask = mask_released_conversation_turns(
-                    tokenizer,
-                    &ConversationRender {
-                        messages,
-                        pairs: &pairs,
-                        full_raw: &full_raw,
-                        trimmed_full,
-                        spans: &spans,
-                        row_tokens: &row_tokens,
-                        offsets: &offsets,
-                    },
-                )?;
-                mask.extend(row_mask);
-                tokens.extend(row_tokens);
-                return Ok(());
-            }
             let other = tokenizer
                 .chat_template()
                 .filter(|template| *template != ChatTemplate::ChatMl);
@@ -1007,164 +976,6 @@ pub fn append_chat_row(
         }
     }
     Ok(())
-}
-
-struct ConversationRender<'a> {
-    messages: &'a [ChatMessage],
-    pairs: &'a [(&'a str, &'a str)],
-    full_raw: &'a str,
-    trimmed_full: &'a str,
-    spans: &'a ferrotensor_loader::chat_template::MessageSpans,
-    row_tokens: &'a [u32],
-    offsets: &'a [(usize, usize)],
-}
-
-/// Computes a validated per-token supervision mask for every assistant turn of
-/// a released-template conversation in one `O(N)` pass over token byte offsets.
-fn mask_released_conversation_turns(
-    tokenizer: &Tokenizer,
-    render: &ConversationRender<'_>,
-) -> Result<Vec<u8>, String> {
-    if render.offsets.len() != render.row_tokens.len() {
-        return Err("tokenizer did not return byte offsets for every token".to_string());
-    }
-    let first_assistant = render
-        .messages
-        .iter()
-        .position(|m| m.role == ChatRole::Assistant)
-        .ok_or_else(|| "conversation has no assistant turn".to_string())?;
-    if first_assistant == 0 {
-        return Err("conversation has no prompt before the first assistant turn".to_string());
-    }
-    let (_, gen_header, role_header) =
-        tokenizer.released_generation_header(&render.pairs[..first_assistant])?;
-
-    let mut row_mask = vec![0u8; render.row_tokens.len()];
-    let mut prev_turn_end = 0usize;
-    let mut tok_cursor = 0usize;
-    for (k, msg) in render.messages.iter().enumerate() {
-        if msg.role != ChatRole::Assistant {
-            if let Some((s, e)) = render.spans.turns.get(k).copied().flatten() {
-                if s < prev_turn_end || e < s {
-                    return Err(format!(
-                        "chat template message {k} rendered out of order ({s}..{e} after {prev_turn_end})"
-                    ));
-                }
-                prev_turn_end = e;
-            }
-            continue;
-        }
-        let (turn_start, turn_end) =
-            render
-                .spans
-                .turns
-                .get(k)
-                .copied()
-                .flatten()
-                .ok_or_else(|| {
-                    format!("chat template did not emit a trackable span for assistant turn {k}")
-                })?;
-        if turn_start < prev_turn_end || turn_end <= turn_start || turn_end > render.full_raw.len()
-        {
-            return Err(format!(
-                "chat template assistant turn {k} span {turn_start}..{turn_end} overlaps or is out of bounds"
-            ));
-        }
-        let next_turn_start = render.spans.turns[k + 1..]
-            .iter()
-            .flatten()
-            .map(|&(s, _)| s)
-            .next()
-            .unwrap_or(render.trimmed_full.len())
-            .min(render.trimmed_full.len());
-        let (reply_start, raw_end) = Tokenizer::released_assistant_reply_span(
-            render.full_raw,
-            turn_start,
-            turn_end,
-            render.spans.generations.get(k).copied().flatten(),
-            &gen_header,
-            &role_header,
-        )?;
-        let bounded_end = raw_end.min(next_turn_start);
-        if bounded_end <= reply_start {
-            return Err(format!(
-                "chat template assistant turn {k} produced an empty reply span"
-            ));
-        }
-        let supervised_slice = tokenizer
-            .strip_released_turn_trailing_sep(&render.trimmed_full[reply_start..bounded_end]);
-        let reply_end = reply_start + supervised_slice.len();
-        if reply_end <= reply_start {
-            return Err(format!(
-                "chat template assistant turn {k} has no supervised bytes after border validation"
-            ));
-        }
-        while tok_cursor < render.offsets.len() {
-            let (_, oe) = render.offsets[tok_cursor];
-            if oe <= reply_start {
-                tok_cursor += 1;
-            } else {
-                break;
-            }
-        }
-        let mut marked = 0usize;
-        while tok_cursor < render.offsets.len() {
-            let (os, oe) = render.offsets[tok_cursor];
-            if os == 0 && oe == 0 {
-                tok_cursor += 1;
-                continue;
-            }
-            if os >= reply_end {
-                break;
-            }
-            if os < turn_start || oe > next_turn_start {
-                return Err(format!(
-                    "token {tok_cursor} ({os}..{oe}) straddles turn border for assistant turn {k} ({turn_start}..{next_turn_start})"
-                ));
-            }
-            if os < reply_end && oe > reply_end {
-                if render
-                    .full_raw
-                    .get(reply_end..oe)
-                    .is_some_and(|s| s.bytes().all(|b| b == b'\r' || b == b'\n'))
-                {
-                    row_mask[tok_cursor] = 1;
-                    marked += 1;
-                    tok_cursor += 1;
-                    continue;
-                }
-                return Err(format!(
-                    "token {tok_cursor} ({os}..{oe}) straddles reply end border {reply_end} for assistant turn {k}"
-                ));
-            }
-            if os < reply_start && oe > reply_start {
-                if oe <= reply_end
-                    && render
-                        .full_raw
-                        .get(os..reply_start)
-                        .is_some_and(|s| s.chars().all(char::is_whitespace))
-                {
-                    row_mask[tok_cursor] = 1;
-                    marked += 1;
-                } else {
-                    return Err(format!(
-                        "token {tok_cursor} ({os}..{oe}) straddles reply start border {reply_start} for assistant turn {k}"
-                    ));
-                }
-            } else {
-                row_mask[tok_cursor] = 1;
-                marked += 1;
-            }
-            tok_cursor += 1;
-        }
-        if marked == 0 {
-            return Err(format!(
-                "chat template assistant turn {k} produced zero supervised tokens"
-            ));
-        }
-        prev_turn_end = turn_end;
-    }
-    Ok(row_mask)
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
