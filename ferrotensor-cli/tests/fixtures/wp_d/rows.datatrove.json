@@ -1,0 +1,13 @@
+{
+ "made_by": "datatrove 0.11.0, spacy 3.8.21, numpy 2.6.0",
+ "kind": "rows",
+ "exact_duplicate": [],
+ "near_duplicate": [
+  [
+   "rows.jsonl:1",
+   [
+    "rows.jsonl:2"
+   ]
+  ]
+ ]
+}

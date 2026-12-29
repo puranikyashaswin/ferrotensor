@@ -313,6 +313,105 @@ fn no_duplicate_lies_on_both_sides_of_the_split() {
     assert_eq!(report["exact_duplicates"].as_u64(), Some(duplicates));
 }
 
+/// The clusters of `dropped.jsonl` as `[kept, [dropped...]]` by file name and line, sorted.
+fn clusters(out: &Path, reason: &str) -> Vec<(String, Vec<String>)> {
+    let place = |d: &serde_json::Value| {
+        let file = Path::new(d["file"].as_str().expect("file"))
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        format!("{file}:{}", d["line"])
+    };
+    let mut kept: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for d in lines(&out.join("dropped.jsonl")) {
+        if d["reason"] == reason {
+            kept.entry(place(&d["duplicate_of"]))
+                .or_default()
+                .push(place(&d));
+        }
+    }
+    kept.into_iter().collect()
+}
+
+/// The clusters that DataTrove 0.11.0 made of a fixture (`scripts/data_vs_datatrove.py run`).
+/// `documents.jsonl` holds documents of allenai/c4 (en, train shard 00000, revision
+/// 1588ec454efa1a09f29cd18ddd04fe05fc8653a2, ODC-BY 1.0) that form seven near-duplicate
+/// clusters there and 30 that form none, with a byte order mark, an exact duplicate in other
+/// case and spacing, a broken line and a blank one; `rows.jsonl` holds written rows.
+fn datatrove_clusters(name: &str, reason: &str) -> Vec<(String, Vec<String>)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/wp_d")
+        .join(name);
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+    assert_eq!(
+        json["made_by"],
+        "datatrove 0.11.0, spacy 3.8.21, numpy 2.6.0"
+    );
+    let mut out: Vec<(String, Vec<String>)> =
+        serde_json::from_value(json[reason].clone()).expect("clusters");
+    out.sort();
+    out
+}
+
+#[test]
+fn near_and_exact_clusters_are_datatroves() {
+    for (name, expected) in [
+        ("documents.jsonl", "documents.datatrove.json"),
+        ("rows.jsonl", "rows.datatrove.json"),
+    ] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wp_d")
+            .join(name);
+        let dir = common::TempDir::new("wp-d-datatrove");
+        let out = dir.path().join("out");
+        let report = data(&[&fixture], &out, &["--eval-fraction", "0.1"]);
+        assert_sum(&report);
+        for reason in ["exact_duplicate", "near_duplicate"] {
+            assert_eq!(
+                clusters(&out, reason),
+                datatrove_clusters(expected, reason),
+                "{name}: {reason}"
+            );
+        }
+        // No cluster lies on both sides: of each, only the kept row is written, once.
+        let side = |stem: &str| {
+            ["jsonl", "txt"]
+                .iter()
+                .find_map(|ext| std::fs::read_to_string(out.join(format!("{stem}.{ext}"))).ok())
+                .expect("an output file")
+        };
+        let written = side("train") + &side("eval");
+        let source: Vec<serde_json::Value> = std::fs::read_to_string(&fixture)
+            .expect("fixture")
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let text_of = |at: &str| {
+            let line: usize = at
+                .rsplit(':')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("line");
+            let row = &source[line - 1];
+            row["text"].as_str().map_or_else(
+                || row["response"].as_str().expect("response").to_string(),
+                str::to_string,
+            )
+        };
+        for reason in ["exact_duplicate", "near_duplicate"] {
+            for (kept, dropped) in clusters(&out, reason) {
+                assert_eq!(written.matches(&text_of(&kept)).count(), 1, "{kept}");
+                for d in dropped {
+                    assert!(!written.contains(&text_of(&d)), "{d} was written");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn rows_that_differ_in_numbers_case_punctuation_or_accents_all_stay() {
     let dir = common::TempDir::new("wp-d-differ");

@@ -429,9 +429,8 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   begin with different kinds exit with 2, and a row of the other kind inside
   a file is invalid (`other_kind`).
 - A row stops at the first step that drops it: invalid, too short or too long
-  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate.
-  Near duplicates and a language filter are not there yet:
-  `near_duplicates` and `dropped_language` are 0.
+  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate, a
+  near duplicate. There is no language filter: `dropped_language` is 0.
 - An invalid row is counted, skipped and named, and the run goes on: raw
   data often holds a few broken lines, and stopping at the first would leave
   a folder of raw text unusable. The reasons are `not_utf8`, `not_json`,
@@ -452,14 +451,29 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   (`TextNormConfig(norm_numbers=False)`), but numbers count there too: with
   DataTrove's default every number is `0`, and "the sum of 8+5" is a
   duplicate of "the sum of 2+2". The first row of a cluster is kept.
+- Near duplicates are found by MinHash with DataTrove 0.11.0's
+  `MinhashConfig()`: the normalised text is split into words as spaCy's blank
+  English tokenizer splits it (its prefix, suffix, infix, URL and
+  special-case rules, taken from spaCy 3.8.21), five words make a shingle,
+  hashed with XXH64, 112 permutations from numpy's `RandomState(1)` make 14
+  bands of 8, and rows that share a band are joined in DataTrove's order
+  (band by band, by band value, union by size); the first row of the first
+  pair wins a tie and is kept. A text of fewer than five words has no
+  shingle and is never a near duplicate. A pair of prompt and response rows
+  counts only when their responses share a band too, so rows that share a
+  long context or a task template but answer something else stay, and so do
+  rows that give the same short answer to different questions.
 - The split is seeded: the same input, settings and seed give the same bytes
   in every file, with any `--threads` (default: all cores). The held-out
   share is `--eval-fraction` of the kept rows, rounded. A row's side comes
   from the seed and its normalised text, not from its place, so it keeps its
   side when other rows come or go. Kept rows are written in input order.
 - `dropped.jsonl` holds one line per row that was not written: `file`,
-  `line` (or `item` in a `.json` array), `reason`, and for a duplicate
-  `duplicate_of`, the row it repeats. `report.json` holds the report
+  `line` (or `item` in a `.json` array), `reason` (an invalid reason,
+  `too_short`, `too_long`, `exact_duplicate` or `near_duplicate`), and for a
+  duplicate `duplicate_of`: for an exact duplicate the first row with the
+  same text (which a near duplicate can drop in turn), for a near duplicate
+  the row its cluster keeps, which is written. `report.json` holds the report
   (`--json` prints it with `seconds` and `threads`). Nothing is written when
   an output file exists already, and nothing is left behind on an error:
   files are written under temporary names and renamed at the end.

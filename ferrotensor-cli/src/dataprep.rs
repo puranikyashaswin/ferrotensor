@@ -7,7 +7,11 @@
 //! keep a few numbers per row, not its text, so memory follows the number of rows; the text is
 //! read again from the files when the kept rows are written.
 
+mod english;
+#[rustfmt::skip]
+mod english_tables;
 mod input;
+mod minhash;
 mod normalize;
 #[rustfmt::skip]
 mod tables;
@@ -15,7 +19,9 @@ mod xxh64;
 
 use crate::{print_json, unmet, Result};
 use clap::Args;
+use english::English;
 use input::{Chunk, Format, InputFile, Invalid, Kind, Record};
+use minhash::{Permutations, BANDS, HASHES, ROWS};
 use normalize::Norm;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -71,6 +77,8 @@ enum Fate {
     TooLong,
     /// The same normalised text as the row with this index, which comes first.
     Exact(usize),
+    /// In the MinHash cluster of the row with this index, which is kept.
+    Near(usize),
     /// Not dropped; the split gives it a side.
     Kept,
     Train,
@@ -88,73 +96,136 @@ struct Row {
     fate: Fate,
 }
 
-/// The rows of one chunk, after the first pass.
+/// The rows of one chunk, after the first pass: each with its band keys, if it has shingles.
 struct ChunkRows {
-    rows: Vec<(u64, Fate, u64)>,
+    rows: Vec<(Row, Option<[u64; BANDS]>)>,
     blank_lines: usize,
 }
 
-#[derive(Copy, Clone)]
-struct Limits {
+/// The MinHash signature of a row's text and, for a prompt and response row, of its response.
+struct Signatures {
+    text: [u64; HASHES],
+    /// `None` for a document; `Some(None)` for a response without a shingle.
+    response: Option<Option<[u64; HASHES]>>,
+}
+
+impl Signatures {
+    /// Whether two documents, or two rows whose responses share a band.
+    fn responses_agree(&self, other: &Self) -> bool {
+        match (&self.response, &other.response) {
+            (None, None) => true,
+            (Some(Some(a)), Some(Some(b))) => a
+                .as_chunks::<ROWS>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<ROWS>().0)
+                .any(|(x, y)| x == y),
+            _ => false,
+        }
+    }
+}
+
+/// What every thread needs to judge a row.
+struct Judge {
     min_chars: Option<usize>,
     max_chars: Option<usize>,
+    english: English,
+    permutations: Permutations,
 }
 
-/// The fate and hash of a row that was read.
-fn judge(record: &Record, limits: Limits) -> (Fate, u64) {
-    let text = record.text();
-    let chars = text.chars().count();
-    if limits.min_chars.is_some_and(|min| chars < min) {
-        return (Fate::TooShort, 0);
+impl Judge {
+    fn norm(record: &Record) -> Norm {
+        match record {
+            Record::Exchange { .. } => Norm::Rows,
+            Record::Document(_) => Norm::Documents,
+        }
     }
-    if limits.max_chars.is_some_and(|max| chars > max) {
-        return (Fate::TooLong, 0);
+
+    /// The full signatures of a row: of its text, and of its response.
+    fn signatures(&self, record: &Record) -> Option<Signatures> {
+        let norm = Self::norm(record);
+        let text = self.signature(&normalize::simplify(&record.text(), norm))?;
+        let response = record
+            .response()
+            .map(|r| self.signature(&normalize::simplify(r, norm)));
+        Some(Signatures { text, response })
     }
-    let norm = match record {
-        Record::Exchange { .. } => Norm::Rows,
-        Record::Document(_) => Norm::Documents,
-    };
-    let hash = xxh64::xxh64(normalize::simplify(&text, norm).as_bytes());
-    (Fate::Kept, hash)
+
+    /// The MinHash signature of a normalised text, if it has a shingle.
+    fn signature(&self, simplified: &str) -> Option<[u64; HASHES]> {
+        self.permutations.signature(&self.english.words(simplified))
+    }
+
+    /// The fate, hash and band keys of a row that was read.
+    fn judge(&self, record: &Record) -> (Fate, u64, Option<[u64; BANDS]>) {
+        let chars = record.text().chars().count();
+        if self.min_chars.is_some_and(|min| chars < min) {
+            return (Fate::TooShort, 0, None);
+        }
+        if self.max_chars.is_some_and(|max| chars > max) {
+            return (Fate::TooLong, 0, None);
+        }
+        let simplified = normalize::simplify(&record.text(), Self::norm(record));
+        let hash = xxh64::xxh64(simplified.as_bytes());
+        let bands = self
+            .signature(&simplified)
+            .map(|sig| minhash::band_keys(&sig));
+        (Fate::Kept, hash, bands)
+    }
 }
 
-/// The lines of a chunk with their numbers; blank lines as `None`.
-fn chunk_lines(first_line: u64, data: &[u8]) -> impl Iterator<Item = (u64, Option<&[u8]>)> {
-    data.split_inclusive(|&b| b == b'\n')
-        .zip(first_line..)
-        .map(|(line, number)| (number, input::row_line(line)))
-}
+type Parsed = std::result::Result<Record, Invalid>;
 
-fn first_pass(chunk: Chunk, format: Format, kind: Kind, limits: Limits) -> ChunkRows {
-    let mut out = ChunkRows {
-        rows: Vec::new(),
-        blank_lines: 0,
-    };
-    let mut push = |number: u64, parsed: std::result::Result<Record, Invalid>| {
-        let (fate, hash) = match parsed {
-            Ok(record) => judge(&record, limits),
-            Err(why) => (Fate::Invalid(why), 0),
-        };
-        out.rows.push((number, fate, hash));
-    };
+/// Calls `visit` with the number of each row of `chunk` and a way to parse it, in order, and
+/// returns the blank lines it skipped.
+fn visit_rows(
+    chunk: Chunk,
+    format: Format,
+    kind: Kind,
+    mut visit: impl FnMut(u64, &mut dyn FnMut() -> Parsed),
+) -> usize {
     match chunk {
         Chunk::Lines { first_line, data } => {
             let mut blank = 0;
-            for (number, line) in chunk_lines(first_line, &data) {
-                match line {
-                    Some(line) => push(number, input::parse_line(line, format, kind)),
+            for (line, number) in data.split_inclusive(|&b| b == b'\n').zip(first_line..) {
+                match input::row_line(line) {
+                    Some(line) => visit(number, &mut || input::parse_line(line, format, kind)),
                     None => blank += 1,
                 }
             }
-            out.blank_lines = blank;
+            blank
         }
         Chunk::Items { first_item, items } => {
             for (number, item) in (first_item..).zip(items) {
-                push(number, input::parse_value(item, kind));
+                let mut item = Some(item);
+                visit(number, &mut || match item.take() {
+                    Some(item) => input::parse_value(item, kind),
+                    None => Err(Invalid::NotJson),
+                });
             }
+            0
         }
     }
-    out
+}
+
+fn first_pass(chunk: Chunk, file: u32, format: Format, kind: Kind, judge: &Judge) -> ChunkRows {
+    let mut rows = Vec::new();
+    let blank_lines = visit_rows(chunk, format, kind, |line, parse| {
+        let (fate, hash, bands) = match parse() {
+            Ok(record) => judge.judge(&record),
+            Err(why) => (Fate::Invalid(why), 0, None),
+        };
+        rows.push((
+            Row {
+                file,
+                line,
+                hash,
+                fate,
+            },
+            bands,
+        ));
+    });
+    ChunkRows { rows, blank_lines }
 }
 
 /// The output lines of the rows of a chunk that go to each file, and how many rows it held.
@@ -165,30 +236,6 @@ struct Written {
     error: Option<String>,
 }
 
-impl Written {
-    /// Writes the row with `index` to its side when it has one.
-    fn row(
-        &mut self,
-        index: usize,
-        fates: &[Row],
-        parse: impl FnOnce() -> std::result::Result<Record, Invalid>,
-    ) {
-        self.rows += 1;
-        let target = match fates.get(index).map(|r| r.fate) {
-            Some(Fate::Train) => &mut self.train,
-            Some(Fate::Eval) => &mut self.eval,
-            _ => return,
-        };
-        let done = match parse() {
-            Ok(record) => record.write_line(target).map_err(|e| e.to_string()),
-            Err(why) => Err(format!("a kept row is now {}", why.name())),
-        };
-        if let Err(e) = done {
-            self.error.get_or_insert(e);
-        }
-    }
-}
-
 fn second_pass(chunk: Chunk, start: usize, fates: &[Row], format: Format, kind: Kind) -> Written {
     let mut out = Written {
         train: Vec::new(),
@@ -196,22 +243,63 @@ fn second_pass(chunk: Chunk, start: usize, fates: &[Row], format: Format, kind: 
         rows: 0,
         error: None,
     };
-    match chunk {
-        Chunk::Lines { first_line, data } => {
-            for (_, line) in chunk_lines(first_line, &data) {
-                if let Some(line) = line {
-                    out.row(start + out.rows, fates, || {
-                        input::parse_line(line, format, kind)
-                    });
+    visit_rows(chunk, format, kind, |_, parse| {
+        let index = start + out.rows;
+        out.rows += 1;
+        let target = match fates.get(index).map(|r| r.fate) {
+            Some(Fate::Train) => &mut out.train,
+            Some(Fate::Eval) => &mut out.eval,
+            _ => return,
+        };
+        let done = match parse() {
+            Ok(record) => record.write_line(target).map_err(|e| e.to_string()),
+            Err(why) => Err(format!("a kept row is now {}", why.name())),
+        };
+        if let Err(e) = done {
+            out.error.get_or_insert(e);
+        }
+    });
+    out
+}
+
+/// The full signatures of the rows of a chunk that `wanted` marks, and how many rows it held.
+struct Signed {
+    signatures: Vec<(usize, Signatures)>,
+    rows: usize,
+    error: Option<String>,
+}
+
+fn signature_pass(
+    chunk: Chunk,
+    start: usize,
+    wanted: &HashSet<usize>,
+    format: Format,
+    kind: Kind,
+    judge: &Judge,
+) -> Signed {
+    let mut out = Signed {
+        signatures: Vec::new(),
+        rows: 0,
+        error: None,
+    };
+    visit_rows(chunk, format, kind, |_, parse| {
+        let index = start + out.rows;
+        out.rows += 1;
+        if !wanted.contains(&index) {
+            return;
+        }
+        match parse() {
+            Ok(record) => {
+                if let Some(sig) = judge.signatures(&record) {
+                    out.signatures.push((index, sig));
                 }
             }
-        }
-        Chunk::Items { items, .. } => {
-            for item in items {
-                out.row(start + out.rows, fates, || input::parse_value(item, kind));
+            Err(_) => {
+                out.error
+                    .get_or_insert_with(|| "a row read again is no longer valid".into());
             }
         }
-    }
+    });
     out
 }
 
@@ -317,6 +405,110 @@ fn drop_exact(rows: &mut [Row]) -> usize {
     clusters
 }
 
+/// Kept rows that share a band key with another kept row in some band.
+fn near_candidates(rows: &[Row], bands: &[Option<[u64; BANDS]>]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut keyed: Vec<(u64, usize)> = Vec::new();
+    for band in 0..BANDS {
+        keyed.clear();
+        keyed.extend(
+            rows.iter()
+                .zip(bands)
+                .enumerate()
+                .filter(|(_, (row, _))| row.fate == Fate::Kept)
+                .filter_map(|(i, (_, keys))| keys.map(|k| (k[band], i))),
+        );
+        keyed.sort_unstable();
+        for group in keyed.chunk_by(|x, y| x.0 == y.0) {
+            if group.len() > 1 {
+                out.extend(group.iter().map(|&(_, i)| i));
+            }
+        }
+    }
+    out
+}
+
+/// DataTrove's union-find: union by size, the first root of a pair winning a tie.
+struct Clusters {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    joined: Vec<bool>,
+}
+
+impl Clusters {
+    fn find(&mut self, x: usize) -> usize {
+        self.joined[x] = true;
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        let mut at = x;
+        while self.parent[at] != root {
+            let next = self.parent[at];
+            self.parent[at] = root;
+            at = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (mut root_a, mut root_b) = (self.find(a), self.find(b));
+        if root_a == root_b {
+            return;
+        }
+        if self.size[root_a] < self.size[root_b] {
+            std::mem::swap(&mut root_a, &mut root_b);
+        }
+        self.parent[root_b] = root_a;
+        self.size[root_a] += self.size[root_b];
+    }
+}
+
+/// DataTrove's MinhashDedupBuckets and MinhashDedupCluster on the rows with a full signature:
+/// band by band, rows sorted by (band, row) are paired with the row before when their bands
+/// are equal, and the pairs are joined in that order; a pair of prompt and response rows only
+/// when their responses share a band too. Every row of a cluster but its root is a near
+/// duplicate of the root. Returns the clusters.
+fn drop_near(rows: &mut [Row], signatures: &[(usize, Signatures)]) -> usize {
+    let n = signatures.len();
+    let mut clusters = Clusters {
+        parent: (0..n).collect(),
+        size: vec![1; n],
+        joined: vec![false; n],
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    for band in 0..BANDS {
+        let key = |j: usize| &signatures[j].1.text[band * ROWS..(band + 1) * ROWS];
+        order.sort_unstable_by(|&x, &y| {
+            key(x)
+                .cmp(key(y))
+                .then(signatures[x].0.cmp(&signatures[y].0))
+        });
+        for pair in order.windows(2) {
+            if key(pair[0]) == key(pair[1])
+                && signatures[pair[0]]
+                    .1
+                    .responses_agree(&signatures[pair[1]].1)
+            {
+                clusters.union(pair[0], pair[1]);
+            }
+        }
+    }
+    let mut count = 0;
+    for j in 0..n {
+        if !clusters.joined[j] {
+            continue;
+        }
+        let root = clusters.find(j);
+        if root == j {
+            count += 1;
+        } else {
+            rows[signatures[j].0].fate = Fate::Near(signatures[root].0);
+        }
+    }
+    count
+}
+
 /// Gives each kept row its side. The order comes from the seed and the row's normalised text,
 /// not its place, so a row keeps its side when other rows come or go.
 fn split(rows: &mut [Row], fraction: f64, seed: u64) {
@@ -405,6 +597,7 @@ struct Report {
     too_short: usize,
     too_long: usize,
     exact_clusters: usize,
+    near_clusters: usize,
     blank_lines: usize,
     files: Vec<FileRows>,
     skipped_files: Vec<Skipped>,
@@ -525,6 +718,46 @@ fn run_kind(files: &[InputFile]) -> Result<Kind> {
     Ok(found.map_or(Kind::Rows, |(kind, _)| kind))
 }
 
+/// Reads the files again in the chunks of the first pass and hands each chunk with the index
+/// of its first row to `work` on `threads` threads; `take` gets each result, in order, with the
+/// file and the rows the chunk held the first time.
+fn reread<R: Send>(
+    threads: usize,
+    files: &[InputFile],
+    chunk_rows: &[usize],
+    work: impl Fn(usize, usize, Chunk) -> R + Sync,
+    mut take: impl FnMut(usize, usize, R) -> Result<()>,
+) -> Result<()> {
+    let mut chunk_index = 0;
+    let mut start = 0;
+    ordered_map(
+        threads,
+        |send| {
+            for (i, file) in files.iter().enumerate() {
+                input::chunks(file, |chunk| {
+                    let Some(&rows) = chunk_rows.get(chunk_index) else {
+                        return Err(
+                            format!("{} changed while it was read", file.path.display()).into()
+                        );
+                    };
+                    chunk_index += 1;
+                    let at = start;
+                    start += rows;
+                    send((i, at, rows, chunk))
+                })?;
+            }
+            Ok(())
+        },
+        |(i, at, rows, chunk): (usize, usize, usize, Chunk)| (i, rows, work(i, at, chunk)),
+        |(i, rows, result)| take(i, rows, result),
+    )?;
+    if chunk_index == chunk_rows.len() {
+        Ok(())
+    } else {
+        Err("an input file changed while it was read".into())
+    }
+}
+
 /// Runs `ferrotensor data`.
 ///
 /// # Errors
@@ -562,13 +795,16 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     }
     fs::create_dir_all(&args.out)
         .map_err(|e| unmet(format!("cannot make {}: {e}", args.out.display())))?;
-    let limits = Limits {
+    let judge = Judge {
         min_chars: args.min_chars,
         max_chars: args.max_chars,
+        english: English::new(),
+        permutations: Permutations::new(),
     };
 
-    // First pass: every row's fate and hash.
+    // First pass: every row's fate, hash and band keys.
     let mut rows: Vec<Row> = Vec::new();
+    let mut bands: Vec<Option<[u64; BANDS]>> = Vec::new();
     let mut chunk_rows: Vec<usize> = Vec::new();
     let mut file_rows = vec![0usize; files.len()];
     let mut blank_lines = 0;
@@ -576,27 +812,53 @@ pub fn run(args: PrepareArgs) -> Result<()> {
         threads,
         |send| {
             for (i, file) in files.iter().enumerate() {
-                input::chunks(file, |chunk| send((i, chunk)))?;
+                let n = u32::try_from(i).map_err(|_| "too many files")?;
+                input::chunks(file, |chunk| send((n, chunk)))?;
             }
             Ok(())
         },
-        |(i, chunk): (usize, Chunk)| (i, first_pass(chunk, files[i].format, kind, limits)),
-        |(i, done)| {
-            let file = u32::try_from(i).map_err(|_| "too many files")?;
+        |(n, chunk): (u32, Chunk)| {
+            let format = files[n as usize].format;
+            (n, first_pass(chunk, n, format, kind, &judge))
+        },
+        |(n, done)| {
             blank_lines += done.blank_lines;
             chunk_rows.push(done.rows.len());
-            file_rows[i] += done.rows.len();
-            rows.extend(done.rows.into_iter().map(|(line, fate, hash)| Row {
-                file,
-                line,
-                hash,
-                fate,
-            }));
+            file_rows[n as usize] += done.rows.len();
+            for (row, keys) in done.rows {
+                rows.push(row);
+                bands.push(keys);
+            }
             Ok(())
         },
     )?;
 
     let exact_clusters = drop_exact(&mut rows);
+    let candidates = near_candidates(&rows, &bands);
+    drop(bands);
+    // The band keys only find candidates; their full signatures, computed again from the text,
+    // give DataTrove's pairs and their order.
+    let mut signatures = Vec::with_capacity(candidates.len());
+    reread(
+        threads,
+        &files,
+        &chunk_rows,
+        |i, start, chunk| signature_pass(chunk, start, &candidates, files[i].format, kind, &judge),
+        |i, expected, signed| {
+            if let Some(e) = signed.error {
+                return Err(format!("{}: {e}", files[i].path.display()).into());
+            }
+            if signed.rows != expected {
+                return Err(
+                    format!("{} changed while it was read", files[i].path.display()).into(),
+                );
+            }
+            signatures.extend(signed.signatures);
+            Ok(())
+        },
+    )?;
+    let near_clusters = drop_near(&mut rows, &signatures);
+    drop(signatures);
     split(&mut rows, args.eval_fraction, args.seed);
 
     let count = |f: &dyn Fn(Fate) -> bool| rows.iter().filter(|r| f(r.fate)).count();
@@ -610,7 +872,7 @@ pub fn run(args: PrepareArgs) -> Result<()> {
         rows_read: rows.len(),
         invalid: count(&|f| matches!(f, Fate::Invalid(_))),
         exact_duplicates: count(&|f| matches!(f, Fate::Exact(_))),
-        near_duplicates: 0,
+        near_duplicates: count(&|f| matches!(f, Fate::Near(_))),
         dropped_language: 0,
         dropped_length: too_short + too_long,
         written_train: count(&|f| f == Fate::Train),
@@ -634,6 +896,7 @@ pub fn run(args: PrepareArgs) -> Result<()> {
         too_short,
         too_long,
         exact_clusters,
+        near_clusters,
         blank_lines,
         files: files
             .iter()
@@ -660,8 +923,8 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     };
     if report.written_train + report.written_eval == 0 {
         return Err(unmet(format!(
-            "no row is left to write: {} read, {} invalid, {} exact duplicates, {} too short, {} too long",
-            report.rows_read, report.invalid, report.exact_duplicates, too_short, too_long
+            "no row is left to write: {} read, {} invalid, {} exact and {} near duplicates, {} too short, {} too long",
+            report.rows_read, report.invalid, report.exact_duplicates, report.near_duplicates, too_short, too_long
         )));
     }
 
@@ -669,41 +932,12 @@ pub fn run(args: PrepareArgs) -> Result<()> {
     let mut staged = Staged { files: Vec::new() };
     let mut train = staged.create(&report.out.train)?;
     let mut eval = staged.create(&report.out.eval)?;
-    let starts: Vec<usize> = chunk_rows
-        .iter()
-        .scan(0, |at, &n| {
-            let start = *at;
-            *at += n;
-            Some(start)
-        })
-        .collect();
-    let mut chunk_index = 0;
-    ordered_map(
+    reread(
         threads,
-        |send| {
-            for (i, file) in files.iter().enumerate() {
-                input::chunks(file, |chunk| {
-                    let start = starts.get(chunk_index).copied();
-                    let expected = chunk_rows.get(chunk_index).copied();
-                    chunk_index += 1;
-                    match (start, expected) {
-                        (Some(start), Some(expected)) => send((i, start, expected, chunk)),
-                        _ => {
-                            Err(format!("{} changed while it was read", file.path.display()).into())
-                        }
-                    }
-                })?;
-            }
-            Ok(())
-        },
-        |(i, start, expected, chunk): (usize, usize, usize, Chunk)| {
-            (
-                i,
-                expected,
-                second_pass(chunk, start, &rows, files[i].format, kind),
-            )
-        },
-        |(i, expected, written)| {
+        &files,
+        &chunk_rows,
+        |i, start, chunk| second_pass(chunk, start, &rows, files[i].format, kind),
+        |i, expected, written| {
             if let Some(e) = written.error {
                 return Err(format!("{}: {e}", files[i].path.display()).into());
             }
@@ -717,9 +951,6 @@ pub fn run(args: PrepareArgs) -> Result<()> {
             Ok(())
         },
     )?;
-    if chunk_index != chunk_rows.len() {
-        return Err("an input file changed while it was read".into());
-    }
     train.flush()?;
     eval.flush()?;
     drop((train, eval));
@@ -731,6 +962,7 @@ pub fn run(args: PrepareArgs) -> Result<()> {
             Fate::TooShort => ("too_short", None),
             Fate::TooLong => ("too_long", None),
             Fate::Exact(kept) => ("exact_duplicate", Some(place(&files, &rows[kept]))),
+            Fate::Near(kept) => ("near_duplicate", Some(place(&files, &rows[kept]))),
             Fate::Kept | Fate::Train | Fate::Eval => continue,
         };
         let line = Dropped {

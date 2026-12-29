@@ -131,6 +131,17 @@ impl Record {
         }
     }
 
+    /// The response of a row: a pair of rows is a near duplicate only when their responses
+    /// are alike too. Rows that share a long context or a task template but ask and answer
+    /// something else are no duplicates, and neither are rows that give the same short
+    /// answer to different questions.
+    pub(crate) fn response(&self) -> Option<&str> {
+        match self {
+            Self::Exchange { response, .. } => Some(response),
+            Self::Document(_) => None,
+        }
+    }
+
     /// Appends the row as one line of the output file.
     ///
     /// # Errors

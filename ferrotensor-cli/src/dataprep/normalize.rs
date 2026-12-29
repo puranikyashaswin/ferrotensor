@@ -15,13 +15,15 @@ use super::tables::{
     SPACING_NON_STARTER, WHITESPACE,
 };
 
-fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
+/// Whether `c` lies in one of the sorted, inclusive ranges of `table`.
+pub(super) fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
     let code = c as u32;
     let i = table.partition_point(|&(first, _)| first <= code);
     i > 0 && code <= table[i - 1].1
 }
 
-fn is_space(c: char) -> bool {
+/// Python's `str.isspace`.
+pub(super) fn is_space(c: char) -> bool {
     in_ranges(WHITESPACE, c)
 }
 

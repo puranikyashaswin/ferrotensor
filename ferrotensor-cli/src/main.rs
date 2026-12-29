@@ -321,8 +321,8 @@ enum Command {
     /// Train a small byte-level Llama-style model from random weights on a
     /// text file, into a model directory that generate loads.
     Pretrain(Box<pretrain::PretrainArgs>),
-    /// Turn raw text files into a clean training file and a held-out file: invalid rows,
-    /// exact duplicates and rows outside a length range are dropped, and every row is counted.
+    /// Turn raw text files into a clean training file and a held-out file: invalid rows, rows
+    /// outside a length range, exact and near duplicates are dropped, and every row is counted.
     Data(dataprep::PrepareArgs),
     /// Print how to run the kernel benchmarks.
     #[command(long_flag = "benchmark")]

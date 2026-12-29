@@ -89,8 +89,8 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 8 | `ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors` | Serves the model over the OpenAI chat completions API on `127.0.0.1:8080` (`--host` and `--port` change it), so an editor, an agent or `curl` can use it; the server has no authentication ([details](ferrotensor-cli/README.md#serve-a-model-over-http-serve)) |
 
 Before step 3, `ferrotensor data raw.jsonl --out data/` turns raw files into
-`data/train.jsonl` and `data/eval.jsonl`: invalid rows and exact duplicates
-out, a seeded split, and a report of every row
+`data/train.jsonl` and `data/eval.jsonl`: invalid rows, exact and near
+duplicates out, a seeded split, and a report of every row
 ([details](ferrotensor-cli/README.md#clean-and-split-raw-data-data)).
 
 To run the exported file in Ollama, write a `Modelfile` with the one line
