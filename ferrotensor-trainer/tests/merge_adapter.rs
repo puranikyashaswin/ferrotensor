@@ -485,3 +485,87 @@ fn merged_model_gives_the_logits_of_base_plus_adapter() {
         "the adapter changes the logits by only {effect}"
     );
 }
+
+#[test]
+fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_ignores_list_without_default() {
+    let base_dir = TempDir::new("merge-chat-tpl-bos-base");
+    write_tiny_llama(base_dir.path());
+    let mut ckpt = adapter(&[(
+        "model.layers.0.self_attn.q_proj".to_string(),
+        HIDDEN,
+        HIDDEN,
+    )]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+
+    // 1. Bare ChatML tokenizer with a BOS post-processor writes `{{ bos_token }}` ChatML + `bos_token`.
+    let mut tok_json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+        ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+    )
+    .expect("chatml tok");
+    tok_json["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": 1, "content": "<s>", "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    tok_json["post_processor"] = serde_json::json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "pair": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"Sequence": {"id": "B", "type_id": 1}}
+        ],
+        "special_tokens": {
+            "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}
+        }
+    });
+    std::fs::write(base_dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+    let out_bos = TempDir::new("merge-chat-tpl-bos-out");
+    merge_adapter(base_dir.path(), &ckpt, out_bos.path()).expect("merge bos");
+    let merged_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_bos.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        merged_cfg["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja_with_bos(true)
+    );
+    assert_eq!(merged_cfg["bos_token"], "<s>");
+    let reloaded = ferrotensor_loader::Tokenizer::from_file(out_bos.path().join("tokenizer.json"))
+        .expect("reload merged tokenizer");
+    let rendered = reloaded
+        .render_released_messages(&[("user", "Hi")])
+        .expect("render")
+        .expect("released");
+    assert!(rendered.starts_with("<s><|im_start|>"));
+    // External reader (no special tokens added) matches training tokens.
+    let trained = ferrotensor_loader::Tokenizer::from_file(base_dir.path().join("tokenizer.json"))
+        .unwrap()
+        .encode_chat(None, "Hi")
+        .unwrap();
+    assert_eq!(reloaded.encode_continuation(&rendered).unwrap(), trained);
+    assert_eq!(reloaded.encode_chat(None, "Hi").unwrap(), trained);
+
+    // 2. List chat_template without `default` entry does not block writing the training template.
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools }}"}]}"#,
+    )
+    .unwrap();
+    let out_nodef = TempDir::new("merge-chat-tpl-nodef-out");
+    merge_adapter(base_dir.path(), &ckpt, out_nodef.path()).expect("merge no-default list");
+    let nodef_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_nodef.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        nodef_cfg["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja_with_bos(true)
+    );
+}

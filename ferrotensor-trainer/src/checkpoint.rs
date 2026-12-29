@@ -97,9 +97,9 @@ pub struct LoraMetadata {
     /// with [`load_lora_checkpoint`] joins it with the directory of the
     /// adapter, so a loaded value is a path that can be opened.
     pub pissa_base: Option<PathBuf>,
-    /// Chat template used during training (`"chatml"`, `"llama3"`, `"zephyr"`,
-    /// `"mistral"`, or `"none"` when trained without a chat template), or
-    /// `None` for adapters saved before this field existed.
+    /// Chat template used during training (`"model"`, `"chatml"`, `"llama3"`,
+    /// `"zephyr"`, `"mistral"`, or `"none"` when trained without a chat
+    /// template), or `None` for adapters saved before this field existed.
     pub chat_template: Option<String>,
 }
 

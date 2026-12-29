@@ -899,14 +899,14 @@ pub enum ChatLoss {
 ///
 /// # Errors
 ///
-/// If the tokenizer fails on the row, or does not turn `<|im_end|>` into its
-/// end-of-turn id, or has a chat template other than ChatML and the row is a
-/// conversation.
+/// If the tokenizer fails on the row, or (when no released chat template is
+/// present) does not turn `<|im_end|>` into its end-of-turn id or has a
+/// built-in chat template other than ChatML for a conversation row.
 // [`TextDataset::from_packed_tokens_masked`] cuts such a stream into windows.
 //
-// An exchange is rendered with [`render_sft_row`]. A conversation is rendered turn by turn as
-// `ferrotensor chat` renders a running ChatML conversation: `<|im_start|>role\ntext<|im_end|>\n`
-// for each message. No other template is written here.
+// An exchange is rendered with [`render_sft_row`]. A conversation uses the
+// model's released Jinja chat template when present, masking assistant turns;
+// otherwise it is rendered turn by turn in ChatML.
 pub fn append_chat_row(
     tokenizer: &Tokenizer,
     row: &ChatRow,
@@ -929,6 +929,79 @@ pub fn append_chat_row(
             tokens.extend(response);
         }
         ChatRow::Conversation(messages) => {
+            if tokenizer.has_released_chat_template() {
+                if messages.is_empty() {
+                    return Ok(());
+                }
+                let pairs: Vec<(&str, &str)> = messages
+                    .iter()
+                    .map(|m| (m.role.name(), m.content.as_str()))
+                    .collect();
+                let full_raw = tokenizer
+                    .render_released_messages_with(&pairs, false)?
+                    .ok_or_else(|| "missing released chat template".to_string())?;
+                let mut row_tokens = tokenizer.encode_released_prompt(&full_raw)?;
+                if messages
+                    .last()
+                    .is_some_and(|m| m.role == ChatRole::Assistant)
+                {
+                    let mut extended = pairs.clone();
+                    extended.push(("user", "v"));
+                    if let Ok(Some(ext)) = tokenizer.render_released_messages_with(&extended, true)
+                    {
+                        if let Ok(ext_ids) = tokenizer.encode_released_prompt(&ext) {
+                            let keep = common_slice_prefix(&row_tokens, &ext_ids);
+                            row_tokens.truncate(keep);
+                        }
+                    }
+                }
+                if on_all == 1 {
+                    mask.resize(mask.len() + row_tokens.len(), 1);
+                    tokens.extend(row_tokens);
+                    return Ok(());
+                }
+                let mut row_mask = vec![0u8; row_tokens.len()];
+                for (k, msg) in messages.iter().enumerate() {
+                    if msg.role != ChatRole::Assistant {
+                        continue;
+                    }
+                    let prefix_prompt = tokenizer
+                        .render_released_messages_with(&pairs[..k], true)?
+                        .ok_or_else(|| "missing released chat template".to_string())?;
+                    let prefix_ids = tokenizer.encode_released_prompt(&prefix_prompt)?;
+                    let start_tok = common_slice_prefix(&row_tokens, &prefix_ids);
+                    let up_k_raw = tokenizer
+                        .render_released_messages_with(&pairs[..=k], false)?
+                        .ok_or_else(|| "missing released chat template".to_string())?;
+                    let mut up_k_ids = tokenizer.encode_released_prompt(&up_k_raw)?;
+                    let mut ext_k = pairs[..=k].to_vec();
+                    ext_k.push(("user", "v"));
+                    if let Ok(Some(ext)) = tokenizer.render_released_messages_with(&ext_k, true) {
+                        if let Ok(ext_ids) = tokenizer.encode_released_prompt(&ext) {
+                            let keep = common_slice_prefix(&up_k_ids, &ext_ids);
+                            up_k_ids.truncate(keep);
+                        }
+                    }
+                    let mut end_tok = common_slice_prefix(&row_tokens, &up_k_ids);
+                    while end_tok > start_tok {
+                        let last = row_tokens[end_tok - 1];
+                        let is_newline = tokenizer.decode(&[last]).is_ok_and(|s| {
+                            !s.is_empty() && s.bytes().all(|b| b == b'\n' || b == b'\r')
+                        });
+                        if is_newline {
+                            end_tok -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for slot in &mut row_mask[start_tok.min(end_tok)..end_tok] {
+                        *slot = 1;
+                    }
+                }
+                mask.extend(row_mask);
+                tokens.extend(row_tokens);
+                return Ok(());
+            }
             let other = tokenizer
                 .chat_template()
                 .filter(|template| *template != ChatTemplate::ChatMl);
@@ -964,6 +1037,10 @@ pub fn append_chat_row(
         }
     }
     Ok(())
+}
+
+fn common_slice_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
@@ -2862,5 +2939,121 @@ mod tests {
         let every_target = masked(mask.clone());
         mask[5] = 0;
         assert_ne!(every_target, masked(mask));
+    }
+
+    #[test]
+    fn conversation_row_uses_shipped_template_with_default_system_and_non_builtin_models() {
+        use ferrotensor_loader::tokenizer::{byte_level_tokenizer_json, with_chatml_tokens};
+
+        // 1. ChatML model whose shipped template adds a default system message.
+        let chatml_json = with_chatml_tokens(byte_level_tokenizer_json()).expect("chatml");
+        let chatml_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "{% if messages[0]['role'] != 'system' %}<|im_start|>system\nDefault.<|im_end|>\n{% endif %}{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        });
+        let smol = Tokenizer::from_json_text(
+            Path::new("smol.json"),
+            &chatml_json.to_string(),
+            Some(&chatml_cfg.to_string()),
+        )
+        .expect("smol");
+        let row = conversation(&[(ChatRole::User, "u"), (ChatRole::Assistant, "a")]);
+        let (tokens, mask) = pack(&smol, &[row], ChatLoss::Response);
+        let (prompt, response) = render_sft_row(&smol, "u", "a", None).expect("sft row");
+        assert_eq!(
+            &tokens[..tokens.len() - 1],
+            &[prompt.clone(), response.clone()].concat()[..]
+        );
+        let expected_mask: Vec<u8> =
+            [vec![0; prompt.len()], vec![1; response.len()], vec![0; 1]].concat();
+        assert_eq!(mask, expected_mask);
+
+        // 2. Non-built-in Phi-3 template (`<|end|>` turn end, `<|endoftext|>` EOS).
+        let mut phi_json = byte_level_tokenizer_json();
+        let vocab = phi_json["model"]["vocab"].as_object_mut().expect("vocab");
+        let mut added = Vec::new();
+        for (id, tok) in [
+            (259_u64, "<|user|>"),
+            (260, "<|assistant|>"),
+            (261, "<|end|>"),
+            (262, "<|endoftext|>"),
+        ] {
+            vocab.insert(tok.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": tok, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        phi_json["added_tokens"] = serde_json::Value::Array(added);
+        let phi_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>\n{{ m['content'] }}<|end|>\n{% elif m['role'] == 'assistant' %}<|assistant|>\n{{ m['content'] }}<|end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% else %}{{ eos_token }}{% endif %}"
+        });
+        let phi = Tokenizer::from_json_text(
+            Path::new("phi3.json"),
+            &phi_json.to_string(),
+            Some(&phi_cfg.to_string()),
+        )
+        .expect("phi");
+        let multi = conversation(&[
+            (ChatRole::User, "hi"),
+            (ChatRole::Assistant, "yo"),
+            (ChatRole::User, "a"),
+            (ChatRole::Assistant, "b"),
+        ]);
+        let (phi_tokens, phi_mask) = pack(&phi, &[multi], ChatLoss::Response);
+        let prompt_2 = phi
+            .encode_conversation(None, &["hi", "yo", "a"])
+            .expect("prompt 2");
+        assert_eq!(&phi_tokens[..prompt_2.len()], &prompt_2[..]);
+        let supervised_ids: Vec<u32> = phi_tokens
+            .iter()
+            .zip(&phi_mask)
+            .filter_map(|(&id, &m)| (m == 1).then_some(id))
+            .collect();
+        let mut expected_sup = phi.encode_reply("yo").expect("yo");
+        expected_sup.extend(phi.encode_reply("b").expect("b"));
+        assert_eq!(supervised_ids, expected_sup);
+        assert!(
+            !phi_tokens.contains(&262),
+            "post-conversation eos_token must not trail inside turn stream"
+        );
+
+        // 3. Non-built-in DeepSeek-Coder template (`### Response:\n...\n<|EOT|>\n`).
+        let mut ds_json = byte_level_tokenizer_json();
+        let vocab = ds_json["model"]["vocab"].as_object_mut().expect("vocab");
+        vocab.insert("<|EOT|>".to_string(), 259_u64.into());
+        ds_json["added_tokens"] = serde_json::json!([{
+            "id": 259, "content": "<|EOT|>", "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }]);
+        let ds_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}### Instruction:\n{{ m['content'] }}\n{% else %}### Response:\n{{ m['content'] }}\n<|EOT|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}### Response:{% endif %}"
+        });
+        let ds = Tokenizer::from_json_text(
+            Path::new("ds.json"),
+            &ds_json.to_string(),
+            Some(&ds_cfg.to_string()),
+        )
+        .expect("ds");
+        let ds_row = conversation(&[
+            (ChatRole::User, "hi"),
+            (ChatRole::Assistant, "yo"),
+            (ChatRole::User, "a"),
+            (ChatRole::Assistant, "b"),
+        ]);
+        let (ds_tokens, ds_mask) = pack(&ds, &[ds_row], ChatLoss::Response);
+        let ds_sup: Vec<u32> = ds_tokens
+            .iter()
+            .zip(&ds_mask)
+            .filter_map(|(&id, &m)| (m == 1).then_some(id))
+            .collect();
+        let mut ds_expected_sup = ds.encode_reply("yo").expect("yo");
+        ds_expected_sup.extend(ds.encode_reply("b").expect("b"));
+        assert_eq!(ds_sup, ds_expected_sup);
     }
 }

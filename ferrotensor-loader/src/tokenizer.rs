@@ -91,6 +91,18 @@ impl ChatTemplate {
         }
     }
 
+    /// Like [`jinja`](Self::jinja), prepending `{{ bos_token }}` for ChatML
+    /// when the tokenizer's post-processor adds BOS during training.
+    #[must_use]
+    pub const fn jinja_with_bos(self, prepend_bos: bool) -> &'static str {
+        match (self, prepend_bos) {
+            (Self::ChatMl, true) => {
+                "{{ bos_token }}{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"
+            }
+            _ => self.jinja(),
+        }
+    }
+
     /// Special token that ends an assistant turn in this template.
     #[must_use]
     pub const fn stop_token(self) -> &'static str {
@@ -639,8 +651,11 @@ impl Tokenizer {
             "<|im_end|>",
             "<|eot_id|>",
             "<|end|>",
+            "<|EOT|>",
             "</s>",
             "<end_of_turn>",
+            "<|end_of_turn|>",
+            "<|end_of_text|>",
             "<｜end▁of▁sentence｜>",
         ] {
             if source.contains(marker) {
@@ -674,6 +689,19 @@ impl Tokenizer {
         &self,
         messages: &[(&str, &str)],
     ) -> Result<Option<String>, String> {
+        self.render_released_messages_with(messages, true)
+    }
+
+    /// Like [`render_released_messages`](Self::render_released_messages), with
+    /// an explicit `add_generation_prompt` flag for rendering completed turns.
+    ///
+    /// # Errors
+    /// If the released template refuses the messages or fails to render.
+    pub fn render_released_messages_with(
+        &self,
+        messages: &[(&str, &str)],
+        add_generation_prompt: bool,
+    ) -> Result<Option<String>, String> {
         let Some((template, _)) = &self.released_template else {
             return Ok(None);
         };
@@ -692,8 +720,16 @@ impl Tokenizer {
                 ])
             })
             .collect();
+        let extra = if add_generation_prompt {
+            Vec::new()
+        } else {
+            vec![(
+                "add_generation_prompt".to_string(),
+                crate::chat_template::Value::Bool(false),
+            )]
+        };
         template
-            .render(crate::chat_template::Value::list(list), None, Vec::new())
+            .render(crate::chat_template::Value::list(list), None, extra)
             .map(Some)
             .map_err(|e| format!("chat template error: {e}"))
     }
@@ -718,8 +754,10 @@ impl Tokenizer {
             None => {
                 if self.hf_tokenizer.is_some() {
                     let mut ids = self.encode(rendered)?;
-                    if ids.len() >= 2 && ids[0] == self.bos_token_id && ids[1] == self.bos_token_id
-                    {
+                    let bos_id = self
+                        .prepended_bos_token()
+                        .map_or(self.bos_token_id, |(id, _)| id);
+                    if ids.len() >= 2 && ids[0] == bos_id && ids[1] == bos_id {
                         ids.remove(0);
                     }
                     Ok(ids)
@@ -752,6 +790,52 @@ impl Tokenizer {
         self.chat_template().unwrap_or(ChatTemplate::ChatMl)
     }
 
+    /// Identifier of the chat template used when encoding training rows:
+    /// `"model"` when the model ships its own Jinja chat template, else the
+    /// slug of [`chat_template_or_chatml`](Self::chat_template_or_chatml).
+    #[must_use]
+    pub fn training_chat_template_slug(&self) -> &'static str {
+        if self.has_released_chat_template() {
+            "model"
+        } else {
+            self.chat_template_or_chatml().slug()
+        }
+    }
+
+    /// The `(bos_token_id, bos_token_str)` prepended by the tokenizer's
+    /// post-processor when `encode` runs on a bare ChatML prompt, if any.
+    #[must_use]
+    pub fn prepended_bos_token(&self) -> Option<(u32, &str)> {
+        let (Ok(with_specials), Ok(without_specials)) =
+            (self.encode("a"), self.encode_continuation("a"))
+        else {
+            return None;
+        };
+        if without_specials.is_empty()
+            || with_specials.len() <= without_specials.len()
+            || !with_specials[1..].starts_with(&without_specials)
+        {
+            return None;
+        }
+        let id = with_specials[0];
+        let is_special = id == self.bos_token_id
+            || self.hf_tokenizer.as_ref().is_some_and(|hf| {
+                let added = hf.get_added_vocabulary();
+                self.id_to_token(id)
+                    .is_some_and(|tok| added.is_special_token(tok))
+            });
+        if !is_special {
+            return None;
+        }
+        self.id_to_token(id).map(|s| (id, s))
+    }
+
+    /// The token string for `id` in this vocabulary, if present.
+    #[must_use]
+    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+        self.id_to_token.get(&id).map(String::as_str)
+    }
+
     /// The token ids of `text`, which is already formatted with `template`.
     /// For Llama 3, Zephyr and Mistral they start with exactly one BOS: the
     /// tokenizer's post-processor adds it, or it is put in front here.
@@ -769,13 +853,98 @@ impl Tokenizer {
     }
 
     /// The token ids of an assistant reply that follows a prompt of the
-    /// detected chat template (ChatML when none is detected), closed by the
-    /// stop token.
+    /// model's released chat template or detected chat template (ChatML when
+    /// none is detected), closed by its turn-end token.
     ///
     /// # Errors
     ///
-    /// If the Hugging Face tokenizer fails to encode the text.
+    /// If the template fails to render or the Hugging Face tokenizer fails to
+    /// encode the text.
     pub fn encode_reply(&self, text: &str) -> Result<Vec<u32>, String> {
+        if self.released_template.is_some() {
+            const SENTINEL: &str = "__FT_REPLY_MARKER__";
+            if let Some(t_one) = self
+                .render_released_messages_with(&[("user", "u"), ("assistant", SENTINEL)], false)
+                .ok()
+                .flatten()
+            {
+                if let Some(at) = t_one.find(SENTINEL) {
+                    let p1 = self
+                        .render_released_messages_with(&[("user", "u")], true)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let reply_prefix = if t_one[..at].starts_with(&p1) {
+                        &t_one[p1.len()..at]
+                    } else {
+                        ""
+                    };
+                    let after_one = &t_one[at + SENTINEL.len()..];
+                    let p2 = self
+                        .render_released_messages_with(
+                            &[("user", "u"), ("assistant", SENTINEL), ("user", "v")],
+                            true,
+                        )
+                        .ok()
+                        .flatten();
+                    let mut suffix_ids = self.encode_continuation(after_one)?;
+                    if let Some(after_two) = p2
+                        .as_deref()
+                        .and_then(|s| s.find(SENTINEL).map(|i| &s[i + SENTINEL.len()..]))
+                    {
+                        if let Ok(ids_two) = self.encode_continuation(after_two) {
+                            let shared = suffix_ids
+                                .iter()
+                                .zip(&ids_two)
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            suffix_ids.truncate(shared);
+                        }
+                    }
+                    // Trim trailing newline tokens that only separate turns after the stop token.
+                    while let Some(&last) = suffix_ids.last() {
+                        let is_newline = self.decode(&[last]).is_ok_and(|s| {
+                            !s.is_empty() && s.bytes().all(|b| b == b'\n' || b == b'\r')
+                        });
+                        if is_newline {
+                            suffix_ids.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    if suffix_ids.is_empty() {
+                        let mut ids = self.encode_continuation(&format!("{reply_prefix}{text}"))?;
+                        let stop_id = self
+                            .released_chat_stop_tokens()
+                            .first()
+                            .copied()
+                            .unwrap_or_else(|| self.chat_stop_token_id());
+                        ids.push(stop_id);
+                        return Ok(ids);
+                    }
+                    if let Some(&last_id) = suffix_ids.last() {
+                        if let Some(stop_str) = self.id_to_token(last_id) {
+                            if let Some(pos) = after_one.find(stop_str) {
+                                let mid = &after_one[..pos];
+                                if self
+                                    .encode_continuation(mid)
+                                    .is_ok_and(|p| p == suffix_ids[..suffix_ids.len() - 1])
+                                {
+                                    let mut ids = self.encode_continuation(&format!(
+                                        "{reply_prefix}{text}{mid}"
+                                    ))?;
+                                    ids.push(last_id);
+                                    return Ok(ids);
+                                }
+                            }
+                        }
+                    }
+                    let mut ids = self.encode_continuation(&format!("{reply_prefix}{text}"))?;
+                    ids.extend(suffix_ids);
+                    return Ok(ids);
+                }
+            }
+        }
         // Mistral writes a space between `[/INST]` and the reply.
         let mut ids = if self.chat_template() == Some(ChatTemplate::Mistral) {
             self.encode_continuation(&format!(" {text}"))?
@@ -3532,6 +3701,111 @@ mod tests {
         assert_eq!(tok_jinja.decode(&tok_jinja.encode("hello")?)?, "hello");
 
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shipped_template_outside_builtins_records_model_slug_and_uses_turn_end() -> TestResult {
+        // 1. Phi-3 style: eos_token is `<|endoftext|>`, turn end is `<|end|>`.
+        let mut phi_json = byte_level_tokenizer_json();
+        let vocab = phi_json["model"]["vocab"]
+            .as_object_mut()
+            .ok_or("vocab map")?;
+        let mut added = Vec::new();
+        for (id, tok) in [
+            (259_u64, "<|user|>"),
+            (260, "<|assistant|>"),
+            (261, "<|end|>"),
+            (262, "<|endoftext|>"),
+        ] {
+            vocab.insert(tok.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": tok, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        phi_json["added_tokens"] = serde_json::Value::Array(added);
+        let phi_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|endoftext|>",
+            "chat_template": "{% for message in messages %}{% if message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'assistant' %}{{'<|assistant|>\n' + message['content'] + '<|end|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
+        });
+        let phi = Tokenizer::from_json_text(
+            Path::new("phi3.json"),
+            &phi_json.to_string(),
+            Some(&phi_cfg.to_string()),
+        )?;
+        assert_eq!(phi.chat_template(), None);
+        assert_eq!(phi.training_chat_template_slug(), "model");
+        let reply = phi.encode_reply("yo")?;
+        assert_eq!(reply.last(), Some(&261), "must end with <|end|>, not eos");
+        assert_ne!(phi.eos_token_id, 261);
+        let mut row = phi.encode_chat(None, "u")?;
+        row.extend(&reply);
+        let next = phi.encode_conversation(None, &["u", "yo", "v"])?;
+        assert_eq!(next.get(..row.len()), Some(row.as_slice()));
+
+        // 2. DeepSeek-Coder style: `### Response:` prompt vs `\n{reply}\n<|EOT|>\n` turn.
+        let mut ds_json = byte_level_tokenizer_json();
+        let vocab = ds_json["model"]["vocab"]
+            .as_object_mut()
+            .ok_or("vocab map")?;
+        vocab.insert("<|EOT|>".to_string(), 259_u64.into());
+        ds_json["added_tokens"] = serde_json::json!([{
+            "id": 259, "content": "<|EOT|>", "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }]);
+        let ds_cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}{{'### Instruction:\n' + message['content'] + '\n'}}{% else %}{{'### Response:\n' + message['content'] + '\n<|EOT|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{'### Response:'}}{% endif %}"
+        });
+        let ds = Tokenizer::from_json_text(
+            Path::new("deepseek-coder.json"),
+            &ds_json.to_string(),
+            Some(&ds_cfg.to_string()),
+        )?;
+        assert_eq!(ds.training_chat_template_slug(), "model");
+        let ds_reply = ds.encode_reply("yo")?;
+        assert_eq!(ds_reply.last(), Some(&259), "must end with <|EOT|>");
+        let mut ds_row = ds.encode_chat(None, "u")?;
+        ds_row.extend(&ds_reply);
+        let ds_next = ds.encode_conversation(None, &["u", "yo", "v"])?;
+        assert_eq!(ds_next.get(..ds_row.len()), Some(ds_row.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn chatml_with_bos_postprocessor_exports_bos_in_jinja() -> TestResult {
+        let tok = templated(&["<|im_start|>", "<|im_end|>"], false, Some("<s>"))?;
+        assert_eq!(tok.prepended_bos_token(), Some((1, "<s>")));
+        assert_eq!(tok.training_chat_template_slug(), "chatml");
+        let trained = tok.encode_templated(
+            ChatTemplate::ChatMl,
+            &ChatTemplate::ChatMl.format_conversation(None, &["Hi"]),
+        )?;
+        let tpl =
+            crate::chat_template::ChatTemplate::parse(ChatTemplate::ChatMl.jinja_with_bos(true))?
+                .with_tokens(vec![(
+                    "bos_token".to_string(),
+                    crate::chat_template::Value::str("<s>"),
+                )]);
+        let msgs = crate::chat_template::Value::list(vec![crate::chat_template::Value::dict([
+            ("role", crate::chat_template::Value::str("user")),
+            ("content", crate::chat_template::Value::str("Hi")),
+        ])]);
+        let rendered = tpl.render(msgs, None, Vec::new())?;
+        // A reader that adds no special tokens matches training token IDs.
+        assert_eq!(tok.encode_continuation(&rendered)?, trained);
+        // Ferrotensor's own encode_released_prompt deduplicates BOS and matches too.
+        assert_eq!(tok.encode_released_prompt(&rendered)?, trained);
+
+        let no_bos = templated(&["<|im_start|>", "<|im_end|>"], false, None)?;
+        assert_eq!(no_bos.prepended_bos_token(), None);
+        assert_eq!(
+            ChatTemplate::ChatMl.jinja_with_bos(false),
+            ChatTemplate::ChatMl.jinja()
+        );
         Ok(())
     }
 }

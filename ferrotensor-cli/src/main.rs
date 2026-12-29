@@ -3453,7 +3453,7 @@ async fn train_with_options(
         .map_err(|e| unmet(format!("cannot create {}: {e}", args.out.display())))?;
     let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
     let trained_chat_template = if args.data.task != Task::Pretrain && !args.data.no_chat_template {
-        Some(base.tokenizer.chat_template_or_chatml().slug().to_string())
+        Some(base.tokenizer.training_chat_template_slug().to_string())
     } else {
         Some("none".to_string())
     };
@@ -4337,11 +4337,16 @@ async fn train_with_options(
     }
 
     if let Some(prompt) = &args.sample_prompt {
-        let template = base.tokenizer.chat_template_or_chatml();
-        let ids = base
-            .tokenizer
-            .encode_conversation_with(template, None, &[prompt])?;
-        let mut sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+        let mut sample_prompt = if base.tokenizer.has_released_chat_template() {
+            let ids = base.tokenizer.encode_chat(None, prompt)?;
+            Prompt::for_model_chat(&base.tokenizer, &base.config, ids)
+        } else {
+            let template = base.tokenizer.chat_template_or_chatml();
+            let ids = base
+                .tokenizer
+                .encode_conversation_with(template, None, &[prompt])?;
+            Prompt::for_template(&base.tokenizer, &base.config, template, ids)
+        };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
@@ -4382,7 +4387,7 @@ async fn train_with_options(
             &adapter_path,
             &args.out,
             base.is_pack,
-            base.tokenizer.chat_template().is_some(),
+            base.tokenizer.has_any_chat_template(),
         );
         eprintln!("next:");
         for line in hints {

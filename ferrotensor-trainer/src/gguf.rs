@@ -610,13 +610,16 @@ fn tokenizer_metadata(
     }
     let jinja = model_dir.join("chat_template.jinja");
     let template_json = model_dir.join("chat_template.json");
-    let mut base_template = extract_chat_template_str(&tokenizer_config["chat_template"]);
-    if base_template.is_none() && jinja.is_file() {
-        let text = std::fs::read_to_string(&jinja)
-            .map_err(|e| format!("cannot read {}: {e}", jinja.display()))?;
-        if !text.trim().is_empty() {
-            base_template = Some(text);
+    let mut base_template = None;
+    if jinja.is_file() {
+        match std::fs::read_to_string(&jinja) {
+            Ok(text) if !text.trim().is_empty() => base_template = Some(text),
+            Ok(_) => {}
+            Err(e) => eprintln!("warning: cannot read {}: {e}", jinja.display()),
         }
+    }
+    if base_template.is_none() {
+        base_template = extract_chat_template_str(&tokenizer_config["chat_template"]);
     }
     if base_template.is_none() && template_json.is_file() {
         let text = std::fs::read_to_string(&template_json)
@@ -630,9 +633,27 @@ fn tokenizer_metadata(
     }
     let base_has_template =
         base_template.is_some() || crate::merge::base_dir_has_chat_template(model_dir);
-    let template = crate::merge::resolve_training_chat_template(adapter, base_has_template)
-        .map(str::to_string)
-        .or(base_template);
+    let (prepend_bos, bos_info) = if base_has_template {
+        (false, None)
+    } else {
+        crate::merge::base_tokenizer_bos(model_dir)
+    };
+    let training_template =
+        crate::merge::resolve_training_chat_template(adapter, base_has_template, prepend_bos);
+    if training_template.is_some() && prepend_bos {
+        let has_bos_meta = metadata
+            .iter()
+            .any(|(k, _)| k == "tokenizer.ggml.bos_token_id");
+        if !has_bos_meta {
+            if let Some((bos_id, _)) = bos_info {
+                metadata.push((
+                    "tokenizer.ggml.bos_token_id".to_string(),
+                    MetaValue::U32(bos_id),
+                ));
+            }
+        }
+    }
+    let template = training_template.map(str::to_string).or(base_template);
     if let Some(template) = template {
         metadata.push((
             "tokenizer.chat_template".to_string(),
@@ -642,29 +663,16 @@ fn tokenizer_metadata(
     Ok(metadata)
 }
 
-fn extract_chat_template_str(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn extract_chat_template_str(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        serde_json::Value::Array(items) => {
-            if let Some(default_item) = items.iter().find(|item| {
-                item.get("name").and_then(serde_json::Value::as_str) == Some("default")
-            }) {
-                return default_item
-                    .get("template")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string);
-            }
-            items
-                .iter()
-                .find_map(|item| {
-                    item.get("template")
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| item.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .map(str::to_string)
-        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find(|item| item.get("name").and_then(serde_json::Value::as_str) == Some("default"))
+            .and_then(|item| item.get("template"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
         serde_json::Value::Object(map) => map
             .get("default")
             .and_then(serde_json::Value::as_str)
@@ -2979,5 +2987,180 @@ mod tests {
             "error must name output path: {msg}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gguf_chat_template_precedence_list_default_and_chatml_bos_match_loader() {
+        // 1. chat_template.jinja wins over tokenizer_config.json (matching loader).
+        let prec = write_tiny_model("chat-tpl-prec");
+        let jinja_tpl = "JINJA_WINS:{{ messages[0]['content'] }}";
+        std::fs::write(prec.join("chat_template.jinja"), jinja_tpl).unwrap();
+        write_json(
+            &prec.join("tokenizer_config.json"),
+            &serde_json::json!({
+                "bos_token": "<|endoftext|>",
+                "eos_token": "<|im_end|>",
+                "chat_template": "CONFIG_LOSES:{{ messages[0]['content'] }}"
+            }),
+        );
+        let prec_gguf = prec.join("prec.gguf");
+        let prec_report = export_gguf(&prec, "prec", None, &prec_gguf, GgufPrecision::F16).unwrap();
+        assert!(prec_report.has_chat_template);
+        let prec_meta = parse(&std::fs::read(&prec_gguf).unwrap()).metadata;
+        assert_eq!(
+            prec_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.chat_template"),
+            Some(&(
+                "tokenizer.chat_template".to_string(),
+                MetaValue::Str(jinja_tpl.to_string())
+            ))
+        );
+        std::fs::remove_dir_all(&prec).unwrap();
+
+        // 2. List without `default` or with blank `default` exports nothing from the list.
+        for (tag, list_val) in [
+            (
+                "chat-tpl-no-default",
+                serde_json::json!([{ "name": "tool_use", "template": "{{ tools }}" }]),
+            ),
+            (
+                "chat-tpl-blank-default",
+                serde_json::json!([
+                    { "name": "default", "template": "   " },
+                    { "name": "tool_use", "template": "{{ tools }}" }
+                ]),
+            ),
+        ] {
+            let dir = write_tiny_model(tag);
+            write_json(
+                &dir.join("tokenizer_config.json"),
+                &serde_json::json!({
+                    "bos_token": "<|endoftext|>",
+                    "eos_token": "<|im_end|>",
+                    "chat_template": list_val
+                }),
+            );
+            let out = dir.join("out.gguf");
+            let report = export_gguf(&dir, tag, None, &out, GgufPrecision::F16).unwrap();
+            assert!(
+                !report.has_chat_template,
+                "{tag} must not export non-default"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // 3. Bare ChatML model with BOS post-processor exports `{{ bos_token }}` ChatML.
+        let bos_dir = write_tiny_model("chat-tpl-bos-post");
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                { "id": 4, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 5, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 6, "content": "<x>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}
+                ],
+                "special_tokens": {
+                    "<|endoftext|>": {"id": "<|endoftext|>", "ids": [4], "tokens": ["<|endoftext|>"]}
+                }
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": { "a": 0, "b": 1, "ab": 2, "abb": 3 },
+                "merges": ["a b", "ab b"]
+            }
+        });
+        write_json(&bos_dir.join("tokenizer.json"), &tok_json);
+        let mut cfg_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bos_dir.join("tokenizer_config.json")).unwrap(),
+        )
+        .unwrap();
+        cfg_json.as_object_mut().unwrap().remove("add_bos_token");
+        cfg_json.as_object_mut().unwrap().remove("bos_token");
+        cfg_json.as_object_mut().unwrap().remove("chat_template");
+        write_json(&bos_dir.join("tokenizer_config.json"), &cfg_json);
+        let chatml_adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![8, 1], vec![0.1; 8]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 8], vec![0.1; 8]),
+                ),
+            ]),
+            metadata: Some(LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: Some("chatml".to_string()),
+            }),
+        };
+        let bos_gguf = bos_dir.join("bos.gguf");
+        let bos_report = export_gguf(
+            &bos_dir,
+            "bos",
+            Some(&chatml_adapter),
+            &bos_gguf,
+            GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(bos_report.has_chat_template);
+        let bos_meta = parse(&std::fs::read(&bos_gguf).unwrap()).metadata;
+        assert_eq!(
+            bos_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.chat_template"),
+            Some(&(
+                "tokenizer.chat_template".to_string(),
+                MetaValue::Str(
+                    ferrotensor_loader::ChatTemplate::ChatMl
+                        .jinja_with_bos(true)
+                        .to_string(),
+                ),
+            ))
+        );
+        assert_eq!(
+            bos_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.ggml.bos_token_id"),
+            Some(&("tokenizer.ggml.bos_token_id".to_string(), MetaValue::U32(4)))
+        );
+        std::fs::remove_dir_all(&bos_dir).unwrap();
     }
 }
