@@ -368,7 +368,11 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
             "--hold-out takes rows of prompt and response",
         ),
     ] {
-        let error = refused(&hub, hub.finetune(&["--json"]).args(extra));
+        let error = refused(
+            &hub,
+            hub.finetune(&["--json", "--memory-mib", "100000"])
+                .args(extra),
+        );
         assert!(error.contains(message), "{message}\n{error}");
     }
 
