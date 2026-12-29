@@ -23,10 +23,13 @@ mod chat;
 mod chat_tui;
 mod checkpointing;
 mod classify;
+mod csv_rows;
+mod disk_room;
 mod dpo;
 mod export_gguf;
 mod finetune;
 mod fused_optim;
+mod hold_out;
 mod http;
 mod hub_download;
 mod info;
@@ -77,7 +80,7 @@ use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
     build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
-    FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    FileGradSyncConfig, GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -690,6 +693,11 @@ struct TrainArgs {
     /// --eval-every steps).
     #[arg(long, value_name = "FILE")]
     eval_data: Option<PathBuf>,
+    /// Take this many rows out of --data, spread evenly over the file, do not
+    /// train on them, and use them as --eval-data, all of them. Without this and
+    /// --eval-data every row is trained on and no held-out loss is measured.
+    #[arg(long, value_name = "ROWS", conflicts_with_all = ["eval_data", "eval_samples"])]
+    hold_out: Option<std::num::NonZeroUsize>,
     /// Evaluate on --eval-data every N optimizer steps (0 = start and end only).
     #[arg(long, default_value_t = 0)]
     eval_every: usize,
@@ -1237,7 +1245,17 @@ pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
-    load_base_opts(args, timing, quiet, !quiet).await
+    let base = load_base_opts(args, timing, quiet, !quiet).await?;
+    // wgpu panics at the first token otherwise.
+    let limits = base.ctx.device.limits();
+    finetune::check_frozen_binding(args, &base.config, limits.max_storage_buffer_binding_size)?;
+    Ok(base)
+}
+
+/// [`load_base`] for a classifier, which never multiplies by `lm_head` and so
+/// runs where that weight is too large to bind.
+pub(crate) async fn load_classifier_base(args: &ModelArgs) -> Result<Loaded> {
+    load_base_opts(args, KernelTiming::Off, false, true).await
 }
 
 /// [`load_base_with`], with separate control over the omitted-`model_type`
@@ -1845,9 +1863,10 @@ fn load_dataset_with_family(
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
         (Task::Sft, "json") => load_json_sft(path, tokenizer, chat, seq)?,
+        (Task::Sft, "csv") => csv_rows::load(path, tokenizer, chat, seq)?,
         (Task::Sft, "txt" | "bin") => {
             return Err(unmet(
-                "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
+                "SFT expects .jsonl, .json or .csv with prompt and response; use --task pretrain for .txt/.bin",
             ))
         }
         (Task::Sft, _) => {
@@ -1923,30 +1942,19 @@ fn load_json_sft(
     chat: bool,
     seq: usize,
 ) -> Result<TextDataset> {
-    #[derive(serde::Deserialize)]
-    struct Sample {
-        prompt: String,
-        response: String,
-        #[serde(default)]
-        system: Option<String>,
-    }
     let content = fs::read_to_string(path)?;
-    let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
+    let rows: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
         unmet(format!(
-            "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
+            "{}: expected a JSON array of {SFT_ROW_SHAPE} objects: {e}",
             path.display()
         ))
     })?;
     let mut ds = TextDataset::new();
-    for s in samples {
-        if let Some(ex) = build_sft_example(
-            tokenizer,
-            &s.prompt,
-            &s.response,
-            s.system.as_deref(),
-            chat,
-            seq,
-        )? {
+    for row in rows {
+        let system = row.system.as_deref();
+        if let Some(ex) =
+            build_sft_example(tokenizer, &row.prompt, &row.response, system, chat, seq)?
+        {
             ds.add_example(ex);
         }
     }
@@ -3234,10 +3242,14 @@ async fn train_with_options(
     note_model_type: bool,
 ) -> Result<TrainSummary> {
     args.apply_lite();
+    hold_out::validate(args.hold_out, args.data.task)?;
+    if let Some(rows) = args.hold_out {
+        args.eval_samples = rows.get();
+    }
     keep_best::validate(
         args.keep_best,
         args.patience,
-        args.eval_data.is_some(),
+        args.eval_data.is_some() || args.hold_out.is_some(),
         args.eval_every,
         args.world_size,
     )?;
@@ -3366,6 +3378,13 @@ async fn train_with_options(
                 )?)
             }
             None => None,
+        };
+        let (dataset, eval_ds) = match args.hold_out {
+            Some(rows) => {
+                let (rest, held_out) = hold_out::split(&dataset, rows)?;
+                (rest, Some(held_out))
+            }
+            None => (dataset, eval_ds),
         };
         (dataset, Vec::new(), eval_ds, None)
     };
@@ -4417,6 +4436,7 @@ async fn train_with_options(
     };
     let used = model_card::RunUsed {
         gpu: base.ctx.adapter_info(),
+        examples,
         held_out_examples: match (&eval_ds, &eval_pairs) {
             (Some(ds), _) => Some(ds.len()),
             (None, Some(pairs)) => Some(pairs.len()),
@@ -4428,6 +4448,12 @@ async fn train_with_options(
             &meta,
             warmup,
             examples,
+            &model_card::Steps {
+                taken: step,
+                skipped: trainer.stall_guard.skipped(),
+                planned: total_steps,
+                stopped_early,
+            },
         ),
         chat,
         next,

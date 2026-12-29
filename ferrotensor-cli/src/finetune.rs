@@ -7,11 +7,13 @@
 use crate::autotune::{
     apply_winner_overrides, search_finetune_plan, PlanSearchReport, MAX_PLAN_SEARCH_BUDGET_SECS,
 };
+use crate::disk_room::{self, Need};
 use crate::hub_download::{self, HubModel};
 use crate::model_card::{self, BaseModel, Card, DataFile, LoggedLosses};
 use crate::model_id::ModelSource;
 use crate::plan::{
     self, BudgetArgs, Checkpointing, LengthProfile, ModelShape, Pinned, Precision, TrainConfig,
+    TrainingPlan,
 };
 use crate::tune::calibration_json;
 use crate::{unmet, DataArgs, ModelArgs, Result, TrainArgs, TrainSummary};
@@ -283,18 +285,18 @@ fn write_merged(
 
 /// Finds the model of a hub id in the cache or downloads it, and makes the id
 /// mean that snapshot for the rest of the run. Before the weights are fetched
-/// everything is checked that needs only the small files; the result is
+/// `prepare` checks and plans what needs only the small files; its result is
 /// returned, and is `None` when nothing was downloaded.
 ///
 /// # Errors
 ///
-/// As [`check`], and when the model cannot be fetched.
-fn fetch_model(
+/// As `prepare`, and when the model cannot be fetched.
+fn fetch_model<T>(
     stages: &mut Stages,
     model: Option<&HubModel>,
     args: &TrainArgs,
-    no_merge: bool,
-) -> Result<Option<Checked>> {
+    prepare: impl FnOnce(&Path) -> Result<(T, Option<u64>)>,
+) -> Result<Option<T>> {
     let Some(model) = model else {
         stages.begin(&format!("nothing to do for {}", args.model.model.display()));
         return Ok(None);
@@ -338,10 +340,10 @@ fn fetch_model(
     // download, so its small files may be incomplete too.
     let dir = model.fetch_small_files()?;
     crate::model_id::pin(model.id(), &dir);
-    let checked = check(args, no_merge)?;
-    model.fetch_weights(&dir, hub_download::stated_weight_bytes(&dir)?)?;
+    let (prepared, expected) = prepare(&dir)?;
+    model.fetch_weights(&dir, expected)?;
     eprintln!("  commit {}", commit(&dir));
-    Ok(Some(checked))
+    Ok(Some(prepared))
 }
 
 /// What is known of the run once model and data are checked and nothing has
@@ -384,6 +386,9 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len.
     let lengths = measure_lengths(&args.data, &model)?;
+    if let (Some(rows), Some(lengths)) = (args.hold_out, &lengths) {
+        crate::hold_out::check_enough(lengths.examples(), rows)?;
+    }
     if let Some(path) = &args.eval_data {
         let mut held_out = args.data.clone();
         held_out.data = path.clone();
@@ -421,22 +426,90 @@ fn check_not_inside_merged(path: &Path, merged: &Path) -> Result<()> {
     )))
 }
 
-/// Checks that the GPU can bind the largest weight of the run, `limit` being the
-/// most bytes of one buffer that its shaders read.
+/// Plans the training of `checked`, and refuses what this machine cannot do.
+///
+/// # Errors
+///
+/// Exit code 2 when nothing fits the memory budget and `force` is not set.
+fn plan_run(
+    args: &TrainArgs,
+    budget: &BudgetArgs,
+    checked: &Checked,
+    pins: Pinned,
+    force: bool,
+) -> Result<TrainingPlan> {
+    let planned = plan::plan_training_validated(
+        budget,
+        &checked.model,
+        weights_precision(&args.model).0,
+        args.lora_rank,
+        pins,
+        checked.lengths.as_ref(),
+    )?;
+    if !planned.plan.fits && !force {
+        for line in &planned.lines {
+            eprintln!("{line}");
+        }
+        return Err(unmet(format!(
+            "{}; pass --force to train anyway",
+            shortfall(&planned)
+        )));
+    }
+    Ok(planned)
+}
+
+/// The sentence for a plan that does not fit.
+fn shortfall(planned: &TrainingPlan) -> String {
+    format!(
+        "no configuration fits the {} MiB budget; the smallest needs {} MiB, which fits a budget \
+         of {} MiB or more",
+        planned.budget_mib, planned.plan.estimate.peak_mib, planned.needed_budget_mib
+    )
+}
+
+/// Checks that the GPU can bind the largest weight of the training run, `limit`
+/// being the most bytes of one buffer that its shaders read.
 ///
 /// # Errors
 ///
 /// Exit code 2 when it cannot; wgpu would panic at the first step.
 pub(crate) fn check_binding(args: &TrainArgs, config: &Lfm2Config, limit: u64) -> Result<()> {
+    if args.train_modules.eq_ignore_ascii_case("lora") {
+        return check_frozen_binding(&args.model, config, limit);
+    }
     // A run that trains base weights holds all of them in f32.
-    let precision = if args.train_modules.eq_ignore_ascii_case("lora") {
-        weights_precision(&args.model).0
-    } else {
-        Precision::F32
-    };
-    let shape = ModelShape::from_config(args.model.model.display().to_string(), config);
-    let q4_head = q4_head(&args.model);
-    match plan::too_large_to_bind(&shape, precision, q4_head, limit) {
+    let to_f16 = "train an adapter (--train-modules lora)";
+    refuse_too_large(&args.model, config, Precision::F32, false, limit, to_f16)
+}
+
+/// [`check_binding`] for a model whose weights stay as `model` stores them, as
+/// in decoding.
+pub(crate) fn check_frozen_binding(
+    model: &ModelArgs,
+    config: &Lfm2Config,
+    limit: u64,
+) -> Result<()> {
+    let precision = weights_precision(model).0;
+    refuse_too_large(
+        model,
+        config,
+        precision,
+        q4_head(model),
+        limit,
+        "leave out --f32-weights",
+    )
+}
+
+fn refuse_too_large(
+    model: &ModelArgs,
+    config: &Lfm2Config,
+    precision: Precision,
+    q4_head: bool,
+    limit: u64,
+    to_f16: &str,
+) -> Result<()> {
+    let shape = ModelShape::from_config(model.model.display().to_string(), config);
+    match plan::too_large_to_bind(&shape, precision, q4_head, limit, to_f16) {
         Some(why) => Err(unmet(why)),
         None => Ok(()),
     }
@@ -457,6 +530,56 @@ fn weights_precision(model: &ModelArgs) -> (Precision, &'static str) {
         (_, _, true) => (Precision::F32, "user"),
         _ => (Precision::F16, "default"),
     }
+}
+
+/// Checks that the disks hold what the run writes: the weights still to
+/// `download` into the given cache, the adapter with its state, and the merged
+/// model, which is about as large as the base.
+///
+/// # Errors
+///
+/// Exit code 2 when a disk is too full.
+fn check_room(
+    args: &TrainArgs,
+    checked: &Checked,
+    planned: &TrainingPlan,
+    model_dir: &Path,
+    download: Option<(&Path, u64)>,
+) -> Result<()> {
+    let present = hub_download::bytes_of_weights(model_dir)?;
+    let to_come = download.map_or(0, |(_, bytes)| bytes);
+    // In both cases the weights that train, their gradients and two moments.
+    let trained = if args.train_modules.eq_ignore_ascii_case("lora") {
+        planned.plan.estimate.adapters_mib * crate::MIB
+    } else if ["all", "full"].contains(&args.train_modules.to_ascii_lowercase().as_str()) {
+        16 * ModelShape::from_config(String::new(), &checked.model.config).parameters()
+    } else {
+        // A share of the base weights that only the loaded model tells.
+        0
+    };
+    let mut needs = vec![Need {
+        what: "the trained weights and their state",
+        dir: args.out.clone(),
+        bytes: trained,
+    }];
+    if checked.not_merged.is_none() {
+        // The merged model of an earlier run is deleted before the new one is
+        // written.
+        let replaced = hub_download::bytes_of_weights(&args.out.join(MERGED_DIR))?;
+        needs.push(Need {
+            what: "the merged model",
+            dir: args.out.clone(),
+            bytes: (present + to_come).saturating_sub(replaced),
+        });
+    }
+    if let Some((cache, bytes)) = download {
+        needs.push(Need {
+            what: "the download",
+            dir: cache.to_path_buf(),
+            bytes,
+        });
+    }
+    disk_room::check(&needs)
 }
 
 /// What `finetune --json` prints: the plan, then the `train` summary, then
@@ -511,10 +634,11 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     crate::keep_best::validate(
         train_args.keep_best,
         train_args.patience,
-        train_args.eval_data.is_some(),
+        train_args.eval_data.is_some() || train_args.hold_out.is_some(),
         train_args.eval_every,
         train_args.world_size,
     )?;
+    crate::hold_out::validate(train_args.hold_out, train_args.data.task)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
             "finetune does not plan --task dpo yet: its memory estimate is fitted to SFT \
@@ -546,21 +670,25 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     let pins = pinned(&train_args, user_set)?;
     let hub_model = HubModel::from_args(&train_args.model.model, revision.as_deref())?;
     let mut stages = Stages::new(!no_merge);
-    let checked = fetch_model(&mut stages, hub_model.as_ref(), &train_args, no_merge)?;
+    let ready = fetch_model(&mut stages, hub_model.as_ref(), &train_args, |dir| {
+        let checked = check(&train_args, no_merge)?;
+        let planned = plan_run(&train_args, &budget, &checked, pins, force)?;
+        let shape = ModelShape::from_config(String::new(), &checked.model.config);
+        let bytes = hub_download::bytes_to_fetch(dir, shape.parameters())?;
+        let cache = hub_model.as_ref().map(HubModel::cache_dir);
+        check_room(&train_args, &checked, &planned, dir, cache.zip(bytes))?;
+        Ok(((checked, planned), bytes))
+    })?;
     stages.begin(&format!(
         "model, data ({}) and output directory",
         train_args.data.data.display()
     ));
-    let Checked {
-        model: validated,
-        lengths,
-        not_merged,
-    } = match checked {
-        Some(checked) => checked,
-        None => check(&train_args, no_merge)?,
+    let (checked, planned) = match ready {
+        Some((checked, planned)) => (checked, Some(planned)),
+        None => (check(&train_args, no_merge)?, None),
     };
-    let model_dir = validated.source.path().to_path_buf();
-    let base_model = match &validated.source {
+    let model_dir = checked.model.source.path().to_path_buf();
+    let base_model = match &checked.model.source {
         ModelSource::Dir(dir) => {
             hub_download::check_weights_whole(dir)?;
             BaseModel::of_dir(dir)?
@@ -574,21 +702,48 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         .as_deref()
         .map(DataFile::read)
         .transpose()?;
-    if let Some(why) = &not_merged {
+    if train_args.eval_data.is_none() && train_args.hold_out.is_none() {
+        eprintln!(
+            "  every row is trained on and no held-out loss is measured; --hold-out ROWS or \
+             --eval-data FILE does that"
+        );
+    }
+    if let Some(why) = &checked.not_merged {
         eprintln!("  no merged model will be written: {why}");
     }
+    // It belongs to another adapter than the one this run saves. It is not
+    // deleted for a run that writes no other: it may be all that is left of the
+    // earlier one.
+    let old_merged = train_args.out.join(MERGED_DIR);
+    let old_merged = old_merged.join("README.md").is_file().then_some(old_merged);
+    let whose = |old: &Path| {
+        format!(
+            "{} is the model of an earlier run and does not hold the adapter of this one",
+            old.display()
+        )
+    };
+    if let Some(old) = &old_merged {
+        let then = if checked.not_merged.is_none() {
+            "; it is replaced when this one merges"
+        } else {
+            ""
+        };
+        eprintln!("  {}{then}", whose(old));
+    }
     stages.begin("memory settings for this machine");
-    let planned = plan::plan_training_validated(
-        &budget,
-        &validated,
-        precision,
-        train_args.lora_rank,
-        pins,
-        lengths.as_ref(),
-    )?;
+    let planned = match planned {
+        Some(planned) => planned,
+        None => plan_run(&train_args, &budget, &checked, pins, force)?,
+    };
     for line in &planned.lines {
         eprintln!("{line}");
     }
+    check_room(&train_args, &checked, &planned, &model_dir, None)?;
+    let Checked {
+        lengths,
+        not_merged,
+        ..
+    } = checked;
     let mut settings = apply_plan(&mut train_args, user_set, &planned.plan.config);
     settings.push(format!(
         "{} weights ({precision_source})",
@@ -607,15 +762,10 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     };
     let mut estimated_mib = planned.plan.estimate.peak_mib;
     if !planned.plan.fits {
-        let shortfall = format!(
-            "no configuration fits the {} MiB budget; the smallest needs {estimated_mib} MiB, \
-             which fits a budget of {} MiB or more",
-            planned.budget_mib, planned.needed_budget_mib
+        eprintln!(
+            "finetune: {}; training anyway (--force)",
+            shortfall(&planned)
         );
-        if !force {
-            return Err(unmet(format!("{shortfall}; pass --force to train anyway")));
-        }
-        eprintln!("finetune: {shortfall}; training anyway (--force)");
     }
 
     let (selected_plan, calibration) = if autotune_plan {
@@ -659,6 +809,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
     let model_arg = train_args.model.model.clone();
+    let supervised = train_args.data.task == crate::Task::Sft;
     stages.begin(&format!("into {}", train_args.out.display()));
     let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
@@ -673,26 +824,28 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
                 .keep_best
                 .as_ref()
                 .and_then(|kept| kept.best_step.zip(kept.best_eval_loss));
-            let card = Card {
-                base: &base_model,
-                data: &data_file,
-                held_out_data: held_out_file.as_ref(),
-                used: &train.used,
-                losses: LoggedLosses::read(&train.out_dir)?,
-                held_out_after: kept.map(|(_, loss)| loss).or(train.eval_loss_after),
-                kept_step: kept.map(|(step, _)| step),
+            let write = |stages: &mut Stages| {
+                let card = Card {
+                    base: &base_model,
+                    data: &data_file,
+                    held_out_data: held_out_file.as_ref(),
+                    used: &train.used,
+                    losses: LoggedLosses::read(&train.out_dir)?,
+                    held_out_after: kept.map(|(_, loss)| loss).or(train.eval_loss_after),
+                    kept_step: kept.map(|(step, _)| step),
+                };
+                write_merged(stages, &model_dir, adapter, &train.out_dir, &card)
             };
-            let merged = write_merged(&mut stages, &model_dir, adapter, &train.out_dir, &card)
-                .map_err(|e| {
-                    format!(
-                        "the adapter {} is saved, but the merged model was not written: {e}; \
-                         `ferrotensor merge --model {} --lora {} --out DIR` merges it without \
-                         training again",
-                        adapter.display(),
-                        model_arg.display(),
-                        adapter.display()
-                    )
-                })?;
+            let merged = write(&mut stages).map_err(|e| {
+                format!(
+                    "the adapter {} is saved, but the merged model was not written: {e}; \
+                     `ferrotensor merge --model {} --lora {} --out DIR` merges it without \
+                     training again",
+                    adapter.display(),
+                    model_arg.display(),
+                    adapter.display()
+                )
+            })?;
             if !json {
                 eprintln!("next:");
                 let merged = merged.display();
@@ -707,9 +860,21 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         }
         _ => {
             crate::print_next(&train.used.next);
+            if let Some(old) = &old_merged {
+                eprintln!("note: {}", whose(old));
+            }
             None
         }
     };
+    if train.used.held_out_examples.is_none() && supervised && train.used.examples > 1 {
+        // A tenth of the rows, and no more than give a steady mean.
+        let rows = (train.used.examples / 10).clamp(1, 200);
+        eprintln!(
+            "note: how well the model does on rows it has not seen was not measured; with \
+             --hold-out {rows} the same command keeps {rows} rows out of the training and measures \
+             the loss on them before and after"
+        );
+    }
     if json {
         crate::print_json(&FinetuneSummary {
             chosen: plan::chosen_json(&chosen_config),

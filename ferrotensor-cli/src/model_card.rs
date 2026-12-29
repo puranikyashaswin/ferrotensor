@@ -14,12 +14,50 @@ const NOT_MEASURED: &str = "not measured";
 /// The tag by which `finetune` knows a merged directory it wrote.
 const TAG: &str = "ferrotensor";
 
+/// How many optimizer steps a run took of those it had planned.
+pub(crate) struct Steps {
+    /// Steps that changed the weights.
+    pub(crate) taken: usize,
+    /// Steps left out because a gradient was not a finite number.
+    pub(crate) skipped: u64,
+    pub(crate) planned: usize,
+    /// Whether `--patience` ended the run.
+    pub(crate) stopped_early: bool,
+}
+
+impl Steps {
+    /// Says where every planned step went. The plan rounds each pass over the
+    /// data up to whole steps, while the run fills a step across two passes,
+    /// so the last few of a run of whole passes may not exist.
+    fn describe(&self) -> String {
+        let mut text = format!("{} taken of {} planned", self.taken, self.planned);
+        if self.skipped > 0 {
+            text.push_str(&format!(
+                "; {} skipped because the gradient was not a finite number",
+                self.skipped
+            ));
+        }
+        let gone = self.taken as u64 + self.skipped;
+        let rest = (self.planned as u64).saturating_sub(gone);
+        if rest > 0 {
+            text.push_str(&if self.stopped_early {
+                format!("; {rest} not reached because the held-out loss stopped falling")
+            } else {
+                format!("; {rest} not reached because the rows did not fill them")
+            });
+        }
+        text
+    }
+}
+
 /// What a training run used, as it stood when the run ended.
 #[derive(Debug, Default)]
 pub(crate) struct RunUsed {
     /// Adapter name and backend.
     pub(crate) gpu: String,
-    /// Examples of the held-out file that were measured; `None` without one.
+    /// Examples the run trained on.
+    pub(crate) examples: usize,
+    /// Held-out examples that were measured; `None` without any.
     pub(crate) held_out_examples: Option<usize>,
     /// The settings, by the name the card gives them.
     pub(crate) settings: Vec<(&'static str, String)>,
@@ -39,15 +77,13 @@ impl RunUsed {
         adapter: &LoraMetadata,
         warmup: usize,
         examples: usize,
+        steps: &Steps,
     ) -> Vec<(&'static str, String)> {
         let on = |flag: bool| if flag { "on" } else { "off" }.to_string();
         let mut rows = vec![
             ("Task", state.task.clone()),
             ("Training examples", examples.to_string()),
-            (
-                "Optimizer steps",
-                format!("{} of {} planned", state.step, state.total_steps),
-            ),
+            ("Optimizer steps", steps.describe()),
             ("Batch size", state.batch_size.to_string()),
             ("Gradient accumulation", state.grad_accum_steps.to_string()),
             (
@@ -486,6 +522,11 @@ impl Card<'_> {
         if let Some(file) = self.held_out_data {
             data.push(("Held-out file", code(&file.name)));
             data.push(("SHA-256 of the held-out file", code(&file.sha256)));
+        } else if let Some(rows) = self.used.held_out_examples {
+            data.push((
+                "Held-out rows",
+                format!("{rows} of the training file, spread evenly over it and not trained on"),
+            ));
         }
         table(&mut lines, "Data", &data);
         let settings: Vec<_> = self
@@ -720,6 +761,36 @@ mod tests {
         assert_eq!(yaml("1.0"), r#""1.0""#);
         assert_eq!(code("a|b`c\nd"), "`a\\|b'c d`");
         assert_eq!(plain("<b>|x"), "\\<b>\\|x");
+    }
+
+    #[test]
+    fn every_planned_step_is_accounted_for() {
+        let text = |taken, skipped, planned, stopped_early| {
+            Steps {
+                taken,
+                skipped,
+                planned,
+                stopped_early,
+            }
+            .describe()
+        };
+        assert_eq!(text(6, 0, 6, false), "6 taken of 6 planned");
+        // Two passes over 9,803 rows, 8 to a step: 2,450 whole steps, where
+        // the plan counts 1,226 for each pass; 3 of them were skipped.
+        assert_eq!(
+            text(2447, 3, 2452, false),
+            "2447 taken of 2452 planned; 3 skipped because the gradient was not a finite number; \
+             2 not reached because the rows did not fill them"
+        );
+        // With --max-steps a skipped step is made up for.
+        assert_eq!(
+            text(10, 1, 10, false),
+            "10 taken of 10 planned; 1 skipped because the gradient was not a finite number"
+        );
+        assert_eq!(
+            text(40, 0, 100, true),
+            "40 taken of 100 planned; 60 not reached because the held-out loss stopped falling"
+        );
     }
 
     #[test]

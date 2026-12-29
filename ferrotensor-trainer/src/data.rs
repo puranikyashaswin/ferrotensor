@@ -267,7 +267,7 @@ impl TextDataset {
         )
     }
 
-    /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
+    /// Create from a JSONL instruction dataset of [`SftRow`] objects.
     /// Uses chat-template encoding and response-only loss masks when `use_chat_template`.
     pub fn from_jsonl_sft<P: AsRef<Path>>(
         path: P,
@@ -275,14 +275,6 @@ impl TextDataset {
         use_chat_template: bool,
         max_len: usize,
     ) -> Result<Self, std::io::Error> {
-        #[derive(Deserialize)]
-        struct JsonlSample {
-            prompt: String,
-            response: String,
-            #[serde(default)]
-            system: Option<String>,
-        }
-
         let content = fs::read_to_string(path)?;
         let lines: Vec<(usize, &str)> = content
             .lines()
@@ -290,27 +282,40 @@ impl TextDataset {
             .filter(|(_, line)| !line.trim().is_empty())
             .collect();
         let parsed = try_map(lines, |(line_no, line)| {
-            let sample = serde_json::from_str::<JsonlSample>(line).map_err(|e| {
+            let row = serde_json::from_str::<SftRow>(line).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "line {}: expected {{\"prompt\": ..., \"response\": ...}}: {e}",
-                        line_no + 1
+                        "line {}: expected {SFT_ROW_SHAPE}: {e}{}",
+                        line_no + 1,
+                        SftRow::keys_found(line)
                     ),
                 )
             })?;
-            build_sft_example(
-                tokenizer,
-                &sample.prompt,
-                &sample.response,
-                sample.system.as_deref(),
-                use_chat_template,
-                max_len,
-            )
-            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
+            row.example(tokenizer, use_chat_template, max_len)
+                .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
         })?;
         let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
         Ok(Self::owned(samples))
+    }
+
+    /// Create from rows that are read already, each with the line of its file.
+    /// A row whose prompt does not fit `max_len` is left out.
+    ///
+    /// # Errors
+    ///
+    /// If the tokenizer fails on a row; the message names its line.
+    pub fn from_sft_rows(
+        rows: Vec<(usize, SftRow)>,
+        tokenizer: &Tokenizer,
+        use_chat_template: bool,
+        max_len: usize,
+    ) -> Result<Self, String> {
+        let built = try_map(rows, |(line, row)| {
+            row.example(tokenizer, use_chat_template, max_len)
+                .map_err(|e| format!("line {line}: {e}"))
+        })?;
+        Ok(Self::owned(built.into_iter().flatten().collect()))
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -550,6 +555,105 @@ impl TextDataset {
             Samples::Owned(examples) => examples.iter().for_each(|e| e.digest(digest)),
             Samples::Packed(packed) => packed.digest(digest),
         }
+    }
+}
+
+/// One row of supervised data: what is asked, the answer to learn, and an
+/// optional system message. It reads from a JSON object with the keys
+/// `prompt`, `response` and `system`, or with `instruction`, `input` and
+/// `output`, as [`from_instruction`](Self::from_instruction) joins them. Other
+/// keys are ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "SftKeys")]
+pub struct SftRow {
+    /// The user's message.
+    pub prompt: String,
+    /// The answer, the only part with a loss.
+    pub response: String,
+    /// The system message before the prompt.
+    pub system: Option<String>,
+}
+
+/// The keys of an [`SftRow`] in a file, for error messages.
+pub const SFT_ROW_SHAPE: &str =
+    r#"{"prompt": ..., "response": ...} or {"instruction": ..., "output": ...}"#;
+
+#[derive(Deserialize)]
+struct SftKeys {
+    prompt: Option<String>,
+    response: Option<String>,
+    system: Option<String>,
+    instruction: Option<String>,
+    input: Option<String>,
+    output: Option<String>,
+}
+
+impl TryFrom<SftKeys> for SftRow {
+    type Error = String;
+
+    fn try_from(keys: SftKeys) -> Result<Self, String> {
+        let missing = |key: &str| format!("missing field `{key}`");
+        match (keys.prompt, keys.response, keys.instruction, keys.output) {
+            (Some(prompt), Some(response), _, _) => Ok(Self {
+                prompt,
+                response,
+                system: keys.system,
+            }),
+            (None, None, Some(instruction), Some(output)) => {
+                let mut row = Self::from_instruction(instruction, keys.input.as_deref(), output);
+                row.system = keys.system;
+                Ok(row)
+            }
+            (Some(_), None, _, _) => Err(missing("response")),
+            (None, None, Some(_), None) => Err(missing("output")),
+            (None, None, None, Some(_)) => Err(missing("instruction")),
+            (None, _, _, _) => Err(missing("prompt")),
+        }
+    }
+}
+
+impl SftRow {
+    /// A row in the form of the Alpaca data sets. A non-empty `input`, the text
+    /// the instruction is about, follows it after an empty line.
+    pub fn from_instruction(instruction: String, input: Option<&str>, output: String) -> Self {
+        let prompt = match input.filter(|text| !text.trim().is_empty()) {
+            Some(input) => format!("{instruction}\n\n{input}"),
+            None => instruction,
+        };
+        Self {
+            prompt,
+            response: output,
+            system: None,
+        }
+    }
+
+    /// ` (found: a, b)` with the keys of the JSON object `text`, for an error
+    /// message; empty when it is none.
+    pub fn keys_found(text: &str) -> String {
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text) {
+            Ok(row) => {
+                let keys: Vec<&str> = row.keys().map(String::as_str).collect();
+                format!(" (found: {})", keys.join(", "))
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    /// The row as [`build_sft_example`] encodes it.
+    fn example(
+        &self,
+        tokenizer: &Tokenizer,
+        use_chat_template: bool,
+        max_len: usize,
+    ) -> Result<Option<TrainingExample>, String> {
+        build_sft_example(
+            tokenizer,
+            &self.prompt,
+            &self.response,
+            self.system.as_deref(),
+            use_chat_template,
+            max_len,
+        )
     }
 }
 
@@ -2597,6 +2701,50 @@ mod tests {
                 .take()
                 .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other)))
         }
+    }
+
+    #[test]
+    fn a_supervised_row_has_one_of_two_sets_of_keys() {
+        let read = |text: &str| serde_json::from_str::<SftRow>(text).map_err(|e| e.to_string());
+        let row = |prompt: &str, system: Option<&str>| SftRow {
+            prompt: prompt.to_string(),
+            response: "r".to_string(),
+            system: system.map(str::to_string),
+        };
+        for (text, expected) in [
+            (r#"{"prompt":"p","response":"r"}"#, row("p", None)),
+            (
+                r#"{"prompt":"p","response":"r","system":"s","id":3}"#,
+                row("p", Some("s")),
+            ),
+            (r#"{"instruction":"i","output":"r"}"#, row("i", None)),
+            (
+                r#"{"instruction":"i","input":"","output":"r","system":"s"}"#,
+                row("i", Some("s")),
+            ),
+            (
+                r#"{"instruction":"i","input":"x","output":"r"}"#,
+                row("i\n\nx", None),
+            ),
+        ] {
+            assert_eq!(read(text), Ok(expected), "{text}");
+        }
+        for (text, key) in [
+            (r#"{"prompt":"p"}"#, "response"),
+            (r#"{"response":"r"}"#, "prompt"),
+            (r#"{"instruction":"i"}"#, "output"),
+            (r#"{"output":"r"}"#, "instruction"),
+            (r#"{"prompt":"p","output":"r"}"#, "response"),
+            (r#"{"question":"q","answer":"r"}"#, "prompt"),
+        ] {
+            let error = read(text).expect_err("a refusal");
+            assert!(
+                error.contains(&format!("missing field `{key}`")),
+                "{text}: {error}"
+            );
+        }
+        assert_eq!(SftRow::keys_found(r#"{"q":1,"a":2}"#), " (found: a, q)");
+        assert_eq!(SftRow::keys_found("[1]"), "");
     }
 
     #[test]

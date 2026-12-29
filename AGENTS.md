@@ -34,15 +34,18 @@ checked it are in the [README](README.md#on-linux).
 A model is a Hugging Face checkpoint directory with `config.json`,
 `tokenizer.json` and `*.safetensors`. `--model` also takes a Hugging Face model
 id that is already in the cache (`hf download HuggingFaceTB/SmolLM2-135M`, then
-`--model HuggingFaceTB/SmolLM2-135M`); an existing directory of that name wins,
-and nothing is downloaded. On Ubuntu, get `hf` with `sudo apt-get install -y pipx`,
+`--model HuggingFaceTB/SmolLM2-135M`); an existing directory of that name wins.
+Only `finetune` downloads an id that is not cached, by running `hf download`;
+every other command exits with 2. On Ubuntu, get `hf` with `sudo apt-get install -y pipx`,
 `pipx install "huggingface_hub[cli]"` and `pipx ensurepath`.
 
 ## The one-command path
 
 ```bash
 ferrotensor plan --model DIR --json                       # what fits this GPU
-ferrotensor finetune --model DIR --data train.jsonl --json # train with that plan
+ferrotensor finetune --model ORG/NAME --data rows.csv --hold-out 200 --json # download, check, plan, train, merge into outputs/run/merged, write its model card
+ferrotensor chat --model outputs/run/merged --json < questions.txt
+ferrotensor finetune --model DIR --data train.jsonl --no-merge --json # the adapter only
 ferrotensor eval --model DIR --data val.jsonl --lora outputs/run/lora_adapters.safetensors --json
 ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors --json < questions.txt
 ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors --port 8080  # OpenAI chat API on localhost
@@ -116,8 +119,15 @@ the model stops. Sampling flags give the defaults of a request that sets none.
 See [ferrotensor-cli/README.md](ferrotensor-cli/README.md#serve-a-model-over-http-serve).
 
 `finetune` writes into `--out` (default `outputs/run`): `lora_adapters.safetensors`,
-its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl` and
-`training_state.json`.
+its `.state.json` and `.state.safetensors` for `--resume`, `metrics.jsonl`,
+`training_state.json` and `merged/`, the merged model with its model card
+`README.md` and the licence files of the base. `merged/` appears when it is
+whole; until then it is `merged.partial`, which a later run deletes. A `merged/`
+that an earlier `finetune` wrote is replaced. `--no-merge` leaves it out. stderr
+has one line per stage: `[1/6] download`, `check`, `plan`, `train`, `merge`,
+`[6/6] card` (`[n/4]` with `--no-merge`). `--hold-out ROWS` measures the loss on
+rows of `--data` that are not trained on; without it and `--eval-data` the card
+and `eval_loss_after` have no held-out loss.
 
 `finetune` and `train` save the adapter of the last step. With `--eval-data` and
 `--eval-every N`, `--keep-best` saves the adapter of the step with the lowest
@@ -138,6 +148,10 @@ See
   object per line with an optional `"system"`, or a `.json` array of them.
   Loss is on response tokens only; prompts are wrapped in the tokenizer's chat
   template (ChatML when none is detected) unless `--no-chat-template`.
+  `{"instruction": ..., "input": ..., "output": ...}` rows (`input` optional)
+  are read too. So is `.csv` (RFC 4180, UTF-8), whose first line names the same
+  columns and no others: `prompt`, `response`, optional `system`, or
+  `instruction`, optional `input`, `output`.
 - Pretraining (`--task pretrain`): `.txt` lines, a `.json` array of strings or
   token ids, or packed little-endian `u32` tokens in `.bin`. A `.bin` may come
   with a loss mask, one byte per token, through `--loss-mask FILE`: only the
@@ -179,7 +193,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | Command | Keys |
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array; with `--task pretrain` the plan for `pretrain`: `task`, `parameters`, `shape`, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `needed_budget_mib`, `margin`, `fits`, `train_command`, `notes`, and no `model` key |
-| `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key |
+| `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key, then `base_model` (hub id, or the name of the directory), `revision` (the commit; null when the model did not come from the hub), `data_sha256`, `merged` (the merged model directory, or null), `model_card` (its `README.md`, or null) and, only when `merged` is null, `not_merged` (why) |
 | `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses; a `train`, `finetune` or `pretrain` run that SIGTERM or SIGUSR1 stopped after saving has, in place of all of these, only `preempted` (`SIGTERM` or `SIGUSR1`), `step` (optimizer steps done), `saved` (the file it wrote) and `resume` (how to continue) |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
@@ -228,7 +242,7 @@ no `--json`.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success; also a `train`, `finetune` or `pretrain` run that got SIGTERM or SIGUSR1 (Unix), finished the micro-batch that was running and saved its checkpoint (with `--json`: `preempted`, `step`, `saved` and `resume`). A second such signal changes nothing. With `--world-size` above 1, and before training starts, the signals end the process as before. | Read the JSON on stdout. If it has `preempted`, the run is not finished: continue with `--resume FILE`, the saved file (for `pretrain`, `pretrain --resume` with the same flags). |
-| 1 | Runtime error: I/O, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
+| 1 | Runtime error: I/O, the network in the download of `finetune`, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
 | 130 | `train`, `finetune` or `pretrain` got a first Ctrl-C (SIGINT), finished the current optimizer step and saved the adapter and its state; `error` is `interrupted at step N`, with `step`, `saved` and `resume` (stderr names the step and the flag to pass). A second Ctrl-C ends the process at once, with code 130 and nothing more saved. | Continue with `--resume FILE`, the saved adapter (for `pretrain`, `pretrain --resume` with the same flags). |
@@ -247,7 +261,17 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 `max_position_embeddings`), `use_sliding_window: true` for a `model_type` other than
 `mistral`, `phi3` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
-`hf download <id>`); a flag
+`hf download <id>`); in `finetune`, a model that has to be downloaded and `hf` not
+found, a gated model this machine has no access to, a model, `--revision` or token
+the hub does not accept, a repository without `config.json`, `tokenizer.json` or
+safetensors weights, a weights file cut short, a disk without room for the
+download, the adapter and the merged model, an `OUT/merged` that `finetune` did
+not write, and a `--hold-out` that leaves no row to train on or is given with a
+`--task` other than `sft`; a CSV file with other columns, a row of another length
+or an empty prompt or response (`error` names the line); a model whose
+`lm_head.weight` is larger than what a shader of the GPU reads of one buffer
+(`max_storage_buffer_binding_size` in `info --json`), in every command that
+trains or decodes and in `plan` without `--memory-mib`; a flag
 value out of range; `serve` finding its address in use or not bindable (the
 message names it, and the model is not loaded) or a model whose tokenizer has no
 supported chat template; `--task dpo` with `finetune` (the planner does not count

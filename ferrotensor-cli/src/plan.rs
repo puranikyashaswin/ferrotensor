@@ -317,6 +317,9 @@ impl ModelShape {
     }
 }
 
+/// How a user of `plan` asks for f16 weights.
+const TO_F16: &str = "use --weights f16";
+
 /// Why a model of `shape` cannot run on a GPU whose shaders read at most
 /// `limit` bytes of one buffer (`max_storage_buffer_binding_size`), or `None`
 /// when it can. `lm_head` multiplies by its whole weight in one binding, in
@@ -325,12 +328,14 @@ impl ModelShape {
 /// is the codes, at 4 bits per weight, and the frozen embedding table of the
 /// same size is looked up on the host. The device is opened with the limit its
 /// adapter reports and wgpu refuses a larger binding, so nothing that would run
-/// is refused here.
+/// is refused here. `to_f16` says how the caller's user gets f16 weights, for a
+/// head that is too large only in f32.
 pub(crate) fn too_large_to_bind(
     shape: &ModelShape,
     precision: Precision,
     q4_head: bool,
     limit: u64,
+    to_f16: &str,
 ) -> Option<String> {
     let bytes = |shape: &ModelShape, precision: Precision, q4_head: bool| {
         let weights = shape.vocab as f64 * shape.hidden as f64;
@@ -347,7 +352,7 @@ pub(crate) fn too_large_to_bind(
     }
     let mut advice = Vec::new();
     if precision == Precision::F32 && bytes(shape, Precision::F16, false) <= limit {
-        advice.push("train an adapter without --f32-weights".to_string());
+        advice.push(to_f16.to_string());
     }
     if let Some(smaller) = ModelShape::documented()
         .iter()
@@ -1450,7 +1455,7 @@ fn plan_model(
         );
     }
     let too_large = |precision| {
-        limit.and_then(|limit| too_large_to_bind(&shape, precision, pinned.q4_head, limit))
+        limit.and_then(|limit| too_large_to_bind(&shape, precision, pinned.q4_head, limit, TO_F16))
     };
     let unbindable = too_large(precision);
     if !plan.fits && precision == Precision::F16 {
@@ -1539,7 +1544,7 @@ fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned, limit: Opti
     for shape in ModelShape::documented() {
         let mut plan = choose(&shape, budget_mib, args.weights, args.lora_rank, pinned);
         let unbindable =
-            limit.and_then(|limit| too_large_to_bind(&shape, args.weights, false, limit));
+            limit.and_then(|limit| too_large_to_bind(&shape, args.weights, false, limit, TO_F16));
         plan.fits &= unbindable.is_none();
         notes.extend(unbindable);
         any_fits |= plan.fits;
@@ -1888,7 +1893,7 @@ mod tests {
         let llama = shape("llama", 2048, 128_256);
         let (llvmpipe, h100) = (134_217_728, 2_147_483_644);
         assert_eq!(
-            too_large_to_bind(&qwen, Precision::F16, false, llvmpipe).as_deref(),
+            too_large_to_bind(&qwen, Precision::F16, false, llvmpipe, "").as_deref(),
             Some(
                 "Qwen/Qwen2.5-0.5B-Instruct cannot run on this GPU: its lm_head.weight (151936 x \
                  896, f16) takes 272269312 bytes, and a shader here reads at most 134217728 bytes \
@@ -1897,7 +1902,7 @@ mod tests {
             )
         );
         let refused = |shape: &ModelShape, precision, limit| {
-            too_large_to_bind(shape, precision, false, limit).is_some()
+            too_large_to_bind(shape, precision, false, limit, "").is_some()
         };
         assert!(refused(&llama, Precision::Q4, 525_336_575));
         assert!(!refused(&llama, Precision::Q4, 525_336_576));
@@ -1912,10 +1917,8 @@ mod tests {
         // SmolLM2-360M takes 94 MB in f16 and 189 MB in f32.
         let small = smollm2("SmolLM2-360M");
         assert!(!refused(&small, Precision::F16, llvmpipe));
-        let why = too_large_to_bind(&small, Precision::F32, false, llvmpipe);
-        assert!(why.is_some_and(
-            |w| w.contains("; train an adapter without --f32-weights, or use a model")
-        ));
+        let why = too_large_to_bind(&small, Precision::F32, false, llvmpipe, "do so");
+        assert!(why.is_some_and(|w| w.contains("; do so, or use a model")));
     }
 
     #[test]
@@ -1929,9 +1932,9 @@ mod tests {
         let head = 151_936 * 896;
         let f16 = head * 2;
         let q4_codes = head / 2;
-        assert!(too_large_to_bind(&shape, Precision::Q4, false, q4_codes).is_some());
-        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes).is_none());
-        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes - 1).is_some());
+        assert!(too_large_to_bind(&shape, Precision::Q4, false, q4_codes, "").is_some());
+        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes, "").is_none());
+        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes - 1, "").is_some());
         assert!(f16 > q4_codes);
     }
 

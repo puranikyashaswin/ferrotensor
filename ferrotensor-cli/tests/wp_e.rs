@@ -10,15 +10,20 @@
 mod common;
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// The commit every download of the stand-in gives.
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// `hf download ID NAMES... [--revision=R] --cache-dir DIR`, from the folder
-/// STAND_IN_REPO. Every call goes to STAND_IN_LOG.
+/// STAND_IN_REPO. Every call goes to STAND_IN_LOG. Half-way through the file
+/// STAND_IN_DIES_AT it is killed, with the program that called it when
+/// STAND_IN_KILLS is `both`.
 const STAND_IN: &str = r#"#!/bin/sh
 echo "$*" >> "$STAND_IN_LOG"
 [ "$1" = download ] || exit 64
@@ -40,6 +45,12 @@ mkdir -p "$model/blobs" "$model/refs" "$model/snapshots/$commit"
 for name in $names; do
   [ -f "$STAND_IN_REPO/$name" ] || continue
   [ -e "$model/snapshots/$commit/$name" ] && continue
+  if [ "$name" = "$STAND_IN_DIES_AT" ]; then
+    size=$(wc -c < "$STAND_IN_REPO/$name")
+    head -c $((size / 2)) "$STAND_IN_REPO/$name" > "$model/blobs/$name.incomplete"
+    [ "$STAND_IN_KILLS" = both ] && kill -9 $PPID
+    kill -9 $$
+  fi
   cp "$STAND_IN_REPO/$name" "$model/blobs/$name.incomplete" || exit 1
   mv "$model/blobs/$name.incomplete" "$model/blobs/$name"
   ln -s "../../blobs/$name" "$model/snapshots/$commit/$name"
@@ -128,6 +139,39 @@ impl Hub {
     }
 }
 
+const SHARDS: [&str; 2] = [
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+];
+
+/// Splits the weights in `repo` into two files with an index, as the hub has
+/// large models.
+fn shard(repo: &Path) {
+    let whole = repo.join("model.safetensors");
+    let bytes = std::fs::read(&whole).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut names: Vec<String> = tensors.names().into_iter().cloned().collect();
+    names.sort();
+    let mut map = serde_json::Map::new();
+    let mut total = 0;
+    for (file, part) in SHARDS.iter().zip(names.chunks(names.len().div_ceil(2))) {
+        let views: HashMap<String, _> = part
+            .iter()
+            .map(|name| (name.clone(), tensors.tensor(name).expect("a tensor")))
+            .collect();
+        total += views.values().map(|v| v.data().len()).sum::<usize>();
+        for name in part {
+            map.insert(name.clone(), json!(file));
+        }
+        let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+        std::fs::write(repo.join(file), data).expect("write shard");
+    }
+    let index = json!({"metadata": {"total_size": total}, "weight_map": map});
+    std::fs::write(repo.join("model.safetensors.index.json"), index.to_string())
+        .expect("write index");
+    std::fs::remove_file(whole).expect("remove the whole file");
+}
+
 /// Prompt and response rows in the words of the tiny tokenizer.
 fn rows(range: std::ops::Range<usize>) -> String {
     range
@@ -204,15 +248,20 @@ fn sha256sum(path: &Path) -> String {
     text(&out.stdout)[..64].to_string()
 }
 
-/// The download needs no GPU: a budget nothing fits ends the run at the plan.
+/// The download needs no GPU: without an adapter the run ends after it.
 #[test]
 fn a_hub_id_is_downloaded_once_and_only_files_that_are_read() {
     let hub = Hub::new("wp-e-download");
-    let too_small = ["--memory-mib", "1"];
-    let out = run(&mut hub.finetune(&too_small));
-    let stderr = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("no configuration fits"), "{stderr}");
+    let without_gpu = |hub: &Hub| {
+        let out = run(hub
+            .finetune(&["--memory-mib", "100000"])
+            .env("WGPU_BACKEND", "dx12"));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("[4/6] train"), "{stderr}");
+        stderr
+    };
+    without_gpu(&hub);
     assert_eq!(
         names(&hub.snapshot()),
         [
@@ -234,9 +283,11 @@ fn a_hub_id_is_downloaded_once_and_only_files_that_are_read() {
         calls[1]
     );
 
-    let out = run(&mut hub.finetune(&too_small));
-    assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("nothing to do, org/tiny is in the cache"));
+    let stderr = without_gpu(&hub);
+    assert!(
+        stderr.contains("nothing to do, org/tiny is in the cache"),
+        "{stderr}"
+    );
     assert_eq!(hub.calls(), calls, "the second run called hf");
 }
 
@@ -255,6 +306,230 @@ fn refused(hub: &Hub, command: &mut Command) -> String {
     error
 }
 
+#[test]
+fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
+    let hub = Hub::new("wp-e-data");
+    let with = |name: &str| {
+        let data = hub.text(name);
+        let args = ["finetune", "--model", "org/tiny", "--json", "--data", &data];
+        refused(&hub, &mut hub.command(&args))
+    };
+    assert!(with("missing.csv").contains("missing.csv does not exist"));
+    assert!(hub.calls().is_empty(), "hf was called for a missing file");
+
+    for (name, content, message) in [
+        (
+            "columns.csv",
+            "question,answer\nw5,w6\n",
+            "columns.csv: line 1: the columns are `question`, `answer`, and `prompt`, `response`",
+        ),
+        (
+            "row.csv",
+            "prompt,response\nw5,w6\n\"w7\nw8\",w9\nw5\n",
+            "row.csv: line 5: 1 fields, and the first line names 2 columns",
+        ),
+        (
+            "header.csv",
+            "prompt,response\n",
+            "produced no usable examples",
+        ),
+        (
+            "keys.jsonl",
+            "{\"question\": \"w5\", \"answer\": \"w6\"}\n",
+            "keys.jsonl: line 1: expected {\"prompt\": ..., \"response\": ...} or {\"instruction\": ..., \"output\": ...}: missing field `prompt` (found: answer, question)",
+        ),
+        (
+            "row.jsonl",
+            "{\"prompt\": \"w5\", \"response\": \"w6\"}\n{\"prompt\": \"w5\"}\n",
+            "row.jsonl: line 2: expected {\"prompt\": ..., \"response\": ...}",
+        ),
+        ("empty.jsonl", "", "produced no usable examples"),
+    ] {
+        std::fs::write(hub.path(name), content).expect("write data");
+        let error = with(name);
+        assert!(error.contains(message), "{message}\n{error}");
+    }
+
+    for (extra, message) in [
+        (
+            &["--hold-out", "24"][..],
+            "--hold-out 24 leaves nothing to train on: --data has 24 usable rows",
+        ),
+        (
+            &["--hold-out", "2", "--task", "pretrain"][..],
+            "--hold-out takes rows of prompt and response",
+        ),
+    ] {
+        let error = refused(&hub, hub.finetune(&["--json"]).args(extra));
+        assert!(error.contains(message), "{message}\n{error}");
+    }
+
+    // The held-out file is read as early as the training file.
+    std::fs::write(hub.path("bad.jsonl"), "{}\n").expect("write data");
+    let error = refused(
+        &hub,
+        &mut hub.finetune(&["--json", "--eval-data", &hub.text("bad.jsonl")]),
+    );
+    assert!(error.contains("bad.jsonl: line 1"), "{error}");
+}
+
+#[test]
+fn inputs_inside_merged_and_foreign_files_are_refused() {
+    let hub = Hub::new("wp-e-merged-guards");
+    let merged = hub.path("run/merged");
+    std::fs::create_dir_all(&merged).expect("create run/merged");
+    common::write_tiny_llama(&merged);
+    common::write_tiny_chatml_tokenizer(&merged);
+    std::fs::write(
+        merged.join("README.md"),
+        "---\ntags:\n- ferrotensor\n---\n# Merged\n",
+    )
+    .expect("write card");
+
+    // 1. Base model inside OUT/merged is refused before training, preserving run/merged.
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("run/merged"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("which finetune replaces"), "{err}");
+    assert!(merged.join("config.json").is_file());
+
+    // 2. Data file inside OUT/merged is refused before training, preserving d.jsonl.
+    let data_in_merged = merged.join("d.jsonl");
+    std::fs::write(&data_in_merged, rows(0..8)).expect("write d.jsonl");
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("repo"),
+            "--data",
+            data_in_merged.to_str().expect("utf-8 path"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("which finetune replaces"), "{err}");
+    assert!(data_in_merged.is_file());
+    std::fs::remove_file(&data_in_merged).expect("remove d.jsonl");
+
+    // 3. A foreign file beside finetune's files in OUT/merged is refused and named.
+    let gguf = merged.join("export.gguf");
+    std::fs::write(&gguf, b"GGUF").expect("write foreign gguf");
+    let err = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &hub.text("repo"),
+            "--data",
+            &hub.text("rows.jsonl"),
+            "--out",
+            &hub.text("run"),
+            "--json",
+        ]),
+    );
+    assert!(err.contains("(export.gguf)"), "{err}");
+    assert!(gguf.is_file());
+}
+
+#[test]
+fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
+    let hub = Hub::new("wp-e-model");
+    let too_large = refused(&hub, &mut hub.finetune(&["--json", "--memory-mib", "1"]));
+    assert!(too_large.contains("no configuration fits"), "{too_large}");
+
+    let hub = Hub::new("wp-e-type");
+    let config = hub.path("repo/config.json");
+    let text = std::fs::read_to_string(&config).expect("read config");
+    std::fs::write(&config, text.replace("\"llama\"", "\"made_up\"")).expect("write config");
+    let error = refused(&hub, &mut hub.finetune(&["--json"]));
+    assert!(error.contains("made_up"), "{error}");
+    assert!(error.contains("qwen2"), "{error}");
+}
+
+/// Vocabulary and width of a model whose f16 `lm_head` is one row larger than
+/// `limit` bytes hold. The width grows until the config reader takes the
+/// vocabulary, which it bounds at 2^24.
+fn one_row_over(limit: u64) -> (u64, u64) {
+    let mut width = common::HIDDEN as u64;
+    while limit / (2 * width) + 1 > 1 << 24 {
+        width *= 2;
+    }
+    (limit / (2 * width) + 1, width)
+}
+
+/// Gives the config in `repo` a vocabulary and a width, with heads of the size
+/// the tiny model has.
+fn set_head_size(repo: &Path, vocab: u64, width: u64) {
+    let path = repo.join("config.json");
+    let mut json: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("parse");
+    let heads = width / (common::HIDDEN / common::HEADS) as u64;
+    json["vocab_size"] = json!(vocab);
+    json["hidden_size"] = json!(width);
+    json["num_attention_heads"] = json!(heads);
+    json["num_key_value_heads"] = json!(heads / 2);
+    std::fs::write(&path, json.to_string()).expect("write config");
+}
+
+/// The sizes the next test makes for the GPU it runs on, for the limits that
+/// llvmpipe, an H100 and a virtual Mac report and for others up to 16 GiB: one
+/// row too many, not two, and a config that the program reads.
+#[test]
+fn a_head_one_row_over_the_limit_exists_for_every_gpu() {
+    let hub = Hub::new("wp-e-sizes");
+    let repo = hub.text("repo");
+    for limit in [
+        134_217_728,
+        268_435_456,
+        1_073_741_823,
+        2_147_483_644,
+        3_758_096_384,
+        4_294_967_295,
+        17_179_869_184,
+    ] {
+        let (vocab, width) = one_row_over(limit);
+        assert!(vocab * width * 2 > limit, "{limit}: {vocab} x {width}");
+        assert!(
+            (vocab - 1) * width * 2 <= limit,
+            "{limit}: {vocab} x {width}"
+        );
+        // Half of it is too large in f32 only.
+        let half = vocab / 2 + 1;
+        assert!(
+            half * width * 4 > limit && half * width * 2 <= limit,
+            "{limit}"
+        );
+        for vocab in [vocab, half] {
+            set_head_size(&hub.path("repo"), vocab, width);
+            let args = [
+                "plan",
+                "--model",
+                &repo,
+                "--memory-mib",
+                "100000000",
+                "--json",
+            ];
+            let out = run(&mut hub.command(&args));
+            let stdout = text(&out.stdout);
+            let json: Value = serde_json::from_str(&stdout).expect("plan json");
+            assert_eq!(json["error"], Value::Null, "{limit}: {stdout}");
+            assert!(json["chosen"].is_object(), "{limit}: {stdout}");
+        }
+    }
+}
+
 /// A model whose `lm_head` is larger than what a shader of this GPU can read of
 /// one buffer. Only the config says so: nothing of that size is made.
 #[test]
@@ -268,22 +543,14 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
         .filter(|a| a["selected"] == true)
         .find_map(|a| a["max_storage_buffer_binding_size"].as_u64())
         .expect("the limit of the selected adapter");
-    let config = hub.path("repo/config.json");
-    let mut json: Value =
-        serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
-    let mut set_vocab = |vocab: u64| {
-        json["vocab_size"] = json!(vocab);
-        std::fs::write(&config, json.to_string()).expect("write config");
-    };
     let args = ["--json", "--force", "--memory-mib", "100000000"];
-    // Two bytes for each of `vocab` x 32 weights, one row more than fits.
-    let vocab = limit / 64 + 1;
-    set_vocab(vocab);
+    let (vocab, width) = one_row_over(limit);
+    set_head_size(&hub.path("repo"), vocab, width);
     let error = refused(&hub, &mut hub.finetune(&args));
     let sizes = format!(
-        "its lm_head.weight ({vocab} x 32, f16) takes {} bytes, and a shader here reads at most \
-         {limit} bytes of one buffer",
-        vocab * 64
+        "its lm_head.weight ({vocab} x {width}, f16) takes {} bytes, and a shader here reads at \
+         most {limit} bytes of one buffer",
+        vocab * width * 2
     );
     assert!(error.contains(&sizes), "{sizes}\n{error}");
     let plan = |model: &str| {
@@ -296,18 +563,236 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
     assert_eq!(planned["fits"], false, "{planned}");
     let note = planned["notes"][0].as_str().expect("a note");
     assert!(note.contains(&sizes), "{note}");
+    // What decodes stops at the same place, where wgpu would panic.
+    let (repo, rows) = (hub.text("repo"), hub.text("rows.jsonl"));
+    for command in [
+        &["generate", "--raw", "--prompt", "w5"][..],
+        &["chat"][..],
+        &["eval", "--data", &rows][..],
+        &["serve", "--port", "0"][..],
+    ] {
+        let out = run(hub
+            .command(command)
+            .args(["--model", &repo])
+            .stdin(Stdio::null()));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{command:?}: {stderr}");
+        assert!(stderr.contains(&sizes), "{command:?}: {stderr}");
+    }
 
     // Half of it fits an adapter run and not one that trains the weights
     // themselves, which holds them in f32.
     std::fs::remove_dir_all(hub.path("cache/models--org--tiny")).expect("empty the cache");
-    set_vocab(vocab / 2 + 1);
+    set_head_size(&hub.path("repo"), vocab / 2 + 1, width);
     let mut trains_base = hub.finetune(&args);
     trains_base.args(["--train-modules", "attn"]);
     let error = refused(&hub, &mut trains_base);
-    assert!(error.contains("x 32, f32) takes"), "{error}");
+    assert!(error.contains(&format!("x {width}, f32) takes")), "{error}");
+    assert!(
+        error.contains("; train an adapter (--train-modules lora), or"),
+        "{error}"
+    );
     let out = run(&mut hub.finetune(&args));
     let stderr = text(&out.stderr);
     assert!(stderr.contains("[4/6] train"), "{stderr}");
+}
+
+/// A stand-in `df` tells how much is free. The tiny model has 20,640 weights,
+/// so the download and the merged model take 82,560 bytes each in f32, and the
+/// planner counts 1 MiB for the adapter: 1,213,696 bytes in all.
+#[test]
+fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
+    let hub = Hub::new("wp-e-disk");
+    let config = hub.path("repo/config.json");
+    let mut json: Value =
+        serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
+    json["torch_dtype"] = json!("float32");
+    std::fs::write(&config, json.to_string()).expect("write config");
+    let df = "#!/bin/sh\necho header\necho \"/dev/x 9 9 $STAND_IN_FREE 9% /mnt/small disk\"\n";
+    std::fs::write(hub.path("bin/df"), df).expect("write stand-in");
+    std::fs::set_permissions(hub.path("bin/df"), std::fs::Permissions::from_mode(0o755))
+        .expect("make it executable");
+    let with_free = |kib: &str, extra: &[&str]| {
+        let mut args = vec!["--json", "--memory-mib", "100000"];
+        args.extend_from_slice(extra);
+        let mut command = hub.finetune(&args);
+        command
+            .env("STAND_IN_FREE", kib)
+            .env("WGPU_BACKEND", "dx12");
+        command
+    };
+    let error = refused(&hub, &mut with_free("1185", &[]));
+    for part in [
+        "the disk mounted on /mnt/small disk has 1 MiB free",
+        "needs about 2 MiB there",
+        "1 MiB for the merged model in outputs/run",
+        "1 MiB for the download in ",
+        "--no-merge",
+    ] {
+        assert!(error.contains(part), "{part} in {error}");
+    }
+    // One KiB more is enough, and so is the same disk without the merge: the
+    // run then ends at the missing GPU.
+    for (kib, extra) in [("1105", &["--no-merge"][..]), ("1186", &[][..])] {
+        let out = run(&mut with_free(kib, extra));
+        assert!(text(&out.stderr).contains("train: into"), "{kib}");
+    }
+    // The model is in the cache now; the results still need their room.
+    let out = run(&mut with_free("1104", &[]));
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("this run needs about 2 MiB"), "{stdout}");
+    assert!(!stdout.contains("the download"), "{stdout}");
+    assert!(
+        !hub.path("outputs").exists(),
+        "a refused run made its folder"
+    );
+    // The merged model of an earlier run is deleted first, so its room counts:
+    // what is left to find is the 1 MiB of the adapter.
+    let old = hub.path("outputs/run/merged");
+    std::fs::create_dir_all(&old).expect("create folder");
+    std::fs::write(old.join("README.md"), "---\ntags:\n- ferrotensor\n---\n").expect("write card");
+    let weights = hub.path("repo/model.safetensors");
+    std::fs::copy(weights, old.join("model.safetensors")).expect("copy weights");
+    for (kib, enough) in [("1023", false), ("1024", true)] {
+        let out = run(&mut with_free(kib, &[]));
+        let stderr = text(&out.stderr);
+        assert_eq!(stderr.contains("train: into"), enough, "{kib}: {stderr}");
+    }
+    assert!(old.join("model.safetensors").is_file(), "deleted too early");
+    // A folder that somebody else filled is not touched.
+    std::fs::write(old.join("README.md"), "# mine\n").expect("write card");
+    let out = run(&mut with_free("9999", &[]));
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let message = "holds files that finetune did not write";
+    assert!(stdout.contains(message), "{stdout}");
+}
+
+/// `--hold-out` trains and measures as the same split does in two files, and
+/// `--data` alone goes on meaning every row.
+#[test]
+#[ignore = "needs a GPU"]
+fn held_out_rows_are_measured_and_not_trained_on() {
+    let hub = Hub::new("wp-e-hold-out");
+    let all = rows(0..24);
+    // The middles of four stretches of six rows.
+    let held = [3, 9, 15, 21];
+    let part = |keep: &dyn Fn(usize) -> bool| -> String {
+        let lines = all.lines().enumerate();
+        lines
+            .filter(|(i, _)| keep(*i))
+            .map(|(_, line)| format!("{line}\n"))
+            .collect()
+    };
+    std::fs::write(hub.path("rest.jsonl"), part(&|i| !held.contains(&i))).expect("write rows");
+    std::fs::write(hub.path("four.jsonl"), part(&|i| held.contains(&i))).expect("write rows");
+    let train = |data: &str, out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "finetune", "--model", "org/tiny", "--data", data, "--out", out,
+        ];
+        args.extend_from_slice(&["--seq-len", "32", "--max-steps", "3", "--log-every", "1"]);
+        args.extend_from_slice(&["--memory-mib", "100000", "--json"]);
+        args.extend_from_slice(extra);
+        let (json, stderr) = json_of(&mut hub.command(&args));
+        let card = std::fs::read_to_string(hub.path(out).join("merged/README.md"));
+        let adapter = std::fs::read(hub.path(out).join("lora_adapters.safetensors"));
+        (
+            json,
+            stderr,
+            card.expect("a card"),
+            adapter.expect("an adapter"),
+        )
+    };
+    let (flag, stderr, card, adapter) = train("rows.jsonl", "flag", &["--hold-out", "4"]);
+    let (files, _, _, same) = train("rest.jsonl", "files", &["--eval-data", "four.jsonl"]);
+    assert!(adapter == same, "another adapter than from two files");
+    for key in ["eval_loss_before", "eval_loss_after"] {
+        assert!(flag[key].is_f64(), "{key} in {flag}");
+        assert_eq!(flag[key], files[key], "{key}");
+    }
+    assert!(!stderr.contains("no held-out loss is measured"), "{stderr}");
+    assert!(!stderr.contains("was not measured"), "{stderr}");
+    assert_eq!(card_row(&card, "Training examples"), "20");
+    assert_eq!(card_row(&card, "Held-out examples"), "4");
+    assert_eq!(
+        card_row(&card, "Held-out rows"),
+        "4 of the training file, spread evenly over it and not trained on"
+    );
+
+    let (json, stderr, card, _) = train("rows.jsonl", "all", &[]);
+    assert_eq!(json["eval_loss_before"], Value::Null, "{json}");
+    assert_eq!(card_row(&card, "Training examples"), "24");
+    for when in ["before", "after"] {
+        let row = card_row(&card, &format!("Held-out loss {when} training")).to_string();
+        assert_eq!(row, "not measured");
+    }
+    assert!(stderr.contains("no held-out loss is measured"), "{stderr}");
+    let advice = "note: how well the model does on rows it has not seen was not measured; with \
+                  --hold-out 2 the same command";
+    assert!(stderr.contains(advice), "{stderr}");
+}
+
+/// The same rows as JSONL, CSV and a JSON array of the Alpaca form train the
+/// same adapter, bit for bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn csv_and_json_rows_train_like_the_same_rows_in_jsonl() {
+    let hub = Hub::new("wp-e-csv");
+    let rows: Vec<Value> = std::fs::read_to_string(hub.path("rows.jsonl"))
+        .expect("read rows")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a row"))
+        .collect();
+    let field = |row: &Value, key: &str| row[key].as_str().expect("text").to_string();
+    let csv: String = rows
+        .iter()
+        .map(|row| {
+            let (prompt, response) = (field(row, "prompt"), field(row, "response"));
+            format!("\"{response}\",{prompt}\r\n")
+        })
+        .collect();
+    std::fs::write(
+        hub.path("rows.csv"),
+        format!("\u{feff}response,prompt\r\n{csv}"),
+    )
+    .expect("write CSV");
+    let alpaca: Vec<Value> = rows
+        .iter()
+        .map(|row| json!({"instruction": row["prompt"], "input": "", "output": row["response"]}))
+        .collect();
+    std::fs::write(hub.path("rows.json"), json!(alpaca).to_string()).expect("write JSON");
+    let adapter = |name: &str| {
+        let out = format!("run-{name}");
+        let args = [
+            "finetune",
+            "--model",
+            "org/tiny",
+            "--data",
+            name,
+            "--out",
+            &out,
+            "--seq-len",
+            "32",
+            "--max-steps",
+            "3",
+            "--no-merge",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ];
+        let (json, _) = json_of(&mut hub.command(&args));
+        assert_eq!(json["merged"], Value::Null, "{json}");
+        assert_eq!(json["not_merged"], "--no-merge was given", "{json}");
+        assert!(!hub.path(&out).join("merged").exists());
+        std::fs::read(hub.path(&out).join("lora_adapters.safetensors")).expect("the adapter")
+    };
+    let jsonl = adapter("rows.jsonl");
+    assert!(adapter("rows.csv") == jsonl, "CSV trained another adapter");
+    assert!(
+        adapter("rows.json") == jsonl,
+        "JSON trained another adapter"
+    );
 }
 
 /// What the user reads before anything else has to be right for this command,
@@ -444,7 +929,7 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         ),
         ("Task", "sft"),
         ("Training examples", "24"),
-        ("Optimizer steps", "6 of 6 planned"),
+        ("Optimizer steps", "6 taken of 6 planned"),
         ("Batch size", &json["chosen"]["batch_size"].to_string()),
         ("Gradient accumulation", &json["grad_accum"].to_string()),
         ("Sequence length", "32 tokens at most"),
@@ -511,6 +996,23 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         "the adapter changed nothing: {base}, {both}"
     );
 
+    // Without a merge the old model stays, and the run says whose it is, at the
+    // start and as the last thing.
+    let mut unmerged = args[..args.len() - 1].to_vec();
+    unmerged.push("--no-merge");
+    let out = run(&mut hub.finetune(&unmerged));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let old = "run/merged is the model of an earlier run";
+    assert_eq!(stderr.matches(old).count(), 2, "{stderr}");
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with("does not hold the adapter of this one"),
+        "{stderr}"
+    );
+    assert_eq!(eval(&["--model", "run/merged"]), merged);
+
     // Again, into the same folder: nothing is downloaded, and the merged
     // model is replaced.
     let calls = hub.calls();
@@ -523,6 +1025,240 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
         "{stderr}"
     );
     assert!(!stderr.contains("ferrotensor merge"), "{stderr}");
+    assert!(stderr.contains(old), "{stderr}");
+    assert!(
+        stderr.contains("is replaced when this one merges"),
+        "{stderr}"
+    );
     assert_eq!(hub.calls(), calls, "the second run called hf");
     assert_eq!(eval(&["--model", "run/merged"]), merged);
+}
+
+/// `hf` killed in the middle of the second shard, alone and together with the
+/// command: the half file is taken for nothing, and the next run fetches just
+/// what is missing.
+#[test]
+fn a_killed_download_is_finished_by_the_next_run() {
+    for kills in ["hf", "both"] {
+        let hub = Hub::new("wp-e-kill-download");
+        shard(&hub.path("repo"));
+        let command = || {
+            let mut command = hub.finetune(&["--memory-mib", "100000"]);
+            command.env("WGPU_BACKEND", "dx12");
+            command
+        };
+        let out = run(command()
+            .env("STAND_IN_DIES_AT", SHARDS[1])
+            .env("STAND_IN_KILLS", kills));
+        let stderr = text(&out.stderr);
+        if kills == "both" {
+            assert_eq!(out.status.signal(), Some(9), "{stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("run this command again"), "{stderr}");
+        }
+        assert!(!stderr.contains("[2/6] check"), "{stderr}");
+        let snapshot = hub.snapshot();
+        assert!(snapshot.join(SHARDS[0]).is_file());
+        assert!(!snapshot.join(SHARDS[1]).exists());
+
+        // Also remove a small file so the resume proves small files are
+        // re-fetched whenever weights are still missing.
+        if kills == "both" {
+            std::fs::remove_file(snapshot.join("model.safetensors.index.json"))
+                .expect("drop index from partial snapshot");
+        }
+
+        let out = run(&mut command());
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("[4/6] train"), "{stderr}");
+        let calls = hub.calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(
+            calls[2].contains("model.safetensors.index.json"),
+            "{calls:?}"
+        );
+        let weights = calls[3].split(" --revision").next();
+        assert_eq!(
+            weights,
+            Some(format!("download org/tiny config.json {}", SHARDS[1]).as_str())
+        );
+        for name in names(&snapshot) {
+            assert!(
+                std::fs::read(snapshot.join(&name)).expect("read")
+                    == std::fs::read(hub.path("repo").join(&name)).expect("read"),
+                "{name} differs from the repository"
+            );
+        }
+    }
+}
+
+/// A weights file that has its name but not its length, as an interrupted copy
+/// of a cache leaves it.
+#[test]
+fn a_weights_file_cut_short_is_refused_by_name() {
+    let hub = Hub::new("wp-e-cut");
+    let command = |extra: &[&str]| {
+        let mut command = hub.finetune(&["--memory-mib", "100000"]);
+        command.args(extra).env("WGPU_BACKEND", "dx12");
+        command
+    };
+    assert!(text(&run(&mut command(&[])).stderr).contains("[4/6] train"));
+    let weights = hub.snapshot().join("model.safetensors");
+    let whole = std::fs::read(&weights).expect("read weights");
+    for keep in [4, 100, whole.len() - 1] {
+        std::fs::write(&weights, &whole[..keep]).expect("cut the file");
+        let out = run(&mut command(&["--json"]));
+        let stdout = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(2), "{stdout}");
+        assert!(
+            stdout.contains("model.safetensors is cut short"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&format!("it has {keep} of ")), "{stdout}");
+        assert!(!text(&out.stderr).contains("[3/6] plan"));
+    }
+}
+
+/// The arguments of a run into `out` that has all three outputs, long enough
+/// to be stopped.
+fn whole_run(out: &str) -> Vec<String> {
+    [
+        "--out",
+        out,
+        "--max-steps",
+        "60",
+        "--warmup-steps",
+        "2",
+        "--lr",
+        "1e-2",
+        "--memory-mib",
+        "100000",
+        "--hold-out",
+        "4",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// Adds a tensor of 128 MB that no layer reads and the merge copies, so that
+/// writing the merged weights takes long enough to be interrupted.
+fn add_ballast(weights: &Path) {
+    let bytes = std::fs::read(weights).expect("read weights");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let ballast = vec![0u8; 128 << 20];
+    let mut views: HashMap<String, _> = tensors.tensors().into_iter().collect();
+    let shape = vec![ballast.len() / 4];
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape, &ballast);
+    views.insert("ballast".to_string(), view.expect("tensor view"));
+    let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+    std::fs::write(weights, data).expect("write weights");
+}
+
+/// Every file a run ends with that a user takes away: the adapter, the merged
+/// model and the card.
+fn outputs(out: &Path) -> Vec<(String, Vec<u8>)> {
+    let merged = names(&out.join("merged"))
+        .into_iter()
+        .map(|name| format!("merged/{name}"));
+    let mut files = vec!["lora_adapters.safetensors".to_string()];
+    files.extend(merged);
+    files
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(out.join(&name)).expect("read output");
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn assert_same_outputs(hub: &Hub, whole: &str, parts: &str) {
+    let (whole, parts) = (outputs(&hub.path(whole)), outputs(&hub.path(parts)));
+    let list = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+        files.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(list(&whole), list(&parts));
+    for ((name, expected), (_, got)) in whole.iter().zip(&parts) {
+        assert!(expected == got, "{name} differs from the run in one go");
+    }
+}
+
+/// Ctrl-C in training, then a run that is killed while it writes the merged
+/// weights, then one to the end: the same adapter, model and card as a run in
+/// one go, and no merged model in between.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_stopped_in_training_and_killed_in_the_merge_ends_like_one_run() {
+    let hub = Hub::new("wp-e-kill-merge");
+    add_ballast(&hub.path("repo/model.safetensors"));
+    let out = run(&mut hub.finetune(&refs(&whole_run("whole"))));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+
+    let mut child = hub
+        .finetune(&refs(&whole_run("parts")))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the ferrotensor binary");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    while !line.starts_with("     5 |") {
+        line.clear();
+        assert!(
+            stderr.read_line(&mut line).expect("read stderr") > 0,
+            "ended"
+        );
+    }
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send a signal");
+    assert!(status.success());
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).expect("read stderr");
+    assert_eq!(child.wait().expect("wait").code(), Some(130), "{rest}");
+    assert!(!hub.path("parts/merged").exists(), "merged after Ctrl-C");
+
+    // Killed as soon as the merged weights have a file that is being written.
+    let mut resume = whole_run("parts");
+    resume.extend(["--resume", "parts/lora_adapters.safetensors"].map(String::from));
+    let mut child = hub
+        .finetune(&refs(&resume))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the ferrotensor binary");
+    let partial = hub.path("parts/merged.partial");
+    let half_written = || {
+        let entries = std::fs::read_dir(&partial).into_iter().flatten().flatten();
+        let mut names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.any(|name| name.starts_with("model.safetensors.tmp"))
+    };
+    while !half_written() {
+        let ended = child.try_wait().expect("look at the process");
+        assert!(
+            ended.is_none(),
+            "ended before the merge was seen: {ended:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().expect("kill it");
+    assert_eq!(child.wait().expect("wait").signal(), Some(9));
+    assert!(
+        half_written(),
+        "the kill came after the weights were written"
+    );
+    assert!(
+        !hub.path("parts/merged").exists(),
+        "a cut model looks finished"
+    );
+
+    let out = run(&mut hub.finetune(&refs(&resume)));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!hub.path("parts/merged.partial").exists());
+    assert_same_outputs(&hub, "whole", "parts");
 }

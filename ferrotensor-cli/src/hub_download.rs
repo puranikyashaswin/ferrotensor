@@ -469,13 +469,57 @@ fn read_index(dir: &Path) -> Result<Option<Index>> {
     }))
 }
 
-/// The bytes of the weights as the index of the model in `dir` states them.
+/// The bytes of the weights files that the model in `dir` has; 0 for a folder
+/// that does not exist.
 ///
 /// # Errors
 ///
 /// As [`missing_weights`].
-pub(crate) fn stated_weight_bytes(dir: &Path) -> Result<Option<u64>> {
-    Ok(read_index(dir)?.and_then(|index| index.total_size))
+pub(crate) fn bytes_of_weights(dir: &Path) -> Result<u64> {
+    let mut names = match read_index(dir)? {
+        Some(index) => index.files,
+        None => vec![WEIGHTS_FILE.to_string(), CONSOLIDATED_FILE.to_string()],
+    };
+    names.retain(|name| dir.join(name).is_file());
+    let mut bytes = 0;
+    for path in names.iter().map(|name| dir.join(name)) {
+        bytes += std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+            .len();
+    }
+    Ok(bytes)
+}
+
+/// About how many bytes of weights the model in `dir` still lacks: what its
+/// index states, or `parameters` times the size of the type its config names.
+/// `None` when neither tells.
+///
+/// # Errors
+///
+/// As [`missing_weights`], and when `config.json` does not parse.
+pub(crate) fn bytes_to_fetch(dir: &Path, parameters: u64) -> Result<Option<u64>> {
+    let stated = read_index(dir)?.and_then(|index| index.total_size);
+    let all = match stated {
+        Some(bytes) => Some(bytes),
+        None => {
+            let path = dir.join("config.json");
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let config: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| unmet(format!("{}: {e}", path.display())))?;
+            // transformers renamed the key; checkpoints have either.
+            let dtype = ["dtype", "torch_dtype"]
+                .iter()
+                .find_map(|key| config[key].as_str());
+            match dtype {
+                Some("float32") => Some(parameters * 4),
+                Some("float16" | "bfloat16") => Some(parameters * 2),
+                _ => None,
+            }
+        }
+    };
+    let present = bytes_of_weights(dir)?;
+    Ok(all.map(|all| all.saturating_sub(present)))
 }
 
 /// Why `hf` failed, as far as its text tells.
@@ -625,5 +669,139 @@ fn progress_line(done: u64, expected: Option<u64>) -> String {
     match expected {
         Some(all) => format!("  {} of {} MiB", done / MIB, all.div_ceil(MIB)),
         None => format!("  {} MiB", done / MIB),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_taken_out_and_names_are_left() {
+        let token = "hf_abcdefghijklmnopqrstuvwxyz01234567";
+        let clean = |text: &str| without_tokens(text, ["other-secret", ""].into_iter());
+        assert_eq!(clean(&format!("a {token}, b {token}")), "a ***, b ***");
+        assert_eq!(clean("token=other-secret."), "token=***.");
+        assert_eq!(
+            clean("install hf_transfer or hf_xet"),
+            "install hf_transfer or hf_xet"
+        );
+        assert_eq!(clean("ends in hf_"), "ends in hf_");
+    }
+
+    #[test]
+    fn the_last_line_that_says_something_is_shown_without_colours() {
+        let output = "Traceback\n\u{1b}[1m\u{1b}[31mError: no luck\u{1b}[0m\n\n\
+                      \u{1b}[90mHint: set HF_DEBUG=1 as environment variable\u{1b}[0m\n";
+        assert_eq!(last_line(output), "Error: no luck");
+        assert_eq!(last_line("\n"), "it printed no reason");
+        assert_eq!(last_line(&"x".repeat(1000)).len(), 300);
+    }
+
+    #[test]
+    fn a_snapshot_names_its_commit_and_another_folder_none() {
+        let commit = |path: &str| commit_of(Path::new(path)).map(str::to_string);
+        assert_eq!(
+            commit("/c/models--a--b/snapshots/0123abcd").as_deref(),
+            Some("0123abcd")
+        );
+        assert_eq!(commit("/data/my-model"), None);
+    }
+
+    #[test]
+    fn classify_covers_all_hf_failure_variants_and_gated_precedence() {
+        // Gated repos (hf 0.34 and 2.8) take precedence even when "not found" also appears.
+        assert_eq!(
+            classify(
+                "huggingface_hub.errors.GatedRepoError: 401 Client Error: Repository Not Found"
+            ),
+            Failure::Gated
+        );
+        assert_eq!(
+            classify(
+                "Error: Access to model 'org/x' requires approval and model 'org/x' not found"
+            ),
+            Failure::Gated
+        );
+        assert_eq!(
+            classify("Cannot access gated repo for url https://huggingface.co/org/x"),
+            Failure::Gated
+        );
+
+        // Bad token (hf 0.34 and 2.8).
+        assert_eq!(
+            classify("401 Client Error: Invalid user token."),
+            Failure::BadToken
+        );
+        assert_eq!(
+            classify("Error: Invalid credentials in Authorization header."),
+            Failure::BadToken
+        );
+        assert_eq!(classify("Invalid username or password."), Failure::BadToken);
+
+        // Missing revision (hf 0.34 and 2.8).
+        assert_eq!(
+            classify("huggingface_hub.errors.RevisionNotFoundError: 404"),
+            Failure::NoRevision
+        );
+        assert_eq!(
+            classify("Error: Revision not found for 'org/x'."),
+            Failure::NoRevision
+        );
+
+        // Missing model (hf 0.34 and 2.8).
+        assert_eq!(
+            classify("huggingface_hub.errors.RepositoryNotFoundError: 404 Client Error"),
+            Failure::NoModel
+        );
+        assert_eq!(
+            classify("Error: Repository Not Found for url."),
+            Failure::NoModel
+        );
+        assert_eq!(
+            classify("Error: Model 'org/missing' not found."),
+            Failure::NoModel
+        );
+
+        // Disk full (OS / hf messages).
+        assert_eq!(
+            classify("OSError: [Errno 28] No space left on device"),
+            Failure::DiskFull
+        );
+        assert_eq!(
+            classify("Error: Not enough free disk space to download files."),
+            Failure::DiskFull
+        );
+
+        // Network failures (DNS, offline, timeout, connection refused).
+        assert_eq!(
+            classify("Temporary failure in name resolution"),
+            Failure::Network
+        );
+        assert_eq!(
+            classify("No internet connection available"),
+            Failure::Network
+        );
+        assert_eq!(
+            classify("ConnectionError: Failed to establish a new connection"),
+            Failure::Network
+        );
+        assert_eq!(
+            classify("ReadTimeoutError: Read timed out."),
+            Failure::Network
+        );
+        assert_eq!(
+            classify("Request timeout while fetching file"),
+            Failure::Network
+        );
+        assert_eq!(
+            classify("LocalEntryNotFoundError: offline mode enabled"),
+            Failure::Network
+        );
+        assert_eq!(classify("Network is unreachable"), Failure::Network);
+
+        // Fallback for unrecognized errors.
+        assert_eq!(classify("unexpected internal failure"), Failure::Other);
+        assert_eq!(classify(""), Failure::Other);
     }
 }
