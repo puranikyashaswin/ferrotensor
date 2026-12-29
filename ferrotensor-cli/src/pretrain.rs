@@ -1197,6 +1197,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         log_every: args.log_every,
         save_every: args.save_every,
         eval_data: None,
+        hold_out: None,
         eval_every: 0,
         keep_best: false,
         patience: None,
