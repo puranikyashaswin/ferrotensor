@@ -4,7 +4,6 @@
 use super::{expect_len, vector, Proj, Qwen4Error};
 use ferrotensor_backend::{
     ComputeEngine, HyperKeep, HyperPending, HyperWeights, UnifiedTensor, WgpuContext,
-    HYPER_MIX_ROWS,
 };
 
 /// What the mix hands to the block: its input and, when the connection
@@ -262,7 +261,7 @@ impl HyperConnection {
             inject: self.inject.as_ref().map(Proj::weight),
             eps: self.eps,
         };
-        ((1..=HYPER_MIX_ROWS).contains(&rows)
+        ((1..=engine.hyper_mix_rows(ctx)).contains(&rows)
             && (self.hidden, self.streams) == (2048, 4)
             && engine.hyper_mix_routes(ctx, &weights))
         .then_some(weights)

@@ -7,7 +7,7 @@
 //! each has a `routes` question; everything else runs the kernels of
 //! linear_attn.wgsl, whose results differ by rounding only.
 
-use super::matvec_q4_fast::apple_subgroups;
+use super::matvec_q4_fast::subgroups_of_32;
 use super::{immediate_params, uniform, Arg, ComputeEngine, Kernel};
 use crate::{DType, DeltaDims, LinearAttnError, UnifiedTensor, WgpuContext};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -21,6 +21,9 @@ const DELTA_SIMDGROUPS: usize = 2;
 pub const DELTA_CORE_ROWS: usize = 3;
 /// The most tokens of one [`ComputeEngine::hyper_mix`] call.
 pub const HYPER_MIX_ROWS: usize = 8;
+/// [`HYPER_MIX_ROWS`] with `FERROTENSOR_SUBGROUP32`, the largest batch `serve`
+/// takes by default.
+const HYPER_MIX_ROWS_SUBGROUP32: usize = 32;
 
 const DIMS: DeltaDims = DeltaDims {
     key_heads: 16,
@@ -156,7 +159,7 @@ impl DeltaList {
         proj_ab: (&UnifiedTensor, &UnifiedTensor),
     ) -> Option<Self> {
         let fits = |t: &UnifiedTensor| t.dtype == DType::FP16 && t.shape == [32, HIDDEN];
-        let routes = dims == DIMS && fits(proj_ab.0) && fits(proj_ab.1) && apple_subgroups(ctx);
+        let routes = dims == DIMS && fits(proj_ab.0) && fits(proj_ab.1) && subgroups_of_32(ctx);
         routes.then(|| Self {
             entries: UnifiedTensor::zeros(ctx, &[DIMS.value_heads, LIST * 65, 4]),
             used: AtomicUsize::new(0),
@@ -481,11 +484,24 @@ impl ComputeEngine {
             && q4(w.up, LOWRANK, TOTAL)
             && w.inject
                 .is_none_or(|t| t.dtype == DType::FP16 && t.shape == [STREAMS, TOTAL])
-            && apple_subgroups(ctx)
+            && subgroups_of_32(ctx)
             && self.hyper_kernels(ctx).is_ok()
     }
 
-    /// One hyper-connection in three dispatches, for 1 to [`HYPER_MIX_ROWS`]
+    /// The most tokens of one [`hyper_mix`](Self::hyper_mix) call on `ctx`:
+    /// [`HYPER_MIX_ROWS`], or 32 with
+    /// [`SUBGROUP32_ENV`](crate::SUBGROUP32_ENV).
+    #[must_use]
+    pub fn hyper_mix_rows(&self, ctx: &WgpuContext) -> usize {
+        if ctx.subgroup32() {
+            HYPER_MIX_ROWS_SUBGROUP32
+        } else {
+            HYPER_MIX_ROWS
+        }
+    }
+
+    /// One hyper-connection in three dispatches, for 1 to
+    /// [`hyper_mix_rows`](Self::hyper_mix_rows)
     /// tokens (`streams` is `[rows, 8192]`): the `pending` combine of the
     /// connection before it, the grouped RMSNorm, the low-rank gate of the
     /// block input and the coefficients of the next combine. The result is that
@@ -522,7 +538,7 @@ impl ComputeEngine {
         keep: Option<HyperKeep<'_>>,
     ) -> Result<HyperMixOut, LinearAttnError> {
         let rows = streams.shape.iter().product::<usize>() / TOTAL;
-        if !self.hyper_mix_routes(ctx, w) || rows == 0 || rows > HYPER_MIX_ROWS {
+        if !self.hyper_mix_routes(ctx, w) || rows == 0 || rows > self.hyper_mix_rows(ctx) {
             return Err(LinearAttnError(format!(
                 "these weights or {rows} rows are not for the Qwen4 hyper-connection kernels"
             )));
@@ -584,7 +600,7 @@ impl ComputeEngine {
                 (5, u.buffer()),
                 (6, &params),
             ],
-            ((TOTAL / 256) as u32, rows32, 1),
+            ((TOTAL / 128) as u32, rows32, 1),
         );
         let params = uniform(
             ctx,

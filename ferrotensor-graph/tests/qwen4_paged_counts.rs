@@ -10,7 +10,9 @@
 //! `scripts/gen_qwen4_random.py`. `FERROTENSOR_QWEN4_COUNTS_PROMPT` is the
 //! length of the shortest prompt (40): past 2,051 tokens the sparse indexer
 //! selects. `FERROTENSOR_QWEN4_COUNTS_CACHE_GB` is serve's `--cache-gb` (2): 40
-//! layers need more than that for 10 states. Run with `--ignored --nocapture`.
+//! layers need more than that for 10 states.
+//! `FERROTENSOR_QWEN4_COUNTS_HYPER_Q4=1` is serve's `--hyper-q4`, without which
+//! the hyper-connections are never fused. Run with `--ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -78,6 +80,7 @@ impl Server {
             f16_weights: true,
             positions: 8192,
             draft,
+            q4_hyper: std::env::var("FERROTENSOR_QWEN4_COUNTS_HYPER_Q4").is_ok_and(|v| v == "1"),
             ..Qwen4PagedOptions::default()
         };
         let model = Qwen4PagedModel::load(ctx.clone(), &engine, config, source, options)
@@ -373,7 +376,7 @@ fn a_paged_decode_step_counts_its_work() {
     for (way, draft, proposals) in ways {
         // Serve drafts for two replies or more.
         let counted: &[usize] = if proposals == 0 {
-            &[1, 8, 10]
+            &[1, 4, 8, 10]
         } else {
             &[8, 10]
         };

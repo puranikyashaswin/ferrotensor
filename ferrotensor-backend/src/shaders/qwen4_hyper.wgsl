@@ -14,7 +14,8 @@
 // not the 8192 gates. engine/qwen4_step.rs fills the %MARKERS%: with nothing, or
 // with a second write of out and coef into rows that the caller keeps.
 // Workgroup y is the token: every token has the bits of a
-// call of its own. Apple GPUs only: a simdgroup is 32 threads.
+// call of its own. A simdgroup is 32 threads: engine/matvec_q4_fast.rs says
+// which devices run these kernels.
 //
 // The buffer u holds HY_U vec4s a token: 2048 of values, then 64 partial sums of
 // squares. The buffer low holds HY_LOW: 64 of values, then 1 / rms per stream.
@@ -48,7 +49,9 @@ fn hy_dot(w: vec4<u32>, a: mat4x4<f32>, b: mat4x4<f32>) -> f32 {
 @group(0) @binding(5) var<storage, read_write> hn_u: array<vec4<f32>>;
 @group(0) @binding(6) var<uniform> hn_params: vec4<u32>; // 1 to combine, scale bits
 
-@compute @workgroup_size(64)
+// A workgroup is one simdgroup, so its sum covers one vec4 of 32 values however
+// the threads are numbered inside it.
+@compute @workgroup_size(32)
 fn hyper_norm(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(subgroup_invocation_id) sg_id: u32,
@@ -141,9 +144,12 @@ fn hyper_down(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id)
 // A simdgroup makes 8 of the 2048 values, as two vec4s: for each stream it needs
 // 8 rows of the up matrix, 4 at a time, and 8 threads share the 256 codes of a row.
 @compute @workgroup_size(64)
-fn hyper_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let lane = lid & 31u;
-    let first = (wg.x * 2u + (lid >> 5u)) * 2u;
+fn hyper_up(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let first = (wg.x * 2u + sg) * 2u;
     let b = lane & 7u;
     let e = lane >> 3u;
     let lb = wg.y * HY_LOW;

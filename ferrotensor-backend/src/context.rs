@@ -49,6 +49,19 @@ pub const PASS_DISPATCHES_ENV: &str = "FERROTENSOR_PASS_DISPATCHES";
 /// [`WgpuContext::uses_immediates`]).
 pub const UNIFORM_PARAMS_ENV: &str = "FERROTENSOR_UNIFORM_PARAMS";
 
+/// Environment variable that, set to `1`, `on` or `true` when the context is
+/// created, runs the fused Qwen4 kernels written for simdgroups of 32 threads
+/// on a device whose subgroups are always 32 threads, DirectX 12 apart. They run
+/// on Apple GPUs without it, and are measured on no other. Off by default.
+pub const SUBGROUP32_ENV: &str = "FERROTENSOR_SUBGROUP32";
+
+fn subgroup32_from_env_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
+}
+
 /// How long a wait for the GPU may last before it fails with
 /// [`ReadbackError::Stalled`], unless [`GPU_TIMEOUT_ENV`] says otherwise. A
 /// healthy wait ends far sooner; the limit exists so that a GPU that never
@@ -211,6 +224,10 @@ pub struct WgpuContext {
     /// Runtime checks for the built-in kernels, from
     /// [`SHADER_CHECKS_ENV`](crate::SHADER_CHECKS_ENV).
     shader_checks: ShaderChecks,
+    /// From [`SUBGROUP32_ENV`].
+    subgroup32: bool,
+    /// Set by [`hold_to_separate_kernels`](Self::hold_to_separate_kernels).
+    separate_kernels: AtomicBool,
     /// Longest wait for the GPU, from [`GPU_TIMEOUT_ENV`]; `None` is no limit.
     gpu_timeout: Option<Duration>,
     /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
@@ -598,6 +615,8 @@ impl WgpuContext {
             max_pending_ops,
             max_pass_dispatches,
             shader_checks: ShaderChecks::from_env(),
+            subgroup32: subgroup32_from_env_value(env(SUBGROUP32_ENV).as_deref()),
+            separate_kernels: AtomicBool::new(false),
             gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
             gpu_stalled: AtomicBool::new(false),
             staging: Mutex::default(),
@@ -1204,6 +1223,23 @@ impl WgpuContext {
         self.shader_checks
     }
 
+    /// Whether [`SUBGROUP32_ENV`] was set when the context was created.
+    pub fn subgroup32(&self) -> bool {
+        self.subgroup32
+    }
+
+    /// For tests: while `held`, the kernels written for simdgroups of 32
+    /// threads are not chosen, so that the separate kernels can run beside
+    /// them on one device.
+    #[doc(hidden)]
+    pub fn hold_to_separate_kernels(&self, held: bool) {
+        self.separate_kernels.store(held, Ordering::Relaxed);
+    }
+
+    pub(crate) fn separate_kernels_held(&self) -> bool {
+        self.separate_kernels.load(Ordering::Relaxed)
+    }
+
     /// Runs `build` inside wgpu error scopes and returns its value.
     ///
     /// # Errors
@@ -1298,6 +1334,16 @@ impl WgpuContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subgroup_switch_is_off_unless_the_environment_turns_it_on() {
+        for on in ["1", " on ", "TRUE"] {
+            assert!(subgroup32_from_env_value(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("yes")] {
+            assert!(!subgroup32_from_env_value(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn submit_limits_take_a_positive_integer_from_the_environment() {

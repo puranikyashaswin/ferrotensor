@@ -13,7 +13,7 @@
 // An expert whose slot is MA_NO_SLOT is skipped: the workgroups of its gate and
 // up products return at once, and the down sum has no term for it.
 //
-// Apple GPUs only: a simdgroup is 32 threads. It makes 4 values of the output.
+// A simdgroup is 32 threads and makes 4 values of the output.
 
 const MA_NO_SLOT: u32 = 0xffffffffu;
 const MA_CODES: u32 = 131072u; // words of codes of a matrix, its scales follow
@@ -47,9 +47,12 @@ fn ma_shrink(a: mat4x4<f32>) -> mat4x4<f32> {
 @group(0) @binding(8) var<storage, read_write> mg_act: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
-fn moe_all_gate_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let lane = lid & 31u;
-    let first = (wg.x * 2u + (lid >> 5u)) * 4u;
+fn moe_all_gate_up(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let first = (wg.x * 2u + sg) * 4u;
     let j = wg.y;
     let row = mg_params[0].y;
     let k = mg_params[1].x;
@@ -179,7 +182,7 @@ fn moe_all_gate_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
     let u = subgroupAdd(up);
     let to = select(k, mg_ids[mg_params[0].x + min(j, mg_params[0].x - 1u)], !is_shared);
     if (lane == 0u) { mg_act[to * 128u + (first >> 2u)] = g / (1.0 + exp(-g)) * u; }
-    if (is_shared && wg.x == 0u && lid < 32u) {
+    if (is_shared && wg.x == 0u && sg == 0u) {
         var acc = 0.0;
         for (var i = lane; i < 512u; i += 32u) { acc += dot(mg_shared_gate[i], mg_x[row + i]); }
         let s = subgroupAdd(acc);
@@ -198,9 +201,12 @@ fn moe_all_gate_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
 @group(0) @binding(8) var<storage, read_write> md_out: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
-fn moe_all_down(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let lane = lid & 31u;
-    let first = (wg.x * 2u + (lid >> 5u)) * 4u;
+fn moe_all_down(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let first = (wg.x * 2u + sg) * 4u;
     let k = md_params[1].x;
     var acc = vec4<f32>(0.0);
     for (var j = 0u; j < k; j++) {
@@ -296,9 +302,12 @@ fn ma_late_row(base: u32, output: u32, i: u32, ps: mat4x4<f32>, qs: mat4x4<f32>,
 }
 
 @compute @workgroup_size(64)
-fn moe_late_gate_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let lane = lid & 31u;
-    let first = (wg.x * 2u + (lid >> 5u)) * 4u;
+fn moe_late_gate_up(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let first = (wg.x * 2u + sg) * 4u;
     let pair = lu_pairs[wg.y];
     let row = pair.x * 512u;
     let base = pair.y * MA_PLACE;
@@ -340,9 +349,12 @@ fn ma_late_down(base: u32, output: u32, lane: u32, ps: mat4x4<f32>, sum: f32) ->
 }
 
 @compute @workgroup_size(64)
-fn moe_late_down(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let lane = lid & 31u;
-    let first = (wg.x * 2u + (lid >> 5u)) * 4u;
+fn moe_late_down(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let first = (wg.x * 2u + sg) * 4u;
     var to0 = vec4<f32>(0.0);
     var to1 = vec4<f32>(0.0);
     var to2 = vec4<f32>(0.0);

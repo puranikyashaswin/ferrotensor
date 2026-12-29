@@ -1,14 +1,16 @@
 """A random Qwen4 checkpoint with the structure of Qwen/Qwen4-35B-A3B and small widths, for counting GPU work.
 
-usage: python -I scripts/gen_qwen4_random.py OUT_DIR [--layers 40] [--experts 256] [--experts-per-token 8] [--seed 0]
+usage: python -I scripts/gen_qwen4_random.py OUT_DIR [--layers 40] [--experts 256] [--experts-per-token 8] [--seed 0] [--real-widths]
 Needs the standard library only. Then
     ferrotensor pack --model OUT_DIR --out model.ft.gguf
 
 The config is ferrotensor-loader/tests/data/qwen4_real_config.json with the
 values of SHRUNK replaced, and the layer types repeat the real pattern. Head
 counts, head sizes, the indexer, the linear attention, the hyper-connection
-count, the n-gram heads and the draft head stay those of the real model. The
-weights are noise: the replies mean nothing.
+count, the n-gram heads and the draft head stay those of the real model. With
+--real-widths the hidden, expert and hyper-connection widths stay real too, the
+sizes that the fused kernels are written for. The weights are noise: the replies
+mean nothing.
 
 OUT_DIR holds config.json and model.safetensors in the layout of the real
 checkpoint (BF16, text tensors under model.language_model., fused experts) and
@@ -34,6 +36,7 @@ parser.add_argument("--layers", type=int, default=40)
 parser.add_argument("--experts", type=int, default=256)
 parser.add_argument("--experts-per-token", type=int, default=8)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--real-widths", action="store_true")
 args = parser.parse_args()
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +44,9 @@ with open(os.path.join(here, "..", "ferrotensor-loader", "tests", "data", "qwen4
     config = json.load(f)
 text = config["text_config"]
 pattern = text["layer_types"][: text["full_attention_interval"]]
+if args.real_widths:
+    for width in ["hidden_size", "moe_intermediate_size", "shared_expert_intermediate_size", "hc_lowrank"]:
+        del SHRUNK[width]
 text.update(SHRUNK)
 text.update(
     num_hidden_layers=args.layers,
@@ -191,9 +197,11 @@ with open(os.path.join(args.out, "model.safetensors"), "wb") as f:
             continue
         # A BF16 value with a random low byte and a fixed high byte lies in
         # one octave; a random bit of the high byte is its sign.
-        data = bytearray(rng.randbytes(2 * n))
-        data[1::2] = data[1::2].translate(bytes([scale]) * 128 + bytes([scale | 0x80]) * 128)
-        f.write(data)
+        # In parts: randbytes takes less than 256 MB at once.
+        for start in range(0, 2 * n, 1 << 24):
+            data = bytearray(rng.randbytes(min(1 << 24, 2 * n - start)))
+            data[1::2] = data[1::2].translate(bytes([scale]) * 128 + bytes([scale | 0x80]) * 128)
+            f.write(data)
 with open(os.path.join(args.out, "config.json"), "w") as f:
     json.dump(config, f, indent=2)
 

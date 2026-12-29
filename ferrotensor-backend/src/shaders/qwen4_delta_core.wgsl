@@ -45,8 +45,12 @@ fn dc_softplus(x: f32) -> f32 {
     return max(x, 0.0) + 2.0 * s * p;
 }
 @compute @workgroup_size(DC_P * 32u)
-fn delta_core(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
-    let h = wg.x; let lane = lid & 31u; let sg = lid >> 5u;
+fn delta_core(
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let h = wg.x;
     let n = dc_params[0].x; let fold = dc_params[0].y == 1u; let lb = h * DC_M * DC_E; let f = dc_params[1].y;
     var kl: array<vec4<f32>, DC_R>; var ql: array<vec4<f32>, DC_R>; var ni: array<vec2<f32>, DC_R>; var c: array<f32, DC_R>;
     var a: array<vec4<f32>, DC_R>; var b: array<vec4<f32>, DC_R>; var gate: array<vec2<f32>, DC_R>;

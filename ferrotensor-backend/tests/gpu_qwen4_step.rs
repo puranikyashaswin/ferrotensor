@@ -5,13 +5,16 @@
 //! cargo test -p ferrotensor-backend --test gpu_qwen4_step -- --ignored --nocapture
 //! ```
 //!
-//! On a device that does not run them (anything but an Apple GPU on Metal) the
-//! tests say so and stop.
+//! They run on an Apple GPU on Metal, and with `FERROTENSOR_SUBGROUP32=1` on a
+//! device whose subgroups are always 32 threads. Elsewhere the tests say why
+//! and stop.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "common/subgroups32.rs"]
+mod subgroups32;
 
 use ferrotensor_backend::q4::{dequantize, quantize_rows, Q4Group};
 use ferrotensor_backend::{
@@ -192,19 +195,29 @@ fn separate(
 #[ignore = "needs a GPU"]
 fn the_fused_hyper_connection_matches_f64_and_a_row_has_the_bits_of_a_step() {
     let (_lock, ctx, e) = gpu();
-    let mut rng = Rng(3);
-    let h = Hyper::random(&ctx, &mut rng);
-    if !e.hyper_mix_routes(&ctx, &h.weights(true)) {
-        eprintln!("skipped: this device keeps the separate kernels");
+    if !subgroups32::run(&ctx, &e) {
         return;
     }
-    let rows = 8;
+    let mut rng = Rng(3);
+    let h = Hyper::random(&ctx, &mut rng);
+    assert!(e.hyper_mix_routes(&ctx, &h.weights(true)));
+    for rows in [1, 3, 8, 10] {
+        let most = e.hyper_mix_rows(&ctx);
+        if rows > most {
+            println!("skipped: {rows} rows, one call takes {most} without FERROTENSOR_SUBGROUP32");
+            continue;
+        }
+        hyper_rows(&ctx, &e, &h, &mut rng, rows);
+    }
+}
+
+fn hyper_rows(ctx: &WgpuContext, e: &ComputeEngine, h: &Hyper, rng: &mut Rng, rows: usize) {
     let x = rng.vec(rows * TOTAL, 1.5);
     let block = rng.vec(rows * HIDDEN, 2.0);
     let coef = rng.vec(rows * 4, 1.0);
     let part = |v: &[f32], r: usize, n: usize| {
         let n = v.len() / rows * n;
-        UnifiedTensor::new(&ctx, &v[r * v.len() / rows..][..n], &[1, n])
+        UnifiedTensor::new(ctx, &v[r * v.len() / rows..][..n], &[1, n])
     };
     let run = |r: usize, n: usize, inject: bool| -> HyperMixOut {
         let pending = HyperPending {
@@ -213,40 +226,39 @@ fn the_fused_hyper_connection_matches_f64_and_a_row_has_the_bits_of_a_step() {
             scale: 2.0,
         };
         let x = part(&x, r, n);
-        e.hyper_mix(&ctx, &h.weights(inject), &x, Some(&pending))
+        e.hyper_mix(ctx, &h.weights(inject), &x, Some(&pending))
             .unwrap()
     };
     let all = run(0, rows, true);
-    let all_out = read(&ctx, &all.block_input);
-    let all_coef = read(&ctx, all.coef.as_ref().unwrap());
-    let all_streams = read(&ctx, all.streams.as_ref().unwrap());
+    let all_out = read(ctx, &all.block_input);
+    let all_coef = read(ctx, all.coef.as_ref().unwrap());
+    let all_streams = read(ctx, all.streams.as_ref().unwrap());
     let mut worst = [0.0f64; 5];
+    let mut apart = [0.0f64; 2];
     for r in 0..rows {
         let one = run(r, 1, true);
-        let (out, streams) = (read(&ctx, &one.block_input), one.streams.unwrap());
+        let (out, streams) = (read(ctx, &one.block_input), one.streams.unwrap());
         assert_eq!(out, all_out[r * HIDDEN..][..HIDDEN], "row {r}");
         assert_eq!(
-            read(&ctx, one.coef.as_ref().unwrap()),
+            read(ctx, one.coef.as_ref().unwrap()),
             all_coef[r * 4..][..4]
         );
-        assert_eq!(read(&ctx, &streams), all_streams[r * TOTAL..][..TOTAL]);
+        assert_eq!(read(ctx, &streams), all_streams[r * TOTAL..][..TOTAL]);
 
         // The combine on its own, then the mix: the same bits.
-        let combined = UnifiedTensor::empty(&ctx, &[1, TOTAL]);
+        let combined = UnifiedTensor::empty(ctx, &[1, TOTAL]);
         let inputs = (&part(&x, r, 1), &part(&block, r, 1), &part(&coef, r, 1));
-        e.hc_combine(&ctx, inputs, &combined, (HIDDEN, 4), 2.0)
+        e.hc_combine(ctx, inputs, &combined, (HIDDEN, 4), 2.0)
             .unwrap();
-        assert_eq!(read(&ctx, &combined), read(&ctx, &streams), "combine {r}");
-        let settled = e
-            .hyper_mix(&ctx, &h.weights(true), &combined, None)
-            .unwrap();
+        assert_eq!(read(ctx, &combined), read(ctx, &streams), "combine {r}");
+        let settled = e.hyper_mix(ctx, &h.weights(true), &combined, None).unwrap();
         assert!(settled.streams.is_none());
-        assert_eq!(read(&ctx, &settled.block_input), out, "settled {r}");
+        assert_eq!(read(ctx, &settled.block_input), out, "settled {r}");
 
         // The last mixer has no injection matrix.
         let last = run(r, 1, false);
         assert!(last.coef.is_none());
-        assert_eq!(read(&ctx, &last.block_input), out, "without injection {r}");
+        assert_eq!(read(ctx, &last.block_input), out, "without injection {r}");
 
         let want: Vec<f64> = (0..TOTAL)
             .map(|i| {
@@ -255,23 +267,35 @@ fn the_fused_hyper_connection_matches_f64_and_a_row_has_the_bits_of_a_step() {
             })
             .collect();
         let (want_out, want_coef) = h.reference(&want);
-        let (old_out, old_coef) = separate(&ctx, &e, &h, &combined);
+        ctx.hold_to_separate_kernels(true);
+        assert!(!e.hyper_mix_routes(ctx, &h.weights(true)));
+        let (old_out, old_coef) = separate(ctx, e, h, &combined);
+        let (old_out, old_coef) = (read(ctx, &old_out), read(ctx, &old_coef));
+        ctx.hold_to_separate_kernels(false);
+        let wide = |v: &[f32]| v.iter().map(|&x| f64::from(x)).collect::<Vec<_>>();
+        apart[0] = apart[0].max(error(&out, &wide(&old_out)));
+        apart[1] = apart[1].max(error(&all_coef[r * 4..][..4], &wide(&old_coef)));
         for (w, now) in worst.iter_mut().zip([
-            error(&read(&ctx, &streams), &want),
+            error(&read(ctx, &streams), &want),
             error(&out, &want_out),
             error(&all_coef[r * 4..][..4], &want_coef),
-            error(&read(&ctx, &old_out), &want_out),
-            error(&read(&ctx, &old_coef), &want_coef),
+            error(&old_out, &want_out),
+            error(&old_coef, &want_coef),
         ]) {
             *w = w.max(now);
         }
     }
     let [streams, out, coef, old_out, old_coef] = worst;
     println!(
+        "hyper, {rows} rows, fused against separate: block input {:.2e}, coefficients {:.2e}",
+        apart[0], apart[1]
+    );
+    println!(
         "hyper: streams {streams:.2e}, block input {out:.2e} (separate {old_out:.2e}), \
          coefficients {coef:.2e} (separate {old_coef:.2e})"
     );
     assert!(streams < 1e-6 && out < 1e-5 && coef < 1e-5);
+    assert!(apart[0] < 2e-5 && apart[1] < 2e-5, "{rows}: {apart:?}");
 }
 
 #[test]
@@ -279,13 +303,17 @@ fn the_fused_hyper_connection_matches_f64_and_a_row_has_the_bits_of_a_step() {
 fn a_mix_that_keeps_its_rows_has_the_bits_of_one_that_does_not() {
     let (_lock, ctx, e) = gpu();
     let mut rng = Rng(5);
-    let h = Hyper::random(&ctx, &mut rng);
-    if !e.hyper_mix_routes(&ctx, &h.weights(true)) {
-        eprintln!("skipped: this device keeps the separate kernels");
+    if !subgroups32::run(&ctx, &e) {
         return;
     }
+    let h = Hyper::random(&ctx, &mut rng);
+    assert!(e.hyper_mix_routes(&ctx, &h.weights(true)));
     let kept = 12;
-    for (rows, first_row) in [(1usize, 0usize), (1, 11), (4, 8), (3, 5)] {
+    for (rows, first_row) in [(1usize, 0usize), (1, 11), (4, 8), (3, 5), (10, 2)] {
+        if rows > e.hyper_mix_rows(&ctx) {
+            println!("skipped: {rows} rows without FERROTENSOR_SUBGROUP32");
+            continue;
+        }
         let new = |v: &[f32], n: usize| UnifiedTensor::new(&ctx, v, &[v.len() / n, n]);
         let x = new(&rng.vec(rows * TOTAL, 1.5), TOTAL);
         let (block, coef) = (rng.vec(rows * HIDDEN, 2.0), rng.vec(rows * 4, 1.0));
@@ -494,6 +522,9 @@ fn reference(l: &Layer, s: &mut [f64], t: &Tokens) -> Vec<f64> {
 #[ignore = "needs a GPU"]
 fn the_fused_state_step_matches_f64_for_one_two_and_three_tokens_a_call() {
     let (_lock, ctx, e) = gpu();
+    if !subgroups32::run(&ctx, &e) {
+        return;
+    }
     let mut rng = Rng(9);
     let rig = Rig::new(&ctx, &e, &mut rng);
     let count = 24;
@@ -504,21 +535,24 @@ fn the_fused_state_step_matches_f64_for_one_two_and_three_tokens_a_call() {
         .collect();
     let old = UnifiedTensor::zeros(&ctx, &[HEADS, DIM, DIM]);
     let mut worst = 0.0f64;
+    let mut separate = Vec::with_capacity(count);
+    ctx.hold_to_separate_kernels(true);
     for (t, want) in want.iter().enumerate() {
-        worst = worst.max(error(&rig.separate(&old, &token(&all, t)), want));
+        let out = rig.separate(&old, &token(&all, t));
+        worst = worst.max(error(&out, want));
+        separate.push(out.iter().map(|&x| f64::from(x)).collect::<Vec<_>>());
     }
+    ctx.hold_to_separate_kernels(false);
     let old_state = error(&read(&ctx, &old), &state);
     println!("separate kernels: out {worst:.2e}, state after {count} tokens {old_state:.2e}");
     for rows in 1..=3 {
-        let Some(s) = rig.state() else {
-            eprintln!("skipped: this device keeps the separate kernels");
-            return;
-        };
-        let mut worst = 0.0f64;
+        let s = rig.state().unwrap();
+        let (mut worst, mut apart) = (0.0f64, 0.0f64);
         for t in (0..count).step_by(rows) {
             let out = rig.run(&s, &all, t..t + rows);
             for (r, want) in want.iter().enumerate().skip(t).take(rows) {
                 worst = worst.max(error(&out[r * 4096..][..4096], want));
+                apart = apart.max(error(&out[r * 4096..][..4096], &separate[r]));
             }
         }
         assert!(s.list.pending() > 0, "the fold below has something to do");
@@ -526,7 +560,9 @@ fn the_fused_state_step_matches_f64_for_one_two_and_three_tokens_a_call() {
         assert_eq!(s.list.pending(), 0);
         let left = error(&read(&ctx, &s.matrices), &state);
         println!("fused, {rows} a call: out {worst:.2e}, state {left:.2e}");
+        println!("fused, {rows} a call, against separate: out {apart:.2e}");
         assert!(worst < 2e-5 && left < 2e-5, "{rows}: {worst:e} {left:e}");
+        assert!(apart < 4e-5, "{rows}: {apart:e}");
     }
 }
 
@@ -534,13 +570,13 @@ fn the_fused_state_step_matches_f64_for_one_two_and_three_tokens_a_call() {
 #[ignore = "needs a GPU"]
 fn undone_tokens_leave_no_trace_and_a_row_has_the_bits_of_a_step() {
     let (_lock, ctx, e) = gpu();
+    if !subgroups32::run(&ctx, &e) {
+        return;
+    }
     let mut rng = Rng(21);
     let rig = Rig::new(&ctx, &e, &mut rng);
     let (all, other) = (tokens(&mut rng, 20), tokens(&mut rng, 3));
-    let (Some(plain), Some(undone)) = (rig.state(), rig.state()) else {
-        eprintln!("skipped: this device keeps the separate kernels");
-        return;
-    };
+    let (plain, undone) = (rig.state().unwrap(), rig.state().unwrap());
     for t in 0..20 {
         // A row of a tensor of 20 tokens, and the same token on its own.
         let in_place = rig.run(&plain, &all, t..t + 1);
@@ -568,13 +604,13 @@ fn undone_tokens_leave_no_trace_and_a_row_has_the_bits_of_a_step() {
 #[ignore = "needs a GPU"]
 fn a_saved_list_continues_with_the_same_bits() {
     let (_lock, ctx, e) = gpu();
+    if !subgroups32::run(&ctx, &e) {
+        return;
+    }
     let mut rng = Rng(33);
     let rig = Rig::new(&ctx, &e, &mut rng);
     let all = tokens(&mut rng, 14);
-    let (Some(run), Some(loaded)) = (rig.state(), rig.state()) else {
-        eprintln!("skipped: this device keeps the separate kernels");
-        return;
-    };
+    let (run, loaded) = (rig.state().unwrap(), rig.state().unwrap());
     for t in 0..5 {
         rig.run(&run, &all, t..t + 1);
     }
@@ -590,5 +626,38 @@ fn a_saved_list_continues_with_the_same_bits() {
             rig.run(&loaded, &all, t..t + 1),
         );
         assert_eq!(a, b, "token {t}");
+    }
+}
+
+// ------------------------------------------------- the one-row 4-bit product
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_open_4_bit_product_of_one_row_matches_the_separate_kernel() {
+    let (_lock, ctx, e) = gpu();
+    if !subgroups32::run(&ctx, &e) {
+        return;
+    }
+    let mut rng = Rng(41);
+    for (k, n) in [(2048, 512), (2048, 9216), (256, 8192)] {
+        let words = quantize_rows(&rng.vec(n * k, 0.1), n, k, Q4Group::DEFAULT).unwrap();
+        let w = UnifiedTensor::from_q4_words(&ctx, &words, [k, n], Q4Group::DEFAULT).unwrap();
+        if !e.runs_matvec_q4_open(&ctx, &w, k as u32) {
+            println!("skipped: {k} into {n}, no 4-bit decode kernel is measured on this GPU");
+            continue;
+        }
+        let x = UnifiedTensor::new(&ctx, &rng.vec(k, 1.0), &[1, k]);
+        let run = |held: bool| {
+            ctx.hold_to_separate_kernels(held);
+            let out = UnifiedTensor::empty(&ctx, &[1, n]);
+            e.matmul_q4b(&ctx, &x, &w, &out);
+            let out = read(&ctx, &out);
+            ctx.hold_to_separate_kernels(false);
+            out
+        };
+        let old: Vec<f64> = run(true).iter().map(|&x| f64::from(x)).collect();
+        let apart = error(&run(false), &old);
+        println!("one row, {k} into {n}: open against separate {apart:.2e}");
+        assert!(apart < 1e-5, "{k} into {n}: {apart:e}");
     }
 }

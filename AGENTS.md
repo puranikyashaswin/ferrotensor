@@ -580,6 +580,14 @@ faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
 
+`FERROTENSOR_SUBGROUP32=1` (`on` or `true` too, read once when the context is
+created, off by default) runs the Qwen4 kernels written for subgroups of 32
+threads on a device whose subgroups are always 32 threads, DirectX 12 apart.
+They run on Apple GPUs without it and are measured on no other. It fuses the hyper-connections
+(for up to 32 rows instead of 8), the Gated DeltaNet step of one conversation,
+the experts and the one-row 4-bit product of groups of 64. The 4-bit lane
+kernels stay on Apple GPUs.
+
 ## Working on the code
 
 - Agents branch from `develop` and open pull requests into `develop`. `main`

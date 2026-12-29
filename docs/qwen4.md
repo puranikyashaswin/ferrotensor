@@ -154,6 +154,11 @@ What the flags do:
   layer will probably need while the current layer computes. The router still
   decides, so the output does not change.
 
+Some kernels that do the work of several dispatches are written for subgroups
+of 32 threads. They run on Apple GPUs. `FERROTENSOR_SUBGROUP32=1` also runs
+them on a device whose subgroups are always 32 threads, DirectX 12 apart. This
+is off by default and not measured. The hyper-connections are fused only with `--hyper-q4`.
+
 ## Chat
 
 ```bash

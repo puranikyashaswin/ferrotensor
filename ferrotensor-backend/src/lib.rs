@@ -61,7 +61,7 @@ pub use allocator_view::{
 };
 pub use context::{
     gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
-    PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
+    PASS_DISPATCHES_ENV, PENDING_OPS_ENV, SUBGROUP32_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::with_fused_adamw;

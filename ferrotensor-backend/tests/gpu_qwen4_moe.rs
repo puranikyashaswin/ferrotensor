@@ -11,6 +11,10 @@
 //! tensors under `model.language_model.` and the fused `experts.gate_up_proj`
 //! and `experts.down_proj`); the fixture tests then run
 //! the MoE weights of its layers 0 and 3, and are skipped without it.
+//!
+//! The test of the kernels for simdgroups of 32 threads runs them on an Apple
+//! GPU on Metal, and with `FERROTENSOR_SUBGROUP32=1` on a device whose
+//! subgroups are always 32 threads.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_arguments)]
 
@@ -18,6 +22,8 @@
 mod gpu_lock;
 #[path = "common/st.rs"]
 mod st;
+#[path = "common/subgroups32.rs"]
+mod subgroups32;
 
 use ferrotensor_backend::{
     moe_route, moe_route_skipping, ComputeEngine, ExpertEncoding, ExpertSlots, ExpertStore,
@@ -1347,6 +1353,122 @@ fn late_experts_add_to_the_streams_what_the_reference_adds() {
             .moe_late_experts(&g.ctx, &inputs, &[bad], &streams)
             .is_err());
         assert_eq!(read(g, &streams), before);
+    }
+}
+
+/// The output of `call` with the kernels of 32 threads and with the separate
+/// ones, and the dispatches of each.
+fn both(g: &Gpu, mut call: impl FnMut() -> UnifiedTensor) -> [(Vec<f32>, u64); 2] {
+    [false, true].map(|held| {
+        g.ctx.hold_to_separate_kernels(held);
+        let before = g.ctx.gpu_counters();
+        let out = call();
+        let dispatches = g.ctx.gpu_counters().since(&before).dispatches;
+        let out = read(g, &out);
+        g.ctx.hold_to_separate_kernels(false);
+        (out, dispatches)
+    })
+}
+
+fn apart(fused: &[f32], separate: &[f32]) -> f64 {
+    let wide: Vec<f64> = separate.iter().map(|&v| f64::from(v)).collect();
+    let scale = wide.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+    max_err(fused, &wide) / scale
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_kernels_of_32_threads_match_the_separate_ones() {
+    let (_lock, g) = gpu();
+    if !subgroups32::run(&g.ctx, &g.engine) {
+        return;
+    }
+    let (hidden, inter, group, experts) = (2048, 512, 64, 16);
+    let mut rng = Rng(1307);
+    let encoding = ExpertEncoding::Q4 { group: 64 };
+    let slots = ExpertSlots::with_encoding(&g.ctx, experts, hidden, inter, encoding).unwrap();
+    let own = ExpertSlots::with_encoding(&g.ctx, 1, hidden, inter, encoding).unwrap();
+    for s in 0..=experts {
+        let (entry, _) = q4_entry(
+            &random_expert(&mut rng, hidden, inter),
+            hidden,
+            inter,
+            group,
+        );
+        let (to, at) = if s < experts { (&slots, s) } else { (&own, 0) };
+        to.write_slot_bytes(&g.ctx, at, &entry).unwrap();
+    }
+    assert_eq!(g.engine.moe_kernels_of_32(&g.ctx, &slots, &own), [true; 3]);
+    let new = |v: &[f32], n: usize| UnifiedTensor::new(&g.ctx, v, &[v.len() / n, n]);
+    let gate_t = new(&rng.vec(hidden, 0.05), hidden);
+    let router_t = new(&rng.vec(experts * hidden, 0.1), hidden);
+    for rows in [1, 3, 8, 10] {
+        let x = rng.vec(rows * hidden, 1.0);
+        let xt = new(&x, hidden);
+        let block = MoeBlock {
+            router: &router_t,
+            experts: &slots,
+            shared: &own,
+            shared_gate: &gate_t,
+            top_k: 8,
+            norm_topk_prob: true,
+            skip_beta: 0.0,
+        };
+        let [(fused, few), (separate, many)] = both(g, || {
+            let out = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            g.engine
+                .moe_block_forward(&g.ctx, &block, &xt, &out, &mut resident)
+                .unwrap();
+            out
+        });
+        let joint = apart(&fused, &separate);
+        assert!(few < many, "{rows} rows: {few} and {many} dispatches");
+
+        // The down kernel of routed experts alone.
+        let ids: Vec<u32> = (0..8).map(|j| (j * 2) as u32).collect();
+        let weights = UnifiedTensor::new(&g.ctx, &rng.vec(8, 0.5), &[8]);
+        let [(fused, _), (separate, _)] = both(g, || {
+            let out = UnifiedTensor::zeros(&g.ctx, &[rows, hidden]);
+            for t in 0..rows {
+                g.engine
+                    .moe_experts(&g.ctx, &slots, &xt, t, &ids, &weights, &out, false)
+                    .unwrap();
+            }
+            out
+        });
+        let down = apart(&fused, &separate);
+
+        // Four late experts for each of `rows` tokens.
+        let coef_t = new(&rng.vec(rows * 4, 0.5), 4);
+        let before = rng.vec(rows * 4 * hidden, 2.0);
+        let inputs = LateInputs {
+            places: &slots,
+            x: &xt,
+            coef: &coef_t,
+            scale: 2.0,
+        };
+        let entries: Vec<LateExpert> = (0..4 * rows)
+            .map(|e| LateExpert {
+                x_row: e % rows,
+                place: Some((e * 3 % experts) as u32),
+                weight: 0.1 + 0.05 * (e % 4) as f32,
+                coef_row: e % rows,
+                target: e % rows,
+            })
+            .collect();
+        let [(fused, few), (separate, many)] = both(g, || {
+            let streams = new(&before, 4 * hidden);
+            g.engine
+                .moe_late_experts(&g.ctx, &inputs, &entries, &streams)
+                .unwrap();
+            streams
+        });
+        let late = apart(&fused, &separate);
+        assert!(few < many, "{rows} late: {few} and {many} dispatches");
+        println!(
+            "{rows} rows, against separate: joint {joint:.2e}, down {down:.2e}, late {late:.2e}"
+        );
+        assert!(joint < 2e-5 && down < 2e-5 && late < 2e-5, "{rows} rows");
     }
 }
 

@@ -1,7 +1,7 @@
 //! Matrix multiplication kernels.
 
 use super::coop::LoaderKind;
-use super::matvec_q4_fast::apple_subgroups;
+use super::matvec_q4_fast::subgroups_of_32;
 use super::skinny::SkinnyTile;
 use super::small_m::{self, SmallMLaunch, SmallMTile};
 use super::{decode_matvec, decode_matvec_nk, decode_matvec_wide};
@@ -896,7 +896,7 @@ impl ComputeEngine {
     ) {
         if self.q4_fast_routes(ctx, b, k) && ep == Epilogue::STORE {
             let group = b.q4_group().map_or(64, |g| g.size() as u32);
-            if group == 64 && apple_subgroups(ctx) {
+            if group == 64 && subgroups_of_32(ctx) {
                 self.matvec_q4_open(ctx, (k, n), [a, b, out]);
                 return;
             }

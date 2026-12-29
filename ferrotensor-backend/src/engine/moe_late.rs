@@ -1,10 +1,10 @@
 //! Experts that arrive after their layer ran: their outputs on the input of
 //! that layer, added to the residual streams with the coefficients of its
 //! hyper-connection. Two dispatches of qwen4_moe.wgsl at the sizes of
-//! Qwen4-35B-A3B on an Apple GPU, else the calls of one layer after the other
-//! and moe_late_add.wgsl.
+//! Qwen4-35B-A3B where subgroups are 32 threads, else the calls of one layer
+//! after the other and moe_late_add.wgsl.
 
-use super::matvec_q4_fast::apple_subgroups;
+use super::matvec_q4_fast::subgroups_of_32;
 use super::moe::{fits_joint_kernels, JOINT_SOURCE};
 use super::{immediate_params, uniform, ComputeEngine, ExpertSlots, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -208,8 +208,12 @@ impl ComputeEngine {
     }
 
     /// The two kernels, `None` when the sizes or the device are not theirs.
-    fn late_joint(&self, ctx: &WgpuContext, places: &ExpertSlots) -> Option<&[Kernel; 2]> {
-        if !fits_joint_kernels(places) || !apple_subgroups(ctx) {
+    pub(super) fn late_joint(
+        &self,
+        ctx: &WgpuContext,
+        places: &ExpertSlots,
+    ) -> Option<&[Kernel; 2]> {
+        if !fits_joint_kernels(places) || !subgroups_of_32(ctx) {
             return None;
         }
         self.moe_late

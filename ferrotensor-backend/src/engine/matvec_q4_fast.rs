@@ -374,13 +374,52 @@ pub(super) fn rows_source(c: Q4FastConfig, m: u32) -> String {
     emit_q4_wgsl(c, Some(m))
 }
 
-/// Whether the kernels written for simdgroups of 32 threads run on this device:
-/// Metal on an Apple GPU, the only one they are measured on.
+/// Metal on an Apple GPU, the only GPU the kernels written for simdgroups of 32
+/// threads are measured on. The 4-bit lanes run nowhere else.
 pub(super) fn apple_subgroups(ctx: &WgpuContext) -> bool {
     let info = ctx.adapter.get_info();
     ctx.device.features().contains(wgpu::Features::SUBGROUP)
         && info.backend == wgpu::Backend::Metal
         && info.name.starts_with("Apple")
+}
+
+/// Whether the kernels written for simdgroups of 32 threads run on this device:
+/// an Apple GPU, or with [`SUBGROUP32_ENV`](crate::SUBGROUP32_ENV) a device
+/// whose subgroups are always 32 threads, DirectX 12 apart. There naga derives
+/// `subgroup_id` from the local index, which the threads of a wave need not
+/// follow.
+pub(super) fn subgroups_of_32(ctx: &WgpuContext) -> bool {
+    let profile = ctx.profile();
+    !ctx.separate_kernels_held()
+        && opens(
+            apple_subgroups(ctx),
+            ctx.subgroup32(),
+            profile.backend,
+            profile.fixed_subgroup_size,
+        )
+}
+
+fn opens(apple: bool, switch: bool, backend: wgpu::Backend, fixed: Option<u32>) -> bool {
+    apple || (switch && backend != wgpu::Backend::Dx12 && fixed == Some(32))
+}
+
+impl ComputeEngine {
+    /// [`subgroups_of_32`], for the tests of the kernels it opens.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn runs_subgroups_of_32(&self, ctx: &WgpuContext) -> bool {
+        subgroups_of_32(ctx)
+    }
+
+    /// Whether a one-row product with the 4-bit `b` runs
+    /// [`matvec_q4_open`](Self::matvec_q4_open) here, for its test.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn runs_matvec_q4_open(&self, ctx: &WgpuContext, b: &UnifiedTensor, k: u32) -> bool {
+        self.q4_fast_routes(ctx, b, k)
+            && b.q4_group().is_some_and(|g| g.size() == 64)
+            && subgroups_of_32(ctx)
+    }
 }
 
 impl ComputeEngine {
@@ -452,7 +491,7 @@ impl ComputeEngine {
 
     /// Records the product of [`matvec_q4_fast_with`](Self::matvec_q4_fast_with)
     /// through matvec_q4_open.wgsl. The caller checks [`routes`] and
-    /// [`apple_subgroups`].
+    /// [`subgroups_of_32`].
     // Measured on an Apple M2 (22 December 2026) over the products of a token
     // of Qwen4-35B-A3B: 1.1 to 1.4 ms less per token than matvec_q4_fast.wgsl.
     pub(super) fn matvec_q4_open(
@@ -695,6 +734,18 @@ mod tests {
         assert!(!Measured::Nvidia.routes(q4, Some(16), 6656));
         assert!(!Measured::Nvidia.routes(q4, Some(256), 6656 + 64));
         assert!(!Measured::Nvidia.routes(DType::FP16, None, 6656));
+    }
+
+    #[test]
+    fn the_switch_opens_the_gate_for_fixed_subgroups_of_32_only() {
+        let (vulkan, metal) = (wgpu::Backend::Vulkan, wgpu::Backend::Metal);
+        assert!(super::opens(true, false, metal, None));
+        assert!(super::opens(false, true, vulkan, Some(32)));
+        assert!(!super::opens(false, false, vulkan, Some(32)));
+        assert!(!super::opens(false, true, wgpu::Backend::Dx12, Some(32)));
+        for fixed in [None, Some(8), Some(16), Some(64)] {
+            assert!(!super::opens(false, true, vulkan, fixed));
+        }
     }
 
     #[test]

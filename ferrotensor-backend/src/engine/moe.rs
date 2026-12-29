@@ -158,11 +158,11 @@ pub(super) struct MoeKernels {
     fp4: OnceLock<Result<[Kernel; 2], String>>,
 }
 
-/// The shader of `with_shared` and of the late experts (Apple GPUs only, the
-/// sizes of [`fits_joint_kernels`]).
+/// The shader of `with_shared` and of the late experts (simdgroups of 32
+/// threads, the sizes of [`fits_joint_kernels`]).
 pub(super) const JOINT_SOURCE: &str = include_str!("../shaders/qwen4_moe.wgsl");
 
-/// The fast 4-bit down shader (Metal with subgroup operations only).
+/// The fast 4-bit down shader (simdgroups of 32 threads only).
 const DOWN_Q4_FAST_SOURCE: &str = include_str!("../shaders/moe_down_q4_fast.wgsl");
 
 impl MoeKernels {
@@ -213,7 +213,7 @@ impl ComputeEngine {
         let fits = matches!(slots.encoding, ExpertEncoding::Q4 { .. })
             && slots.inter.is_multiple_of(16)
             && slots.inter <= 32 * 16;
-        if !fits || !super::matvec_q4_fast::apple_subgroups(ctx) {
+        if !fits || !super::matvec_q4_fast::subgroups_of_32(ctx) {
             return None;
         }
         let kernels = self.moe_kernels(ctx)?;
@@ -245,6 +245,23 @@ impl ComputeEngine {
 }
 
 impl ComputeEngine {
+    /// Whether the kernels for simdgroups of 32 threads take these experts here:
+    /// the fast 4-bit down, the joint two beside `shared`, and the late two.
+    /// For their tests.
+    #[doc(hidden)]
+    pub fn moe_kernels_of_32(
+        &self,
+        ctx: &WgpuContext,
+        slots: &ExpertSlots,
+        shared: &ExpertSlots,
+    ) -> [bool; 3] {
+        [
+            self.moe_down_q4_fast(ctx, slots).is_some(),
+            self.moe_with_shared(ctx, slots, shared).is_some(),
+            self.late_joint(ctx, slots).is_some(),
+        ]
+    }
+
     /// The kernels that run the shared expert as one more routed expert, or
     /// `None` when the sizes or the device are not theirs.
     fn moe_with_shared(
@@ -255,7 +272,7 @@ impl ComputeEngine {
     ) -> Option<&[Kernel; 2]> {
         if !fits_joint_kernels(slots)
             || !fits_joint_kernels(shared)
-            || !super::matvec_q4_fast::apple_subgroups(ctx)
+            || !super::matvec_q4_fast::subgroups_of_32(ctx)
         {
             return None;
         }
@@ -2321,6 +2338,14 @@ mod tests {
         validate(super::JOINT_SOURCE, capabilities);
         let src = super::immediate_params(super::JOINT_SOURCE);
         assert!(!src.contains("var<uniform>"));
+        validate(&src, capabilities);
+    }
+
+    #[test]
+    fn the_fast_4_bit_down_shader_validates() {
+        let capabilities = naga::valid::Capabilities::all();
+        validate(super::DOWN_Q4_FAST_SOURCE, capabilities);
+        let src = super::immediate_params(super::DOWN_Q4_FAST_SOURCE);
         validate(&src, capabilities);
     }
 

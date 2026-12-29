@@ -2,7 +2,7 @@
 // FAST 4-BIT DOWN FOR MIXTURE-OF-EXPERTS, ONE TOKEN
 // ============================================================================
 // The same product as `moe_down_q4` in moe_experts.wgsl, for a device with
-// subgroup operations (Apple Metal), organised like matvec_q4_fast.wgsl (the
+// subgroups of 32 threads, organised like matvec_q4_fast.wgsl (the
 // dense 4-bit decode kernel measured at 77 to 87 GB/s):
 //
 // out[r] = sum_j wt[j] * down_{slot j}[r] . act[j]   for r in 0..hidden.
@@ -70,13 +70,11 @@ fn md_block(w: vec2<u32>, xs: array<vec4<f32>, 4>) -> f32 {
 
 @compute @workgroup_size(MD_SG * 32u, 1, 1)
 fn moe_down_q4_fast(
-    @builtin(local_invocation_index) lid: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_id) sg: u32,
 ) {
     let p = md_params;
-    let lane = lid & 31u;
-    let sg = lid >> 5u;
     let hidden = p.hidden;
     let inter = p.inter;
     let row0 = (wg.x * MD_SG + sg) * MD_R;
@@ -119,7 +117,7 @@ fn moe_down_q4_fast(
     for (var r = 0u; r < MD_R; r++) {
         let sum = subgroupAdd(acc[r]);
         let row = row0 + r;
-        if (sg_id == 0u && row < hidden) {
+        if (lane == 0u && row < hidden) {
             var total = sum;
             if (p.accumulate == 1u) {
                 total += md_out[p.out_off + row];

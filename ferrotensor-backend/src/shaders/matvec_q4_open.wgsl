@@ -16,17 +16,17 @@
 
 @compute @workgroup_size(%THREADS%, 1, 1)
 fn matvec_q4_open(
-    @builtin(local_invocation_index) lid: u32,
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_id) sg: u32,
 ) {
     let k = mqo_params.x;
     let n = mqo_params.y;
-    let col0 = ((wg.x + wg.y * nwg.x) * %SG%u + (lid >> 5u)) * %R%u;
+    let col0 = ((wg.x + wg.y * nwg.x) * %SG%u + sg) * %R%u;
     let scales = (k * n) >> 3u;
 %SUMS%
-    for (var i = (lid & 31u) * 32u; i < k; i += 1024u) {
+    for (var i = sg_id * 32u; i < k; i += 1024u) {
         let b = i >> 2u;
 %INPUT%
 %COLUMNS%
