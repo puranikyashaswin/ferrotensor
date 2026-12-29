@@ -150,6 +150,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - Preference data (`--task dpo`): `.jsonl` or a `.json` array of
   `{"prompt": ..., "chosen": ..., "rejected": ...}` objects, optional
   `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
+- Multiple choice data (`eval --task choices`): `.jsonl`. See
+  [Multiple choice](#multiple-choice-eval---task-choices).
 - Outputs in `--out`: `lora_adapters.safetensors` (+ `.state.json` and
   `.state.safetensors` for `--resume`; with `--train-modules` other than `lora` the file is
   `trained_weights.safetensors` and holds the f32 base weights that
@@ -256,8 +258,8 @@ lora`; `pretrain` has no such flag.
 `export-gguf`, `pack`, `pretrain`, `data` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
-`{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
-object per reply, each on its own line. `classify-train`, `classify-predict`,
+`{"error": "<message>"}`. `chat --json` and `eval --task choices --json` are the
+exceptions: they print one JSON object per reply or item, each on its own line. `classify-train`, `classify-predict`,
 `export-adapter`, `monitor`, `demo` and `benchmark` take no `--json`. The keys
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
 
@@ -543,6 +545,49 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
     median 3,624 MiB): 11.2x faster with 7.2x lower PSS, and zero cluster or
     kept-row differences across all 353,817 usable documents (2/2 exact and
     1,190/1,190 near-duplicate clusters, 3,330 near duplicates dropped).
+
+## Multiple choice: `eval --task choices`
+
+Scores given answers by the rules of lm-evaluation-harness for its
+`loglikelihood` requests, so a multiple choice test can run on this engine.
+Each line of the data file holds an id (any JSON value), a context and the
+answers:
+
+```json
+{"id": "q1", "context": "Question: What is 2 + 2?\nAnswer:", "choices": [" 4", " 5"]}
+```
+
+```bash
+ferrotensor eval --model DIR --task choices --data items.jsonl --json
+```
+
+With `--json`, stdout has one line per item:
+
+```json
+{"id":"q1","choices":[{"logprob":-1.2,"greedy":true,"tokens":2},{"logprob":-6.3,"greedy":false,"tokens":2}]}
+```
+
+`logprob` is the sum of the natural log probabilities of the answer's tokens,
+`greedy` says whether each of them is the most likely token at its position,
+and `tokens` is their number. Without `--json` a table is printed. The command
+picks no answer and computes no accuracy. Other keys on an input line are
+ignored.
+
+- No chat template is applied, and `--seq-len` is not used.
+- Whitespace at the end of the context moves to the front of each answer. The
+  answer's tokens are those of context plus answer past the number of tokens
+  of the context alone.
+- An empty context is the one token bos, or eos if the tokenizer has no bos.
+- A context that already starts with that token, as one from a chat template
+  may, gets no special tokens before it.
+- A context too long for the model is cut from the left, with a note on
+  stderr. The answer is never cut.
+- These exit with 2 and name the line, before anything is scored: a bad line,
+  an empty `choices` list, an id used twice, an answer with no tokens and an
+  answer longer than the model takes.
+- Only the positions that predict an answer reach the output head, within
+  `--head-memory-mib`. `--lora` scores with an adapter.
+- Each choice is one forward pass; choices are not batched.
 
 ## Fine-tune in one command: `finetune`
 

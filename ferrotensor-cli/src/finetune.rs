@@ -728,6 +728,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.eval_every,
         train_args.world_size,
     )?;
+    if train_args.data.task == crate::Task::Choices {
+        return Err(unmet(crate::CHOICES_IS_EVAL_ONLY));
+    }
     crate::hold_out::validate(train_args.hold_out, train_args.data.task)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
