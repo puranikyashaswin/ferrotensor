@@ -289,8 +289,6 @@ impl TuneKey {
         let weight = match self.weight {
             WeightKind::F16 => "",
             WeightKind::Q4 { .. } => ";weight=q4",
-            WeightKind::Q4Codes { blocks: true, .. } => ";weight=q4_blocks",
-            WeightKind::Q4Codes { blocks: false, .. } => ";weight=q4_codes",
             WeightKind::Q8 => ";weight=q8",
         };
         format!(
@@ -1341,20 +1339,7 @@ mod tests {
         let entries = super::super::autotune_cache::parse(&text, HEADER).expect("parses");
         let mut t = tuner(entries, DEFAULT_BUDGET);
         assert_eq!(t.pick(key(), 256, A, &any, &Vec::new).config.tile, D.tile);
-        for weight in [
-            WeightKind::Q4 { words: 1 },
-            WeightKind::Q4Codes {
-                lg: 6,
-                rows: super::super::codes::Rows::Half,
-                blocks: false,
-            },
-            WeightKind::Q4Codes {
-                lg: 6,
-                rows: super::super::codes::Rows::Half,
-                blocks: true,
-            },
-            WeightKind::Q8,
-        ] {
+        for weight in [WeightKind::Q4 { words: 1 }, WeightKind::Q8] {
             let quant = TuneKey::with_weight(true, weight, KEY, (256, 2048, 2048));
             assert_ne!(quant.line_key(), line);
             assert_eq!(
@@ -1363,34 +1348,6 @@ mod tests {
                 "{weight:?}"
             );
         }
-        let q4_line =
-            TuneKey::with_weight(true, WeightKind::Q4 { words: 1 }, KEY, (256, 2048, 2048))
-                .line_key();
-        let q4_codes_line = TuneKey::with_weight(
-            true,
-            WeightKind::Q4Codes {
-                lg: 6,
-                rows: super::super::codes::Rows::Half,
-                blocks: false,
-            },
-            KEY,
-            (256, 2048, 2048),
-        )
-        .line_key();
-        let q4_blocks_line = TuneKey::with_weight(
-            true,
-            WeightKind::Q4Codes {
-                lg: 6,
-                rows: super::super::codes::Rows::Half,
-                blocks: true,
-            },
-            KEY,
-            (256, 2048, 2048),
-        )
-        .line_key();
-        assert_ne!(q4_line, q4_codes_line);
-        assert_ne!(q4_line, q4_blocks_line);
-        assert_ne!(q4_codes_line, q4_blocks_line);
     }
 
     #[test]
