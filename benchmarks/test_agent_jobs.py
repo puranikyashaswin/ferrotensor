@@ -60,10 +60,12 @@ class StandIn(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, script="perfect", fault=None, pace=0.0, pieces=1, tokens=None, cached=None, finish="stop"):
+    def __init__(self, script="perfect", fault=None, pace=0.0, pieces=1, tokens=None, cached=None, finish="stop",
+                 new=2, stall=0.0):
         super().__init__(("127.0.0.1", 0), Answer)
         self.script, self.fault, self.pace, self.pieces = script, fault, pace, pieces
         self.tokens, self.cached, self.finish = tokens, cached, finish
+        self.new, self.stall = new, stall
         self.bodies = []
         self.lock = threading.Lock()
         self.busy = self.most = self.closed = 0
@@ -159,14 +161,14 @@ class Answer(BaseHTTPRequestHandler):
             self.send({"choices": [{"delta": {"reasoning_content": thought}}]})
         for piece in range(server.pieces if text else 0):
             self.send({"choices": [{"delta": {"content": text if not piece else " more"}}]})
-            time.sleep(server.pace)
+            time.sleep(server.pace + (server.stall if not piece else 0))
         for index, (name, arguments) in enumerate(calls):
             call = {"index": index, "id": "call_1", "type": "function",
                     "function": {"name": name, "arguments": arguments}}
             self.send({"choices": [{"delta": {"tool_calls": [call]}}]})
         self.send({"choices": [{"delta": {}, "finish_reason": server.finish}]})
         prompt = server.tokens(body) if server.tokens else size // 4
-        usage = {"prompt_tokens": prompt, "completion_tokens": 2}
+        usage = {"prompt_tokens": prompt, "completion_tokens": server.new}
         if server.cached is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": server.cached}
         self.send({"choices": [], "usage": usage})
@@ -354,6 +356,58 @@ class Jobs(unittest.TestCase):
         _, report, _ = run_jobs(StandIn("talk", finish="length"), "--turns", "2")
         self.assertEqual(report["cut_at_max_tokens"], 2)
 
+    def test_a_stall_shows_in_the_gap_and_in_the_slowest_replies(self):
+        _, report, printed = run_jobs(StandIn("talk", pieces=3, stall=0.3, new=16), "--turns", "2")
+        self.assertGreaterEqual(report["longest_gap"]["worst"], 0.3)
+        self.assertEqual((report["slowest_5_percent"]["slow"], report["slowest_5_percent"]["replies"]), (1, 2))
+        self.assertLess(report["slowest_5_percent"]["tokens_per_second"], 15 / 0.3)
+        self.assertIn("longest gap between two pieces", printed)
+
+    def test_slowest_replies_leave_out_short_ones(self):
+        row = {"error": None, "broken": False, "new_tokens": 101, "writing_seconds": 1.0}
+        rows = [dict(row) for _ in range(38)] + [{**row, "writing_seconds": 20.0}, {**row, "writing_seconds": 10.0}]
+        rows.append({**row, "new_tokens": 3, "writing_seconds": 60.0})
+        # Two of 40: 200 tokens in 30 seconds. The reply of 3 tokens has no say.
+        slow = agent_jobs.slow_replies(rows)
+        self.assertEqual((slow["slow"], slow["replies"]), (2, 40))
+        self.assertAlmostEqual(slow["tokens_per_second"], 200 / 30)
+
+    def test_many_cut_replies_get_a_line(self):
+        _, report, printed = run_jobs(StandIn("talk", finish="length"), "--turns", "2")
+        self.assertEqual((report["cut_at_max_tokens"], report["whole_replies"]), (2, 2))
+        self.assertIn("2 of 2 replies (100%) ended at --max-tokens", printed)
+        self.assertIn("solved count is too low", printed)
+        for cut, said in ((5, False), (6, True)):
+            text = agent_jobs.table({**report, "cut_at_max_tokens": cut, "whole_replies": 100})
+            self.assertEqual("ended at --max-tokens" in text, said)
+
+    def test_2048_new_tokens_and_the_context_limit(self):
+        def tokens(body):
+            return 1000
+
+        server = StandIn("think", tokens=tokens, new=2048)
+        _, report, _ = run_jobs(server, "--max-context", "3000")
+        self.assertEqual(server.bodies[0]["max_tokens"], 2048)
+        # The reply goes back with its thought, so the next prompt would pass the limit.
+        self.assertEqual((report["finished"], len(server.bodies)), (1, 1))
+        # Without the thought it is short, and the ticket goes on.
+        server = StandIn("think", tokens=tokens, new=2048)
+        _, report, _ = run_jobs(server, "--max-context", "3000", "--history", "dropped")
+        self.assertEqual((report["tickets_solved"], len(server.bodies)), (1, 3))
+
+    def test_cores_and_seconds_of_checks(self):
+        _, report, printed = run_jobs(StandIn())
+        self.assertEqual(report["cores"], os.cpu_count())
+        self.assertGreater(report["check_seconds"], 0)
+        self.assertEqual(report["search_seconds"], 0)
+        self.assertIn(f"cores of this machine: {os.cpu_count()}; seconds in checks", printed)
+
+    def test_seconds_of_searches(self):
+        server = StandIn("bad")
+        with mock.patch.dict(globals(), BAD_CALLS=[("search", '{"pattern": "def "}')]):
+            _, report, _ = run_jobs(server, "--turns", "2")
+        self.assertGreater(report["search_seconds"], 0)
+
     def test_memory_is_the_highest_of_samples_during_the_run(self):
         values = iter([100, 900])
         with mock.patch.object(agent_jobs, "SAMPLE_SECONDS", 0.01), \
@@ -378,7 +432,7 @@ class Jobs(unittest.TestCase):
 
     def test_95th_percentile(self):
         rows = [{"first_text_seconds": value} for value in (9.0, 1.0)]
-        self.assertEqual(agent_jobs.first_text_stats(rows)["p95"], 9.0)
+        self.assertEqual(agent_jobs.seconds_stats(rows)["p95"], 9.0)
 
     def test_same_seed_same_jobs(self):
         one, two, other = (agent_jobs.parse_options(["--url", "http://x", "--seed", seed, "--stop-share", "0.5"])
@@ -459,6 +513,43 @@ class ToolsOfAnAgent(unittest.TestCase):
         for path in ("link.py", "../../etc/passwd", "/etc/passwd"):
             self.assertIn("leaves the folder", self.tools.call("read_file", {"path": path}))
         self.assertNotIn("secret", self.tools.call("search", {"pattern": "secret"}))
+
+    def test_search(self):
+        (self.work / "long.txt").write_text("needle " + "x" * 5000 + "\n" + "Needle\n" * 80, encoding="utf-8")
+        found = self.tools.call("search", {"pattern": "needle"}).splitlines()
+        self.assertEqual(found[1], "ticket_01/long.txt:1: needle " + "x" * 293)
+        found = self.tools.call("search", {"pattern": "needle", "ignore_case": True, "folder": "ticket_01"})
+        self.assertEqual(len(found.splitlines()), 51)
+        self.assertIn("ticket_01/textwrap.py:", self.tools.call("search", {"pattern": "def wrap"}))
+        self.assertTrue(self.tools.call("search", {"pattern": "("}).startswith("Tool result:\nerror: bad pattern"))
+
+    def test_a_pattern_without_end_is_stopped_and_stops_no_clock(self):
+        (self.work / "blow.txt").write_text("a" * 60 + "b\n", encoding="utf-8")
+        ticks, done = [time.perf_counter()], threading.Event()
+
+        def tick():
+            while not done.wait(0.01):
+                ticks.append(time.perf_counter())
+
+        clock = threading.Thread(target=tick)
+        clock.start()
+        try:
+            with mock.patch.object(agent_jobs, "SEARCH_SECONDS", 2.0):
+                result = self.tools.call("search", {"pattern": "(a+)+$"})
+        finally:
+            done.set()
+            clock.join()
+        ticks.append(time.perf_counter())
+        self.assertIn("error: the search did not end", result)
+        self.assertGreater(ticks[-1] - ticks[0], 1.9)
+        # With re in this process the clock would stand still for the whole search.
+        self.assertLess(max(after - before for before, after in zip(ticks, ticks[1:])), 1.0)
+
+    def test_a_list_pattern_of_many_stars_ends_at_once(self):
+        (self.work / ("a" * 200)).write_text("", encoding="utf-8")
+        started = time.perf_counter()
+        self.assertEqual(self.tools.call("list_files", {"pattern": "*a" * 40 + "*b"}), "Tool result:\n")
+        self.assertLess(time.perf_counter() - started, 1)
 
     def test_list_files(self):
         self.assertEqual(self.tools.call("list_files", {"pattern": "text*"}), "Tool result:\nticket_01/textwrap.py")

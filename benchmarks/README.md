@@ -61,8 +61,10 @@ or newer and no packages.
 the Python standard library with five file tools, until its context is near
 `--max-context`, and a new agent takes its place for the whole of `--minutes`.
 Some agents leave in the middle of a reply. It reports the slowest and the median
-agent, the first and the last ten minutes, the wait for the first text by prompt
-size, cached tokens, peak memory and the number of tickets solved.
+agent, the first and the last ten minutes, the slowest 5 percent of replies, the
+longest gap inside a reply, the wait for the first text by prompt size, cached
+tokens, peak memory, the seconds of checks and searches and the number of tickets
+solved.
 
 ```bash
 python3 benchmarks/agent_jobs.py --url http://127.0.0.1:8080 --agents 8 --minutes 30 --no-sandbox --out jobs.json

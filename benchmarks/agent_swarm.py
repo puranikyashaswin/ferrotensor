@@ -222,7 +222,7 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float, cancel=No
     tool_calls = {}
     called = 0
     finish = None
-    first = last = usage = error = None
+    first = last = gap = usage = error = None
     done = False
     cancelled = threading.Event()
     start = time.perf_counter()
@@ -273,7 +273,10 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float, cancel=No
                 thought = delta.get("reasoning_content") or delta.get("reasoning")
                 if not thought and not delta.get("content") and not delta.get("tool_calls"):
                     continue
-                last = time.perf_counter()
+                now = time.perf_counter()
+                if last is not None:
+                    gap = max(gap or 0.0, now - last)
+                last = now
                 first = first or last
                 if thought:
                     reasoning.append(thought)
@@ -303,6 +306,7 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float, cancel=No
         "seconds": time.perf_counter() - start,
         "first_text_seconds": first and first - start,
         "writing_seconds": first and last - first,
+        "longest_gap_seconds": gap,
         "prompt_tokens": usage.get("prompt_tokens") if isinstance(usage, dict) else None,
         "cached_tokens": cached if isinstance(cached, int) else None,
         "new_tokens": counted if isinstance(counted, int) else len(content) + len(reasoning) + called,

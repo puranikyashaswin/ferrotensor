@@ -14,7 +14,13 @@ a sandbox. --one-at-a-time runs the same seeded jobs with one agent, to compare 
 
 It prints the jobs and tickets, the tokens/s of the agent places over the whole run and its first
 and last ten minutes (halves under 20 minutes), the wait for the first text, also by prompt size,
-cached tokens and peak memory. --out writes the same and every turn as JSON.
+cached tokens, peak memory and the seconds of checks and searches, which run on the processor of
+this machine. --out writes the same and every turn as JSON.
+
+A stall shows in two more numbers. "slowest 5%" is the tokens/s while writing of the slowest 5
+percent of replies, all their tokens over all their seconds. Only replies of 16 tokens or more
+count, since a few tokens say little about a speed. The longest gap is the longest wait between
+two pieces of one reply. A server that holds a tool call back until it is whole has long gaps too.
 
 Exit code: 0 when no request failed, and every agent was faster than --min-speed if that is given;
 1 when not; 2 for a wrong option or a server that does not answer.
@@ -46,10 +52,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_swarm import SYSTEM_PROMPT, OptionError, ask, endpoint, positive  # noqa: E402
 
 CHECK_SECONDS = 20.0
+SEARCH_SECONDS = 5.0
 SPREAD_SECONDS = 30.0  # the first agents start over this time
 SAMPLE_SECONDS = 5.0  # between two samples of the memory
 FAILURE_PAUSE = 1.0
 LARGE_PROMPT = 30000
+MIN_RATE_TOKENS = 16  # a shorter reply has no speed worth ranking
 
 # The prompt of agent_swarm.py, with the tools that exist here.
 TOOLS_TEXT = """# Tools
@@ -271,6 +279,36 @@ def run_check_process(code: str, folder: Path, sandbox: str | None, timeout: flo
     return subprocess.CompletedProcess(command, returncode, text.replace(mark, ""), "")
 
 
+# Runs in a process like a check: a pattern that the model wrote can run without end, and re holds
+# the interpreter lock, so in our process it would stop the clocks of all agents.
+SEARCH_CODE = """import sys
+del sys.path[0]
+import re
+from pathlib import Path
+
+
+def find():
+    try:
+        pattern = re.compile(PATTERN, FLAGS)
+    except Exception as error:
+        return ['error: bad pattern: %s' % error]
+    root, folder, matches = Path(ROOT), Path(FOLDER), []
+    for path in sorted(root.rglob('*')) if root.is_dir() else [root]:
+        # A link below the folder may lead out of it.
+        if path.suffix not in ('.py', '.txt', '.json') or not path.is_file() or folder not in path.resolve().parents:
+            continue
+        for number, line in enumerate(path.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+            if pattern.search(line):
+                matches.append('%s:%d: %s' % (path.relative_to(folder), number, line[:300]))
+                if len(matches) >= 50:
+                    return matches
+    return matches
+
+
+sys.stdout.buffer.write('\\n'.join(find()).encode('utf-8', 'replace'))
+"""
+
+
 def split_sandbox(command: str, folder: Path) -> list[str]:
     return [part.replace("{dir}", str(folder)) for part in shlex.split(command)]
 
@@ -327,20 +365,16 @@ class Tools:
             lines = path.read_text(encoding="utf-8").splitlines()
             return "\n".join(f"{n}: {line}" for n, line in enumerate(lines[first - 1:last], first))
         if name == "search":
-            pattern = re.compile(str(arguments.get("pattern", "")), re.I if arguments.get("ignore_case") else 0)
             root = inside(self.folder, str(arguments.get("folder", ".")))
-            matches = []
-            for path in sorted(root.rglob("*")) if root.is_dir() else [root]:
-                # A link below the folder may lead out of it.
-                if path.suffix not in (".py", ".txt", ".json") or not path.is_file() \
-                        or self.folder not in path.resolve().parents:
-                    continue
-                for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                    if pattern.search(line):
-                        matches.append(f"{path.relative_to(self.folder)}:{number}: {line}")
-                        if len(matches) >= 50:
-                            return "\n".join(matches)
-            return "\n".join(matches)
+            given = (str(arguments.get("pattern", "")), int(re.I) if arguments.get("ignore_case") else 0,
+                     str(root), str(self.folder))
+            # Not under --sandbox: this code is ours, and {dir} there is the folder of one ticket only.
+            done = run_check_process("PATTERN, FLAGS, ROOT, FOLDER = %r\n" % (given,) + SEARCH_CODE,
+                                     self.folder, None, SEARCH_SECONDS)
+            if done.returncode != 0:
+                return (f"error: the search did not end within its limits of time ({SEARCH_SECONDS:g} s) "
+                        "and memory. Use a simpler pattern.")
+            return done.stdout
         if name == "edit_file":
             path = inside(self.folder, str(arguments.get("path", "")))
             if path.name.lower() == "check.py":
@@ -484,7 +518,8 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
         row = {"job": state["job"], "place": state["place"], "ticket": ticket.index, "turn": state["turn"],
                "started": started - state["start"], "broken": broken,
                **{key: reply.get(key) for key in ("prompt_tokens", "cached_tokens", "new_tokens", "seconds",
-                  "first_text_seconds", "writing_seconds", "finish_reason", "tokens_counted_from", "error")}}
+                  "first_text_seconds", "writing_seconds", "longest_gap_seconds", "finish_reason",
+                  "tokens_counted_from", "error")}}
         state["turns"].append(row)
         if broken:
             row["error"] = None
@@ -494,6 +529,9 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
         state["last"] = (reply.get("prompt_tokens"), reply.get("new_tokens") or 0, sent)
         calls = parse_tool_call(reply, not native)
         history.append(assistant_message({**reply, "turn": state["turn"]}, calls, options))
+        if options.history == "dropped" and reply.get("reasoning_content"):
+            # The thought does not go back, so the token count of the reply would be far too high.
+            state["last"] = (reply.get("prompt_tokens"), len(json.dumps(history[sent])) // 4, sent)
         if not calls:
             # A request cannot end with a reply of the model.
             history.append({"role": "user", "content": "Continue with a tool call or say what you changed."})
@@ -503,7 +541,11 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
             if call["bad"]:
                 result = "Tool result:\nerror: arguments are not a JSON object"
             else:
+                began = time.perf_counter()
                 result = tools.call(call["name"], call["arguments"])
+                spent = {"run_check": "check_seconds", "search": "search_seconds"}.get(call["name"])
+                if spent:
+                    state[spent] += time.perf_counter() - began
                 changed = changed or call["name"] in ("edit_file", "run_check")
             if result.startswith("Tool result:\nerror:"):
                 state["tool_bad"] += 1
@@ -514,7 +556,9 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
         # The model has now had the result of the turn after which the check passed.
         had_result = passed
         if changed:
+            began = time.perf_counter()
             passed = run_check_process(ticket.check, work, options.sandbox).returncode == 0
+            state["check_seconds"] += time.perf_counter() - began
         if had_result and passed:
             break
     return "next", passed
@@ -539,7 +583,7 @@ def stop_turn(options, job: int) -> int | None:
 
 def new_job(job: int, place: int) -> dict:
     return {"job": job, "place": place, "end": "finished", "reason": None, "turns": [], "tool_calls": 0,
-            "tool_bad": 0, "tickets_tried": [], "tickets_solved": []}
+            "tool_bad": 0, "tickets_tried": [], "tickets_solved": [], "check_seconds": 0.0, "search_seconds": 0.0}
 
 
 def run_one_job(options, state: dict, start: float, deadline: float | None) -> None:
@@ -678,8 +722,19 @@ def place_speeds(rows: list[dict]) -> dict:
             "median_with_waiting": statistics.median(waiting) if waiting else None}
 
 
-def first_text_stats(rows: list[dict]) -> dict:
-    values = sorted(row["first_text_seconds"] for row in rows if row.get("first_text_seconds") is not None)
+def slow_replies(rows: list[dict]) -> dict:
+    """Tokens/s of the slowest 5 percent of these replies together, while they were written."""
+    timed = sorted((row for row in rows if not row["error"] and not row["broken"]
+                    and row["new_tokens"] >= MIN_RATE_TOKENS and row["writing_seconds"]),
+                   key=lambda row: (row["new_tokens"] - 1) / row["writing_seconds"])
+    slow = timed[:math.ceil(len(timed) / 20)]
+    return {"replies": len(timed), "slow": len(slow),
+            "tokens_per_second": sum(row["new_tokens"] - 1 for row in slow)
+            / sum(row["writing_seconds"] for row in slow) if slow else None}
+
+
+def seconds_stats(rows: list[dict], key: str = "first_text_seconds") -> dict:
+    values = sorted(row[key] for row in rows if row.get(key) is not None)
     return {"turns": len(values),
             "median": statistics.median(values) if values else None,
             "p95": values[math.ceil(0.95 * len(values)) - 1] if values else None,
@@ -706,7 +761,8 @@ def report_of(options, jobs: list[dict], seconds: float, memory: dict) -> dict:
     for name, low, high in ((names[0], 0, length), (names[1], end - length, seconds + 1)):
         inside_window = lambda rows: [turn for turn in rows if low <= turn["started"] < high]
         phases.append({"name": name, **place_speeds(inside_window(turns)),
-                       "first_text": first_text_stats(inside_window(whole))})
+                       "slowest_5_percent": slow_replies(inside_window(turns)),
+                       "first_text": seconds_stats(inside_window(whole))})
     known = [turn for turn in whole if turn["prompt_tokens"] is not None]
     groups = {"below_8000": [t for t in known if t["prompt_tokens"] < 8000],
               "8000_to_30000": [t for t in known if 8000 <= t["prompt_tokens"] <= LARGE_PROMPT],
@@ -731,10 +787,13 @@ def report_of(options, jobs: list[dict], seconds: float, memory: dict) -> dict:
             "tickets_solved": sum(len(job["tickets_solved"]) for job in jobs),
             "tool_calls": sum(job["tool_calls"] for job in jobs), "tool_bad": sum(job["tool_bad"] for job in jobs),
             "broken_off": sum(turn["broken"] for turn in turns),
-            "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
+            "whole_replies": len(whole), "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
             "tokens_counted_from": "chunks" if any(t["tokens_counted_from"] == "chunks" for t in whole) else "usage",
-            **place_speeds(turns), "phases": phases, "first_text": first_text_stats(whole),
-            "first_text_by_prompt": {key: first_text_stats(value) for key, value in groups.items()},
+            **place_speeds(turns), "slowest_5_percent": slow_replies(turns), "phases": phases,
+            "longest_gap": seconds_stats(whole, "longest_gap_seconds"), "first_text": seconds_stats(whole),
+            "first_text_by_prompt": {key: seconds_stats(value) for key, value in groups.items()},
+            "cores": os.cpu_count(), "check_seconds": sum(job["check_seconds"] for job in jobs),
+            "search_seconds": sum(job["search_seconds"] for job in jobs),
             "largest_prompt": max((t["prompt_tokens"] for t in known), default=None),
             "turns_above_30000": sum(t["prompt_tokens"] is not None and t["prompt_tokens"] > LARGE_PROMPT for t in turns),
             "cached_share_median": statistics.median(shares) if shares else None,
@@ -764,6 +823,11 @@ def table(report: dict) -> str:
                      f"median {show(one['median_with_waiting'])}"
                      # The slowest of all is a place without a reply to time.
                      + (f"  ({one['places']} of {report['agents']} places)" if one["places"] < report["agents"] else ""))
+    parts = [("whole run", report["slowest_5_percent"])]
+    parts += [(phase["name"].replace("_", " "), phase["slowest_5_percent"]) for phase in report["phases"]]
+    lines.append(f"tokens/s of the slowest 5% of replies of {MIN_RATE_TOKENS} tokens or more: " + ", ".join(
+        f"{name} {show(one['tokens_per_second'])} ({one['slow']} of {one['replies']})" for name, one in parts))
+    lines.append(f"longest gap between two pieces of a reply, in seconds: {waits(report['longest_gap'])}")
     lines.append("first text in seconds")
     lines.append(f"  {'whole run':13}  {waits(report['first_text'])}")
     for phase in report["phases"]:
@@ -772,6 +836,12 @@ def table(report: dict) -> str:
         lines.append(f"  {key.replace('_', ' '):13}  {waits(one)}  ({one['turns']} turns)")
     lines.append(f"largest prompt {report['largest_prompt'] or '-'}, turns above {LARGE_PROMPT}: "
                  f"{report['turns_above_30000']}, replies cut at --max-tokens: {report['cut_at_max_tokens']}")
+    cut, whole = report["cut_at_max_tokens"], report["whole_replies"]
+    if whole and cut / whole > 0.05:
+        lines.append(f"{cut} of {whole} replies ({cut / whole * 100:.0f}%) ended at --max-tokens. A cut thought "
+                     "makes no tool call, so the solved count is too low.")
+    lines.append(f"cores of this machine: {report['cores']}; seconds in checks {report['check_seconds']:.1f}, "
+                 f"in searches {report['search_seconds']:.1f}, summed over the agents")
     share = report["cached_share_median"]
     if share is None:
         lines.append("cached tokens: the server does not say")
@@ -808,7 +878,8 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--turns", type=positive(int), default=15, help="most requests a ticket (default: %(default)s)")
     parser.add_argument("--seed", type=int, default=0, help="seed of the jobs and the requests (default: %(default)s)")
     parser.add_argument("--max-context", type=positive(int), default=40000,
-                        help="a job ends as its prompt comes near this many tokens (default: %(default)s)")
+                        help="a job ends as its prompt comes near this many tokens; the server needs room "
+                             "for --max-tokens above it (default: %(default)s)")
     parser.add_argument("--stop-share", type=share, default=0.15,
                         help="share of jobs whose user leaves during a reply (default: %(default)s)")
     parser.add_argument("--tools", choices=("native", "text"), default="native",
@@ -820,7 +891,7 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
                         help="run code that the model wrote as this user: only on a machine that may be thrown away")
     parser.add_argument("--timeout", type=positive(float), default=600.0, metavar="SECONDS",
                         help="longest wait for the next data of a reply (default: %(default)s)")
-    parser.add_argument("--max-tokens", type=positive(int), default=512, help="new tokens a turn (default: %(default)s)")
+    parser.add_argument("--max-tokens", type=positive(int), default=2048, help="new tokens a turn (default: %(default)s)")
     parser.add_argument("--server-pid", type=int, help="process of the server, for its peak memory")
     parser.add_argument("--gpu-memory", action="store_true", help="sample nvidia-smi during the run")
     parser.add_argument("--min-speed", type=positive(float), metavar="X",
