@@ -80,6 +80,8 @@ pub(super) fn emulated(src: &str) -> String {
             // The accumulators start as the zeros of `cs`.
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
+        } else if trimmed.starts_with("let zero = coopLoad<") {
+            out.push_str("  var zero = array<f32, 256>();\n");
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
             let fragment = Fragment::at(
@@ -95,7 +97,7 @@ pub(super) fn emulated(src: &str) -> String {
             let mut next = || &fragments[names.next().unwrap_or_default()];
             let (a, b) = (next(), next());
             out.push_str(&format!(
-                "      if (lane == 0u) {{
+                "      if (li % 32u == 0u) {{
         for (var er = 0u; er < 16u; er++) {{
           for (var ec = 0u; ec < 16u; ec++) {{
             var sum = {acc}[er * 16u + ec];
@@ -114,7 +116,7 @@ pub(super) fn emulated(src: &str) -> String {
             let to = Fragment::at(src, at, between(trimmed, "], ", ");"), rows);
             let sum = format!("{acc}[er * 16u + ec]");
             out.push_str(&format!(
-                "    if (lane == 0u) {{
+                "    if (li % 32u == 0u) {{
       for (var er = 0u; er < 16u; er++) {{
         for (var ec = 0u; ec < 16u; ec++) {{ {} = {sum}; }}
       }}
@@ -136,13 +138,27 @@ pub(super) fn emulated(src: &str) -> String {
 impl Coop {
     /// The kernels for `ctx` with emulated fragments, when it has f16 in
     /// shaders and no cooperative matrices of its own.
-    fn emulating(ctx: &WgpuContext) -> Option<Self> {
+    #[cfg(test)]
+    pub(in crate::engine) fn emulating(ctx: &WgpuContext) -> Option<Self> {
+        Self::emulating_with(ctx, Frag::Sixteen, Some(true))
+    }
+
+    /// Like [`emulating`](Self::emulating), selecting the hardware fragment
+    /// geometry and explicit `FERROTENSOR_COOP_QUANT` override (`None` = unset).
+    pub(in crate::engine) fn emulating_with(
+        ctx: &WgpuContext,
+        frag: Frag,
+        quant_env: Option<bool>,
+    ) -> Option<Self> {
         if !ctx.profile().has_f16 || device_supports(ctx).is_some() {
             return None;
         }
-        let mut coop = Self::with(ctx, 160, Frag::Sixteen, false, None);
+        let mut coop = Self::with(ctx, 160, frag, false, None);
         coop.emulated = true;
-        coop.quant = true;
+        coop.quant_env = quant_env;
+        coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
+        // Emulated test engines skip the on-disk self-check cache.
+        coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
         // The attention kernels have no emulation.
         coop.flash = None;
         // The plans of a discrete GPU are the ones to check.
@@ -151,6 +167,7 @@ impl Coop {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{ComputeEngine, CoopConfig, CoopTile, Epilogue};
@@ -204,8 +221,8 @@ mod tests {
         Some((ctx, engine))
     }
 
-    /// The largest |got - want| over the largest |want|, returning NaN if any
-    /// element is non-finite.
+    /// The largest |got - want| over the largest |want|, returning infinity if
+    /// any element is non-finite.
     fn error(got: &[f32], want: &[f64]) -> f64 {
         assert_eq!(got.len(), want.len());
         let mut max_abs = 0.0f64;
@@ -213,7 +230,7 @@ mod tests {
         for (&g, &w) in got.iter().zip(want) {
             let gf = f64::from(g);
             if !gf.is_finite() || !w.is_finite() {
-                return f64::NAN;
+                return f64::INFINITY;
             }
             max_abs = max_abs.max((gf - w).abs());
             scale = scale.max(w.abs());
@@ -410,9 +427,10 @@ mod tests {
     }
 
     #[test]
-    fn error_returns_nan_on_non_finite_values() {
-        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_nan());
-        assert!(error(&[1.0, f32::INFINITY], &[1.0, 1.0]).is_nan());
-        assert!(error(&[1.0, 1.0], &[1.0, f64::NAN]).is_nan());
+    fn error_returns_infinity_on_non_finite_values() {
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, f32::INFINITY], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, 1.0], &[1.0, f64::NAN]).is_infinite());
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]) >= TOLERANCE);
     }
 }
