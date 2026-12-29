@@ -3309,11 +3309,45 @@ async fn train_with_options(
             "trained_weights.safetensors"
         })
     });
+    let last_path = keep_best::last_path_for(&adapter_path);
     let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
     // The file to resume is read now: a PiSSA adapter says which residual
     // base weights it was trained on, and the model must be built on them.
-    if let Some(path) = &args.resume {
-        checkpointing::finish_save(path)?;
+    if let Some(asked) = args.resume.clone() {
+        let asks_adapter = same_checkpoint_path(&asked, &adapter_path);
+        let asks_last = args.keep_best && same_checkpoint_path(&asked, &last_path);
+        checkpointing::finish_save(&asked)?;
+        if args.keep_best && (asks_adapter || asks_last) {
+            if !asks_adapter {
+                checkpointing::finish_save(&adapter_path)?;
+            }
+            if !asks_last {
+                checkpointing::finish_save(&last_path)?;
+            }
+        }
+        if !asked.exists() {
+            if asks_last && adapter_path.is_file() {
+                eprintln!(
+                    "note:   {} was not saved yet; continuing from {}",
+                    asked.display(),
+                    adapter_path.display()
+                );
+                args.resume = Some(adapter_path.clone());
+            } else if args.keep_best && asks_adapter && last_path.is_file() {
+                eprintln!(
+                    "note:   {} was not saved yet; continuing from {}",
+                    asked.display(),
+                    last_path.display()
+                );
+                args.resume = Some(last_path.clone());
+            } else if asks_adapter || asks_last {
+                eprintln!(
+                    "note:   {} was not saved yet; starting from step 0",
+                    asked.display()
+                );
+                args.resume = None;
+            }
+        }
     }
     let resume_file = match &args.resume {
         Some(path) => Some(read_adapter(path)?),
@@ -3613,6 +3647,7 @@ async fn train_with_options(
     // Resume: adapter or trained base weights, optimizer moments, step counter,
     // position in the data and open accumulation window.
     let mut start_step = 0usize;
+    let mut resumed_state_step: Option<usize> = None;
     let mut resumed_position: Option<Position> = None;
     // What --keep-best had found when the resumed checkpoint was written.
     let mut resumed_keep: Option<KeepBestState> = None;
@@ -3689,6 +3724,7 @@ async fn train_with_options(
             }
             resumed_keep = ckpt.keep_best;
             start_step = ckpt.training_state.step;
+            resumed_state_step = Some(start_step);
             args.seed = ckpt.training_state.seed;
             trainer.set_optimizer_steps(start_step);
             let run = read_state(&resume_state)?;
@@ -3751,10 +3787,8 @@ async fn train_with_options(
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
-    let mut metrics = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&metrics_path)?;
+    let mut metrics =
+        open_training_metrics(&metrics_path, args.resume.is_some(), resumed_state_step)?;
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
@@ -3881,7 +3915,6 @@ async fn train_with_options(
     } else {
         None
     };
-    let last_path = keep_best::last_path_for(&adapter_path);
     let periodic_path = if keep.is_some() {
         &last_path
     } else {
@@ -4377,6 +4410,226 @@ async fn eval_after(
     }
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in base.join(path).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+            other => {
+                out.push(other.as_os_str());
+                normal_depth = 0;
+            }
+        }
+    }
+    out
+}
+
+fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
+    fn non_empty_parent(p: &Path) -> Option<&Path> {
+        match p.parent() {
+            Some(dir) if dir.as_os_str().is_empty() => Some(Path::new(".")),
+            other => other,
+        }
+    }
+
+    if a == b {
+        return true;
+    }
+    match (
+        non_empty_parent(a),
+        non_empty_parent(b),
+        a.file_name(),
+        b.file_name(),
+    ) {
+        (Some(pa), Some(pb), Some(fa), Some(fb)) if fa == fb => {
+            if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb)) {
+                return ca == cb;
+            }
+            normalize_lexical_path(a) == normalize_lexical_path(b)
+        }
+        _ => normalize_lexical_path(a) == normalize_lexical_path(b),
+    }
+}
+
+fn replace_metrics_jsonl(path: &Path, kept: &[u8]) -> Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("metrics.jsonl.{}.{seq}.tmp", std::process::id()));
+    let write_and_rename = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(kept)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
+        match fs::remove_file(&tmp) {
+            Err(left) if left.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("cannot remove {}: {left}", tmp.display());
+            }
+            _ => {}
+        }
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(e) = fs::File::open(parent).and_then(|d| d.sync_all()) {
+            log::warn!("cannot sync the directory {}: {e}", parent.display());
+        }
+    }
+    Ok(())
+}
+
+/// Trims only a trailing partial line (bytes after the last `\n`, or the whole
+/// file when it holds no `\n`) from `path`, keeping every complete line intact.
+///
+/// # Errors
+/// An I/O error reading `path` or replacing it via a sibling temporary file.
+fn trim_partial_last_line_jsonl(path: &Path) -> Result<()> {
+    let bytes = fs::read(path)?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let keep_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    replace_metrics_jsonl(path, &bytes[..keep_len])
+}
+
+/// Prepares and opens `metrics_path` for a training run.
+///
+/// A fresh run (`!resuming`) truncates `metrics_path`. When resuming, rows are
+/// rolled back to `start_step` only if a `.state.json` file was loaded
+/// (`resumed_state_step` is `Some(start_step)`); in every other resume case
+/// only a trailing partial line without `\n` is trimmed.
+fn open_training_metrics(
+    metrics_path: &Path,
+    resuming: bool,
+    resumed_state_step: Option<usize>,
+) -> Result<fs::File> {
+    if resuming {
+        if metrics_path.is_file() {
+            match resumed_state_step {
+                Some(start_step) => rollback_metrics_jsonl(metrics_path, start_step)?,
+                None => trim_partial_last_line_jsonl(metrics_path)?,
+            }
+        }
+        Ok(fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(metrics_path)?)
+    } else {
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(metrics_path)?)
+    }
+}
+
+/// Keeps every `\n`-terminated JSON object line in `path` whose `"step"` is
+/// absent or at most `start_step`, keeping training steps strictly increasing
+/// (dropping superseded attempts and duplicate killed-resume eval lines),
+/// dropping trailing partial or unparseable lines and rows past `start_step`,
+/// and replacing `path` atomically when anything is removed.
+///
+/// # Errors
+/// An I/O error reading `path` or replacing it via a sibling temporary file.
+fn rollback_metrics_jsonl(path: &Path, start_step: usize) -> Result<()> {
+    let bytes = fs::read(path)?;
+    let max_step = start_step as u64;
+    let mut kept_rows: Vec<(Option<u64>, &[u8])> = Vec::new();
+    let mut last_train_step: Option<u64> = None;
+    let mut last_eval_step: Option<u64> = None;
+
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice::<serde_json::Value>(line)
+        else {
+            continue;
+        };
+        match obj.get("step") {
+            None => kept_rows.push((None, line)),
+            Some(value) => {
+                let Some(step) = value.as_u64().filter(|&s| s <= max_step) else {
+                    continue;
+                };
+                let is_train = obj.contains_key("loss");
+                let is_eval = obj.contains_key("eval_loss");
+                if is_train {
+                    if step == 0 {
+                        continue;
+                    }
+                    if last_train_step.is_some_and(|prev| step <= prev) {
+                        kept_rows.retain(|&(s, _)| match s {
+                            None => true,
+                            Some(0) => step > 1,
+                            Some(prev_s) => prev_s < step,
+                        });
+                        last_eval_step = if step <= 1 {
+                            None
+                        } else {
+                            last_eval_step.filter(|&e| e < step)
+                        };
+                    }
+                    last_train_step = Some(step);
+                    kept_rows.push((Some(step), line));
+                } else if is_eval {
+                    if step == 0 && last_train_step.is_some() {
+                        kept_rows.retain(|&(s, _)| s.is_none());
+                        last_train_step = None;
+                        last_eval_step = Some(0);
+                        kept_rows.push((Some(0), line));
+                    } else if last_eval_step.is_some_and(|prev| step <= prev) {
+                        if step == 0 {
+                            kept_rows.retain(|&(s, _)| s != Some(0));
+                            kept_rows.push((Some(0), line));
+                        }
+                    } else {
+                        last_eval_step = Some(step);
+                        kept_rows.push((Some(step), line));
+                    }
+                } else {
+                    kept_rows.push((Some(step), line));
+                }
+            }
+        }
+    }
+    let total_len: usize = kept_rows.iter().map(|(_, line)| line.len()).sum();
+    let mut kept = Vec::with_capacity(total_len);
+    for (_, line) in kept_rows {
+        kept.extend_from_slice(line);
+    }
+    if kept == bytes {
+        return Ok(());
+    }
+    replace_metrics_jsonl(path, &kept)
+}
+
 /// Post-training `next:` command hints for a LoRA run.
 ///
 /// Omits `merge` for `.ft.gguf` inputs (which `merge` refuses) and omits
@@ -4418,6 +4671,236 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("ferrotensor-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn metrics_jsonl_rollback_drops_steps_past_start_and_truncated_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-metrics-rollback-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+
+        // Case 1: valid rows up to step 4, rows past step 4, a row without a
+        // step key, and a mid-line truncated JSON fragment with no newline.
+        let initial = concat!(
+            "{\"event\":\"start\"}\n",
+            "{\"step\":0,\"eval_loss\":4.0}\n",
+            "{\"step\":2,\"loss\":3.1}\n",
+            "{\"step\":4,\"loss\":2.8}\n",
+            "{\"step\":5,\"loss\":2.6}\n",
+            "{\"step\":6,\"eval_loss\":2.9}\n",
+            "{\"step\":7,\"lo",
+        );
+        fs::write(&path, initial).unwrap();
+        rollback_metrics_jsonl(&path, 4).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            concat!(
+                "{\"event\":\"start\"}\n",
+                "{\"step\":0,\"eval_loss\":4.0}\n",
+                "{\"step\":2,\"loss\":3.1}\n",
+                "{\"step\":4,\"loss\":2.8}\n",
+            )
+        );
+        // No temporary file left behind.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("metrics.jsonl")]);
+
+        // Case 2: malformed step values and trailing unparseable `\n`-terminated
+        // lines at EOF are dropped while valid rows at or below start_step stay.
+        let with_broken_line = concat!(
+            "{\"step\":1,\"loss\":3.5}\n",
+            "{\"step\":\"bad\",\"loss\":3.2}\n",
+            "{\"step\":2,\"loss\":3.0}\n",
+            "{\"step\":2,\"broken\n",
+        );
+        fs::write(&path, with_broken_line).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            concat!("{\"step\":1,\"loss\":3.5}\n", "{\"step\":2,\"loss\":3.0}\n",)
+        );
+
+        // Case 3: already clean file is unchanged.
+        let clean = "{\"step\":1,\"loss\":3.5}\n{\"step\":2,\"loss\":3.0}\n";
+        fs::write(&path, clean).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), clean);
+
+        // Case 4: restarted pre-save duplicate steps and repeated killed-resume
+        // eval rows at start_step collapse to the active strictly increasing lineage,
+        // while step-absent metadata rows remain preserved.
+        let restarted = concat!(
+            "{\"event\":\"start\"}\n",
+            "{\"step\":0,\"eval_loss\":4.2}\n",
+            "{\"step\":1,\"loss\":3.9}\n",
+            "{\"step\":0,\"eval_loss\":4.1}\n",
+            "{\"step\":1,\"loss\":3.5}\n",
+            "{\"step\":2,\"loss\":3.2}\n",
+            "{\"step\":2,\"eval_loss\":3.3}\n",
+            "{\"step\":2,\"eval_loss\":3.3}\n",
+            "{\"step\":3,\"loss\":2.9}\n",
+        );
+        fs::write(&path, restarted).unwrap();
+        rollback_metrics_jsonl(&path, 2).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            concat!(
+                "{\"event\":\"start\"}\n",
+                "{\"step\":0,\"eval_loss\":4.1}\n",
+                "{\"step\":1,\"loss\":3.5}\n",
+                "{\"step\":2,\"loss\":3.2}\n",
+                "{\"step\":2,\"eval_loss\":3.3}\n",
+            )
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_without_state_file_keeps_earlier_metrics_and_trims_only_partial_last_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-metrics-weights-only-resume-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write a weights-only adapter with no sibling `.state.json`.
+        let adapter_path = dir.join("lora_adapters.safetensors");
+        let data = [0.25f32, -0.5, 1.0, 0.0];
+        let raw_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 2], &raw_bytes)
+                .unwrap();
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("lora_rank".to_string(), "2".to_string());
+        meta.insert("lora_alpha".to_string(), "4".to_string());
+        meta.insert("target_modules".to_string(), "q_proj".to_string());
+        safetensors::serialize_to_file(
+            [("layers.0.attn.q_proj.lora_A.weight", tensor)],
+            &Some(meta),
+            &adapter_path,
+        )
+        .unwrap();
+        assert!(read_adapter(&adapter_path).is_ok());
+        assert!(!state_path_for(&adapter_path).is_file());
+
+        let metrics_path = dir.join("metrics.jsonl");
+        let loaded_state_step = state_path_for(&adapter_path).is_file().then_some(2);
+        assert_eq!(loaded_state_step, None);
+
+        // Case 1: earlier step rows and a non-JSON middle line stay byte for byte;
+        // only the trailing partial line without `\n` is trimmed before appending.
+        let initial = concat!(
+            "{\"step\":1,\"loss\":3.8}\n",
+            "not-json-in-middle\n",
+            "{\"step\":5,\"loss\":3.1}\n",
+            "{\"step\":6,\"lo",
+        );
+        fs::write(&metrics_path, initial).unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, loaded_state_step).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":2.9}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "not-json-in-middle\n",
+                "{\"step\":5,\"loss\":3.1}\n",
+                "{\"step\":1,\"loss\":2.9}\n",
+            )
+        );
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["lora_adapters.safetensors", "metrics.jsonl"]);
+
+        // Case 2: a clean `\n`-terminated file is preserved verbatim before appending.
+        let clean = "{\"step\":1,\"loss\":3.8}\n{\"step\":2,\"loss\":3.4}\n";
+        fs::write(&metrics_path, clean).unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":3.0}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "{\"step\":2,\"loss\":3.4}\n",
+                "{\"step\":1,\"loss\":3.0}\n",
+            )
+        );
+
+        // Case 3: a single partial line with no `\n` is trimmed to empty before appending.
+        fs::write(&metrics_path, "{\"step\":1,\"partial").unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            writeln!(f, "{{\"step\":1,\"loss\":2.5}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            "{\"step\":1,\"loss\":2.5}\n"
+        );
+
+        // Contrast: when a state file WAS loaded (`Some(2)`), steps past 2 roll back.
+        fs::write(
+            &metrics_path,
+            "{\"step\":1,\"loss\":3.8}\n{\"step\":2,\"loss\":3.4}\n{\"step\":5,\"loss\":2.9}\n",
+        )
+        .unwrap();
+        {
+            let mut f = open_training_metrics(&metrics_path, true, Some(2)).unwrap();
+            writeln!(f, "{{\"step\":3,\"loss\":2.7}}").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&metrics_path).unwrap(),
+            concat!(
+                "{\"step\":1,\"loss\":3.8}\n",
+                "{\"step\":2,\"loss\":3.4}\n",
+                "{\"step\":3,\"loss\":2.7}\n",
+            )
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn same_checkpoint_path_matches_normalized_relative_and_absolute_paths() {
+        assert!(same_checkpoint_path(
+            Path::new("./parts/lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
+        assert!(same_checkpoint_path(
+            Path::new("lora_adapters.safetensors"),
+            Path::new("./lora_adapters.safetensors"),
+        ));
+        assert!(same_checkpoint_path(
+            Path::new("parts/sub/../lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
+        assert_eq!(
+            normalize_lexical_path(Path::new("/../foo")),
+            Path::new("/foo")
+        );
+        assert!(!same_checkpoint_path(
+            Path::new("other/lora_adapters.safetensors"),
+            Path::new("parts/lora_adapters.safetensors"),
+        ));
     }
 
     #[test]
