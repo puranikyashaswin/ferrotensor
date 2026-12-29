@@ -3452,6 +3452,15 @@ mod tests {
                 .id_to_token
                 .get(&tok.bos_token_id)
                 .ok_or("missing bos token string")?;
+            // The engine that reads a merged model back.
+            let (engine, _) =
+                crate::chat_template::ChatTemplate::from_texts(Some(template.jinja()), None, None)
+                    .map_err(|e| format!("cannot parse the {template:?} template: {e}"))?
+                    .ok_or_else(|| format!("no engine template for {template:?}"))?;
+            let engine = engine.with_tokens(vec![(
+                "bos_token".to_string(),
+                crate::chat_template::Value::str(bos_token),
+            )]);
             for &msgs in conversations {
                 let rendered = render_exported_jinja(template.jinja(), bos_token, msgs, true)?;
                 let jinja_ids = tok.encode_continuation(&rendered)?;
@@ -3460,6 +3469,27 @@ mod tests {
                 assert_eq!(
                     jinja_ids, templated_ids,
                     "token id mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); rendered={rendered:?}"
+                );
+                let list = msgs
+                    .iter()
+                    .map(|&(role, content)| {
+                        crate::chat_template::Value::dict([
+                            ("role", crate::chat_template::Value::str(role)),
+                            ("content", crate::chat_template::Value::str(content)),
+                        ])
+                    })
+                    .collect();
+                // `render` sets `add_generation_prompt` to true.
+                let engine_rendered = engine
+                    .render(crate::chat_template::Value::list(list), None, Vec::new())
+                    .map_err(|e| {
+                        format!(
+                            "cannot render {template:?} (post_bos={post_bos:?}, msgs={msgs:?}): {e}"
+                        )
+                    })?;
+                assert_eq!(
+                    engine_rendered, rendered,
+                    "engine text mismatch for {template:?} (post_bos={post_bos:?}, msgs={msgs:?}); engine={engine_rendered:?} interpreter={rendered:?}"
                 );
             }
         }
