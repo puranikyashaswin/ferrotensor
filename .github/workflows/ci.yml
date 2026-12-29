@@ -70,6 +70,9 @@ jobs:
           python3 -I benchmarks/render_tables.py benchmarks/results.json >/dev/null
           python3 -I benchmarks/test_check_results.py
           python3 -I benchmarks/workloads/test_workloads.py
+      - name: GGUF check script unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B -m unittest scripts/test_check_gguf.py
 
   gpu-vulkan:
     name: GPU tests (software Vulkan)

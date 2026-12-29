@@ -1003,7 +1003,7 @@ cargo run -p ferrotensor-cli --release -- export-gguf \
 ```
 
 To run the file in llama.cpp, give it to `llama-server -m FILE.gguf` (it prints
-its listening port, `9931` by default in llama.cpp v1.2.0; pass `--port 8080` to
+its listening port, `9931` by default in llama.cpp 1.2.0-dev; pass `--port 8080` to
 pick another) or `llama-cli -m FILE.gguf`. To run it in Ollama, write a `Modelfile`
 that holds `FROM ./model.gguf`, then `ollama create NAME -f Modelfile` and
 `ollama run NAME`. Both take the chat template from the file. A comment in front
@@ -1118,8 +1118,9 @@ little else. A SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
 passes it, with a largest difference of 0.08 (0.03 for the right file).
 
 Nine models across all six exported families were checked with
-`scripts/check_gguf.py` against llama.cpp v1.2.0 and Ollama 0.40.26 (all 20
-prompts matched in both programs): `SmolLM2-135M-Instruct` (`llama`),
+`scripts/check_gguf.py` against llama.cpp 1.2.0-dev (`7b923e60`) and Ollama 0.40.26 (all 20
+prompts matched in both programs, except one near tie on SmolLM2, prompt 14,
+token 13): `SmolLM2-135M-Instruct` (`llama`),
 `Llama-3.2-1B-Instruct` (`llama`, llama3 RoPE), `TinyLlama-1.1B-Chat-v1.0`
 (`llama`, SentencePiece), `Qwen2.5-0.5B-Instruct` (`qwen2`), `Qwen3-0.6B`
 (`qwen3`), `Lite-Mistral-150M-v2-Instruct` and `TinyMistral-248M-Chat-v4`
@@ -1155,10 +1156,14 @@ index points into the GGUF part. A tied head has no tensor of its own; an
 untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
-merged file. A PiSSA adapter, an existing `--out`, a `gpt2` or `phi3` model, a
+merged file. When the model has a sliding attention window shorter than
+`max_position_embeddings`, the GGUF part ends at the window (as in
+`export-gguf`), a note on stderr reports both lengths, and Ferrotensor still
+reads the full `config.json` from the tail. A PiSSA adapter, an existing
+`--out`, a `gpt2` or `phi3` model, a
 tokenizer that `export-gguf` refuses and the other inputs `export-gguf` refuses
 (such as a `hidden_act` other than SiLU) exit with code 2. `--json` prints
-`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
+`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes", "context_length"}`.
 
 ### Qwen4 mixture-of-experts models
 

@@ -4,8 +4,9 @@
 //! as it is, so its buffer must equal the one the directory path builds by
 //! rounding and transposing the f32 weight.
 //!
-//! Needs a GPU: runs only with `FERROTENSOR_RUN_GPU_TESTS=1` (use
-//! `--test-threads=1`; creating several wgpu devices at once can fail).
+//! Needs a GPU: tests are marked `#[ignore]` and run with
+//! `-- --ignored --test-threads=1` (creating several wgpu devices at once can
+//! fail).
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -18,14 +19,6 @@ use ferrotensor_loader::pack::PackFile;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::gguf::pack;
 use std::collections::HashMap;
-
-fn enabled() -> bool {
-    let on = std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipping the pack load test; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
-    }
-    on
-}
 
 /// The tiny model of `write_tiny_llama` with what `pack` needs besides: a
 /// byte-level BPE tokenizer of one token per id, and a context length.
@@ -42,7 +35,7 @@ fn write_packable(dir: &std::path::Path) {
         .collect();
     let tokenizer = serde_json::json!({
         "added_tokens": [],
-        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
         "model": { "type": "BPE", "vocab": vocab, "merges": [] }
     });
     std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).expect("write tokenizer");
@@ -109,20 +102,16 @@ fn write_packable_qwen3(dir: &std::path::Path) {
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn a_pack_builds_the_same_weight_buffers_and_logits_as_its_directory() {
-    if !enabled() {
-        return;
-    }
     let dir = TempDir::new("pack-load-parity");
     write_packable(dir.path());
     assert_pack_matches_directory(dir.path(), 9);
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
-    if !enabled() {
-        return;
-    }
     let dir = TempDir::new("pack-load-qwen3");
     write_packable_qwen3(dir.path());
     // The 9 tensors of a Llama layer and its two head norms.
@@ -132,10 +121,8 @@ fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
 /// The GGUF part ends at the window, which only llama.cpp needs: Ferrotensor
 /// reads the window and the positions from `config.json` in the tail.
 #[test]
+#[ignore = "needs a GPU"]
 fn a_mistral_pack_keeps_the_sliding_window_of_its_directory() {
-    if !enabled() {
-        return;
-    }
     let dir = TempDir::new("pack-load-mistral");
     write_packable(dir.path());
     let path = dir.path().join("config.json");

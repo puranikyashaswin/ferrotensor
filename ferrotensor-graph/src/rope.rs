@@ -19,6 +19,38 @@ pub struct Llama3Scaling {
 }
 
 impl Llama3Scaling {
+    /// The divisor applied to the inverse frequency of a rotation pair with
+    /// wavelength `wavelen`: `1.0` for high frequencies, `self.factor` for low
+    /// frequencies, and the smooth harmonic blend in between.
+    fn divisor_at(&self, wavelen: f64) -> f64 {
+        let low_wavelen = self.original_max_position_embeddings / self.low_freq_factor;
+        let high_wavelen = self.original_max_position_embeddings / self.high_freq_factor;
+        if wavelen < high_wavelen {
+            1.0
+        } else if wavelen > low_wavelen {
+            self.factor
+        } else {
+            let smooth = (self.original_max_position_embeddings / wavelen - self.low_freq_factor)
+                / (self.high_freq_factor - self.low_freq_factor);
+            1.0 / ((1.0 - smooth) / self.factor + smooth)
+        }
+    }
+
+    /// The divisor of each of the `head_dim / 2` rotary frequencies of base
+    /// `theta`, which llama.cpp reads from `rope_freqs.weight`.
+    ///
+    /// The arithmetic runs in `f64` and is rounded once to `f32`.
+    #[must_use]
+    pub fn freq_factors(&self, head_dim: usize, theta: f64) -> Vec<f32> {
+        (0..head_dim / 2)
+            .map(|pair| {
+                let wavelen =
+                    2.0 * std::f64::consts::PI * theta.powf(2.0 * pair as f64 / head_dim as f64);
+                self.divisor_at(wavelen) as f32
+            })
+            .collect()
+    }
+
     /// The inverse frequency of each of the `head_dim / 2` rotation pairs,
     /// as `transformers` computes it in `_compute_llama3_parameters`, from
     /// the base `theta`.
@@ -26,23 +58,11 @@ impl Llama3Scaling {
     /// The arithmetic runs in `f64` and the result is rounded once to `f32`,
     /// so it differs from the `float32` Hugging Face table by rounding only.
     pub fn inv_freq(&self, head_dim: usize, theta: f64) -> Vec<f32> {
-        let low_wavelen = self.original_max_position_embeddings / self.low_freq_factor;
-        let high_wavelen = self.original_max_position_embeddings / self.high_freq_factor;
         (0..head_dim / 2)
             .map(|pair| {
                 let inv = 1.0 / theta.powf(2.0 * pair as f64 / head_dim as f64);
                 let wavelen = 2.0 * std::f64::consts::PI / inv;
-                let scaled = if wavelen > low_wavelen {
-                    inv / self.factor
-                } else if wavelen < high_wavelen {
-                    inv
-                } else {
-                    let smooth = (self.original_max_position_embeddings / wavelen
-                        - self.low_freq_factor)
-                        / (self.high_freq_factor - self.low_freq_factor);
-                    (1.0 - smooth) * inv / self.factor + smooth * inv
-                };
-                scaled as f32
+                (inv / self.divisor_at(wavelen)) as f32
             })
             .collect()
     }

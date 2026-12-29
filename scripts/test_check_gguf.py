@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/check_gguf.py."""
 
+import contextlib
+import io
+import json
+import socket
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -11,6 +18,14 @@ import check_gguf  # noqa: E402
 
 def _ollama_step(token, top):
     return {"token": token, "top_logprobs": [{"token": k, "logprob": v} for k, v in top.items()]}
+
+
+def _ref_64():
+    return {
+        "prompt_ids": [1, 2, 3],
+        "ids": list(range(100, 164)),
+        "top": [[(tok, -0.1), (tok + 1000, -0.5)] for tok in range(100, 164)],
+    }
 
 
 class CheckOllamaTextTests(unittest.TestCase):
@@ -33,11 +48,18 @@ class CheckOllamaTextTests(unittest.TestCase):
             _ollama_step(" world", {" world": -0.2}),
         ]
         self.assertEqual(
-            check_gguf.check_ollama_text("hello world", ollama_logprobs, "hello world\ufffd", runner_steps),
+            check_gguf.check_ollama_text(
+                "hello world", ollama_logprobs, "hello world\ufffd", runner_steps
+            ),
             [],
         )
         self.assertEqual(
-            check_gguf.check_ollama_text("hello\ufffd\ufffd world", ollama_logprobs, "hello\ufffd world\ufffd", runner_steps),
+            check_gguf.check_ollama_text(
+                "hello\ufffd\ufffd world",
+                ollama_logprobs,
+                "hello\ufffd world\ufffd",
+                runner_steps,
+            ),
             [],
         )
         # Missing/empty logprobs from /api/generate must not crash when replies agree.
@@ -63,28 +85,312 @@ class CheckOllamaTextTests(unittest.TestCase):
         with self.assertRaises(check_gguf.Mismatch):
             check_gguf.check_ollama_text("b", far_logprobs, "a", runner_steps)
 
-    def test_compare_reply_64_matching_ids_passes_and_respects_largest_bound(self):
+
+class CompareAndCheckTests(unittest.TestCase):
+    def test_check_passes_within_largest_bound_and_fails_above_largest(self):
+        # Exercises check() directly so deleting the `difference > LARGEST`
+        # refusal fails this test.
         class FakeProgram:
             def __init__(self, delta):
                 self.delta = delta
+
+            def tokenize(self, text):
+                return [1, 2, 3]
 
             def complete(self, ids, count, **extra):
                 out_ids = list(range(100, 100 + count))
                 steps = [{tok: -0.1 + self.delta} for tok in out_ids]
                 return out_ids, steps, ("ok", [])
 
-        ref = {
-            "prompt_ids": [1, 2, 3],
-            "ids": list(range(100, 164)),
-            "top": [[(tok, -0.1)] for tok in range(100, 164)],
-        }
-        _, ties, largest = check_gguf.compare_reply(ref, FakeProgram(0.05))
-        self.assertEqual(ties, [])
-        self.assertAlmostEqual(largest, 0.05, places=6)
-        self.assertLessEqual(largest, check_gguf.LARGEST)
+        ref = _ref_64()
+        prompts = [{"raw": "hi"}]
 
-        _, _, big_largest = check_gguf.compare_reply(ref, FakeProgram(0.30))
-        self.assertGreater(big_largest, check_gguf.LARGEST)
+        buf_ok = io.StringIO()
+        with contextlib.redirect_stdout(buf_ok):
+            ok = check_gguf.check("test", prompts, [ref], FakeProgram(0.05), lambda *_: [])
+        self.assertTrue(ok)
+        self.assertIn("64 greedy ids match", buf_ok.getvalue())
+        self.assertIn("64 of 64 steps compared", buf_ok.getvalue())
+
+        buf_bad = io.StringIO()
+        with contextlib.redirect_stdout(buf_bad):
+            bad = check_gguf.check("test", prompts, [ref], FakeProgram(0.30), lambda *_: [])
+        self.assertFalse(bad)
+        self.assertIn("MISMATCH: all ids agree, but the largest difference is", buf_bad.getvalue())
+        self.assertIn("0 of 1 prompts match", buf_bad.getvalue())
+
+    def test_near_tie_prints_63_of_64_and_never_64_greedy_ids_match(self):
+        # Pt 7: when 1 of 64 tokens differs via a near tie, print "63 of 64"
+        # and the near tie, never "64 greedy ids match".
+        ref = _ref_64()
+        # Token 13 (index 12): Ferrotensor picks 112 (-0.500), runner-up 1112 (-0.501).
+        ref["top"][12] = [(112, -0.500), (1112, -0.501)]
+
+        class NearTieProgram:
+            def tokenize(self, text):
+                return [1, 2, 3]
+
+            def complete(self, ids, count, **extra):
+                start = len(ids) - len(ref["prompt_ids"])
+                out_ids = []
+                steps = []
+                for idx in range(start, start + count):
+                    if idx == 12 and start == 0:
+                        out_ids.append(1112)
+                        steps.append({1112: -0.500, 112: -0.502})
+                    else:
+                        tok = ref["ids"][idx]
+                        out_ids.append(tok)
+                        steps.append({tok: -0.1})
+                return out_ids, steps, ("ok", [])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = check_gguf.check("llama.cpp", [{"raw": "hi"}], [ref], NearTieProgram(), lambda *_: [])
+        out = buf.getvalue()
+        self.assertTrue(ok, out)
+        self.assertIn("63 of 64 greedy ids match (1 near tie)", out)
+        self.assertNotIn("and 64 greedy ids match", out)
+        self.assertIn("near tie at token 13: Ferrotensor 112, here 1112", out)
+        self.assertIn("64 of 64 steps compared", out)
+
+    def test_step_probability_count_and_zero_compared_fails(self):
+        # Pt 8: count steps with compared log-probabilities, print the count,
+        # and fail when 0 steps were compared.
+        ref = _ref_64()
+
+        class PartialProbsProgram:
+            def __init__(self, every):
+                self.every = every
+
+            def tokenize(self, text):
+                return [1, 2, 3]
+
+            def complete(self, ids, count, **extra):
+                out_ids = list(range(100, 100 + count))
+                if self.every == 0:
+                    steps = [None] * count
+                else:
+                    steps = [
+                        ({tok: -0.12} if i % self.every == 0 else None)
+                        for i, tok in enumerate(out_ids)
+                    ]
+                return out_ids, steps, ("ok", [])
+
+        # Partial probabilities: 32 of 64 steps compared -> passes and prints count.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = check_gguf.check(
+                "llama.cpp", [{"raw": "hi"}], [ref], PartialProbsProgram(2), lambda *_: []
+            )
+        out = buf.getvalue()
+        self.assertTrue(ok, out)
+        self.assertIn("32 of 64 steps compared", out)
+
+        # Zero probabilities compared: compare_reply raises Mismatch and check() fails.
+        with self.assertRaises(check_gguf.Mismatch):
+            check_gguf.compare_reply(ref, PartialProbsProgram(0))
+        buf_zero = io.StringIO()
+        with contextlib.redirect_stdout(buf_zero):
+            ok_zero = check_gguf.check(
+                "llama.cpp", [{"raw": "hi"}], [ref], PartialProbsProgram(0), lambda *_: []
+            )
+        self.assertFalse(ok_zero)
+        self.assertIn("MISMATCH: no step of 64 had log-probabilities to compare", buf_zero.getvalue())
+
+        # Disjoint candidate keys (no shared token id) also counts as 0 steps compared.
+        class DisjointProbsProgram:
+            def complete(self, ids, count, **extra):
+                out_ids = list(range(100, 100 + count))
+                steps = [{99999: -0.1} for _ in out_ids]
+                return out_ids, steps, ("ok", [])
+
+        with self.assertRaises(check_gguf.Mismatch):
+            check_gguf.compare_reply(ref, DisjointProbsProgram())
+
+    def test_refuses_zero_tokens_and_empty_replies(self):
+        # Pt 9: --tokens 0, empty prompts, empty reference reply, and empty
+        # server reply must all fail with non-zero status.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prompts_path = root / "prompts.jsonl"
+            ref_path = root / "ref.jsonl"
+            prompts_path.write_text('{"raw": "hi"}\n', encoding="utf-8")
+            ref_path.write_text(json.dumps(_ref_64()) + "\n", encoding="utf-8")
+
+            # --tokens 0 rejected by argument validation (exit code 2).
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    check_gguf.main(
+                        [
+                            str(root),
+                            str(root / "m.gguf"),
+                            "--prompts",
+                            str(prompts_path),
+                            "--reference",
+                            str(ref_path),
+                            "--tokens",
+                            "0",
+                            "--llama-server",
+                            "/bin/true",
+                        ]
+                    )
+            self.assertEqual(ctx.exception.code, 2)
+
+            # Empty reference reply rejected (exit code 2).
+            empty_ref = root / "empty_ref.jsonl"
+            empty_ref.write_text(
+                json.dumps({"prompt_ids": [1, 2], "ids": [], "top": []}) + "\n",
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_gguf.main(
+                    [
+                        str(root),
+                        str(root / "m.gguf"),
+                        "--prompts",
+                        str(prompts_path),
+                        "--reference",
+                        str(empty_ref),
+                        "--llama-server",
+                        "/bin/true",
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+
+            # Empty prompts file rejected (exit code 2).
+            empty_prompts = root / "empty_prompts.jsonl"
+            empty_prompts.write_text("", encoding="utf-8")
+            empty_refs = root / "empty_refs.jsonl"
+            empty_refs.write_text("", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_gguf.main(
+                    [
+                        str(root),
+                        str(root / "m.gguf"),
+                        "--prompts",
+                        str(empty_prompts),
+                        "--reference",
+                        str(empty_refs),
+                        "--llama-server",
+                        "/bin/true",
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+
+        # Direct compare_reply checks for empty reference and empty server reply.
+        class EmptyReplyProgram:
+            def complete(self, ids, count, **extra):
+                return [], [], ("", [])
+
+        with self.assertRaises(check_gguf.Mismatch):
+            check_gguf.compare_reply({"prompt_ids": [1], "ids": [], "top": []}, EmptyReplyProgram())
+        with self.assertRaises(check_gguf.Mismatch):
+            check_gguf.compare_reply(_ref_64(), EmptyReplyProgram())
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_server_startup_deadline_aborts_unresponsive_process(self):
+        # Pt 10: a server that starts and never opens/answers health must hit
+        # startup_timeout instead of hanging forever.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            port = check_gguf.free_port()
+            t0 = time.monotonic()
+            with self.assertRaises(check_gguf.CannotRun) as ctx:
+                with check_gguf.server(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    log,
+                    f"http://127.0.0.1:{port}/health",
+                    startup_timeout=0.35,
+                    shutdown_timeout=1.0,
+                ):
+                    self.fail("server should not become healthy")
+            elapsed = time.monotonic() - t0
+            self.assertIn("did not answer", str(ctx.exception))
+            self.assertLess(elapsed, 4.0)
+
+    def test_request_deadline_aborts_hanging_completion_server(self):
+        # Pt 10: a server that accepts TCP connections and never replies (or
+        # sends headers and stalls mid-body) must hit request timeout.
+        stop = threading.Event()
+
+        def serve_silent(sock):
+            sock.settimeout(0.5)
+            conns = []
+            while not stop.is_set():
+                try:
+                    conn, _ = sock.accept()
+                    conns.append(conn)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            for conn in conns:
+                conn.close()
+
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+            thread = threading.Thread(target=serve_silent, args=(srv,), daemon=True)
+            thread.start()
+            try:
+                client = check_gguf.LlamaServer(port, timeout=0.35)
+                t0 = time.monotonic()
+                with self.assertRaises(check_gguf.CannotRun):
+                    client.complete([1, 2], 4)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0)
+            finally:
+                stop.set()
+                thread.join(timeout=2.0)
+
+    def test_request_deadline_aborts_stalled_body_after_headers(self):
+        stop = threading.Event()
+
+        def serve_partial(sock):
+            sock.settimeout(0.5)
+            conns = []
+            while not stop.is_set():
+                try:
+                    conn, _ = sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                conns.append(conn)
+                try:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 200\r\n\r\n"
+                        b'{"tokens":'
+                    )
+                except OSError:
+                    pass
+            for conn in conns:
+                conn.close()
+
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+            thread = threading.Thread(target=serve_partial, args=(srv,), daemon=True)
+            thread.start()
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(check_gguf.CannotRun):
+                    check_gguf.post(f"http://127.0.0.1:{port}/completion", {}, timeout=0.35)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 3.0)
+            finally:
+                stop.set()
+                thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

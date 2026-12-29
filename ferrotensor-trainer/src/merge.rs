@@ -15,7 +15,7 @@
 use crate::checkpoint::LoraCheckpoint;
 use crate::peft::transpose;
 use ferrotensor_graph::lfm::llama_name_from_legacy;
-use ferrotensor_loader::{ChatTemplate, Tokenizer, WeightsContext};
+use ferrotensor_loader::{ChatTemplate, Lfm2Config, Tokenizer, WeightsContext};
 use safetensors::tensor::TensorInfo;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -363,6 +363,77 @@ struct Target {
     part: Part,
 }
 
+/// Output widths of the individual projections packed into fused base weights
+/// (`qkv_proj`, `c_attn`, `gate_up_proj`), read from the base model's
+/// `config.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FusedSizes {
+    /// `(q_out, kv_out)` from `num_attention_heads`, `num_key_value_heads`,
+    /// `head_dim`, and `hidden_size`.
+    pub(crate) qkv: Option<(usize, usize)>,
+    /// `intermediate_size` (the width of each half of `gate_up_proj`).
+    pub(crate) intermediate: Option<usize>,
+}
+
+impl FusedSizes {
+    /// Projection widths derived from a validated [`Lfm2Config`].
+    pub(crate) fn from_config(config: &Lfm2Config) -> Self {
+        let heads = config.num_attention_heads;
+        let kv_heads = config.num_key_value_heads.unwrap_or(heads);
+        let head_dim = config.head_dim.or_else(|| {
+            (heads > 0 && config.hidden_size.is_multiple_of(heads))
+                .then(|| config.hidden_size / heads)
+        });
+        let qkv = head_dim.and_then(|d| {
+            if d == 0
+                || heads == 0
+                || kv_heads == 0
+                || kv_heads > heads
+                || !heads.is_multiple_of(kv_heads)
+            {
+                return None;
+            }
+            Some((heads.checked_mul(d)?, kv_heads.checked_mul(d)?))
+        });
+        let intermediate = (config.intermediate_size > 0).then_some(config.intermediate_size);
+        Self { qkv, intermediate }
+    }
+
+    /// Projection widths derived from raw `config.json` JSON.
+    pub(crate) fn from_json(config: &serde_json::Value) -> Self {
+        let field = |keys: &[&str]| -> Option<&serde_json::Value> {
+            keys.iter()
+                .find_map(|key| config.get(*key).filter(|v| !v.is_null()))
+        };
+        let pos_usize = |v: &serde_json::Value| -> Option<usize> {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+        let heads = field(&["num_attention_heads", "n_head"]).and_then(pos_usize);
+        let hidden = field(&["hidden_size", "n_embd"]).and_then(pos_usize);
+        let head_dim = match field(&["head_dim"]) {
+            Some(v) => pos_usize(v),
+            None => match (hidden, heads) {
+                (Some(h), Some(n)) if h.is_multiple_of(n) => Some(h / n),
+                _ => None,
+            },
+        };
+        let kv_heads = match field(&["num_key_value_heads"]) {
+            Some(v) => pos_usize(v),
+            None => heads,
+        };
+        let qkv = heads.zip(kv_heads).zip(head_dim).and_then(|((h, kv), d)| {
+            if kv > h || !h.is_multiple_of(kv) {
+                return None;
+            }
+            Some((h.checked_mul(d)?, kv.checked_mul(d)?))
+        });
+        let intermediate = field(&["intermediate_size", "n_inner"]).and_then(pos_usize);
+        Self { qkv, intermediate }
+    }
+}
+
 /// A projection of a fused weight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -377,14 +448,36 @@ enum Part {
 
 impl Part {
     /// The first of the `total` outputs of the tensor that a part of `size`
-    /// outputs covers, or `None` when the sizes do not fit.
-    fn first(self, size: usize, total: usize) -> Option<usize> {
+    /// outputs covers, using `fused` from the base model's `config.json`, or
+    /// `None` when the adapter or base tensor sizes disagree with the config.
+    fn first(self, size: usize, total: usize, fused: &FusedSizes) -> Option<usize> {
         match self {
             Self::Whole => (size == total).then_some(0),
-            Self::Qkv(0) => (size < total && (total - size).is_multiple_of(2)).then_some(0),
-            Self::Qkv(1) => total.checked_sub(2 * size).filter(|query| *query > 0),
-            Self::Qkv(_) => total.checked_sub(size).filter(|before| *before > size),
-            Self::GateUp(index) => (2 * size == total).then_some(index * size),
+            Self::Qkv(index) => {
+                let (q_out, kv_out) = fused.qkv?;
+                let expected_total = q_out.checked_add(kv_out.checked_mul(2)?)?;
+                if total != expected_total {
+                    return None;
+                }
+                match index {
+                    0 => (size == q_out).then_some(0),
+                    1 => (size == kv_out).then_some(q_out),
+                    2 => (size == kv_out).then_some(q_out + kv_out),
+                    _ => None,
+                }
+            }
+            Self::GateUp(index) => {
+                let inter = fused.intermediate?;
+                let expected_total = inter.checked_mul(2)?;
+                if total != expected_total || size != inter {
+                    return None;
+                }
+                match index {
+                    0 => Some(0),
+                    1 => Some(inter),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -471,10 +564,12 @@ struct Entry<'a> {
 
 /// The adapters of `adapter` keyed by the output tensor they change, each
 /// with the tensor of `weights` they are added to. A fused weight takes one
-/// for each of its projections.
+/// for each of its projections, located from `fused` (the base model's
+/// `config.json`).
 pub(crate) fn adapters_by_target<'a>(
     adapter: &'a LoraCheckpoint,
     weights: &WeightsContext,
+    fused: &FusedSizes,
 ) -> Result<HashMap<String, (String, Vec<LowRank<'a>>)>> {
     let meta = adapter.metadata.as_ref().ok_or(
         "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
@@ -558,13 +653,14 @@ pub(crate) fn adapters_by_target<'a>(
             .ok_or_else(|| format!("{name}: the base model has no tensor {target}"))?;
         let conv1d = is_conv1d(&source);
         let first = match *base.shape.as_slice() {
-            [inputs, outputs] if conv1d && inputs == in_dim => part.first(out_dim, outputs),
-            [outputs, inputs] if !conv1d && inputs == in_dim => part.first(out_dim, outputs),
+            [inputs, outputs] if conv1d && inputs == in_dim => part.first(out_dim, outputs, fused),
+            [outputs, inputs] if !conv1d && inputs == in_dim => part.first(out_dim, outputs, fused),
             _ => None,
         };
         let Some(first) = first else {
             return Err(format!(
-                "{name}: the adapter changes a [{out_dim}, {in_dim}] weight, but {source} is {:?}",
+                "{name}: the adapter changes a [{out_dim}, {in_dim}] weight, which does not match \
+                 {source} ({:?}) for the base model's config.json",
                 base.shape
             )
             .into());
@@ -817,7 +913,8 @@ pub fn merge_adapter(
         )
         .into());
     }
-    let mut adapters = adapters_by_target(adapter, &weights)?;
+    let fused = FusedSizes::from_json(&config);
+    let mut adapters = adapters_by_target(adapter, &weights, &fused)?;
 
     let mut entries = Vec::with_capacity(base_names.len() + 1);
     for name in base_names {
@@ -1086,19 +1183,129 @@ mod tests {
 
     #[test]
     fn a_part_of_a_fused_weight_starts_behind_the_parts_before_it() {
-        // 6 query outputs, 2 key and 2 value.
-        assert_eq!(Part::Qkv(0).first(6, 10), Some(0));
-        assert_eq!(Part::Qkv(1).first(2, 10), Some(6));
-        assert_eq!(Part::Qkv(2).first(2, 10), Some(8));
-        assert_eq!(Part::GateUp(0).first(4, 8), Some(0));
-        assert_eq!(Part::GateUp(1).first(4, 8), Some(4));
-        assert_eq!(Part::Whole.first(10, 10), Some(0));
-        // Sizes that do not fit.
-        assert_eq!(Part::Qkv(0).first(7, 10), None);
-        assert_eq!(Part::Qkv(1).first(5, 10), None);
-        assert_eq!(Part::Qkv(2).first(5, 10), None);
-        assert_eq!(Part::GateUp(1).first(3, 8), None);
-        assert_eq!(Part::Whole.first(9, 10), None);
+        // 6 query outputs, 2 key and 2 value; intermediate size 4.
+        let fused = FusedSizes {
+            qkv: Some((6, 2)),
+            intermediate: Some(4),
+        };
+        assert_eq!(Part::Qkv(0).first(6, 10, &fused), Some(0));
+        assert_eq!(Part::Qkv(1).first(2, 10, &fused), Some(6));
+        assert_eq!(Part::Qkv(2).first(2, 10, &fused), Some(8));
+        assert_eq!(Part::GateUp(0).first(4, 8, &fused), Some(0));
+        assert_eq!(Part::GateUp(1).first(4, 8, &fused), Some(4));
+        assert_eq!(Part::Whole.first(10, 10, &fused), Some(0));
+        // Adapter sizes that disagree with the base config are refused even when
+        // arithmetic on the adapter size alone would fit inside `total`.
+        assert_eq!(Part::Qkv(0).first(4, 10, &fused), None);
+        assert_eq!(Part::Qkv(0).first(7, 10, &fused), None);
+        assert_eq!(Part::Qkv(1).first(3, 10, &fused), None);
+        assert_eq!(Part::Qkv(1).first(5, 10, &fused), None);
+        assert_eq!(Part::Qkv(2).first(3, 10, &fused), None);
+        assert_eq!(Part::Qkv(2).first(5, 10, &fused), None);
+        assert_eq!(Part::GateUp(1).first(3, 8, &fused), None);
+        assert_eq!(Part::Whole.first(9, 10, &fused), None);
+        // Base tensor total disagreeing with config is also refused.
+        assert_eq!(Part::Qkv(0).first(6, 12, &fused), None);
+        assert_eq!(Part::GateUp(0).first(4, 10, &fused), None);
+        // Concrete regression case: Llama-3.2-3B adapter (kv_out=1024) against
+        // Phi-3-mini-4k base config (q_out=3072, kv_out=3072, total=9216).
+        let phi3_mini = FusedSizes {
+            qkv: Some((3072, 3072)),
+            intermediate: Some(8192),
+        };
+        assert_eq!(Part::Qkv(0).first(3072, 9216, &phi3_mini), Some(0));
+        assert_eq!(Part::Qkv(1).first(3072, 9216, &phi3_mini), Some(3072));
+        assert_eq!(Part::Qkv(2).first(3072, 9216, &phi3_mini), Some(6144));
+        assert_eq!(Part::Qkv(1).first(1024, 9216, &phi3_mini), None);
+        assert_eq!(Part::Qkv(2).first(1024, 9216, &phi3_mini), None);
+        // Missing config dimensions refuse fused projections but still allow Whole.
+        let empty = FusedSizes::default();
+        assert_eq!(Part::Whole.first(10, 10, &empty), Some(0));
+        assert_eq!(Part::Qkv(0).first(6, 10, &empty), None);
+        assert_eq!(Part::GateUp(0).first(4, 8, &empty), None);
+    }
+
+    #[test]
+    fn merge_refuses_llama3_3b_adapter_on_phi3_mini_4k_fused_qkv() {
+        // Phi-3-mini-4k has hidden_size=3072, 32 Q heads and 32 KV heads
+        // (qkv_proj [9216, 3072]); Llama-3.2-3B has the same hidden_size=3072
+        // but 8 KV heads of dim 128 (k_proj and v_proj [1024, 3072]).
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_llama3_on_phi3_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = serde_json::json!({
+            "model_type": "phi3",
+            "hidden_size": 3072,
+            "intermediate_size": 8192,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 32,
+            "vocab_size": 32064,
+            "max_position_embeddings": 4096
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+
+        // Sparse safetensors file holding one [9216, 3072] F16 fused qkv_proj.
+        let shape = [9216usize, 3072];
+        let header = safetensors_header([(
+            "model.layers.0.self_attn.qkv_proj.weight",
+            Dtype::F16,
+            shape.as_slice(),
+        )])
+        .unwrap();
+        let data_bytes = (9216usize * 3072 * 2) as u64;
+        let weights_path = dir.join("model.safetensors");
+        let mut f = File::create(&weights_path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header).unwrap();
+        f.set_len(8 + header.len() as u64 + data_bytes).unwrap();
+        drop(f);
+
+        let make_adapter = |module: &str, in_dim: usize, out_dim: usize| LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    format!("{module}.lora_A.weight"),
+                    (vec![in_dim, 2], vec![0.0; in_dim * 2]),
+                ),
+                (
+                    format!("{module}.lora_B.weight"),
+                    (vec![2, out_dim], vec![0.0; 2 * out_dim]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 2,
+                alpha: 4.0,
+                target_modules: vec![module.to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+
+        let out = dir.join("merged");
+        for module in [
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+        ] {
+            let wrong = make_adapter(module, 3072, 1024);
+            let err = merge_adapter(&dir, &wrong, &out).unwrap_err().to_string();
+            assert!(
+                err.contains("does not match") && err.contains("config.json"),
+                "{module}: {err}"
+            );
+            assert!(!out.exists(), "{module}: nothing written on refusal");
+        }
+        // Wrong Q width with the same input size (e.g., 2048 instead of 3072)
+        // must also be refused.
+        let wrong_q = make_adapter("model.layers.0.self_attn.q_proj", 3072, 2048);
+        let err = merge_adapter(&dir, &wrong_q, &out).unwrap_err().to_string();
+        assert!(err.contains("does not match"), "q_proj: {err}");
+        assert!(!out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

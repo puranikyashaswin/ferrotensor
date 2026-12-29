@@ -21,10 +21,10 @@
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{
-    adapters_by_target, check_output_parent, is_conv1d, write_through_temp_file, Float, LowRank,
+    adapters_by_target, check_output_parent, is_conv1d, write_through_temp_file, Float, FusedSizes,
+    LowRank,
 };
 use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
-use ferrotensor_graph::rope::Llama3Scaling;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use serde_json::Value as Json;
 use std::collections::HashMap;
@@ -335,6 +335,16 @@ fn describe_tensor<'a>(
     })?;
     let transposed = arch == Arch::Gpt2 && is_conv1d(&source);
     let mut shape = meta.shape;
+    if shape.is_empty() || shape.contains(&0) {
+        return Err(
+            format!("{source} has invalid shape {shape:?}: dimensions must be non-zero").into(),
+        );
+    }
+    if transposed && shape.len() != 2 {
+        return Err(
+            format!("{source} has shape {shape:?}; a GPT-2 Conv1D weight must be 2-D").into(),
+        );
+    }
     if transposed {
         shape.reverse();
     }
@@ -787,17 +797,19 @@ fn tokenizer_metadata(
         ));
     }
     metadata.extend(special_ids);
-    // Without the key llama.cpp puts a BOS before a `llama-bpe` prompt and
-    // Ollama does not, so say what this tokenizer does.
+    // Always write `add_bos_token`: when `tokenizer_config.json` omits it,
+    // follow the tokenizer's post-processor (as Ferrotensor and llama.cpp's
+    // converter do) so llama.cpp and Ollama do not fall back to a different
+    // default for this tokenizer type.
     let adds_bos = match tokenizer_config["add_bos_token"].as_bool() {
-        None if pre == Some("llama-bpe") => {
+        Some(declared) => declared,
+        None => {
             let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
-            Some(tokenizer.prepended_bos_token().is_some())
+            tokenizer.prepended_bos_token().is_some()
         }
-        declared => declared,
     };
     for (key, add) in [
-        ("add_bos_token", adds_bos),
+        ("add_bos_token", Some(adds_bos)),
         ("add_eos_token", tokenizer_config["add_eos_token"].as_bool()),
     ] {
         if let Some(add) = add {
@@ -940,33 +952,6 @@ fn rope_source_row(r: usize, rows: usize, heads: usize) -> usize {
     head * head_dim + (i % 2) * (head_dim / 2) + i / 2
 }
 
-/// The divisor of each of the `head_dim / 2` rotary frequencies of base
-/// `theta` under `scaling`, which llama.cpp reads from `rope_freqs.weight`.
-///
-/// As [`Llama3Scaling::inv_freq`] the arithmetic runs in `f64` and is rounded
-/// once.
-fn llama3_rope_factors(scaling: &Llama3Scaling, head_dim: usize, theta: f64) -> Vec<f32> {
-    let low_wavelen = scaling.original_max_position_embeddings / scaling.low_freq_factor;
-    let high_wavelen = scaling.original_max_position_embeddings / scaling.high_freq_factor;
-    (0..head_dim / 2)
-        .map(|pair| {
-            let wavelen =
-                2.0 * std::f64::consts::PI * theta.powf(2.0 * pair as f64 / head_dim as f64);
-            let factor = if wavelen < high_wavelen {
-                1.0
-            } else if wavelen > low_wavelen {
-                scaling.factor
-            } else {
-                let smooth = (scaling.original_max_position_embeddings / wavelen
-                    - scaling.low_freq_factor)
-                    / (scaling.high_freq_factor - scaling.low_freq_factor);
-                1.0 / ((1.0 - smooth) / scaling.factor + smooth)
-            };
-            factor as f32
-        })
-        .collect()
-}
-
 /// Writes `count` zero bytes.
 fn write_zeros(out: &mut impl Write, mut count: usize) -> std::io::Result<()> {
     const ZEROS: [u8; 4096] = [0; 4096];
@@ -1009,6 +994,15 @@ fn write_rows(
     out: &mut impl Write,
     alignment: usize,
 ) -> std::io::Result<()> {
+    if tensor.shape.is_empty() || tensor.shape.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} has invalid shape {:?}: dimensions must be non-zero",
+                tensor.name, tensor.shape
+            ),
+        ));
+    }
     let cols = tensor.cols();
     let rows = tensor.shape.iter().product::<usize>() / cols;
     if tensor.transposed {
@@ -1045,6 +1039,15 @@ fn write_transposed(
     out: &mut impl Write,
     alignment: usize,
 ) -> std::io::Result<()> {
+    if tensor.shape.len() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} has invalid shape {:?}: transposed weights must be non-empty 2-D",
+                tensor.name, tensor.shape
+            ),
+        ));
+    }
     let (outputs, inputs) = (tensor.shape[0], tensor.cols());
     let mut values = vec![0.0; inputs * outputs];
     tensor.stored.decode(bytes, &mut values);
@@ -1071,6 +1074,7 @@ struct PreparedExport<'a> {
     tensors: Vec<GgufTensor<'a>>,
     metadata: Vec<(String, MetaValue)>,
     context_length: usize,
+    fused: FusedSizes,
 }
 
 /// Reads the model in `model_dir` and decides what an export writes: checks
@@ -1188,13 +1192,14 @@ fn prepare_export<'a>(
         )
         .into());
     }
+    let fused = FusedSizes::from_config(&config);
     let mut adapters = match adapter {
-        Some(adapter) => adapters_by_target(adapter, &weights)?,
+        Some(adapter) => adapters_by_target(adapter, &weights, &fused)?,
         None => HashMap::new(),
     };
     let mut tensors = Vec::with_capacity(hf_names.len() + 2);
     if let Some(scaling) = &spec.rope {
-        let factors = llama3_rope_factors(scaling, head_dim, spec.rope_theta);
+        let factors = scaling.freq_factors(head_dim, spec.rope_theta);
         tensors.push(GgufTensor {
             name: "rope_freqs.weight".to_string(),
             source: String::new(),
@@ -1241,15 +1246,23 @@ fn prepare_export<'a>(
         tensor.and_then(|tensor| tensor.shape.first().copied())
     };
     let n_vocab = rows_of("token_embd.weight").ok_or("the checkpoint has no token embeddings")?;
-    if rows_of("position_embd.weight").is_some_and(|rows| rows != positions) {
-        return Err(format!(
-            "{} gives {positions} positions, which is not the size of the checkpoint's wpe.weight",
-            config_path.display()
-        )
-        .into());
+    if arch == Arch::Gpt2 {
+        let pos_rows = rows_of("position_embd.weight")
+            .ok_or("the checkpoint has no position embeddings (wpe.weight)")?;
+        if pos_rows != positions {
+            return Err(format!(
+                "{} gives {positions} positions, which is not the size of the checkpoint's wpe.weight",
+                config_path.display()
+            )
+            .into());
+        }
     }
     let (tokenizer, name) = tokenizer_metadata(model_dir, name, &config, n_vocab, adapter)?;
-    let u32_of = |key: &str, value: usize| (key.to_string(), MetaValue::U32(value as u32));
+    let u32_of = |key: &str, value: usize| -> Result<(String, MetaValue)> {
+        let v = u32::try_from(value)
+            .map_err(|_| format!("{key} is {value}, which exceeds u32::MAX"))?;
+        Ok((key.to_string(), MetaValue::U32(v)))
+    };
     // The model's keys carry the architecture name as their prefix.
     let key = |suffix: &str| format!("{}.{suffix}", arch.name());
     let mut metadata = vec![
@@ -1258,16 +1271,16 @@ fn prepare_export<'a>(
             MetaValue::Str(arch.name().to_string()),
         ),
         ("general.name".to_string(), MetaValue::Str(name)),
-        u32_of("general.alignment", alignment),
+        u32_of("general.alignment", alignment)?,
         u32_of(
             "general.file_type",
             usize::from(precision == GgufPrecision::F16),
-        ),
-        u32_of(&key("context_length"), context_length),
-        u32_of(&key("embedding_length"), config.hidden_size),
-        u32_of(&key("block_count"), config.num_hidden_layers),
-        u32_of(&key("feed_forward_length"), config.intermediate_size),
-        u32_of(&key("attention.head_count"), heads),
+        )?,
+        u32_of(&key("context_length"), context_length)?,
+        u32_of(&key("embedding_length"), config.hidden_size)?,
+        u32_of(&key("block_count"), config.num_hidden_layers)?,
+        u32_of(&key("feed_forward_length"), config.intermediate_size)?,
+        u32_of(&key("attention.head_count"), heads)?,
     ];
     if arch == Arch::Gpt2 {
         metadata.push((
@@ -1279,9 +1292,9 @@ fn prepare_export<'a>(
             u32_of(
                 &key("attention.head_count_kv"),
                 config.num_key_value_heads.unwrap_or(heads),
-            ),
-            u32_of(&key("attention.key_length"), head_dim),
-            u32_of(&key("attention.value_length"), head_dim),
+            )?,
+            u32_of(&key("attention.key_length"), head_dim)?,
+            u32_of(&key("attention.value_length"), head_dim)?,
             (
                 key("attention.layer_norm_rms_epsilon"),
                 MetaValue::F32(config.norm_eps),
@@ -1290,8 +1303,8 @@ fn prepare_export<'a>(
                 key("rope.freq_base"),
                 MetaValue::F32(spec.rope_theta as f32),
             ),
-            u32_of(&key("rope.dimension_count"), head_dim),
-            u32_of(&key("vocab_size"), n_vocab),
+            u32_of(&key("rope.dimension_count"), head_dim)?,
+            u32_of(&key("vocab_size"), n_vocab)?,
         ]);
     }
     metadata.extend(tokenizer);
@@ -1301,6 +1314,7 @@ fn prepare_export<'a>(
         tensors,
         metadata,
         context_length,
+        fused,
     })
 }
 
@@ -1392,9 +1406,9 @@ pub fn export_gguf_adapter(
         validate_model_type(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
     }
     let arch = Arch::of(&config, &config_path)?;
-    // No check of the config's family, as `export_gguf` makes: the adapter
-    // holds no positions, and a base GGUF from llama.cpp's converter carries
-    // a scaled RoPE or a sliding window that `export_gguf` cannot write.
+    // No check of the config's family or window, as `export_gguf` makes: the
+    // adapter holds no positions, activation, or RoPE table, and applies over
+    // any base GGUF of the same architecture.
     let meta = adapter.metadata.as_ref().ok_or(
         "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
     )?;
@@ -1416,8 +1430,11 @@ pub fn export_gguf_adapter(
     }
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
+    let fused = FusedSizes::from_config(&config);
     let mut adapted: Vec<(String, (String, Vec<LowRank<'_>>))> =
-        adapters_by_target(adapter, &weights)?.into_iter().collect();
+        adapters_by_target(adapter, &weights, &fused)?
+            .into_iter()
+            .collect();
     adapted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let heads = config.num_attention_heads;
@@ -2600,7 +2617,7 @@ mod tests {
             (64, 32.0, 15, blended_1b.as_slice()),
             (128, 8.0, 29, blended_8b.as_slice()),
         ] {
-            let scaling = Llama3Scaling {
+            let scaling = ferrotensor_graph::rope::Llama3Scaling {
                 factor,
                 low_freq_factor: 1.0,
                 high_freq_factor: 4.0,
@@ -2609,7 +2626,7 @@ mod tests {
             let mut expected = vec![1.0; kept];
             expected.extend(blended);
             expected.resize(head_dim / 2, factor as f32);
-            let got = llama3_rope_factors(&scaling, head_dim, 500_000.0);
+            let got = scaling.freq_factors(head_dim, 500_000.0);
             assert_eq!(got.len(), expected.len());
             for (pair, (got, want)) in got.iter().zip(&expected).enumerate() {
                 assert!(
@@ -3455,8 +3472,14 @@ mod tests {
     fn sentencepiece_tokenizer() -> Json {
         serde_json::json!({
             "added_tokens": [
-                { "id": 1, "content": "<s>", "special": true },
-                { "id": 2, "content": "</s>", "special": true }
+                {
+                    "id": 1, "content": "<s>", "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+                },
+                {
+                    "id": 2, "content": "</s>", "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+                }
             ],
             "normalizer": {
                 "type": "Sequence",
@@ -3474,7 +3497,7 @@ mod tests {
                     "<unk>": 0, "<s>": 1, "</s>": 2, "<0x0A>": 3,
                     "\u{2581}\u{2581}": 4, "\u{2581}t": 5, "\u{2581}": 6, "t": 7
                 },
-                "merges": ["\u{2581} t", ["\u{2581}", "\u{2581}"]]
+                "merges": ["\u{2581} t", "\u{2581} \u{2581}"]
             }
         })
     }
@@ -3529,6 +3552,10 @@ mod tests {
             ("tokenizer.ggml.bos_token_id".into(), MetaValue::U32(1)),
             ("tokenizer.ggml.eos_token_id".into(), MetaValue::U32(2)),
             ("tokenizer.ggml.unknown_token_id".into(), MetaValue::U32(0)),
+            (
+                "tokenizer.ggml.add_bos_token".into(),
+                MetaValue::Bool(false),
+            ),
             (
                 "tokenizer.chat_template".into(),
                 exported_template("{{ messages }}"),
@@ -3977,6 +4004,172 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.ggml.bos_token_id"),
             Some(&("tokenizer.ggml.bos_token_id".to_string(), MetaValue::U32(4)))
         );
+        assert_eq!(
+            bos_meta
+                .iter()
+                .find(|(k, _)| k == "tokenizer.ggml.add_bos_token"),
+            Some(&(
+                "tokenizer.ggml.add_bos_token".to_string(),
+                MetaValue::Bool(true)
+            ))
+        );
         std::fs::remove_dir_all(&bos_dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_gpt2_checkpoint_without_position_table() {
+        let dir = changed_fixture("no_wpe", "gpt2", |_| {});
+        let weights_path = dir.join("model.safetensors");
+        let raw = std::fs::read(&weights_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = st
+            .tensors()
+            .into_iter()
+            .filter(|(name, _)| name != "wpe.weight" && name != "transformer.wpe.weight")
+            .collect();
+        let bytes = safetensors::tensor::serialize(views, &None).unwrap();
+        std::fs::write(&weights_path, bytes).unwrap();
+
+        let out = dir.join("no_wpe.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("position embeddings") || err.contains("wpe.weight"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_zero_dimension_tensors_without_panicking() {
+        // Non-transposed tensor with zero dimension.
+        let dir = write_tiny_model("zero_dim_llama");
+        let weights_path = dir.join("model.safetensors");
+        let raw = std::fs::read(&weights_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        let empty: [u8; 0] = [];
+        let mut views = Vec::new();
+        for (name, view) in st.tensors() {
+            if name == "model.layers.0.mlp.down_proj.weight" {
+                views.push((
+                    name,
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![8, 0],
+                        &empty,
+                    )
+                    .unwrap(),
+                ));
+            } else {
+                views.push((name, view));
+            }
+        }
+        std::fs::write(
+            &weights_path,
+            safetensors::tensor::serialize(views, &None).unwrap(),
+        )
+        .unwrap();
+        let out = dir.join("zero.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-zero"), "{err}");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Transposed GPT-2 Conv1D tensor with zero dimension (would panic in write_transposed).
+        let dir = changed_fixture("zero_dim_gpt2", "gpt2", |_| {});
+        let weights_path = dir.join("model.safetensors");
+        let raw = std::fs::read(&weights_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        let mut views = Vec::new();
+        for (name, view) in st.tensors() {
+            if name.ends_with(".attn.c_attn.weight") {
+                views.push((
+                    name,
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![8, 0],
+                        &empty,
+                    )
+                    .unwrap(),
+                ));
+            } else {
+                views.push((name, view));
+            }
+        }
+        std::fs::write(
+            &weights_path,
+            safetensors::tensor::serialize(views, &None).unwrap(),
+        )
+        .unwrap();
+        let out = dir.join("zero_gpt2.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-zero"), "{err}");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_metadata_usize_overflowing_u32() {
+        let dir = changed_fixture("u32_overflow", "smollm", |config| {
+            config["max_position_embeddings"] = serde_json::json!(u64::from(u32::MAX) + 1);
+        });
+        let out = dir.join("overflow.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("context_length") && err.contains("u32::MAX"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writes_add_bos_token_from_post_processor_for_non_llama3_tokenizers() {
+        // SentencePiece fixture with add_bos_token omitted from tokenizer_config.json:
+        // its post-processor prepends <s>, so export must write add_bos_token = true.
+        let dir = changed_fixture("spm_bos_omitted", "mistral", |_| {});
+        let tc_path = dir.join("tokenizer_config.json");
+        let mut tc = read_json(&tc_path).unwrap();
+        tc.as_object_mut().unwrap().remove("add_bos_token");
+        write_json(&tc_path, &tc);
+        let out = dir.join("spm.gguf");
+        export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        let meta = parse(&std::fs::read(&out).unwrap()).metadata;
+        assert_eq!(
+            meta.iter()
+                .find(|(k, _)| k == "tokenizer.ggml.add_bos_token"),
+            Some(&(
+                "tokenizer.ggml.add_bos_token".to_string(),
+                MetaValue::Bool(true)
+            ))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Qwen2 fixture with add_bos_token omitted and no BOS post-processor -> false.
+        let dir = changed_fixture("qwen2_bos_omitted", "qwen2", |_| {});
+        let tc_path = dir.join("tokenizer_config.json");
+        let mut tc = read_json(&tc_path).unwrap();
+        tc.as_object_mut().unwrap().remove("add_bos_token");
+        write_json(&tc_path, &tc);
+        let out = dir.join("qwen2.gguf");
+        export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        let meta = parse(&std::fs::read(&out).unwrap()).metadata;
+        assert_eq!(
+            meta.iter()
+                .find(|(k, _)| k == "tokenizer.ggml.add_bos_token"),
+            Some(&(
+                "tokenizer.ggml.add_bos_token".to_string(),
+                MetaValue::Bool(false)
+            ))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

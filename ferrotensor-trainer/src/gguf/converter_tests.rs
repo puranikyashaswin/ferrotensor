@@ -128,7 +128,7 @@ fn llama_is_what_the_converter_writes() {
 
 #[test]
 fn llama_with_smollms_tokenizer_is_what_the_converter_writes() {
-    compare("smollm", &["tokenizer.ggml.add_bos_token"]);
+    compare("smollm", &[]);
 }
 
 #[test]
@@ -167,5 +167,5 @@ fn phi3_is_what_the_converter_writes() {
 
 #[test]
 fn gpt2_is_what_the_converter_writes() {
-    compare("gpt2", &["tokenizer.ggml.add_bos_token"]);
+    compare("gpt2", &[]);
 }

@@ -2,7 +2,7 @@
 """Write a tiny random checkpoint for every kind of model that `ferrotensor
 export-gguf` writes, and the GGUF file llama.cpp's own converter makes of it.
 
-`ferrotensor-trainer/tests/gguf_converter.rs` exports the same checkpoints and
+`ferrotensor-trainer/src/gguf/converter_tests.rs` exports the same checkpoints and
 compares keys, tensor names, shapes, types and bytes with these files. They were
 made with llama.cpp at commit 7b923e60af99239b876f33c192b736623ab573cf and the
 packages its converter asks for (torch 2.11.0, transformers 4.57.6).
@@ -248,6 +248,18 @@ KINDS = {
 }
 
 
+# The files this script writes into each OUT_DIR/NAME directory. Only these
+# files are replaced on a re-run; unrelated files or subdirectories already
+# under OUT_DIR are never removed.
+GENERATED_FILES = (
+    "config.json",
+    "converter.gguf",
+    "model.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
+
 def main():
     llama_cpp, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
     sys.path[:0] = [str(llama_cpp), str(llama_cpp / "gguf-py")]
@@ -255,22 +267,37 @@ def main():
     from conversion.base import TextModel
 
     for seed, (kind, pre) in enumerate(KINDS.items(), 1):
-        out = out_dir / kind.__name__
-        shutil.rmtree(out, ignore_errors=True)
-        out.mkdir(parents=True)
-        torch.manual_seed(seed)
-        model = kind(out)
-        for name, parameter in model.named_parameters():
-            torch.nn.init.normal_(parameter, mean=1.0 if "norm" in name else 0.0, std=0.3)
-        model.save_pretrained(out, safe_serialization=True)
-        (out / "generation_config.json").unlink(missing_ok=True)
-        TextModel.get_vocab_base_pre = lambda self, tokenizer, pre=pre: pre
-        sys.argv[1:] = [str(out), "--outtype", "f16", "--outfile", str(out / "converter.gguf")]
-        convert_hf_to_gguf.main()
-        (out / "tokenizer.model").unlink(missing_ok=True)
-        for file in out.iterdir():
-            file.chmod(0o644)
-        print(kind.__name__, sum(f.stat().st_size for f in out.iterdir()), "bytes")
+        with tempfile.TemporaryDirectory(prefix="gen_gguf_fixtures.") as tmp:
+            stage = Path(tmp) / kind.__name__
+            stage.mkdir()
+            torch.manual_seed(seed)
+            model = kind(stage)
+            for name, parameter in model.named_parameters():
+                torch.nn.init.normal_(parameter, mean=1.0 if "norm" in name else 0.0, std=0.3)
+            model.save_pretrained(stage, safe_serialization=True)
+            (stage / "generation_config.json").unlink(missing_ok=True)
+            TextModel.get_vocab_base_pre = lambda self, tokenizer, pre=pre: pre
+            sys.argv[1:] = [
+                str(stage),
+                "--outtype",
+                "f16",
+                "--outfile",
+                str(stage / "converter.gguf"),
+            ]
+            convert_hf_to_gguf.main()
+            (stage / "tokenizer.model").unlink(missing_ok=True)
+
+            out = out_dir / kind.__name__
+            out.mkdir(parents=True, exist_ok=True)
+            for name in GENERATED_FILES:
+                dst = out / name
+                if dst.is_dir():
+                    raise IsADirectoryError(f"refusing to overwrite existing directory {dst}")
+                if dst.is_file() or dst.is_symlink():
+                    dst.unlink()
+                shutil.copy2(stage / name, dst)
+                dst.chmod(0o644)
+            print(kind.__name__, sum((out / name).stat().st_size for name in GENERATED_FILES), "bytes")
 
 
 if __name__ == "__main__":

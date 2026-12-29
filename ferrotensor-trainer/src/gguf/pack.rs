@@ -41,6 +41,11 @@ pub struct PackReport {
     pub tail_bytes: u64,
     /// Bytes of the whole file.
     pub file_bytes: u64,
+    /// The context length written to the GGUF part. It is below the model's
+    /// `max_position_embeddings` when the model has a sliding attention window,
+    /// which llama.cpp and Ollama do not apply; Ferrotensor still reads the
+    /// full `config.json` from the tail.
+    pub context_length: usize,
 }
 
 /// Where the bytes of a tail item come from.
@@ -232,7 +237,8 @@ pub fn pack(
         weights,
         tensors,
         mut metadata,
-        ..
+        context_length,
+        fused,
     } = prepare_export(model_dir, name, None, GgufPrecision::F16, PACK_ALIGNMENT)?;
     // The reader checks a pack against the tensor names of a Llama-style model.
     if matches!(arch, Arch::Gpt2 | Arch::Phi3) {
@@ -259,7 +265,7 @@ pub fn pack(
         }
         // The same checks as a merge: LoRA metadata, no trained base weights,
         // every target present with the shape the adapter expects.
-        adapters_by_target(adapter, &weights)?;
+        adapters_by_target(adapter, &weights, &fused)?;
     }
     for tensor in &tensors {
         check_f16_range(&weights, tensor)?;
@@ -450,6 +456,7 @@ pub fn pack(
         tail_tensors,
         tail_bytes: tail_size,
         file_bytes: file_end,
+        context_length,
     })
 }
 
@@ -1269,6 +1276,27 @@ mod tests {
             msg.contains(&out.display().to_string()),
             "error must name output path: {msg}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_reports_shortened_context_length_for_sliding_window_mistral() {
+        let dir = write_tiny_model("pack-mistral-window");
+        let cfg_path = dir.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        config["model_type"] = "mistral".into();
+        config["max_position_embeddings"] = 64.into();
+        config["sliding_window"] = 16.into();
+        std::fs::write(&cfg_path, config.to_string()).unwrap();
+
+        let out = dir.join("mistral.ft.gguf");
+        let report = pack(&dir, "mistral", None, &out).unwrap();
+        assert_eq!(report.context_length, 16);
+        let parsed = parse(&std::fs::read(&out).unwrap());
+        assert!(parsed
+            .metadata
+            .contains(&("llama.context_length".to_string(), MetaValue::U32(16))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

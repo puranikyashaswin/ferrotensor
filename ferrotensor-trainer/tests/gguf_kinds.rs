@@ -46,10 +46,22 @@ fn last_logits(gpu: &Gpu, model: &Lfm2Model, len: usize) -> Vec<f32> {
 
 fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max)
+    let mut max = 0.0f32;
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite logit at index {i}: {x} vs {y}"
+        );
+        let d = (x - y).abs();
+        assert!(
+            d.is_finite(),
+            "non-finite logit diff at index {i}: {x} - {y}"
+        );
+        if d > max {
+            max = d;
+        }
+    }
+    max
 }
 
 #[test]

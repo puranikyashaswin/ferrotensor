@@ -273,11 +273,6 @@ impl FamilySpec {
         self.windows.get(index).copied().flatten()
     }
 
-    /// Whether any layer has an attention window.
-    pub fn has_window(&self) -> bool {
-        self.windows.iter().any(Option::is_some)
-    }
-
     /// How many positions the model can run when it has a learned position
     /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
     /// with RoPE, which has no hard limit.
@@ -812,7 +807,7 @@ mod tests {
         assert_eq!(spec.architecture, Architecture::Llama);
         assert_eq!(spec.names, LLAMA_NAMES);
         assert_eq!(spec.rope_theta, 10000.0);
-        assert!(spec.has_window());
+        assert!(spec.windows.iter().any(Option::is_some));
         for layer in 0..32 {
             assert_eq!(spec.window(layer), Some(4096), "layer {layer}");
             assert_eq!(spec.layer(layer), Ok(LayerKind::Attention));
@@ -838,7 +833,7 @@ mod tests {
             mistral_config(),
             serde_json::json!({"sliding_window": null}),
         ));
-        assert!(!null.has_window());
+        assert!(null.windows.iter().all(Option::is_none));
         assert_eq!(null.window(0), None);
         assert_eq!(null.window(31), None);
         assert_eq!(null.layer(31), Ok(LayerKind::Attention));
@@ -875,14 +870,14 @@ mod tests {
         assert_eq!(windows, [None, None, Some(4096), Some(4096)]);
         // An explicit null is no window, as in transformers.
         qwen2["sliding_window"] = serde_json::Value::Null;
-        assert!(!spec_of(qwen2.clone()).has_window());
+        assert!(spec_of(qwen2.clone()).windows.iter().all(Option::is_none));
         // Without `use_sliding_window` the default is dropped.
         qwen2["use_sliding_window"] = false.into();
         qwen2
             .as_object_mut()
             .expect("object")
             .remove("sliding_window");
-        assert!(!spec_of(qwen2).has_window());
+        assert!(spec_of(qwen2).windows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -897,7 +892,7 @@ mod tests {
             }),
         );
         let spec = spec_of(on.clone());
-        assert!(spec.has_window());
+        assert!(spec.windows.iter().any(Option::is_some));
         let windows: Vec<_> = (0..5).map(|l| spec.window(l)).collect();
         assert_eq!(windows, [None, None, Some(8), Some(8), None]);
         assert_eq!(spec.layer(1), Ok(LayerKind::Attention));
@@ -920,20 +915,20 @@ mod tests {
         // Qwen2.5-0.5B: `sliding_window` is set and `use_sliding_window` is
         // false, so transformers drops the window.
         let spec = spec_of(qwen2_5_config());
-        assert!(!spec.has_window());
+        assert!(spec.windows.iter().all(Option::is_none));
         assert_eq!(spec.window(23), None);
         // `use_sliding_window` true with a null `sliding_window` has none either.
         let unset = spec_of(with(
             qwen2_5_config(),
             serde_json::json!({"use_sliding_window": true, "sliding_window": null}),
         ));
-        assert!(!unset.has_window());
+        assert!(unset.windows.iter().all(Option::is_none));
         // The same for a config that lists only full attention.
         let full = spec_of(with(
             qwen2_5_config(),
             serde_json::json!({"layer_types": vec!["full_attention"; 24]}),
         ));
-        assert!(!full.has_window());
+        assert!(full.windows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -1056,7 +1051,7 @@ mod tests {
         // A Qwen2 window that is set and switched off is dropped.
         let off = refused(serde_json::json!({"use_sliding_window": null, "sliding_window": 4096}))
             .expect("no window");
-        assert!(!off.has_window());
+        assert!(off.windows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -1170,13 +1165,13 @@ mod tests {
             mistral_config(),
             serde_json::json!({"model_type": "phi3", "sliding_window": null}),
         ));
-        assert!(!phi3_null.has_window());
+        assert!(phi3_null.windows.iter().all(Option::is_none));
         // Their `sliding_window` alone, as in Qwen3-0.6B, is no window.
         let qwen3 = spec_of(with(
             qwen3_config(),
             serde_json::json!({"sliding_window": 4096}),
         ));
-        assert!(!qwen3.has_window());
+        assert!(qwen3.windows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -1251,7 +1246,7 @@ mod tests {
         assert_eq!(spec.positions, Positions::Learned);
         assert!(!spec.gated_mlp);
         assert_eq!(spec.rope, None);
-        assert!(!spec.has_window());
+        assert!(spec.windows.iter().all(Option::is_none));
         assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
         assert_eq!(spec.layer(11), Ok(LayerKind::Attention));
     }
