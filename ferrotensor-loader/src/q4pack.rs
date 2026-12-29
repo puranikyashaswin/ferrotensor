@@ -100,7 +100,7 @@ pub struct SkippedTensors {
 pub enum Encoding {
     /// 4-bit codes with an f16 scale and minimum per `group` elements.
     Q4 {
-        /// Elements per scale: 16, 32, 64 or 128.
+        /// Elements per scale: 16, 32, 64, 128 or 256.
         group: usize,
     },
     /// f16 values, row-major.
