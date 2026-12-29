@@ -70,6 +70,18 @@ pub fn write_tiny_llama(dir: &Path) {
 /// 65,504 sends the activations that feed the projections out of the f16
 /// range, which the cooperative-matrix kernels cannot hold.
 pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
+    write_tiny_llama_with_norms(dir, norm, norm);
+}
+
+/// Same as [`write_tiny_llama_with_norm`] with `norm = 1.0`, except layer 0's
+/// `post_attention_layernorm` uses `mlp0_norm`. That isolates an `f16` staging
+/// overflow to layer 0's MLP projections while keeping attention and `lm_head`
+/// inputs normalized near unit scale.
+pub fn write_tiny_llama_with_mlp0_norm(dir: &Path, mlp0_norm: f32) {
+    write_tiny_llama_with_norms(dir, 1.0, mlp0_norm);
+}
+
+fn write_tiny_llama_with_norms(dir: &Path, norm: f32, mlp0_norm: f32) {
     let config = serde_json::json!({
         "model_type": "llama",
         "hidden_size": HIDDEN,
@@ -87,12 +99,17 @@ pub fn write_tiny_llama_with_norm(dir: &Path, norm: f32) {
     let kv = HIDDEN / HEADS * KV_HEADS;
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let mut seed = 1;
-    // scale 0 means a norm weight: all `norm`, which is 1 for a plain model.
+    // scale 0 means a norm weight: `mlp0_norm` on layer 0 post-attention norm, else `norm`.
     let mut add = |name: &str, shape: Vec<usize>, scale: f32| {
         let n = shape.iter().product();
         seed += 1;
         let values = if scale == 0.0 {
-            vec![norm; n]
+            let val = if name == "model.layers.0.post_attention_layernorm.weight" {
+                mlp0_norm
+            } else {
+                norm
+            };
+            vec![val; n]
         } else {
             pseudo_random(n, seed, scale)
         };

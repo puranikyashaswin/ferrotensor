@@ -9,8 +9,27 @@
 
 use std::process::{Command, Output};
 
+fn require_env(var: &str) -> Option<String> {
+    let required = matches!(
+        std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref(),
+        Ok("parity" | "fast")
+    );
+    match std::env::var(var) {
+        Ok(val) => {
+            let trimmed = val.trim().to_owned();
+            assert!(
+                !trimmed.is_empty() && std::path::Path::new(&trimmed).exists(),
+                "{var} points to missing path {trimmed}"
+            );
+            Some(trimmed)
+        }
+        Err(_) if required => panic!("CI requires {var} to be set, but it is missing"),
+        Err(_) => None,
+    }
+}
+
 fn model() -> Option<String> {
-    std::env::var("FERROTENSOR_QWEN4_TINY_MODEL").ok()
+    require_env("FERROTENSOR_QWEN4_TINY_MODEL")
 }
 
 fn generate(model: &str, new_tokens: &str, extra: &[&str]) -> Output {
@@ -276,7 +295,7 @@ fn dump_layers_writes_one_file_per_layer_of_the_right_size() {
 }
 
 fn pack() -> Option<String> {
-    std::env::var("FERROTENSOR_QWEN4_TINY_PACK").ok()
+    require_env("FERROTENSOR_QWEN4_TINY_PACK")
 }
 
 #[test]

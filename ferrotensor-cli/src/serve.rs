@@ -1,37 +1,38 @@
 //! `ferrotensor serve`: a local HTTP server with the OpenAI chat completions
 //! API.
 //!
-//! Connection threads parse requests and put chat requests on a queue. The
-//! main thread owns the model and answers the queue one request at a time,
-//! with the prefix reuse of the `chat` command's KV cache across requests.
-//! `/health` and `/v1/models` are answered by the connection threads, so
-//! they respond while the model generates.
+//! Connection threads parse requests, make their prompts and put them on a
+//! queue. The main thread owns the model and runs all conversations together,
+//! a step at a time (see [`many`]); the connection threads write the replies.
+//! A Qwen4 model uses the same concurrent paged path when all routed experts fit
+//! in GPU memory, and falls back to one request at a time otherwise (see [`qwen4`]).
+//! `/health` and `/v1/models` are answered by the connection threads, so they
+//! respond while the model generates.
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
-use crate::{
-    build_with_adapter, fuse_for_decode, generate_tokens, load_base, new_tokens_within, unmet,
-    DecodeCache, KvCacheArgs, Loaded, ModelArgs, Prompt, Result, SamplingArgs, Unmet,
-};
-use clap::Args;
-use ferrotensor_backend::KernelTiming;
-use ferrotensor_graph::lfm::Lfm2Model;
+use crate::{new_tokens_within, unmet, KvCacheArgs, ModelArgs, Result, Unmet};
+use clap::{Args, ValueEnum};
+use ferrotensor_backend::DType;
+use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter};
 use ferrotensor_graph::KvCacheDtype;
-use ferrotensor_loader::{ChatTemplate, Sampler};
+use ferrotensor_loader::ChatTemplate;
+use format::{ChatFormat, Schemas};
+use many::{Asked, Desk, Floor, Shares};
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Chat requests that may wait for the model; one more gets a 503.
-const QUEUE_DEPTH: usize = 16;
+const QUEUE_DEPTH: usize = 64;
 /// Connections open at once; one more gets a 503.
-const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: usize = 256;
 /// How long one read may wait for the client.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a whole request may take to arrive.
@@ -49,11 +50,13 @@ const DRAIN_TIME: Duration = Duration::from_secs(1);
 const DRAIN_BYTES: usize = 64 * 1024;
 /// The wait after a failed `accept`.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// The fewest KV cache positions a new cache holds.
-const MIN_CACHE_POSITIONS: usize = 512;
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
 
+mod drafting;
+mod format;
+mod load;
+mod many;
 mod qwen4;
 
 /// Options for `ferrotensor serve`.
@@ -66,6 +69,21 @@ pub struct ServeArgs {
     /// LoRA adapter to apply: a Ferrotensor file or a PEFT adapter directory.
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
+    /// A draft head for the model: a folder with its config.json and its weights, as
+    /// DFlash-2 for Muse Glimmer. It proposes the next tokens of a reply and the model
+    /// checks them together, which gives the same reply in less time.
+    #[arg(long, value_name = "DIR")]
+    draft: Option<PathBuf>,
+    /// Disable the built-in MTP draft head when serving a Qwen4 model.
+    #[arg(long)]
+    no_draft: bool,
+    /// What the products of the layers compute with. `int8` rounds what goes into each
+    /// product to 8 bits, in groups of 256 values with a scale each; an NVIDIA GPU
+    /// multiplies those up to twice as fast. The model's choices stay close to those
+    /// without it but not the same, and at temperature 0 the same request can get another
+    /// answer the next time. For Muse Glimmer in its INT4 build.
+    #[arg(long, value_enum, default_value_t = Activations::Full)]
+    activations: Activations,
     /// Address to listen on. The server has no authentication: any other
     /// address than the loopback default lets everyone who can reach it use
     /// the model.
@@ -80,15 +98,32 @@ pub struct ServeArgs {
     /// Whether `--max-context` was explicitly passed on the command line.
     #[arg(skip)]
     pub(crate) max_context_set: bool,
+    /// The most memory of the key-value cache, in gigabytes. It holds the
+    /// conversations that run and the prompts of earlier ones, so that the next
+    /// request of a conversation runs only what is new. It grows as it is used.
+    #[arg(long, default_value_t = 2.0, value_name = "GB")]
+    cache_gb: f64,
+    /// Keep nothing of a prompt or a reply once it is over: every request reads its
+    /// whole prompt. For comparisons.
+    #[arg(long)]
+    no_keep: bool,
+    /// The most conversations that run at once; more wait for their turn.
+    #[arg(long, default_value_t = 32, value_name = "N")]
+    max_batch: usize,
+    /// The most tokens of prompts the model reads in a step beside running replies.
+    /// More of them start a new reply sooner and slow the running ones down.
+    #[arg(long, default_value_t = 256, value_name = "TOKENS")]
+    prompt_step: usize,
     /// The most tokens one reply may have, whatever the request asks for.
-    #[arg(long, default_value_t = 2048, value_name = "N")]
+    #[arg(long, default_value_t = 4096, value_name = "N")]
     max_tokens_cap: usize,
     /// Seconds one reply may take to generate; a longer one ends with the
-    /// finish reason `length`.
+    /// finish reason `length`. A request that waits for as long, or whose prompt takes as
+    /// long to read, ends with an error.
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
     #[command(flatten)]
-    sampling: SamplingArgs,
+    sampling: ServeSampling,
     #[command(flatten)]
     qwen4: qwen4_run::Qwen4RunArgs,
     /// Qwen4 models only: a folder for saved prompt states. The first time
@@ -112,15 +147,47 @@ pub struct ServeArgs {
     prompt_cache_min_tokens: usize,
 }
 
+/// The numbers that go into the products of a model's layers.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Activations {
+    /// As the layers before made them.
+    Full,
+    /// Rounded to 8 bits.
+    Int8,
+}
+
+/// The sampling settings of a request that sets none. Where a flag is not given, the
+/// value of the model's `generation_config.json` holds.
+#[derive(Args, Debug, Clone, Default, PartialEq)]
+struct ServeSampling {
+    /// The most tokens of a reply when the request sets no limit (default: the
+    /// value of --max-tokens-cap).
+    #[arg(long)]
+    max_new_tokens: Option<usize>,
+    /// Sampling temperature (0 = greedy; 0.7 when the model names none).
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Sample from the K most likely tokens (0 = no limit; 50 when the model names
+    /// none).
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Nucleus sampling threshold (1 = off; 0.9 when the model names none).
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Seed for reproducible sampling.
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
 /// How the messages of a request become a prompt.
 #[derive(Debug, Clone)]
 enum Template {
     /// Auto-detected chat template (ChatML, Llama 3, Zephyr or Mistral).
     Chat(ChatTemplate),
-    /// The model's own released Jinja chat template, held by its tokenizer.
-    Model(Arc<ferrotensor_loader::Tokenizer>),
     /// The chat template of Qwen4, with tools.
     Qwen4,
+    /// The template the model is released with.
+    Model(Arc<ChatFormat>),
 }
 
 impl PartialEq for Template {
@@ -137,7 +204,7 @@ impl PartialEq for Template {
 impl Eq for Template {}
 
 /// The sampling settings a request gets when it sets none.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct Defaults {
     max_tokens: usize,
     max_tokens_cap: usize,
@@ -149,29 +216,43 @@ struct Defaults {
 }
 
 impl Defaults {
-    fn from_args(args: &SamplingArgs, max_tokens_cap: usize) -> Self {
-        Self {
-            max_tokens: args.max_new(),
-            max_tokens_cap,
-            temperature: args.temperature(),
-            top_k: args.top_k,
-            top_p: args.top_p,
-            seed: args.seed,
-            template: Template::Chat(ChatTemplate::ChatMl),
+    /// The flags, then what the model was released with, then values that suit most
+    /// models.
+    fn from_args(
+        args: &ServeSampling,
+        released: &load::Released,
+        max_tokens_cap: usize,
+        template: Template,
+    ) -> Result<Self> {
+        let temperature = args.temperature.or(released.temperature).unwrap_or(0.7);
+        let top_p = args.top_p.or(released.top_p).unwrap_or(0.9);
+        if !(temperature.is_finite() && temperature >= 0.0) {
+            return Err(unmet("--temperature must be 0 or more"));
         }
+        if !(top_p > 0.0 && top_p <= 1.0) {
+            return Err(unmet("--top-p must be above 0 and at most 1"));
+        }
+        if args.max_new_tokens == Some(0) {
+            return Err(unmet("--max-new-tokens must be at least 1"));
+        }
+        Ok(Self {
+            max_tokens: args.max_new_tokens.unwrap_or(max_tokens_cap),
+            max_tokens_cap,
+            temperature,
+            top_k: args.top_k.or(released.top_k).unwrap_or(50),
+            top_p,
+            seed: args.seed,
+            template,
+        })
     }
 }
 
 /// Runs the server until the process ends.
 ///
 /// # Errors
-/// [`Unmet`] when the address cannot be bound or the tokenizer has no
-/// supported chat template; the usual loading errors otherwise.
+/// [`Unmet`] when the address cannot be bound or the model cannot be served; the usual
+/// loading errors otherwise.
 pub async fn run(args: ServeArgs) -> Result<()> {
-    args.sampling.sampler()?;
-    if args.sampling.max_new() == 0 {
-        return Err(unmet("--max-new-tokens must be at least 1"));
-    }
     if args.qwen4.fast {
         return Err(unmet(
             "--fast is for `generate` and `chat`: the server runs the exact model only",
@@ -185,6 +266,8 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     }
     for (name, value) in [
         ("--max-context", args.max_context as u64),
+        ("--max-batch", args.max_batch as u64),
+        ("--prompt-step", args.prompt_step as u64),
         ("--max-tokens-cap", args.max_tokens_cap as u64),
         ("--request-timeout", args.request_timeout),
     ] {
@@ -192,6 +275,17 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             return Err(unmet(format!("{name} must be at least 1")));
         }
     }
+    if !(args.cache_gb > 0.0 && args.cache_gb < 1e6) {
+        return Err(unmet("--cache-gb must be above 0"));
+    }
+    // The settings of the flags alone, before a model takes minutes to load.
+    let nothing = load::Released::default();
+    Defaults::from_args(
+        &args.sampling,
+        &nothing,
+        args.max_tokens_cap,
+        Template::Chat(ChatTemplate::ChatMl),
+    )?;
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .map_err(|e| unmet(format!("cannot listen on {}:{}: {e}", args.host, args.port)))?;
@@ -208,81 +302,149 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
     }
     if args.prompt_cache.is_some() {
-        return Err(unmet("--prompt-cache is for qwen4_moe models only"));
-    }
-    let base = load_base(&args.model, KernelTiming::Off).await?;
-    let (chat_template, template_label, serve_template) = if base
-        .tokenizer
-        .has_released_chat_template()
-    {
-        (
-            None,
-            "model",
-            Template::Model(Arc::new(base.tokenizer.clone())),
-        )
-    } else if let Some(t) = base.tokenizer.chat_template() {
-        (Some(t), t.name(), Template::Chat(t))
-    } else {
         return Err(unmet(
-            "serve found no supported chat template (chat_template.jinja, tokenizer_config.json, GGUF metadata, or ChatML, Llama 3, Zephyr, Mistral markers) in the tokenizer",
+            "--prompt-cache keeps prompt states in files, for qwen4_moe models only; other models keep them in memory (see --cache-gb)",
         ));
-    };
-    let mut model = build_with_adapter(&base, args.lora.as_deref())?;
-    // After the adapter is loaded, as in `chat`; `FERROTENSOR_FUSE_DECODE=off`
-    // keeps the separate weights.
-    fuse_for_decode(&base, &mut model)?;
-    let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
-    defaults.template = serve_template;
-    let (shared, jobs, acceptor) =
-        start_listener(listener, model_name(&args.model.model), defaults)?;
-    eprintln!("chat template: {template_label}");
-    eprintln!("listening on http://{addr}");
-    let mut engine = Engine {
-        base: &base,
-        model: &model,
-        kv_dtype: args.kv_cache.dtype(),
-        cache: None,
-        template: chat_template,
-        ids: IdGenerator::new(shared.name.clone()),
-        context: args.max_context,
-        timeout: Duration::from_secs(args.request_timeout),
-    };
-    // The queue has a sender here and one in the listener thread, so this
-    // loop runs until the process is stopped.
-    while let Ok(job) = jobs.recv() {
-        engine.answer(job).await;
     }
-    acceptor
-        .join()
-        .map_err(|_| "the listener thread panicked")?;
-    Ok(())
+    let served = load::load(&args).await?;
+    let limits = CacheLimits {
+        bytes: (args.cache_gb * 1e9) as u64,
+        context: served
+            .config
+            .max_position_embeddings
+            .unwrap_or(args.max_context),
+        chunk: PROMPT_CHUNK.max(args.prompt_step),
+        dtype: match args.kv_cache.dtype() {
+            KvCacheDtype::F32 => DType::FP32,
+            KvCacheDtype::F16 => DType::FP16,
+        },
+        max_states: Some(max_states_for(args.max_batch, !args.no_keep)),
+    };
+    let wanted = limits.context;
+    let cache = Conversations::new(served.model.as_ref(), &served.engine, limits).map_err(unmet)?;
+    // A block of a draft head needs room past the last token.
+    let block = served.model.drafter().map_or(0, Drafter::block);
+    let context = cache.limits().context.saturating_sub(block);
+    eprintln!(
+        "cache:  up to {} GB, conversations of up to {context} tokens{}",
+        args.cache_gb,
+        if context < wanted {
+            format!(" (the model takes {wanted}; --cache-gb makes room for more)")
+        } else {
+            String::new()
+        }
+    );
+    let template = match (&served.format, served.builtin) {
+        (Some(format), _) => Template::Model(Arc::new(format.clone())),
+        (None, Some(t)) => {
+            eprintln!("chat template: {}", t.name());
+            Template::Chat(t)
+        }
+        (None, None) => Template::Chat(ChatTemplate::ChatMl),
+    };
+    let defaults = Defaults::from_args(
+        &args.sampling,
+        &served.released,
+        args.max_tokens_cap,
+        template,
+    )?;
+    let name = model_name(&args.model.model);
+    let (queue, asks) = sync_channel::<Asked>(QUEUE_DEPTH);
+    let desk = Desk::new(
+        queue,
+        Arc::clone(&served.tokenizer),
+        (served.format.clone(), served.builtin, served.turn),
+        context,
+        IdGenerator::new(name.clone()),
+    );
+    served.ctx.pool.set_max_pooled_bytes(KEPT_BUFFERS);
+    for place in served.model.places() {
+        place.ctx.pool.set_max_pooled_bytes(KEPT_BUFFERS);
+    }
+    let mut floor = Floor {
+        model: served.model.as_ref(),
+        ctx: &served.ctx,
+        engine: &served.engine,
+        cache,
+        stop: served.stop,
+        shares: Shares {
+            conversations: args.max_batch,
+            beside_replies: args.prompt_step,
+            timeout: Duration::from_secs(args.request_timeout),
+        },
+        keep: !args.no_keep,
+        vocab: served.config.vocab_size,
+        overflows: 0,
+        drafting: None,
+    };
+    floor.warm_up()?;
+    let _acceptor = start_listener(listener, name, defaults, Counter::Many(desk))?;
+    eprintln!("listening on http://{addr}");
+    // The listener thread holds the sending side, so this runs until the process is
+    // stopped.
+    floor.run(&asks)
 }
 
-/// Starts the thread that accepts connections; the jobs of the chat requests
-/// come out of the returned queue.
+/// The most tokens of prompts in a step that no reply waits for.
+// On an RTX PRO 4500 Blackwell (22 December 2026) Muse Glimmer 1.5 takes 0.72 ms a token
+// in steps of 512 and 0.95 in steps of 2,048, whose buffers are four times as large.
+const PROMPT_CHUNK: usize = 1024;
+
+/// Idle buffers that stay for the steps to come, in bytes. The rows of a step differ from
+/// one to the next, so with less some buffers would be made anew all the time.
+const KEPT_BUFFERS: u64 = 3 << 30;
+
+/// Reserved driver context memory when sizing the buffer pool cap against GPU VRAM.
+const DRIVER_RESERVE_BYTES: u64 = 768 << 20;
+
+/// Minimum buffer pool cap so multi-row step scratch stays reusable.
+const MIN_POOLED_BUFFERS: u64 = 256 << 20;
+
+/// State places reserved for `max_batch` concurrent conversations plus kept snapshots.
+pub(super) fn max_states_for(max_batch: usize, keep: bool) -> usize {
+    let kept_states = if keep { max_batch.clamp(3, 16) } else { 0 };
+    2 * max_batch + kept_states
+}
+
+/// Sizes the idle pooled buffer cap proportionally to free GPU VRAM after weights,
+/// cache budget, and driver context reserve.
+pub(super) fn pooled_buffer_cap(
+    gpu_total_bytes: Option<u64>,
+    weight_bytes: u64,
+    cache_limit_bytes: u64,
+) -> u64 {
+    match gpu_total_bytes {
+        Some(total) => total
+            .saturating_sub(
+                weight_bytes
+                    .saturating_add(cache_limit_bytes)
+                    .saturating_add(DRIVER_RESERVE_BYTES),
+            )
+            .clamp(MIN_POOLED_BUFFERS, KEPT_BUFFERS),
+        None if weight_bytes >= (18 << 30) => 1 << 30,
+        None => KEPT_BUFFERS,
+    }
+}
+
+/// Starts the thread that accepts connections and sends the chat requests to `counter`.
 fn start_listener(
     listener: TcpListener,
     name: String,
     defaults: Defaults,
-) -> Result<(Arc<Shared>, Receiver<Job>, JoinHandle<()>)> {
-    let addr = listener.local_addr()?;
-    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
+    counter: Counter,
+) -> Result<JoinHandle<()>> {
     let shared = Arc::new(Shared {
         name,
         created: unix_now(),
-        queue,
+        counter,
         active: AtomicUsize::new(0),
-        guard: Guard::new(addr),
+        guard: Guard::new(listener.local_addr()?),
     });
     let defaults = Arc::new(defaults);
-    let acceptor = {
-        let shared = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("serve-accept".into())
-            .spawn(move || accept_loop(listener, shared, defaults))
-            .map_err(|e| format!("cannot start the listener thread: {e}"))?
-    };
-    Ok((shared, jobs, acceptor))
+    thread::Builder::new()
+        .name("serve-accept".into())
+        .spawn(move || accept_loop(listener, shared, defaults))
+        .map_err(|e| format!("cannot start the listener thread: {e}").into())
 }
 
 /// The name `/v1/models` lists: the directory name of a local model, or the
@@ -361,11 +523,28 @@ struct ReplyIds {
     model: String,
 }
 
-fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
+/// The token counts of a reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Usage {
+    prompt: usize,
+    completion: usize,
+    /// The part of the prompt that the cache had.
+    cached: usize,
+    /// The proposals of a draft head that became tokens of the reply, and those that did
+    /// not.
+    proposals: (usize, usize),
+}
+
+fn usage_json(usage: Usage) -> Value {
     json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+        "prompt_tokens": usage.prompt,
+        "completion_tokens": usage.completion,
+        "total_tokens": usage.prompt.saturating_add(usage.completion),
+        "prompt_tokens_details": {"cached_tokens": usage.cached},
+        "completion_tokens_details": {
+            "accepted_prediction_tokens": usage.proposals.0,
+            "rejected_prediction_tokens": usage.proposals.1,
+        },
     })
 }
 
@@ -402,20 +581,26 @@ struct ToolCallRecord {
     arguments: String,
 }
 
-fn completion_json_with_tools(
-    ids: &ReplyIds,
-    text: &str,
-    calls: &[ToolCallRecord],
-    finish_reason: &str,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-) -> Value {
-    let mut message = json!({"role": "assistant", "content": text});
-    if !calls.is_empty() {
-        if text.is_empty() {
+/// What a whole reply holds.
+#[derive(Default)]
+struct Said {
+    text: String,
+    /// What the model thought before it answered; empty for most models.
+    reasoning: String,
+    calls: Vec<ToolCallRecord>,
+}
+
+fn completion_json(ids: &ReplyIds, said: &Said, finish_reason: &str, usage: Usage) -> Value {
+    let mut message = json!({"role": "assistant", "content": said.text});
+    if !said.reasoning.is_empty() {
+        message["reasoning_content"] = json!(said.reasoning);
+    }
+    if !said.calls.is_empty() {
+        if said.text.is_empty() {
             message["content"] = Value::Null;
         }
-        message["tool_calls"] = calls
+        message["tool_calls"] = said
+            .calls
             .iter()
             .map(|call| {
                 json!({
@@ -436,26 +621,8 @@ fn completion_json_with_tools(
             "message": message,
             "finish_reason": finish_reason,
         }],
-        "usage": usage_json(prompt_tokens, completion_tokens),
+        "usage": usage_json(usage),
     })
-}
-
-#[cfg(test)]
-fn completion_json(
-    ids: &ReplyIds,
-    text: &str,
-    finish_reason: &str,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-) -> Value {
-    completion_json_with_tools(
-        ids,
-        text,
-        &[],
-        finish_reason,
-        prompt_tokens,
-        completion_tokens,
-    )
 }
 
 fn chunk_json(ids: &ReplyIds, delta: &Value, finish_reason: Option<&str>) -> Value {
@@ -469,14 +636,14 @@ fn chunk_json(ids: &ReplyIds, delta: &Value, finish_reason: Option<&str>) -> Val
 }
 
 /// The last chunk of a stream that asked for usage: no choices, the totals.
-fn usage_chunk_json(ids: &ReplyIds, prompt_tokens: usize, completion_tokens: usize) -> Value {
+fn usage_chunk_json(ids: &ReplyIds, usage: Usage) -> Value {
     json!({
         "id": ids.id,
         "object": "chat.completion.chunk",
         "created": ids.created,
         "model": ids.model,
         "choices": [],
-        "usage": usage_json(prompt_tokens, completion_tokens),
+        "usage": usage_json(usage),
     })
 }
 
@@ -543,17 +710,14 @@ fn finish_stream(
     ids: &ReplyIds,
     tail: &str,
     reason: &str,
-    usage: Option<(usize, usize)>,
+    usage: Option<Usage>,
 ) -> io::Result<()> {
     if !tail.is_empty() {
         write_event(writer, &chunk_json(ids, &json!({"content": tail}), None))?;
     }
     write_event(writer, &chunk_json(ids, &json!({}), Some(reason)))?;
-    if let Some((prompt_tokens, completion_tokens)) = usage {
-        write_event(
-            writer,
-            &usage_chunk_json(ids, prompt_tokens, completion_tokens),
-        )?;
+    if let Some(usage) = usage {
+        write_event(writer, &usage_chunk_json(ids, usage))?;
     }
     write_done(writer)
 }
@@ -564,9 +728,11 @@ fn finish_stream(
 /// A chat completions request, checked and reduced to what the model needs.
 #[derive(Debug, Clone, PartialEq)]
 struct ChatRequest {
-    /// The conversation in the ChatML template, ending with the open
+    /// The conversation in the template of the model, ending with the open
     /// assistant turn.
     prompt: String,
+    /// The types that the tools of the request declare.
+    tools: Schemas,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -687,19 +853,6 @@ fn format_chat_prompt(template: ChatTemplate, messages: &[Value]) -> ApiResult<S
         .map(|(r, t)| (if *r == "developer" { "system" } else { *r }, t.as_str()))
         .collect();
     Ok(template.format_messages(&refs))
-}
-
-/// The conversation formatted with the model's released Jinja chat template.
-fn format_model_prompt(
-    tokenizer: &ferrotensor_loader::Tokenizer,
-    messages: &[Value],
-) -> ApiResult<String> {
-    let pairs = parse_chat_messages(messages)?;
-    let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, t)| (*r, t.as_str())).collect();
-    tokenizer
-        .render_released_messages(&refs)
-        .map_err(ApiError::invalid)?
-        .ok_or_else(|| ApiError::new(500, "model has no released chat template"))
 }
 
 /// The stop strings of a request: one string or up to four; empty ones are
@@ -827,21 +980,23 @@ impl ChatRequest {
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let response_format_type = check_common_unsupported_fields(obj)?;
-        let (prompt, schemas) = match &defaults.template {
+        let (mut tools, mut schemas) = (Schemas::default(), None);
+        let prompt = match &defaults.template {
             Template::Chat(t) => {
                 check_chat_without_tools(obj)?;
                 reject_non_text_response_format(response_format_type)?;
-                (format_chat_prompt(*t, messages)?, None)
-            }
-            Template::Model(tok) => {
-                check_chat_without_tools(obj)?;
-                reject_non_text_response_format(response_format_type)?;
-                (format_model_prompt(tok, messages)?, None)
+                format_chat_prompt(*t, messages)?
             }
             Template::Qwen4 => {
                 reject_non_text_response_format(response_format_type)?;
-                let (prompt, schemas) = qwen4::prompt(body)?;
-                (prompt, Some(schemas))
+                let (prompt, types) = qwen4::prompt(body)?;
+                schemas = Some(types);
+                prompt
+            }
+            Template::Model(format) => {
+                let prompted = format.prompt(body)?;
+                tools = prompted.schemas;
+                prompted.text
             }
         };
         let max_tokens = match (
@@ -875,6 +1030,7 @@ impl ChatRequest {
             .unwrap_or(false);
         Ok(Self {
             prompt,
+            tools,
             max_tokens,
             temperature,
             top_p,
@@ -1081,11 +1237,19 @@ struct Job {
     stream: TcpStream,
 }
 
+/// Where the chat requests go.
+enum Counter {
+    /// A queue of requests with their connections, answered one after the other.
+    OneByOne(SyncSender<Job>),
+    /// Many conversations at once, each answered from the thread of its connection.
+    Many(Desk),
+}
+
 /// What the connection threads share.
 struct Shared {
     name: String,
     created: u64,
-    queue: SyncSender<Job>,
+    counter: Counter,
     active: AtomicUsize,
     guard: Guard,
 }
@@ -1227,7 +1391,7 @@ fn method_not_allowed(stream: &mut TcpStream, request: &Request, allow: &str) ->
     send_json(stream, 405, &[("Allow", allow)], &error_json(&error))
 }
 
-/// Checks a chat request and puts it on the queue for the model.
+/// Checks a chat request and brings it to the model.
 fn chat(
     body: &[u8],
     mut stream: TcpStream,
@@ -1238,7 +1402,11 @@ fn chat(
         Ok(request) => request,
         Err(error) => return send_api_error(&mut stream, &error),
     };
-    match shared.queue.try_send(Job { request, stream }) {
+    let queue = match &shared.counter {
+        Counter::Many(desk) => return desk.answer(&request, stream),
+        Counter::OneByOne(queue) => queue,
+    };
+    match queue.try_send(Job { request, stream }) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(mut job)) => send_api_error(
             &mut job.stream,
@@ -1293,8 +1461,11 @@ struct ReplyTransport<'a> {
     request: &'a ChatRequest,
     ids: ReplyIds,
     filter: StopFilter,
-    text: String,
-    calls: Vec<ToolCallRecord>,
+    said: Said,
+    /// The tokens of the prompt that the cache had, for the usage field.
+    cached_tokens: usize,
+    /// The accepted and the rejected proposals of a draft head, for the usage field.
+    proposals: (usize, usize),
     write_error: Option<io::Error>,
 }
 
@@ -1316,8 +1487,9 @@ impl<'a> ReplyTransport<'a> {
             request,
             ids,
             filter: StopFilter::new(&request.stop),
-            text: String::new(),
-            calls: Vec::new(),
+            said: Said::default(),
+            cached_tokens: 0,
+            proposals: (0, 0),
             write_error: None,
         })
     }
@@ -1343,8 +1515,18 @@ impl<'a> ReplyTransport<'a> {
             let event = chunk_json(&self.ids, &json!({"content": piece}), None);
             self.send_event(&event)
         } else {
-            self.text.push_str(&piece);
+            self.said.text.push_str(&piece);
             false
+        }
+    }
+
+    /// Emits or buffers what the model thinks, which stop strings do not look at.
+    fn push_reasoning(&mut self, text: &str) {
+        if self.request.stream {
+            let event = chunk_json(&self.ids, &json!({"reasoning_content": text}), None);
+            self.send_event(&event);
+        } else {
+            self.said.reasoning.push_str(text);
         }
     }
 
@@ -1353,7 +1535,7 @@ impl<'a> ReplyTransport<'a> {
         if self.filter.stopped {
             return;
         }
-        let index = self.calls.len();
+        let index = self.said.calls.len();
         let id = format!("{}_{index}", self.ids.id.replacen("chatcmpl-", "call_", 1));
         if self.request.stream {
             let delta = json!({"tool_calls": [{
@@ -1365,7 +1547,7 @@ impl<'a> ReplyTransport<'a> {
             let event = chunk_json(&self.ids, &delta, None);
             self.send_event(&event);
         }
-        self.calls.push(ToolCallRecord {
+        self.said.calls.push(ToolCallRecord {
             id,
             name,
             arguments,
@@ -1398,28 +1580,26 @@ impl<'a> ReplyTransport<'a> {
     }
 
     /// Delivers a generation error on either a streamed or buffered reply.
-    fn fail(
-        mut self,
-        err: &(dyn std::error::Error + 'static),
-        client_gone: bool,
-        log_stderr: bool,
-    ) -> io::Result<()> {
-        if let Some(io_error) = self.write_error.take() {
-            return Err(io_error);
-        }
-        if client_gone {
+    fn fail(self, err: &(dyn std::error::Error + 'static), client_gone: bool) -> io::Result<()> {
+        if client_gone && self.write_error.is_none() {
             return Ok(());
         }
         let status = if err.is::<Unmet>() { 400 } else { 500 };
         let error = ApiError::new(status, err.to_string());
-        if log_stderr {
-            eprintln!("request failed: {error:?}");
+        eprintln!("request failed: {error:?}");
+        self.fail_with(&error)
+    }
+
+    /// Delivers `error` on either a streamed or buffered reply.
+    fn fail_with(mut self, error: &ApiError) -> io::Result<()> {
+        if let Some(io_error) = self.write_error.take() {
+            return Err(io_error);
         }
         if self.request.stream {
-            write_event(self.stream, &error_json(&error))?;
+            write_event(self.stream, &error_json(error))?;
             return write_done(self.stream);
         }
-        send_api_error(self.stream, &error)
+        send_api_error(self.stream, error)
     }
 
     /// Flushes held text and sends the final SSE chunks or JSON completion.
@@ -1434,46 +1614,26 @@ impl<'a> ReplyTransport<'a> {
         if let Some(io_error) = self.write_error.take() {
             return Err(io_error);
         }
-        let reason = if self.calls.is_empty() {
+        let usage = Usage {
+            prompt: prompt_tokens,
+            completion: completion_tokens,
+            cached: self.cached_tokens,
+            proposals: self.proposals,
+        };
+        let reason = if self.said.calls.is_empty() {
             finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new)
         } else {
             "tool_calls"
         };
         if self.request.stream {
-            let usage = self
-                .request
-                .include_usage
-                .then_some((prompt_tokens, completion_tokens));
+            let usage = self.request.include_usage.then_some(usage);
             finish_stream(self.stream, &self.ids, &tail, reason, usage)
         } else {
-            self.text.push_str(&tail);
-            let body = completion_json_with_tools(
-                &self.ids,
-                &self.text,
-                &self.calls,
-                reason,
-                prompt_tokens,
-                completion_tokens,
-            );
+            self.said.text.push_str(&tail);
+            let body = completion_json(&self.ids, &self.said, reason, usage);
             send_json(self.stream, 200, &[], &body)
         }
     }
-}
-
-/// The loaded model and the KV cache that serves one request after another.
-struct Engine<'a> {
-    base: &'a Loaded,
-    model: &'a Lfm2Model,
-    kv_dtype: KvCacheDtype,
-    cache: Option<DecodeCache>,
-    /// Built-in chat template when the model has no released Jinja template;
-    /// `None` when requests were rendered by the model's own Jinja template.
-    template: Option<ChatTemplate>,
-    ids: IdGenerator,
-    /// The context length for a model whose config has none.
-    context: usize,
-    /// How long one reply may take to generate.
-    timeout: Duration,
 }
 
 /// Whether the client of `stream` has closed or reset the connection, found
@@ -1515,158 +1675,6 @@ fn fit_reply(limit: usize, prompt_len: usize, max_tokens: usize) -> ApiResult<us
     }
 }
 
-impl Engine<'_> {
-    /// Answers one request on its connection and closes the connection. A
-    /// client that left while it waited in the queue is skipped.
-    async fn answer(&mut self, job: Job) {
-        let Some(mut socket) = JobSocket::accept(job.stream) else {
-            return;
-        };
-        if let Err(e) = self.reply(&job.request, socket.stream_mut()).await {
-            log::debug!("the client did not take the reply: {e}");
-        }
-    }
-
-    /// Encodes the prompt and fits the reply into the model's context.
-    fn prepare(&self, request: &ChatRequest) -> ApiResult<(Prompt, usize)> {
-        let ids = match self.template {
-            Some(t) => self.base.tokenizer.encode_templated(t, &request.prompt),
-            None => self.base.tokenizer.encode_released_prompt(&request.prompt),
-        }
-        .map_err(|e| ApiError::new(500, e))?;
-        let limit = self
-            .base
-            .config
-            .max_position_embeddings
-            .unwrap_or(self.context);
-        let max_new = fit_reply(limit, ids.len(), request.max_tokens)?;
-        let prompt = match self.template {
-            Some(t) => Prompt::for_template(&self.base.tokenizer, &self.base.config, t, ids),
-            None => Prompt::for_model_chat(&self.base.tokenizer, &self.base.config, ids),
-        };
-        Ok((prompt, max_new))
-    }
-
-    /// Makes the KV cache once; later requests reuse and grow it. A model
-    /// without a cache runs the whole prompt every time.
-    fn ensure_cache(&mut self, needed: usize) {
-        if self.cache.is_some() {
-            return;
-        }
-        let wanted = needed.max(MIN_CACHE_POSITIONS);
-        let limit = self
-            .base
-            .config
-            .max_position_embeddings
-            .unwrap_or(self.context);
-        let capacity = wanted.min(limit).max(needed);
-        self.cache = DecodeCache::new(self.base, self.model, capacity, self.kv_dtype);
-    }
-
-    async fn reply(&mut self, request: &ChatRequest, stream: &mut TcpStream) -> io::Result<()> {
-        let (mut prompt, max_new) = match self.prepare(request) {
-            Ok(prepared) => prepared,
-            Err(error) => return send_api_error(stream, &error),
-        };
-        prompt.stop_text.clone_from(&request.stop);
-        let cancel = Arc::new(AtomicBool::new(false));
-        prompt.cancel = Some(Arc::clone(&cancel));
-        let mut transport = ReplyTransport::open(stream, request, self.ids.next())?;
-        self.ensure_cache(prompt.ids.len().saturating_add(max_new));
-        let mut sampler = Sampler::new(
-            request.temperature,
-            request.top_k,
-            request.top_p,
-            request.seed,
-        );
-        // The deadline of this reply; no deadline when the sum overflows.
-        let mut guard = ReplyTokenGuard::new(
-            Arc::clone(&cancel),
-            Instant::now().checked_add(self.timeout),
-        );
-        let result = generate_tokens(
-            self.base,
-            self.model,
-            &prompt,
-            max_new,
-            &mut sampler,
-            self.cache.as_mut(),
-            0,
-            |delta| guard.on_delta(delta, &mut transport),
-        )
-        .await;
-        let decoded = match result {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                // The cache may hold a half-run request: start a new one.
-                self.cache = None;
-                return transport.fail(e.as_ref(), guard.client_gone, false);
-            }
-        };
-        if guard.client_gone {
-            if let Some(io_error) = transport.write_error.take() {
-                return Err(io_error);
-            }
-            log::debug!("the client left during a reply");
-            return Ok(());
-        }
-        transport.finish(
-            guard.timed_out,
-            prompt.ids.len(),
-            decoded.new_tokens,
-            max_new,
-        )
-    }
-}
-
-/// Per-token timeout, disconnect, and text-forwarding guard shared by
-/// [`Engine::answer`] and unit tests.
-struct ReplyTokenGuard {
-    cancel: Arc<AtomicBool>,
-    deadline: Option<Instant>,
-    timed_out: bool,
-    client_gone: bool,
-    until_check: usize,
-}
-
-impl ReplyTokenGuard {
-    fn new(cancel: Arc<AtomicBool>, deadline: Option<Instant>) -> Self {
-        Self {
-            cancel,
-            deadline,
-            timed_out: false,
-            client_gone: false,
-            until_check: CLIENT_CHECK_TOKENS,
-        }
-    }
-
-    /// Runs once per generated token (including when `delta` is empty while
-    /// holding back an incomplete UTF-8 character) so timeout and disconnect
-    /// checks stay active.
-    fn on_delta(&mut self, delta: &str, transport: &mut ReplyTransport<'_>) {
-        if !self.cancel.load(Ordering::Relaxed) {
-            self.until_check = self.until_check.saturating_sub(1);
-            if self.deadline.is_some_and(|at| Instant::now() >= at) {
-                self.timed_out = true;
-                self.cancel.store(true, Ordering::Relaxed);
-            } else if self.until_check == 0 && transport.client_gone() {
-                self.client_gone = true;
-                self.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-        if self.until_check == 0 {
-            self.until_check = CLIENT_CHECK_TOKENS;
-        }
-        if !self.client_gone
-            && !transport.has_write_error()
-            && !delta.is_empty()
-            && transport.push_text(delta)
-        {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1674,6 +1682,24 @@ mod tests {
     use ferrotensor_loader::Tokenizer;
     use std::net::SocketAddr;
     use std::sync::mpsc::Receiver;
+
+    fn from_args(args: &ServeArgs, released: &load::Released) -> Defaults {
+        let cap = args.max_tokens_cap;
+        Defaults::from_args(
+            &args.sampling,
+            released,
+            cap,
+            Template::Chat(ChatTemplate::ChatMl),
+        )
+        .expect("settings")
+    }
+
+    /// The numbers of the settings: the tokens of a reply and their cap, the
+    /// temperature, top-k, top-p and seed.
+    fn numbers(d: &Defaults) -> (usize, usize, f32, usize, f32, Option<u64>) {
+        let tokens = (d.max_tokens, d.max_tokens_cap);
+        (tokens.0, tokens.1, d.temperature, d.top_k, d.top_p, d.seed)
+    }
 
     fn defaults() -> Defaults {
         Defaults {
@@ -1721,18 +1747,41 @@ mod tests {
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, 8080);
         assert!(args.lora.is_none());
-        assert_eq!(
-            Defaults::from_args(&args.sampling, args.max_tokens_cap),
-            defaults()
-        );
+        let settings = from_args(&args, &load::Released::default());
+        assert_eq!(numbers(&settings), (4096, 4096, 0.7, 50, 0.9, None));
+    }
+
+    #[test]
+    fn a_flag_goes_before_the_settings_the_model_is_released_with() {
+        let released = r#"{"temperature": 1.0, "top_p": 0.95, "top_k": 64, "eos_token_id": 2}"#;
+        let released: load::Released = serde_json::from_str(released).unwrap();
+        let settings = from_args(&serve_args(&[]), &released);
+        assert_eq!(numbers(&settings), (4096, 4096, 1.0, 64, 0.95, None));
+        let args = serve_args(&["--temperature", "0.5", "--top-k", "0"]);
+        let settings = from_args(&args, &released);
+        assert_eq!(numbers(&settings), (4096, 4096, 0.5, 0, 0.95, None));
+        for flag in ["--temperature=-1", "--top-p=0", "--max-new-tokens=0"] {
+            let args = serve_args(&[flag]);
+            let refused = Defaults::from_args(
+                &args.sampling,
+                &released,
+                9,
+                Template::Chat(ChatTemplate::ChatMl),
+            );
+            assert!(refused.is_err(), "{flag}");
+        }
     }
 
     #[test]
     fn the_limit_flags_have_safe_defaults_and_are_taken() {
         let args = serve_args(&[]);
         assert_eq!(args.max_context, 4096);
-        assert_eq!(args.max_tokens_cap, 2048);
+        assert_eq!(args.max_tokens_cap, 4096);
         assert_eq!(args.request_timeout, 300);
+        assert_eq!(
+            (args.cache_gb, args.max_batch, args.prompt_step),
+            (2.0, 32, 256)
+        );
         let args = serve_args(&[
             "--max-context",
             "100",
@@ -1767,16 +1816,8 @@ mod tests {
         assert_eq!(args.lora.as_deref(), Some(Path::new("a.safetensors")));
         assert_eq!((args.host.as_str(), args.port), ("0.0.0.0", 9000));
         assert!(args.kv_cache.f32_kv_cache);
-        let want = Defaults {
-            max_tokens: 9,
-            temperature: 0.0,
-            seed: Some(3),
-            ..defaults()
-        };
-        assert_eq!(
-            Defaults::from_args(&args.sampling, args.max_tokens_cap),
-            want
-        );
+        let settings = from_args(&args, &load::Released::default());
+        assert_eq!(numbers(&settings), (9, 4096, 0.0, 50, 0.9, Some(3)));
     }
 
     // --- request mapping ---------------------------------------------------
@@ -1796,6 +1837,7 @@ mod tests {
                 stop: Vec::new(),
                 stream: false,
                 include_usage: false,
+                tools: Schemas::default(),
                 schemas: None,
             }
         );
@@ -1886,7 +1928,8 @@ mod tests {
         }
         // The sums the server takes of these stay put at the top.
         assert_eq!(usize::MAX.saturating_add(usize::MAX), usize::MAX);
-        assert_eq!(usage_json(usize::MAX, 1)["total_tokens"], json!(usize::MAX));
+        let most = usage_json(usage(usize::MAX, 1));
+        assert_eq!(most["total_tokens"], json!(usize::MAX));
     }
 
     #[test]
@@ -2122,9 +2165,22 @@ mod tests {
 
     // --- response shapes ---------------------------------------------------
 
+    fn usage(prompt: usize, completion: usize) -> Usage {
+        Usage {
+            prompt,
+            completion,
+            cached: 5,
+            proposals: (2, 1),
+        }
+    }
+
     #[test]
     fn the_completion_has_the_openai_fields() {
-        let body = completion_json(&ids(), "hello", "stop", 7, 2);
+        let said = Said {
+            text: "hello".into(),
+            ..Said::default()
+        };
+        let body = completion_json(&ids(), &said, "stop", usage(7, 2));
         assert_eq!(body["id"], "chatcmpl-1");
         assert_eq!(body["object"], "chat.completion");
         assert_eq!(body["created"], 1_700_000_000_u64);
@@ -2137,6 +2193,19 @@ mod tests {
         assert_eq!(body["usage"]["prompt_tokens"], 7);
         assert_eq!(body["usage"]["completion_tokens"], 2);
         assert_eq!(body["usage"]["total_tokens"], 9);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+        let details = &body["usage"]["completion_tokens_details"];
+        assert_eq!(details["accepted_prediction_tokens"], 2);
+        assert_eq!(details["rejected_prediction_tokens"], 1);
+        assert!(body["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+        let said = Said {
+            reasoning: "hm".into(),
+            ..said
+        };
+        let body = completion_json(&ids(), &said, "stop", usage(7, 2));
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "hm");
     }
 
     #[test]
@@ -2153,7 +2222,7 @@ mod tests {
 
     #[test]
     fn the_usage_chunk_has_no_choices() {
-        let body = usage_chunk_json(&ids(), 4, 5);
+        let body = usage_chunk_json(&ids(), usage(4, 5));
         assert_eq!(body["choices"], json!([]));
         assert_eq!(body["usage"]["total_tokens"], 9);
         assert_eq!(body["id"], "chatcmpl-1");
@@ -2205,7 +2274,7 @@ mod tests {
     #[test]
     fn a_stream_ends_with_the_finish_chunk_and_done() {
         let mut out = Vec::new();
-        finish_stream(&mut out, &ids(), "tail", "stop", Some((3, 4))).unwrap();
+        finish_stream(&mut out, &ids(), "tail", "stop", Some(usage(3, 4))).unwrap();
         let text = String::from_utf8(out).unwrap();
         let events: Vec<&str> = text.split("\n\n").filter(|e| !e.is_empty()).collect();
         assert_eq!(events.len(), 4);
@@ -2287,35 +2356,11 @@ mod tests {
     }
 
     #[test]
-    fn the_model_loop_and_the_filter_agree_on_the_stop() {
-        let prompt = Prompt {
-            ids: Vec::new(),
-            stop: Vec::new(),
-            stop_text: vec!["END".to_owned(), String::new()],
-            cancel: None,
-        };
-        assert!(!prompt.halted("abE"));
-        assert!(!prompt.halted(""));
-        assert!(prompt.halted("abEND"));
-        assert_eq!(
-            crate::earliest_stop_text("abEND", &prompt.stop_text),
-            Some(2)
-        );
+    fn an_empty_stop_string_never_matches() {
+        let stops = ["END".to_owned(), String::new()];
+        assert_eq!(crate::earliest_stop_text("abEND", &stops), Some(2));
+        assert_eq!(crate::earliest_stop_text("abE", &stops), None);
         assert_eq!(crate::earliest_stop_text("ab", &["".to_owned()]), None);
-    }
-
-    #[test]
-    fn the_cancel_flag_halts_the_model_loop() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let prompt = Prompt {
-            ids: Vec::new(),
-            stop: Vec::new(),
-            stop_text: Vec::new(),
-            cancel: Some(Arc::clone(&flag)),
-        };
-        assert!(!prompt.halted("text"));
-        flag.store(true, Ordering::Relaxed);
-        assert!(prompt.halted("text"));
     }
 
     // --- Host, Origin and Content-Type ---------------------------------------
@@ -2520,7 +2565,7 @@ mod tests {
         let shared = Arc::new(Shared {
             name: "tiny".into(),
             created: 5,
-            queue,
+            counter: Counter::OneByOne(queue),
             active: AtomicUsize::new(0),
             guard: Guard::new(addr),
         });
@@ -2818,20 +2863,25 @@ mod tests {
     }
 
     #[test]
-    fn completion_json_with_tools_sets_null_content_when_text_is_empty() {
+    fn a_reply_that_only_calls_tools_has_null_content() {
         let calls = vec![ToolCallRecord {
             id: "call_1_0".into(),
             name: "lookup".into(),
             arguments: r#"{"q":"x"}"#.into(),
         }];
-        let empty_text = completion_json_with_tools(&ids(), "", &calls, "tool_calls", 10, 4);
+        let mut said = Said {
+            calls,
+            ..Said::default()
+        };
+        let empty_text = completion_json(&ids(), &said, "tool_calls", usage(10, 4));
         let msg = &empty_text["choices"][0]["message"];
         assert!(msg["content"].is_null());
         assert_eq!(msg["tool_calls"][0]["id"], "call_1_0");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "lookup");
         assert_eq!(empty_text["choices"][0]["finish_reason"], "tool_calls");
 
-        let with_text = completion_json_with_tools(&ids(), "checking", &calls, "tool_calls", 10, 4);
+        said.text = "checking".into();
+        let with_text = completion_json(&ids(), &said, "tool_calls", usage(10, 4));
         assert_eq!(with_text["choices"][0]["message"]["content"], "checking");
     }
 
@@ -2846,8 +2896,11 @@ mod tests {
             tok_json,
             Some(&cfg.to_string()),
         )?;
+        let (tmpl, src) = tok
+            .released_chat_template()
+            .ok_or_else(|| "missing released template".to_owned())?;
         let mut defs = defaults();
-        defs.template = Template::Model(Arc::new(tok));
+        defs.template = Template::Model(Arc::new(ChatFormat::new(tmpl.clone(), src, &tok)));
         let body = r#"{"messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
         let req = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
         assert_eq!(req.prompt, "[SYS]Be brief.[/SYS][USR]Hi[/USR][AST]");
@@ -2861,81 +2914,16 @@ mod tests {
             tok_json,
             Some(&dev_cfg.to_string()),
         )?;
-        defs.template = Template::Model(Arc::new(tok_dev));
+        let (tmpl_dev, src_dev) = tok_dev
+            .released_chat_template()
+            .ok_or_else(|| "missing released template".to_owned())?;
+        defs.template = Template::Model(Arc::new(ChatFormat::new(
+            tmpl_dev.clone(),
+            src_dev,
+            &tok_dev,
+        )));
         let req_dev = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
         assert_eq!(req_dev.prompt, "[DEV]Be brief.[/DEV][USR]Hi[/USR][AST]");
         Ok(())
-    }
-
-    #[test]
-    fn empty_deltas_still_check_deadline_and_client_disconnect() {
-        // Deadline expiry cancels both buffered and streamed requests even when
-        // every token holds back an incomplete UTF-8 character.
-        for stream in [false, true] {
-            let (mut server_stream, _client) = connected_pair();
-            let body = format!(
-                r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":3,"stream":{stream}}}"#
-            );
-            let req = ChatRequest::parse(body.as_bytes(), &defaults()).unwrap();
-            let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let prompt = Prompt {
-                ids: vec![1],
-                stop: Vec::new(),
-                stop_text: Vec::new(),
-                cancel: Some(Arc::clone(&cancel)),
-            };
-            let mut guard = ReplyTokenGuard::new(
-                Arc::clone(&cancel),
-                Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap()),
-            );
-            let mut chars = crate::reply_text::ReplyChars::default();
-            let halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
-                assert!(delta.is_empty());
-                guard.on_delta(delta, &mut transport);
-            });
-            assert!(halted, "stream={stream}");
-            assert!(guard.timed_out, "stream={stream}");
-            assert!(!guard.client_gone, "stream={stream}");
-        }
-
-        // Dropping a buffered client cancels after CLIENT_CHECK_TOKENS empty-delta tokens.
-        let (mut server_stream, client) = connected_pair();
-        let req = ChatRequest::parse(
-            br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"stream":false}"#,
-            &defaults(),
-        )
-        .unwrap();
-        let mut transport = ReplyTransport::open(&mut server_stream, &req, ids()).unwrap();
-        drop(client);
-        let start = Instant::now();
-        while !transport.client_gone() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the close was not seen"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let prompt = Prompt {
-            ids: vec![1],
-            stop: Vec::new(),
-            stop_text: Vec::new(),
-            cancel: Some(Arc::clone(&cancel)),
-        };
-        let mut guard = ReplyTokenGuard::new(Arc::clone(&cancel), None);
-        let mut chars = crate::reply_text::ReplyChars::default();
-        let mut halted = false;
-        for _ in 0..CLIENT_CHECK_TOKENS {
-            halted = chars.step("\u{FFFD}", &prompt, &mut |delta| {
-                assert!(delta.is_empty());
-                guard.on_delta(delta, &mut transport);
-            });
-            if halted {
-                break;
-            }
-        }
-        assert!(halted);
-        assert!(guard.client_gone);
     }
 }

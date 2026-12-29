@@ -19,6 +19,8 @@ use super::{
     hyper::Streams, vector, GatedDeltaNet, GatedDeltaNetConfig, HyperConnection, NgramConfig,
     NgramPle, NgramPleWeights, Proj, Qwen4Error,
 };
+pub(super) use chunk::score_chunked_logits_nll;
+pub use chunk::{ChunkEvent, ChunkStep};
 use ferrotensor_backend::{
     moe_route_skipping, qwen4_index_rope, qwen4_rope_table, ComputeEngine, ExpertEncoding,
     ExpertSlots, ExpertStore, MoeBlock, MoeRouting, PlacedExperts, Qwen4AttnArgs, Qwen4AttnShape,
@@ -28,6 +30,7 @@ use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 pub use late::LateStats;
 use late::{LateBuffers, LatePass};
+pub(super) use mtp::{ExpertEntry as MtpExpertEntry, MtpBase};
 pub use mtp::{MtpChainOptions, MtpTimes};
 use one_stop::OneStop;
 use resident::Resident;
@@ -128,7 +131,7 @@ impl Default for Qwen4Options {
 
 /// What loading one expert read from the source.
 #[derive(Clone, Copy, Debug, Default)]
-struct ReadCost {
+pub(super) struct ReadCost {
     /// Bytes of expert data the source gave.
     bytes: u64,
     /// Time inside the source's read (with the host decode, for a source
@@ -138,7 +141,7 @@ struct ReadCost {
 
 /// Writes expert `expert` of layer `layer` into `slot`: the entry of the pack
 /// as it is for q4 slots, else the values decoded on the host as f16.
-fn load_expert(
+pub(super) fn load_expert(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     slots: &ExpertSlots,
@@ -437,6 +440,16 @@ impl SlotTable {
         }
     }
 
+    /// Whether every expert in `0..experts` sits in the slot of its own index.
+    pub(super) fn is_all_resident(&self, experts: usize) -> bool {
+        self.expert_of.len() == experts
+            && self
+                .expert_of
+                .iter()
+                .enumerate()
+                .all(|(s, &e)| e == Some(s as u32))
+    }
+
     /// The slot of each of `picks`, and the (slot, expert) pairs to load. A
     /// slot that one of `picks` holds is never chosen for another.
     fn place(&mut self, picks: &[u32]) -> Result<Placement, Qwen4Error> {
@@ -544,6 +557,38 @@ struct IndexLayer {
     selected: UnifiedTensor,
 }
 
+/// Loads the QSA indexer projection, norm weights, and shape for layer prefix `p`.
+pub(super) fn load_indexer_weights(
+    ctx: &WgpuContext,
+    source: &dyn Qwen4Source,
+    config: &Qwen4Config,
+    p: &str,
+    f16: bool,
+) -> Result<(Proj, UnifiedTensor, UnifiedTensor, Qwen4IndexShape), Qwen4Error> {
+    let ix = config.indexer;
+    let name = |n: &str| format!("{p}.self_attn.indexer.{n}.weight");
+    let proj = Proj::load(
+        ctx,
+        source,
+        &name("index_qk_proj"),
+        ((ix.heads + 1) * ix.head_dim, config.hidden),
+        f16,
+    )?;
+    let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
+        let w = source.tensor(&name(n))?;
+        super::expect_len(n, &w, ix.head_dim)?;
+        Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
+    };
+    let shape = Qwen4IndexShape {
+        heads: ix.heads,
+        head_dim: ix.head_dim,
+        rot_dim: config.rot_dim,
+        group: ix.group,
+        budget_groups: ix.budget / ix.group,
+    };
+    Ok((proj, norm("q_layernorm")?, norm("k_layernorm")?, shape))
+}
+
 impl IndexLayer {
     /// Loads the indexer under the prefix `p` and its state for `positions`
     /// tokens.
@@ -555,32 +600,13 @@ impl IndexLayer {
         positions: usize,
         f16: bool,
     ) -> Result<Self, Qwen4Error> {
+        let (proj, q_norm, k_norm, shape) = load_indexer_weights(ctx, source, config, p, f16)?;
         let ix = config.indexer;
-        let name = |n: &str| format!("{p}.self_attn.indexer.{n}.weight");
-        let proj = Proj::load(
-            ctx,
-            source,
-            &name("index_qk_proj"),
-            ((ix.heads + 1) * ix.head_dim, config.hidden),
-            f16,
-        )?;
-        let norm = |n: &str| -> Result<UnifiedTensor, Qwen4Error> {
-            let w = source.tensor(&name(n))?;
-            super::expect_len(n, &w, ix.head_dim)?;
-            Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
-        };
-        let shape = Qwen4IndexShape {
-            heads: ix.heads,
-            head_dim: ix.head_dim,
-            rot_dim: config.rot_dim,
-            group: ix.group,
-            budget_groups: ix.budget / ix.group,
-        };
         let groups = positions.div_ceil(ix.group);
         Ok(Self {
             proj,
-            q_norm: norm("q_layernorm")?,
-            k_norm: norm("k_layernorm")?,
+            q_norm,
+            k_norm,
             shape,
             q: UnifiedTensor::zeros(ctx, &[ix.heads * ix.head_dim]),
             krows: UnifiedTensor::zeros(ctx, &[ix.group, ix.head_dim]),
@@ -624,6 +650,7 @@ impl IndexLayer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
@@ -822,7 +849,7 @@ fn attention_block_noting(
 
 /// One hyper-connection of the tensors under `name`; `inject` is whether it
 /// has the combine weight (all but the final mixers).
-fn load_hc(
+pub(super) fn load_hc(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     config: &Qwen4Config,
@@ -861,6 +888,55 @@ struct MoeLayer {
     table: SlotTable,
 }
 
+impl MoeLayer {
+    /// Whether all routed experts of this layer sit in their identity slots
+    /// and `engine` can run [`ComputeEngine::moe_block_routed_rows`] on `ctx`.
+    pub(super) fn can_route_on_gpu(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        config: &Qwen4Config,
+        top_k: usize,
+    ) -> bool {
+        if !self.table.is_all_resident(config.experts) {
+            return false;
+        }
+        let block = MoeBlock {
+            router: &self.router,
+            experts: &self.experts,
+            shared: &self.shared,
+            shared_gate: &self.shared_gate,
+            top_k,
+            norm_topk_prob: config.norm_topk_prob,
+            skip_beta: 0.0,
+        };
+        match engine.moe_block_routed_rows_ready(ctx, &block) {
+            Ok(()) => true,
+            Err(reason) => {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    log::warn!("falling back to host MoE routing: {reason}");
+                });
+                false
+            }
+        }
+    }
+}
+
+/// Rejects NaN logits already read back on the host so a NaN router logit on the
+/// GPU-routed path stops generation with an error instead of returning garbage.
+///
+/// # Errors
+/// Returns a [`Qwen4Error`] when any value in `logits` is `NaN`.
+pub fn reject_nan_logits(logits: &[f32]) -> Result<(), Qwen4Error> {
+    if logits.iter().any(|v| v.is_nan()) {
+        return Err(Qwen4Error(
+            "a router or head logit produced NaN".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 struct Layer {
     ple: Option<NgramPle>,
     attn_hc: HyperConnection,
@@ -897,6 +973,8 @@ pub struct Qwen4Model {
     one_stop: Option<OneStop>,
     /// The skip threshold of [`Qwen4Options::skip_experts`].
     skip_experts: f32,
+    /// Whether [`Qwen4Options::experts_per_token`] left the model's `top_k` unchanged.
+    exact_top_k: bool,
     /// Routed experts kept per token and layer, from
     /// [`Qwen4Options::experts_per_token`] (the model's `top_k` when unset).
     route_k: usize,
@@ -927,6 +1005,9 @@ pub struct Qwen4Model {
     /// rows they were made for. Made at the first chunk, reused by every
     /// layer and chunk, made again only for a larger chunk.
     row_buffers: Option<(usize, RowBuffers)>,
+    /// Staging overflows observed and recovered on `f32` in chunked prefill
+    /// since the last [`take_coop_overflows`](Self::take_coop_overflows).
+    last_coop_overflows: u64,
 }
 
 /// What the expert slots did over a run.
@@ -1177,6 +1258,7 @@ impl Qwen4Model {
             one_stop: None,
             embeddings: EmbeddingRows::default(),
             skip_experts: options.skip_experts,
+            exact_top_k: options.experts_per_token.is_none(),
             route_k,
             layer_tokens: 0,
             route,
@@ -1189,13 +1271,14 @@ impl Qwen4Model {
             wide_streams: None,
             wide_span: None,
             row_buffers: None,
+            last_coop_overflows: 0,
         })
     }
 
     /// The shared expert of layer prefix `p` in one slot: the 4-bit matrices of
     /// the pack as they are when it has them (a quarter of the f16 bytes),
     /// else the values decoded as f16.
-    fn build_shared(
+    pub(super) fn build_shared(
         ctx: &WgpuContext,
         config: &Qwen4Config,
         source: &dyn Qwen4Source,
@@ -1445,6 +1528,13 @@ impl Qwen4Model {
         Ok(rows)
     }
 
+    /// Returns and clears the count of cooperative-matrix `f16` overflows
+    /// recovered during chunked prefill or advance.
+    #[must_use]
+    pub fn take_coop_overflows(&mut self) -> u64 {
+        std::mem::take(&mut self.last_coop_overflows)
+    }
+
     /// Starts a new sequence: clears the recurrent states, the n-gram history
     /// and the position. The KV caches need no clearing, since a position is
     /// read only after it is written.
@@ -1467,6 +1557,7 @@ impl Qwen4Model {
             head.forget();
         }
         self.pos = 0;
+        self.last_coop_overflows = 0;
     }
 
     /// Runs one token and returns the logits of the next.
@@ -1557,6 +1648,25 @@ impl Qwen4Model {
         }
     }
 
+    /// Whether exact full routing on the device applies to layers whose experts
+    /// are all resident in identity slot order.
+    pub(super) fn exact_gpu_routing(&self) -> bool {
+        self.skip_experts == 0.0
+            && self.exact_top_k
+            && self.resident.is_none()
+            && self.trace.is_none()
+    }
+
+    /// Whether every layer has all its routed experts resident in identity order
+    /// and exact full routing on the device is active and supported by `ctx`.
+    pub(super) fn all_layers_gpu_routed(&self, ctx: &WgpuContext, engine: &ComputeEngine) -> bool {
+        self.exact_gpu_routing()
+            && self.layers.iter().all(|l| {
+                l.moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            })
+    }
+
     /// [`step_inner`](Self::step_inner) for a token that fits.
     fn run_token(
         &mut self,
@@ -1588,6 +1698,7 @@ impl Qwen4Model {
         // head and the trace: the sequence state is complete after its mixer.
         let tail = head || self.mtp.is_some() || trace.is_some();
         let last_layer = self.layers.len().saturating_sub(1);
+        let gpu_route = self.exact_gpu_routing();
         let mut resident = self.resident.as_mut();
         let options = resident.as_deref().and_then(Resident::active_options);
         let mut late = match (options, resident.as_deref_mut(), &self.read_ahead) {
@@ -1649,6 +1760,26 @@ impl Qwen4Model {
                 late.routed(ctx, &router, resident, &mut self.layers, &mut tally)?;
                 let moe = moe_block(&self.layers[l], routing);
                 gpu.run_routed(ctx, engine, &moe, (l, l), (input, &moe_out), &routed)?;
+            } else if gpu_route
+                && self.layers[l]
+                    .moe
+                    .can_route_on_gpu(ctx, engine, &self.config, self.route_k)
+            {
+                let moe = &mut self.layers[l].moe;
+                let block = MoeBlock {
+                    router: &moe.router,
+                    experts: &moe.experts,
+                    shared: &moe.shared,
+                    shared_gate: &moe.shared_gate,
+                    top_k: self.route_k,
+                    norm_topk_prob: norm,
+                    skip_beta: 0.0,
+                };
+                engine
+                    .moe_block_routed_rows(ctx, &block, &mixed.block_input, &moe_out)
+                    .map_err(Qwen4Error)?;
+                moe.table.hits += top_k as u64;
+                moe.table.tick += 1;
             } else {
                 let (done, ahead) = self.layers.split_at_mut(l + 1);
                 let moe = &mut done[l].moe;
@@ -1744,6 +1875,7 @@ impl Qwen4Model {
             let parts: Vec<&UnifiedTensor> = parts.iter().collect();
             logits = pollster::block_on(UnifiedTensor::to_vec_joined(ctx, &parts))
                 .map_err(|e| Qwen4Error(e.to_string()))?;
+            reject_nan_logits(&logits)?;
         } else {
             // No readback ends this token, so its kernels are handed to the
             // GPU here and run while the host prepares the next one.
@@ -1995,5 +2127,11 @@ mod tests {
         let mut odd = mats.to_vec();
         odd[2].group = 32;
         assert!(shared_q4_entry(&odd, 64, 64, "l").is_err());
+    }
+
+    #[test]
+    fn reject_nan_logits_accepts_finite_and_refuses_nan() {
+        assert!(super::reject_nan_logits(&[-1.5, 0.0, 4.25]).is_ok());
+        assert!(super::reject_nan_logits(&[1.0, f32::NAN, 2.0]).is_err());
     }
 }

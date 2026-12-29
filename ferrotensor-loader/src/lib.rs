@@ -19,11 +19,14 @@ use thiserror::Error;
 
 pub mod admission;
 pub mod chat_template;
+pub mod draft_config;
 pub mod expert_store;
+pub mod muse_config;
 pub mod nocache;
 pub mod pack;
 pub mod q4pack;
 pub mod q8side;
+pub mod qwen35_config;
 pub mod qwen4_config;
 pub mod qwen4_names;
 mod release;

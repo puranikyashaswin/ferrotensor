@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+mod routed_rows;
+
+pub(super) use routed_rows::PickCell;
+pub use routed_rows::RowPicks;
+
 /// The shader of this module.
 pub(super) fn source() -> String {
     include_str!("../shaders/moe_experts.wgsl").replace("\r\n", "\n")
@@ -37,6 +42,20 @@ const WORKGROUP_BYTES: u32 = 2 * 4 * 256;
 /// Bytes of workgroup memory the rows kernels declare: two sums of 256 values
 /// for each row of a tile.
 const ROWS_WORKGROUP_BYTES: u32 = WORKGROUP_BYTES * ROW_TILE as u32;
+
+/// Threads and workgroup bytes of the cooperative-matrix Q4 rows kernels
+/// (`moe_experts_coop.wgsl`: `mc_sa` 2,304 B + `mc_sb` 9,216 B + `mc_sc` 4,352 B + `mc_ov` 16 B).
+const COOP_ROWS_THREADS: u32 = 128;
+const COOP_ROWS_WORKGROUP_BYTES: u32 = 15_888;
+
+/// The cooperative-matrix Q4 rows shader.
+const COOP_ROWS_SOURCE: &str = include_str!("../shaders/moe_experts_coop.wgsl");
+
+/// The cooperative-matrix kernels that run Q4 experts on 16-row entry tiles.
+pub(super) struct CoopRowsKernels {
+    gate_up_q4: Kernel,
+    down_q4: Kernel,
+}
 
 /// The kernels that run an expert for several rows of a chunk.
 struct RowsKernels {
@@ -111,6 +130,10 @@ pub(super) struct MoeKernels {
     /// The rows kernels, compiled the first time a batch runs so that
     /// decoding does not pay for them.
     rows: OnceLock<Option<RowsKernels>>,
+    /// The cooperative-matrix Q4 rows kernels, compiled on first use when
+    /// `coop_quant_active()` is on (guarded 16x16 inference default or
+    /// `FERROTENSOR_COOP_QUANT=1`) on a 16x16 cooperative-matrix adapter.
+    coop_rows: OnceLock<Option<CoopRowsKernels>>,
     /// The fast 4-bit down kernel, in a module of its own because it uses
     /// subgroup operations, compiled the first time a one-token down call
     /// reaches a device that has them.
@@ -144,6 +167,7 @@ impl MoeKernels {
             down_q4: Kernel::new(ctx, &module, "moe_down_q4"),
             scalar_gate: Kernel::new(ctx, &module, "moe_scalar_gate"),
             rows: OnceLock::new(),
+            coop_rows: OnceLock::new(),
             down_q4_fast: OnceLock::new(),
             with_shared: OnceLock::new(),
         })
@@ -404,9 +428,10 @@ fn check_shared_gate(shared: &ExpertSlots, shared_gate: &UnifiedTensor) -> Resul
 }
 
 /// Whether `slots` holds experts of the size and encoding that qwen4_moe.wgsl
-/// is written for.
+/// is written for, without a limit on their activations, which it does not know.
 pub(super) fn fits_joint_kernels(slots: &ExpertSlots) -> bool {
     (slots.hidden, slots.inter, slots.encoding) == (2048, 512, ExpertEncoding::Q4 { group: 64 })
+        && slots.swiglu_limit == 0.0
 }
 
 /// The parameters of the kernels of qwen4_moe.wgsl for a call over `picks`
@@ -500,6 +525,7 @@ pub struct ExpertSlots {
     hidden: usize,
     inter: usize,
     encoding: ExpertEncoding,
+    swiglu_limit: f32,
 }
 
 impl ExpertSlots {
@@ -578,7 +604,31 @@ impl ExpertSlots {
             hidden,
             inter,
             encoding,
+            swiglu_limit: 0.0,
         })
+    }
+
+    /// The same buffer with its experts' SwiGLU clamped: with a positive
+    /// `limit`, the up product is held to `-limit ..= limit` and the gate
+    /// product to at most `limit` before `silu(gate) * up`. The default, 0,
+    /// clamps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `limit` is negative or not finite.
+    pub fn with_swiglu_limit(mut self, limit: f32) -> Result<Self, String> {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(format!(
+                "a SwiGLU limit of {limit} is not a finite value of 0 or more"
+            ));
+        }
+        self.swiglu_limit = limit;
+        Ok(self)
+    }
+
+    /// The SwiGLU clamp of these experts; 0 clamps nothing.
+    pub fn swiglu_limit(&self) -> f32 {
+        self.swiglu_limit
     }
 
     /// A buffer of `slots` slots whose slot `i` holds what slot `keep[i]` of
@@ -602,7 +652,8 @@ impl ExpertSlots {
         if let Some(bad) = keep.iter().find(|s| **s >= self.slots) {
             return Err(format!("slot {bad} of {}", self.slots));
         }
-        let new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        let mut new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        new.swiglu_limit = self.swiglu_limit;
         let _from = self.record(keep.iter().map(|&s| s as u32).collect())?;
         let filled = new.record((0u32..).take(keep.len()).collect())?;
         let bytes = self.slot_bytes() as u64;
@@ -1114,6 +1165,12 @@ fn check_experts(
     Ok(())
 }
 
+/// The words of `MoParams` for a kernel of moe_experts.wgsl, all of them: a kernel
+/// that gets fewer than the struct has is refused.
+fn kernel_params(ctx: &WgpuContext, words: &[u32; 16]) -> Params {
+    uniform(ctx, bytemuck::cast_slice(words))
+}
+
 /// The parameters of an expert kernel over `experts` experts of `slots`, for
 /// row `token` of the input and the output.
 fn expert_params(
@@ -1132,9 +1189,9 @@ fn expert_params(
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
     };
-    Ok(uniform(
+    Ok(kernel_params(
         ctx,
-        bytemuck::cast_slice(&[
+        &[
             to_u32(h)?,
             to_u32(i)?,
             to_u32(experts)?,
@@ -1147,7 +1204,11 @@ fn expert_params(
             to_u32(2 * section_words)?,
             0,
             0,
-        ]),
+            slots.swiglu_limit.to_bits(),
+            0,
+            0,
+            0,
+        ],
     ))
 }
 
@@ -1291,8 +1352,19 @@ fn check_experts_rows(
     Ok(())
 }
 
+/// Whether the rows kernels take experts of the sizes of `slots`.
+fn check_layout(slots: &ExpertSlots) -> Result<(), String> {
+    if slots.hidden.is_multiple_of(4) && slots.inter.is_multiple_of(4) {
+        return Ok(());
+    }
+    Err(format!(
+        "experts of {} by {} values: both must be multiples of 4",
+        slots.inter, slots.hidden
+    ))
+}
+
 /// The parameters of a rows kernel: the table section it reads and the first
-/// tile of its wave.
+/// tile of its wave, or the first row that the combine writes.
 fn rows_params(
     ctx: &WgpuContext,
     slots: &ExpertSlots,
@@ -1309,9 +1381,9 @@ fn rows_params(
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
     };
-    Ok(uniform(
+    Ok(kernel_params(
         ctx,
-        bytemuck::cast_slice(&[
+        &[
             to_u32(h)?,
             to_u32(i)?,
             0,
@@ -1324,7 +1396,11 @@ fn rows_params(
             to_u32(2 * section_words)?,
             to_u32(table_off)?,
             to_u32(tile0)?,
-        ]),
+            slots.swiglu_limit.to_bits(),
+            0,
+            0,
+            0,
+        ],
     ))
 }
 
@@ -1601,6 +1677,52 @@ impl ComputeEngine {
             .ok_or_else(|| "this device cannot build the MoE rows kernels".to_string())
     }
 
+    /// Whether this engine's device supports the 16x16 cooperative-matrix Q4
+    /// MoE rows kernels (ignoring whether `coop_quant_active()` is currently on).
+    pub(super) fn moe_coop_rows_supported(&self) -> bool {
+        self.coop_sixteen()
+            && COOP_ROWS_THREADS <= self.small_m_max_threads
+            && COOP_ROWS_WORKGROUP_BYTES <= self.small_m_max_bytes
+    }
+
+    /// The cooperative-matrix Q4 rows kernels, or `None` when quantized cooperative
+    /// matrices are off or this adapter lacks 16x16 fragments or 15,888 B of shared memory.
+    pub(super) fn moe_coop_rows_kernels(&self, ctx: &WgpuContext) -> Option<&CoopRowsKernels> {
+        if !self.coop_quant_active() || !self.moe_coop_rows_supported() {
+            return None;
+        }
+        self.moe_kernels(ctx)?
+            .coop_rows
+            .get_or_init(|| {
+                let src = self.coop_text(COOP_ROWS_SOURCE.replace("\r\n", "\n"));
+                let built = ctx
+                    .catch_errors(|| {
+                        ctx.shader_checks()
+                            .module(&ctx.device, "moe_experts_coop", src)
+                    })
+                    .and_then(|module| {
+                        ctx.catch_errors(|| CoopRowsKernels {
+                            gate_up_q4: kernel_without_zeroing(
+                                ctx,
+                                &module,
+                                "moe_gate_up_q4_coop_rows",
+                            ),
+                            down_q4: kernel_without_zeroing(ctx, &module, "moe_down_q4_coop_rows"),
+                        })
+                    });
+                match built {
+                    Ok(kernels) => Some(kernels),
+                    Err(e) => {
+                        log::warn!(
+                            "the cooperative MoE Q4 rows kernels are off, this device refused them: {e}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
     /// Runs the experts of one wave of `batch` for every row that picked them:
     /// two dispatches. Each entry `e` of the wave gets
     /// `act[e] = silu(gate x[row_e]) * (up x[row_e])` of the expert in its
@@ -1808,10 +1930,9 @@ impl ComputeEngine {
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let gate = UnifiedTensor::empty(ctx, &[1]);
-        let params = uniform(
-            ctx,
-            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0, 0, 0, 0, 0]),
-        );
+        let mut words = [0u32; 16];
+        [words[0], words[2], words[3]] = [to_u32(h)?, 1, to_u32(token * h)?];
+        let params = kernel_params(ctx, &words);
         self.run(
             ctx,
             &kernels.scalar_gate,

@@ -38,6 +38,7 @@ crossterm = "0.28.1"
 
 
 [dev-dependencies]
+ferrotensor-backend = { path = "../ferrotensor-backend", features = ["coop-emulate"] }
 safetensors = "0.4"
 
 [lints]
