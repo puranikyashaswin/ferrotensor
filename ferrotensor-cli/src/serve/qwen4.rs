@@ -731,6 +731,7 @@ impl<'a> Output<'a> {
     fn finish(mut self, run: &Generated, max_new: usize) -> io::Result<()> {
         let pieces = self.parser.finish();
         self.deliver(pieces);
+        self.transport.cached_tokens = run.reused;
         self.transport
             .finish(run.timed_out, run.prompt_tokens, run.reply_tokens, max_new)
     }
@@ -1395,5 +1396,76 @@ mod tests {
         assert_eq!(stop, vec![1, 2]);
         assert_eq!(turn, None);
         assert!(tags.is_empty());
+    }
+
+    #[test]
+    fn output_finish_reports_reused_prompt_tokens_in_usage_buffered_and_streamed() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let ids = || ReplyIds {
+            id: "chatcmpl-q4-cache".into(),
+            created: 1_700_000_000,
+            model: "qwen4".into(),
+        };
+        let run = Generated {
+            prompt_tokens: 120,
+            reused: 96,
+            reply_tokens: 4,
+            prefill: Duration::ZERO,
+            decode: Duration::ZERO,
+            timed_out: false,
+            client_gone: false,
+        };
+
+        // Non-streaming JSON response
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let req = ChatRequest::parse(
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            &defaults(),
+        )
+        .unwrap();
+        let mut out = Output::open(&mut server, &req, ids()).unwrap();
+        out.feed("hello");
+        out.finish(&run, 32).unwrap();
+        drop(server);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["usage"]["prompt_tokens"], 120);
+        assert_eq!(json["usage"]["completion_tokens"], 4);
+        assert_eq!(json["usage"]["prompt_tokens_details"]["cached_tokens"], 96);
+
+        // Streaming SSE response with include_usage
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let req = ChatRequest::parse(
+            br#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#,
+            &defaults(),
+        )
+        .unwrap();
+        let mut out = Output::open(&mut server, &req, ids()).unwrap();
+        out.feed("hello");
+        out.finish(&run, 32).unwrap();
+        drop(server);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        let usage_chunk = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .find(|chunk| chunk.get("usage").is_some())
+            .expect("final usage chunk");
+        assert_eq!(
+            usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"],
+            96
+        );
     }
 }
