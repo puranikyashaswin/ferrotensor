@@ -37,6 +37,7 @@ mod moe_rows;
 mod multirow;
 mod muon;
 mod norm;
+mod paged;
 mod q4_blocks;
 mod q4_lanes;
 mod q8;
@@ -48,6 +49,7 @@ mod round_inputs;
 mod skinny;
 mod small_m;
 mod sram_loop;
+mod top_logits;
 mod training;
 
 pub use adamw_fused::with_fused_adamw;
@@ -75,6 +77,7 @@ pub use moe_route_gpu::{
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
 pub use norm::LayerNormError;
+pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
@@ -87,6 +90,7 @@ pub use qwen4_step::{
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
 pub use sram_loop::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
+pub use top_logits::{TopAsk, TopRow};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
@@ -383,9 +387,9 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode round_inputs q4_blocks qwen4_attn qwen4_idx moe
-                moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
-                stub_read stub_rw_a stub_rw_b fused_adamw_exact
+                q4_lanes q8 fused_decode paged top_logits round_inputs q4_blocks qwen4_attn
+                qwen4_idx moe moe_late moe_route coop skinny fused_ref lora_group sram_loop
+                immediates stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
     }
 
@@ -682,6 +686,11 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels of a key-value cache in pages.
+    paged: paged::PagedKernels,
+    /// The kernels that pick the best logits of a row; `None` inside when the device
+    /// refused them.
+    top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
     /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
     /// weight.
     round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
@@ -755,7 +764,7 @@ impl ComputeEngine {
         Self::stub_buffer(&self.stub_rw_b, ctx, "Stub RW Storage B")
     }
 
-    /// The 4-byte buffer for the table binding of an unscaled rotation.
+    /// The 16-byte buffer for the table binding of an unscaled rotation.
     fn rope_stub(&self, ctx: &WgpuContext) -> &Buffer {
         self.stub_read(ctx)
     }
@@ -907,6 +916,8 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            paged: paged::PagedKernels::default(),
+            top_logits: std::sync::OnceLock::new(),
             round_inputs: std::sync::Mutex::default(),
             q4_blocks: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
@@ -1167,6 +1178,7 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
+            super::immediate_params(&super::top_logits::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,
