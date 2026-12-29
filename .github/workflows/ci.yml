@@ -471,7 +471,7 @@ jobs:
         run: |
           cargo test --release -p ferrotensor-backend --test gpu_counters \
             --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
-            --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
+            --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory --test gpu_sram_loop \
             --no-fail-fast -- --ignored --test-threads=1
       # The same kernels with the zeroing of workgroup memory on, which is how
       # a DX12 user builds them. Each pipeline costs minutes on WARP, so one
