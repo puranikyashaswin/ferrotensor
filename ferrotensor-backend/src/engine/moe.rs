@@ -22,7 +22,18 @@ use std::sync::OnceLock;
 
 /// The shader of this module.
 pub(super) fn source() -> String {
-    include_str!("../shaders/moe_experts.wgsl").replace("\r\n", "\n")
+    with_format(include_str!("../shaders/moe_q4_format.wgsl"))
+}
+
+/// The shader for slots of [`ExpertEncoding::Fp4`], whose 4-bit kernels read that format.
+fn fp4_source() -> String {
+    with_format(include_str!("../shaders/moe_fp4_format.wgsl"))
+}
+
+fn with_format(format: &str) -> String {
+    include_str!("../shaders/moe_experts.wgsl")
+        .replace("%MO_4BIT%", format)
+        .replace("\r\n", "\n")
 }
 
 /// Rows of an output a workgroup covers, fixed by the shader.
@@ -119,6 +130,9 @@ pub(super) struct MoeKernels {
     /// the routed ones, compiled the first time a block of the sizes of
     /// Qwen4-35B-A3B reaches a device that runs them.
     with_shared: OnceLock<Option<[Kernel; 2]>>,
+    /// The two 4-bit kernels for slots of [`ExpertEncoding::Fp4`], compiled the first time
+    /// such a slot runs.
+    fp4: OnceLock<Result<[Kernel; 2], String>>,
 }
 
 /// The shader of `with_shared` and of the late experts (Apple GPUs only, the
@@ -129,6 +143,21 @@ pub(super) const JOINT_SOURCE: &str = include_str!("../shaders/qwen4_moe.wgsl");
 const DOWN_Q4_FAST_SOURCE: &str = include_str!("../shaders/moe_down_q4_fast.wgsl");
 
 impl MoeKernels {
+    /// The gate-and-up and the down kernel for slots of [`ExpertEncoding::Fp4`].
+    fn fp4(&self, ctx: &WgpuContext, immediates: bool) -> Result<&[Kernel; 2], String> {
+        let compile = || {
+            let mut src = fp4_source();
+            if immediates {
+                src = immediate_params(&src);
+            }
+            let checks = ctx.shader_checks();
+            let module = ctx.catch_errors(|| checks.module(&ctx.device, "moe_experts_fp4", src))?;
+            let names = ["moe_gate_up_q4", "moe_down_q4"];
+            ctx.catch_errors(|| names.map(|name| Kernel::new(ctx, &module, name)))
+        };
+        self.fp4.get_or_init(compile).as_ref().map_err(Clone::clone)
+    }
+
     /// Compiles every entry point, or returns why the device refused them.
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
         let mut src = source();
@@ -146,6 +175,7 @@ impl MoeKernels {
             rows: OnceLock::new(),
             down_q4_fast: OnceLock::new(),
             with_shared: OnceLock::new(),
+            fp4: OnceLock::new(),
         })
     }
 }
@@ -154,6 +184,9 @@ impl ComputeEngine {
     /// The fast 4-bit down kernel of `slots`, or `None` when this device or
     /// these sizes do not run it.
     fn moe_down_q4_fast(&self, ctx: &WgpuContext, slots: &ExpertSlots) -> Option<&Kernel> {
+        if !matches!(slots.encoding, ExpertEncoding::Q4 { .. }) {
+            return None;
+        }
         // Each of the 32 threads of a simdgroup takes one block of 16 codes of
         // a row, so a row has at most 512.
         let fits = slots.inter.is_multiple_of(16) && slots.inter <= 32 * 16;
@@ -404,9 +437,10 @@ fn check_shared_gate(shared: &ExpertSlots, shared_gate: &UnifiedTensor) -> Resul
 }
 
 /// Whether `slots` holds experts of the size and encoding that qwen4_moe.wgsl
-/// is written for.
+/// is written for, without a limit on their activations, which it does not know.
 pub(super) fn fits_joint_kernels(slots: &ExpertSlots) -> bool {
     (slots.hidden, slots.inter, slots.encoding) == (2048, 512, ExpertEncoding::Q4 { group: 64 })
+        && slots.swiglu_limit == 0.0
 }
 
 /// The parameters of the kernels of qwen4_moe.wgsl for a call over `picks`
@@ -456,7 +490,15 @@ pub enum ExpertEncoding {
         /// Weights per scale and minimum; one of `Q4Group::SIZES`.
         group: u32,
     },
+    /// FP4 (E2M1) with a power of two for every [`FP4_GROUP`] weights of a row, as
+    /// DeepSeek-V4's experts are published: the gate, up and down matrices one after the
+    /// other, each the bytes of its values, two to a byte, and then those of its scales
+    /// (E8M0).
+    Fp4,
 }
+
+/// Weights of a row that share a scale in [`ExpertEncoding::Fp4`].
+pub const FP4_GROUP: usize = 32;
 
 /// The alignment of each section of a [`ExpertEncoding::Q4`] entry, the same
 /// as `SECTION_ALIGN` of the FerroPack format.
@@ -468,7 +510,13 @@ impl ExpertEncoding {
         match self {
             Self::F16 => 6 * inter * hidden,
             Self::Q4 { group } => 3 * Self::q4_section_bytes(hidden, inter, group as usize),
+            Self::Fp4 => 3 * Self::fp4_matrix_bytes(hidden, inter),
         }
+    }
+
+    /// Bytes of one matrix of an expert in [`Fp4`](Self::Fp4), values and scales.
+    pub fn fp4_matrix_bytes(hidden: usize, inter: usize) -> usize {
+        hidden * inter / 2 + hidden * inter / FP4_GROUP
     }
 
     /// Bytes from the start of one section of a q4 entry to the start of the
@@ -500,6 +548,7 @@ pub struct ExpertSlots {
     hidden: usize,
     inter: usize,
     encoding: ExpertEncoding,
+    swiglu_limit: f32,
 }
 
 impl ExpertSlots {
@@ -550,6 +599,13 @@ impl ExpertSlots {
                 ));
             }
         }
+        if encoding == ExpertEncoding::Fp4
+            && (!hidden.is_multiple_of(FP4_GROUP) || !inter.is_multiple_of(FP4_GROUP))
+        {
+            return Err(format!(
+                "hidden {hidden} and inter {inter} must be multiples of {FP4_GROUP} for FP4"
+            ));
+        }
         let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
         let limits = ctx.device.limits();
         let limit = limits
@@ -565,7 +621,7 @@ impl ExpertSlots {
         // buffers for reuse, and a pool that shrinks must give its memory back.
         let (shape, dtype) = match encoding {
             ExpertEncoding::F16 => ([slots, 3 * inter * hidden], DType::FP16),
-            ExpertEncoding::Q4 { .. } => {
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => {
                 ([slots, encoding.slot_bytes(hidden, inter) / 4], DType::FP32)
             }
         };
@@ -578,7 +634,31 @@ impl ExpertSlots {
             hidden,
             inter,
             encoding,
+            swiglu_limit: 0.0,
         })
+    }
+
+    /// The same buffer with its experts' SwiGLU clamped as DeepSeek-V4's
+    /// experts clamp it: with a positive `limit`, the up product is held to
+    /// `-limit ..= limit` and the gate product to at most `limit` before
+    /// `silu(gate) * up`. The default, 0, clamps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `limit` is negative or not finite.
+    pub fn with_swiglu_limit(mut self, limit: f32) -> Result<Self, String> {
+        if !limit.is_finite() || limit < 0.0 {
+            return Err(format!(
+                "a SwiGLU limit of {limit} is not a finite value of 0 or more"
+            ));
+        }
+        self.swiglu_limit = limit;
+        Ok(self)
+    }
+
+    /// The SwiGLU clamp of these experts; 0 clamps nothing.
+    pub fn swiglu_limit(&self) -> f32 {
+        self.swiglu_limit
     }
 
     /// A buffer of `slots` slots whose slot `i` holds what slot `keep[i]` of
@@ -602,7 +682,8 @@ impl ExpertSlots {
         if let Some(bad) = keep.iter().find(|s| **s >= self.slots) {
             return Err(format!("slot {bad} of {}", self.slots));
         }
-        let new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        let mut new = Self::with_encoding(ctx, slots, self.hidden, self.inter, self.encoding)?;
+        new.swiglu_limit = self.swiglu_limit;
         let _from = self.record(keep.iter().map(|&s| s as u32).collect())?;
         let filled = new.record((0u32..).take(keep.len()).collect())?;
         let bytes = self.slot_bytes() as u64;
@@ -966,6 +1047,68 @@ pub fn moe_route_skipping(
     })
 }
 
+/// DeepSeek-V4's expert routing: each logit becomes `sqrt(softplus(logit))`,
+/// computed in f64; the `top_k` experts with the largest
+/// `score + bias` are picked (the lower index first on a tie), in that order;
+/// their weights are their raw scores divided by the sum of the picked
+/// scores plus 1e-20, times `route_scale`. The bias steers the choice only.
+/// `softplus` is PyTorch's: `ln(1 + e^x)`, and `x` itself above 20.
+///
+/// # Errors
+///
+/// Returns an error when `top_k` is zero or above the number of logits, when
+/// `bias` does not have one value per logit, and when a logit or a bias is
+/// NaN.
+pub fn moe_route_sqrt_softplus(
+    logits: &[f32],
+    bias: &[f32],
+    top_k: usize,
+    route_scale: f32,
+) -> Result<MoeRouting, String> {
+    if top_k == 0 || top_k > logits.len() {
+        return Err(format!("top_k {top_k} of {} experts", logits.len()));
+    }
+    if bias.len() != logits.len() {
+        return Err(format!(
+            "{} bias values for {} experts",
+            bias.len(),
+            logits.len()
+        ));
+    }
+    if !route_scale.is_finite() {
+        return Err(format!("route_scale {route_scale} is not finite"));
+    }
+    if logits.iter().chain(bias).any(|v| !v.is_finite()) {
+        return Err("a router logit or bias is not finite".to_string());
+    }
+    let softplus = |x: f64| if x > 20.0 { x } else { x.exp().ln_1p() };
+    let scores: Vec<f64> = logits
+        .iter()
+        .map(|&v| softplus(f64::from(v)).sqrt())
+        .collect();
+    let keys: Vec<f64> = scores
+        .iter()
+        .zip(bias)
+        .map(|(&s, &b)| s + f64::from(b))
+        .collect();
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    let cmp = |&a: &usize, &b: &usize| keys[b].total_cmp(&keys[a]).then(a.cmp(&b));
+    if top_k < order.len() {
+        order.select_nth_unstable_by(top_k - 1, cmp);
+        order.truncate(top_k);
+    }
+    order.sort_unstable_by(cmp);
+    let picked: f64 = order.iter().map(|&e| scores[e]).sum();
+    let norm = picked + 1e-20;
+    Ok(MoeRouting {
+        experts: order.iter().map(|&e| e as u32).collect(),
+        weights: order
+            .iter()
+            .map(|&e| (scores[e] / norm * f64::from(route_scale)) as f32)
+            .collect(),
+    })
+}
+
 /// The callback of [`ComputeEngine::moe_block_forward`]: the picked experts
 /// of a token in, the slot that holds each out.
 pub type ResolveSlots<'a> = dyn FnMut(&[u32]) -> Result<Vec<u32>, String> + 'a;
@@ -1131,6 +1274,7 @@ fn expert_params(
             group,
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
+        ExpertEncoding::Fp4 => (FP4_GROUP as u32, ExpertEncoding::fp4_matrix_bytes(h, i) / 4),
     };
     Ok(uniform(
         ctx,
@@ -1145,6 +1289,10 @@ fn expert_params(
             to_u32(slots.slot_bytes() / 4)?,
             to_u32(section_words)?,
             to_u32(2 * section_words)?,
+            0,
+            0,
+            slots.swiglu_limit.to_bits(),
+            0,
             0,
             0,
         ]),
@@ -1291,6 +1439,9 @@ fn check_experts_rows(
     Ok(())
 }
 
+/// Why slots of [`ExpertEncoding::Fp4`] run one token at a time.
+const NO_FP4_ROWS: &str = "the kernels for several rows do not read experts in FP4";
+
 /// The parameters of a rows kernel: the table section it reads and the first
 /// tile of its wave.
 fn rows_params(
@@ -1308,6 +1459,7 @@ fn rows_params(
             group,
             ExpertEncoding::q4_section_bytes(h, i, group as usize) / 4,
         ),
+        ExpertEncoding::Fp4 => return Err(NO_FP4_ROWS.to_string()),
     };
     Ok(uniform(
         ctx,
@@ -1324,6 +1476,10 @@ fn rows_params(
             to_u32(2 * section_words)?,
             to_u32(table_off)?,
             to_u32(tile0)?,
+            slots.swiglu_limit.to_bits(),
+            0,
+            0,
+            0,
         ]),
     ))
 }
@@ -1475,9 +1631,12 @@ impl ComputeEngine {
                 ],
                 groups,
             ),
-            ExpertEncoding::Q4 { .. } => self.run(
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => self.run(
                 ctx,
-                &kernels.gate_up_q4,
+                match slots.encoding {
+                    ExpertEncoding::Fp4 => &kernels.fp4(ctx, self.immediates)?[0],
+                    _ => &kernels.gate_up_q4,
+                },
                 &[
                     (0, &params),
                     (1, x.buffer()),
@@ -1552,7 +1711,7 @@ impl ComputeEngine {
                 ],
                 (rows, 1, 1),
             ),
-            ExpertEncoding::Q4 { .. } => {
+            ExpertEncoding::Q4 { .. } | ExpertEncoding::Fp4 => {
                 let entries: [(u32, &dyn super::Arg); 6] = [
                     (0, &params),
                     (3, ids.buffer()),
@@ -1574,7 +1733,11 @@ impl ComputeEngine {
                     ];
                     self.run(ctx, fast, &fast_entries, (rows, 1, 1))
                 } else {
-                    self.run(ctx, &kernels.down_q4, &entries, (rows, 1, 1))
+                    let down = match slots.encoding {
+                        ExpertEncoding::Fp4 => &kernels.fp4(ctx, self.immediates)?[1],
+                        _ => &kernels.down_q4,
+                    };
+                    self.run(ctx, down, &entries, (rows, 1, 1))
                 }
             }
         }
@@ -1692,6 +1855,7 @@ impl ComputeEngine {
                     (hidden_groups, n, 1),
                 );
             }
+            ExpertEncoding::Fp4 => return Err(NO_FP4_ROWS.to_string()),
         }
         Ok(())
     }
@@ -1810,7 +1974,24 @@ impl ComputeEngine {
         let gate = UnifiedTensor::empty(ctx, &[1]);
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[to_u32(h)?, 0, 1, to_u32(token * h)?, 0, 0, 0, 0, 0, 0, 0, 0]),
+            bytemuck::cast_slice(&[
+                to_u32(h)?,
+                0,
+                1,
+                to_u32(token * h)?,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]),
         );
         self.run(
             ctx,
@@ -2206,5 +2387,78 @@ mod tests {
         for beta in [-0.1, 1.0, 2.0, f32::NAN] {
             assert!(moe_route_skipping(&[0.0, 1.0], 1, true, beta).is_err());
         }
+    }
+
+    #[test]
+    fn the_fp4_expert_shader_validates() {
+        validate(
+            &super::fp4_source(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
+        let src = super::immediate_params(&super::fp4_source());
+        assert!(!src.contains("var<uniform>"));
+        validate(
+            &src,
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                | naga::valid::Capabilities::IMMEDIATES,
+        );
+    }
+
+    fn sqrt_softplus(x: f64) -> f64 {
+        if x > 20.0 {
+            x.sqrt()
+        } else {
+            (1.0 + x.exp()).ln().sqrt()
+        }
+    }
+
+    #[test]
+    fn the_deepseek_bias_picks_experts_but_does_not_weigh_them() {
+        let r = super::moe_route_sqrt_softplus(&[0.0; 4], &[0.0, 1.0, 0.0, 2.0], 2, 1.5)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![3, 1]);
+        for w in &r.weights {
+            assert!((f64::from(*w) - 0.75).abs() < 1e-7, "{w}");
+        }
+    }
+
+    #[test]
+    fn the_deepseek_weights_are_the_raw_scores_renormalised_and_scaled() {
+        let logits = [1.0f32, 2.0, 3.0, -1.0, 25.0];
+        let bias = [0.5f32, 0.0, 0.0, 9.0, -100.0];
+        let r = super::moe_route_sqrt_softplus(&logits, &bias, 3, 1.5)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let s: Vec<f64> = logits
+            .iter()
+            .map(|&v| sqrt_softplus(f64::from(v)))
+            .collect();
+        assert!(s[0] + 0.5 < s[2], "the test's order assumption");
+        assert_eq!(r.experts, vec![3, 2, 0]);
+        let sum = s[3] + s[2] + s[0];
+        for (e, w) in r.experts.iter().zip(&r.weights) {
+            let want = s[*e as usize] / (sum + 1e-20) * 1.5;
+            assert!(
+                (f64::from(*w) - want).abs() < 1e-6,
+                "expert {e}: {w} against {want}"
+            );
+        }
+        let total: f32 = r.weights.iter().sum();
+        assert!((total - 1.5).abs() < 1e-6);
+        let big = super::moe_route_sqrt_softplus(&[30.0, 0.0], &[0.0, 0.0], 1, 1.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(big.experts, vec![0]);
+        assert!((sqrt_softplus(30.0) - 30f64.sqrt()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn the_deepseek_routing_refuses_a_bad_request() {
+        assert!(super::moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, 0.0], 0, 1.0).is_err());
+        assert!(super::moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, 0.0], 3, 1.0).is_err());
+        assert!(super::moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0], 1, 1.0).is_err());
+        assert!(super::moe_route_sqrt_softplus(&[f32::NAN, 1.0], &[0.0, 0.0], 1, 1.0).is_err());
+        assert!(super::moe_route_sqrt_softplus(&[0.0, 1.0], &[0.0, f32::NAN], 1, 1.0).is_err());
+        let r = super::moe_route_sqrt_softplus(&[1.0, 1.0, 1.0], &[0.0; 3], 2, 1.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(r.experts, vec![0, 1]);
     }
 }
