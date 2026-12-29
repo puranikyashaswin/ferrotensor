@@ -1,6 +1,6 @@
 //! The values a chat template works with, and how Python prints them.
 
-use super::eval::MAX_COLLECTION;
+use super::eval::{compared_text, step, written_text, MAX_COLLECTION};
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -360,24 +360,42 @@ impl Value {
     }
 
     /// Whether the two are equal, failing if container nesting exceeds
-    /// [`MAX_VALUE_DEPTH`].
-    pub(super) fn equals_checked(&self, other: &Value) -> Result<bool, TemplateError> {
-        self.equals_at(other, 0)
+    /// [`MAX_VALUE_DEPTH`]. Each pair of values it visits takes one of `steps`,
+    /// and long text takes more: shared lists make a walk exponential in the
+    /// size of the value.
+    pub(super) fn equals_checked(
+        &self,
+        other: &Value,
+        steps: &mut usize,
+    ) -> Result<bool, TemplateError> {
+        self.equals_at(other, 0, steps)
     }
 
-    fn equals_at(&self, other: &Value, depth: usize) -> Result<bool, TemplateError> {
+    fn equals_at(
+        &self,
+        other: &Value,
+        depth: usize,
+        steps: &mut usize,
+    ) -> Result<bool, TemplateError> {
+        step(steps)?;
         if depth > MAX_VALUE_DEPTH {
             return Err(TemplateError::new("a value nests too deeply"));
         }
         Ok(match (self, other) {
             (Self::Undefined, Self::Undefined) | (Self::None, Self::None) => true,
-            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => {
+                // Only two texts of one length are read, and not one with itself.
+                if a.len() == b.len() && !Arc::ptr_eq(a, b) {
+                    compared_text(steps, a.len());
+                }
+                a == b
+            }
             (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
                 for (a, b) in a.iter().zip(&**b) {
-                    if !a.equals_at(b, depth + 1)? {
+                    if !a.equals_at(b, depth + 1, steps)? {
                         return Ok(false);
                     }
                 }
@@ -387,11 +405,22 @@ impl Value {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                for (k, v) in a.iter() {
-                    let Some(w) = other.get(k) else {
-                        return Ok(false);
+                for (i, (k, v)) in a.iter().enumerate() {
+                    compared_text(steps, k.len());
+                    // Keys in one order need no search, and a search costs what
+                    // it passes over.
+                    let w = match b.get(i) {
+                        Some((key, w)) if key == k => w,
+                        _ => {
+                            let Some(at) = b.iter().position(|(key, _)| key == k) else {
+                                return Ok(false);
+                            };
+                            *steps = steps.saturating_sub(at);
+                            compared_text(steps, k.len().saturating_mul(at));
+                            &b[at].1
+                        }
                     };
-                    if !v.equals_at(w, depth + 1)? {
+                    if !v.equals_at(w, depth + 1, steps)? {
                         return Ok(false);
                     }
                 }
@@ -482,25 +511,33 @@ impl Value {
     /// The text of `{{ value }}`, which is Python's `str(value)`.
     #[must_use]
     pub fn display(&self) -> String {
-        match self {
+        // Outside a render there is no step limit, so this cannot fail.
+        self.display_within(&mut { usize::MAX }).unwrap_or_default()
+    }
+
+    /// [`display`](Self::display), taking one of `steps` for each value printed
+    /// and more for long text in a list or a mapping.
+    pub(super) fn display_within(&self, steps: &mut usize) -> Result<String, TemplateError> {
+        Ok(match self {
             Self::Str(s) => s.to_string(),
             other => {
                 let mut out = String::new();
-                other.repr(&mut out, 0);
+                other.repr(&mut out, 0, steps)?;
                 out
             }
-        }
+        })
     }
 
     /// Appends what Python's `repr` gives, bounded by [`MAX_VALUE_DEPTH`] and
     /// [`MAX_VALUE_TEXT`].
-    fn repr(&self, out: &mut String, depth: usize) {
+    fn repr(&self, out: &mut String, depth: usize, steps: &mut usize) -> Result<(), TemplateError> {
+        step(steps)?;
         if out.len() > MAX_VALUE_TEXT {
-            return;
+            return Err(TemplateError::new("the template prints too much text"));
         }
         if depth > MAX_VALUE_DEPTH {
             out.push_str("...");
-            return;
+            return Ok(());
         }
         match self {
             Self::Undefined => {}
@@ -510,18 +547,19 @@ impl Value {
                 let _ = write!(out, "{n}");
             }
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => repr_str(s, out),
+            Self::Str(s) => {
+                let start = out.len();
+                repr_str(s, out);
+                written_text(steps, out.len() - start);
+            }
             Self::List(items) | Self::Tuple(items) => {
                 let tuple = matches!(self, Self::Tuple(_));
                 out.push(if tuple { '(' } else { '[' });
                 for (i, item) in items.iter().enumerate() {
-                    if out.len() > MAX_VALUE_TEXT {
-                        break;
-                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.repr(out, depth + 1);
+                    item.repr(out, depth + 1, steps)?;
                 }
                 out.push_str(match (tuple, items.len()) {
                     (true, 1) => ",)",
@@ -532,21 +570,21 @@ impl Value {
             Self::Dict(pairs) => {
                 out.push('{');
                 for (i, (key, value)) in pairs.iter().enumerate() {
-                    if out.len() > MAX_VALUE_TEXT {
-                        break;
-                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
+                    let start = out.len();
                     repr_str(key, out);
                     out.push_str(": ");
-                    value.repr(out, depth + 1);
+                    written_text(steps, out.len() - start);
+                    value.repr(out, depth + 1, steps)?;
                 }
                 out.push('}');
             }
             Self::Namespace(_) => out.push_str("<Namespace>"),
             Self::Callable(_) => out.push_str("<function>"),
         }
+        Ok(())
     }
 
     /// The JSON text of the value, as `json.dumps` of Python writes it.
@@ -555,8 +593,18 @@ impl Value {
     /// A [`TemplateError`] for a value JSON does not have, such as an undefined
     /// one.
     pub fn to_json(&self, style: &JsonStyle) -> Result<String, TemplateError> {
+        self.to_json_within(style, &mut { usize::MAX })
+    }
+
+    /// [`to_json`](Self::to_json), taking one of `steps` for each value written
+    /// and more for long text.
+    pub(super) fn to_json_within(
+        &self,
+        style: &JsonStyle,
+        steps: &mut usize,
+    ) -> Result<String, TemplateError> {
         let mut out = String::new();
-        self.write_json(style, 0, &mut out)?;
+        self.write_json(style, 0, &mut out, steps)?;
         Ok(out)
     }
 
@@ -565,7 +613,9 @@ impl Value {
         style: &JsonStyle,
         depth: usize,
         out: &mut String,
+        steps: &mut usize,
     ) -> Result<(), TemplateError> {
+        step(steps)?;
         if depth > MAX_VALUE_DEPTH {
             return Err(TemplateError::new("a value nests too deeply"));
         }
@@ -591,7 +641,11 @@ impl Value {
                 out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
             }
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => write_json_str(s, style.ascii, out)?,
+            Self::Str(s) => {
+                let start = out.len();
+                write_json_str(s, style.ascii, out)?;
+                written_text(steps, out.len() - start);
+            }
             Self::List(items) | Self::Tuple(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -599,7 +653,7 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
-                    item.write_json(style, depth + 1, out)?;
+                    item.write_json(style, depth + 1, out, steps)?;
                 }
                 if !items.is_empty() {
                     line(out, depth);
@@ -617,9 +671,11 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
+                    let start = out.len();
                     write_json_str(key, style.ascii, out)?;
+                    written_text(steps, out.len() - start);
                     out.push_str(&style.key);
-                    value.write_json(style, depth + 1, out)?;
+                    value.write_json(style, depth + 1, out, steps)?;
                 }
                 if !pairs.is_empty() {
                     line(out, depth);

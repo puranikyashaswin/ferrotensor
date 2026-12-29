@@ -60,7 +60,8 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
     match name {
         "raise_exception" => {
             let [message] = args.bind(name, ["message"])?;
-            fail(message.unwrap_or_default().display())
+            let message = message.unwrap_or_default();
+            fail(message.display_within(&mut machine.walk_steps)?)
         }
         "strftime_now" => {
             let [format] = args.bind(name, ["format"])?;
@@ -268,7 +269,7 @@ pub(super) fn has_method(value: &Value, name: &str) -> bool {
     }
 }
 
-pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
+pub(super) fn method(value: &Value, name: &str, args: Given, steps: &mut usize) -> Result<Value> {
     match value {
         Value::Str(s) => string_method(s, name, args),
         Value::Dict(pairs) => match name {
@@ -304,18 +305,19 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
             if name == "count" {
                 let mut found = 0_usize;
                 for v in list.iter() {
-                    if v.equals_checked(&wanted)? {
+                    if v.equals_checked(&wanted, steps)? {
                         found += 1;
                     }
                 }
                 return Ok(count(found));
             }
             for (i, v) in list.iter().enumerate() {
-                if v.equals_checked(&wanted)? {
+                if v.equals_checked(&wanted, steps)? {
                     return Ok(count(i));
                 }
             }
-            fail(format!("{} is not in the list", wanted.display()))
+            let wanted = wanted.display_within(steps)?;
+            fail(format!("{wanted} is not in the list"))
         }
         other => fail(format!("{} has no method {name}", other.kind())),
     }
@@ -639,7 +641,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
 // Tests
 
 /// Whether `value is name(args)`.
-pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
+pub(super) fn test(name: &str, value: &Value, args: &[Value], steps: &mut usize) -> Result<bool> {
     let argument = || match args.first() {
         Some(arg) => Ok(arg),
         None => fail(format!("the test {name} needs an argument")),
@@ -669,20 +671,26 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
             (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-            (a, b) => a.equals_checked(b)?,
+            (a, b) => a.equals_checked(b, steps)?,
         },
-        "eq" | "equalto" => value.equals_checked(argument()?)?,
-        "ne" => !value.equals_checked(argument()?)?,
-        "lt" | "lessthan" => compare(Compare::Lt, value, argument()?)?,
-        "le" => compare(Compare::Le, value, argument()?)?,
-        "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?)?,
-        "ge" => compare(Compare::Ge, value, argument()?)?,
-        "in" => compare(Compare::In, value, argument()?)?,
+        "eq" | "equalto" => value.equals_checked(argument()?, steps)?,
+        "ne" => !value.equals_checked(argument()?, steps)?,
+        "lt" | "lessthan" => compare(Compare::Lt, value, argument()?, steps)?,
+        "le" => compare(Compare::Le, value, argument()?, steps)?,
+        "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?, steps)?,
+        "ge" => compare(Compare::Ge, value, argument()?, steps)?,
+        "in" => compare(Compare::In, value, argument()?, steps)?,
         "odd" => divided(2, 1)?,
         "even" => divided(2, 0)?,
         "divisibleby" => divided(whole(args.first().cloned(), 0, name)?, 0)?,
-        "lower" => value.display().to_lowercase() == value.display(),
-        "upper" => value.display().to_uppercase() == value.display(),
+        "lower" => {
+            let text = value.display_within(steps)?;
+            text.to_lowercase() == text
+        }
+        "upper" => {
+            let text = value.display_within(steps)?;
+            text.to_uppercase() == text
+        }
         other => return fail(format!("the test {other} is not supported")),
     })
 }
@@ -692,6 +700,10 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
 
 /// The attribute `path` of `value`, as `a.b.0` names it.
 fn by_path(value: &Value, path: &Value) -> Value {
+    // A list or a mapping names nothing, and may be too large to print.
+    if matches!(path, Value::List(_) | Value::Tuple(_) | Value::Dict(_)) {
+        return Value::Undefined;
+    }
     let mut at = value.clone();
     for part in path.display().split('.') {
         at = match (&at, part.parse::<usize>()) {
@@ -718,10 +730,15 @@ fn key(value: &Value, attribute: Option<&Value>, cased: bool) -> Value {
 }
 
 /// `items` in the order of their keys, by a stable fallible merge sort.
-fn sorted(items: Vec<Value>, by: impl Fn(&Value) -> Value, reverse: bool) -> Result<Value> {
+fn sorted(
+    items: Vec<Value>,
+    by: impl Fn(&Value) -> Value,
+    reverse: bool,
+    steps: &mut usize,
+) -> Result<Value> {
     let mut keyed: Vec<(Value, Value)> = items.into_iter().map(|v| (by(&v), v)).collect();
     let mut scratch = Vec::with_capacity(keyed.len());
-    merge_sort_fallible(&mut keyed, &mut scratch, reverse)?;
+    merge_sort_fallible(&mut keyed, &mut scratch, reverse, steps)?;
     Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
 }
 
@@ -729,21 +746,22 @@ fn merge_sort_fallible(
     items: &mut [(Value, Value)],
     scratch: &mut Vec<(Value, Value)>,
     reverse: bool,
+    steps: &mut usize,
 ) -> Result<()> {
     let len = items.len();
     if len <= 1 {
         return Ok(());
     }
     let mid = len / 2;
-    merge_sort_fallible(&mut items[..mid], scratch, reverse)?;
-    merge_sort_fallible(&mut items[mid..], scratch, reverse)?;
+    merge_sort_fallible(&mut items[..mid], scratch, reverse, steps)?;
+    merge_sort_fallible(&mut items[mid..], scratch, reverse, steps)?;
     scratch.clear();
     let (mut i, mut j) = (0, mid);
     while i < mid && j < len {
         let cmp = if reverse {
-            order(&items[j].0, &items[i].0)?
+            order(&items[j].0, &items[i].0, steps)?
         } else {
-            order(&items[i].0, &items[j].0)?
+            order(&items[i].0, &items[j].0, steps)?
         };
         if cmp != Ordering::Greater {
             scratch.push(items[i].clone());
@@ -810,7 +828,13 @@ fn json_style(args: Given) -> Result<JsonStyle> {
 
 /// The items of `value` that a test keeps, or drops when `reject`. The test is
 /// that of the first argument after the `attribute`, or whether the item is true.
-fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Result<Value> {
+fn select(
+    value: &Value,
+    mut args: Given,
+    attribute: bool,
+    reject: bool,
+    steps: &mut usize,
+) -> Result<Value> {
     let path = match (attribute, args.positional.is_empty()) {
         (true, true) => return fail("selectattr needs an attribute"),
         (true, false) => Some(args.positional.remove(0)),
@@ -827,7 +851,7 @@ fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Resu
             .as_ref()
             .map_or_else(|| item.clone(), |path| by_path(&item, path));
         let kept = match &name {
-            Some(name) => test(operator_test(name), &subject, &args.positional)?,
+            Some(name) => test(operator_test(name), &subject, &args.positional, steps)?,
             None => subject.truthy(),
         };
         if kept != reject {
@@ -883,7 +907,13 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
 }
 
 /// The largest item, or the smallest.
-fn extreme(value: &Value, args: Given, want: Ordering, what: &str) -> Result<Value> {
+fn extreme(
+    value: &Value,
+    args: Given,
+    want: Ordering,
+    what: &str,
+    steps: &mut usize,
+) -> Result<Value> {
     let [cased, attribute] = args.bind(what, ["case_sensitive", "attribute"])?;
     let cased = is_true(cased);
     let mut best: Option<Value> = None;
@@ -892,7 +922,7 @@ fn extreme(value: &Value, args: Given, want: Ordering, what: &str) -> Result<Val
             None => true,
             Some(best) => {
                 let by = |v: &Value| key(v, attribute.as_ref(), cased);
-                order(&by(&item), &by(best))? == want
+                order(&by(&item), &by(best), steps)? == want
             }
         };
         if better {
@@ -939,29 +969,45 @@ pub(super) fn filter(
 
 fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given) -> Result<Value> {
     // A filter that reads a string takes the text of any other value.
-    let shown = |value: &Value| -> Arc<str> {
-        match value {
+    let shown = |value: &Value, steps: &mut usize| -> Result<Arc<str>> {
+        Ok(match value {
             Value::Str(s) => s.clone(),
-            other => other.display().into(),
-        }
+            other => other.display_within(steps)?.into(),
+        })
     };
     match name {
-        "tojson" => Ok(Value::str(value.to_json(&json_style(args)?)?)),
+        "tojson" => Ok(Value::str(
+            value.to_json_within(&json_style(args)?, &mut machine.walk_steps)?,
+        )),
         "trim" => {
             let [chars] = args.bind(name, ["chars"])?;
-            strip(&shown(&value), chars, (true, true))
+            strip(
+                &shown(&value, &mut machine.walk_steps)?,
+                chars,
+                (true, true),
+            )
         }
-        "string" => Ok(Value::Str(shown(&value))),
-        "upper" => Ok(Value::str(shown(&value).to_uppercase())),
-        "lower" => Ok(Value::str(shown(&value).to_lowercase())),
-        "capitalize" => Ok(Value::str(capitalize(&shown(&value)))),
+        "string" => Ok(Value::Str(shown(&value, &mut machine.walk_steps)?)),
+        "upper" => Ok(Value::str(
+            shown(&value, &mut machine.walk_steps)?.to_uppercase(),
+        )),
+        "lower" => Ok(Value::str(
+            shown(&value, &mut machine.walk_steps)?.to_lowercase(),
+        )),
+        "capitalize" => Ok(Value::str(capitalize(&shown(
+            &value,
+            &mut machine.walk_steps,
+        )?))),
         "title" => {
             let starts = |c: char| is_space(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-            Ok(Value::str(title(&shown(&value), starts)))
+            Ok(Value::str(title(
+                &shown(&value, &mut machine.walk_steps)?,
+                starts,
+            )))
         }
         "safe" => Ok(value),
         "escape" | "e" => {
-            let s = shown(&value);
+            let s = shown(&value, &mut machine.walk_steps)?;
             let mut total = 0usize;
             for c in s.chars() {
                 let add = match c {
@@ -992,7 +1038,12 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
             let most = whole(most, -1, name)?;
-            replace(&shown(&value), &shown(&old), &shown(&new), most)
+            replace(
+                &shown(&value, &mut machine.walk_steps)?,
+                &shown(&old, &mut machine.walk_steps)?,
+                &shown(&new, &mut machine.walk_steps)?,
+                most,
+            )
         }
         "indent" => {
             let [width, first, blank] = args.bind(name, ["width", "first", "blank"])?;
@@ -1005,7 +1056,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 ),
             };
             let (first, blank) = (is_true(first), is_true(blank));
-            let text = shown(&value);
+            let text = shown(&value, &mut machine.walk_steps)?;
             let mut total = text.len();
             let mut lines = Vec::new();
             for (i, line) in text.split('\n').enumerate() {
@@ -1033,7 +1084,11 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             Value::Dict(pairs) => Ok(count(pairs.len())),
             other => fail(format!("{} has no length", other.kind())),
         },
-        "wordcount" => Ok(count(shown(&value).split_whitespace().count())),
+        "wordcount" => Ok(count(
+            shown(&value, &mut machine.walk_steps)?
+                .split_whitespace()
+                .count(),
+        )),
         "default" | "d" => {
             let [default, falsy] = args.bind(name, ["default_value", "boolean"])?;
             let missing = matches!(value, Value::Undefined) || (is_true(falsy) && !value.truthy());
@@ -1056,7 +1111,10 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         }
         "join" => {
             let [separator, attribute] = args.bind(name, ["d", "attribute"])?;
-            let separator = separator.map(|s| s.display()).unwrap_or_default();
+            let separator = separator
+                .map(|s| s.display_within(&mut machine.walk_steps))
+                .transpose()?
+                .unwrap_or_default();
             let items = value.items()?;
             let mut total = separator
                 .len()
@@ -1070,9 +1128,11 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                     (None, Value::Str(s)) => JoinPiece::Borrowed(s),
                     (Some(path), _) => match by_path(item, path) {
                         Value::Str(ref s) => JoinPiece::Shared(s.clone()),
-                        other => JoinPiece::Owned(other.display()),
+                        other => JoinPiece::Owned(other.display_within(&mut machine.walk_steps)?),
                     },
-                    (None, other) => JoinPiece::Owned(other.display()),
+                    (None, other) => {
+                        JoinPiece::Owned(other.display_within(&mut machine.walk_steps)?)
+                    }
                 };
                 total = total.saturating_add(piece.as_ref().len());
                 if total > MAX_OUTPUT {
@@ -1096,7 +1156,8 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             let cased = is_true(cased);
             let all = items(pairs)?.items()?;
             let part = Value::Int(at);
-            sorted(all, |pair| key(pair, Some(&part), cased), is_true(reverse))
+            let by = |pair: &Value| key(pair, Some(&part), cased);
+            sorted(all, by, is_true(reverse), &mut machine.walk_steps)
         }
         "sort" => {
             let names = ["reverse", "case_sensitive", "attribute"];
@@ -1106,6 +1167,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 value.items()?,
                 |item| key(item, attribute.as_ref(), cased),
                 is_true(reverse),
+                &mut machine.walk_steps,
             )
         }
         "unique" => {
@@ -1116,7 +1178,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 let k = key(&item, attribute.as_ref(), cased);
                 let mut duplicate = false;
                 for s in &seen {
-                    if s.equals_checked(&k)? {
+                    if s.equals_checked(&k, &mut machine.walk_steps)? {
                         duplicate = true;
                         break;
                     }
@@ -1129,12 +1191,18 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             Ok(Value::list(out))
         }
         "map" => map(machine, &value, args),
-        "select" => select(&value, args, false, false),
-        "reject" => select(&value, args, false, true),
-        "selectattr" => select(&value, args, true, false),
-        "rejectattr" => select(&value, args, true, true),
-        "max" => extreme(&value, args, Ordering::Greater, name),
-        "min" => extreme(&value, args, Ordering::Less, name),
+        "select" => select(&value, args, false, false, &mut machine.walk_steps),
+        "reject" => select(&value, args, false, true, &mut machine.walk_steps),
+        "selectattr" => select(&value, args, true, false, &mut machine.walk_steps),
+        "rejectattr" => select(&value, args, true, true, &mut machine.walk_steps),
+        "max" => extreme(
+            &value,
+            args,
+            Ordering::Greater,
+            name,
+            &mut machine.walk_steps,
+        ),
+        "min" => extreme(&value, args, Ordering::Less, name, &mut machine.walk_steps),
         "sum" => {
             let [attribute, start] = args.bind(name, ["attribute", "start"])?;
             let mut total = start.unwrap_or(Value::Int(0));
@@ -1143,7 +1211,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                     Some(path) if !matches!(path, Value::None) => by_path(&item, path),
                     _ => item,
                 };
-                total = binary(Binary::Add, &total, &item)?;
+                total = binary(Binary::Add, &total, &item, &mut machine.walk_steps)?;
             }
             Ok(total)
         }

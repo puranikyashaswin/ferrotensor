@@ -21,12 +21,39 @@ pub(super) const MAX_COLLECTION: usize = 1_000_000;
 /// The most evaluation steps a single template render may execute.
 const MAX_STEPS: usize = 1_000_000;
 
+/// The most values a single render may compare, order, print or write as JSON,
+/// with one more for each 256 bytes of text compared and each 16 bytes of text
+/// written. It is apart from [`MAX_STEPS`] so that a long chat may scan all its
+/// messages once for each of them: 4,001 messages take 16 million values with
+/// `selectattr` and 20 million with `in`.
+const MAX_WALK_STEPS: usize = 32_000_000;
+
 pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(TemplateError::new(message))
 }
 
 /// Variables by name; there are few in a scope.
 type Scope = super::value::Pairs;
+
+/// Takes one of the steps a render has left, of its statements and expressions
+/// or of its walks over values.
+pub(super) fn step(steps: &mut usize) -> Result<()> {
+    let Some(rest) = steps.checked_sub(1) else {
+        return fail("the template runs too many steps");
+    };
+    *steps = rest;
+    Ok(())
+}
+
+/// Takes the steps that comparing `bytes` of text costs.
+pub(super) fn compared_text(steps: &mut usize, bytes: usize) {
+    *steps = steps.saturating_sub(bytes >> 8);
+}
+
+/// Takes the steps that writing `bytes` of text costs, which is far slower.
+pub(super) fn written_text(steps: &mut usize, bytes: usize) {
+    *steps = steps.saturating_sub(bytes >> 4);
+}
 
 fn assign(scope: &mut Scope, name: &Arc<str>, value: Value) {
     match scope.iter_mut().find(|(k, _)| k == name) {
@@ -85,7 +112,10 @@ pub(super) struct Machine<'a> {
     /// cycle and checked on nested namespace mutations.
     namespaces: Vec<Namespace>,
     calls: usize,
-    steps: usize,
+    /// The steps the render has left.
+    pub(super) steps: usize,
+    /// The steps its walks over values have left.
+    pub(super) walk_steps: usize,
     /// Seconds since 1970, for `strftime_now`.
     now: u64,
 }
@@ -97,7 +127,8 @@ impl<'a> Machine<'a> {
             scopes: vec![Scope::new()],
             namespaces: Vec::new(),
             calls: 0,
-            steps: 0,
+            steps: MAX_STEPS,
+            walk_steps: MAX_WALK_STEPS,
             now,
         }
     }
@@ -109,11 +140,7 @@ impl<'a> Machine<'a> {
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
-        self.steps += 1;
-        if self.steps > MAX_STEPS {
-            return fail("the template runs too many steps");
-        }
-        Ok(())
+        step(&mut self.steps)
     }
 
     pub(super) fn enter_call(&mut self, message: &str) -> Result<()> {
@@ -182,7 +209,7 @@ impl<'a> Machine<'a> {
                     // alone, it lies inside no other value, and the check of
                     // `value` above covers all that is below it.
                     if has_ns && Arc::strong_count(&ns.0) > 3 {
-                        self.steps = self.steps.saturating_add(self.namespaces.len());
+                        self.steps = self.steps.saturating_sub(self.namespaces.len());
                         self.tick()?;
                         Value::check_namespaces(&self.namespaces)?;
                     }
@@ -237,7 +264,7 @@ impl<'a> Machine<'a> {
             Stmt::Text(text) => out.push_str(text),
             Stmt::Print(value) => match self.eval(value)? {
                 Value::Str(ref s) => out.push_str(s),
-                other => out.push_str(&other.display()),
+                other => out.push_str(&other.display_within(&mut self.walk_steps)?),
             },
             Stmt::If(branches, otherwise) => {
                 for (test, body) in branches {
@@ -285,7 +312,7 @@ impl<'a> Machine<'a> {
             }
             Stmt::FilterBlock(filter, body) => {
                 let text = self.captured(Some(filter), body)?;
-                out.push_str(&text.display());
+                out.push_str(&text.display_within(&mut self.walk_steps)?);
             }
             Stmt::With(sets, body) => {
                 // The values are those of the scope outside.
@@ -410,7 +437,7 @@ impl<'a> Machine<'a> {
             Expr::Dict(pairs) => {
                 let mut out = Vec::with_capacity(pairs.len());
                 for (key, value) in pairs {
-                    let key = self.eval(key)?.display();
+                    let key = self.eval(key)?.display_within(&mut self.walk_steps)?;
                     out.push((key, self.eval(value)?));
                 }
                 let built = Value::dict(out);
@@ -475,7 +502,7 @@ impl<'a> Machine<'a> {
                     .iter()
                     .map(|arg| self.eval(arg))
                     .collect::<Result<Vec<_>>>()?;
-                Value::Bool(builtins::test(name, &value, &args)?)
+                Value::Bool(builtins::test(name, &value, &args, &mut self.walk_steps)?)
             }
             Expr::Not(value) => Value::Bool(!self.eval(value)?.truthy()),
             Expr::Neg(value) => match self.eval(value)? {
@@ -495,7 +522,7 @@ impl<'a> Machine<'a> {
             Expr::Binary(op, left, right) => {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
-                binary(*op, &left, &right)?
+                binary(*op, &left, &right, &mut self.walk_steps)?
             }
             Expr::And(left, right) => {
                 let left = self.eval(left)?;
@@ -527,7 +554,7 @@ impl<'a> Machine<'a> {
                 let mut left = self.eval(first)?;
                 for (op, right) in rest {
                     let right = self.eval(right)?;
-                    if !compare(*op, &left, &right)? {
+                    if !compare(*op, &left, &right, &mut self.walk_steps)? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;
@@ -541,7 +568,9 @@ impl<'a> Machine<'a> {
         match function {
             Callable::Macro(m) => self.call_macro(m, args),
             Callable::Function(name) => builtins::call(self, name, args),
-            Callable::Method(value, name) => builtins::method(value, name, args),
+            Callable::Method(value, name) => {
+                builtins::method(value, name, args, &mut self.walk_steps)
+            }
         }
     }
 
@@ -721,10 +750,10 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
 }
 
 /// `left op right` by Python's rules.
-pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
+pub(super) fn binary(op: Binary, left: &Value, right: &Value, steps: &mut usize) -> Result<Value> {
     if op == Binary::Concat {
-        let a = left.display();
-        let b = right.display();
+        let a = left.display_within(steps)?;
+        let b = right.display_within(steps)?;
         if a.len().saturating_add(b.len()) > MAX_OUTPUT {
             return fail("a text is too long");
         }
@@ -820,20 +849,24 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
 }
 
 /// The order of two values that have one.
-pub(super) fn order(left: &Value, right: &Value) -> Result<Ordering> {
-    order_at(left, right, 0)
+pub(super) fn order(left: &Value, right: &Value, steps: &mut usize) -> Result<Ordering> {
+    order_at(left, right, 0, steps)
 }
 
-fn order_at(left: &Value, right: &Value, depth: usize) -> Result<Ordering> {
+fn order_at(left: &Value, right: &Value, depth: usize, steps: &mut usize) -> Result<Ordering> {
+    step(steps)?;
     if depth > MAX_VALUE_DEPTH {
         return fail("a value nests too deeply");
     }
     let found = match (left, right) {
-        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            compared_text(steps, a.len().min(b.len()));
+            Some(a.cmp(b))
+        }
         (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
             for (a, b) in a.iter().zip(&**b) {
-                if !a.equals_checked(b)? {
-                    return order_at(a, b, depth + 1);
+                if !a.equals_checked(b, steps)? {
+                    return order_at(a, b, depth + 1, steps);
                 }
             }
             Some(a.len().cmp(&b.len()))
@@ -856,21 +889,21 @@ fn order_at(left: &Value, right: &Value, depth: usize) -> Result<Ordering> {
     }
 }
 
-pub(super) fn compare(op: Compare, left: &Value, right: &Value) -> Result<bool> {
+pub(super) fn compare(op: Compare, left: &Value, right: &Value, steps: &mut usize) -> Result<bool> {
     Ok(match op {
-        Compare::Eq => left.equals_checked(right)?,
-        Compare::Ne => !left.equals_checked(right)?,
-        Compare::Lt => order(left, right)?.is_lt(),
-        Compare::Le => order(left, right)?.is_le(),
-        Compare::Gt => order(left, right)?.is_gt(),
-        Compare::Ge => order(left, right)?.is_ge(),
-        Compare::In => contains(right, left)?,
-        Compare::NotIn => !contains(right, left)?,
+        Compare::Eq => left.equals_checked(right, steps)?,
+        Compare::Ne => !left.equals_checked(right, steps)?,
+        Compare::Lt => order(left, right, steps)?.is_lt(),
+        Compare::Le => order(left, right, steps)?.is_le(),
+        Compare::Gt => order(left, right, steps)?.is_gt(),
+        Compare::Ge => order(left, right, steps)?.is_ge(),
+        Compare::In => contains(right, left, steps)?,
+        Compare::NotIn => !contains(right, left, steps)?,
     })
 }
 
 /// Whether `value in container`.
-fn contains(container: &Value, value: &Value) -> Result<bool> {
+fn contains(container: &Value, value: &Value, steps: &mut usize) -> Result<bool> {
     match container {
         Value::Undefined => Ok(false),
         Value::Str(text) => match value {
@@ -879,7 +912,7 @@ fn contains(container: &Value, value: &Value) -> Result<bool> {
         },
         Value::List(items) | Value::Tuple(items) => {
             for item in items.iter() {
-                if item.equals_checked(value)? {
+                if item.equals_checked(value, steps)? {
                     return Ok(true);
                 }
             }

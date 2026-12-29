@@ -403,3 +403,173 @@ fn many_namespaces_stay_cheap_and_shared_ones_are_still_checked() {
     let err = render_template(cycle).expect_err("a cycle through a second namespace");
     assert!(err.to_string().contains("nests too deeply"), "{err}");
 }
+
+/// Runs `f` on a thread with the 2 MiB of stack a new thread has by default.
+fn on_2mb_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
+}
+
+#[test]
+fn recursive_macros_within_the_limits_are_an_error_and_not_an_overflow() {
+    on_2mb_stack(|| {
+        let flat = format!(
+            "{{% macro f() %}}{{{{ f(){} }}}}{{% endmacro %}}{{{{ f() }}}}",
+            "+1".repeat(250)
+        );
+        // The deepest recursion found: every macro call inside the most blocks
+        // and the deepest expression that are read.
+        let call = format!(
+            "{}f(){}{}",
+            "dict(a=".repeat(29),
+            ")".repeat(29),
+            "+1".repeat(226)
+        );
+        let (open, close) = ("{% for i in [1] %}".repeat(58), "{% endfor %}".repeat(58));
+        let worst =
+            format!("{{% macro f() %}}{open}{{{{ {call} }}}}{close}{{% endmacro %}}{{{{ f() }}}}");
+        for source in [flat, worst] {
+            let err = render_template(&source).expect_err("endless recursion");
+            assert!(err.to_string().contains("calls itself too deeply"), "{err}");
+        }
+    });
+}
+
+/// Uses two lists that hold themselves twice, `doublings` times over, and
+/// checks that the step limit ends it.
+fn check_shared_lists(leaf: &str, doublings: usize, used: &str) {
+    let source = format!(
+        "{{% set ns = namespace(a=[{leaf}], b=[{leaf}]) %}}\
+         {{% for i in range({doublings}) %}}\
+         {{% set ns.a = [ns.a, ns.a] %}}{{% set ns.b = [ns.b, ns.b] %}}\
+         {{% endfor %}}{used}"
+    );
+    let start = std::time::Instant::now();
+    let got = render_template(&source);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 60, "{used} {doublings}: {took:?}");
+    let err = got.expect_err(used).to_string();
+    assert!(err.contains("too many steps"), "{used} {doublings}: {err}");
+}
+
+#[test]
+fn walks_of_shared_lists_stop_at_the_step_limit() {
+    on_2mb_stack(|| {
+        for used in ["{{ ns.a == ns.b }}", "{{ ns.a }}"] {
+            check_shared_lists("1", 60, used);
+        }
+        // A long text is one value, not a step for each byte.
+        let long = "{{ ('x' * 4000000) == ('x' * 4000000) }}";
+        assert_eq!(render_template(long).as_deref(), Ok("True"));
+    });
+}
+
+#[test]
+#[ignore = "takes minutes in a debug build"]
+fn every_walk_of_shared_lists_stops_at_the_step_limit() {
+    on_2mb_stack(|| {
+        let compared = [
+            "{{ ns.a == ns.b }}",
+            "{{ ns.a != ns.b }}",
+            "{{ ns.a is eq(ns.b) }}",
+            "{{ [ns.a].count(ns.b) }}",
+            "{{ ns.a < ns.b }}",
+            "{{ [ns.a, ns.b] | sort }}",
+            "{{ [ns.a, ns.b] | max }}",
+            "{{ [ns.a, ns.b] | unique | length }}",
+            "{{ ns.a in [ns.b] }}",
+        ];
+        let printed = [
+            "{{ ns.a }}",
+            "{{ {'k': ns.a} }}",
+            "{{ {ns.a: 1} }}",
+            "{{ ns.a ~ '' }}",
+            "{{ ns.a | string }}",
+            "{% filter upper %}{{ ns.a }}{% endfilter %}",
+            "{{ [ns.a] | join }}",
+            "{{ [1, 2] | join(ns.a) }}",
+            "{{ ns.a is lower }}",
+            "{{ raise_exception(ns.a) }}",
+            "{{ [1].index(ns.a) }}",
+            "{{ ns.a | tojson }}",
+        ];
+        for used in compared.into_iter().chain(printed) {
+            check_shared_lists("1", 24, used);
+            check_shared_lists("1", 60, used);
+        }
+        // Long texts and long keys: comparing them takes steps by their length.
+        for used in compared {
+            check_shared_lists("'x' * 1000000", 60, used);
+            check_shared_lists("{'x' * 1000000: 1}", 60, used);
+        }
+    });
+}
+
+#[test]
+fn a_list_put_into_itself_many_times_is_an_error_and_not_an_overflow() {
+    on_2mb_stack(|| {
+        let source = "{% set ns = namespace(a=[]) %}{% for i in range(100000) %}\
+                      {% set ns.a = [ns.a] %}{% endfor %}{{ ns.a | length }}";
+        let err = render_template(source).expect_err("a deep list");
+        assert!(err.to_string().contains("nests too deeply"), "{err}");
+    });
+}
+
+fn chat_of(n: usize) -> Value {
+    let message = |i: usize| {
+        let role = if i.is_multiple_of(2) {
+            "user"
+        } else {
+            "assistant"
+        };
+        let content = Value::str(format!("message {i}"));
+        Value::dict([("role", Value::str(role)), ("content", content)])
+    };
+    Value::list((0..n).map(message).collect())
+}
+
+#[test]
+fn long_chats_and_many_tools_still_print() {
+    on_2mb_stack(|| {
+        let turns = "{% for m in messages %}{% if m.role == 'user' %}<u>{% else %}<a>{% endif %}\
+                     {{ m.content | trim }}\n{% endfor %}";
+        let template = ChatTemplate::parse(turns).expect("a template");
+        let printed = template
+            .render(chat_of(5_001), None, Vec::new())
+            .expect("a long chat");
+        assert_eq!(printed.lines().count(), 5_001);
+
+        let parameter = Value::dict([("type", Value::str("string"))]);
+        let tool = Value::dict([
+            ("name", Value::str("f")),
+            (
+                "parameters",
+                Value::dict([("a", parameter.clone()), ("b", parameter)]),
+            ),
+        ]);
+        let source = format!("{{% for t in tools %}}{{{{ t | tojson }}}}\n{{% endfor %}}{turns}");
+        let template = ChatTemplate::parse(&source).expect("a template");
+        let printed = template
+            .render(chat_of(401), Some(Value::list(vec![tool; 200])), Vec::new())
+            .expect("a chat with many tools");
+        assert_eq!(printed.lines().count(), 601);
+    });
+}
+
+#[test]
+fn a_long_chat_can_be_scanned_once_for_each_of_its_messages() {
+    on_2mb_stack(|| {
+        // Each compares more than a million pairs of values.
+        let users = "messages | selectattr('role','equalto','user') | list | length";
+        for (scan, found) in [(users, "501,"), ("m in messages", "True,")] {
+            let source = format!("{{% for m in messages %}}{{{{ {scan} }}}},{{% endfor %}}");
+            let template = ChatTemplate::parse(&source).expect("a template");
+            let printed = template.render(chat_of(1_001), None, Vec::new());
+            assert_eq!(printed.expect(scan), found.repeat(1_001));
+        }
+    });
+}
