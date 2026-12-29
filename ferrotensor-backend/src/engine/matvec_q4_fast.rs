@@ -1,9 +1,12 @@
-//! The 4-bit matvec for groups of 64, one simdgroup per few columns: the
-//! product of every 4-bit linear layer when decoding one token or a few rows.
+//! The 4-bit matvec for groups of 32 to 256, one simdgroup per few columns:
+//! the product of every 4-bit linear layer when decoding one token or a few
+//! rows. The router uses it on the GPUs it is measured on: Apple GPUs (groups
+//! of 64) and NVIDIA GPUs under Vulkan (groups of 256).
 
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
+use crate::adapters::NVIDIA;
 use crate::kernel_timing::KernelLabel;
-use crate::{DType, UnifiedTensor, WgpuContext};
+use crate::{DType, DeviceProfile, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +17,17 @@ const OPEN_TEMPLATE: &str = include_str!("../shaders/matvec_q4_open.wgsl");
 /// registers, `rows * columns per simdgroup` of them per thread.
 pub(super) const MAX_ROWS: u32 = 8;
 
-/// Threads of a simdgroup, fixed by the shader (Apple GPUs).
+/// Most rows the router gives the few-row kernel.
+const ROUTED_ROWS: u32 = 16;
+
+/// The same on an NVIDIA GPU that runs cooperative matrices, which read the
+/// weight once for all rows. On an RTX PRO 4500 Blackwell (22 December 2026) all
+/// products of a large 4-bit transformer pass took 19.9 ms on this kernel at one
+/// row and 53.3 at 4, about 13 ms a row, and 36.4 ms on cooperative matrices at
+/// 16 rows, whose tiles do the same work for fewer; 2 and 3 rows were not timed.
+const ROUTED_ROWS_BESIDE_COOP: u32 = 2;
+
+/// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
 
 /// The shape of one compiled variant.
@@ -29,6 +42,9 @@ pub struct Q4FastConfig {
     pub blocks: u32,
     /// Whether the 32 sums of a column are added by `subgroupAdd`.
     pub subgroup: bool,
+    /// Weights per scale of the tensor: 32, 64, 128 or 256. A thread reads 32
+    /// codes at a time under one scale, so a group of 16 does not fit.
+    pub group: u32,
 }
 
 impl Q4FastConfig {
@@ -56,9 +72,38 @@ impl Q4Fast {
     }
 }
 
-/// Whether the fast kernel takes a `[k, n]` weight of `dtype` with groups of `group`.
-pub(super) fn routes(dtype: DType, group: Option<usize>, k: u32) -> bool {
-    dtype == DType::Q4 && group == Some(64) && k.is_multiple_of(64)
+/// A family of GPUs the kernel is measured on, where the router uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Measured {
+    /// An Apple GPU under Metal: groups of 64.
+    Apple,
+    /// An NVIDIA GPU under Vulkan, whose subgroups have 32 threads.
+    Nvidia,
+}
+
+impl Measured {
+    pub(super) fn of(profile: &DeviceProfile) -> Option<Self> {
+        match profile.backend {
+            wgpu::Backend::Metal if profile.name.starts_with("Apple") => Some(Self::Apple),
+            wgpu::Backend::Vulkan
+                if profile.vendor_id == NVIDIA && profile.fixed_subgroup_size == Some(LANES) =>
+            {
+                Some(Self::Nvidia)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the router sends a `[k, n]` weight of `dtype` with groups of
+    /// `group` to the kernel on these GPUs.
+    pub(super) fn routes(self, dtype: DType, group: Option<usize>, k: u32) -> bool {
+        let sizes: &[usize] = match self {
+            Self::Apple => &[64],
+            Self::Nvidia => &[256],
+        };
+        dtype == DType::Q4
+            && group.is_some_and(|g| sizes.contains(&g) && (k as usize).is_multiple_of(g))
+    }
 }
 
 /// Emits the shared bindings, 32-nibble block dot helper, and reduction for
@@ -71,6 +116,7 @@ fn emit_q4_wgsl(c: Q4FastConfig, rows_m: Option<u32>) -> String {
         "matvec_q4_fast"
     };
     let rows = c.rows;
+    let lg = c.group.trailing_zeros();
     let sg = c.simdgroups;
     let threads = sg * LANES;
     let mut w = String::with_capacity(2048);
@@ -79,6 +125,7 @@ fn emit_q4_wgsl(c: Q4FastConfig, rows_m: Option<u32>) -> String {
         "\
 const MQF_R: u32 = {rows}u;
 const MQF_SG: u32 = {sg}u;
+const MQF_LG: u32 = {lg}u;
 "
     );
     match rows_m {
@@ -157,7 +204,7 @@ fn {entry}(
                     let c = min(col0 + r, n - 1u);
                     let at = c * k + i;
                     let w = mqf_w[at >> 5u];
-                    let sm = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+                    let sm = unpack2x16float(mqf_s[scales + (at >> MQF_LG)]);
                     acc[r] += sm.x * mqf_block(w, xs) + sm.y * xsum;
                 }
             }
@@ -211,7 +258,7 @@ fn {entry}(
                 let c = min(col0 + r, n - 1u);
                 let at = c * k + i;
                 wv[r] = mqf_w[at >> 5u];
-                sm[r] = unpack2x16float(mqf_s[scales + (at >> 6u)]);
+                sm[r] = unpack2x16float(mqf_s[scales + (at >> MQF_LG)]);
             }}
             for (var m = 0u; m < MQF_M; m++) {{
                 var xs: array<vec4<f32>, 8>;
@@ -338,38 +385,49 @@ impl ComputeEngine {
     /// Whether this device runs the subgroup variants of the fast 4-bit matvec.
     #[doc(hidden)]
     pub fn q4_fast_subgroups(&self, ctx: &WgpuContext) -> bool {
-        ctx.device.features().contains(wgpu::Features::SUBGROUP)
-            && ctx.adapter.get_info().backend == wgpu::Backend::Metal
+        let profile = ctx.profile();
+        profile.has_subgroups && (profile.is_metal() || profile.fixed_subgroup_size == Some(LANES))
     }
 
-    /// The variant the router picks for `n` columns on this device.
+    /// The variant the router picks for `n` columns and groups of `group` on this device.
     // Measured on an Apple M2 (5 December 2026): 4 columns per simdgroup
     // with subgroupAdd reach 77 to 87 GB/s of GPU time on the dense
     // projections and the LM-head chunks; without subgroup operations 8
     // columns hide the slower reduction on wide products.
+    //
+    // Measured on an NVIDIA RTX PRO 4500 Blackwell (22 December 2026), groups
+    // of 256: 4 columns per subgroup, one subgroup per workgroup and
+    // subgroupAdd are within 0.1% of the fastest of 90 variants, at 714 GB/s
+    // on 6656 x 19968 and 763 on 6656 x 202048, where the generic kernel
+    // reads 361 and 379.
     #[doc(hidden)]
-    pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32) -> Q4FastConfig {
+    pub fn q4_fast_config(&self, ctx: &WgpuContext, n: u32, group: u32) -> Q4FastConfig {
         let subgroup = self.q4_fast_subgroups(ctx);
+        let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
         Q4FastConfig {
             rows: if subgroup || n < 4096 { 4 } else { 8 },
-            simdgroups: 2,
+            simdgroups: if nvidia { 1 } else { 2 },
             // A narrow output (< 4096 columns) has too few workgroups to fill
             // the GPU, so one thread takes two 16-byte blocks of K per step:
             // measured on an Apple M2 (18 December 2026) at 2048x2048,
             // 100.7 us gpu / 88.8 us wall with one block against 44.1 us gpu /
             // 38.7 us wall with two. Wide outputs do not gain (2048x8192:
             // 137.0 against 129.3 us), so they keep one block.
-            blocks: if subgroup && n < 4096 { 2 } else { 1 },
+            blocks: if !nvidia && subgroup && n < 4096 {
+                2
+            } else {
+                1
+            },
             subgroup,
+            group,
         }
     }
 
-    /// Whether the router sends a one-row product with this 4-bit `b` to the fast kernel.
-    // Metal on an Apple GPU only: the kernel is measured nowhere else.
+    /// Whether the router sends a one-row product with this 4-bit `b` to the
+    /// fast kernel: on the GPUs it is measured on only.
     pub(super) fn q4_fast_routes(&self, ctx: &WgpuContext, b: &UnifiedTensor, k: u32) -> bool {
-        routes(b.dtype, b.q4_group().map(|g| g.size()), k)
-            && ctx.adapter.get_info().backend == wgpu::Backend::Metal
-            && ctx.adapter.get_info().name.starts_with("Apple")
+        Measured::of(ctx.profile())
+            .is_some_and(|gpu| gpu.routes(b.dtype, b.q4_group().map(|g| g.size()), k))
     }
 
     fn q4_fast_kernel(&self, ctx: &WgpuContext, c: Q4FastConfig) -> Arc<Kernel> {
@@ -440,17 +498,77 @@ impl ComputeEngine {
         );
     }
 
-    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` with groups of
-    /// 64 through variant `c`. The caller checks [`routes`] and that `c`
-    /// divides its work into whole simdgroups.
-    #[doc(hidden)]
-    pub fn matvec_q4_fast_with(
+    /// Validates a weight and dimensions for the Q4 fast matvec kernel.
+    fn check_q4_weight_spec(
+        dtype: DType,
+        weight_group: Option<usize>,
+        group: u32,
+        k: u32,
+        caller: &str,
+    ) -> Result<(), String> {
+        if dtype != DType::Q4 {
+            return Err(format!("{caller}: expected Q4 weight, got {dtype:?}"));
+        }
+        if group < 32 || !k.is_multiple_of(group) {
+            return Err(format!(
+                "{caller}: group {group} must be at least 32 and divide k={k}"
+            ));
+        }
+        if weight_group != Some(group as usize) {
+            return Err(format!(
+                "{caller}: weight group {weight_group:?} does not match config group {group}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_q4_fast_config(
+        c: Q4FastConfig,
+        subgroups_supported: bool,
+        caller: &str,
+    ) -> Result<(), String> {
+        if c.rows == 0 {
+            return Err(format!("{caller}: rows must be at least 1"));
+        }
+        if c.simdgroups == 0 {
+            return Err(format!("{caller}: simdgroups must be at least 1"));
+        }
+        if c.blocks == 0 {
+            return Err(format!("{caller}: blocks must be at least 1"));
+        }
+        if c.rows.checked_mul(c.simdgroups).is_none() {
+            return Err(format!(
+                "{caller}: rows ({}) * simdgroups ({}) overflows u32",
+                c.rows, c.simdgroups
+            ));
+        }
+        if c.subgroup && !subgroups_supported {
+            return Err(format!(
+                "{caller}: subgroup reduction requested on a device without 32-lane subgroups"
+            ));
+        }
+        if !c.subgroup && c.rows > LANES {
+            return Err(format!(
+                "{caller}: without subgroups, rows ({}) must be at most {LANES}",
+                c.rows
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_q4_weight(b: &UnifiedTensor, group: u32, k: u32, caller: &str) -> Result<(), String> {
+        Self::check_q4_weight_spec(b.dtype, b.q4_group().map(|g| g.size()), group, k, caller)
+    }
+
+    /// Internal single-row fast Q4 matvec after `matmul_run` has checked layout.
+    pub(super) fn matvec_q4_fast_unchecked(
         &self,
         ctx: &WgpuContext,
         c: Q4FastConfig,
         (k, n): (u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
+        debug_assert_eq!(b.q4_group().map(|g| g.size()), Some(c.group as usize));
         let kernel = self.q4_fast_kernel(ctx, c);
         let params = uniform(ctx, bytemuck::cast_slice(&[k, n, 0, 0]));
         let label = KernelLabel {
@@ -472,6 +590,28 @@ impl ComputeEngine {
             grid(n.div_ceil(c.columns_per_group())),
         );
     }
+
+    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` through
+    /// variant `c`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `c` is invalid for this device (e.g. `rows == 0`,
+    /// `simdgroups == 0`, `blocks == 0`, or `rows > 32` without subgroups) or
+    /// if `b` is not a Q4 weight with group size `c.group` dividing `k`.
+    #[doc(hidden)]
+    pub fn matvec_q4_fast_with(
+        &self,
+        ctx: &WgpuContext,
+        c: Q4FastConfig,
+        dims: (u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> Result<(), String> {
+        Self::check_q4_fast_config(c, self.q4_fast_subgroups(ctx), "matvec_q4_fast_with")?;
+        Self::check_q4_weight(tensors[1], c.group, dims.0, "matvec_q4_fast_with")?;
+        self.matvec_q4_fast_unchecked(ctx, c, dims, tensors);
+        Ok(())
+    }
 }
 
 impl ComputeEngine {
@@ -482,9 +622,14 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         b: &UnifiedTensor,
         (m, k): (u32, u32),
-        max_rows: u32,
     ) -> bool {
-        (2..=max_rows).contains(&m) && self.q4_fast_routes(ctx, b, k)
+        let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
+        let most = if nvidia && self.coop_quant_active() {
+            ROUTED_ROWS_BESIDE_COOP
+        } else {
+            ROUTED_ROWS
+        };
+        (2..=most).contains(&m) && self.q4_fast_routes(ctx, b, k)
     }
 
     fn q4_rows_kernel(&self, ctx: &WgpuContext, c: Q4FastConfig, m: u32) -> Arc<Kernel> {
@@ -505,20 +650,21 @@ impl ComputeEngine {
         }))
     }
 
-    /// Records `out[M, N] = a[M, K] @ b[K, N]` for a 4-bit `b` with groups of
-    /// 64 and `M` rows from 2 to `MAX_ROWS`: each row has the sums of the
-    /// one-row kernel in the same order, and `b` is read once for all of them.
+    /// Records `out[M, N] = a[M, K] @ b[K, N]` for a 4-bit `b` that
+    /// [`q4_fast_routes`](Self::q4_fast_routes) takes, `MAX_ROWS` rows at a
+    /// time: each row has the sums of the one-row kernel in the same order,
+    /// and `b` is read once for the rows of a dispatch.
     pub(super) fn matvec_q4_rows(
         &self,
         ctx: &WgpuContext,
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
-        let config = self.q4_fast_config(ctx, n);
-        let rows = MAX_ROWS;
+        let group = b.q4_group().map_or(64, |g| g.size() as u32);
+        let config = self.q4_fast_config(ctx, n, group);
         let mut row0 = 0;
         while row0 < m {
-            let take = (m - row0).min(rows);
+            let take = (m - row0).min(MAX_ROWS);
             let kernel = self.q4_rows_kernel(ctx, config, take);
             let params = uniform(ctx, bytemuck::cast_slice(&[k, n, row0, 0]));
             let label = KernelLabel {
@@ -542,6 +688,34 @@ impl ComputeEngine {
             row0 += take;
         }
     }
+
+    /// Records `out[M, N] = a[M, K] @ b[K, N]` through the few-row 4-bit kernel
+    /// regardless of router heuristics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `m == 0` or `b` is not a Q4 weight with a valid group
+    /// size (`>= 32`) dividing `k`.
+    #[doc(hidden)]
+    pub fn matvec_q4_rows_into(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Err("matvec_q4_rows_into: m must be at least 1".to_string());
+        }
+        let group = tensors[1]
+            .q4_group()
+            .map(|g| g.size() as u32)
+            .ok_or_else(|| "matvec_q4_rows_into: expected Q4 weight".to_string())?;
+        Self::check_q4_weight(tensors[1], group, k, "matvec_q4_rows_into")?;
+        let config = self.q4_fast_config(ctx, n, group);
+        Self::check_q4_fast_config(config, self.q4_fast_subgroups(ctx), "matvec_q4_rows_into")?;
+        self.matvec_q4_rows(ctx, (m, k, n), tensors);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -562,15 +736,135 @@ mod tests {
             .expect("WGSL validate");
     }
 
+    /// The profile of a GPU with subgroups of `subgroup` threads.
+    fn profile(
+        (name, vendor): (&str, u32),
+        backend: wgpu::Backend,
+        subgroup: (u32, u32),
+    ) -> DeviceProfile {
+        let info = wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor,
+            device: 0,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: subgroup.0,
+            subgroup_max_size: subgroup.1,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        };
+        DeviceProfile::from_parts(
+            &info,
+            wgpu::Features::SUBGROUP,
+            &wgpu::Limits::default(),
+            &[],
+            false,
+        )
+    }
+
+    #[test]
+    fn the_router_uses_the_kernel_on_the_gpus_it_is_measured_on() {
+        let nvidia = ("NVIDIA RTX PRO 4500 Blackwell Server Edition", NVIDIA);
+        let apple = ("Apple M2", 0);
+        let (vulkan, metal) = (wgpu::Backend::Vulkan, wgpu::Backend::Metal);
+        let on = |gpu, backend, subgroup| Measured::of(&profile(gpu, backend, subgroup));
+        assert_eq!(on(nvidia, vulkan, (32, 32)), Some(Measured::Nvidia));
+        assert_eq!(on(apple, metal, (4, 64)), Some(Measured::Apple));
+        // Another backend, subgroups that are not fixed at 32, a software adapter.
+        assert_eq!(on(nvidia, wgpu::Backend::Dx12, (32, 32)), None);
+        assert_eq!(on(nvidia, vulkan, (32, 64)), None);
+        assert_eq!(on(("llvmpipe", 0x10005), vulkan, (8, 8)), None);
+
+        let q4 = DType::Q4;
+        for group in [32, 64, 128, 256] {
+            assert_eq!(Measured::Nvidia.routes(q4, Some(group), 6656), group == 256);
+            assert_eq!(Measured::Apple.routes(q4, Some(group), 6656), group == 64);
+        }
+        // A group that a thread's 32 codes do not fit, or that does not divide K.
+        assert!(!Measured::Nvidia.routes(q4, Some(16), 6656));
+        assert!(!Measured::Nvidia.routes(q4, Some(256), 6656 + 64));
+        assert!(!Measured::Nvidia.routes(DType::FP16, None, 6656));
+
+        // Direct validation rejects group < 32, k not divisible by group, wrong dtype, or mismatch.
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 64, 256, "t").is_ok());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(16), 16, 256, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 64, 260, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 128, 256, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(DType::FP16, None, 64, 256, "t").is_err());
+
+        // Config validation refuses blocks=0, rows=0, simdgroups=0, and rows>32 without subgroups.
+        let valid = Q4FastConfig {
+            rows: 4,
+            simdgroups: 2,
+            blocks: 1,
+            subgroup: false,
+            group: 256,
+        };
+        assert!(ComputeEngine::check_q4_fast_config(valid, false, "t").is_ok());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig { blocks: 0, ..valid },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(
+            ComputeEngine::check_q4_fast_config(Q4FastConfig { rows: 0, ..valid }, true, "t")
+                .is_err()
+        );
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                simdgroups: 0,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: false,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_ok());
+    }
+
     #[test]
     fn single_and_few_row_variants_validate_in_uniform_and_immediates_forms() {
         for subgroup in [false, true] {
-            for rows in [4, 8] {
+            for (rows, group) in [(4, 64), (8, 64), (4, 32), (8, 256)] {
                 let c = Q4FastConfig {
                     rows,
                     simdgroups: 2,
                     blocks: 1,
                     subgroup,
+                    group,
                 };
                 let single = source(c);
                 validate(&single, subgroup);

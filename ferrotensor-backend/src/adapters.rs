@@ -162,6 +162,9 @@ impl CoopDefault {
     }
 }
 
+/// The PCI vendor id of NVIDIA.
+pub(crate) const NVIDIA: u32 = 0x10de;
+
 /// Whether an adapter is one the cooperative kernels were measured on and
 /// may run by default: Vulkan on an NVIDIA GPU (PCI vendor 0x10de) whose
 /// subgroups all have 32 threads and that offers 16x16x16 f16 fragments
@@ -183,7 +186,7 @@ pub fn coop_default_allowed(
         })
     };
     match backend {
-        wgpu::Backend::Vulkan => vendor == 0x10de && subgroup_sizes == (32, 32) && has(16),
+        wgpu::Backend::Vulkan => vendor == NVIDIA && subgroup_sizes == (32, 32) && has(16),
         wgpu::Backend::Metal => name.starts_with("Apple") && has(8),
         _ => false,
     }

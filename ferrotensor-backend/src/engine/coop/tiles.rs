@@ -169,6 +169,22 @@ impl CoopTile {
         Self::T32X32_W16X16_K64_DB,
     ];
 
+    /// The 16x64 tile of 16x16 per subgroup, K 64, one staging buffer, register
+    /// prefetch.
+    pub(super) const T16X64_W16X16_K64_PF1: Self = Self::prefetching(16, 64, (16, 16), 64, false);
+
+    /// The 32x256 tile of 32x64 per subgroup, K 32, one staging buffer, register
+    /// prefetch.
+    pub(super) const T32X256_W32X64_K32_PF1: Self = Self::prefetching(32, 256, (32, 64), 32, false);
+
+    /// The tiles for products of up to 32 rows against a 4-bit weight, such as
+    /// a pass that checks a block of drafted tokens. Such a product reads the
+    /// weight once for all its rows: the tiles are 16 or 32 rows high and wide
+    /// in N, hold little workgroup memory for the codes they load, and prefetch.
+    /// They are kept apart from [`ALL`](Self::ALL) as
+    /// [`PIPELINED`](Self::PIPELINED) is.
+    pub const FEW_ROWS: [Self; 2] = [Self::T16X64_W16X16_K64_PF1, Self::T32X256_W32X64_K32_PF1];
+
     /// The tiles the Metal router can pick that are in neither
     /// [`ALL`](Self::ALL) nor [`PIPELINED`](Self::PIPELINED). They are kept
     /// apart because the pinned source hashes of the NVIDIA kernels walk `ALL`
@@ -176,11 +192,12 @@ impl CoopTile {
     /// the other two lists.
     pub const METAL_ONLY: [Self; 1] = [Self::T64X32_W32X16_K32];
 
-    /// Every tile of `ALL`, `PIPELINED` and `METAL_ONLY`.
+    /// Every tile of `ALL`, `PIPELINED`, `FEW_ROWS` and `METAL_ONLY`.
     pub fn every() -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
             .chain(Self::PIPELINED)
+            .chain(Self::FEW_ROWS)
             .chain(Self::METAL_ONLY)
     }
 

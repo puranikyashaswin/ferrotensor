@@ -417,9 +417,11 @@ struct KvCacheArgs {
     /// for `--sample-prompt`). f16 halves the cache and attention still adds
     /// in f32; each cached key and value is rounded to f16, so logits differ
     /// slightly from an f32 cache. A layer the split decode kernel cannot
-    /// read (a head size off a multiple of 4 or above 128, more than 8 query
-    /// heads per KV head), or a device without the adapter flag that the f16
-    /// loads need, keeps f32 either way.
+    /// read (a head size off a multiple of 4 or above 128, or a query head
+    /// count not divisible by the KV head count), or a device without the
+    /// adapter flag that the f16 loads need, keeps f32 either way; groups
+    /// with more than 8 query heads per KV head are split into equal parts
+    /// of at most 8 query heads.
     #[arg(long)]
     f32_kv_cache: bool,
 }
@@ -459,8 +461,9 @@ struct Q4Args {
         requires = "q4_weights"
     )]
     q4_skip: Vec<String>,
-    /// With --q4-weights: weights per scale and minimum: 16, 32, 64 or 128
-    /// (4 + 32 / N bits per weight). Default 64.
+    /// With --q4-weights: weights per scale and minimum: 16, 32, 64, 128 or 256
+    /// (4 + 32 / N bits per weight). Default 64. Larger groups (128, 256) trade
+    /// higher decode speed for higher quantization loss than group 64.
     #[arg(long, value_name = "N", value_parser = parse_q4_group, requires = "q4_weights")]
     q4_group: Option<Q4Group>,
 }
@@ -5510,12 +5513,20 @@ mod tests {
             for alone in [&flags[1..3], &flags[3..5], &flags[5..]] {
                 assert!(parse(&with(alone)).is_err(), "{alone:?} needs --q4-weights");
             }
-            for bad in ["48", "256", "x"] {
+            for bad in ["48", "512", "x"] {
                 let err = parse(&with(&["--q4-weights", "--q4-group", bad]))
                     .unwrap_err()
                     .to_string();
                 assert!(err.contains("--q4-group"), "{err}");
             }
+            assert_eq!(
+                model(&with(&["--q4-weights", "--q4-group", "256"])).q4_selection(),
+                Some(Q4Selection {
+                    group: Q4Group::new(256).unwrap(),
+                    ..Q4Selection::default()
+                }),
+                "{cmd:?}"
+            );
         }
     }
 

@@ -18,6 +18,8 @@
 mod common;
 #[path = "common/gpu_lock.rs"]
 mod gpu_lock;
+#[path = "support/mod.rs"]
+mod support;
 
 use common::attention::{cpu_attention, cpu_attention_backward, cpu_attention_lse};
 use ferrotensor_backend::q4::{self, Q4Group};
@@ -106,17 +108,10 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     t
 }
 
-/// Largest |got - want| over the largest |want|.
+/// Largest |got - want| over the largest |want|, returning infinity on any
+/// non-finite element.
 fn max_rel_error(got: &[f32], want: &[f64]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    let mut max_err = 0.0f64;
-    let mut max_ref = 0.0f64;
-    for (&g, &w) in got.iter().zip(want) {
-        assert!(g.is_finite(), "non-finite output {g}");
-        max_err = max_err.max((f64::from(g) - w).abs());
-        max_ref = max_ref.max(w.abs());
-    }
-    max_err / max_ref.max(f64::MIN_POSITIVE)
+    support::max_rel_diff_f64(got, want, f64::MIN_POSITIVE)
 }
 
 /// Runs the coop kernel on `a[M, K]` and `b[K, N]` (uploaded as `[N, K]`
@@ -1555,7 +1550,7 @@ fn coop_grouped_raster_is_bit_identical_to_the_column_fastest_order() {
         return;
     }
     let dump = std::env::temp_dir().join(format!("ferrotensor-raster-{}.bin", std::process::id()));
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             name,
@@ -1565,9 +1560,22 @@ fn coop_grouped_raster_is_bit_identical_to_the_column_fastest_order() {
         ])
         .env("FERROTENSOR_RASTER_GROUP", "1")
         .env(RASTER_DUMP, &dump)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "the child run with group size 1 failed");
+    if !output.status.success() {
+        #[cfg(unix)]
+        let sig = std::os::unix::process::ExitStatusExt::signal(&output.status);
+        #[cfg(not(unix))]
+        let sig: Option<i32> = None;
+        panic!(
+            "the child run with group size 1 failed: status={} code={:?} signal={:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            output.status.code(),
+            sig,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
     let column_fastest = std::fs::read(&dump).unwrap();
     std::fs::remove_file(&dump).unwrap();
     assert_eq!(column_fastest.len(), bytes.len());
@@ -2005,18 +2013,20 @@ fn assert_within_contract(label: &str, got: &[f32], (want, bound): &(Vec<f64>, V
     assert_eq!(got.len(), want.len(), "{label}");
     for (i, ((&g, &w), &b)) in got.iter().zip(want).zip(bound).enumerate() {
         assert!(
-            (f64::from(g) - w).abs() <= b,
+            g.is_finite() && w.is_finite() && (f64::from(g) - w).abs() <= b,
             "{label} element {i}: got {g}, want {w} within {b:e}"
         );
     }
 }
 
-/// The shapes of the 4-bit and 8-bit kernel tests.
-const QUANT_SHAPES: [(usize, usize, usize); 4] = [
+/// The shapes of the 4-bit and 8-bit kernel tests (including `K % 256 == 0`).
+const QUANT_SHAPES: [(usize, usize, usize); 6] = [
     (32, 64, 64),   // aligned to 8, multiples of 16
     (37, 72, 80),   // unaligned M, K and N multiples of 8
     (25, 45, 53),   // unaligned M, K, N (the one-value loader)
     (130, 128, 96), // several tiles of rows
+    (16, 256, 64),  // K = 256 (multiple of group 256)
+    (37, 512, 128), // K = 512 (multiple of group 256)
 ];
 
 // The bound must be tight enough to tell the rounded weight from the weight
@@ -2088,6 +2098,140 @@ fn coop_q4_matches_the_f16_reference_across_layouts_groups_and_shapes() {
             }
         }
     }
+}
+
+/// Whether a non-transposed Q4 cooperative `(tile, split)` fits a device's
+/// workgroup thread, workgroup storage, and per-dimension dispatch limits.
+fn q4_config_fits_device(
+    tile: CoopTile,
+    (m, n, split): (u32, u32, u32),
+    (max_threads, max_bytes, max_groups): (u32, u32, u32),
+) -> bool {
+    let threads = (tile.bm / tile.wm) * (tile.bn / tile.wn) * 32;
+    // Non-transposed Q4 weights are stored `[N, K]`, so staging B is transposed.
+    let bytes = tile.workgroup_bytes(true);
+    let gx = n.div_ceil(tile.bn);
+    let gy = m.div_ceil(tile.bm);
+    threads <= max_threads
+        && bytes <= max_bytes
+        && gx <= max_groups
+        && gy <= max_groups
+        && split <= max_groups
+}
+
+/// The contract of the cooperative product against a 4-bit weight: `a` and every
+/// decoded weight rounded once to f16, summed in f32. So it is within the
+/// rounding of those sums of the f64 product of the f16-rounded operands, on
+/// every tile, with K whole and split.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile() {
+    let Some((_lock, g)) =
+        coop_gpu("coop_q4_is_the_product_of_the_f16_rounded_operands_on_every_tile")
+    else {
+        return;
+    };
+    // Groups of 256, as in Muse Glimmer 1.5's INT4 build, and of 32; rows and
+    // columns off every tile.
+    let (m, n) = (37, 300);
+    let groups = [(256usize, 1536usize), (32, 1504)];
+    let splits = [1u32, 3, 8];
+    let profile = g.ctx.profile();
+    let max_groups = g.ctx.device.limits().max_compute_workgroups_per_dimension;
+    let device_limits = (
+        profile.max_workgroup_threads,
+        profile.max_workgroup_storage_bytes,
+        max_groups,
+    );
+    let expected_fit: usize = groups.len()
+        * CoopTile::every()
+            .flat_map(|tile| splits.into_iter().map(move |split| (tile, split)))
+            .filter(|&(tile, split)| {
+                q4_config_fits_device(tile, (m as u32, n as u32, split), device_limits)
+            })
+            .count();
+    assert!(
+        expected_fit > 0,
+        "no Q4 cooperative configuration fits device limits {device_limits:?}"
+    );
+    let mut worst = 0f64;
+    let mut ran = 0;
+    for (seed, (size, k)) in groups.into_iter().enumerate() {
+        let group = Q4Group::new(size).unwrap();
+        let a = rand_vec(m * k, 1100 + seed as u64);
+        let w: Vec<f32> = rand_vec(k * n, 1110 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.02)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let w16 = f16_round(&q4::dequantize(&words, k, n, group));
+        let want = cpu_matmul(&f16_round(&a), &w16, (m, k, n));
+        let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
+        let w_t = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for tile in CoopTile::every() {
+            for split in splits {
+                let out = UnifiedTensor::zeros(&g.ctx, &[m, n]);
+                let config = Some(CoopConfig { tile, split });
+                let tensors = [&a_t, &w_t, &out];
+                let must_fit =
+                    q4_config_fits_device(tile, (m as u32, n as u32, split), device_limits);
+                let res = g.engine.matmul_coop_config_into(
+                    &g.ctx,
+                    false,
+                    tensors,
+                    config,
+                    Epilogue::STORE,
+                );
+                if !must_fit {
+                    assert!(
+                        res.is_err(),
+                        "{} split {split} G={size} exceeds device limits {device_limits:?} yet succeeded",
+                        tile.name()
+                    );
+                    continue;
+                }
+                res.unwrap_or_else(|e| {
+                    panic!(
+                        "{} split {split} G={size} fits device limits {device_limits:?} yet failed: {e}",
+                        tile.name()
+                    )
+                });
+                let got = pollster::block_on(out.to_vec(&g.ctx)).unwrap();
+                let err = max_rel_error(&got, &want);
+                let name = tile.name();
+                assert!(err < 1e-5, "{name} split {split} G={size}: {err:e}");
+                worst = worst.max(err);
+                ran += 1;
+            }
+        }
+    }
+    eprintln!("{ran}/{expected_fit} configurations: within {worst:.2e} of the f16-rounded product");
+    assert_eq!(
+        ran, expected_fit,
+        "expected {expected_fit} configurations to fit device limits {device_limits:?}, ran {ran}"
+    );
+}
+
+#[test]
+fn coop_q4_expected_fit_count_tracks_device_workgroup_storage_limits() {
+    let count = |max_threads, max_bytes| {
+        2usize
+            * CoopTile::every()
+                .flat_map(|tile| [1u32, 3, 8].into_iter().map(move |split| (tile, split)))
+                .filter(|&(tile, split)| {
+                    q4_config_fits_device(tile, (37, 300, split), (max_threads, max_bytes, 65_535))
+                })
+                .count()
+    };
+    // 32 KiB workgroup storage (Apple Metal): 13 tiles * 3 splits * 2 groups = 78.
+    let fit_32k = count(1024, 32_768);
+    assert_eq!(fit_32k, 78);
+    // 48 KiB workgroup storage (desktop Vulkan / NVIDIA): more tiles fit than at 32 KiB.
+    let fit_48k = count(1024, 49_152);
+    assert!(
+        fit_48k > fit_32k,
+        "48 KiB ({fit_48k}) must exceed 32 KiB ({fit_32k})"
+    );
 }
 
 #[test]
