@@ -131,7 +131,10 @@ struct TensorData {
     buffer: Arc<Buffer>,
     size_in_bytes: u64,
     pool: Option<Arc<BufferPool>>,
-    /// Counted in the context's memory tracker; `None` only while dropping.
+    /// Creation rank of `buffer` in `pool` (0 for unpooled tensors).
+    pool_rank: u64,
+    /// Counted in the context's memory tracker; `None` while dropping or for
+    /// the shared untracked [`UnifiedTensor::unread_stub`].
     memory: Option<Allocation>,
     /// Evicts the buffer when the tensor owns it and drops it.
     bind_groups: Arc<BindGroupCache>,
@@ -147,6 +150,18 @@ impl TensorData {
         buffer: Arc<Buffer>,
         size_in_bytes: u64,
         pool: Option<Arc<BufferPool>>,
+        shape: &[usize],
+        dtype: DType,
+    ) -> Self {
+        Self::new_with_rank(context, buffer, size_in_bytes, pool, 0, shape, dtype)
+    }
+
+    fn new_with_rank(
+        context: &WgpuContext,
+        buffer: Arc<Buffer>,
+        size_in_bytes: u64,
+        pool: Option<Arc<BufferPool>>,
+        pool_rank: u64,
         shape: &[usize],
         dtype: DType,
     ) -> Self {
@@ -173,6 +188,7 @@ impl TensorData {
             buffer,
             size_in_bytes,
             pool,
+            pool_rank,
             memory: Some(memory),
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
@@ -187,7 +203,11 @@ impl Drop for TensorData {
         // (or, past its cap, as awaiting GPU).
         drop(self.memory.take());
         match &self.pool {
-            Some(pool) => pool.return_buffer(self.buffer.size(), self.buffer.clone()),
+            Some(pool) => pool.return_buffer_with_rank(
+                self.buffer.size(),
+                self.pool_rank,
+                self.buffer.clone(),
+            ),
             None => {
                 self.bind_groups.evict(&self.buffer);
                 if let Some(pins) = &self.pins {
@@ -263,6 +283,43 @@ impl UnifiedTensor {
         Self::empty_with_dtype(context, shape, DType::FP32)
     }
 
+    /// A shared 1-element zeroed `f32` placeholder reporting `shape`, without
+    /// drawing from the buffer pool or adding per-call memory tracker entries.
+    ///
+    /// # Read-only / non-GPU-access contract
+    ///
+    /// The underlying 4-byte buffer is shared across every unread placeholder
+    /// on `context`. Callers must never bind it to a GPU kernel (read-only or
+    /// read-write storage) or copy into it; debug builds assert this in
+    /// [`ComputeEngine`](crate::ComputeEngine).
+    pub fn unread_stub(context: &WgpuContext, shape: &[usize]) -> Self {
+        let base = context.stub_f32.get_or_init(|| {
+            let buffer = Arc::new(context.zeroed_buffer("Unread Stub", 4));
+            let data = TensorData {
+                buffer,
+                size_in_bytes: 4,
+                pool: None,
+                pool_rank: 0,
+                memory: None,
+                bind_groups: Arc::clone(context.pool.bind_groups()),
+                pins: None,
+                host: None,
+            };
+            Self {
+                data: Arc::new(data),
+                shape: vec![1],
+                dtype: DType::FP32,
+                q4_group: None,
+            }
+        });
+        Self {
+            data: Arc::clone(&base.data),
+            shape: shape.to_vec(),
+            dtype: DType::FP32,
+            q4_group: None,
+        }
+    }
+
     /// An uninitialised tensor of `dtype` drawn from the buffer pool.
     pub fn empty_with_dtype(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
@@ -270,13 +327,14 @@ impl UnifiedTensor {
             "empty_with_dtype: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.pool.get(&context.device, size_in_bytes);
+        let (buffer, pool_rank) = context.pool.get_with_rank(&context.device, size_in_bytes);
         Self {
-            data: Arc::new(TensorData::new(
+            data: Arc::new(TensorData::new_with_rank(
                 context,
                 buffer,
                 size_in_bytes,
                 Some(context.pool.clone()),
+                pool_rank,
                 shape,
                 dtype,
             )),
@@ -286,9 +344,11 @@ impl UnifiedTensor {
         }
     }
 
-    /// An uninitialised tensor of `dtype` in a buffer of its own, outside the
-    /// buffer pool: dropping the tensor frees the memory once the GPU has run
-    /// the work recorded before the drop.
+    /// A zero-initialised tensor of `dtype` in an exact-size buffer of its own,
+    /// outside the buffer pool: dropping the tensor frees the memory once the
+    /// GPU has run the work recorded before the drop. Suitable for long-lived
+    /// state (such as flat optimizer moments) that should neither take
+    /// oversized pooled buffers nor count against transient activation pools.
     pub fn empty_unpooled(context: &WgpuContext, shape: &[usize], dtype: DType) -> Self {
         assert!(
             dtype != DType::Q4 && dtype != DType::Q8,
@@ -437,6 +497,42 @@ impl UnifiedTensor {
             }
             Self::from_bytes(context, &bytes, shape)
         }
+    }
+
+    /// Uploads small per-step `u32` metadata (such as token ids or scatter
+    /// indices) into a pooled GPU buffer through reused upload staging buffers,
+    /// falling back to [`from_u32`](Self::from_u32) when work is held or the
+    /// payload is empty or large.
+    pub fn from_u32_pooled(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        if !data.is_empty() && data.len() <= (1 << 18) && !context.is_held() {
+            let bytes: &[u8] = bytemuck::cast_slice(data);
+            let tensor = Self::empty(context, shape);
+            if tensor.size_in_bytes() as usize == bytes.len()
+                && context.upload_staged(tensor.buffer(), 0, bytes).is_ok()
+            {
+                return tensor;
+            }
+        }
+        Self::from_u32(context, data, shape)
+    }
+
+    /// Uploads small per-step `f32` metadata (such as per-row loss weights)
+    /// into a pooled GPU buffer through reused upload staging buffers, falling
+    /// back to [`new`](Self::new) when work is held or the payload is empty or
+    /// large.
+    pub fn from_f32_pooled(context: &WgpuContext, data: &[f32], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        if !data.is_empty() && data.len() <= (1 << 18) && !context.is_held() {
+            let bytes: &[u8] = bytemuck::cast_slice(data);
+            let tensor = Self::empty(context, shape);
+            if tensor.size_in_bytes() as usize == bytes.len()
+                && context.upload_staged(tensor.buffer(), 0, bytes).is_ok()
+            {
+                return tensor;
+            }
+        }
+        Self::new(context, data, shape)
     }
 
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,

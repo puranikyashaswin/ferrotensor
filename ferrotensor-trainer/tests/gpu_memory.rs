@@ -221,9 +221,9 @@ fn check_memory_report(fused: bool) {
                 // Beside the moments the packed gradients and the new
                 // weights, in the same padded layout.
                 MemoryCategory::OptimizerState => (2 * moments, 4),
-                // Of the 99 activations the pass made, 17 were dropped before
-                // backward and 9 released by it so far.
-                MemoryCategory::Activations if fused => (88_244, 73),
+                // Unread graph inputs share the untracked one-element stub
+                // rather than allocating per-edge pooled activation buffers.
+                MemoryCategory::Activations if fused => (88_064, 28),
                 // Gradients inside the MLP: one of rows x HIDDEN floats and
                 // three of rows x FFN.
                 MemoryCategory::BackwardScratch if fused => {

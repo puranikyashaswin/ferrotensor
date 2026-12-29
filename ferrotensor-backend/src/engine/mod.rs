@@ -1012,9 +1012,25 @@ impl ComputeEngine {
             // size the buffer is reused for.
             let (buffer, size) = match arg.arg() {
                 ArgRef::Buffer(buffer) if exact_sizes => {
+                    debug_assert!(
+                        ctx.stub_f32
+                            .get()
+                            .is_none_or(|stub| stub.buffer() != buffer),
+                        "unread_stub must not be bound to GPU kernel `{}` (binding {binding})",
+                        kernel.entry_point
+                    );
                     (buffer, ctx.pool.bound_size(buffer).unwrap_or(0))
                 }
-                ArgRef::Buffer(buffer) => (buffer, 0),
+                ArgRef::Buffer(buffer) => {
+                    debug_assert!(
+                        ctx.stub_f32
+                            .get()
+                            .is_none_or(|stub| stub.buffer() != buffer),
+                        "unread_stub must not be bound to GPU kernel `{}` (binding {binding})",
+                        kernel.entry_point
+                    );
+                    (buffer, 0)
+                }
                 ArgRef::Params(params) if self.immediates => {
                     immediates = Some(params.data.clone());
                     continue;
@@ -1112,6 +1128,12 @@ impl ComputeEngine {
         if bytes == 0 {
             return;
         }
+        debug_assert!(
+            ctx.stub_f32
+                .get()
+                .is_none_or(|stub| stub.buffer() != dst.buffer()),
+            "unread_stub must not be used as a copy destination"
+        );
         ctx.record(|encoder| {
             encoder.copy_buffer_to_buffer(
                 src.buffer(),

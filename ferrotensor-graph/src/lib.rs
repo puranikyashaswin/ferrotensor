@@ -466,6 +466,11 @@ impl AutogradNode for MatMulBtHalfNode {
         vec![self.x.clone(), self.table.clone()]
     }
 
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.x);
+        f(&self.table);
+    }
+
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // An input that needs no gradient gets a placeholder that backward
         // never reads.
@@ -475,14 +480,14 @@ impl AutogradNode for MatMulBtHalfNode {
             engine.matmul_f16b(ctx, grad, &self.half, &g);
             g
         } else {
-            UnifiedTensor::empty(ctx, &[1])
+            UnifiedTensor::unread_stub(ctx, &[1])
         };
         let grad_table = if self.table.requires_grad {
             let g = UnifiedTensor::empty(ctx, &self.table.data.shape);
             engine.matmul_at_mixed_into(ctx, grad, &self.x.data, &g, Epilogue::STORE);
             g
         } else {
-            UnifiedTensor::empty(ctx, &[1])
+            UnifiedTensor::unread_stub(ctx, &[1])
         };
         vec![grad_x, grad_table]
     }

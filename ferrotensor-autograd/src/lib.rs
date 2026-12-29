@@ -162,6 +162,26 @@ pub trait AutogradNode {
     ) -> Result<Vec<UnifiedTensor>, BackwardError> {
         Ok(self.backward(grad, engine))
     }
+    /// Visits each tensor in [`inputs`](Self::inputs) by reference without
+    /// allocating or cloning a `Vec<Tensor>`. Built-in nodes override this so
+    /// graph recording and backward walks avoid temporary `Tensor` clones.
+    #[doc(hidden)]
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        for input in self.inputs() {
+            f(&input);
+        }
+    }
+    /// Whether any tensor in [`inputs`](Self::inputs) requires a gradient.
+    #[doc(hidden)]
+    fn any_input_requires_grad(&self) -> bool {
+        let mut needed = false;
+        self.visit_inputs(&mut |input| {
+            if input.requires_grad {
+                needed = true;
+            }
+        });
+        needed
+    }
     /// The graph's record of this op. [`Tensor::with_creator`] makes it; no
     /// other node has one.
     #[doc(hidden)]
@@ -239,7 +259,7 @@ impl Tensor {
         if !GRAD_ENABLED.with(Cell::get) {
             return Self::frozen(ctx, data);
         }
-        let requires_grad = creator.inputs().iter().any(|t| t.requires_grad);
+        let requires_grad = creator.any_input_requires_grad();
         let creator = if creator.recorded().is_some() {
             creator
         } else {
@@ -288,7 +308,13 @@ impl Tensor {
         if self.creator.is_none() {
             return self.clone();
         }
-        Edge::of(self).tensor()
+        Tensor {
+            data: Arc::new(UnifiedTensor::unread_stub(&self.ctx, &self.data.shape)),
+            grad: self.grad.clone(),
+            ctx: self.ctx.clone(),
+            creator: self.creator.clone(),
+            requires_grad: self.requires_grad,
+        }
     }
 
     /// The input of a matmul against `weight`, as the node should store it:
@@ -439,6 +465,10 @@ impl AutogradNode for MatMulNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.a.clone(), self.b.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // Inputs that need no gradient get a placeholder that backward
@@ -453,14 +483,14 @@ impl AutogradNode for MatMulNode {
             }
             g
         } else {
-            UnifiedTensor::empty(&self.a.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.a.ctx, &[1])
         };
         let grad_b = if self.b.requires_grad {
             let g = UnifiedTensor::empty(&self.b.ctx, &self.b.data.shape);
             engine.matmul_at(&self.a.ctx, &self.a.data, grad, &g);
             g
         } else {
-            UnifiedTensor::empty(&self.b.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.b.ctx, &[1])
         };
         vec![grad_a, grad_b]
     }
@@ -493,6 +523,10 @@ impl AutogradNode for MatMulBtNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.a.clone(), self.b.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // As in MatMulNode, an input that needs no gradient gets a
@@ -507,7 +541,7 @@ impl AutogradNode for MatMulBtNode {
             }
             g
         } else {
-            UnifiedTensor::empty(&self.a.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.a.ctx, &[1])
         };
         let grad_b = if self.b.requires_grad {
             // dB[N, K] = grad[M, N]^T @ a[M, K]
@@ -515,7 +549,7 @@ impl AutogradNode for MatMulBtNode {
             engine.matmul_at(&self.a.ctx, grad, &self.a.data, &g);
             g
         } else {
-            UnifiedTensor::empty(&self.b.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.b.ctx, &[1])
         };
         vec![grad_a, grad_b]
     }
@@ -551,6 +585,10 @@ impl AutogradNode for MatMulHalfNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.x.clone(), self.w.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.x);
+        f(&self.w);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // Inputs that need no gradient get a placeholder that backward
@@ -560,14 +598,14 @@ impl AutogradNode for MatMulHalfNode {
             engine.matmul_bt_f16b(&self.x.ctx, grad, &self.half, &g);
             g
         } else {
-            UnifiedTensor::empty(&self.x.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.x.ctx, &[1])
         };
         let grad_w = if self.w.requires_grad {
             let g = UnifiedTensor::empty(&self.w.ctx, &self.w.data.shape);
             engine.matmul_at_mixed_into(&self.x.ctx, &self.x.data, grad, &g, Epilogue::STORE);
             g
         } else {
-            UnifiedTensor::empty(&self.w.ctx, &[1])
+            UnifiedTensor::unread_stub(&self.w.ctx, &[1])
         };
         vec![grad_x, grad_w]
     }
@@ -696,13 +734,22 @@ impl AutogradNode for LoraMatMulNode {
             self.b.clone(),
         ]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.x);
+        f(&self.w);
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.x.ctx;
         // Inputs that need no gradient get a placeholder, as in MatMulNode.
         let slot = |t: &Tensor| {
-            let shape: &[usize] = if t.requires_grad { &t.data.shape } else { &[1] };
-            UnifiedTensor::empty(ctx, shape)
+            if t.requires_grad {
+                UnifiedTensor::empty(ctx, &t.data.shape)
+            } else {
+                UnifiedTensor::unread_stub(ctx, &[1])
+            }
         };
         let (grad_x, grad_w, grad_a, grad_b) =
             (slot(&self.x), slot(&self.w), slot(&self.a), slot(&self.b));
@@ -778,6 +825,10 @@ impl AutogradNode for AddNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.a.clone(), self.b.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // Both gradients equal `grad`, so an op's output gets `grad` itself:
@@ -808,6 +859,10 @@ impl AutogradNode for MulNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.a.clone(), self.b.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_a = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
@@ -835,6 +890,9 @@ impl AutogradNode for ScaleNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
@@ -855,6 +913,10 @@ impl AutogradNode for SubNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.a.clone(), self.b.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.a);
+        f(&self.b);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_a = UnifiedTensor::empty(&self.a.ctx, &self.a.data.shape);
@@ -873,6 +935,9 @@ impl AutogradNode for SiLUNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
@@ -889,6 +954,9 @@ pub struct ReluNode {
 impl AutogradNode for ReluNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -907,6 +975,9 @@ impl AutogradNode for GeluTanhNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
@@ -923,6 +994,9 @@ pub struct GeluErfNode {
 impl AutogradNode for GeluErfNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -943,6 +1017,9 @@ impl AutogradNode for SoftmaxNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_in = UnifiedTensor::empty(&self.input.ctx, &self.input.data.shape);
@@ -961,6 +1038,9 @@ pub struct ReshapeNode {
 impl AutogradNode for ReshapeNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, _engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -1045,6 +1125,9 @@ impl AutogradNode for RoPENode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         // The gradient of a rotation is the inverse rotation; it is written
@@ -1101,6 +1184,10 @@ pub struct RMSNormNode {
 impl AutogradNode for RMSNormNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone(), self.weight.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+        f(&self.weight);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -1170,6 +1257,11 @@ impl AutogradNode for LayerNormNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone(), self.weight.clone(), self.bias.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+        f(&self.weight);
+        f(&self.bias);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
@@ -1177,8 +1269,11 @@ impl AutogradNode for LayerNormNode {
         // A frozen parameter's gradient is never read, so its sum over rows
         // is skipped; its slot in the result is a one-element placeholder.
         let slot = |t: &Tensor| {
-            let shape: &[usize] = if t.requires_grad { &t.data.shape } else { &[1] };
-            UnifiedTensor::empty(ctx, shape)
+            if t.requires_grad {
+                UnifiedTensor::empty(ctx, &t.data.shape)
+            } else {
+                UnifiedTensor::unread_stub(ctx, &[1])
+            }
         };
         let (grad_w, grad_b) = (slot(&self.weight), slot(&self.bias));
         engine.layer_norm_backward(
@@ -1208,6 +1303,9 @@ impl AutogradNode for SelectTokenNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
@@ -1228,6 +1326,9 @@ pub struct EmbeddingNode {
 impl AutogradNode for EmbeddingNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.table.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.table);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     #[expect(
@@ -1268,6 +1369,9 @@ impl AutogradNode for GpuEmbeddingNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.table.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.table);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.table.ctx;
@@ -1275,7 +1379,7 @@ impl AutogradNode for GpuEmbeddingNode {
         // feed which row is built here and the gradient never comes back.
         let (index, slots) =
             ComputeEngine::embedding_scatter_index(&self.ids, self.table.data.shape[0]);
-        let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
+        let index_buf = UnifiedTensor::from_u32_pooled(ctx, &index, &[index.len()]);
         let table_grad = UnifiedTensor::empty(ctx, &self.table.data.shape);
         engine.embedding_scatter(ctx, grad, &index_buf, slots, &table_grad);
         vec![table_grad]
@@ -1293,10 +1397,13 @@ impl AutogradNode for ScatterRowsNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.input.ctx;
-        let id_buf = UnifiedTensor::from_u32(ctx, &self.rows, &[self.rows.len()]);
+        let id_buf = UnifiedTensor::from_u32_pooled(ctx, &self.rows, &[self.rows.len()]);
         let input_grad = UnifiedTensor::empty(ctx, &self.input.data.shape);
         engine.embedding_gather(ctx, grad, &id_buf, &input_grad);
         vec![input_grad]
@@ -1313,6 +1420,10 @@ pub struct MSELossNode {
 impl AutogradNode for MSELossNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.pred.clone(), self.target.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.pred);
+        f(&self.target);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     #[expect(
@@ -1350,6 +1461,9 @@ pub struct CrossEntropyLossNode {
 impl AutogradNode for CrossEntropyLossNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.logits.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.logits);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     #[expect(
@@ -1389,6 +1503,10 @@ impl AutogradNode for SiLUGateNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.up.clone(), self.gate.clone()]
     }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.up);
+        f(&self.gate);
+    }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let grad_up = UnifiedTensor::empty(&self.up.ctx, &self.up.data.shape);
@@ -1417,6 +1535,11 @@ pub struct Conv1dNode {
 impl AutogradNode for Conv1dNode {
     fn inputs(&self) -> Vec<Tensor> {
         vec![self.input.clone(), self.weight.clone(), self.bias.clone()]
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+        f(&self.weight);
+        f(&self.bias);
     }
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -1475,6 +1598,11 @@ pub struct CheckpointedNode {
 impl AutogradNode for CheckpointedNode {
     fn inputs(&self) -> Vec<Tensor> {
         self.inputs.clone()
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        for input in &self.inputs {
+            f(input);
+        }
     }
 
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
@@ -1535,7 +1663,7 @@ impl AutogradNode for CheckpointedNode {
             .map(|leaf| {
                 if !leaf.requires_grad {
                     // Never read: backward skips inputs that need no gradient.
-                    return UnifiedTensor::empty(&leaf.ctx, &[1]);
+                    return UnifiedTensor::unread_stub(&leaf.ctx, &[1]);
                 }
                 leaf.grad
                     .borrow()
@@ -2143,7 +2271,7 @@ impl Tensor {
             return Self::embedding(table, &host, rows);
         }
         let ctx = &table.ctx;
-        let id_buf = UnifiedTensor::from_u32(ctx, &ids, &[ids.len()]);
+        let id_buf = UnifiedTensor::from_u32_pooled(ctx, &ids, &[ids.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[rows.len(), seq_len, hidden]);
         engine.embedding_gather(ctx, &table.data, &id_buf, &out_data);
         if !table.requires_grad {
@@ -2171,7 +2299,7 @@ impl Tensor {
         }
         let table = Tensor::reshape(input, &[flat, hidden]);
         let ctx = &table.ctx;
-        let id_buf = UnifiedTensor::from_u32(ctx, rows, &[rows.len()]);
+        let id_buf = UnifiedTensor::from_u32_pooled(ctx, rows, &[rows.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[rows.len(), hidden]);
         engine.embedding_gather(ctx, &table.data, &id_buf, &out_data);
         let node = Arc::new(GpuEmbeddingNode {
@@ -2202,7 +2330,7 @@ impl Tensor {
         }
         let ctx = &input.ctx;
         let (index, slots) = ComputeEngine::embedding_scatter_index(rows, total);
-        let index_buf = UnifiedTensor::from_u32(ctx, &index, &[index.len()]);
+        let index_buf = UnifiedTensor::from_u32_pooled(ctx, &index, &[index.len()]);
         let out_data = UnifiedTensor::empty(ctx, &[total, hidden]);
         engine.embedding_scatter(ctx, &input.data, &index_buf, slots, &out_data);
         let node = Arc::new(ScatterRowsNode {
@@ -2404,6 +2532,14 @@ impl AutogradNode for FlashAttentionNode {
             inputs.push(m.clone());
         }
         inputs
+    }
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.q);
+        f(&self.k);
+        f(&self.v);
+        if let Some(m) = &self.mask {
+            f(m);
+        }
     }
 
     /// Gradients for each of [`inputs`](AutogradNode::inputs), in order.
@@ -2891,8 +3027,11 @@ impl AdamW {
         }
         self.spill_flat();
         let total = [layout.total()];
-        let m = UnifiedTensor::zeros_on_gpu(ctx, &total);
-        let v = UnifiedTensor::zeros_on_gpu(ctx, &total);
+        // Permanent optimizer moments stay unpooled and exact-size (zeroed on
+        // creation) so they never claim oversized activation buffers or count
+        // against transient working-set pool budgets.
+        let m = UnifiedTensor::empty_unpooled(ctx, &total, DType::FP32);
+        let v = UnifiedTensor::empty_unpooled(ctx, &total, DType::FP32);
         for (i, key) in ptrs.iter().enumerate() {
             if let Some(old) = self.m_states.remove(key) {
                 self.engine.copy_into_flat(ctx, &old, &m, layout.offset(i));

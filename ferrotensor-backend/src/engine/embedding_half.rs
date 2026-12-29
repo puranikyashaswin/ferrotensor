@@ -98,6 +98,10 @@ impl ComputeEngine {
                 }
                 let to_u32 =
                     |n: usize| u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"));
+                let _ = vocab
+                    .checked_mul(hidden)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("{vocab} * {hidden} does not fit in a u32"))?;
                 let params = uniform(
                     ctx,
                     bytemuck::cast_slice(&[to_u32(hidden)?, to_u32(vocab)?, to_u32(elements)?, 0]),

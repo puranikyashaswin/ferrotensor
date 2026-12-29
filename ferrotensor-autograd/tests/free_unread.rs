@@ -189,15 +189,6 @@ fn the_graph_holds_the_unread_tensors_less() {
     let mem = ctx.memory();
     let logical = || mem.current().logical_bytes;
 
-    let stub_bytes = {
-        let before = logical();
-        let stub = UnifiedTensor::empty(ctx, &[1]);
-        let bytes = logical() - before;
-        drop(stub);
-        bytes
-    };
-    assert!(stub_bytes > 0);
-
     let l = leaves();
     ctx.synchronize();
     let base = logical();
@@ -214,14 +205,8 @@ fn the_graph_holds_the_unread_tensors_less() {
 
     // Unread after forward: the scaled input `s` (one buffer under its two
     // views), the frozen matmul's product `y` and the adapter's output. Six
-    // inputs became one-element stubs: `s` into the first reshape, its view
-    // into the second, the view into the matmul, `y` and `z` into adds, and
-    // the adapter's output into the last add.
+    // inputs became shared one-element stubs, holding no per-edge activation
+    // buffers.
     let unread = 3 * (T * K * 4) as u64;
-    let stubs = 6 * stub_bytes;
-    assert_eq!(
-        full - stubbed,
-        unread - stubs,
-        "full {full}, stubbed {stubbed}"
-    );
+    assert_eq!(full - stubbed, unread, "full {full}, stubbed {stubbed}");
 }

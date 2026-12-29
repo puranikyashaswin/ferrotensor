@@ -101,7 +101,12 @@ impl Staging {
         // per expert read) was most of the submits of a token.
         self.request_maps(Some(ctx.submit_count()));
         let mut free = self.buffers.iter().position(Buffer::is_mapped);
-        if free.is_none() && !self.buffers.is_empty() {
+        if free.is_none()
+            && self
+                .buffers
+                .iter()
+                .any(|b| matches!(b.phase, Phase::Requested(_)))
+        {
             // wgpu reports the mappings of finished copies only in a poll.
             ctx.poll().map_err(|e| e.to_string())?;
             free = self.buffers.iter().position(Buffer::is_mapped);

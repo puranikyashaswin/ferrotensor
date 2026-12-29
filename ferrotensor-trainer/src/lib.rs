@@ -731,7 +731,7 @@ impl Trainer {
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             backward_pass(&loss, &self.model.params(), &self.engine)?;
-            if self.defer_loss_readback {
+            if self.defer_loss_readback && self.step_in_accum + sequences < self.grad_accum_steps {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
@@ -787,6 +787,8 @@ impl Trainer {
         }
         let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        // The readback drained every submission recorded up to this point.
+        self.backward_mark = None;
         // The partial sums came last.
         let norm = partials
             .and_then(|_| read.pop())
@@ -1237,6 +1239,10 @@ impl AutogradNode for MaskedCrossEntropyNode {
         vec![self.input.clone()]
     }
 
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.input);
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "a readback fails only on device loss, and the caller has no error path"
@@ -1491,8 +1497,8 @@ fn ce_kernel(
 ) -> (UnifiedTensor, UnifiedTensor) {
     let rows = targets.len();
     let ctx = &logits.ctx;
-    let target_buf = UnifiedTensor::from_bytes(ctx, bytemuck::cast_slice(targets), &[rows]);
-    let weight_buf = UnifiedTensor::new(ctx, weights, &[rows]);
+    let target_buf = UnifiedTensor::from_u32_pooled(ctx, targets, &[rows]);
+    let weight_buf = UnifiedTensor::from_f32_pooled(ctx, weights, &[rows]);
     let grad = UnifiedTensor::empty(ctx, &logits.data.shape);
     let row_loss = UnifiedTensor::empty(ctx, &[rows]);
     engine.masked_cross_entropy_weighted(

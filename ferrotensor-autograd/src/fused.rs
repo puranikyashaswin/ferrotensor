@@ -28,8 +28,8 @@ use ferrotensor_backend::{
     AttentionOptions, ComputeEngine, DType, FusedA, FusedOut, FusedSpec, LoraGrad, LoraMirror,
     LoraProj, RopeFreqs, UnifiedTensor, WgpuContext, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK,
 };
-use std::cell::Cell;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Weak};
 
 /// Unwraps the result of a kernel call whose shapes were checked when the
 /// node was built.
@@ -396,6 +396,15 @@ impl FusedProjections {
         }
     }
 
+    /// Visits every tensor the group trains (`A`s then `B`s) by reference.
+    fn visit_adapter_tensors(&self, f: &mut dyn FnMut(&Tensor)) {
+        if let Some(l) = &self.lora {
+            for t in l.a.iter().chain(&l.b) {
+                f(t);
+            }
+        }
+    }
+
     /// The tensors the group trains: every `A`, then every `B`.
     fn adapter_tensors(&self) -> Vec<Tensor> {
         self.lora
@@ -417,37 +426,44 @@ impl FusedProjections {
         dys: &[&UnifiedTensor],
     ) {
         let x2 = x.data.reshaped(&[dys[0].shape[0], self.input_size()]);
-        let params = self.adapter_tensors();
         let size = |t: &UnifiedTensor| t.shape.iter().product::<usize>();
-        let in_place = !params.is_empty()
-            && params.iter().all(|p| {
-                p.grad
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|g| g.is_unique() && size(g) == size(&p.data))
-            });
-        let targets: Vec<UnifiedTensor> = params
-            .iter()
-            .map(|p| match p.grad.borrow().as_ref() {
-                Some(g) if in_place => g.clone(),
-                _ => UnifiedTensor::empty(ctx, &p.data.shape),
-            })
-            .collect();
+        let (targets, in_place) = match &self.lora {
+            Some(l) if !l.a.is_empty() => {
+                let in_place = l.a.iter().chain(&l.b).all(|p| {
+                    p.grad
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|g| g.is_unique() && size(g) == size(&p.data))
+                });
+                let targets: Vec<UnifiedTensor> =
+                    l.a.iter()
+                        .chain(&l.b)
+                        .map(|p| match p.grad.borrow().as_ref() {
+                            Some(g) if in_place => g.clone(),
+                            _ => UnifiedTensor::empty(ctx, &p.data.shape),
+                        })
+                        .collect();
+                (targets, in_place)
+            }
+            _ => (Vec::new(), false),
+        };
         let beta = if in_place { 1.0 } else { 0.0 };
         let x_grad = x.requires_grad.then_some(x);
-        let lora_targets = (!params.is_empty()).then_some((targets.as_slice(), beta));
+        let lora_targets = (!targets.is_empty()).then_some((targets.as_slice(), beta));
         self.backward(engine, ctx, &x2, u, dys, lora_targets, x_grad);
         if !in_place {
-            for (p, target) in params.iter().zip(targets) {
-                let mut slot = p.grad.borrow_mut();
-                *slot = Some(match slot.take() {
-                    Some(existing) => {
-                        let sum = UnifiedTensor::empty(ctx, &p.data.shape);
-                        engine.add(ctx, &existing, &target, &sum);
-                        sum
-                    }
-                    None => target,
-                });
+            if let Some(l) = &self.lora {
+                for (p, target) in l.a.iter().chain(&l.b).zip(targets) {
+                    let mut slot = p.grad.borrow_mut();
+                    *slot = Some(match slot.take() {
+                        Some(existing) => {
+                            let sum = UnifiedTensor::empty(ctx, &p.data.shape);
+                            engine.add(ctx, &existing, &target, &sum);
+                            sum
+                        }
+                        None => target,
+                    });
+                }
             }
         }
     }
@@ -483,7 +499,7 @@ impl FusedProjections {
             .grad
             .borrow_mut()
             .take()
-            .unwrap_or_else(|| UnifiedTensor::empty(ctx, &[1]));
+            .unwrap_or_else(|| UnifiedTensor::unread_stub(ctx, &[1]));
         (grad_x, targets)
     }
 }
@@ -538,7 +554,7 @@ pub struct FusedAttentionNode {
     stats: UnifiedTensor,
     /// For [`Tensor::fused_attention_rows`]: the padded rows of q, k, v and
     /// `out` that hold the real rows of `x`.
-    rows: Option<RowMap>,
+    rows: Option<Arc<RowMap>>,
 }
 
 /// Index buffers that move rows between the real rows of a batch padded on
@@ -555,17 +571,51 @@ struct RowMap {
     slots: usize,
 }
 
+struct CachedRowMap {
+    ctx_ptr: usize,
+    padded: usize,
+    rows: Vec<u32>,
+    map: Weak<RowMap>,
+}
+
+thread_local! {
+    /// Shares one `RowMap` across all transformer layers of a packed forward
+    /// pass without extending its GPU buffer lifetime past the step.
+    static LAST_ROW_MAP: RefCell<Option<CachedRowMap>> = const { RefCell::new(None) };
+}
+
 impl RowMap {
+    fn shared(ctx: &Arc<WgpuContext>, rows: &[u32], padded: usize) -> Arc<Self> {
+        let ctx_ptr = Arc::as_ptr(ctx) as usize;
+        if let Some(hit) = LAST_ROW_MAP.with(|cell| {
+            let cached = cell.borrow();
+            let entry = cached.as_ref()?;
+            if entry.ctx_ptr == ctx_ptr && entry.padded == padded && entry.rows.as_slice() == rows {
+                entry.map.upgrade()
+            } else {
+                None
+            }
+        }) {
+            return hit;
+        }
+        let built = Arc::new(Self::new(ctx, rows, padded));
+        LAST_ROW_MAP.with(|cell| {
+            *cell.borrow_mut() = Some(CachedRowMap {
+                ctx_ptr,
+                padded,
+                rows: rows.to_vec(),
+                map: Arc::downgrade(&built),
+            });
+        });
+        built
+    }
+
     fn new(ctx: &WgpuContext, rows: &[u32], padded: usize) -> Self {
         let (index, slots) = ComputeEngine::embedding_scatter_index(rows, padded);
-        let upload = |words: &[u32]| {
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            UnifiedTensor::from_bytes(ctx, &bytes, &[words.len()])
-        };
         Self {
             padded,
-            ids: upload(rows),
-            index: upload(&index),
+            ids: UnifiedTensor::from_u32_pooled(ctx, rows, &[rows.len()]),
+            index: UnifiedTensor::from_u32_pooled(ctx, &index, &[index.len()]),
             slots,
         }
     }
@@ -659,6 +709,11 @@ impl AutogradNode for FusedAttentionNode {
         inputs
     }
 
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.x);
+        self.proj.visit_adapter_tensors(f);
+    }
+
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
         let ctx = &self.x.ctx;
         let [dq, dk, dv] = self.qkv_grads(grad, engine);
@@ -708,6 +763,11 @@ impl AutogradNode for FusedGateUpNode {
         let mut inputs = vec![self.x.clone()];
         inputs.extend(self.proj.adapter_tensors());
         inputs
+    }
+
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        f(&self.x);
+        self.proj.visit_adapter_tensors(f);
     }
 
     fn backward(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> Vec<UnifiedTensor> {
@@ -798,7 +858,7 @@ impl Tensor {
         if real != rows.len() || !ascending || !inside {
             return None;
         }
-        let map = RowMap::new(&x.ctx, rows, padded);
+        let map = RowMap::shared(&x.ctx, rows, padded);
         Some(Self::fused_attention_on(
             x,
             proj,
@@ -821,7 +881,7 @@ impl Tensor {
         proj: &Arc<FusedProjections>,
         geom: &AttentionGeometry,
         [batch, seq, hidden]: [usize; 3],
-        rows: Option<RowMap>,
+        rows: Option<Arc<RowMap>>,
         engine: &ComputeEngine,
     ) -> Tensor {
         let ctx = &x.ctx;
@@ -836,7 +896,7 @@ impl Tensor {
                 proj.input_size()
             );
         }
-        let m = rows.as_ref().map_or(batch * seq, RowMap::real);
+        let m = rows.as_ref().map_or(batch * seq, |map| map.real());
         let x2 = x.data.reshaped(&[m, hidden]);
         let q = UnifiedTensor::empty(ctx, &[m, qw]);
         let k = UnifiedTensor::empty(ctx, &[m, kw]);

@@ -209,7 +209,7 @@ pub(crate) fn run_chunked_head(
     let grad = if hidden.requires_grad {
         UnifiedTensor::zeros_on_gpu(ctx, &hidden.data.shape)
     } else {
-        UnifiedTensor::empty(ctx, &[1])
+        UnifiedTensor::unread_stub(ctx, &[1])
     };
     let row_loss = UnifiedTensor::zeros_on_gpu(ctx, &[rows]);
     let mut start = 0;
@@ -296,7 +296,7 @@ pub(crate) fn backward_rows(
     logits_grad.set_memory_category(MemoryCategory::Loss);
     // The weights already carry the seed, so the loss node returns its
     // gradient as it is (the value of the seed is not read).
-    let value = UnifiedTensor::new(ctx, &[0.0], &[1]);
+    let value = UnifiedTensor::unread_stub(ctx, &[1]);
     let loss = ce_loss_tensor(logits, logits_grad, value, Some(1.0));
     // No `backward_release`: the next chunk, and backward from the hidden
     // states, may need the ops that made the head's weight.

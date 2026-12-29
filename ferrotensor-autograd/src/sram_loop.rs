@@ -46,6 +46,12 @@ impl AutogradNode for SramLoopOp {
     fn inputs(&self) -> Vec<Tensor> {
         self.inputs.clone()
     }
+
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        for input in &self.inputs {
+            f(input);
+        }
+    }
 }
 
 impl Tensor {

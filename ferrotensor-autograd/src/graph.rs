@@ -10,6 +10,7 @@ use crate::{AutogradNode, Tensor};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 thread_local! {
@@ -22,17 +23,83 @@ pub(crate) fn next_serial() -> u64 {
     NEXT_SERIAL.with(Cell::get)
 }
 
+/// Fast non-cryptographic hasher for pointer-keyed graph maps and sets.
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type PtrHashMap<K, V> = HashMap<K, V, BuildHasherDefault<PtrHasher>>;
+type PtrHashSet<K> = HashSet<K, BuildHasherDefault<PtrHasher>>;
+
 /// A gradient slot, shared by the clones of a tensor.
 type GradSlot = Arc<RefCell<Option<UnifiedTensor>>>;
 
 /// Address of a slot or a node, which identifies it while the graph lives.
 type Id = *const ();
 
+/// Compact inline storage for tensor shapes up to 4 dimensions, avoiding a
+/// per-edge heap allocation on every autograd op.
+#[derive(Clone)]
+enum EdgeShape {
+    Inline { dims: [usize; 4], len: u8 },
+    Heap(Vec<usize>),
+}
+
+impl EdgeShape {
+    #[inline]
+    fn from_slice(shape: &[usize]) -> Self {
+        if shape.len() <= 4 {
+            let mut dims = [0usize; 4];
+            dims[..shape.len()].copy_from_slice(shape);
+            Self::Inline {
+                dims,
+                len: shape.len() as u8,
+            }
+        } else {
+            Self::Heap(shape.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { dims, len } => &dims[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// A tensor as the walk needs it: where its gradient goes and which op made
 /// it, without its values.
 #[derive(Clone)]
 pub(crate) struct Edge {
-    shape: Vec<usize>,
+    shape: EdgeShape,
     grad: GradSlot,
     ctx: Arc<WgpuContext>,
     creator: Option<Arc<dyn AutogradNode>>,
@@ -46,7 +113,7 @@ impl Edge {
     pub(crate) fn of(tensor: &Tensor) -> Self {
         let trainable_leaf = tensor.creator.is_none() && tensor.requires_grad;
         Self {
-            shape: tensor.data.shape.clone(),
+            shape: EdgeShape::from_slice(&tensor.data.shape),
             grad: tensor.grad.clone(),
             ctx: tensor.ctx.clone(),
             creator: tensor.creator.clone(),
@@ -55,13 +122,11 @@ impl Edge {
         }
     }
 
-    /// This edge as a [`Tensor`]. Without values to give, its buffer is one
-    /// uninitialised element while it still reports the tensor's shape.
+    /// This edge as a [`Tensor`]. Without values to give, its buffer is a
+    /// shared one-element stub while it still reports the tensor's shape.
     pub(crate) fn tensor(&self) -> Tensor {
         let data = self.leaf.clone().unwrap_or_else(|| {
-            let mut stub = UnifiedTensor::empty(&self.ctx, &[1]);
-            stub.shape.clone_from(&self.shape);
-            Arc::new(stub)
+            Arc::new(UnifiedTensor::unread_stub(&self.ctx, self.shape.as_slice()))
         });
         Tensor {
             data,
@@ -78,9 +143,16 @@ impl Edge {
 
     /// See [`Tensor::accumulate_grad`].
     pub(crate) fn accumulate_grad(&self, engine: &ComputeEngine, new_grad: &UnifiedTensor) {
-        accumulate_grad(&self.grad, &self.ctx, &self.shape, engine, new_grad);
+        accumulate_grad(
+            &self.grad,
+            &self.ctx,
+            self.shape.as_slice(),
+            engine,
+            new_grad,
+        );
     }
 
+    #[inline]
     fn slot_id(&self) -> Id {
         Arc::as_ptr(&self.grad).cast()
     }
@@ -126,10 +198,10 @@ pub struct RecordedNode {
 enum State {
     Live(Arc<dyn AutogradNode>),
     /// What the op saved is gone, so no walk can run it any more.
-    Released(Vec<Edge>),
+    Released(Arc<[Edge]>),
     /// None of the op's inputs requires a gradient and it trains nothing
     /// else, so no walk has to run it.
-    Unneeded(Vec<Edge>),
+    Unneeded(Arc<[Edge]>),
 }
 
 /// Why a backward pass stopped.
@@ -169,6 +241,12 @@ impl std::fmt::Display for BackwardError {
 
 impl std::error::Error for BackwardError {}
 
+fn edges_of_node(node: &dyn AutogradNode) -> Arc<[Edge]> {
+    let mut edges = Vec::new();
+    node.visit_inputs(&mut |input| edges.push(Edge::of(input)));
+    Arc::from(edges)
+}
+
 impl RecordedNode {
     pub(crate) fn new(node: Arc<dyn AutogradNode>) -> Self {
         let serial = NEXT_SERIAL.with(|next| next.replace(next.get() + 1));
@@ -188,6 +266,10 @@ impl RecordedNode {
         }
     }
 
+    fn is_live(&self) -> bool {
+        matches!(&*self.state.borrow(), State::Live(_))
+    }
+
     fn is_released(&self) -> bool {
         matches!(&*self.state.borrow(), State::Released(_))
     }
@@ -196,11 +278,20 @@ impl RecordedNode {
         matches!(&*self.state.borrow(), State::Unneeded(_))
     }
 
-    fn edges(&self) -> Vec<Edge> {
+    fn edges_arc(&self) -> Arc<[Edge]> {
         match &*self.state.borrow() {
-            State::Live(node) => node.inputs().iter().map(Edge::of).collect(),
-            State::Released(edges) | State::Unneeded(edges) => edges.clone(),
+            State::Live(node) => edges_of_node(node.as_ref()),
+            State::Released(edges) | State::Unneeded(edges) => Arc::clone(edges),
         }
+    }
+
+    /// Drops the node with everything it saved, unless the op is kept, using
+    /// pre-built `edges` when the caller already collected them.
+    fn release_with_edges(&self, edges: Arc<[Edge]>) {
+        if self.keep.get() || !self.is_live() {
+            return;
+        }
+        drop(self.state.replace(State::Released(edges)));
     }
 
     /// Drops the node with everything it saved, unless the op is kept. A walk
@@ -214,11 +305,11 @@ impl RecordedNode {
         self.drop_node(State::Unneeded);
     }
 
-    fn drop_node(&self, without_node: fn(Vec<Edge>) -> State) {
-        if self.keep.get() || self.live().is_none() {
+    fn drop_node(&self, without_node: fn(Arc<[Edge]>) -> State) {
+        if self.keep.get() || !self.is_live() {
             return;
         }
-        let state = without_node(self.edges());
+        let state = without_node(self.edges_arc());
         // The edges hold the inputs' creators, so dropping the node frees
         // buffers but no other part of the graph.
         drop(self.state.replace(state));
@@ -265,6 +356,27 @@ impl AutogradNode for RecordedNode {
         }
     }
 
+    fn visit_inputs(&self, f: &mut dyn FnMut(&Tensor)) {
+        match &*self.state.borrow() {
+            State::Live(node) => node.visit_inputs(f),
+            State::Released(edges) | State::Unneeded(edges) => {
+                for edge in edges.iter() {
+                    let tensor = edge.tensor();
+                    f(&tensor);
+                }
+            }
+        }
+    }
+
+    fn any_input_requires_grad(&self) -> bool {
+        match &*self.state.borrow() {
+            State::Live(node) => node.any_input_requires_grad(),
+            State::Released(edges) | State::Unneeded(edges) => {
+                edges.iter().any(|edge| edge.requires_grad)
+            }
+        }
+    }
+
     /// `false` once the node is dropped, which
     /// [`try_backward`](Self::try_backward) then reports.
     fn backward_accumulate(&self, grad: &UnifiedTensor, engine: &ComputeEngine) -> bool {
@@ -277,34 +389,72 @@ impl AutogradNode for RecordedNode {
     }
 }
 
+#[inline]
 fn node_id(node: &Arc<dyn AutogradNode>) -> Id {
     Arc::as_ptr(node).cast()
 }
 
-fn input_edges(node: &Arc<dyn AutogradNode>) -> Vec<Edge> {
+fn input_edges(node: &Arc<dyn AutogradNode>) -> Arc<[Edge]> {
     match node.recorded() {
-        Some(op) => op.edges(),
-        None => node.inputs().iter().map(Edge::of).collect(),
+        Some(op) => op.edges_arc(),
+        None => edges_of_node(node.as_ref()),
     }
 }
 
 /// Every tensor `root` was computed from, itself included, inputs before
 /// outputs.
 pub(crate) fn topological_order(root: Edge) -> Vec<Edge> {
-    fn visit(edge: Edge, sorted: &mut Vec<Edge>, visited: &mut HashSet<Id>) {
+    fn visit(edge: &Edge, sorted: &mut Vec<Edge>, visited: &mut PtrHashSet<Id>) {
         if !visited.insert(edge.slot_id()) {
             return;
         }
         if let Some(creator) = &edge.creator {
-            for input in input_edges(creator) {
+            let edges = input_edges(creator);
+            for input in edges.iter() {
                 visit(input, sorted, visited);
             }
         }
-        sorted.push(edge);
+        sorted.push(edge.clone());
     }
     let mut sorted = Vec::new();
-    visit(root, &mut sorted, &mut HashSet::new());
+    let mut visited = PtrHashSet::default();
+    visit(&root, &mut sorted, &mut visited);
     sorted
+}
+
+/// Topological order together with cached input edges per unique creator so
+/// backward walks and releases each op without re-collecting its inputs.
+fn topological_order_with_edges(root: &Edge) -> (Vec<Edge>, PtrHashMap<Id, Arc<[Edge]>>) {
+    fn visit(
+        edge: &Edge,
+        sorted: &mut Vec<Edge>,
+        visited: &mut PtrHashSet<Id>,
+        node_edges: &mut PtrHashMap<Id, Arc<[Edge]>>,
+    ) {
+        if !visited.insert(edge.slot_id()) {
+            return;
+        }
+        if let Some(creator) = &edge.creator {
+            let id = node_id(creator);
+            let edges = match node_edges.get(&id) {
+                Some(cached) => Arc::clone(cached),
+                None => {
+                    let collected = input_edges(creator);
+                    node_edges.insert(id, Arc::clone(&collected));
+                    collected
+                }
+            };
+            for input in edges.iter() {
+                visit(input, sorted, visited, node_edges);
+            }
+        }
+        sorted.push(edge.clone());
+    }
+    let mut sorted = Vec::new();
+    let mut visited = PtrHashSet::default();
+    let mut node_edges = PtrHashMap::default();
+    visit(root, &mut sorted, &mut visited, &mut node_edges);
+    (sorted, node_edges)
 }
 
 /// Whether a gradient that starts at the tensors of `from` has to pass an op
@@ -313,8 +463,8 @@ pub(crate) fn topological_order(root: Edge) -> Vec<Edge> {
 /// It goes on through the inputs that require one. Each edge counts by its own
 /// flag: a tensor can be read as it is and through a copy that had
 /// `requires_grad` turned off.
-fn needs_released(mut from: Vec<Edge>) -> bool {
-    let mut visited = HashSet::new();
+fn needs_released(mut from: Vec<Edge>, node_edges: &PtrHashMap<Id, Arc<[Edge]>>) -> bool {
+    let mut visited = PtrHashSet::default();
     while let Some(edge) = from.pop() {
         let Some(creator) = edge.creator.as_ref().filter(|_| edge.requires_grad) else {
             continue;
@@ -322,8 +472,13 @@ fn needs_released(mut from: Vec<Edge>) -> bool {
         if edge.is_released() {
             return true;
         }
-        if visited.insert(node_id(creator)) {
-            from.extend(input_edges(creator));
+        let id = node_id(creator);
+        if visited.insert(id) {
+            if let Some(edges) = node_edges.get(&id) {
+                from.extend(edges.iter().cloned());
+            } else {
+                from.extend(input_edges(creator).iter().cloned());
+            }
         }
     }
     false
@@ -350,28 +505,34 @@ pub(crate) fn backward(
     strict: bool,
     engine: &ComputeEngine,
 ) -> Result<(), BackwardError> {
-    let sorted = topological_order(root.clone());
+    let (sorted, mut node_edges) = topological_order_with_edges(root);
     if sorted.iter().any(Edge::is_released) {
         // A walk starts at the root and wherever a gradient was set before.
         let has_grad = |edge: &&Edge| edge.grad.borrow().is_some();
         let starts = sorted.iter().filter(has_grad).chain([root]).cloned();
-        if needs_released(starts.collect()) {
+        if needs_released(starts.collect(), &node_edges) {
             return Err(BackwardError::GraphReleased);
         }
     }
 
     // Tensors the walk has yet to pass per op: more than one only when a
     // caller gave the creator of one tensor to another.
-    let mut waiting: HashMap<Id, usize> = HashMap::new();
+    let mut waiting: PtrHashMap<Id, usize> =
+        PtrHashMap::with_capacity_and_hasher(node_edges.len(), BuildHasherDefault::default());
     for creator in sorted.iter().filter_map(|edge| edge.creator.as_ref()) {
         *waiting.entry(node_id(creator)).or_default() += 1;
     }
-    let mut done = |creator: &Arc<dyn AutogradNode>| {
-        let left = waiting.entry(node_id(creator)).or_default();
+    let mut done = |creator: &Arc<dyn AutogradNode>,
+                    edges_map: &mut PtrHashMap<Id, Arc<[Edge]>>| {
+        let id = node_id(creator);
+        let left = waiting.entry(id).or_default();
         *left = left.saturating_sub(1);
         if let (0, Some(from), Some(op)) = (*left, release_from, creator.recorded()) {
             if op.serial >= from {
-                op.release();
+                match edges_map.remove(&id) {
+                    Some(edges) => op.release_with_edges(edges),
+                    None => op.release(),
+                }
             }
         }
     };
@@ -381,14 +542,15 @@ pub(crate) fn backward(
     // first gradient is allocated. Ops that never needed one saved nothing.
     for edge in sorted.iter().filter(|edge| !edge.requires_grad) {
         if let Some(creator) = &edge.creator {
-            done(creator);
+            done(creator, &mut node_edges);
         }
     }
 
     // Initial gradient = 1.0 if not already set
     if root.grad.borrow().is_none() {
-        let ones = vec![1.0f32; root.shape.iter().product::<usize>()];
-        *root.grad.borrow_mut() = Some(UnifiedTensor::new(&root.ctx, &ones, &root.shape));
+        let shape = root.shape.as_slice();
+        let ones = vec![1.0f32; shape.iter().product::<usize>()];
+        *root.grad.borrow_mut() = Some(UnifiedTensor::new(&root.ctx, &ones, shape));
     }
 
     // Iterate backwards. A non-leaf's gradient is complete when it is
@@ -401,28 +563,36 @@ pub(crate) fn backward(
             continue;
         };
         let Some(grad) = edge.grad.borrow_mut().take() else {
-            done(creator);
+            done(creator, &mut node_edges);
             continue;
         };
         if creator.recorded().is_some_and(RecordedNode::is_unneeded) {
             continue;
         }
         if creator.backward_accumulate(&grad, engine) {
-            done(creator);
+            done(creator, &mut node_edges);
             continue;
         }
         let input_grads = creator.try_backward(&grad, strict, engine)?;
         // Before the sums below allocate, so they can reuse what is freed.
         drop(grad);
-        done(creator);
-        let (gradients, inputs) = (input_grads.len(), input_edges(creator));
+        let inputs = node_edges
+            .get(&node_id(creator))
+            .cloned()
+            .unwrap_or_else(|| input_edges(creator));
+        done(creator, &mut node_edges);
+        let gradients = input_grads.len();
         let miscount = BackwardError::GradientCount {
             gradients,
             inputs: inputs.len(),
         };
-        let rest = inputs.iter().skip(gradients);
-        let left_out: Vec<&Edge> = rest.filter(|input| input.requires_grad).collect();
-        if strict && (gradients > inputs.len() || !left_out.is_empty()) {
+        if strict
+            && (gradients > inputs.len()
+                || inputs
+                    .iter()
+                    .skip(gradients)
+                    .any(|input| input.requires_grad))
+        {
             return Err(miscount);
         }
         for (input, input_grad) in inputs.iter().zip(input_grads) {
@@ -431,7 +601,11 @@ pub(crate) fn backward(
             }
         }
         // An op may have added such a gradient itself: only the slot shows it.
-        if left_out.iter().any(|input| input.grad.borrow().is_none()) {
+        if inputs
+            .iter()
+            .skip(gradients)
+            .any(|input| input.requires_grad && input.grad.borrow().is_none())
+        {
             return Err(miscount);
         }
     }
@@ -451,9 +625,9 @@ pub(crate) fn backward(
 pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> bool {
     // One that requires no gradient can be a detached copy of a captured tensor.
     let trained = inputs.iter().filter(|t| t.requires_grad);
-    let inputs: HashSet<Id> = trained.map(|t| Edge::of(t).slot_id()).collect();
+    let inputs: PtrHashSet<Id> = trained.map(|t| Edge::of(t).slot_id()).collect();
     let mut captured = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = PtrHashSet::default();
     // Each tensor, and whether the computation itself reads it.
     let mut stack = vec![(Edge::of(output), true)];
     while let Some((edge, inside)) = stack.pop() {
@@ -476,7 +650,12 @@ pub(crate) fn keep_captured(output: &Tensor, inputs: &[Tensor], first: u64) -> b
         if !inside {
             captured.push(creator.clone());
         }
-        stack.extend(input_edges(creator).into_iter().map(|edge| (edge, inside)));
+        stack.extend(
+            input_edges(creator)
+                .iter()
+                .cloned()
+                .map(|edge| (edge, inside)),
+        );
     }
     for op in captured.iter().filter_map(|node| node.recorded()) {
         op.keep.set(true);

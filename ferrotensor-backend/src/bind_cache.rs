@@ -27,7 +27,9 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 /// every GPU dispatch. `finish` applies a splitmix64 avalanche so both low and
 /// high bits are well distributed for SwissTable lookups.
 #[derive(Default)]
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
+
+pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
 
 impl FastHasher {
     #[inline]
@@ -283,9 +285,26 @@ impl BindGroupCache {
     /// Drops every group that binds `buffer`, so the cache no longer keeps
     /// it alive.
     pub(crate) fn evict(&self, buffer: &Buffer) {
-        let hash = hash_of(buffer);
         let mut guard = self.lock();
-        let state = &mut *guard;
+        Self::evict_locked(&mut guard, buffer);
+    }
+
+    /// Drops every group that binds any buffer in `buffers` under a single
+    /// lock acquisition.
+    pub(crate) fn evict_batch<'a>(&self, buffers: impl IntoIterator<Item = &'a Buffer>) {
+        let mut iter = buffers.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let mut guard = self.lock();
+        Self::evict_locked(&mut guard, first);
+        for buffer in iter {
+            Self::evict_locked(&mut guard, buffer);
+        }
+    }
+
+    fn evict_locked(state: &mut CacheState, buffer: &Buffer) {
+        let hash = hash_of(buffer);
         let Some(listed) = state.by_buffer.remove(&hash) else {
             return;
         };

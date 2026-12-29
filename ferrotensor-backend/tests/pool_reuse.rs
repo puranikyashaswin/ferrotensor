@@ -406,3 +406,125 @@ fn a_staging_pool_drops_buffers_of_a_size_no_longer_asked_for() {
         );
     }
 }
+
+/// Active-cycle working sets above the 128 MiB default idle cap survive a
+/// readback cycle so steady-state steps reuse them in creation order and hit
+/// cached bind groups; an explicit synchronize trims back to 128 MiB, and a
+/// full untouched cycle trims stale buffers cleanly.
+#[test]
+#[ignore = "needs a GPU"]
+fn working_set_above_idle_cap_is_reused_across_readback_cycles_and_trimmed_when_stale() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let probe = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.synchronize();
+
+    // Six 32 MiB buffers = 192 MiB (> 128 MiB default cap).
+    let created_before = ctx.pool.buffers_created();
+    let step_one: Vec<_> = (0..6)
+        .map(|_| {
+            let t = UnifiedTensor::empty(&ctx, &[BIG]);
+            engine.gradient_scale(&ctx, &t, 1.0);
+            t
+        })
+        .collect();
+    assert_eq!(ctx.pool.buffers_created(), created_before + 6);
+    drop(step_one);
+
+    // End cycle 0 via a readback (as a training step does): all 192 MiB stay
+    // pooled for cycle 1.
+    assert_eq!(
+        pollster::block_on(probe.to_vec(&ctx)).expect("readback"),
+        vec![1.0; N]
+    );
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+
+    // Cycle 1 reuses all six buffers in creation order with zero creations and
+    // hits the cached bind groups.
+    let before_counters = ctx.gpu_counters();
+    let step_two: Vec<_> = (0..6)
+        .map(|_| {
+            let t = UnifiedTensor::empty(&ctx, &[BIG]);
+            engine.gradient_scale(&ctx, &t, 1.0);
+            t
+        })
+        .collect();
+    assert_eq!(ctx.pool.buffers_created(), created_before + 6);
+    let step_two_counters = ctx.gpu_counters().since(&before_counters);
+    if ctx.uses_immediates() {
+        assert_eq!(step_two_counters.bind_group_hits, 6);
+        assert_eq!(step_two_counters.bind_group_misses, 0);
+    }
+    drop(step_two);
+    assert_eq!(
+        pollster::block_on(probe.to_vec(&ctx)).expect("readback"),
+        vec![1.0; N]
+    );
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+
+    // Cycle 2 does not touch the 32 MiB buffers at all; at its readback they
+    // are stale and trimmed down to the 128 MiB cap.
+    assert_eq!(
+        pollster::block_on(probe.to_vec(&ctx)).expect("readback"),
+        vec![1.0; N]
+    );
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+
+    // Explicit synchronize trims back to 128 MiB immediately.
+    let fresh: Vec<_> = (0..6).map(|_| UnifiedTensor::empty(&ctx, &[BIG])).collect();
+    drop(fresh);
+    ctx.synchronize();
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+/// A minor miss within the 128 MiB headroom during the next cycle does not
+/// evict active working-set buffers from the previous cycle, whereas a genuine
+/// shape jump past 128 MiB reclaims completed previous-cycle buffers so old
+/// and new working sets do not stack.
+#[test]
+#[ignore = "needs a GPU"]
+fn shape_jump_evicts_previous_cycle_only_past_headroom() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let probe = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.synchronize();
+
+    // Cycle 0: eight 32 MiB buffers = 256 MiB (> 128 MiB default cap).
+    let old_set: Vec<_> = (0..8)
+        .map(|_| {
+            let t = UnifiedTensor::empty(&ctx, &[BIG]);
+            engine.gradient_scale(&ctx, &t, 1.0);
+            t
+        })
+        .collect();
+    drop(old_set);
+    assert_eq!(
+        pollster::block_on(probe.to_vec(&ctx)).expect("readback"),
+        vec![1.0; N]
+    );
+    assert_eq!(ctx.pool.pooled_bytes(), 8 * 33_554_432);
+
+    // Cycle 1: one 48 MiB miss (within 128 MiB headroom) leaves all 256 MiB of
+    // cycle-0 buffers pooled so steady-state ordering misses never cascade.
+    let big_new = 12 << 20; // 48 MiB f32 (does not reuse 32 MiB)
+    let first = UnifiedTensor::empty(&ctx, &[big_new]);
+    assert_eq!(ctx.pool.pooled_bytes(), 8 * 33_554_432);
+
+    // Creating 192 MiB more of 48 MiB buffers (240 MiB total > 128 MiB
+    // headroom) triggers eviction of completed cycle-0 32 MiB buffers.
+    let more: Vec<_> = (0..4)
+        .map(|_| UnifiedTensor::empty(&ctx, &[big_new]))
+        .collect();
+    assert!(
+        ctx.pool.pooled_bytes() < 8 * 33_554_432,
+        "shape jump past headroom should evict completed previous-cycle buffers, still pooled {}",
+        ctx.pool.pooled_bytes()
+    );
+    assert!(
+        ctx.pool.pooled_bytes() >= 4 * 33_554_432,
+        "eviction must respect the 128 MiB floor"
+    );
+    drop(first);
+    drop(more);
+    ctx.synchronize();
+}
