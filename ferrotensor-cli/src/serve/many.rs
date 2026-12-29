@@ -795,6 +795,7 @@ impl Floor<'_> {
             .filter(|(r, _)| r.last.is_none());
         let beside = prompts.map(|(_, share)| share).sum();
         let start = Instant::now();
+        let before = self.ctx.gpu_counters();
         let proposals = self.propose(running, beside)?;
         let drafted = start.elapsed();
         // The ids that each conversation runs: a part of its prompt, or its last token and
@@ -849,14 +850,18 @@ impl Floor<'_> {
         let (logits, tops) = self.forward(&mut parts, &asks)?;
         drop(parts);
         let checked: usize = proposals.iter().map(Vec::len).sum();
+        let gpu = self.ctx.gpu_counters().since(&before);
         log::debug!(
-            "step: {} parts, {beside} rows of prompts, {checked} proposals, {} rows of logits; {:.1} ms, {:.1} of them for the proposals; {:?} pages held of {:?}",
+            "step: {} parts, {beside} rows of prompts, {checked} proposals, {} rows of logits; {:.1} ms, {:.1} of them for the proposals; {:?} pages held of {:?}; {} dispatches, {} submits, {} readbacks",
             runs.len(),
             asks.len(),
             start.elapsed().as_secs_f64() * 1e3,
             drafted.as_secs_f64() * 1e3,
             self.cache.book().held(),
             self.cache.book().pages(),
+            gpu.dispatches,
+            gpu.submits,
+            gpu.readbacks,
         );
         let mut tokens = Vec::with_capacity(runs.len());
         let mut row = 0;
