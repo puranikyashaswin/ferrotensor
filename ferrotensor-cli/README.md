@@ -420,9 +420,10 @@ reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
 
 ## Multiple choice: `eval --task choices`
 
-Scores given answers as lm-evaluation-harness does for its `loglikelihood`
-requests, so a multiple choice test can run on this engine. Each line of the
-data file holds an id (any JSON value), a context and the answers:
+Scores given answers by the rules of lm-evaluation-harness for its
+`loglikelihood` requests, so a multiple choice test can run on this engine.
+Each line of the data file holds an id (any JSON value), a context and the
+answers:
 
 ```json
 {"id": "q1", "context": "Question: What is 2 + 2?\nAnswer:", "choices": [" 4", " 5"]}
@@ -449,6 +450,8 @@ ignored.
   answer's tokens are those of context plus answer past the number of tokens
   of the context alone.
 - An empty context is the one token bos, or eos if the tokenizer has no bos.
+- A context that already starts with that token, as one from a chat template
+  may, gets no special tokens before it.
 - A context too long for the model is cut from the left, with a note on
   stderr. The answer is never cut.
 - These exit with 2 and name the line, before anything is scored: a bad line,

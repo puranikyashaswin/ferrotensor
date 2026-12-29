@@ -1,5 +1,5 @@
-//! `eval --task choices`: scores given answers as lm-evaluation-harness does
-//! for its `loglikelihood` requests.
+//! `eval --task choices`: scores given answers by the rules of
+//! lm-evaluation-harness for its `loglikelihood` requests.
 //!
 //! The data is JSONL, one item `{"id", "context", "choices"}` per line. For
 //! each choice the model gives the sum of the natural log probabilities of the
@@ -136,7 +136,9 @@ impl<'a> Splitter<'a> {
     ///
     /// Whitespace at the end of the context moves to the front of the answer.
     /// The answer tokens are those of the joined text past the number of
-    /// context tokens.
+    /// context tokens. A context that starts with the prefix token gets no
+    /// special tokens before it, and after an empty context a prefix token at
+    /// the start of the answer is not scored.
     fn split(&self, context: &str, choice: &str) -> Result<(Split, bool)> {
         let kept = context.trim_end();
         let answer = format!("{}{choice}", &context[kept.len()..]);
@@ -145,7 +147,10 @@ impl<'a> Splitter<'a> {
         if !kept.is_empty() {
             let encoded = self.tokenizer.encode_continuation(kept)?;
             context_len = encoded.len();
-            ids.extend_from_slice(&self.start);
+            // A chat template may have written the prefix token already.
+            if encoded.first() != Some(&self.prefix) {
+                ids.extend_from_slice(&self.start);
+            }
             ids.extend(encoded);
         }
         if ids.is_empty() {
@@ -154,7 +159,11 @@ impl<'a> Splitter<'a> {
         let whole = self
             .tokenizer
             .encode_continuation(&format!("{kept}{answer}"))?;
-        let answer = whole.get(context_len..).unwrap_or_default();
+        let mut answer = whole.get(context_len..).unwrap_or_default();
+        // The context of an empty context is already that one token.
+        if context_len == 0 && answer.first() == Some(&self.prefix) {
+            answer = &answer[1..];
+        }
         if answer.is_empty() {
             return Err("has no tokens of its own".into());
         }
@@ -430,6 +439,58 @@ mod tests {
         let splitter = Splitter::new(&tokenizer, None).unwrap();
         let (got, _) = splitter.split("", "cat").unwrap();
         assert_eq!(got, joined(&[2], &[1]));
+    }
+
+    /// A word-level tokenizer whose post_processor puts `<s>` before a text:
+    /// `<s>` is 1, `cat` 3, `sat` 4 and `dog` 5.
+    fn start_tokenizer() -> Tokenizer {
+        let special = |id: u32, content: &str| {
+            serde_json::json!({"id": id, "content": content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false})
+        };
+        let start = serde_json::json!({"SpecialToken": {"id": "<s>", "type_id": 0}});
+        let text = serde_json::json!({"Sequence": {"id": "A", "type_id": 0}});
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [special(1, "<s>"), special(2, "</s>")],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": {"type": "TemplateProcessing",
+                "single": [start, text],
+                "pair": [start, text, {"Sequence": {"id": "B", "type_id": 1}}],
+                "special_tokens": {"<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}}},
+            "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "<unk>",
+                      "vocab": {"<unk>": 0, "<s>": 1, "</s>": 2, "cat": 3, "sat": 4, "dog": 5}}
+        })
+        .to_string();
+        Tokenizer::from_json_text(Path::new("tokenizer.json"), &json, None).unwrap()
+    }
+
+    #[test]
+    fn a_context_gets_the_start_token_once_and_the_answer_none() {
+        let tokenizer = start_tokenizer();
+        assert_eq!(tokenizer.encode("cat").unwrap(), [1, 3]);
+        let splitter = Splitter::new(&tokenizer, None).unwrap();
+        let (got, _) = splitter.split("cat sat ", "dog").unwrap();
+        assert_eq!(got, joined(&[1, 3, 4], &[5]));
+        let (got, _) = splitter.split("", "dog").unwrap();
+        assert_eq!(got, joined(&[1], &[5]));
+        // A context that a chat template made starts with the token already.
+        let (got, _) = splitter.split("<s> cat sat", " dog").unwrap();
+        assert_eq!(got, joined(&[1, 3, 4], &[5]));
+    }
+
+    #[test]
+    fn after_an_empty_context_the_start_token_of_the_answer_is_the_context() {
+        let tokenizer = start_tokenizer();
+        let splitter = Splitter::new(&tokenizer, None).unwrap();
+        let (got, _) = splitter.split("", "<s> cat").unwrap();
+        assert_eq!(got, joined(&[1], &[3]));
+        let empty = splitter.split("", "<s>").unwrap_err().to_string();
+        assert_eq!(empty, "has no tokens of its own");
+        // After a context it is a token of the answer like any other.
+        let (got, _) = splitter.split("cat", "<s>").unwrap();
+        assert_eq!(got, joined(&[1, 3], &[1]));
     }
 
     #[test]
