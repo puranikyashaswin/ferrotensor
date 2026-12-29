@@ -41,14 +41,12 @@ mod muon;
 mod muse_layer;
 mod norm;
 mod paged;
-mod q4_blocks;
 mod q4_lanes;
 mod q8;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
 mod qwen4_step;
-mod round_inputs;
 mod skinny;
 mod small_m;
 mod sram_loop;
@@ -394,7 +392,7 @@ impl ComputeEngine {
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
                 q4_lanes q8 fused_decode muse_layer delta_rows moe_picks paged top_logits
-                draft_conv round_inputs q4_blocks qwen4_attn qwen4_idx moe moe_late moe_route coop
+                draft_conv qwen4_attn qwen4_idx moe moe_late moe_route coop
                 skinny fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
                 fused_adamw_exact
         )
@@ -470,6 +468,39 @@ fn grid(groups: u32) -> (u32, u32, u32) {
 /// Grid of 64-wide workgroups covering `n` elements.
 fn groups64(n: usize) -> (u32, u32, u32) {
     grid((n as u32).div_ceil(64))
+}
+
+/// Largest storage buffer binding accepted by `ctx`, capped to `u32::MAX`
+/// because WGSL kernels address elements with `u32` indices.
+pub(super) fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
+    ctx.max_storage_binding_bytes()
+}
+
+/// Checks that a storage buffer of `bytes` fits in one binding of `ctx`.
+pub(super) fn check_storage_binding_bytes(
+    ctx: &WgpuContext,
+    what: &str,
+    bytes: u64,
+) -> Result<(), String> {
+    ctx.check_storage_binding_bytes(bytes, what)
+}
+
+/// Checks that `tensor`'s backing buffer fits in one storage binding of `ctx`.
+pub(super) fn check_tensor_binding(
+    ctx: &WgpuContext,
+    what: &str,
+    tensor: &UnifiedTensor,
+) -> Result<(), String> {
+    ctx.check_storage_buffer(tensor.buffer(), what)
+}
+
+impl ComputeEngine {
+    /// Largest single storage binding supported by `ctx` (in bytes), capped to
+    /// `u32::MAX` for WGSL `u32` indexing.
+    #[must_use]
+    pub fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
+        storage_binding_limit(ctx)
+    }
 }
 
 /// A kernel's parameters: the bytes of its `var<uniform>` (a `var<immediate>`
@@ -707,11 +738,6 @@ pub struct ComputeEngine {
     top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
     /// The convolution of a draft head, or why the device refused it.
     draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
-    /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
-    /// weight.
-    round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
-    /// The kernel for rows against a 4-bit weight in blocks, by log2 of its group size.
-    q4_blocks: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -938,8 +964,6 @@ impl ComputeEngine {
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
             draft_conv: std::sync::OnceLock::new(),
-            round_inputs: std::sync::Mutex::default(),
-            q4_blocks: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),

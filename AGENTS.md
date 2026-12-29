@@ -419,9 +419,11 @@ above 65504 is stored as 65504 with its sign. Logits differ slightly from the
 f32 cache, and a greedy token at a near tie can differ from earlier runs.
 `--f32-kv-cache` (a flag of `generate`, `chat` and `train`) keeps the f32 cache.
 A layer whose shape the split decode kernel cannot read (a head size that is
-not a multiple of 4 or is above 128, or more than 8 query heads per KV head),
-or a device without the f16 loads in shaders (wgpu's `SHADER_F16_IN_F32`
-downlevel flag), keeps f32 whatever the flag says.
+not a multiple of 4 or is above 128, or a query head count not divisible by the
+KV head count), or a device without the f16 loads in shaders (wgpu's
+`SHADER_F16_IN_F32` downlevel flag), keeps f32 whatever the flag says. Groups
+with more than 8 query heads per KV head are split into equal parts of at most
+8 query heads.
 
 ## Speculative decoding
 
@@ -459,7 +461,7 @@ different text and build) gave 2.6474 with f16 and 3.7470 with 4-bit
 ([A10G run](benchmarks/RESULTS.md#4-bit-weights-the-gap-is-there-before-training)).
 Use 4-bit only when nothing else fits. `--q4-modules KEYS`, `--q4-skip KEYS`
 (keys as `--train-modules`, plus `layers.N` and `layers.A-B`) and
-`--q4-group 16|32|64|128` exist to study where that loss comes from, and
+`--q4-group 16|32|64|128|256` exist to study where that loss comes from, and
 `ferrotensor q4-report --model DIR --json` measures the 4-bit error of every
 weight matrix on the host, without a GPU. See
 [ferrotensor-cli/README.md](ferrotensor-cli/README.md#finding-where-the-4-bit-loss-comes-from).
@@ -515,12 +517,20 @@ overflow) and reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
-splits K, and the attention forward pass, on tiny shapes. The verdict is
-stored in `coop-check.txt` next to the autotune cache file. A failure turns the
-kernels off with one warning on stderr, and later runs on that driver skip them
-without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
-`off`, `forced`, or `refused by self-check`), and `info --check` runs the same
-checks and reports each one.
+splits K, and (when cooperative flash attention is on) the attention forward
+pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+autotune cache file. Optional quantized and MoE cooperative checks store their
+separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
+they run at startup during the first-use check, while with the variable unset
+they run lazily on first quantized cooperative use; a failure there turns off
+only quantized/MoE cooperative routing while leaving core f16 kernels on. A
+core failure turns the kernels off with one warning on stderr, and later runs
+on that driver skip them without a recheck. `ferrotensor info --json` reports
+`coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
+`info --check` runs the checks for kernels that are switched on (omitting
+flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
+running quantized/MoE checks if the first-use check refused them) and reports
+each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
 too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
@@ -528,7 +538,7 @@ built, sends them there where those kernels run; any other value counts as
 off. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
 the sums are f32; a value past the f16 range is clamped, counted as above and
-marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
+marks its output row with a NaN. The doc comment of `COOP_QUANT_ENV` in
 `ferrotensor-backend/src/engine/coop/mod.rs` states the error bound that
 `tests/gpu_coop.rs` checks. Those tests skip on an adapter without the
 matrices.
@@ -594,7 +604,11 @@ warning.
   `FERROTENSOR_FAMILY_FIXTURES` (CI sets it) and skip with a message when it
   is unset.
   The Qwen4 tests read one family of variables and skip with a message when
-  the one they need is unset: `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
+  the one they need is unset (in `ferrotensor-backend/tests/gpu_qwen4_moe.rs`,
+  `FERROTENSOR_REQUIRE_FIXTURES=1` turns a missing fixture into a failure,
+  which CI sets in `gpu-qwen4` and `gpu-qwen4-fast`; the other Qwen4 test
+  suites still skip when their variable is unset):
+  `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
   random checkpoint with its transformers reference: `config.json`,
   `model.safetensors` and one `.npy` file per array),
   `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with

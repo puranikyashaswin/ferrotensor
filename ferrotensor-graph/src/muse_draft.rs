@@ -151,27 +151,34 @@ pub struct MuseDraft {
 }
 
 impl MuseDraft {
+    /// Vocabulary size of the selector codebooks.
+    #[must_use]
+    pub fn vocab_size(&self) -> usize {
+        self.selector.previous.len() / self.config.selector_rank.max(1)
+    }
+
     /// What the head keeps of accepted tokens, `[1, seq, hidden]`: `states` are the
     /// outputs of Muse's layers `config.target_layer_ids` at those tokens, each
     /// `[1, seq, hidden]` (see [`MuseModel::hidden_states`]).
     ///
     /// [`MuseModel::hidden_states`]: crate::muse::MuseModel::hidden_states
     ///
-    /// # Panics
-    ///
-    /// When there are not as many `states` as layers the head reads.
-    pub fn context(&self, engine: &ComputeEngine, states: &[Tensor]) -> Tensor {
-        assert_eq!(
-            states.len(),
-            self.config.target_layer_ids.len(),
-            "the head reads layers {:?}",
-            self.config.target_layer_ids
-        );
-        no_grad(|| {
+    /// # Errors
+    /// A sentence when `states` does not match `config.target_layer_ids`.
+    pub fn context(&self, engine: &ComputeEngine, states: &[Tensor]) -> Result<Tensor, String> {
+        if states.len() != self.config.target_layer_ids.len() {
+            return Err(format!(
+                "the draft head reads {} layers ({:?}), got {}",
+                self.config.target_layer_ids.len(),
+                self.config.target_layer_ids,
+                states.len()
+            ));
+        }
+        Ok(no_grad(|| {
             let joined = join_columns(engine, &states[0], states);
             self.context_norm
                 .forward(engine, &self.fc.forward(engine, &joined))
-        })
+        }))
     }
 
     /// The heads of a joined projection of layer `layer`, from column `first` of `width`.
@@ -195,43 +202,36 @@ impl MuseDraft {
     /// Writes the keys and values that every layer keeps of the rows of a step, given
     /// the outputs `states` of the layers of Muse that the head reads. `step` gives the
     /// rows and the cache of each layer of the head.
-    #[expect(
-        clippy::panic,
-        reason = "the builder checks the weights' sizes, and the forward pass returns no Result"
-    )]
     fn keep_context<'a>(
         &self,
         engine: &ComputeEngine,
         states: &[Tensor],
-        step: impl Fn(usize) -> LayerStep<'a>,
-    ) {
+        step: impl Fn(usize) -> Result<LayerStep<'a>, String>,
+    ) -> Result<(), String> {
         let kv = self
             .context_kv
-            .forward(engine, &self.context(engine, states));
+            .forward(engine, &self.context(engine, states)?);
         let one = 2 * self.attention.kv_heads * self.attention.head_dim;
         let width = one * self.layers.len();
         for l in 0..self.layers.len() {
-            let LayerStep { rows, cache, .. } = step(l);
+            let LayerStep { rows, cache, .. } = step(l)?;
             let heads = self.heads(l, (l * one, width), 0);
             let places = (&cache.key, &cache.value);
             engine
                 .paged_split_heads(&kv.ctx, rows, &kv.data, &heads, None, places)
-                .unwrap_or_else(|e| panic!("the context of the draft head: {e}"));
+                .map_err(|e| format!("the context of the draft head: {e}"))?;
         }
+        Ok(())
     }
 
     /// The convolution `conv` of the rows `x` (see [`ComputeEngine::draft_conv`]).
-    #[expect(
-        clippy::panic,
-        reason = "the builder checks the weights' sizes, and the forward pass returns no Result"
-    )]
     fn convolve(
         &self,
         engine: &ComputeEngine,
         (conv, share, side): (&DraftConv, &Tensor, usize),
         x: &Tensor,
         residual: Option<&Tensor>,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let out = UnifiedTensor::empty(&x.ctx, &x.data.shape);
         let args = DraftConvArgs {
             hidden: x.data.shape.last().copied().unwrap_or(0),
@@ -249,16 +249,17 @@ impl MuseDraft {
                 residual.map(|r| &*r.data),
                 &out,
             )
-            .unwrap_or_else(|e| panic!("a convolution of the draft head: {e}"));
-        Tensor::frozen(x.ctx.clone(), out)
+            .map_err(|e| format!("a convolution of the draft head: {e}"))?;
+        Ok(Tensor::frozen(x.ctx.clone(), out))
     }
 
     /// The feed-forward of `layer` on `m`.
-    #[expect(
-        clippy::panic,
-        reason = "the builder checks the weights' sizes, and the forward pass returns no Result"
-    )]
-    fn feed_forward(&self, engine: &ComputeEngine, layer: &DraftBlock, m: &Tensor) -> Tensor {
+    fn feed_forward(
+        &self,
+        engine: &ComputeEngine,
+        layer: &DraftBlock,
+        m: &Tensor,
+    ) -> Result<Tensor, String> {
         let gated = match &layer.gate_up[..] {
             [both] => {
                 let (rows, inter) = (m.data.shape[1], both.out_features() / 2);
@@ -266,7 +267,7 @@ impl MuseDraft {
                 let hidden = UnifiedTensor::empty(&m.ctx, &[1, rows, inter]);
                 engine
                     .silu_gate_split(&m.ctx, &both.data, &hidden, (rows, inter))
-                    .unwrap_or_else(|e| panic!("the split of the feed-forward's gate: {e}"));
+                    .map_err(|e| format!("the split of the feed-forward's gate: {e}"))?;
                 Tensor::frozen(m.ctx.clone(), hidden)
             }
             parts => {
@@ -275,21 +276,17 @@ impl MuseDraft {
                 Tensor::mul(&gate, &parts[1], engine)
             }
         };
-        layer.down_proj.forward(engine, &gated)
+        Ok(layer.down_proj.forward(engine, &gated))
     }
 
     /// The layers and the final norm on the rows `x` (`[1, rows, hidden]`) of whole
     /// blocks.
-    #[expect(
-        clippy::panic,
-        reason = "the cache is made for the head's layers, and the forward pass returns no Result"
-    )]
     fn run_blocks<'a>(
         &self,
         engine: &ComputeEngine,
         mut x: Tensor,
-        step: impl Fn(usize) -> LayerStep<'a>,
-    ) -> Tensor {
+        step: impl Fn(usize) -> Result<LayerStep<'a>, String>,
+    ) -> Result<Tensor, String> {
         let LayerShape {
             heads: q_heads,
             kv_heads,
@@ -298,12 +295,12 @@ impl MuseDraft {
         } = self.attention;
         let ctx = x.ctx.clone();
         for (l, layer) in self.layers.iter().enumerate() {
-            let LayerStep { rows, cache, .. } = step(l);
+            let LayerStep { rows, cache, .. } = step(l)?;
             let places = (&cache.key, &cache.value);
             let normed = layer.input_norm.forward(engine, &x);
             let conv = &layer.attention_conv;
             let share = conv.share.forward(engine, &normed);
-            let mixed = self.convolve(engine, (conv, &share, 0), &normed, None);
+            let mixed = self.convolve(engine, (conv, &share, 0), &normed, None)?;
             let joined = layer.qkv.forward(engine, &mixed);
             let shape = [1, rows.len(), q_heads * head_dim];
             let (q, attended) = (
@@ -318,19 +315,19 @@ impl MuseDraft {
                     let kv = (places.0, places.1, kv_heads);
                     engine.paged_attention(&ctx, rows, &q, kv, &attended)
                 })
-                .unwrap_or_else(|e| panic!("the attention of the draft head: {e}"));
+                .map_err(|e| format!("the attention of the draft head: {e}"))?;
             let a = layer
                 .o_proj
                 .forward(engine, &Tensor::frozen(ctx.clone(), attended));
-            x = self.convolve(engine, (conv, &share, 1), &a, Some(&x));
+            x = self.convolve(engine, (conv, &share, 1), &a, Some(&x))?;
             let normed = layer.post_norm.forward(engine, &x);
             let conv = &layer.mlp_conv;
             let share = conv.share.forward(engine, &normed);
-            let mixed = self.convolve(engine, (conv, &share, 0), &normed, None);
-            let m = self.feed_forward(engine, layer, &mixed);
-            x = self.convolve(engine, (conv, &share, 1), &m, Some(&x));
+            let mixed = self.convolve(engine, (conv, &share, 0), &normed, None)?;
+            let m = self.feed_forward(engine, layer, &mixed)?;
+            x = self.convolve(engine, (conv, &share, 1), &m, Some(&x))?;
         }
-        self.norm.forward(engine, &x)
+        Ok(self.norm.forward(engine, &x))
     }
 }
 
@@ -347,8 +344,8 @@ impl DraftedMuse {
     /// Muse and a head made for it.
     ///
     /// # Errors
-    /// A sentence when the head reads a layer that Muse does not have, or has rows of
-    /// another size.
+    /// A sentence when the head reads a layer that Muse does not have, has rows of
+    /// another size, or has a vocabulary larger than Muse's.
     pub fn new(muse: MuseModel, draft: MuseDraft) -> Result<Self, String> {
         let layers = muse.layers.len();
         if let Some(l) = draft.config.target_layer_ids.iter().find(|&&l| l >= layers) {
@@ -361,6 +358,13 @@ impl DraftedMuse {
             return Err(format!(
                 "the draft head has rows of {} values and the model of {hidden}",
                 draft.fc.out_features()
+            ));
+        }
+        let target_vocab = muse.vocab_size();
+        let draft_vocab = draft.vocab_size();
+        if draft_vocab > target_vocab {
+            return Err(format!(
+                "the draft head has vocabulary {draft_vocab} larger than the model's {target_vocab}"
             ));
         }
         Ok(Self { muse, draft })
@@ -386,11 +390,13 @@ impl PagedModel for DraftedMuse {
         outputs: &[u32],
     ) -> Result<Tensor, String> {
         let reads = &self.draft.config.target_layer_ids;
-        let (normed, states) = self.muse.step_states(engine, ids, step, reads);
+        let (normed, states) = self.muse.step_states(engine, ids, step, reads)?;
         let first = self.muse.layers.len();
-        self.draft
-            .keep_context(engine, &states, |l| step.layer(first + l));
-        Ok(self.muse.step_logits(engine, normed, (ids.len(), outputs)))
+        self.draft.keep_context(engine, &states, |l| {
+            step.try_layer(first + l)
+                .ok_or_else(|| format!("the step has no rows for draft layer {l}"))
+        })?;
+        self.muse.step_logits(engine, normed, (ids.len(), outputs))
     }
 
     fn logit_cap(&self) -> Option<f32> {
@@ -425,15 +431,18 @@ impl Drafter for DraftedMuse {
             block[0] = *last;
         }
         // The rows of the table as they are: only Muse puts them through a norm.
-        let x = self.muse.embed_tokens.forward(ctx, engine, &ids);
+        let x = self.muse.embed_tokens.forward(ctx, engine, &ids)?;
         let first = self.muse.layers.len();
-        let x = self.draft.run_blocks(engine, x, |l| step.layer(first + l));
+        let x = self.draft.run_blocks(engine, x, |l| {
+            step.try_layer(first + l)
+                .ok_or_else(|| format!("the step has no rows for draft layer {l}"))
+        })?;
         let drafted: Vec<u32> = (0..ids.len() as u32)
             .filter(|row| row % block as u32 != 0)
             .collect();
         let rows = Tensor::gather_rows(&x, &drafted, engine)
             .ok_or("the rows of a block cannot be gathered")?;
-        let logits = self.muse.unscaled_logits(engine, &rows);
+        let logits = self.muse.unscaled_logits(engine, &rows)?;
         let ask = TopAsk {
             values: config.selector_top_k,
             temperature: 1.0,

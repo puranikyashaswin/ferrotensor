@@ -1,9 +1,10 @@
 //! The 4-bit matvec for groups of 32 to 256, one simdgroup per few columns:
 //! the product of every 4-bit linear layer when decoding one token or a few
 //! rows. The router uses it on the GPUs it is measured on: Apple GPUs (groups
-//! of 64) and NVIDIA GPUs under Vulkan (every group size it takes).
+//! of 64) and NVIDIA GPUs under Vulkan (groups of 256).
 
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
+use crate::adapters::NVIDIA;
 use crate::kernel_timing::KernelLabel;
 use crate::{DType, DeviceProfile, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
@@ -28,9 +29,6 @@ const ROUTED_ROWS_BESIDE_COOP: u32 = 2;
 
 /// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
-
-/// PCI vendor id of NVIDIA.
-const NVIDIA: u32 = 0x10de;
 
 /// The shape of one compiled variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,7 +99,7 @@ impl Measured {
     pub(super) fn routes(self, dtype: DType, group: Option<usize>, k: u32) -> bool {
         let sizes: &[usize] = match self {
             Self::Apple => &[64],
-            Self::Nvidia => &[32, 64, 128, 256],
+            Self::Nvidia => &[256],
         };
         dtype == DType::Q4
             && group.is_some_and(|g| sizes.contains(&g) && (k as usize).is_multiple_of(g))
@@ -500,12 +498,70 @@ impl ComputeEngine {
         );
     }
 
-    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` through variant
-    /// `c`. The caller checks that `c.group` is the group size of `b`, 32 to
-    /// 256, that it divides K, and that `c` divides its work into whole
-    /// simdgroups.
-    #[doc(hidden)]
-    pub fn matvec_q4_fast_with(
+    /// Validates a weight and dimensions for the Q4 fast matvec kernel.
+    fn check_q4_weight_spec(
+        dtype: DType,
+        weight_group: Option<usize>,
+        group: u32,
+        k: u32,
+        caller: &str,
+    ) -> Result<(), String> {
+        if dtype != DType::Q4 {
+            return Err(format!("{caller}: expected Q4 weight, got {dtype:?}"));
+        }
+        if group < 32 || !k.is_multiple_of(group) {
+            return Err(format!(
+                "{caller}: group {group} must be at least 32 and divide k={k}"
+            ));
+        }
+        if weight_group != Some(group as usize) {
+            return Err(format!(
+                "{caller}: weight group {weight_group:?} does not match config group {group}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_q4_fast_config(
+        c: Q4FastConfig,
+        subgroups_supported: bool,
+        caller: &str,
+    ) -> Result<(), String> {
+        if c.rows == 0 {
+            return Err(format!("{caller}: rows must be at least 1"));
+        }
+        if c.simdgroups == 0 {
+            return Err(format!("{caller}: simdgroups must be at least 1"));
+        }
+        if c.blocks == 0 {
+            return Err(format!("{caller}: blocks must be at least 1"));
+        }
+        if c.rows.checked_mul(c.simdgroups).is_none() {
+            return Err(format!(
+                "{caller}: rows ({}) * simdgroups ({}) overflows u32",
+                c.rows, c.simdgroups
+            ));
+        }
+        if c.subgroup && !subgroups_supported {
+            return Err(format!(
+                "{caller}: subgroup reduction requested on a device without 32-lane subgroups"
+            ));
+        }
+        if !c.subgroup && c.rows > LANES {
+            return Err(format!(
+                "{caller}: without subgroups, rows ({}) must be at most {LANES}",
+                c.rows
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_q4_weight(b: &UnifiedTensor, group: u32, k: u32, caller: &str) -> Result<(), String> {
+        Self::check_q4_weight_spec(b.dtype, b.q4_group().map(|g| g.size()), group, k, caller)
+    }
+
+    /// Internal single-row fast Q4 matvec after `matmul_run` has checked layout.
+    pub(super) fn matvec_q4_fast_unchecked(
         &self,
         ctx: &WgpuContext,
         c: Q4FastConfig,
@@ -533,6 +589,28 @@ impl ComputeEngine {
             ],
             grid(n.div_ceil(c.columns_per_group())),
         );
+    }
+
+    /// Records `out[1, N] = a[1, K] @ b[K, N]` for a 4-bit `b` through
+    /// variant `c`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `c` is invalid for this device (e.g. `rows == 0`,
+    /// `simdgroups == 0`, `blocks == 0`, or `rows > 32` without subgroups) or
+    /// if `b` is not a Q4 weight with group size `c.group` dividing `k`.
+    #[doc(hidden)]
+    pub fn matvec_q4_fast_with(
+        &self,
+        ctx: &WgpuContext,
+        c: Q4FastConfig,
+        dims: (u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> Result<(), String> {
+        Self::check_q4_fast_config(c, self.q4_fast_subgroups(ctx), "matvec_q4_fast_with")?;
+        Self::check_q4_weight(tensors[1], c.group, dims.0, "matvec_q4_fast_with")?;
+        self.matvec_q4_fast_unchecked(ctx, c, dims, tensors);
+        Ok(())
     }
 }
 
@@ -579,28 +657,14 @@ impl ComputeEngine {
     pub(super) fn matvec_q4_rows(
         &self,
         ctx: &WgpuContext,
-        dims: (u32, u32, u32),
-        tensors: [&UnifiedTensor; 3],
-    ) {
-        let group = tensors[1].q4_group().map_or(64, |g| g.size() as u32);
-        let config = self.q4_fast_config(ctx, dims.2, group);
-        self.matvec_q4_rows_with(ctx, (config, MAX_ROWS), dims, tensors);
-    }
-
-    /// The few-row product through variant `config`, at most `rows` rows in a
-    /// dispatch, under the conditions of
-    /// [`matvec_q4_fast_with`](Self::matvec_q4_fast_with).
-    #[doc(hidden)]
-    pub fn matvec_q4_rows_with(
-        &self,
-        ctx: &WgpuContext,
-        (config, rows): (Q4FastConfig, u32),
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
     ) {
+        let group = b.q4_group().map_or(64, |g| g.size() as u32);
+        let config = self.q4_fast_config(ctx, n, group);
         let mut row0 = 0;
         while row0 < m {
-            let take = (m - row0).min(rows.max(1));
+            let take = (m - row0).min(MAX_ROWS);
             let kernel = self.q4_rows_kernel(ctx, config, take);
             let params = uniform(ctx, bytemuck::cast_slice(&[k, n, row0, 0]));
             let label = KernelLabel {
@@ -623,6 +687,34 @@ impl ComputeEngine {
             );
             row0 += take;
         }
+    }
+
+    /// Records `out[M, N] = a[M, K] @ b[K, N]` through the few-row 4-bit kernel
+    /// regardless of router heuristics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `m == 0` or `b` is not a Q4 weight with a valid group
+    /// size (`>= 32`) dividing `k`.
+    #[doc(hidden)]
+    pub fn matvec_q4_rows_into(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Err("matvec_q4_rows_into: m must be at least 1".to_string());
+        }
+        let group = tensors[1]
+            .q4_group()
+            .map(|g| g.size() as u32)
+            .ok_or_else(|| "matvec_q4_rows_into: expected Q4 weight".to_string())?;
+        Self::check_q4_weight(tensors[1], group, k, "matvec_q4_rows_into")?;
+        let config = self.q4_fast_config(ctx, n, group);
+        Self::check_q4_fast_config(config, self.q4_fast_subgroups(ctx), "matvec_q4_rows_into")?;
+        self.matvec_q4_rows(ctx, (m, k, n), tensors);
+        Ok(())
     }
 }
 
@@ -688,13 +780,79 @@ mod tests {
 
         let q4 = DType::Q4;
         for group in [32, 64, 128, 256] {
-            assert!(Measured::Nvidia.routes(q4, Some(group), 6656));
+            assert_eq!(Measured::Nvidia.routes(q4, Some(group), 6656), group == 256);
             assert_eq!(Measured::Apple.routes(q4, Some(group), 6656), group == 64);
         }
         // A group that a thread's 32 codes do not fit, or that does not divide K.
         assert!(!Measured::Nvidia.routes(q4, Some(16), 6656));
         assert!(!Measured::Nvidia.routes(q4, Some(256), 6656 + 64));
         assert!(!Measured::Nvidia.routes(DType::FP16, None, 6656));
+
+        // Direct validation rejects group < 32, k not divisible by group, wrong dtype, or mismatch.
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 64, 256, "t").is_ok());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(16), 16, 256, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 64, 260, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 128, 256, "t").is_err());
+        assert!(ComputeEngine::check_q4_weight_spec(DType::FP16, None, 64, 256, "t").is_err());
+
+        // Config validation refuses blocks=0, rows=0, simdgroups=0, and rows>32 without subgroups.
+        let valid = Q4FastConfig {
+            rows: 4,
+            simdgroups: 2,
+            blocks: 1,
+            subgroup: false,
+            group: 256,
+        };
+        assert!(ComputeEngine::check_q4_fast_config(valid, false, "t").is_ok());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig { blocks: 0, ..valid },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(
+            ComputeEngine::check_q4_fast_config(Q4FastConfig { rows: 0, ..valid }, true, "t")
+                .is_err()
+        );
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                simdgroups: 0,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: false,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_ok());
     }
 
     #[test]

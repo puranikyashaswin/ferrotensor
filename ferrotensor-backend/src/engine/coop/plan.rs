@@ -674,39 +674,32 @@ pub(super) fn plan_fused(
 /// against a 4-bit weight aims for when it decodes the weight (see [`plan_q4`]).
 const Q4_FEW_ROWS_FILL: u32 = 3;
 
-/// The same, as a fraction, for a product that multiplies the codes of the weight.
-const Q4_CODES_FILL: (u32, u32) = (5, 3);
-
 /// The configuration a product runs with against a 4-bit weight whose codes run
-/// along K (`a @ b`), on a discrete GPU: a tile that multiplies the codes, 16 or 32 rows
-/// high for so many rows, 64 for up to 96 and 128 for more, with K split until enough
-/// workgroups load at once.
-///
-/// Where the weight or the device does not take these, a tile that decodes the weight:
-/// one of [`CoopTile::FEW_ROWS`] up to 32 rows, one of 64 rows up to 64, and a large
-/// one for more; and where the device has no room for that, what [`plan`] picks.
-// Timed on an RTX PRO 4500 Blackwell (22 December 2026) on the products of Muse
-// Glimmer 1.5, groups of 256: those of all 52 layers take 33.3 ms for 32 rows, 48.4
-// for 64 and 76.6 for 128 with the fastest configuration of each, 52.8 and 77.3 by this
-// rule for 64 and 128. The fastest that decode the weights took 82.9 for 64 rows and
-// 123.5 for 128. For more rows the 128x128 tile of 64x64 with two staging buffers and
-// prefetch had been the fastest of those, at 75 to 86 TFLOP/s; it is not here, because
-// on that card every product of it takes about 17 times as long in one pass of 20 or
-// so. In 208 passes with the tile used here there was none.
+/// along K (`a @ b`), on a discrete GPU: a tile that decodes the weight in f32
+/// and accumulates in f32 (`CoopTile::FEW_ROWS` up to 32 rows, 64 rows up to 64,
+/// 128x256 up to 256, and `T128X128_W64X32_K64_PF1` above 256; and where the
+/// device has no room for that, what [`plan`] picks).
+// For 65..=256 rows, timed on an RTX PRO 4500 Blackwell (22 December 2026) on the
+// products of Muse Glimmer 1.5, groups of 256: the 128x128 tile of 64x64 with two
+// staging buffers and prefetch had been the fastest, at 75 to 86 TFLOP/s; it is
+// not here, because on that card every product of it takes about 17 times as long
+// in one pass of 20 or so. In 208 passes with `T128X256_W64X64_K32_PF1` there was
+// none.
+// Above 256 rows, a 4-bit row of bk = 32 is only 16 bytes (half an L2 sector);
+// with bk = 64 each row read spans a full 32-byte sector and one group of 64,
+// keeping develop's `T128X128_W64X32_K64_PF1` tile.
 pub(super) fn plan_q4(
     dims: (u32, u32, u32),
     target: (u32, bool),
     fits: impl Fn(CoopTile) -> bool,
 ) -> Option<CoopConfig> {
-    if let Some(config) = plan_codes(dims, target.0, &fits) {
-        return Some(config);
-    }
     let (m, k, n) = dims;
     let (tile, fill) = match m {
         ..=16 => (CoopTile::T16X64_W16X16_K64_PF1, Q4_FEW_ROWS_FILL * target.0),
         17..=32 => (CoopTile::T32X256_W32X64_K32_PF1, target.0),
         33..=64 => (CoopTile::T64X128_W32X64_K32_DB, target.0),
-        _ => (CoopTile::T128X256_W64X64_K32_PF1, target.0),
+        65..=256 => (CoopTile::T128X256_W64X64_K32_PF1, target.0),
+        _ => (CoopTile::T128X128_W64X32_K64_PF1, target.0),
     };
     let split = split_to_fill(tile, dims, fill);
     if fits(tile) && grid_fits(tile, m, n, split) && !(narrow(k, n) && m > 32) {
@@ -718,43 +711,6 @@ pub(super) fn plan_q4(
 /// Whether a weight is too small for the larger tiles of [`plan_q4`].
 fn narrow(k: u32, n: u32) -> bool {
     k < 128 || n < 256
-}
-
-/// The configuration of [`plan_q4`] that multiplies the codes of the weight, on a device
-/// for which the router aims at `target` workgroups; `None` where `fits` refuses its tiles.
-/// Over 32 rows the second has half the sums, for matrices of bytes on a device with
-/// 32 KB of workgroup memory.
-// The fastest of those tried on an RTX PRO 4500 Blackwell (22 December 2026) with the
-// products of a layer of Muse Glimmer 1.5 in int8: for 256 rows 2,345 us on the 128x64
-// tile and 2,566 on the 64x128 tile with steps of 32, for 64 rows 859 on the 64x128 tile
-// with steps of 64 and 886 with steps of 32. In a server on that card every product of the
-// tile that does most of the work takes 5 to 14 times as long for five or six steps in a
-// row now and then. That happened with each of these tiles; the cause is not known.
-pub(super) fn plan_codes(
-    dims: (u32, u32, u32),
-    target: u32,
-    fits: impl Fn(CoopTile) -> bool,
-) -> Option<CoopConfig> {
-    let (m, k, n) = dims;
-    let tiles: &[CoopTile] = match m {
-        ..=16 => &[CoopTile::T16X64_W16X16_K64_C4],
-        17..=32 => &[CoopTile::T32X64_W32X16_K64_C4],
-        // The larger tiles are half empty on a small weight.
-        _ if narrow(k, n) => &[CoopTile::T32X64_W32X16_K64_C4],
-        33..=96 => &[
-            CoopTile::T64X128_W32X64_K64_C4,
-            CoopTile::T64X64_W32X32_K64_C4,
-        ],
-        _ => &[
-            CoopTile::T128X64_W32X64_K64_C4,
-            CoopTile::T64X64_W32X32_K64_C4,
-        ],
-    };
-    let (times, parts) = Q4_CODES_FILL;
-    tiles.iter().find_map(|&tile| {
-        let split = split_to_fill(tile, dims, (times * target).div_ceil(parts));
-        (fits(tile) && grid_fits(tile, m, n, split)).then_some(CoopConfig { tile, split })
-    })
 }
 
 /// The configuration a product runs with on Metal: [`METAL_TILES`] for every
@@ -833,37 +789,23 @@ mod tests {
             (c.tile, gx * gy * c.split)
         };
         let got = |m, k, n| with((m, k, n), |_| true);
-        let decoded = |m, k, n| with((m, k, n), |t| t.codes == 0);
         // Muse Glimmer 1.5's products for a block of 16 tokens: the joined
         // attention input, the output, and the feed-forward's gate and up, down.
         for (k, n) in [(6656, 8704), (4096, 6656), (6656, 39_936), (19_968, 6656)] {
             let (tile, groups) = got(16, k, n);
-            assert_eq!(tile, CoopTile::T16X64_W16X16_K64_C4, "{k} x {n}");
-            assert!((267..2 * 320).contains(&groups), "{k} x {n}: {groups}");
-            let (tile, groups) = got(17, k, n);
-            assert_eq!(tile, CoopTile::T32X64_W32X16_K64_C4, "{k} x {n}");
-            assert!((267..2 * 320).contains(&groups), "{k} x {n}: {groups}");
-            // A weight whose groups or rows no tile of codes takes is decoded.
-            let (tile, groups) = decoded(16, k, n);
             assert_eq!(tile, CoopTile::T16X64_W16X16_K64_PF1, "{k} x {n}");
             assert!((480..2 * 480).contains(&groups), "{k} x {n}: {groups}");
-            let (tile, groups) = decoded(17, k, n);
+            let (tile, groups) = got(17, k, n);
             assert_eq!(tile, CoopTile::T32X256_W32X64_K32_PF1, "{k} x {n}");
             assert!((150..2 * 160).contains(&groups), "{k} x {n}: {groups}");
             for m in [33, 64, 65, 256, 2471] {
                 let (tile, groups) = got(m, k, n);
-                let want = if m <= 96 {
-                    CoopTile::T64X128_W32X64_K64_C4
-                } else {
-                    CoopTile::T128X64_W32X64_K64_C4
-                };
-                assert_eq!(tile, want, "{m} x {k} x {n}");
-                assert!(groups >= 267, "{m} x {k} x {n}: {groups}");
-                let (tile, groups) = decoded(m, k, n);
                 let want = if m <= 64 {
                     CoopTile::T64X128_W32X64_K32_DB
-                } else {
+                } else if m <= 256 {
                     CoopTile::T128X256_W64X64_K32_PF1
+                } else {
+                    CoopTile::T128X128_W64X32_K64_PF1
                 };
                 assert_eq!(tile, want, "{m} x {k} x {n}");
                 assert!(groups >= 160, "{m} x {k} x {n}: {groups}");

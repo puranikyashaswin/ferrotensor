@@ -20,7 +20,11 @@ fn dr_silu(x: vec4<f32>) -> vec4<f32> {
 }
 
 fn dr_sigmoid(x: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
+    let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+    let y = vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-clamp(x, vec4<f32>(-80.0), vec4<f32>(80.0))));
+    // Avoid compile-time bitcast<f32>(0x7fc00000u) (OpConstant %float NaN), which
+    // NVIDIA SPIR-V fast-math treats as undef and folds away in OpSelect.
+    return select(y, x + x, is_nan);
 }
 
 // --- 1. The gated delta rule ---
@@ -142,6 +146,15 @@ fn delta_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
     for (var i = lid; i < DN_V4; i += 32u) {
         let z = dn_z[at + i];
         let gate = select(dr_silu(z), dr_sigmoid(z), dn_params.z != 0u);
-        dn_out[at + i] = dn_w[i] * dn_x[at + i] * scale * gate;
+        let out_v = dn_w[i] * dn_x[at + i] * scale * gate;
+        if (dn_params.z != 0u) {
+            let z_nan = (bitcast<vec4<u32>>(z) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+            // Select canonical NaN in u32 domain after float arithmetic with a
+            // runtime uniform word (dn_params.w == 0) so no OpConstant NaN is emitted.
+            let nan_bits = vec4<u32>(0x7fc00000u | (dn_params.w & 1u));
+            dn_out[at + i] = bitcast<vec4<f32>>(select(bitcast<vec4<u32>>(out_v), nan_bits, z_nan));
+        } else {
+            dn_out[at + i] = out_v;
+        }
     }
 }

@@ -213,7 +213,15 @@ pub struct Lfm2ModelBuilder<'a> {
     f16_weights: bool,
     q4: Option<Q4Selection>,
     q8: bool,
-    int8_activations: bool,
+}
+
+/// The raw INT4 tensors of one projection in Meta's packed format.
+struct Int4Parts {
+    codes: Vec<u8>,
+    scales: Vec<u8>,
+    offsets: Vec<u8>,
+    k: usize,
+    n: usize,
 }
 
 impl<'a> Lfm2ModelBuilder<'a> {
@@ -235,18 +243,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             f16_weights: false,
             q4: None,
             q8: false,
-            int8_activations: false,
         }
-    }
-
-    /// Round what goes into the products with the INT4 weights of Muse Glimmer 1.5's
-    /// layers to 8 bits, in groups of 256 values with a scale each
-    /// ([`UnifiedTensor::with_inputs_in_8_bits`]). Tensor cores multiply such numbers at
-    /// twice the rate of f16; the logits move a little. The output head keeps its
-    /// inputs as they are. Off by default.
-    pub fn with_int8_activations(mut self, int8: bool) -> Self {
-        self.int8_activations = int8;
-        self
     }
 
     /// Attach LoRA adapters to the projections named in `lora_config`.
@@ -1202,11 +1199,16 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// The INT4 parts of `prefix` in Meta's build, if it has them: codes
     /// `[n, k / 2]` (U8), scales and zero points `[n, k / 256]` (F16), with
     /// `k` and `n`.
-    #[allow(clippy::type_complexity)]
-    fn muse_int4(&self, prefix: &str) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)>> {
+    fn muse_int4(&self, prefix: &str) -> Result<Option<Int4Parts>> {
         let packed = format!("{prefix}.weight_packed");
         if !self.has(&packed)? {
             return Ok(None);
+        }
+        let bias = format!("{prefix}.bias");
+        if self.has(&bias)? {
+            return Err(BuildError::Other(format!(
+                "{bias}: projection bias is not supported for Muse INT4 checkpoints"
+            )));
         }
         let (codes, shape) = self.muse_bytes(&packed, safetensors::Dtype::U8)?;
         let f16 = safetensors::Dtype::F16;
@@ -1223,65 +1225,91 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "{prefix}: scales {s_shape:?} and zero points {o_shape:?} do not fit codes {shape:?} in groups of {INT4_GROUP}"
             )));
         }
-        Ok(Some((codes, scales, offsets, k, n)))
+        Ok(Some(Int4Parts {
+            codes,
+            scales,
+            offsets,
+            k,
+            n,
+        }))
     }
 
     /// A Muse linear: Meta's INT4 codes kept as they are when `prefix` has
     /// them (see [`ferrotensor_backend::q4::pack_fractional`]), else the usual
-    /// float weight.
-    fn muse_linear(&self, prefix: &str, module_name: &str, seed: u64) -> Result<Linear> {
-        let Some((codes, scales, offsets, k, n)) = self.muse_int4(prefix)? else {
-            return self.build_linear(prefix, module_name, seed);
+    /// float weight, validated against `want` (`[in_features, out_features]`).
+    fn muse_linear(
+        &self,
+        prefix: &str,
+        module_name: &str,
+        seed: u64,
+        want: [usize; 2],
+    ) -> Result<Linear> {
+        let Some(Int4Parts {
+            codes,
+            scales,
+            offsets,
+            k,
+            n,
+        }) = self.muse_int4(prefix)?
+        else {
+            let linear = self.build_linear(prefix, module_name, seed)?;
+            let got = [linear.in_features(), linear.out_features()];
+            if got != want {
+                return Err(BuildError::Other(format!(
+                    "{prefix}: weight shape {got:?}, expected {want:?}"
+                )));
+            }
+            return Ok(linear);
         };
+        if [k, n] != want {
+            return Err(BuildError::Other(format!(
+                "{prefix}: INT4 shape [{k}, {n}], expected {want:?}"
+            )));
+        }
         let group = Q4Group::new(INT4_GROUP).map_err(|e| BuildError::Other(e.to_string()))?;
         let words =
             ferrotensor_backend::q4::pack_fractional_bytes(&codes, &scales, &offsets, k, n, group)
                 .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
-        let weight = self
-            .q4_weight(&words, [k, n], group)
+        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, n], group)
             .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
-        Ok(Linear::new(self.wrap(self.with_activations(weight))))
+        Ok(Linear::new(self.wrap(weight)))
     }
 
-    /// The packed 4-bit weight `words`, in blocks where the device reads those faster.
-    fn q4_weight(
+    /// The INT4 weights of `specs`, each `(prefix, [want_in, want_out])` sharing their
+    /// input, as one weight with the output columns in that order; `None` when one of
+    /// them is not INT4 or the whole takes more than `max_binding` bytes. Every
+    /// individual projection shape is validated before joining.
+    fn muse_joined(
         &self,
-        words: &[u32],
-        [k, n]: [usize; 2],
-        group: Q4Group,
-    ) -> std::result::Result<UnifiedTensor, ferrotensor_backend::q4::Q4Error> {
-        let fits = ferrotensor_backend::q4::fits_blocks(k, n, group);
-        if fits && self.engine.q4_in_blocks_ready() {
-            UnifiedTensor::from_q4_words_in_blocks(&self.ctx, words, [k, n], group)
-        } else {
-            UnifiedTensor::from_q4_words(&self.ctx, words, [k, n], group)
-        }
-    }
-
-    /// A 4-bit weight of a layer, with its inputs in 8 bits when
-    /// [`with_int8_activations`](Self::with_int8_activations) says so.
-    fn with_activations(&self, weight: UnifiedTensor) -> UnifiedTensor {
-        if self.int8_activations {
-            weight.with_inputs_in_8_bits()
-        } else {
-            weight
-        }
-    }
-
-    /// The INT4 weights of `prefixes`, which share their input, as one weight
-    /// with the output columns in that order; `None` when one of them is not
-    /// INT4 or the whole takes more than `max_binding` bytes.
-    fn muse_joined(&self, prefixes: &[String], max_binding: usize) -> Result<Option<Linear>> {
-        let failed = |e: String| BuildError::Other(format!("{}: {e}", prefixes.join(", ")));
+        specs: &[(String, [usize; 2])],
+        max_binding: usize,
+    ) -> Result<Option<Linear>> {
+        let joined_name = || {
+            specs
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let failed = |e: String| BuildError::Other(format!("{}: {e}", joined_name()));
         let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
         let (mut codes, mut scales, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
         let (mut inputs, mut outputs) = (0, 0);
-        for prefix in prefixes {
-            let Some((c, s, o, k, n)) = self.muse_int4(prefix)? else {
+        for (prefix, want) in specs {
+            let Some(Int4Parts {
+                codes: c,
+                scales: s,
+                offsets: o,
+                k,
+                n,
+            }) = self.muse_int4(prefix)?
+            else {
                 return Ok(None);
             };
-            if outputs > 0 && k != inputs {
-                return Err(failed(format!("{prefix} takes {k} inputs, not {inputs}")));
+            if [k, n] != *want {
+                return Err(BuildError::Other(format!(
+                    "{prefix}: INT4 shape [{k}, {n}], expected {want:?}"
+                )));
             }
             (inputs, outputs) = (k, outputs + n);
             if ferrotensor_backend::q4::packed_words(inputs, outputs, group) * 4 > max_binding {
@@ -1295,18 +1323,37 @@ impl<'a> Lfm2ModelBuilder<'a> {
             &codes, &scales, &offsets, inputs, outputs, group,
         )
         .map_err(|e| failed(e.to_string()))?;
-        let weight = self
-            .q4_weight(&words, [inputs, outputs], group)
+        let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [inputs, outputs], group)
             .map_err(|e| failed(e.to_string()))?;
-        Ok(Some(Linear::new(self.wrap(self.with_activations(weight)))))
+        Ok(Some(Linear::new(self.wrap(weight))))
     }
 
     /// Muse's output head: Meta's INT4 head in parts of whole rows of at most
-    /// `max_binding` bytes each (one part when it fits), or the float head.
-    fn muse_head(&self, max_binding: usize) -> Result<Vec<Linear>> {
-        let Some((codes, scales, offsets, k, n)) = self.muse_int4("lm_head")? else {
-            return Ok(vec![self.build_linear("lm_head", "lm_head", 1 << 20)?]);
+    /// `max_binding` bytes each (one part when it fits), or the float head, validated
+    /// against `want` (`[hidden, vocab]`).
+    fn muse_head(&self, max_binding: usize, want: [usize; 2]) -> Result<Vec<Linear>> {
+        let Some(Int4Parts {
+            codes,
+            scales,
+            offsets,
+            k,
+            n,
+        }) = self.muse_int4("lm_head")?
+        else {
+            let head = self.build_linear("lm_head", "lm_head", 1 << 20)?;
+            let got = [head.in_features(), head.out_features()];
+            if got != want {
+                return Err(BuildError::Other(format!(
+                    "lm_head: weight shape {got:?}, expected {want:?}"
+                )));
+            }
+            return Ok(vec![head]);
         };
+        if [k, n] != want {
+            return Err(BuildError::Other(format!(
+                "lm_head: INT4 shape [{k}, {n}], expected {want:?}"
+            )));
+        }
         let failed = |e: String| BuildError::Other(format!("lm_head: {e}"));
         let group = Q4Group::new(INT4_GROUP).map_err(|e| failed(e.to_string()))?;
         let row_bytes = ferrotensor_backend::q4::packed_words(k, 1, group) * 4;
@@ -1328,8 +1375,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                     group,
                 )
                 .map_err(|e| failed(e.to_string()))?;
-                let weight = self
-                    .q4_weight(&words, [k, count], group)
+                let weight = UnifiedTensor::from_q4_words(&self.ctx, &words, [k, count], group)
                     .map_err(|e| failed(e.to_string()))?;
                 Ok(Linear::new(self.wrap(weight)))
             })
@@ -1337,12 +1383,31 @@ impl<'a> Lfm2ModelBuilder<'a> {
     }
 
     /// Muse's embedding table: Meta's INT4 table on the host when the
-    /// checkpoint has one, else the float table.
-    fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
-        let Some((codes, scales, offsets, hidden, _vocab)) = self.muse_int4(prefix)? else {
+    /// checkpoint has one, else the float table, validated against `want`
+    /// (`[vocab, hidden]`).
+    fn muse_embedding(&self, prefix: &str, want: [usize; 2]) -> Result<MuseEmbedding> {
+        let Some(Int4Parts {
+            codes,
+            scales,
+            offsets,
+            k: hidden,
+            n: vocab,
+        }) = self.muse_int4(prefix)?
+        else {
             let (table, _) = self.load_embeddings(prefix)?;
+            if table.data.shape != want {
+                return Err(BuildError::Other(format!(
+                    "{prefix}: embedding shape {:?}, expected {want:?}",
+                    table.data.shape
+                )));
+            }
             return Ok(MuseEmbedding::Dense(Embedding::new(table)));
         };
+        if [vocab, hidden] != want {
+            return Err(BuildError::Other(format!(
+                "{prefix}: INT4 embedding shape [{vocab}, {hidden}], expected {want:?}"
+            )));
+        }
         let f32s = |b: &[u8]| -> Vec<f32> {
             let (pairs, _) = b.as_chunks::<2>();
             pairs
@@ -1366,8 +1431,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// When a tensor is missing or has the wrong shape, or a head is wider
-    /// than the attention kernel's 128.
+    /// When a tensor is missing or has the wrong shape, a head is wider than the
+    /// attention kernel's 128, or a float/BF16 embedding or output head exceeds this
+    /// device's storage binding limit.
     pub fn build_muse(self, muse: &MuseTextConfig) -> Result<MuseModel> {
         let limit = self.ctx.profile().max_storage_binding_size;
         let layout = MuseLayout {
@@ -1382,7 +1448,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
     #[doc(hidden)]
     pub fn build_muse_with(self, muse: &MuseTextConfig, layout: MuseLayout) -> Result<MuseModel> {
         let c = &self.config;
-        let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
+        let (hidden, inter, n_heads) = (c.hidden_size, c.intermediate_size, c.num_attention_heads);
         let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
         let head_dim = c.head_dim.unwrap_or(hidden / n_heads.max(1));
         if n_heads == 0
@@ -1397,6 +1463,46 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let p = "model.language_model";
+        let max_buf = (layout.max_binding as u64).min(self.ctx.profile().max_buffer_size);
+        let elem_bytes: u64 = match self.linear_dtype() {
+            DType::FP16 => 2,
+            _ => 4,
+        };
+        let check_float_table = |prefix: &str, label: &str| -> Result<()> {
+            if self.has(&format!("{prefix}.weight_packed"))? {
+                return Ok(());
+            }
+            let weight_name = format!("{prefix}.weight");
+            let elems = if let Some(info) = self
+                .weights
+                .get_tensor_info(&weight_name)
+                .map_err(|e| BuildError::Other(format!("cannot read {weight_name}: {e}")))?
+            {
+                info.shape
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+            } else {
+                (c.vocab_size as u64).checked_mul(hidden as u64)
+            };
+            let bytes = elems.and_then(|n| n.checked_mul(elem_bytes));
+            if bytes.is_none_or(|b| b > max_buf) {
+                let need = bytes.map_or_else(|| "more than u64::MAX".into(), |b| b.to_string());
+                return Err(BuildError::Other(format!(
+                    "Muse float/BF16 {label} ({need} bytes) exceeds this device's {max_buf}-byte storage binding limit and cannot load as one buffer; use Meta's INT4 checkpoint"
+                )));
+            }
+            Ok(())
+        };
+        check_float_table(&format!("{p}.embed_tokens"), "embedding table")?;
+        if !self.q8_for(&[hidden, c.vocab_size])
+            && self
+                .q4_for("lm_head.weight", &[hidden, c.vocab_size])
+                .is_none()
+        {
+            check_float_table("lm_head", "output head")?;
+        }
+
+        let (q_dim, kv_dim) = (n_heads * head_dim, num_kv_heads * head_dim);
         let filled =
             |value: f32, n: usize| self.wrap(UnifiedTensor::new(&self.ctx, &vec![value; n], &[n]));
         let centered = |name: &str, eps: f32| -> Result<RMSNorm> {
@@ -1412,50 +1518,57 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 eps,
             ))
         };
-        let embed = self.muse_embedding(&format!("{p}.embed_tokens"))?;
+        let embed = self.muse_embedding(&format!("{p}.embed_tokens"), [c.vocab_size, hidden])?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for l in 0..c.num_hidden_layers {
             let lp = format!("{p}.layers.{l}");
             let seed = l as u64 * 16;
-            let linear =
-                |name: &str, k: u64| self.muse_linear(&format!("{lp}.{name}"), name, seed + k);
-            let join = |names: &[&str]| {
-                let prefixes: Vec<String> = names.iter().map(|n| format!("{lp}.{n}")).collect();
-                self.muse_joined(&prefixes, layout.max_binding)
+            let linear = |name: &str, k: u64, want: [usize; 2]| {
+                self.muse_linear(&format!("{lp}.{name}"), name, seed + k, want)
+            };
+            let join = |parts: &[(&str, [usize; 2])]| {
+                let specs: Vec<(String, [usize; 2])> = parts
+                    .iter()
+                    .map(|&(n, want)| (format!("{lp}.{n}"), want))
+                    .collect();
+                self.muse_joined(&specs, layout.max_binding)
             };
             // The kernels that split the joined rows take whole vec4s.
             let fits = head_dim.is_multiple_of(4) && self.engine.muse_layer_ready(&self.ctx);
             let qkvg = if layout.joined && fits {
                 join(&[
-                    "self_attn.q_proj",
-                    "self_attn.k_proj",
-                    "self_attn.v_proj",
-                    "self_attn.gate_proj",
+                    ("self_attn.q_proj", [hidden, q_dim]),
+                    ("self_attn.k_proj", [hidden, kv_dim]),
+                    ("self_attn.v_proj", [hidden, kv_dim]),
+                    ("self_attn.gate_proj", [hidden, q_dim]),
                 ])?
             } else {
                 None
             };
             let gate_up = if qkvg.is_some() && self.engine.fused_decode_ready(&self.ctx) {
-                join(&["mlp.gate_proj", "mlp.up_proj"])?
+                join(&[
+                    ("mlp.gate_proj", [hidden, inter]),
+                    ("mlp.up_proj", [hidden, inter]),
+                ])?
             } else {
                 None
             };
             // A projection inside a joined weight keeps no copy of its own.
-            let unless = |joined: bool, name: &str, k: u64| {
+            let unless = |joined: bool, name: &str, k: u64, want: [usize; 2]| {
                 if joined {
                     return Ok(Linear::new(placeholder(&self.ctx)));
                 }
-                linear(name, k)
+                linear(name, k, want)
             };
             let (in_qkvg, in_gate_up) = (qkvg.is_some(), gate_up.is_some());
             let theta = muse.layer_rope_theta[l];
             let sliding = muse.layer_types[l] == "sliding_attention";
             let window = if sliding { muse.sliding_window } else { None };
             let attn = Attention {
-                q_proj: unless(in_qkvg, "self_attn.q_proj", 0)?,
-                k_proj: unless(in_qkvg, "self_attn.k_proj", 1)?,
-                v_proj: unless(in_qkvg, "self_attn.v_proj", 2)?,
-                o_proj: linear("self_attn.o_proj", 3)?,
+                q_proj: unless(in_qkvg, "self_attn.q_proj", 0, [hidden, q_dim])?,
+                k_proj: unless(in_qkvg, "self_attn.k_proj", 1, [hidden, kv_dim])?,
+                v_proj: unless(in_qkvg, "self_attn.v_proj", 2, [hidden, kv_dim])?,
+                o_proj: linear("self_attn.o_proj", 3, [q_dim, hidden])?,
                 n_heads,
                 head_dim,
                 num_kv_heads,
@@ -1470,12 +1583,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 window: window.map(|w| u32::try_from(w).unwrap_or(u32::MAX)),
                 rope: theta > 0.0,
                 fused: FusedSlot::default(),
-                out_gate: Some(unless(in_qkvg, "self_attn.gate_proj", 4)?),
+                out_gate: Some(unless(in_qkvg, "self_attn.gate_proj", 4, [hidden, q_dim])?),
             };
             let mlp = MLP {
-                gate_proj: Some(unless(in_gate_up, "mlp.gate_proj", 5)?),
-                up_proj: unless(in_gate_up, "mlp.up_proj", 6)?,
-                down_proj: linear("mlp.down_proj", 7)?,
+                gate_proj: Some(unless(in_gate_up, "mlp.gate_proj", 5, [hidden, inter])?),
+                up_proj: unless(in_gate_up, "mlp.up_proj", 6, [hidden, inter])?,
+                down_proj: linear("mlp.down_proj", 7, [inter, hidden])?,
                 act: crate::family::Act::Silu,
                 fused: FusedSlot::default(),
             };
@@ -1508,15 +1621,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 }),
             });
         }
+        let final_norm = self.load_raw_tensor(&format!("{p}.norm.weight"))?;
+        if final_norm.data.shape != [hidden] {
+            return Err(BuildError::Other(format!(
+                "{p}.norm.weight has shape {:?}, expected [{hidden}]",
+                final_norm.data.shape
+            )));
+        }
         Ok(MuseModel {
             embed_tokens: embed,
             embed_norm: RMSNorm::new(filled(1.0, hidden), muse.rms_norm_eps),
             layers,
-            norm: RMSNorm::new(
-                self.load_raw_tensor(&format!("{p}.norm.weight"))?,
-                muse.rms_norm_eps,
-            ),
-            lm_head: self.muse_head(layout.max_binding)?,
+            norm: RMSNorm::new(final_norm, muse.rms_norm_eps),
+            lm_head: self.muse_head(layout.max_binding, [hidden, c.vocab_size])?,
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })
@@ -1529,8 +1646,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
     /// # Errors
     ///
     /// When a tensor is missing or has the wrong shape, when a projection is not
-    /// INT4, and when the checkpoint holds a tensor the head does not read, such as
-    /// an embedding or an output head of its own.
+    /// INT4, when the device cannot build the required draft convolution kernel, and
+    /// when the checkpoint holds a tensor the head does not read, such as an embedding
+    /// or an output head of its own.
     pub fn build_muse_draft(self, draft: &DraftConfig) -> Result<MuseDraft> {
         let c = &self.config;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
@@ -1541,6 +1659,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 c.num_attention_heads
             )));
         }
+        if !self.engine.draft_conv_ready(&self.ctx) {
+            return Err(BuildError::Other(
+                "this device cannot build the draft-head convolution kernel".into(),
+            ));
+        }
+        let window = u32::try_from(draft.sliding_window).map_err(|_| {
+            BuildError::Other(format!(
+                "draft sliding_window {} exceeds u32::MAX",
+                draft.sliding_window
+            ))
+        })?;
         let (q, kv) = (
             c.num_attention_heads * head_dim,
             c.num_key_value_heads.unwrap_or(c.num_attention_heads) * head_dim,
@@ -1555,16 +1684,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
         };
         let limit = self.ctx.profile().max_storage_binding_size;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        // The INT4 weights `names` as one, `[inputs, outputs]` in all.
-        let int4 = |names: &[String], want: [usize; 2]| -> Result<Linear> {
-            let name = names.join(", ");
-            let weight = self.muse_joined(names, limit)?.ok_or_else(|| {
+        // The INT4 weights `specs` as one; each spec's shape is checked inside `muse_joined`.
+        let int4 = |specs: &[(String, [usize; 2])]| -> Result<Linear> {
+            let name = specs
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.muse_joined(specs, limit)?.ok_or_else(|| {
                 BuildError::Other(format!(
                     "{name}: not INT4, or more than the {limit} bytes this device binds at once"
                 ))
-            })?;
-            sized(&name, &weight.weight.data.shape, &want)?;
-            Ok(weight)
+            })
         };
         let norm = |name: String, n: usize| -> Result<RMSNorm> {
             let weight = self.load_raw_tensor(&name)?;
@@ -1605,41 +1736,63 @@ impl<'a> Lfm2ModelBuilder<'a> {
             }
             Ok(UnifiedTensor::new(&self.ctx, &both, &[2, head_dim]))
         };
-        let of = |l: usize, names: &[&str]| -> Vec<String> {
-            names.iter().map(|n| format!("layers.{l}.{n}")).collect()
+        let of = |l: usize, parts: &[(&str, [usize; 2])]| -> Vec<(String, [usize; 2])> {
+            parts
+                .iter()
+                .map(|&(n, want)| (format!("layers.{l}.{n}"), want))
+                .collect()
         };
+        let can_fuse_gate_up = self.engine.fused_decode_ready(&self.ctx);
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for l in 0..c.num_hidden_layers {
             let at = format!("layers.{l}");
+            let gate_up_specs = of(
+                l,
+                &[
+                    ("mlp.gate_proj", [hidden, inter]),
+                    ("mlp.up_proj", [hidden, inter]),
+                ],
+            );
+            let joined_gate_up = if can_fuse_gate_up {
+                self.muse_joined(&gate_up_specs, limit)?
+            } else {
+                None
+            };
             layers.push(DraftBlock {
                 input_norm: norm(format!("{at}.input_layernorm.weight"), hidden)?,
                 attention_conv: conv(format!("{at}.attention_conv"))?,
-                qkv: int4(
-                    &of(
-                        l,
-                        &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
-                    ),
-                    [hidden, q + 2 * kv],
-                )?,
+                qkv: int4(&of(
+                    l,
+                    &[
+                        ("self_attn.q_proj", [hidden, q]),
+                        ("self_attn.k_proj", [hidden, kv]),
+                        ("self_attn.v_proj", [hidden, kv]),
+                    ],
+                ))?,
                 head_norms: head_norms(&at)?,
-                o_proj: int4(&of(l, &["self_attn.o_proj"]), [q, hidden])?,
+                o_proj: int4(&of(l, &[("self_attn.o_proj", [q, hidden])]))?,
                 post_norm: norm(format!("{at}.post_attention_layernorm.weight"), hidden)?,
                 mlp_conv: conv(format!("{at}.mlp_conv"))?,
-                gate_up: match self.muse_joined(&of(l, &["mlp.gate_proj", "mlp.up_proj"]), limit)? {
-                    Some(both) => {
-                        sized(&at, &both.weight.data.shape, &[hidden, 2 * inter])?;
-                        vec![both]
-                    }
+                gate_up: match joined_gate_up {
+                    Some(both) => vec![both],
                     None => vec![
-                        int4(&of(l, &["mlp.gate_proj"]), [hidden, inter])?,
-                        int4(&of(l, &["mlp.up_proj"]), [hidden, inter])?,
+                        int4(&of(l, &[("mlp.gate_proj", [hidden, inter])]))?,
+                        int4(&of(l, &[("mlp.up_proj", [hidden, inter])]))?,
                     ],
                 },
-                down_proj: int4(&of(l, &["mlp.down_proj"]), [inter, hidden])?,
+                down_proj: int4(&of(l, &[("mlp.down_proj", [inter, hidden])]))?,
             });
         }
-        let context_kv: Vec<String> = (0..c.num_hidden_layers)
-            .flat_map(|l| of(l, &["self_attn.k_proj", "self_attn.v_proj"]))
+        let context_kv: Vec<(String, [usize; 2])> = (0..c.num_hidden_layers)
+            .flat_map(|l| {
+                of(
+                    l,
+                    &[
+                        ("self_attn.k_proj", [hidden, kv]),
+                        ("self_attn.v_proj", [hidden, kv]),
+                    ],
+                )
+            })
             .collect();
         let head = MuseDraft {
             config: draft.clone(),
@@ -1647,19 +1800,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 heads: q / head_dim,
                 kv_heads: kv / head_dim,
                 head_dim,
-                window: u32::try_from(draft.sliding_window).ok(),
+                window: Some(window),
                 device: 0,
                 draft: false,
                 page_aux_f32: 0,
                 aux_group_tokens: 0,
             },
             eps: c.norm_eps,
-            fc: int4(
-                &["fc".to_string()],
+            fc: int4(&[(
+                "fc".to_string(),
                 [draft.target_layer_ids.len() * hidden, hidden],
-            )?,
+            )])?,
             context_norm: norm("hidden_norm.weight".into(), hidden)?,
-            context_kv: int4(&context_kv, [hidden, 2 * kv * c.num_hidden_layers])?,
+            context_kv: int4(&context_kv)?,
             layers,
             norm: norm("norm.weight".into(), hidden)?,
             selector: DraftSelector {
@@ -2144,6 +2297,9 @@ mod tests {
         assert!(!module_matches("all", embed) && module_matches("full", embed));
         assert!(module_matches("all", norm) && module_matches("norm", norm));
         assert!(!module_matches("attn", norm));
+        let delta = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+        assert!(module_matches("attn", delta) && module_matches("attention", delta));
+        assert!(module_matches("layers.0", delta) && !module_matches("mlp", delta));
         assert!(module_matches("layers.0", norm) && !module_matches("layers.1-9", norm));
         // Not a layer range: matched as a name part.
         assert!(module_matches("layers.", norm) && !module_matches("layers.x", norm));

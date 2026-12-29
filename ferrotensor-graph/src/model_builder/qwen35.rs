@@ -61,11 +61,38 @@ impl Lfm2ModelBuilder<'_> {
                 "Qwen3.5 and Qwen3 with experts run for inference only".to_string(),
             ));
         }
+        if self.q8 && self.q4.is_some() {
+            return Err(BuildError::Other(
+                "8-bit and 4-bit base weights cannot be combined: choose one of \
+                 with_q8_weights and with_q4_weights"
+                    .into(),
+            ));
+        }
+        if self.q8 && !self.engine.q8_available(&self.ctx) {
+            return Err(BuildError::Other(
+                "8-bit base weights are not available on this device: its shader \
+                 compiler refused the 8-bit kernel"
+                    .into(),
+            ));
+        }
+        if self.q8 && text.experts.is_some() {
+            return Err(BuildError::Other(
+                "experts are stored as f16 or in 4 bits, not in 8".to_string(),
+            ));
+        }
+        self.check_not_pre_quantized()?;
         let c = &self.config;
         if c.hidden_act.as_deref().is_some_and(|act| act != "silu") {
             return Err(BuildError::Other(format!(
                 "hidden_act {:?} is not supported",
                 c.hidden_act
+            )));
+        }
+        if text.recurrent.len() != c.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "recurrent layer list has {} entries for {} layers",
+                text.recurrent.len(),
+                c.num_hidden_layers
             )));
         }
         let prefix = ["model.language_model", "model"]
@@ -87,6 +114,11 @@ impl Lfm2ModelBuilder<'_> {
             };
             (dims, d.taps)
         });
+        if text.recurrent.contains(&true) && delta.is_none() {
+            return Err(BuildError::Other(
+                "recurrent layers requested without DeltaNet configuration".to_string(),
+            ));
+        }
         if let Some((dims, taps)) = delta {
             let ready = self.engine.delta_rows_ready(&self.ctx, dims, taps);
             ready.map_err(BuildError::Other)?;
@@ -124,15 +156,33 @@ impl Lfm2ModelBuilder<'_> {
         let embed_tokens = self.host_table(&format!("{prefix}.embed_tokens.weight"))?;
         let lm_head = if self.has("lm_head.weight")? {
             self.head_of(&self.host_table("lm_head.weight")?)?
-        } else {
+        } else if c.tie_word_embeddings == Some(true) {
             self.head_of(&embed_tokens)?
+        } else {
+            return Err(BuildError::Other(
+                "lm_head.weight is missing (tie_word_embeddings is not true)".to_string(),
+            ));
         };
-        Ok(Qwen35Model {
+        let model = Qwen35Model {
             embed_tokens,
             layers,
             norm: self.norm_of(&format!("{prefix}.norm"), gated, None)?,
             lm_head,
-        })
+        };
+        if let Some(q4) = &self.q4 {
+            if !model.has_q4_weights() {
+                return Err(BuildError::Other(format!(
+                    "the 4-bit selection (modules {:?}, skip {:?}) matches no linear weight",
+                    q4.modules, q4.skip
+                )));
+            }
+        }
+        if self.q8 && !model.has_q8_weights() {
+            return Err(BuildError::Other(
+                "8-bit weights were requested but no linear weight was quantized to Q8".to_string(),
+            ));
+        }
+        Ok(model)
     }
 
     /// The values of `name`, which must have the shape `want`.
@@ -174,17 +224,28 @@ impl Lfm2ModelBuilder<'_> {
         let q_dim = head_dim * (1 + usize::from(text.gated));
         let both = self.shaped(&q_name, &[n_heads * q_dim, hidden])?;
         let keys = self.shaped(&k_name, &[num_kv_heads * head_dim, hidden])?;
+        let q_bias = self.read_optional_bias(&format!("{prefix}.q_proj"), n_heads * q_dim)?;
+        let k_bias =
+            self.read_optional_bias(&format!("{prefix}.k_proj"), num_kv_heads * head_dim)?;
+        if text.attention_bias && (q_bias.is_none() || k_bias.is_none()) {
+            return Err(BuildError::Other(format!(
+                "{prefix}: attention_bias is true but q_proj.bias or k_proj.bias is missing"
+            )));
+        }
         // Head `h` of `heads`, its values in `order`.
         let heads = |n: usize, each: usize, order: &[usize]| -> Vec<usize> {
             let head = |h: usize| order.iter().map(move |i| h * each + i);
             (0..n).flat_map(head).collect()
         };
         let gate: Vec<usize> = (head_dim..2 * head_dim).collect();
-        let part = |name: &str, data: &[f32], rows: Vec<usize>, module: &str| {
-            let n = rows.len();
-            let data = pick_rows(data, hidden, rows.into_iter());
-            self.build_linear_from_rows(name, &data, n, hidden, None, module, 0)
-        };
+        let part =
+            |name: &str, data: &[f32], bias: Option<&[f32]>, rows: Vec<usize>, module: &str| {
+                let n = rows.len();
+                let part_bias: Option<Vec<f32>> =
+                    bias.map(|b| rows.iter().map(|&r| b[r]).collect());
+                let data = pick_rows(data, hidden, rows.into_iter());
+                self.build_linear_from_rows(name, &data, n, hidden, part_bias.as_deref(), module, 0)
+            };
         let q_rows = heads(n_heads, q_dim, &order);
         let gate_rows = text.gated.then(|| heads(n_heads, q_dim, &gate));
         let k_rows = heads(num_kv_heads, head_dim, &order);
@@ -200,11 +261,18 @@ impl Lfm2ModelBuilder<'_> {
             .collect();
         let freqs = RopeFreqs::new(&self.ctx, &freqs, head_dim)
             .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
+        let v_proj = self.build_linear(&format!("{prefix}.v_proj"), "v_proj", 0)?;
+        let o_proj = self.build_linear(&format!("{prefix}.o_proj"), "o_proj", 0)?;
+        if text.attention_bias && (v_proj.bias.is_none() || o_proj.bias.is_none()) {
+            return Err(BuildError::Other(format!(
+                "{prefix}: attention_bias is true but v_proj.bias or o_proj.bias is missing"
+            )));
+        }
         Ok(Attention {
-            q_proj: part(&q_name, &both, q_rows, "q_proj")?,
-            k_proj: part(&k_name, &keys, k_rows, "k_proj")?,
-            v_proj: self.build_linear(&format!("{prefix}.v_proj"), "v_proj", 0)?,
-            o_proj: self.build_linear(&format!("{prefix}.o_proj"), "o_proj", 0)?,
+            q_proj: part(&q_name, &both, q_bias.as_deref(), q_rows, "q_proj")?,
+            k_proj: part(&k_name, &keys, k_bias.as_deref(), k_rows, "k_proj")?,
+            v_proj,
+            o_proj,
             n_heads,
             head_dim,
             num_kv_heads,
@@ -217,7 +285,7 @@ impl Lfm2ModelBuilder<'_> {
             rope: true,
             fused: FusedSlot::default(),
             out_gate: gate_rows
-                .map(|rows| part(&q_name, &both, rows, "q_proj"))
+                .map(|rows| part(&q_name, &both, q_bias.as_deref(), rows, "q_proj"))
                 .transpose()?,
         })
     }
@@ -226,11 +294,6 @@ impl Lfm2ModelBuilder<'_> {
     /// have those of a layer in two tensors, and those of Qwen3 each on its own.
     fn experts(&self, prefix: &str, e: &ExpertsConfig) -> Result<Experts> {
         let hidden = self.config.hidden_size;
-        if self.q8 {
-            return Err(BuildError::Other(
-                "experts are stored as f16 or in 4 bits, not in 8".to_string(),
-            ));
-        }
         let name = |part: &str| format!("{prefix}.{part}");
         let q4 = self.q4_for(&name("experts.weight"), &[hidden, e.inter]);
         let q4 = q4.map(|q4| q4.group);
@@ -248,17 +311,6 @@ impl Lfm2ModelBuilder<'_> {
         let ready = self.engine.moe_routed_rows_ready(&self.ctx, &slots, picks);
         ready.map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let (gate_up, down) = (name("experts.gate_up_proj"), name("experts.down_proj"));
-        if self.has(&gate_up)? {
-            let of = |i: usize, n: usize| i * n * hidden * e.inter..(i + 1) * n * hidden * e.inter;
-            let gate_up_shape = [e.count, 2 * e.inter, hidden];
-            self.with_values(&gate_up, &gate_up_shape, &mut |gate_up| {
-                self.with_values(&down, &[e.count, hidden, e.inter], &mut |down| {
-                    (0..e.count).try_for_each(|i| {
-                        self.write_expert(&slots, (i, q4), &gate_up(of(i, 2)), &down(of(i, 1)))
-                    })
-                })
-            })?;
-        }
         // An expert on its own, or the shared one.
         let one = |slot: usize, which: String| {
             let part = |part: &str, shape: [usize; 2]| {
@@ -269,7 +321,17 @@ impl Lfm2ModelBuilder<'_> {
             let down = part("down_proj", [hidden, e.inter])?;
             self.write_expert(&slots, (slot, q4), &gate_up, &down)
         };
-        if !self.has(&gate_up)? {
+        if self.has(&gate_up)? {
+            let of = |i: usize, n: usize| i * n * hidden * e.inter..(i + 1) * n * hidden * e.inter;
+            let gate_up_shape = [e.count, 2 * e.inter, hidden];
+            self.with_values(&gate_up, &gate_up_shape, &mut |gate_up| {
+                self.with_values(&down, &[e.count, hidden, e.inter], &mut |down| {
+                    (0..e.count).try_for_each(|i| {
+                        self.write_expert(&slots, (i, q4), &gate_up(of(i, 2)), &down(of(i, 1)))
+                    })
+                })
+            })?;
+        } else {
             (0..e.count).try_for_each(|i| one(i, format!("experts.{i}")))?;
         }
         let mut router = self.shaped(&name("gate.weight"), &[e.count, hidden])?;

@@ -27,6 +27,9 @@
 //! it or without its reasoning, and then the prompt parts from it at the start.
 
 use ferrotensor_backend::{PagedSpan, PAGE};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Pages before the window that a sequence still owns, so that a prompt which
 /// leaves a kept state a little before its end can still take it over.
@@ -88,7 +91,9 @@ impl Group {
     /// The first page that a row at position `next` sees, or needs to keep.
     fn first_page(self, next: usize, slack: usize) -> usize {
         match self.window {
-            Some(window) => ((next + 1).saturating_sub(window) / PAGE).saturating_sub(slack),
+            Some(window) => {
+                (next.saturating_add(1).saturating_sub(window) / PAGE).saturating_sub(slack)
+            }
             None => 0,
         }
     }
@@ -98,7 +103,12 @@ impl Group {
     fn most(self, total: usize, chunk: usize) -> usize {
         let all = self.filled_len(total).div_ceil(PAGE);
         match self.window {
-            Some(window) => all.min((window + chunk).div_ceil(PAGE) + 1 + SLACK),
+            Some(window) => all.min(
+                window
+                    .saturating_add(chunk)
+                    .div_ceil(PAGE)
+                    .saturating_add(1 + SLACK),
+            ),
             None => all,
         }
     }
@@ -150,6 +160,8 @@ impl Pool {
 /// A sequence that runs: its tokens in the cache and where they are.
 #[derive(Debug, Default)]
 pub struct Sequence {
+    /// Owner [`PageBook`] identifier; `0` means unowned / never begun.
+    book_id: u64,
     ids: Vec<u32>,
     places: Vec<Places>,
     /// The places of its state as a whole, for a model that has one: the state itself, and
@@ -157,16 +169,19 @@ pub struct Sequence {
     states: Option<[u32; 2]>,
     /// The tokens that the one has gone through, and the other.
     seen: [usize; 2],
-    /// Verification scratch generation saved by the most recent `run()` when this
-    /// sequence ran with `Wanted::All` and more than one token.
-    verify_gen: Option<u64>,
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
+    /// The most positions it was begun for.
+    total: usize,
     /// The tokens of its prompt.
     prompt: usize,
     /// The number of this turn, and of the one before it in the conversation.
     turn: u64,
     before: Option<u64>,
+    /// Uncommitted token count extended for the current step (0 until `extend`).
+    pending_rows: usize,
+    /// Exact token ids that ran in the preceding `Conversations::run` step, if any.
+    ran_ids: Option<Vec<u32>>,
 }
 
 impl Sequence {
@@ -201,25 +216,16 @@ impl Sequence {
     }
 
     /// Takes note that a step with `rows` more tokens has made the state after them.
+    #[cfg(test)]
     pub(super) fn ran(&mut self, rows: usize) {
         self.seen[1] = self.len() + rows;
     }
 
-    /// Sequence length after the most recent step (`self.len() + ran_rows`).
-    pub(super) fn ran_end(&self) -> usize {
-        self.seen[1]
+    /// Takes note that a step has run `ids` over the uncommitted pages of this sequence.
+    pub(super) fn ran_tokens(&mut self, ids: &[u32]) {
+        self.seen[1] = self.len() + ids.len();
+        self.ran_ids = Some(ids.to_vec());
     }
-
-    /// Records the verification scratch generation for the most recent step.
-    pub(super) fn set_verify_gen(&mut self, gen: Option<u64>) {
-        self.verify_gen = gen;
-    }
-
-    /// Verification scratch generation saved by the most recent step, if any.
-    pub(super) fn verify_gen(&self) -> Option<u64> {
-        self.verify_gen
-    }
-
     /// The state that the last step made is that of the sequence, if it is the one after
     /// all of its tokens.
     fn take_state(&mut self) {
@@ -281,6 +287,7 @@ pub enum Refused {
 /// The pages of a cache.
 #[derive(Debug)]
 pub struct PageBook {
+    id: u64,
     groups: Vec<Group>,
     pools: Vec<Pool>,
     kept: Vec<Kept>,
@@ -308,6 +315,7 @@ impl PageBook {
             pool
         };
         Self {
+            id: NEXT_BOOK_ID.fetch_add(1, Ordering::Relaxed),
             groups: groups.to_vec(),
             pools: pages.iter().map(pool).collect(),
             kept: Vec::new(),
@@ -349,10 +357,10 @@ impl PageBook {
         self.pools.iter().map(|p| p.reserved).collect()
     }
 
-    /// The states kept.
+    /// Returns whether `sequence` was begun in this book.
     #[must_use]
-    pub fn kept(&self) -> usize {
-        self.kept.len()
+    pub fn owns(&self, sequence: &Sequence) -> bool {
+        sequence.book_id == self.id
     }
 
     /// The most pages of each pool that a sequence of `total` positions comes to own.
@@ -398,10 +406,11 @@ impl PageBook {
     /// # Errors
     /// [`Refused`] when the pages are not there.
     pub fn begin(&mut self, prompt: &[u32], total: usize) -> Result<Begin, Refused> {
-        let need = self.need(total.max(prompt.len()));
+        let total = total.max(prompt.len());
+        let need = self.need(total);
         let lacks = |n: &dyn Fn(&Pool) -> usize| {
             let mut pairs = self.pools.iter().zip(&need);
-            pairs.any(|(pool, need)| n(pool) + need > pool.holders.len())
+            pairs.any(|(pool, need)| n(pool).saturating_add(*need) > pool.holders.len())
         };
         if lacks(&|_| 0) {
             return Err(Refused::TooLong(need));
@@ -423,15 +432,18 @@ impl PageBook {
         }
         self.clock += 1;
         let mut sequence = Sequence {
+            book_id: self.id,
             ids: Vec::new(),
             places: vec![Places::new(); self.groups.len()],
             states: None,
             seen: [0; 2],
-            verify_gen: None,
             reserved: need,
+            total,
             prompt: prompt.len(),
             turn: self.clock,
             before: None,
+            pending_rows: 0,
+            ran_ids: None,
         };
         let mut copies = Vec::new();
         let mut state = None;
@@ -470,24 +482,66 @@ impl PageBook {
                     }
                 }
             }
-            for (group, from) in partial {
-                let to = self.take(group);
-                sequence.places[group].push(Some(to));
-                copies.push(PageCopy { group, from, to });
-                // The copy runs before any later step writes to a page that is free
-                // again, so the place need not stay held.
-                self.pools[self.groups[group].pool].release(from);
+            for idx in 0..partial.len() {
+                let (group, from) = partial[idx];
+                let pool = self.groups[group].pool;
+                match self.take_or_adopt(pool, from) {
+                    Some((to, copied)) => {
+                        sequence.places[group].push(Some(to));
+                        if copied {
+                            copies.push(PageCopy { group, from, to });
+                            // The copy runs before any later step writes to a page that is free
+                            // again, so the place need not stay held.
+                            self.pools[pool].release(from);
+                        }
+                    }
+                    None => {
+                        for &(g_rem, from_rem) in &partial[idx..] {
+                            self.pools[self.groups[g_rem].pool].release(from_rem);
+                        }
+                        if let Some((s_pool, s_from)) = self.states.zip(state) {
+                            self.pools[s_pool].release(s_from);
+                        }
+                        self.finish(sequence);
+                        return Err(Refused::Later);
+                    }
+                }
             }
         }
-        let state = self.states.and_then(|pool| {
-            let places = [self.take_from(pool), self.take_from(pool)];
-            sequence.states = Some(places);
+        let state = if let Some(pool) = self.states {
+            let first = match state {
+                Some(from) => match self.take_or_adopt(pool, from) {
+                    Some((to, copied)) => {
+                        if copied {
+                            self.pools[pool].release(from);
+                        }
+                        (to, copied.then_some(StateCopy { from, to }))
+                    }
+                    None => {
+                        self.pools[pool].release(from);
+                        self.finish(sequence);
+                        return Err(Refused::Later);
+                    }
+                },
+                None => match self.try_take_from(pool) {
+                    Some(p0) => (p0, None),
+                    None => {
+                        self.finish(sequence);
+                        return Err(Refused::Later);
+                    }
+                },
+            };
+            let Some(second) = self.try_take_from(pool) else {
+                self.pools[pool].release(first.0);
+                self.finish(sequence);
+                return Err(Refused::Later);
+            };
+            sequence.states = Some([first.0, second]);
             sequence.seen = [reused, 0];
-            let to = places[0];
-            let from = state?;
-            self.pools[pool].release(from);
-            Some(StateCopy { from, to })
-        });
+            first.1
+        } else {
+            None
+        };
         let branch = (longest >= reused + MIN_BRANCH).then_some(longest);
         Ok(Begin {
             sequence,
@@ -497,25 +551,37 @@ impl PageBook {
         })
     }
 
+    /// Takes a free page of `pool` (returning `(to, true)` so the caller copies
+    /// `from` into `to` and releases `from`), or adopts `from` in place
+    /// (returning `(from, false)` with zero copy) once evicting kept states
+    /// leaves `from` exclusively held by this sequence (`holders[from] == 1`).
+    fn take_or_adopt(&mut self, pool: usize, from: u32) -> Option<(u32, bool)> {
+        loop {
+            if self.pools[pool].holders[from as usize] == 1 {
+                return Some((from, false));
+            }
+            if let Some(to) = self.pools[pool].take() {
+                return Some((to, true));
+            }
+            if !self.drop_one() {
+                return None;
+            }
+        }
+    }
+
     /// A free page of `group`, after dropping kept states when there is none.
-    fn take(&mut self, group: usize) -> u32 {
-        self.take_from(self.groups[group].pool)
+    fn try_take(&mut self, group: usize) -> Option<u32> {
+        self.try_take_from(self.groups[group].pool)
     }
 
     /// A free page of `pool`, after dropping kept states when there is none.
-    // The running sequences reserved their pages, so dropping every kept state
-    // always frees enough.
-    #[expect(
-        clippy::panic,
-        reason = "a sequence that takes more pages than it reserved is a bug in this module"
-    )]
-    fn take_from(&mut self, pool: usize) -> u32 {
+    fn try_take_from(&mut self, pool: usize) -> Option<u32> {
         loop {
             if let Some(place) = self.pools[pool].take() {
-                return place;
+                return Some(place);
             }
             if !self.drop_one() {
-                panic!("the pages of pool {pool} are all in use");
+                return None;
             }
         }
     }
@@ -551,30 +617,169 @@ impl PageBook {
         }
     }
 
+    /// Whether `sequence` can take `rows` more tokens in one step with the pages that
+    /// [`begin`](Self::begin) reserved for it.
+    ///
+    /// # Errors
+    /// A sentence when it cannot.
+    pub fn goes_on(&self, sequence: &Sequence, rows: usize) -> Result<(), String> {
+        if sequence.book_id != self.id || sequence.places.len() != self.groups.len() {
+            return Err("a sequence was not begun in this cache".to_string());
+        }
+        let total = sequence
+            .len()
+            .checked_add(rows)
+            .ok_or_else(|| "sequence length overflows".to_string())?;
+        if total > sequence.total {
+            return Err(format!(
+                "a sequence begun for {} positions cannot go on to {total}",
+                sequence.total
+            ));
+        }
+        if rows > self.chunk && self.groups.iter().any(|g| g.window.is_some()) {
+            return Err(format!(
+                "a part of {rows} tokens is more than the {} of a step",
+                self.chunk
+            ));
+        }
+        Ok(())
+    }
+
     /// Gives `sequence` the pages for `rows` more tokens.
-    pub fn extend(&mut self, sequence: &mut Sequence, rows: usize) {
+    ///
+    /// # Errors
+    /// Returns an error if `sequence` does not belong to this book, if `rows`
+    /// exceeds the sequence's reserved `total` limit, or if no page is free.
+    pub fn extend(&mut self, sequence: &mut Sequence, rows: usize) -> Result<(), String> {
+        self.goes_on(sequence, rows)?;
+        sequence.pending_rows = 0;
+        sequence.ran_ids = None;
         let total = sequence.len() + rows;
-        for (g, places) in sequence.places.iter_mut().enumerate() {
+        let mut added: Vec<(usize, usize)> = Vec::new();
+        for g in 0..self.groups.len() {
             let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
-            while places.len() < pages {
-                places.push(Some(self.take(g)));
+            while sequence.places[g].len() < pages {
+                let Some(place) = self.try_take(g) else {
+                    for (ag, count) in added.into_iter().rev() {
+                        for _ in 0..count {
+                            if let Some(Some(p)) = sequence.places[ag].pop() {
+                                self.pools[self.groups[ag].pool].release(p);
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "the pages of pool {} are all in use",
+                        self.groups[g].pool
+                    ));
+                };
+                sequence.places[g].push(Some(place));
+                if let Some(last) = added.last_mut().filter(|(ag, _)| *ag == g) {
+                    last.1 += 1;
+                } else {
+                    added.push((g, 1));
+                }
             }
         }
+        sequence.pending_rows = rows;
+        Ok(())
     }
 
-    /// Positions already committed in `group` for a sequence of `len` tokens.
-    pub(super) fn group_filled_len(&self, group: usize, len: usize) -> usize {
-        self.groups[group].filled_len(len)
+    /// Whether `sequence` was created by this book.
+    pub(crate) fn check_owner(&self, sequence: &Sequence) -> Result<(), String> {
+        if sequence.book_id != self.id || sequence.places.len() != self.groups.len() {
+            return Err("a sequence was not begun in this cache".to_string());
+        }
+        Ok(())
     }
 
-    /// Physical page at logical index `page` of `group` for `sequence`, if held.
-    pub(super) fn page_at(&self, sequence: &Sequence, group: usize, page: usize) -> Option<u32> {
-        sequence.places.get(group)?.get(page).copied().flatten()
+    /// Tries to give `sequence` temporary pages for a draft block of `rows` tokens across
+    /// the layer groups matching `runs`, taking free physical pages (evicting kept states
+    /// if needed) without blocking on reservations. Returns `Ok(true)` if every needed
+    /// page was acquired, or `Ok(false)` (with this call's allocations rolled back) when a
+    /// pool has no free physical page right now.
+    pub(crate) fn extend_draft(
+        &mut self,
+        sequence: &mut Sequence,
+        rows: usize,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<bool, String> {
+        self.check_owner(sequence)?;
+        let total = sequence
+            .len()
+            .checked_add(rows)
+            .ok_or_else(|| "sequence length overflows".to_string())?;
+        if rows > self.chunk
+            && self
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(g, grp)| runs(g) && grp.window.is_some())
+        {
+            return Err(format!(
+                "a draft block of {rows} tokens is more than the {} of a step",
+                self.chunk
+            ));
+        }
+        let mut added: Vec<(usize, usize)> = Vec::new();
+        for g in 0..self.groups.len() {
+            if !runs(g) {
+                continue;
+            }
+            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
+            while sequence.places[g].len() < pages {
+                let Some(place) = self.try_take(g) else {
+                    for (ag, count) in added.into_iter().rev() {
+                        for _ in 0..count {
+                            if let Some(Some(p)) = sequence.places[ag].pop() {
+                                self.pools[self.groups[ag].pool].release(p);
+                            }
+                        }
+                    }
+                    return Ok(false);
+                };
+                sequence.places[g].push(Some(place));
+                if let Some(last) = added.last_mut().filter(|(ag, _)| *ag == g) {
+                    last.1 += 1;
+                } else {
+                    added.push((g, 1));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Additional physical pages per pool needed by `sequence` to hold `rows` draft tokens
+    /// across the layer groups matching `runs`.
+    pub(crate) fn draft_shortage(
+        &self,
+        sequence: &Sequence,
+        rows: usize,
+        runs: impl Fn(usize) -> bool,
+    ) -> Result<Vec<usize>, String> {
+        self.check_owner(sequence)?;
+        let total = sequence
+            .len()
+            .checked_add(rows)
+            .ok_or_else(|| "sequence length overflows".to_string())?;
+        let mut need = vec![0usize; self.pools.len()];
+        for (g, places) in sequence.places.iter().enumerate() {
+            if !runs(g) {
+                continue;
+            }
+            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
+            need[self.groups[g].pool] += pages.saturating_sub(places.len());
+        }
+        Ok(need)
     }
 
     /// Releases every page of `sequence` past its committed length (`sequence.len()`),
-    /// discarding pages allocated by an aborted draft pass.
+    /// discarding pages allocated by an aborted pass.
     pub fn discard_uncommitted(&mut self, sequence: &mut Sequence) {
+        if sequence.book_id != self.id {
+            return;
+        }
+        sequence.pending_rows = 0;
+        sequence.ran_ids = None;
         let len = sequence.len();
         for (g, places) in sequence.places.iter_mut().enumerate() {
             let keep = self.groups[g].filled_len(len).div_ceil(PAGE);
@@ -640,8 +845,50 @@ impl PageBook {
 
     /// Takes note that a step has put `ids` into the cache for `sequence`, and
     /// frees the pages that are behind the window now.
-    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) {
+    ///
+    /// # Errors
+    /// Returns an error if `sequence` was not begun in this book, if `ids` exceeds
+    /// the uncommitted tokens extended for the preceding step, or if `ids` does not
+    /// match a prefix of the tokens that ran in the preceding step.
+    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
+        if sequence.book_id != self.id {
+            return Err("a sequence was not begun in this cache".to_string());
+        }
+        if ids.is_empty() {
+            sequence.pending_rows = 0;
+            sequence.ran_ids = None;
+            return Ok(());
+        }
+        if ids.len() > sequence.pending_rows {
+            return Err(format!(
+                "cannot advance sequence by {} token(s): only {} uncommitted token(s) ran",
+                ids.len(),
+                sequence.pending_rows
+            ));
+        }
+        if let Some(ran) = &sequence.ran_ids {
+            if !ran.starts_with(ids) {
+                return Err(
+                    "cannot advance sequence with token ids that did not run in the preceding step"
+                        .to_string(),
+                );
+            }
+        }
+        let new_len = sequence
+            .ids
+            .len()
+            .checked_add(ids.len())
+            .filter(|&n| n <= sequence.total)
+            .ok_or_else(|| {
+                format!(
+                    "cannot advance sequence past its reserved total of {} positions",
+                    sequence.total
+                )
+            })?;
+        debug_assert_eq!(new_len, sequence.ids.len() + ids.len());
         sequence.ids.extend_from_slice(ids);
+        sequence.pending_rows = 0;
+        sequence.ran_ids = None;
         sequence.take_state();
         for (group, places) in self.groups.iter().zip(&mut sequence.places) {
             let pool = &mut self.pools[group.pool];
@@ -654,12 +901,24 @@ impl PageBook {
                     None => break,
                 }
             }
+            // Release any trailing temporary pages allocated past the committed length
+            // (for example from a draft pass or unaccepted speculative tokens).
+            let keep = filled.div_ceil(PAGE);
+            while places.len() > keep {
+                if let Some(Some(place)) = places.pop() {
+                    pool.release(place);
+                }
+            }
         }
+        Ok(())
     }
 
     /// Keeps the state of `sequence` as it is now for the next turn of its
     /// conversation. A state as a whole has to be copied before the next step.
     pub fn keep(&mut self, sequence: &Sequence) -> Option<StateCopy> {
+        if sequence.book_id != self.id {
+            return None;
+        }
         let prompt = sequence.prompt.min(sequence.len());
         let copy = self.keep_as(sequence, Some((sequence.turn, prompt)));
         for kept in &mut self.kept {
@@ -676,7 +935,7 @@ impl PageBook {
     }
 
     fn keep_as(&mut self, sequence: &Sequence, turn: Option<(u64, usize)>) -> Option<StateCopy> {
-        if sequence.is_empty() || !sequence.in_step() {
+        if sequence.book_id != self.id || sequence.is_empty() || !sequence.in_step() {
             return None;
         }
         self.clock += 1;
@@ -723,6 +982,9 @@ impl PageBook {
 
     /// Ends `sequence` and frees the pages that nothing else holds.
     pub fn finish(&mut self, sequence: Sequence) {
+        if sequence.book_id != self.id {
+            return;
+        }
         for (pool, reserved) in self.pools.iter_mut().zip(&sequence.reserved) {
             pool.reserved -= reserved;
         }
@@ -836,7 +1098,7 @@ mod tests {
         /// Runs `ids` of `sequence`, writing first as a layer does, and checks that
         /// every row finds the tokens before it.
         fn run(&mut self, book: &mut PageBook, sequence: &mut Sequence, ids: &[u32]) {
-            book.extend(sequence, ids.len());
+            book.extend(sequence, ids.len()).expect("extend");
             self.run_state(sequence, ids);
             let mut all = sequence.ids().to_vec();
             all.extend_from_slice(ids);
@@ -867,7 +1129,7 @@ mod tests {
                     }
                 }
             }
-            book.advance(sequence, ids);
+            book.advance(sequence, ids).expect("advance");
         }
     }
 
@@ -950,21 +1212,20 @@ mod tests {
 
     #[test]
     fn random_conversations_side_by_side_always_find_their_own_tokens() {
-        for seed in 1..=12 {
+        for seed in 1..=18 {
             let mut r = Random(seed * 0x9E37_79B9);
             // Groups without a window and with one, each with its own pages or from one
             // pool, and barely the pages for a few conversations.
             let window = Some([200, 128, 700][seed as usize % 3]);
-            let chunk = [64, 300, 128][seed as usize / 4 % 3];
+            let chunk = [64, 300, 128][seed as usize / 6 % 3];
             let (mut book, mut mirror) = if seed % 2 == 0 {
                 book(&[(None, 0), (window, 1)], &[60, 50], chunk)
             } else {
                 let groups = [(window, 0), (None, 0), (window, 0), (window, 1)];
                 book(&groups, &[160, 50], chunk)
             };
-            // Some models keep a state of the whole sequence too, with room for few or for
-            // the last of every conversation.
-            let places = [0, 7, 17][seed as usize / 2 % 3];
+            // Cover all 3 windows x 6 state capacities (0, tight even/odd 4/6/7/8, plenty 17).
+            let places = [0, 4, 6, 7, 8, 17][(seed as usize / 3) % 6];
             if places > 0 {
                 (book, mirror) = with_states((book, mirror), places);
             }
@@ -1030,7 +1291,7 @@ mod tests {
                 check(&book, &running.iter().map(|r| &r.1).collect::<Vec<_>>());
             }
             assert!(
-                turns > 40 && (reused * 2 > asked || places == 7),
+                turns > 40 && (reused * 2 > asked || (1..=8).contains(&places)),
                 "seed {seed}: {reused} of {asked} tokens of {turns} turns reused"
             );
             for (_, sequence, ..) in running {
@@ -1126,8 +1387,8 @@ mod tests {
         let mut sequence = begin.sequence;
         let next = &first[sequence.len()..];
         mirror.run_state(&mut sequence, next);
-        book.extend(&mut sequence, next.len());
-        book.advance(&mut sequence, &next[..1]);
+        book.extend(&mut sequence, next.len()).expect("extend");
+        book.advance(&mut sequence, &next[..1]).expect("advance");
         assert!(!sequence.in_step());
         assert_eq!(book.keep(&sequence), None);
         book.finish(sequence);
@@ -1190,9 +1451,9 @@ mod tests {
         let prefix = ids(PAGE, 100);
         let b0 = book.begin(&prefix, PAGE + 10).expect("room");
         let mut s0 = b0.sequence;
-        book.extend(&mut s0, PAGE);
+        book.extend(&mut s0, PAGE).expect("extend");
         s0.ran(PAGE);
-        book.advance(&mut s0, &prefix);
+        book.advance(&mut s0, &prefix).expect("advance");
         let _ = book.keep(&s0);
         book.finish(s0);
 
@@ -1221,9 +1482,9 @@ mod tests {
         let b129 = book.begin(&p129, PAGE + 10).expect("room 129");
         let mut s129 = b129.sequence;
         let rem = &p129[s129.len()..];
-        book.extend(&mut s129, rem.len());
+        book.extend(&mut s129, rem.len()).expect("extend");
         s129.ran(rem.len());
-        book.advance(&mut s129, rem);
+        book.advance(&mut s129, rem).expect("advance");
         let _ = book.keep(&s129);
         book.finish(s129);
 
@@ -1253,13 +1514,13 @@ mod tests {
         p0.extend(ids(20, 10_000));
         let b0 = book.begin(&p0, 700).expect("seed");
         let mut s0 = b0.sequence;
-        book.extend(&mut s0, 604);
+        book.extend(&mut s0, 604).expect("extend");
         s0.ran(604);
-        book.advance(&mut s0, &prefix);
+        book.advance(&mut s0, &prefix).expect("advance");
         let _ = book.keep_branch(&s0);
-        book.extend(&mut s0, 20);
+        book.extend(&mut s0, 20).expect("extend");
         s0.ran(20);
-        book.advance(&mut s0, &p0[604..]);
+        book.advance(&mut s0, &p0[604..]).expect("advance");
         book.finish(s0);
 
         // Run an 8-user concurrent burst that reuses the shared branch, then keeps all 8 turns.
@@ -1274,9 +1535,9 @@ mod tests {
         let mut finished = Vec::new();
         for (mut seq, prompt) in running {
             let rem = &prompt[seq.len()..];
-            book.extend(&mut seq, rem.len());
+            book.extend(&mut seq, rem.len()).expect("extend");
             seq.ran(rem.len());
-            book.advance(&mut seq, rem);
+            book.advance(&mut seq, rem).expect("advance");
             let _ = book.keep(&seq);
             finished.push(seq);
         }
@@ -1290,5 +1551,323 @@ mod tests {
         let b9 = book.begin(&next, 700).expect("after burst");
         assert_eq!(b9.sequence.len(), 604);
         book.finish(b9.sequence);
+    }
+
+    #[test]
+    fn full_cache_partial_page_prefix_reuse_adopts_page_without_panicking() {
+        // 1 page total, same 100 tokens begun twice with total = 128.
+        let (mut book, mut mirror) = super::tests::book(&[(None, 0)], &[1], 128);
+        let prompt = ids(100, 1);
+        let b1 = book.begin(&prompt, PAGE).expect("first begin fits 1 page");
+        mirror.copy(&b1.copies);
+        let mut s1 = b1.sequence;
+        mirror.run(&mut book, &mut s1, &prompt);
+        let _ = book.keep(&s1);
+        book.finish(s1);
+        check(&book, &[]);
+
+        // Second begin shares the partial 99-token prefix on the sole page in the pool:
+        // evicting the kept state leaves this sequence the sole owner, adopting page 0 in place.
+        let b2 = book
+            .begin(&prompt, PAGE)
+            .expect("second begin on 1-page full cache must not panic");
+        assert_eq!(b2.sequence.len(), 99);
+        assert!(
+            b2.copies.is_empty(),
+            "adopted sole-owned partial page needs no copy"
+        );
+        mirror.copy(&b2.copies);
+        let mut s2 = b2.sequence;
+        mirror.run(&mut book, &mut s2, &prompt[99..]);
+        book.finish(s2);
+        check(&book, &[]);
+
+        // Same check with whole-sequence states at minimal keep capacity (3 places = 2 running + 1 kept).
+        let (mut sbook, mut smirror) = with_states(super::tests::book(&[(None, 0)], &[1], 128), 3);
+        let sb1 = sbook.begin(&prompt, PAGE).expect("stateful first begin");
+        smirror.copy(&sb1.copies);
+        smirror.copy_state(sb1.state);
+        let mut ss1 = sb1.sequence;
+        smirror.run(&mut sbook, &mut ss1, &prompt);
+        smirror.copy_state(sbook.keep(&ss1));
+        sbook.finish(ss1);
+        check(&sbook, &[]);
+
+        let prompt2 = [&prompt[..], &[999]].concat();
+        let sb2 = sbook
+            .begin(&prompt2, PAGE)
+            .expect("stateful second begin at 1-page full cache must not panic");
+        assert_eq!(sb2.sequence.len(), 100);
+        assert!(sb2.copies.is_empty());
+        assert!(sb2.state.is_none());
+        smirror.copy(&sb2.copies);
+        smirror.copy_state(sb2.state);
+        let mut ss2 = sb2.sequence;
+        smirror.run(&mut sbook, &mut ss2, &prompt2[100..]);
+        sbook.finish(ss2);
+        check(&sbook, &[]);
+    }
+
+    #[test]
+    fn extend_rejects_past_total_foreign_book_and_window_chunk_overflow() {
+        // Running past total reservation returns Err instead of stealing pages or panicking.
+        let (mut book_a, _) = super::tests::book(&[(None, 0)], &[2], 128);
+        let mut seq_a = book_a.begin(&ids(10, 1), 16).expect("begin a").sequence;
+        assert!(book_a.extend(&mut seq_a, 16).is_ok());
+        book_a.advance(&mut seq_a, &ids(16, 1)).expect("advance");
+        assert!(book_a.extend(&mut seq_a, 1).is_err());
+
+        // Foreign sequence from book B is rejected by book A.
+        let (mut book_b, _) = super::tests::book(&[(None, 0)], &[2], 128);
+        let mut seq_b = book_b.begin(&ids(10, 2), 16).expect("begin b").sequence;
+        assert!(book_a.extend(&mut seq_b, 1).is_err());
+        book_a.finish(seq_a);
+        book_b.finish(seq_b);
+
+        // Window + chunk near usize::MAX must not overflow.
+        let groups = [Group {
+            window: Some(64),
+            pool: 0,
+            draft: false,
+        }];
+        let huge_chunk_book = PageBook::new(&groups, &[4], usize::MAX);
+        assert_eq!(huge_chunk_book.need(200), vec![2]);
+    }
+
+    #[test]
+    fn even_state_pool_capacity_and_foreign_stateful_sequence_are_safe() {
+        // Even state capacities (4, 6, 8): N-1 conversations running + last
+        // conversation starting from its kept state must never panic on take-before-release.
+        for max_states in [4usize, 6, 8] {
+            let concurrent = max_states / 2;
+            let (mut book, mut mirror) =
+                with_states(super::tests::book(&[(None, 0)], &[16], 128), max_states);
+
+            // Conversation B runs a turn and keeps its state (1 kept state place).
+            let prompt_b = ids(40, 200);
+            let b0 = book.begin(&prompt_b, 80).expect("seed B");
+            mirror.copy(&b0.copies);
+            mirror.copy_state(b0.state);
+            let mut sb0 = b0.sequence;
+            mirror.run(&mut book, &mut sb0, &prompt_b);
+            mirror.copy_state(book.keep(&sb0));
+            book.finish(sb0);
+            check(&book, &[]);
+
+            // Start (concurrent - 1) other conversations holding (max_states - 2) state places.
+            let mut others = Vec::new();
+            for i in 0..concurrent - 1 {
+                let p = ids(20, 500 + i as u32 * 50);
+                let bi = book.begin(&p, 60).expect("start other");
+                mirror.copy(&bi.copies);
+                mirror.copy_state(bi.state);
+                let mut si = bi.sequence;
+                mirror.run(&mut book, &mut si, &p);
+                others.push(si);
+            }
+            // Now (max_states - 2) places are held by running sequences, 1 by kept B, and 1 free.
+            // Starting B's next turn from kept B must NOT panic!
+            let prompt_b2 = [&prompt_b[..], &[901, 902]].concat();
+            let bb = book
+                .begin(&prompt_b2, 80)
+                .expect("even max_states begin from kept state must not panic");
+            assert_eq!(bb.sequence.len(), 40);
+            mirror.copy(&bb.copies);
+            mirror.copy_state(bb.state);
+            let mut sb = bb.sequence;
+            let refs: Vec<&Sequence> = others.iter().chain(std::iter::once(&sb)).collect();
+            check(&book, &refs);
+            mirror.run(&mut book, &mut sb, &prompt_b2[40..]);
+            for s in others {
+                book.finish(s);
+            }
+            book.finish(sb);
+            check(&book, &[]);
+        }
+
+        // Exact 0-free-slot case at max_states = 4: two kept states + 1 running conversation
+        // leave 0 free state places; resuming the older kept state adopts it in place.
+        {
+            let (mut book, mut mirror) =
+                with_states(super::tests::book(&[(None, 0)], &[16], 128), 4);
+            let prompt_b = ids(40, 200);
+            let prompt_c = ids(40, 300);
+            for p in [&prompt_b, &prompt_c] {
+                let b = book.begin(p, 80).expect("seed");
+                mirror.copy(&b.copies);
+                mirror.copy_state(b.state);
+                let mut s = b.sequence;
+                mirror.run(&mut book, &mut s, p);
+                mirror.copy_state(book.keep(&s));
+                book.finish(s);
+            }
+            let pa = ids(20, 400);
+            let ba = book.begin(&pa, 60).expect("start A");
+            let mut sa = ba.sequence;
+            mirror.run(&mut book, &mut sa, &pa);
+            // 0 free state places remain (A holds 2, kept B holds 1, kept C holds 1).
+            let prompt_b2 = [&prompt_b[..], &[901]].concat();
+            let bb = book
+                .begin(&prompt_b2, 80)
+                .expect("zero-free-slot resume from kept state must not panic");
+            assert_eq!(bb.sequence.len(), 40);
+            mirror.copy(&bb.copies);
+            mirror.copy_state(bb.state);
+            let mut sb = bb.sequence;
+            check(&book, &[&sa, &sb]);
+            mirror.run(&mut book, &mut sb, &prompt_b2[40..]);
+            book.finish(sa);
+            book.finish(sb);
+            check(&book, &[]);
+        }
+
+        // Foreign stateful sequence from book B is rejected by book A without
+        // mutating book A's state pool.
+        let (mut book_a, mut mirror_a) =
+            with_states(super::tests::book(&[(None, 0)], &[8], 128), 4);
+        let (mut book_b, mut mirror_b) =
+            with_states(super::tests::book(&[(None, 0)], &[8], 128), 4);
+        let pa = ids(10, 1);
+        let pb = ids(10, 2);
+        let mut seq_a = book_a.begin(&pa, 32).expect("a").sequence;
+        mirror_a.run(&mut book_a, &mut seq_a, &pa);
+        let mut seq_b = book_b.begin(&pb, 32).expect("b").sequence;
+        mirror_b.run(&mut book_b, &mut seq_b, &pb);
+
+        assert!(!book_a.owns(&seq_b));
+        assert!(book_a.extend(&mut seq_b, 1).is_err());
+        assert!(book_a.keep(&seq_b).is_none());
+        let held_before = book_a.held();
+        let reserved_before = book_a.reserved();
+        book_a.finish(seq_b);
+        assert_eq!(book_a.held(), held_before);
+        assert_eq!(book_a.reserved(), reserved_before);
+        book_a.finish(seq_a);
+        check(&book_a, &[]);
+    }
+
+    #[test]
+    fn keep_ignores_foreign_sequence_without_mutating_replaced_flag() {
+        let groups = [Group {
+            pool: 0,
+            window: None,
+            draft: false,
+        }];
+        let mut book_a = PageBook::new(&groups, &[4], 16);
+        let mut book_b = PageBook::new(&groups, &[4], 16);
+
+        // Turn 1 in book_a: keep it (turn id = 1, replaced = false).
+        let prompt1 = [1u32, 2, 3, 4];
+        let mut seq_a1 = book_a.begin(&prompt1, 8).expect("begin a1").sequence;
+        book_a
+            .extend(&mut seq_a1, prompt1.len())
+            .expect("extend a1");
+        book_a.advance(&mut seq_a1, &prompt1).expect("advance");
+        assert!(book_a.keep(&seq_a1).is_none());
+        let turn1_id = seq_a1.turn;
+        book_a.finish(seq_a1);
+        assert_eq!(book_a.kept.len(), 1);
+        assert!(!book_a.kept[0].replaced);
+
+        // Create a matching turn-2 sequence in foreign book_b whose `before` equals `turn1_id`.
+        let mut seq_b1 = book_b.begin(&prompt1, 8).expect("begin b1").sequence;
+        book_b
+            .extend(&mut seq_b1, prompt1.len())
+            .expect("extend b1");
+        book_b.advance(&mut seq_b1, &prompt1).expect("advance");
+        let _ = book_b.keep(&seq_b1);
+        book_b.finish(seq_b1);
+        let prompt2 = [1u32, 2, 3, 4, 5, 6];
+        let seq_b2 = book_b.begin(&prompt2, 8).expect("begin b2").sequence;
+        assert_eq!(seq_b2.before, Some(turn1_id));
+
+        // Passing foreign seq_b2 to book_a.keep must be a no-op and leave replaced = false.
+        assert!(book_a.keep(&seq_b2).is_none());
+        assert_eq!(book_a.kept.len(), 1);
+        assert!(
+            !book_a.kept[0].replaced,
+            "foreign sequence must not mark book_a's kept turn as replaced"
+        );
+        book_b.finish(seq_b2);
+    }
+
+    #[test]
+    fn advance_rejects_unrun_discarded_mismatched_and_foreign_ids() {
+        let (mut book_a, _) = super::tests::book(&[(None, 0)], &[4], 128);
+        let mut seq = book_a.begin(&[1, 2, 3, 4], 16).expect("begin").sequence;
+
+        // Calling advance before extend/run must return Err without mutating seq.
+        assert!(book_a.advance(&mut seq, &[1, 2]).is_err());
+        assert!(seq.is_empty());
+
+        // Calling advance after discard_uncommitted (simulating a failed run) must return Err.
+        book_a.extend(&mut seq, 2).expect("extend");
+        book_a.discard_uncommitted(&mut seq);
+        assert!(book_a.advance(&mut seq, &[1, 2]).is_err());
+        assert!(seq.is_empty());
+
+        // Advancing by more tokens than extended must return Err.
+        book_a.extend(&mut seq, 2).expect("extend");
+        assert!(book_a.advance(&mut seq, &[1, 2, 3]).is_err());
+        assert!(seq.is_empty());
+
+        // When ran_tokens recorded [10, 20, 30], mismatched ids must fail while a prefix succeeds.
+        seq.ran_tokens(&[10, 20, 30]);
+        assert!(book_a.advance(&mut seq, &[10, 99]).is_err());
+        assert!(seq.is_empty());
+        book_a.extend(&mut seq, 3).expect("extend 3");
+        seq.ran_tokens(&[10, 20, 30]);
+        book_a.advance(&mut seq, &[10, 20]).expect("prefix advance");
+        assert_eq!(seq.ids(), &[10, 20]);
+        // A second advance without a new extend/run must return Err.
+        assert!(book_a.advance(&mut seq, &[30]).is_err());
+
+        // Foreign sequence must return Err.
+        let (mut book_b, _) = super::tests::book(&[(None, 0)], &[4], 128);
+        let mut seq_b = book_b.begin(&[5, 6], 16).expect("begin b").sequence;
+        book_b.extend(&mut seq_b, 2).expect("extend b");
+        assert!(book_a.advance(&mut seq_b, &[5, 6]).is_err());
+        book_a.finish(seq);
+        book_b.finish(seq_b);
+    }
+
+    #[test]
+    fn extend_draft_takes_free_page_even_when_reservations_are_full() {
+        let groups = [Group {
+            window: None,
+            pool: 0,
+            draft: false,
+        }];
+        // 8 pages total; two conversations each reserve 4 pages (reservations 100% full).
+        let mut book = PageBook::new(&groups, &[8], 16);
+        let mut a = book.begin(&[1], 4 * PAGE).expect("a").sequence;
+        let mut b = book.begin(&[2], 4 * PAGE).expect("b").sequence;
+        assert_eq!(book.reserved(), vec![8]);
+        // Advance `a` to 505 tokens (4 pages held) while `b` stays at 1 token (1 page held -> 3 free).
+        for chunk in vec![1u32; 4 * PAGE - 7].chunks(16) {
+            book.extend(&mut a, chunk.len()).expect("a within total");
+            book.advance(&mut a, chunk).expect("advance a");
+        }
+        book.extend(&mut b, 1).expect("b within total");
+        book.advance(&mut b, &[2]).expect("advance b");
+        // `a` needs a 5th temporary page for an 8-token draft block; free physical pages exist.
+        assert!(book.extend_draft(&mut a, 8, |_| true).expect("draft a"));
+        assert_eq!(a.places[0].len(), 5);
+        // Advancing `a` by 1 committed token releases the temporary 5th page.
+        book.extend(&mut a, 1).expect("a extend 1");
+        book.advance(&mut a, &[9]).expect("advance a 1");
+        assert_eq!(a.places[0].len(), 4);
+        // Now fill `b` to 4 pages too so 0 physical pages are free; `a` gets false while `b` fits.
+        for chunk in vec![2u32; 3 * PAGE + 1].chunks(16) {
+            book.extend(&mut b, chunk.len()).expect("b within total");
+            book.advance(&mut b, chunk).expect("advance b");
+        }
+        assert_eq!(book.held(), vec![8]);
+        assert!(!book.extend_draft(&mut a, 8, |_| true).expect("a short"));
+        assert_eq!(a.places[0].len(), 4);
+        assert!(book.extend_draft(&mut b, 8, |_| true).expect("b fits"));
+        book.finish(a);
+        book.finish(b);
+        assert_eq!(book.held(), vec![0]);
     }
 }

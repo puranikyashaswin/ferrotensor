@@ -117,7 +117,7 @@ impl Variant {
         }
         let d4 = head_dim / 4;
         let heads = heads / (kv_heads * parts);
-        let vectors = heads * share;
+        let vectors = heads.checked_mul(share)?;
         if share == 0 || vectors > MAX_VECTORS {
             return None;
         }
@@ -183,6 +183,25 @@ impl SplitPlan {
         };
         (rows / share).max(1) * share
     }
+}
+
+/// Whether every pass of `pass` query rows fits within `max_groups` workgroups
+/// in every dispatch dimension of both the split and reduce kernels.
+fn pass_fits_dispatch(
+    queries: u32,
+    pass: u32,
+    share: u32,
+    shape: DecodeShape,
+    plan: SplitPlan,
+    max_groups: u32,
+) -> bool {
+    let max_count = pass.min(queries);
+    let split_x = max_count.div_ceil(share);
+    let split_y = shape.kv_heads.checked_mul(plan.parts);
+    split_x <= max_groups
+        && split_y.is_some_and(|y| y <= max_groups)
+        && plan.chunks <= max_groups
+        && (plan.chunks == 1 || (shape.heads <= max_groups && max_count <= max_groups))
 }
 
 /// The fewest equal parts of at most [`MAX_GROUP`] query heads each that the
@@ -500,6 +519,14 @@ impl ComputeEngine {
             || plan.pass_rows(shape, v.share),
             |(_, rows, _)| (rows / v.share).max(1) * v.share,
         );
+        let max_groups = ctx
+            .device
+            .limits()
+            .max_compute_workgroups_per_dimension
+            .min(MAX_GROUPS);
+        if !pass_fits_dispatch(queries, pass, v.share, shape, plan, max_groups) {
+            return false;
+        }
         for query0 in (0..queries).step_by(pass as usize) {
             let count = pass.min(queries - query0);
             self.decode_split_pass(
@@ -651,8 +678,8 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::{
-        head_parts, plan, routes, source, visible_keys, widest_span, AttentionOptions, DecodeShape,
-        SplitPlan, Variant,
+        head_parts, pass_fits_dispatch, plan, routes, source, visible_keys, widest_span,
+        AttentionOptions, DecodeShape, SplitPlan, Variant, MAX_GROUPS,
     };
 
     fn shape(batch: u32, heads: u32, kv_heads: u32, head_dim: u32, seq_k: u32) -> DecodeShape {
@@ -935,6 +962,26 @@ mod tests {
         for shape in [(3, 2, 64), (4, 0, 64), (4, 4, 6), (4, 4, 0), (4, 4, 132)] {
             assert_eq!(Variant::of(shape, 1, true, 49_152), None, "{shape:?}");
         }
+        // `heads * share` overflow must return None cleanly instead of overflowing.
+        assert_eq!(Variant::of((2, 1, 4), u32::MAX, false, 49_152), None);
+        assert_eq!(Variant::of((8, 1, 64), u32::MAX, false, 49_152), None);
+
+        // Forced pass widths above MAX_GROUPS must be refused instead of panicking on dispatch.
+        let wide = shape(70_000, 1, 1, 4, 1);
+        let Some(p) = plan(wide, &at(0, true, 0), Some(128), 1) else {
+            panic!("plan fits");
+        };
+        assert!(!pass_fits_dispatch(
+            70_000,
+            u32::MAX,
+            1,
+            wide,
+            p,
+            MAX_GROUPS
+        ));
+        assert!(pass_fits_dispatch(
+            70_000, MAX_GROUPS, 1, wide, p, MAX_GROUPS
+        ));
     }
 
     // The kernels are not in the combined module, so `combined_wgsl_validates`

@@ -9,8 +9,15 @@ use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(super) fn checked_product(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("{name} size overflows"))
+}
+
 fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
-    let got = t.shape.iter().product::<usize>();
+    let got = checked_product(name, &t.shape)?;
     if t.dtype != DType::FP32 || got != want {
         return Err(format!(
             "{name} must be {want} f32 values, got {got} {:?}",
@@ -22,6 +29,15 @@ fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
 
 fn to_u32(n: usize) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
+}
+
+fn check_workgroups((x, y, z): (u32, u32, u32), max_wg: u32) -> Result<(u32, u32, u32), String> {
+    if x > max_wg || y > max_wg || z > max_wg {
+        return Err(format!(
+            "dispatch grid ({x}, {y}, {z}) exceeds device limit of {max_wg} workgroups per dimension"
+        ));
+    }
+    Ok((x, y, z))
 }
 
 /// The rows of one sequence in a step.
@@ -58,8 +74,9 @@ impl StateRows {
     /// The rows of `spans`, one sequence after the other.
     ///
     /// # Errors
-    /// When there are no rows, when a sequence writes to a place that another one reads or
-    /// writes, and when a number does not fit in a `u32`.
+    /// When there are no rows, when two sequences share any state place (reading or
+    /// writing), when a place equals `u32::MAX`, when the state table exceeds one
+    /// storage binding, and when a number does not fit in a `u32`.
     pub fn new(ctx: &WgpuContext, spans: &[StateSpan]) -> Result<Self, String> {
         let mut places: Vec<u32> = Vec::with_capacity(2 * spans.len());
         for span in spans {
@@ -74,7 +91,7 @@ impl StateRows {
             return Err("two sequences of a step have their states in one place".to_string());
         }
         let mut words = Vec::with_capacity(4 * spans.len());
-        let mut rows = 0;
+        let mut rows: usize = 0;
         for span in spans {
             words.extend([
                 to_u32(rows)?,
@@ -82,11 +99,19 @@ impl StateRows {
                 span.from.unwrap_or(NO_PLACE),
                 span.to,
             ]);
-            rows += span.rows;
+            rows = rows
+                .checked_add(span.rows)
+                .ok_or_else(|| "total state rows overflow".to_string())?;
         }
         if rows == 0 {
             return Err("a step has no rows".to_string());
         }
+        to_u32(rows)?;
+        to_u32(spans.len())?;
+        let table_bytes = (words.len() as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "state row table byte size overflows".to_string())?;
+        ctx.check_storage_binding_bytes(table_bytes, "state row table")?;
         Ok(Self {
             rows,
             sequences: spans.len(),
@@ -116,7 +141,14 @@ impl StateRows {
 
     /// Whether `state`, with `each` f32 values for a place, has every place of the rows.
     fn reach(&self, name: &str, state: &UnifiedTensor, each: usize) -> Result<(), String> {
-        let (has, need) = (state.shape.iter().product::<usize>(), self.places * each);
+        if state.dtype != DType::FP32 {
+            return Err(format!("{name} must be FP32, got {:?}", state.dtype));
+        }
+        let has = checked_product(name, &state.shape)?;
+        let need = self
+            .places
+            .checked_mul(each)
+            .ok_or_else(|| format!("{name} required size overflows"))?;
         if has < need {
             return Err(format!(
                 "{name} holds {has} values and the rows need {need}"
@@ -131,7 +163,6 @@ impl StateRows {
 pub(super) struct DeltaShape {
     key_dim: u32,
     value_dim: u32,
-    taps: u32,
 }
 
 /// The sizes that the dilated convolution kernel is written for.
@@ -158,8 +189,12 @@ pub(super) struct DeltaRowPool {
     ple: BuiltPleConvRows,
 }
 
-/// The most values of a key: more would not stay in the registers of a thread.
-const MAX_KEY: usize = 256;
+/// The most values of a key: bounded so `delta_rule`'s workgroup memory
+/// (`dd_k` + `dd_q` + `dd_unit` = `64 * key_dim + 64` bytes) stays within
+/// WebGPU's 16,384-byte guarantee (`key_dim = 252` uses 16,192 bytes).
+const MAX_KEY: usize = 252;
+const _: () = assert!(64 * MAX_KEY + 64 <= 16_384);
+const _: () = assert!(64 * (MAX_KEY + 4) + 64 > 16_384);
 
 /// Largest carried history length `(taps - 1) * dilation` kept in thread registers.
 const MAX_PLE_SPAN: usize = 64;
@@ -174,15 +209,15 @@ impl DeltaShape {
         } = dims;
         let whole = |n: usize| n > 0 && n.is_multiple_of(4);
         let fits = key_heads > 0 && value_heads > 0 && value_heads.is_multiple_of(key_heads);
-        if !fits || !whole(key_dim) || !whole(value_dim) || key_dim > MAX_KEY || taps < 2 {
+        if !fits || !whole(key_dim) || !whole(value_dim) || key_dim > MAX_KEY {
             return Err(format!(
                 "no kernels for {dims:?} with {taps} taps: the value heads must be a multiple of the key heads, and a head a multiple of 4 values"
             ));
         }
+        PleConvShape::of(taps, 1)?;
         Ok(Self {
             key_dim: to_u32(key_dim)?,
             value_dim: to_u32(value_dim)?,
-            taps: to_u32(taps)?,
         })
     }
 
@@ -284,8 +319,8 @@ impl ComputeEngine {
         dims: DeltaDims,
         taps: usize,
     ) -> Result<(), String> {
-        self.delta_row_kernels(ctx, dims, taps)?;
-        self.ple_conv_rows_ready(ctx, taps, 1)
+        self.ple_conv_rows_ready(ctx, taps, 1)?;
+        self.delta_row_kernels(ctx, dims, taps).map(|_| ())
     }
 
     fn delta_row_kernels(
@@ -383,14 +418,10 @@ impl ComputeEngine {
         out: &UnifiedTensor,
     ) -> Result<(), String> {
         DeltaShape::of(dims, taps)?;
-        self.ple_conv_rows(
-            ctx,
-            rows,
-            (taps, 1, dims.channels()),
-            (x, weight),
-            state,
-            out,
-        )
+        let channels = dims
+            .checked_channels()
+            .ok_or_else(|| "delta_conv channel count overflows".to_string())?;
+        self.ple_conv_rows(ctx, rows, (taps, 1, channels), (x, weight), state, out)
     }
 
     /// Multi-sequence causal dilated depthwise convolution of every channel of `x`
@@ -423,6 +454,16 @@ impl ComputeEngine {
         holds("the dilated convolution's weight", weight, weight_elems)?;
         holds("the dilated convolution's output", out, rows_elems)?;
         rows.reach("the dilated convolution's state", state, state_elems)?;
+        ctx.check_storage_buffer(x.buffer(), "the dilated convolution's input")?;
+        ctx.check_storage_buffer(weight.buffer(), "the dilated convolution's weight")?;
+        ctx.check_storage_buffer(state.buffer(), "the dilated convolution's state")?;
+        ctx.check_storage_buffer(out.buffer(), "the dilated convolution's output")?;
+        ctx.check_storage_buffer(rows.table.buffer(), "state row table")?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let groups = check_workgroups(
+            (to_u32(channels.div_ceil(256))?, to_u32(rows.sequences)?, 1),
+            max_wg,
+        )?;
         let kernel = self.ple_conv_kernel(ctx, shape.taps as usize, shape.dilation as usize)?;
         let params = uniform(ctx, bytemuck::cast_slice(&[to_u32(channels / 4)?, 0, 0, 0]));
         self.run(
@@ -436,7 +477,7 @@ impl ComputeEngine {
                 (4, rows.table.buffer()),
                 (5, &params),
             ],
-            (to_u32(channels.div_ceil(256))?, to_u32(rows.sequences)?, 1),
+            groups,
         );
         Ok(())
     }
@@ -460,15 +501,45 @@ impl ComputeEngine {
         out: &UnifiedTensor,
     ) -> Result<(), String> {
         let (n, width) = (dims.value_heads, dims.value_dim);
-        holds(
-            "the queries, keys and values",
-            qkv,
-            rows.rows * dims.channels(),
-        )?;
-        holds("the gates", ba, rows.rows * 2 * n)?;
-        holds("the constants of the heads", heads, 2 * n)?;
-        holds("the output", out, rows.rows * n * width)?;
-        rows.reach("the recurrent state", state, n * width * dims.key_dim)?;
+        let channels = dims
+            .checked_channels()
+            .ok_or_else(|| "delta_rule channel count overflows".to_string())?;
+        let qkv_elems = rows
+            .rows
+            .checked_mul(channels)
+            .ok_or_else(|| "delta_rule qkv element count overflows".to_string())?;
+        let two_n = n
+            .checked_mul(2)
+            .ok_or_else(|| "delta_rule head gate count overflows".to_string())?;
+        let ba_elems = rows
+            .rows
+            .checked_mul(two_n)
+            .ok_or_else(|| "delta_rule gate element count overflows".to_string())?;
+        let out_elems = rows
+            .rows
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(width))
+            .ok_or_else(|| "delta_rule output element count overflows".to_string())?;
+        let state_each = n
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(dims.key_dim))
+            .ok_or_else(|| "delta_rule state element count overflows".to_string())?;
+        holds("the queries, keys and values", qkv, qkv_elems)?;
+        holds("the gates", ba, ba_elems)?;
+        holds("the constants of the heads", heads, two_n)?;
+        holds("the output", out, out_elems)?;
+        rows.reach("the recurrent state", state, state_each)?;
+        ctx.check_storage_buffer(qkv.buffer(), "the queries, keys and values")?;
+        ctx.check_storage_buffer(ba.buffer(), "the gates")?;
+        ctx.check_storage_buffer(heads.buffer(), "the constants of the heads")?;
+        ctx.check_storage_buffer(state.buffer(), "the recurrent state")?;
+        ctx.check_storage_buffer(out.buffer(), "the output")?;
+        ctx.check_storage_buffer(rows.table.buffer(), "state row table")?;
+        let gx = n
+            .checked_mul(width.div_ceil(64))
+            .ok_or_else(|| "delta_rule dispatch width overflows".to_string())?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let groups = check_workgroups((to_u32(gx)?, to_u32(rows.sequences)?, 1), max_wg)?;
         let kernels = self.delta_row_kernels(ctx, dims, taps)?;
         let scale = 1.0 / (dims.key_dim as f32).sqrt();
         let words = [to_u32(n)?, to_u32(dims.key_heads)?, scale.to_bits(), 0];
@@ -485,7 +556,7 @@ impl ComputeEngine {
                 (5, rows.table.buffer()),
                 (6, &params),
             ],
-            (to_u32(n * width.div_ceil(64))?, to_u32(rows.sequences)?, 1),
+            groups,
         );
         Ok(())
     }
@@ -504,13 +575,23 @@ impl ComputeEngine {
         (weight, eps, act): (&UnifiedTensor, f32, GateAct),
         out: &UnifiedTensor,
     ) -> Result<(), String> {
-        let all = rows.rows * dims.value_heads * dims.value_dim;
+        let all = rows
+            .rows
+            .checked_mul(dims.value_heads)
+            .and_then(|v| v.checked_mul(dims.value_dim))
+            .ok_or_else(|| "delta_norm element count overflows".to_string())?;
         holds("the norm's input", x, all)?;
         holds("the norm's gate", z, all)?;
         holds("the norm's weight", weight, dims.value_dim)?;
         holds("the norm's output", out, all)?;
-        let kernels = self.delta_row_kernels(ctx, dims, taps)?;
+        ctx.check_storage_buffer(x.buffer(), "the norm's input")?;
+        ctx.check_storage_buffer(z.buffer(), "the norm's gate")?;
+        ctx.check_storage_buffer(weight.buffer(), "the norm's weight")?;
+        ctx.check_storage_buffer(out.buffer(), "the norm's output")?;
         let heads = to_u32(dims.value_heads)?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let groups = check_workgroups((heads, to_u32(rows.rows)?, 1), max_wg)?;
+        let kernels = self.delta_row_kernels(ctx, dims, taps)?;
         let gate_act = match act {
             GateAct::Silu => 0u32,
             GateAct::Sigmoid => 1u32,
@@ -529,17 +610,27 @@ impl ComputeEngine {
                 (3, out.buffer()),
                 (4, &params),
             ],
-            (heads, to_u32(rows.rows)?, 1),
+            groups,
         );
         Ok(())
     }
 }
 
 impl DeltaDims {
+    /// Checked channel count for [`Self::channels`].
+    #[must_use]
+    pub fn checked_channels(&self) -> Option<usize> {
+        let k = self.key_heads.checked_mul(self.key_dim)?.checked_mul(2)?;
+        let v = self.value_heads.checked_mul(self.value_dim)?;
+        k.checked_add(v)
+    }
+
     /// The channels of the convolution: the queries, keys and values of a row.
+    /// Saturates on overflow; use [`checked_channels`](Self::checked_channels)
+    /// when validating untrusted dimensions.
     #[must_use]
     pub fn channels(&self) -> usize {
-        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+        self.checked_channels().unwrap_or(usize::MAX)
     }
 }
 
@@ -570,17 +661,29 @@ mod tests {
             key_dim,
             value_dim,
         };
-        for (key, value, taps) in [(128, 128, 4), (8, 12, 2), (256, 64, 5)] {
+        for (key, value, taps) in [(128, 128, 4), (8, 12, 2), (252, 64, 5)] {
             let Ok(shape) = DeltaShape::of(dims(key, value), taps) else {
                 panic!("no shape for {key} and {value}");
             };
+            assert!(64 * key + 64 <= 16_384);
             for src in [shape.source(), immediate_params(&shape.source())] {
                 assert!(!src.contains("%DR_"), "a placeholder is left");
                 validate_wgsl(&src);
             }
         }
         assert!(DeltaShape::of(dims(130, 128), 4).is_err());
+        assert!(DeltaShape::of(dims(256, 64), 5).is_err());
         assert!(DeltaShape::of(dims(512, 128), 4).is_err());
+        let huge = DeltaDims {
+            key_heads: usize::MAX / 2,
+            value_heads: usize::MAX / 2,
+            key_dim: 4,
+            value_dim: 4,
+        };
+        assert_eq!(huge.checked_channels(), None);
+        assert_eq!(huge.channels(), usize::MAX);
+        assert!(WgpuContext::check_storage_binding_limit(132 << 20, 128 << 20, "state").is_err());
+        assert!(WgpuContext::check_storage_binding_limit(128 << 20, 128 << 20, "state").is_ok());
     }
 
     #[test]
@@ -605,5 +708,19 @@ mod tests {
         assert!(PleConvShape::of(huge_taps, 1).is_err());
         assert!(ple_conv_sizes(1, huge_taps, 1, 4).is_err());
         assert!(ple_conv_sizes(usize::MAX / 2 + 1, 4, 3, 4).is_err());
+        // DeltaShape validates taps against MAX_PLE_SPAN and excludes taps from cache key.
+        let dims = DeltaDims {
+            key_heads: 2,
+            value_heads: 4,
+            key_dim: 16,
+            value_dim: 16,
+        };
+        assert!(DeltaShape::of(dims, MAX_PLE_SPAN + 2).is_err());
+        assert!(DeltaShape::of(dims, 2).is_ok());
+        assert_eq!(DeltaShape::of(dims, 2), DeltaShape::of(dims, 5));
+        // Workgroup per-dimension cap enforced cleanly.
+        assert!(check_workgroups((4, 65_536, 1), 65_535).is_err());
+        assert!(check_workgroups((65_536, 1, 1), 65_535).is_err());
+        assert_eq!(check_workgroups((4, 65_535, 1), 65_535), Ok((4, 65_535, 1)));
     }
 }

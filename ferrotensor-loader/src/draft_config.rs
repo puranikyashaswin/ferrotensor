@@ -126,9 +126,11 @@ fn checked(decoder: &Lfm2Config, r: Released) -> Result<DraftConfig, String> {
         format!("convolutions of {} rows, not 2", d.conv_kernel_size),
     )?;
     need(
-        d.conv_group_size > 0 && decoder.hidden_size.is_multiple_of(d.conv_group_size),
+        d.conv_group_size > 0
+            && d.conv_group_size.is_multiple_of(4)
+            && decoder.hidden_size.is_multiple_of(d.conv_group_size),
         format!(
-            "conv_group_size {} does not divide the hidden size {}",
+            "conv_group_size {} must be a multiple of 4 that divides the hidden size {}",
             d.conv_group_size, decoder.hidden_size
         ),
     )?;
@@ -254,6 +256,11 @@ mod tests {
                 r#""conv_group_size": 16"#,
                 r#""conv_group_size": 15"#,
                 "conv_group_size 15",
+            ),
+            (
+                r#""conv_group_size": 16"#,
+                r#""conv_group_size": 2"#,
+                "conv_group_size 2",
             ),
             ("[1, 13, 25, 37, 49]", "[1, 13, 25, 37, 52]", "52 layers"),
             ("[1, 13, 25, 37, 49]", "[13, 1, 25, 37, 49]", "target_layer"),

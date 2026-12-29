@@ -11,7 +11,7 @@ use crate::slot_memory::Lent;
 use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use wgpu::Buffer;
@@ -124,10 +124,6 @@ pub struct UnifiedTensor {
     /// Element type of the buffer.
     pub dtype: DType,
     q4_group: Option<Q4Group>,
-    /// See [`with_inputs_in_8_bits`](Self::with_inputs_in_8_bits).
-    inputs_in_8_bits: bool,
-    /// See [`from_q4_words_in_blocks`](Self::from_q4_words_in_blocks).
-    q4_in_blocks: bool,
 }
 
 #[derive(Debug)]
@@ -143,6 +139,8 @@ struct TensorData {
     pins: Option<Arc<Pins>>,
     /// The buffer's memory, where the host can write it.
     host: Option<Arc<HostMemory>>,
+    /// Whether the buffer holds raw `u32` indices/ids rather than `f32` floats.
+    is_u32: AtomicBool,
 }
 
 impl TensorData {
@@ -181,6 +179,7 @@ impl TensorData {
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
             host: None,
+            is_u32: AtomicBool::new(false),
         }
     }
 }
@@ -259,8 +258,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype: DType::FP32,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 
@@ -289,8 +286,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 
@@ -316,8 +311,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 
@@ -342,8 +335,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 
@@ -423,8 +414,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 
@@ -436,21 +425,35 @@ impl UnifiedTensor {
         }
     }
 
+    /// Marks this tensor's underlying buffer as holding `u32` integers.
+    pub(crate) fn mark_u32(&self) {
+        self.data.is_u32.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this tensor's buffer was created or written as `u32` integers.
+    pub(crate) fn is_u32(&self) -> bool {
+        self.data.is_u32.load(Ordering::Relaxed)
+    }
+
     /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
     /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
     pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
-        #[cfg(target_endian = "little")]
-        {
-            Self::from_bytes(context, bytemuck::cast_slice(data), shape)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut bytes = Vec::with_capacity(data.len() * 4);
-            for &v in data {
-                bytes.extend_from_slice(&v.to_le_bytes());
+        let tensor = {
+            #[cfg(target_endian = "little")]
+            {
+                Self::from_bytes(context, bytemuck::cast_slice(data), shape)
             }
-            Self::from_bytes(context, &bytes, shape)
-        }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut bytes = Vec::with_capacity(data.len() * 4);
+                for &v in data {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                Self::from_bytes(context, &bytes, shape)
+            }
+        };
+        tensor.mark_u32();
+        tensor
     }
 
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
@@ -580,86 +583,9 @@ impl UnifiedTensor {
         })
     }
 
-    /// As [`from_q4_words`](Self::from_q4_words), with the codes stored in blocks of 64
-    /// columns by 64 codes ([`crate::q4::to_blocks`]), which the kernels that multiply
-    /// codes on cooperative matrices read faster. Such a weight takes part in products
-    /// `a @ b` alone.
-    ///
-    /// # Errors
-    ///
-    /// As [`from_q4_words`](Self::from_q4_words).
-    ///
-    /// # Panics
-    ///
-    /// When the weight does not fit blocks ([`crate::q4::fits_blocks`]).
-    pub fn from_q4_words_in_blocks(
-        context: &WgpuContext,
-        words: &[u32],
-        shape: [usize; 2],
-        group: Q4Group,
-    ) -> Result<Self, Q4Error> {
-        let want = crate::q4::packed_words(shape[0], shape[1], group);
-        if words.len() != want {
-            return Err(Q4Error::WrongWords {
-                got: words.len(),
-                want,
-            });
-        }
-        let words = crate::q4::to_blocks(words, shape[0], shape[1], group);
-        let tensor = Self::from_q4_words(context, &words, shape, group)?;
-        Ok(Self {
-            q4_in_blocks: true,
-            ..tensor
-        })
-    }
-
-    /// Whether the codes of this 4-bit weight are stored in blocks (see
-    /// [`from_q4_words_in_blocks`](Self::from_q4_words_in_blocks)).
-    #[must_use]
-    pub fn q4_in_blocks(&self) -> bool {
-        self.q4_in_blocks
-    }
-
     /// Weights per scale of a [`DType::Q4`] tensor; `None` for other types.
     pub fn q4_group(&self) -> Option<Q4Group> {
         self.q4_group
-    }
-
-    /// This 4-bit weight with the products against it taken of inputs that are rounded to
-    /// 8 bits: in every row, each group of values that shares a group of the weight
-    /// becomes whole numbers from -127 to 127 times a 127th of its largest magnitude.
-    ///
-    /// Tensor cores multiply such numbers at twice the rate of f16. The rounding is part of
-    /// the product, so every kernel gives that product whatever the number of rows, up to
-    /// the precision that it adds in.
-    ///
-    /// # Panics
-    ///
-    /// When this is no 4-bit weight.
-    #[must_use]
-    pub fn with_inputs_in_8_bits(mut self) -> Self {
-        assert!(
-            self.dtype == DType::Q4,
-            "only a 4-bit weight takes inputs rounded to 8 bits, not {:?}",
-            self.dtype
-        );
-        if let Some(group) = self.q4_group {
-            assert!(
-                self.shape.len() == 2 && self.shape[0].is_multiple_of(group.size()),
-                "8-bit input rounding requires 2-D [K, N] shape with K divisible by group {}, got {:?}",
-                group.size(),
-                self.shape
-            );
-        }
-        self.inputs_in_8_bits = true;
-        self
-    }
-
-    /// Whether products against this weight round their inputs to 8 bits (see
-    /// [`with_inputs_in_8_bits`](Self::with_inputs_in_8_bits)).
-    #[must_use]
-    pub fn inputs_in_8_bits(&self) -> bool {
-        self.inputs_in_8_bits
     }
 
     /// Quantises row-major `data` of 2-D `shape` `[k, n]` to the 8-bit
@@ -799,8 +725,6 @@ impl UnifiedTensor {
             shape: new_shape.to_vec(),
             dtype: self.dtype,
             q4_group: self.q4_group,
-            inputs_in_8_bits: self.inputs_in_8_bits,
-            q4_in_blocks: self.q4_in_blocks,
         }
     }
 
@@ -1198,8 +1122,6 @@ impl UnifiedTensor {
             shape: shape.to_vec(),
             dtype,
             q4_group: None,
-            inputs_in_8_bits: false,
-            q4_in_blocks: false,
         }
     }
 }

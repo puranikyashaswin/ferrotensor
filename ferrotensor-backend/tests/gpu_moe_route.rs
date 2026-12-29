@@ -70,15 +70,17 @@ impl Rng {
 type Picks = Vec<(u32, f32)>;
 
 /// The routing in f64: the wanted experts over all, and the same with weight 0
-/// for those that `held` refuses. The order is by the f32 distance to the
-/// largest logit, then by index.
+/// for those that `held` refuses. The order is by raw f32 logit (with -0.0 and
+/// +0.0 equal), then by index.
 fn route_ref(logits: &[f32], top_k: usize, held: impl Fn(u32) -> bool) -> (Picks, Picks) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    // `abs`, because the largest of 0.0 and -0.0 is either of the two on some
-    // processors, and a distance of -0.0 would sort before one of 0.0.
-    let distance = |e: u32| (max - logits[e as usize]).abs();
+    let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-    order.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        norm_zero(logits[b as usize])
+            .total_cmp(&norm_zero(logits[a as usize]))
+            .then(a.cmp(&b))
+    });
     order.truncate(top_k);
     let exp = |e: u32| f64::from(logits[e as usize] - max).exp();
     let sum: f64 = order.iter().map(|&e| exp(e)).sum();
@@ -722,13 +724,21 @@ fn logits_without_an_order_are_an_error_of_the_layer() {
             layer: 0,
             entry: 0,
         };
-        g.engine
+        let picks = g
+            .engine
             .moe_route_resident(&g.ctx, &logits, 0, &args)
             .unwrap();
-        let read = log.read_with(&g.ctx, 1, &[&logits]);
-        assert_eq!(read.is_ok(), fine, "{row:?}");
-        if let Ok((wanted, _)) = read {
+        let wt = read(g, &picks.weights);
+        let read_log = log.read_with(&g.ctx, 1, &[&logits]);
+        assert_eq!(read_log.is_ok(), fine, "{row:?}");
+        if let Ok((wanted, _)) = read_log {
             assert_eq!(wanted[0], moe_route(&row, 2, true).unwrap(), "{row:?}");
+            assert!(wt.iter().all(|v| v.is_finite()), "{row:?}: {wt:?}");
+        } else {
+            assert!(
+                wt.iter().all(|v| v.is_nan()),
+                "unordered route must write NaN to rr_wt for {row:?}, got {wt:?}"
+            );
         }
     }
 }
@@ -825,4 +835,100 @@ fn the_calls_refuse_what_they_cannot_run() {
         }
     )
     .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn resident_router_ranks_raw_logits_for_close_values() {
+    let (_lock, g) = gpu();
+    let ctx = &g.ctx;
+    let tiny_pos = 2.0f32.powi(-26);
+    assert_eq!(1.0f32 - tiny_pos, 1.0f32);
+    let logits_vec = [1.0f32, 0.0, tiny_pos];
+    let host = ferrotensor_backend::moe_route(&logits_vec, 2, true).unwrap();
+    assert_eq!(host.experts, vec![0, 2]);
+    let mut table = ResidentTable::new(ctx, 1, 3, 3).unwrap();
+    let changes: Vec<TableChange> = (0..3u32)
+        .map(|e| TableChange {
+            layer: 0,
+            expert: e,
+            slot: Some(e),
+        })
+        .collect();
+    table.write(ctx, &changes).unwrap();
+    let log = RouteLog::new(ctx, 1, 2).unwrap();
+    let logits = UnifiedTensor::new(ctx, &logits_vec, &[1, 3]);
+    let args = ResidentArgs {
+        table: &table,
+        log: &log,
+        layer: 0,
+        entry: 0,
+    };
+    let picks = g.engine.moe_route_resident(ctx, &logits, 0, &args).unwrap();
+    let ids = read(g, &picks.ids);
+    assert_eq!([ids[0].to_bits(), ids[1].to_bits()], [0, 2]);
+    let (got_log, _) = log.read_with(ctx, 1, &[]).unwrap();
+    assert_eq!(got_log[0].experts, host.experts);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn resident_router_writes_nan_weights_on_unordered_logits() {
+    let (_lock, g) = gpu();
+    let ctx = &g.ctx;
+    // Test both a populated resident table and an empty one (all slots RR_NONE)
+    // so an invalid route writes canonical NaN (0x7fc00000) to every rr_wt lane
+    // regardless of slot residency.
+    let mut populated = ResidentTable::new(ctx, 1, 4, 4).unwrap();
+    let changes: Vec<TableChange> = (0..4u32)
+        .map(|e| TableChange {
+            layer: 0,
+            expert: e,
+            slot: Some(e),
+        })
+        .collect();
+    populated.write(ctx, &changes).unwrap();
+    let empty = ResidentTable::new(ctx, 1, 4, 4).unwrap();
+
+    let bad_rows = [
+        ("pos_qnan", [1.0, f32::from_bits(0x7fc0_0000), 2.0, 0.5]),
+        ("neg_qnan", [1.0, 2.0, f32::from_bits(0xffc0_0000), 0.5]),
+        ("pos_inf", [1.0, f32::INFINITY, 2.0, 0.5]),
+        (
+            "all_neg_inf",
+            [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ],
+        ),
+    ];
+    for (table_name, table) in [("populated", &populated), ("empty", &empty)] {
+        for (case, row) in bad_rows {
+            let log = RouteLog::new(ctx, 1, 3).unwrap();
+            let logits = UnifiedTensor::new(ctx, &row, &[1, 4]);
+            let args = ResidentArgs {
+                table,
+                log: &log,
+                layer: 0,
+                entry: 0,
+            };
+            let picks = g.engine.moe_route_resident(ctx, &logits, 0, &args).unwrap();
+            let weights = read(g, &picks.weights);
+            assert_eq!(weights.len(), 3, "{table_name}/{case}");
+            for (lane, w) in weights.iter().enumerate() {
+                assert_eq!(
+                    w.to_bits(),
+                    0x7fc0_0000,
+                    "{table_name}/{case} lane {lane}: expected canonical NaN in rr_wt, got {w:?} ({:#010x})",
+                    w.to_bits()
+                );
+            }
+            assert!(
+                log.read_with(ctx, 1, &[]).is_err(),
+                "{table_name}/{case}: RouteLog must report unordered route error"
+            );
+        }
+    }
 }

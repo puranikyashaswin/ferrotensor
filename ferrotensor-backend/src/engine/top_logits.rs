@@ -1,7 +1,10 @@
 //! The best logits of every row, picked on the GPU (see top_logits.wgsl), so that
 //! a token is sampled without reading a row of the vocabulary back.
 
-use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
+use super::{
+    check_storage_binding_bytes, check_tensor_binding, grid, immediate_params, uniform,
+    ComputeEngine, Kernel,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
 
 /// Most values the kernel writes for a row.
@@ -23,8 +26,14 @@ pub struct TopAsk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopRow {
     /// The index and value of each, the largest first and of equal ones the later
-    /// first, as a greedy pick takes them. As many as were asked for, and more when
-    /// they lie close to those.
+    /// first, as a greedy pick takes them. Raw values are inspected before softcap:
+    /// `NaN` and `-inf` (masked tokens) are omitted, while any `+inf` in a row
+    /// makes [`TopRow::parse`] and [`TopRow::parse_best`] return `None` so the host
+    /// handles the overflow. A masked row with fewer allowed values than asked for
+    /// returns only those allowed entries (`min(asked.values, allowed_count)`).
+    /// Unmasked values 32 or more below the best share the final catch-all bin, so
+    /// rows that need them on a large vocabulary overflow the fixed output buffer
+    /// and return `None` so the caller reads the whole row.
     pub entries: Vec<(u32, f32)>,
     /// The sum of `exp((x - max) / temperature)` over the whole row.
     pub total: f32,
@@ -93,30 +102,39 @@ impl ComputeEngine {
                 logits.shape
             ));
         }
+        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} logits are too many"));
+        to_u32(values)?;
+        let size_u32 = to_u32(size)?;
+        let rows_u32 = to_u32(asks.len())?;
+        check_tensor_binding(ctx, "top_logits input", logits)?;
+        let ask_bytes = (asks.len() as u64)
+            .checked_mul(8)
+            .ok_or_else(|| "top_logits ask buffer size overflows".to_string())?;
+        check_storage_binding_bytes(ctx, "top_logits ask", ask_bytes)?;
+        let out_bytes = (asks.len() as u64)
+            .checked_mul((ROW * 4) as u64)
+            .ok_or_else(|| "top_logits output buffer size overflows".to_string())?;
+        check_storage_binding_bytes(ctx, "top_logits output", out_bytes)?;
         let kernels = self
             .top_logits_kernels(ctx)
             .ok_or("this device cannot pick the best logits")?;
-        let ask: Vec<u32> = asks
-            .iter()
-            .flat_map(|a| {
-                let wanted = u32::try_from(a.values.max(1)).unwrap_or(u32::MAX);
-                // A temperature of 0 is a greedy pick, whose sum nobody asks for.
-                let inverse = 1.0 / a.temperature.max(1e-3);
-                [wanted, inverse.to_bits()]
-            })
-            .collect();
+        let mut ask = Vec::with_capacity(asks.len() * 2);
+        for a in asks {
+            if !a.temperature.is_finite() || a.temperature < 0.0 {
+                return Err(format!(
+                    "top_logits temperature must be finite and >= 0, got {}",
+                    a.temperature
+                ));
+            }
+            let wanted = u32::try_from(a.values.max(1)).unwrap_or(u32::MAX);
+            ask.push(wanted);
+            ask.push(a.temperature.to_bits());
+        }
         let ask = UnifiedTensor::from_u32(ctx, &ask, &[asks.len(), 2]);
         let out = UnifiedTensor::empty(ctx, &[asks.len(), ROW]);
-        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| format!("{n} logits are too many"));
-        to_u32(values)?;
         let params = uniform(
             ctx,
-            bytemuck::cast_slice(&[
-                to_u32(size)?,
-                to_u32(asks.len())?,
-                cap.unwrap_or(0.0).to_bits(),
-                0,
-            ]),
+            bytemuck::cast_slice(&[size_u32, rows_u32, cap.unwrap_or(0.0).to_bits(), 0]),
         );
         self.run(
             ctx,
@@ -127,7 +145,7 @@ impl ComputeEngine {
                 (2, out.buffer()),
                 (3, &params),
             ],
-            grid(to_u32(asks.len())?),
+            grid(rows_u32),
         );
         Ok(out)
     }
@@ -135,15 +153,17 @@ impl ComputeEngine {
 
 impl TopRow {
     /// The rows in `words`, read back from [`ComputeEngine::top_logits`]. `None` stands
-    /// for a row with more values near the ones asked for than the kernel writes: that
-    /// row has to be read whole.
+    /// for a row that had no allowed values (all `NaN` / `-inf`) or had more values in
+    /// the selected bins than the kernel writes (`ENTRIES`): that row has to be read
+    /// whole. Every returned `Some(row)` has non-empty `entries` containing at least
+    /// `min(asked.values, allowed_count)` values (excluding `NaN` and `-inf`).
     #[must_use]
     pub fn parse(words: &[f32]) -> Vec<Option<TopRow>> {
         let (rows, _) = words.as_chunks::<ROW>();
         rows.iter()
             .map(|row| {
                 let found = row[0].to_bits() as usize;
-                if found > ENTRIES {
+                if found == 0 || found > ENTRIES {
                     return None;
                 }
                 let (pairs, _) = row[2..2 + 2 * found].as_chunks::<2>();

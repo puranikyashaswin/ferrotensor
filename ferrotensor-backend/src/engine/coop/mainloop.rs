@@ -5,7 +5,7 @@ use super::loader::{
     load_step, q4_coords, q4_load, q4_store, q4_type, stage_q8_words, LoaderKind, WeightKind,
     Q4_PREAMBLE,
 };
-use super::{CoopKey, Frag};
+use super::{mark_row_ov, CoopKey, Frag};
 
 /// The 16x16 fragments of one K substep `kk` from the staged tiles `sa` and
 /// `sb`: loads of `a` and `b`, then every multiply-add of the subgroup's
@@ -191,8 +191,7 @@ fn prefetch_decls(key: CoopKey) -> String {
     let (na, nb) = prefetch_counts(key);
     let mut s = String::new();
     match key.weight {
-        // `codes.rs` writes its own loop.
-        WeightKind::F16 | WeightKind::Q4Codes { .. } => {}
+        WeightKind::F16 => {}
         WeightKind::Q4 { .. } => s.push_str(&format!("  {Q4_PREAMBLE}")),
         WeightKind::Q8 => {
             let (row_dim, other_dim) = if key.transposed_b {
@@ -225,7 +224,6 @@ fn prefetch_decls(key: CoopKey) -> String {
                 let ty = q4_type(words);
                 s.push_str(&format!("  var pb{i} = {ty}();\n  var ps{i} = 0u;\n"));
             }
-            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 s.push_str(&format!(
                     "  var pb{i} = vec2<u32>(0u);\n  var ps{i} = 0u;\n"
@@ -333,7 +331,6 @@ fn prefetch_load(key: CoopKey, k0: &str) -> String {
                     load = q4_load(words, (&format!("pb{i}"), &format!("ps{i}"))),
                 ));
             }
-            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 let (chunks, coords) = if key.transposed_b {
                     (
@@ -377,14 +374,16 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
     let mut s = format!("    {{\n    let k0 = {k0};\n");
     for i in 0..na {
         let off = i * nt;
+        let mark = mark_row_ov(key.tile.bm, "r");
         s.push_str(&if key.a_vec4 {
             let q = bk / 4;
             format!(
                 "    {{
       let v = pa{i};
       let idx = li + {off}u;
-      let o = (idx / {q}u) * AP + (idx % {q}u) * 4u;
-      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ overflow = true; }}
+      let r = idx / {q}u;
+      let o = r * AP + (idx % {q}u) * 4u;
+      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ {mark} }}
       let h = vec4<f16>(clamp(v, vec4<f32>(-F16_MAX), vec4<f32>(F16_MAX)));
       {sa}[o] = h.x;
       {sa}[o + 1u] = h.y;
@@ -398,8 +397,9 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
                 "    {{
       let v = pa{i};
       let idx = li + {off}u;
-      if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
-      {sa}[(idx / BK) * AP + idx % BK] = f16(clamp(v, -F16_MAX, F16_MAX));
+      let r = idx / BK;
+      if (!(abs(v) <= F16_MAX)) {{ {mark} }}
+      {sa}[r * AP + idx % BK] = f16(clamp(v, -F16_MAX, F16_MAX));
     }}
 "
             )
@@ -465,7 +465,6 @@ fn prefetch_store(key: CoopKey, k0: &str, (sa, sb): (&str, &str)) -> String {
                 coords = q4_coords(key, words),
                 store = q4_store(words, (&format!("pb{i}"), &format!("ps{i}")), sb),
             )),
-            WeightKind::Q4Codes { .. } => {}
             WeightKind::Q8 => {
                 let blk_expr = if key.transposed_b {
                     format!("((n0 + idx / {chunks}u) * q8_kp + k0 + (idx % {chunks}u) * 8u) >> 5u")

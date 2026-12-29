@@ -130,7 +130,10 @@ impl ChatTemplate {
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
         if jinja_file.is_none() {
             if let Some(tool_source) = by_name("tool_use") {
-                template.with_tools = Some(Arc::new(parse::parse(&tool_source)?));
+                match parse::parse(&tool_source) {
+                    Ok(stmts) => template.with_tools = Some(Arc::new(stmts)),
+                    Err(e) => eprintln!("warning: cannot parse tool_use chat template: {e}"),
+                }
             }
         }
         Ok(Some((template, source)))

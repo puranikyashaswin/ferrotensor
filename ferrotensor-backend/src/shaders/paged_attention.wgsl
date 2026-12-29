@@ -105,7 +105,9 @@ fn paged_attention_split(
             var e = 0.0;
             if (j < len) {
                 let score = pa_sc[vector * PA_KEYS + j];
-                e = select(0.0, exp(score - m), score > PA_NEG);
+                if (!(score == PA_NEG)) {
+                    e = exp(score - m);
+                }
             }
             pa_sc[vector * PA_KEYS + j] = e;
             local_sum += e;
@@ -120,7 +122,8 @@ fn paged_attention_split(
     }
 
     // Weighted values: thread lid adds up vec4 vd of the rows vp, vp + PA_P, ...
-    // The page is whole, so a load past `len` is a load of the page.
+    // Loads outside the visible range are guarded so stale freed-page values
+    // never multiply by zero to produce NaN.
     let vd = lid % PA_D4;
     let vp = lid / PA_D4;
 %PA_VALUES%

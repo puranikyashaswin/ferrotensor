@@ -69,10 +69,40 @@ fn round_bf16(x: f32) -> f32 {
 }
 
 impl MuseEmbedding {
-    /// The rows of `ids` as `[1, ids.len(), hidden]`.
-    pub fn forward(&self, ctx: &WgpuContext, engine: &ComputeEngine, ids: &[u32]) -> Tensor {
+    /// Number of token rows in the embedding table.
+    #[must_use]
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            MuseEmbedding::Dense(e) => e.weight.data.shape.first().copied().unwrap_or(0),
+            MuseEmbedding::Int4 { codes, hidden, .. } => {
+                if *hidden >= 2 {
+                    codes.len() / (*hidden / 2)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// The rows of `ids` as `[1, ids.len(), hidden]`, validating that every token id
+    /// is within the vocabulary.
+    ///
+    /// # Errors
+    /// A sentence when any token id is outside the embedding table.
+    pub fn forward(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+    ) -> Result<Tensor, String> {
+        let vocab = self.vocab_size();
+        if let Some(&bad) = ids.iter().find(|&&id| (id as usize) >= vocab) {
+            return Err(format!(
+                "token id {bad} is out of range for embedding vocabulary {vocab}"
+            ));
+        }
         let (arc, codes, scales, offsets, hidden) = match self {
-            MuseEmbedding::Dense(e) => return e.forward(ctx, engine, ids),
+            MuseEmbedding::Dense(e) => return Ok(e.forward(ctx, engine, ids)),
             MuseEmbedding::Int4 {
                 ctx,
                 codes,
@@ -97,10 +127,10 @@ impl MuseEmbedding {
                 out.push(round_bf16((f32::from(q) + offsets[g]) * scales[g]));
             }
         }
-        Tensor::frozen(
+        Ok(Tensor::frozen(
             arc.clone(),
             UnifiedTensor::new(ctx, &out, &[1, ids.len(), hidden]),
-        )
+        ))
     }
 }
 
@@ -165,11 +195,8 @@ pub struct MuseBlock {
 }
 
 /// `[x + post(a), pre(x + post(a))]`, with the end of the sublayer that gave `a`
-/// and the start of the next in one kernel where the device builds it.
-#[expect(
-    clippy::panic,
-    reason = "the builder checks the norms' sizes, and the forward pass returns no Result"
-)]
+/// and the start of the next in one kernel where the device builds it, falling back
+/// to unfused norms otherwise.
 fn sandwich(
     engine: &ComputeEngine,
     [a, x]: [&Tensor; 2],
@@ -179,27 +206,32 @@ fn sandwich(
     let ctx = &x.ctx;
     let shape = &x.data.shape;
     let n = shape.last().copied().unwrap_or(0);
-    let fused = n.is_multiple_of(4) && post.bias.is_none() && pre.bias.is_none();
-    if !fused || !engine.muse_layer_ready(ctx) {
-        let sum = Tensor::add(x, &post.forward(engine, a), engine);
-        let normed = pre.forward(engine, &sum);
-        return [sum, normed];
-    }
-    let rows = shape.iter().product::<usize>() / n.max(1);
-    let (sum, normed) = (
-        UnifiedTensor::empty(ctx, shape),
-        UnifiedTensor::empty(ctx, shape),
-    );
-    engine
-        .muse_sandwich(
+    let fused = n.is_multiple_of(4)
+        && post.bias.is_none()
+        && pre.bias.is_none()
+        && engine.muse_sandwich_ready(ctx, n);
+    if fused {
+        let rows = shape.iter().product::<usize>() / n.max(1);
+        let (sum, normed) = (
+            UnifiedTensor::empty(ctx, shape),
+            UnifiedTensor::empty(ctx, shape),
+        );
+        match engine.muse_sandwich(
             ctx,
             [&a.data, &x.data, &sum, &normed],
             (&post.weight.data, post.eps),
             (&pre.weight.data, pre.eps),
             (rows, n),
-        )
-        .unwrap_or_else(|e| panic!("the norms around a residual sum: {e}"));
-    [sum, normed].map(|t| Tensor::frozen(ctx.clone(), t))
+        ) {
+            Ok(()) => return [sum, normed].map(|t| Tensor::frozen(ctx.clone(), t)),
+            Err(e) => {
+                log::warn!("muse_sandwich failed ({e}); falling back to unfused norms");
+            }
+        }
+    }
+    let sum = Tensor::add(x, &post.forward(engine, a), engine);
+    let normed = pre.forward(engine, &sum);
+    [sum, normed]
 }
 
 /// Where the keys and values of a pass go and what its rows see.
@@ -213,50 +245,32 @@ enum Past<'a> {
 }
 
 impl MuseBlock {
-    /// The layer on `x` (`[1, seq, hidden]`), whose first token is at `pos`,
-    /// given `normed`, its [`input_norm`](Self::input_norm) of `x`: the output
-    /// and `next` of it, which is what the next layer or the head starts from.
-    pub fn forward(
-        &self,
-        engine: &ComputeEngine,
-        rows: [&Tensor; 2],
-        next: &RMSNorm,
-        pos: usize,
-        cache: Option<&KVCacheLayer>,
-    ) -> [Tensor; 2] {
-        self.forward_with(engine, rows, next, Past::Run(pos, cache))
-    }
-
     fn forward_with(
         &self,
         engine: &ComputeEngine,
         [x, normed]: [&Tensor; 2],
         next: &RMSNorm,
         past: Past<'_>,
-    ) -> [Tensor; 2] {
+    ) -> Result<[Tensor; 2], String> {
         let a = match (&self.joined, past) {
             (Some(joined), Past::Run(pos, cache)) => {
-                self.joined_attention(engine, joined, normed, pos, cache)
+                self.joined_attention(engine, joined, normed, pos, cache)?
             }
             (Some(joined), Past::Pages(step)) => {
-                self.joined_attention_paged(engine, joined, normed, step)
+                self.joined_attention_paged(engine, joined, normed, step)?
             }
             (None, Past::Run(pos, cache)) => self.attn.forward(engine, normed, pos, cache, None),
-            (None, Past::Pages(step)) => self.attn.forward_paged(engine, normed, step),
+            (None, Past::Pages(step)) => self.attn.forward_paged(engine, normed, step)?,
         };
         let [h, m] = sandwich(engine, [&a, x], &self.post_attn_norm, &self.pre_ff_norm);
         let f = match self.joined.as_ref().and_then(|j| j.gate_up.as_ref()) {
-            Some(gate_up) => self.joined_feed_forward(engine, gate_up, &m),
+            Some(gate_up) => self.joined_feed_forward(engine, gate_up, &m)?,
             None => self.mlp.forward(engine, &m),
         };
-        sandwich(engine, [&f, &h], &self.post_ff_norm, next)
+        Ok(sandwich(engine, [&f, &h], &self.post_ff_norm, next))
     }
 
     /// The gated attention of `normed` through the joined weight.
-    #[expect(
-        clippy::panic,
-        reason = "a cache without room for the tokens is a caller error; the forward pass returns no Result"
-    )]
     fn joined_attention(
         &self,
         engine: &ComputeEngine,
@@ -264,7 +278,7 @@ impl MuseBlock {
         normed: &Tensor,
         pos: usize,
         cache: Option<&KVCacheLayer>,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let (ctx, attn) = (&normed.ctx, &self.attn);
         let seq = normed.data.shape[1];
         let rows = MuseRows {
@@ -305,7 +319,7 @@ impl MuseBlock {
                 &q,
                 (&cache.key, &cache.value),
             )
-            .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
+            .map_err(|e| format!("the split of the joined projections: {e}"))?;
         let by_head =
             |t: &UnifiedTensor, heads: usize| t.reshaped(&[1, t.shape[1], heads, attn.head_dim]);
         let attended = UnifiedTensor::empty(ctx, &[1, seq, attn.n_heads, attn.head_dim]);
@@ -327,24 +341,21 @@ impl MuseBlock {
         let gated = UnifiedTensor::empty(ctx, &shape);
         engine
             .muse_gate(ctx, &attended, (&row.data, &rows), &gated)
-            .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
-        attn.o_proj
-            .forward(engine, &Tensor::frozen(ctx.clone(), gated))
+            .map_err(|e| format!("the gate of the attention: {e}"))?;
+        Ok(attn
+            .o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), gated)))
     }
 
     /// [`joined_attention`](Self::joined_attention) of the rows of a step over a cache
     /// in pages.
-    #[expect(
-        clippy::panic,
-        reason = "the cache is made for the model's layers, and the forward pass returns no Result"
-    )]
     fn joined_attention_paged(
         &self,
         engine: &ComputeEngine,
         joined: &MuseJoined,
         normed: &Tensor,
         LayerStep { rows, cache, .. }: LayerStep<'_>,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         let (ctx, attn) = (&normed.ctx, &self.attn);
         let layout = MuseRows {
             head_dim: attn.head_dim,
@@ -367,35 +378,38 @@ impl MuseBlock {
         let (k, v) = (&cache.key, &cache.value);
         engine
             .paged_split_heads(ctx, rows, &row.data, &heads, Some(&q), (k, v))
-            .unwrap_or_else(|e| panic!("the split of the joined projections: {e}"));
+            .map_err(|e| format!("the split of the joined projections: {e}"))?;
         let attended = UnifiedTensor::empty(ctx, &shape);
         engine
             .paged_attention(ctx, rows, &q, (k, v, attn.num_kv_heads), &attended)
-            .unwrap_or_else(|e| panic!("the attention over pages: {e}"));
+            .map_err(|e| format!("the attention over pages: {e}"))?;
         let gated = UnifiedTensor::empty(ctx, &shape);
         engine
             .muse_gate(ctx, &attended, (&row.data, &layout), &gated)
-            .unwrap_or_else(|e| panic!("the gate of the attention: {e}"));
-        attn.o_proj
-            .forward(engine, &Tensor::frozen(ctx.clone(), gated))
+            .map_err(|e| format!("the gate of the attention: {e}"))?;
+        Ok(attn
+            .o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), gated)))
     }
 
     /// The SwiGLU feed-forward of `m` through the joined weight `gate_up`.
-    #[expect(
-        clippy::panic,
-        reason = "the builder checks the weights' sizes, and the forward pass returns no Result"
-    )]
-    fn joined_feed_forward(&self, engine: &ComputeEngine, gate_up: &Linear, m: &Tensor) -> Tensor {
+    fn joined_feed_forward(
+        &self,
+        engine: &ComputeEngine,
+        gate_up: &Linear,
+        m: &Tensor,
+    ) -> Result<Tensor, String> {
         let ctx = &m.ctx;
         let (seq, inter) = (m.data.shape[1], gate_up.out_features() / 2);
         let both = gate_up.forward(engine, m);
         let hidden = UnifiedTensor::empty(ctx, &[1, seq, inter]);
         engine
             .silu_gate_split(ctx, &both.data, &hidden, (seq, inter))
-            .unwrap_or_else(|e| panic!("the split of the feed-forward's gate: {e}"));
-        self.mlp
+            .map_err(|e| format!("the split of the feed-forward's gate: {e}"))?;
+        Ok(self
+            .mlp
             .down_proj
-            .forward(engine, &Tensor::frozen(ctx.clone(), hidden))
+            .forward(engine, &Tensor::frozen(ctx.clone(), hidden)))
     }
 }
 
@@ -422,9 +436,51 @@ pub struct MuseModel {
 /// Both passes run without a gradient graph, which would keep the buffers of
 /// every layer alive until the pass ends.
 impl MuseModel {
+    /// Vocabulary size of the output head.
+    #[must_use]
+    pub fn vocab_size(&self) -> usize {
+        self.lm_head.iter().map(Linear::out_features).sum()
+    }
+
+    /// Checks that an `f32` logits buffer of `[rows, vocab]` fits within `max_binding`.
+    ///
+    /// # Errors
+    /// A plain sentence when the logits buffer would exceed `max_binding`.
+    #[doc(hidden)]
+    pub fn check_logits_fit_with(&self, rows: usize, max_binding: u64) -> Result<(), String> {
+        let vocab = self.vocab_size();
+        let bytes = (rows as u64)
+            .checked_mul(vocab as u64)
+            .and_then(|n| n.checked_mul(4));
+        if bytes.is_none_or(|b| b > max_binding) {
+            let need = bytes.map_or_else(|| "more than u64::MAX".into(), |b| b.to_string());
+            return Err(format!(
+                "logits for {rows} token(s) across vocabulary {vocab} need {need} bytes, exceeding this device's {max_binding}-byte storage binding limit; pass fewer tokens per forward pass or use forward_last_row"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that an `f32` logits buffer of `[rows, vocab]` fits within `ctx`'s limits.
+    ///
+    /// # Errors
+    /// A plain sentence when the logits buffer exceeds the device's storage binding or
+    /// buffer size limit.
+    pub fn check_logits_fit(&self, ctx: &WgpuContext, rows: usize) -> Result<(), String> {
+        let profile = ctx.profile();
+        let limit = profile
+            .max_storage_binding_size
+            .min(profile.max_buffer_size);
+        self.check_logits_fit_with(rows, limit)
+    }
+
     /// Logits `[1, seq, vocab]` for `ids`, the first at position `pos`, times
     /// `output_multiplier` and before the softcap. With `cache`, the keys and
     /// values are written at `pos` and attention reads the cache.
+    ///
+    /// # Errors
+    /// A sentence when a token id is out of range, a kernel refuses the input, or the
+    /// output logits buffer exceeds the device's binding limit.
     pub fn forward(
         &self,
         ctx: &WgpuContext,
@@ -432,8 +488,12 @@ impl MuseModel {
         ids: &[u32],
         pos: usize,
         cache: Option<&KVCache>,
-    ) -> Tensor {
-        no_grad(|| self.head(engine, &self.blocks_output(ctx, engine, ids, pos, cache)))
+    ) -> Result<Tensor, String> {
+        self.check_logits_fit(ctx, ids.len())?;
+        no_grad(|| {
+            let x = self.blocks_output(ctx, engine, ids, pos, cache)?;
+            self.head(engine, &x)
+        })
     }
 
     /// The logits of the last of `ids` (one row of `vocab` values), as
@@ -443,6 +503,10 @@ impl MuseModel {
     /// values of all of `ids` still join `cache`, and with a cache a prompt of
     /// more than 4,096 tokens is read in parts of that size. `ids` must not be
     /// empty.
+    ///
+    /// # Errors
+    /// A sentence when `ids` is empty, a token id is out of range, or a kernel or row
+    /// gather fails.
     pub fn forward_last_row(
         &self,
         ctx: &WgpuContext,
@@ -450,12 +514,16 @@ impl MuseModel {
         ids: &[u32],
         pos: usize,
         cache: Option<&KVCache>,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
         self.forward_last_row_in_parts(ctx, engine, ids, pos, cache, PROMPT_PASS)
     }
 
     /// [`forward_last_row`](Self::forward_last_row) with at most `pass` tokens
     /// in one pass.
+    ///
+    /// # Errors
+    /// A sentence when `ids` is empty, a token id is out of range, or a kernel or row
+    /// gather fails.
     #[doc(hidden)]
     pub fn forward_last_row_in_parts(
         &self,
@@ -465,25 +533,32 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
         pass: usize,
-    ) -> Tensor {
+    ) -> Result<Tensor, String> {
+        if ids.is_empty() {
+            return Err("forward_last_row requires at least one token".into());
+        }
         no_grad(|| {
             let (mut ids, mut pos) = (ids, pos);
             while cache.is_some() && ids.len() > pass.max(1) {
                 let (part, rest) = ids.split_at(pass.max(1));
-                self.blocks_output(ctx, engine, part, pos, cache);
+                self.blocks_output(ctx, engine, part, pos, cache)?;
                 (ids, pos) = (rest, pos + part.len());
             }
-            let x = self.blocks_output(ctx, engine, ids, pos, cache);
-            let last = [ids.len().saturating_sub(1) as u32];
+            let x = self.blocks_output(ctx, engine, ids, pos, cache)?;
             // A single id has no other row to skip.
             if ids.len() < 2 {
                 return self.head(engine, &x);
             }
-            if let Some(row) = Tensor::gather_rows(&x, &last, engine) {
-                return self.head(engine, &row);
-            }
-            let logits = self.head(engine, &x);
-            Tensor::gather_rows(&logits, &last, engine).unwrap_or(logits)
+            let last = [u32::try_from(ids.len() - 1)
+                .map_err(|_| format!("sequence length {} exceeds u32::MAX", ids.len()))?];
+            let row = Tensor::gather_rows(&x, &last, engine).ok_or_else(|| {
+                format!(
+                    "forward_last_row: failed to gather last row {} of {}",
+                    last[0],
+                    ids.len()
+                )
+            })?;
+            self.head(engine, &row)
         })
     }
 
@@ -492,6 +567,9 @@ impl MuseModel {
     /// vocabulary, and the outputs of the layers `keep` (indices from 0, in
     /// ascending order), which a draft head reads. All are `[1, seq, hidden]`. The
     /// whole of `ids` runs in one pass.
+    ///
+    /// # Errors
+    /// A sentence when a token id is out of range or a layer kernel fails.
     pub fn hidden_states(
         &self,
         ctx: &WgpuContext,
@@ -500,13 +578,16 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
         keep: &[usize],
-    ) -> (Tensor, Vec<Tensor>) {
+    ) -> Result<(Tensor, Vec<Tensor>), String> {
         no_grad(|| self.run_layers(ctx, engine, ids, pos, cache, keep))
     }
 
     /// The logits of `normed`, outputs of the final norm, as
     /// [`forward`](Self::forward) gives them.
-    pub fn logits(&self, engine: &ComputeEngine, normed: &Tensor) -> Tensor {
+    ///
+    /// # Errors
+    /// A sentence when the logits buffer would exceed the device's binding limit.
+    pub fn logits(&self, engine: &ComputeEngine, normed: &Tensor) -> Result<Tensor, String> {
         no_grad(|| self.head(engine, normed))
     }
 
@@ -518,8 +599,8 @@ impl MuseModel {
         ids: &[u32],
         pos: usize,
         cache: Option<&KVCache>,
-    ) -> Tensor {
-        self.run_layers(ctx, engine, ids, pos, cache, &[]).0
+    ) -> Result<Tensor, String> {
+        Ok(self.run_layers(ctx, engine, ids, pos, cache, &[])?.0)
     }
 
     /// [`hidden_states`](Self::hidden_states) under whatever gradient mode the
@@ -532,8 +613,22 @@ impl MuseModel {
         pos: usize,
         cache: Option<&KVCache>,
         keep: &[usize],
-    ) -> (Tensor, Vec<Tensor>) {
-        let past = |i: usize| Past::Run(pos, cache.map(|c| &c.layers[i]));
+    ) -> Result<(Tensor, Vec<Tensor>), String> {
+        let past = |i: usize| -> Result<Past<'_>, String> {
+            match cache {
+                Some(c) => {
+                    let layer = c.layers.get(i).ok_or_else(|| {
+                        format!(
+                            "KV cache has {} layers, expected at least {}",
+                            c.layers.len(),
+                            self.layers.len()
+                        )
+                    })?;
+                    Ok(Past::Run(pos, Some(layer)))
+                }
+                None => Ok(Past::Run(pos, None)),
+            }
+        };
         self.run_layers_with(ctx, engine, ids, past, keep)
     }
 
@@ -543,18 +638,23 @@ impl MuseModel {
         ctx: &WgpuContext,
         engine: &ComputeEngine,
         ids: &[u32],
-        past: impl Fn(usize) -> Past<'a>,
+        past: impl Fn(usize) -> Result<Past<'a>, String>,
         keep: &[usize],
-    ) -> (Tensor, Vec<Tensor>) {
-        let x = self.embedded(ctx, engine, ids);
-        let ([_, normed], kept) = self.run_on(engine, x, past, keep);
-        (normed, kept)
+    ) -> Result<(Tensor, Vec<Tensor>), String> {
+        let x = self.embedded(ctx, engine, ids)?;
+        let ([_, normed], kept) = self.run_on(engine, x, past, keep)?;
+        Ok((normed, kept))
     }
 
     /// The embeddings of `ids` as the first layer takes them.
-    fn embedded(&self, ctx: &WgpuContext, engine: &ComputeEngine, ids: &[u32]) -> Tensor {
-        let x = self.embed_tokens.forward(ctx, engine, ids);
-        self.embed_norm.forward(engine, &x)
+    fn embedded(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+    ) -> Result<Tensor, String> {
+        let x = self.embed_tokens.forward(ctx, engine, ids)?;
+        Ok(self.embed_norm.forward(engine, &x))
     }
 
     /// The layers on `x`, layer `i` with the cache `past(i)`: the output of the last as it
@@ -563,15 +663,15 @@ impl MuseModel {
         &self,
         engine: &ComputeEngine,
         mut x: Tensor,
-        past: impl Fn(usize) -> Past<'a>,
+        past: impl Fn(usize) -> Result<Past<'a>, String>,
         keep: &[usize],
-    ) -> ([Tensor; 2], Vec<Tensor>) {
+    ) -> Result<([Tensor; 2], Vec<Tensor>), String> {
         // The norm that follows layer `i`: the next layer's first, or the final one.
         let after = |i: usize| self.layers.get(i).map_or(&self.norm, |l| &l.input_norm);
         let mut normed = after(0).forward(engine, &x);
         let mut kept = Vec::with_capacity(keep.len());
         for (i, layer) in self.layers.iter().enumerate() {
-            [x, normed] = layer.forward_with(engine, [&x, &normed], after(i + 1), past(i));
+            [x, normed] = layer.forward_with(engine, [&x, &normed], after(i + 1), past(i)?)?;
             if keep.contains(&i) {
                 kept.push(x.clone());
             }
@@ -580,16 +680,16 @@ impl MuseModel {
                 x.ctx.flush();
             }
         }
-        ([x, normed], kept)
+        Ok(([x, normed], kept))
     }
 
     /// The projection of normed hidden states to the vocabulary, and its factor.
-    fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        Tensor::scale(
-            &self.unscaled_logits(engine, x),
+    fn head(&self, engine: &ComputeEngine, x: &Tensor) -> Result<Tensor, String> {
+        Ok(Tensor::scale(
+            &self.unscaled_logits(engine, x)?,
             self.output_multiplier,
             engine,
-        )
+        ))
     }
 
     /// Applies the softcap in place to logits read back from
@@ -630,37 +730,75 @@ impl MuseModel {
         ids: &[u32],
         step: Step<'_>,
         keep: &[usize],
-    ) -> (Tensor, Vec<Tensor>) {
-        let past = |i: usize| Past::Pages(step.layer(i));
+    ) -> Result<(Tensor, Vec<Tensor>), String> {
+        let past = |i: usize| {
+            step.try_layer(i)
+                .map(Past::Pages)
+                .ok_or_else(|| format!("the step has no rows for layer {i}"))
+        };
         self.run_layers_with(self.device(), engine, ids, past, keep)
     }
 
     /// The logits of the rows `outputs` of the `rows` rows `normed`, outputs of the
     /// final norm: a prompt is spared the vocabulary-sized product of its other rows.
+    /// When `outputs` is empty (`Wanted::None`), returns `Ok(normed)` without projecting.
     pub(crate) fn step_logits(
         &self,
         engine: &ComputeEngine,
         normed: Tensor,
         (rows, outputs): (usize, &[u32]),
-    ) -> Tensor {
-        if outputs.len() == rows {
+    ) -> Result<Tensor, String> {
+        if outputs.is_empty() {
+            return Ok(normed);
+        }
+        let width = normed.data.shape.last().copied().unwrap_or(0);
+        let actual_rows = normed
+            .data
+            .shape
+            .iter()
+            .product::<usize>()
+            .checked_div(width)
+            .unwrap_or(0);
+        if actual_rows != rows {
+            return Err(format!(
+                "step_logits: normed has {actual_rows} row(s), expected {rows}"
+            ));
+        }
+        if let Some(&bad) = outputs.iter().find(|&&r| (r as usize) >= rows) {
+            return Err(format!(
+                "step_logits: output row {bad} is out of range for {rows} rows"
+            ));
+        }
+        let identity =
+            outputs.len() == rows && outputs.iter().enumerate().all(|(i, &r)| r as usize == i);
+        if identity {
             return self.head(engine, &normed);
         }
-        match Tensor::gather_rows(&normed, outputs, engine) {
-            Some(picked) => self.head(engine, &picked),
-            None => normed,
-        }
+        let picked = Tensor::gather_rows(&normed, outputs, engine).ok_or_else(|| {
+            format!(
+                "step_logits: failed to gather {} output row(s) from {rows} rows",
+                outputs.len()
+            )
+        })?;
+        self.head(engine, &picked)
     }
 
     /// The projection of normed rows to the vocabulary without the output multiplier.
-    pub(crate) fn unscaled_logits(&self, engine: &ComputeEngine, x: &Tensor) -> Tensor {
-        match &self.lm_head[..] {
+    pub(crate) fn unscaled_logits(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+    ) -> Result<Tensor, String> {
+        let width = x.data.shape.last().copied().unwrap_or(1).max(1);
+        let rows = x.data.shape.iter().product::<usize>() / width;
+        self.check_logits_fit(&x.ctx, rows)?;
+        Ok(match &self.lm_head[..] {
             [whole] => whole.forward(engine, x),
             parts => {
                 let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, x)).collect();
                 join_columns(engine, x, &parts)
             }
-        }
+        })
     }
 }
 
@@ -680,11 +818,92 @@ impl PagedModel for MuseModel {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
-        let normed = self.step_states(engine, ids, step, &[]).0;
-        Ok(self.step_logits(engine, normed, (ids.len(), outputs)))
+        let (normed, _) = self.step_states(engine, ids, step, &[])?;
+        self.step_logits(engine, normed, (ids.len(), outputs))
     }
 
     fn logit_cap(&self) -> Option<f32> {
         self.logit_cap
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn step_logits_gathers_reordered_rows() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        // Identity lm_head [4, 4] so output row i equals input row i.
+        let eye = vec![
+            1.0f32, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let head = Linear::new(Tensor::frozen(
+            ctx.clone(),
+            UnifiedTensor::new(&ctx, &eye, &[4, 4]),
+        ));
+        let ones = Tensor::frozen(ctx.clone(), UnifiedTensor::new(&ctx, &[1.0; 4], &[4]));
+        let model = MuseModel {
+            embed_tokens: MuseEmbedding::Dense(Embedding::new(Tensor::frozen(
+                ctx.clone(),
+                UnifiedTensor::new(&ctx, &eye, &[4, 4]),
+            ))),
+            embed_norm: RMSNorm::new(ones.clone(), 1e-5),
+            layers: Vec::new(),
+            norm: RMSNorm::new(ones, 1e-5),
+            lm_head: vec![head],
+            output_multiplier: 1.0,
+            logit_cap: None,
+        };
+        let normed = Tensor::frozen(
+            ctx.clone(),
+            UnifiedTensor::new(
+                &ctx,
+                &[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+                &[1, 2, 4],
+            ),
+        );
+        // Reordered [1, 0] must actually gather instead of skipping when len == rows.
+        let out = model
+            .step_logits(&engine, normed.clone(), (2, &[1, 0]))
+            .unwrap();
+        let got = pollster::block_on(out.data.to_vec(&ctx)).unwrap();
+        assert_eq!(got, vec![10.0, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0]);
+
+        // Duplicate [1, 1] must gather too.
+        let dup = model
+            .step_logits(&engine, normed.clone(), (2, &[1, 1]))
+            .unwrap();
+        let got_dup = pollster::block_on(dup.data.to_vec(&ctx)).unwrap();
+        assert_eq!(
+            got_dup,
+            vec![10.0, 20.0, 30.0, 40.0, 10.0, 20.0, 30.0, 40.0]
+        );
+
+        // Out-of-range row index must return Err, never fall back to normed hidden states.
+        let err = model
+            .step_logits(&engine, normed.clone(), (2, &[2]))
+            .expect_err("out-of-range output row must fail");
+        assert!(err.contains("out of range"), "unexpected error: {err}");
+
+        // Row-count mismatch and non-FP32 input (where gather_rows returns None) must
+        // return Err, never silently return normed hidden states.
+        let wrong_rank = Tensor::frozen(
+            ctx.clone(),
+            UnifiedTensor::new(&ctx, &[1.0, 2.0, 3.0, 4.0], &[4]),
+        );
+        assert!(model.step_logits(&engine, wrong_rank, (2, &[1])).is_err());
+        let fp16_normed = Tensor::frozen(ctx.clone(), UnifiedTensor::empty_fp16(&ctx, &[1, 2, 4]));
+        assert!(model.step_logits(&engine, fp16_normed, (2, &[1])).is_err());
+
+        // Oversized logits guard (e.g. 4096 rows against 202,048 vocab > 2.15 GB).
+        assert!(model.check_logits_fit_with(4096, 1024).is_err());
+        assert!(model.check_logits_fit_with(2, 1024).is_ok());
     }
 }

@@ -12,8 +12,9 @@
 //!
 //! A value of `a` that f16 cannot hold (beyond +-65504, or NaN) is clamped
 //! for the product, counted in [`ComputeEngine::coop_f16_overflows`], and the
-//! first element of that workgroup's output tile is set to NaN, so a dynamic
-//! loss scaler sees the overflow as a non-finite gradient.
+//! overflowing row's first element in that tile `(r, n0)` is set to NaN while
+//! sibling rows stay finite, so a dynamic loss scaler or multi-conversation
+//! guard sees the exact overflowing row.
 //!
 //! Every workgroup array is a multiple of 16 bytes long. The driver packs
 //! them one after another, and a cooperative load or store from an address
@@ -24,31 +25,20 @@
 //! shapes, `plan` the router that picks a tile and a K split, `loader` the
 //! staging of the operands, `mainloop` the K loop and `epilogue` the writes
 //! back, and `autotune` (with its cache file in `autotune_cache`) times the
-//! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. `codes` writes a
-//! kernel of its own for the tiles that multiply the codes of a 4-bit weight.
-//! This file holds the kernel template, the cache of compiled kernels and the
-//! engine methods.
+//! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. This file holds
+//! the kernel template, the cache of compiled kernels and the engine methods.
 
 use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel};
 use crate::kernel_timing::KernelLabel;
 use crate::shader_checks::ShaderChecks;
 use crate::{DType, ReadbackError, UnifiedTensor, WgpuContext};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 mod autotune;
 pub(crate) mod autotune_cache;
-#[cfg(any(
-    windows,
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "netbsd",
-))]
-mod bytes;
-mod codes;
 #[cfg(any(test, feature = "coop-emulate"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod emulate;
@@ -63,8 +53,6 @@ mod tiles;
 pub(crate) use autotune::autotune_requested;
 use autotune::{candidates, TuneKey, Tuner};
 pub use autotune::{AutotuneReport, AUTOTUNE_ENV};
-use codes::Rows;
-pub(super) use codes::{rows_source, Prepared, ROWS_AT_ONCE};
 use epilogue::{poison, store_fragment};
 pub(super) use epilogue::{EpilogueKind, BIAS_BINDING, FIRST_BINDING, MAX_SEGMENTS};
 use fused::params_vec4s;
@@ -72,7 +60,7 @@ pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, plan_codes, plan_fused, plan_metal, plan_q4, split_k};
+use plan::{grid_fits, plan, plan_fused, plan_metal, plan_q4, split_k};
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -92,15 +80,14 @@ pub const MIN_ROWS: u32 = 2;
 /// Environment variable that controls cooperative-matrix routing for 4-bit and
 /// 8-bit weights:
 ///
-/// - Unset or empty: off on a bare engine (training, eval, tests), and turned
-///   on automatically on measured `16x16` adapters (`Frag::Sixteen`) by
-///   overflow-guarded inference paths (`serve`, `generate`, and `chat`) via
-///   [`ComputeEngine::enable_inference_coop_quant`] with automatic `f32` step
-///   retry when an `f16` staging overflow is seen. Off by default on `8x8`
-///   adapters (Apple Metal), `--fast`, and `--speculate mtp`.
+/// - Unset or empty: off on a bare engine (training, eval, tests). Callers that
+///   pair execution with an `f32` overflow-retry guard may opt in on measured
+///   `16x16` adapters (`Frag::Sixteen`) via
+///   [`ComputeEngine::enable_inference_coop_quant`]. Stays off on `8x8`
+///   adapters (Apple Metal) when unset.
 /// - `1`: forced on everywhere (training included).
-/// - Any other non-empty value (such as `0`): forced off everywhere, even in
-///   `serve`, `generate`, and `chat`.
+/// - Any other non-empty value (such as `0`): forced off everywhere, even if
+///   [`ComputeEngine::enable_inference_coop_quant`] is called.
 ///
 /// Off, such a product runs on the kernels that decode the weight in f32. On,
 /// an output differs from the exact product by the rounding below.
@@ -117,8 +104,8 @@ pub const MIN_ROWS: u32 = 2;
 ///   (WGSL leaves the direction open) and that the hardware adds with at least
 ///   f32 precision.
 /// - A decoded weight or a value of `a` beyond 65504 (or NaN) is clamped, the
-///   first element of its workgroup's output tile is set to NaN, and it is
-///   counted in [`ComputeEngine::coop_f16_overflows`].
+///   first element of the overflowing row in its output tile is set to NaN, and
+///   it is counted in [`ComputeEngine::coop_f16_overflows`].
 const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
 
 /// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (caller chooses: off
@@ -174,7 +161,7 @@ fn weight_kind(dtype: DType) -> Option<WeightKind> {
 fn sb_transposed(weight: WeightKind, transposed_b: bool) -> bool {
     match weight {
         WeightKind::F16 => transposed_b,
-        WeightKind::Q4 { .. } | WeightKind::Q4Codes { .. } | WeightKind::Q8 => !transposed_b,
+        WeightKind::Q4 { .. } | WeightKind::Q8 => !transposed_b,
     }
 }
 
@@ -244,16 +231,13 @@ pub(super) struct CoopKey {
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
     kernels: Mutex<HashMap<(CoopKey, bool), Arc<Kernel>>>,
-    /// The passes that prepare the rows of `a` for the kernels that multiply codes, by
-    /// the group size of the weight and what they round to.
-    rows: Mutex<HashMap<(u32, Rows), Arc<Kernel>>>,
-    /// Whether the device multiplies matrices of bytes (see `bytes.rs`).
-    bytes: bool,
     /// The reduction passes of split fused products, by epilogue.
     fused_reduce: Mutex<HashMap<EpilogueKind, Arc<Kernel>>>,
     /// One `u32` counter of staging threads that clamped an `a` value (or a
     /// value the attention kernels staged).
     pub(super) overflows: UnifiedTensor,
+    /// Number of dispatches recorded against kernels that write [`Self::overflows`].
+    pub(super) dispatches: AtomicU64,
     /// The hardware fragment the kernels are generated for.
     frag: Frag,
     /// The attention kernels, compiled with the matmul's.
@@ -269,8 +253,17 @@ pub(super) struct Coop {
     refused: AtomicBool,
     /// Explicit override from [`COOP_QUANT_ENV`], or `None` when unset/empty.
     quant_env: Option<bool>,
-    /// Whether 4-bit and 8-bit weights currently route here.
+    /// Whether 4-bit, 8-bit, and 4-bit MoE weights route here. One switch covers
+    /// all three because they share the same f16-staged quantized cooperative path.
     quant: AtomicBool,
+    /// Whether optional quantized/MoE self-checks failed (keeps `quant` off
+    /// without disabling core f16 matmul/attention).
+    quant_refused: AtomicBool,
+    /// Whether the optional quantized/MoE self-check (or its cached verdict)
+    /// has already been applied on this engine.
+    quant_checked: AtomicBool,
+    /// Serializes the first lazy quantized/MoE self-check across threads.
+    quant_check_lock: Mutex<()>,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -279,11 +272,6 @@ pub(super) struct Coop {
     max_threads: u32,
     /// Whether the kernel reads its parameters from immediates.
     immediates: bool,
-    /// Whether shaders have 16-bit integers.
-    int16: bool,
-    /// Whether the fragments can accumulate in f16, as the kernels that multiply codes
-    /// do.
-    f16_sums: bool,
     /// The autotuner; `None` unless `FERROTENSOR_AUTOTUNE` asks for it on a
     /// device that routes matmuls here and times dispatches.
     tuner: Option<Mutex<Tuner>>,
@@ -395,22 +383,16 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
 }
 
 /// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
-/// groups of `q4_group` codes, in blocks or not, against rows rounded to `rows` where
-/// `tile` multiplies them) and staged with `sb` orientation `sb_t`, `a` read
+/// groups of `q4_group` codes) and staged with `sb` orientation `sb_t`, `a` read
 /// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.
 fn coop_key(
     tile: CoopTile,
-    (weight, q4_group, rows, blocks): (WeightKind, u32, Rows, bool),
+    (weight, q4_group): (WeightKind, u32),
     (sb_t, loader): (bool, LoaderKind),
     (k, n): (u32, u32),
 ) -> CoopKey {
     let b_row = if sb_t { k } else { n };
     let weight = match weight {
-        WeightKind::Q4 { .. } if tile.codes > 0 => WeightKind::Q4Codes {
-            lg: q4_group.trailing_zeros() as u8,
-            rows,
-            blocks,
-        },
         WeightKind::Q4 { .. } => WeightKind::Q4 {
             words: loader::q4_load_words(tile, b_row, q4_group),
         },
@@ -502,9 +484,9 @@ impl Coop {
         let quant_env = coop_quant_policy_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref());
         Self {
             kernels: Mutex::new(HashMap::new()),
-            rows: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
+            dispatches: AtomicU64::new(0),
             frag,
             flash: Some(super::flash_coop::FlashCoop::new(frag, calibration)),
             routed: AtomicBool::new(true),
@@ -512,14 +494,14 @@ impl Coop {
             refused: AtomicBool::new(false),
             quant_env,
             quant: AtomicBool::new(quant_env.unwrap_or(false)),
+            quant_refused: AtomicBool::new(false),
+            quant_checked: AtomicBool::new(forced),
+            quant_check_lock: Mutex::new(()),
             target,
             tuned: profile.is_discrete(),
             max_bytes: profile.max_workgroup_storage_bytes,
             max_threads: profile.max_workgroup_threads,
             immediates: ctx.uses_immediates(),
-            int16: ctx.device.features().contains(wgpu::Features::SHADER_I16),
-            f16_sums: profile.coop_f16_sums,
-            bytes: profile.coop_bytes,
             tuner: tuner.map(Mutex::new),
             calibrated,
             seed_without_tuner,
@@ -551,31 +533,30 @@ impl Coop {
         self.autotuned_weight(
             ctx,
             transposed_b,
-            WeightKind::F16,
+            (WeightKind::F16, 0),
             kinds,
             false,
             dims,
             static_cfg,
-            &|t| self.fits(t, transposed_b),
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "carries exact Probe 2 eligibility bits alongside tuner key inputs and tile filter"
+        reason = "carries exact Probe 2 eligibility bits alongside tuner key inputs"
     )]
     fn autotuned_weight(
         &self,
         ctx: &WgpuContext,
         sb_t: bool,
-        weight: WeightKind,
+        (weight, q4_group): (WeightKind, u32),
         kinds: (LoaderKind, EpilogueKind),
         is_store: bool,
         dims: (u32, u32, u32),
         static_cfg: CoopConfig,
-        tile_fits: &dyn Fn(CoopTile) -> bool,
     ) -> (CoopConfig, Option<u64>) {
         let (m, _, n) = dims;
+        let tile_fits = |t: CoopTile| self.fits(t, sb_t);
         let eligible = calibration_applies_to_matmul(weight, sb_t, kinds, is_store, dims);
         let usable = |c: CoopConfig| tile_fits(c.tile) && grid_fits(c.tile, m, n, c.split);
         let Some(mut tuner) = self.tuner() else {
@@ -589,7 +570,7 @@ impl Coop {
             );
             return (picked, None);
         };
-        let key = TuneKey::with_weight(sb_t, weight, kinds, dims);
+        let key = TuneKey::with_weight(sb_t, (weight, q4_group), kinds, dims);
         if tuner.wants_samples() {
             for (sample, time) in ctx.take_tune_samples() {
                 tuner.record(sample, time);
@@ -597,7 +578,7 @@ impl Coop {
         }
         let seeded_base =
             select_calibrated_coop_config(m, static_cfg, &self.calibrated, eligible, true, &usable);
-        let list = || candidates(dims, key.m_bucket(), self.target, tile_fits);
+        let list = || candidates(dims, key.m_bucket(), self.target, &tile_fits);
         let pick = tuner.pick(key, m, seeded_base, &usable, &list);
         (pick.config, pick.sample)
     }
@@ -664,44 +645,6 @@ impl Coop {
         tile.threads() <= self.max_threads && tile.workgroup_bytes(transposed_b) <= self.max_bytes
     }
 
-    /// Whether `tile` takes a weight whose rows of `k` values are staged with
-    /// orientation `sb_t`, a 4-bit one in groups of `group` codes and any other
-    /// with a `group` of 0. Only a tile that multiplies codes is particular.
-    fn takes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
-        tile.codes == 0 || (self.f16_sums && self.runs_codes(tile, (group, k), sb_t))
-    }
-
-    /// As [`takes`](Self::takes) for a tile that multiplies codes, whatever the numbers
-    /// of its matrices.
-    fn runs_codes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
-        self.frag == Frag::Sixteen && sb_t && group > 0 && codes::runs(tile, group, k)
-    }
-
-    /// Whether matrices of bytes run a product with `tile` against a weight whose rows of
-    /// `k` codes, staged with orientation `sb_t`, are in groups of `group`.
-    fn takes_bytes(&self, tile: CoopTile, (group, k): (u32, u32), sb_t: bool) -> bool {
-        self.bytes
-            && tile.codes > 0
-            && tile.threads() <= self.max_threads
-            && codes::workgroup_bytes(tile, Rows::Eight) <= self.max_bytes
-            && self.runs_codes(tile, (group, k), sb_t)
-    }
-
-    /// Whether loops stand in for the cooperative matrices.
-    #[cfg(any(
-        windows,
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "netbsd",
-    ))]
-    fn emulated(&self) -> bool {
-        #[cfg(any(test, feature = "coop-emulate"))]
-        return self.emulated;
-        #[cfg(not(any(test, feature = "coop-emulate")))]
-        false
-    }
-
     #[cfg(test)]
     pub(in crate::engine) fn set_quant_policy_for_test(&mut self, quant_env: Option<bool>) {
         self.quant_env = quant_env;
@@ -722,78 +665,59 @@ impl Coop {
         // tile sizes; and every loop runs a constant number of times or
         // `steps` times. The access-by-access audit is in
         // notes/coop-unchecked-2026-11-22.md. Smaller products keep the
-        // context's checks, and the two builds are cached apart. The kernel of
-        // `codes.rs` has the same guards on every global access (the scales of a
-        // column are read under `gn < n`), and it is for few rows, so it is built
-        // that way at any number of them.
-        let codes = matches!(key.weight, WeightKind::Q4Codes { .. });
-        let unchecked = (rows >= UNCHECKED_MIN_ROWS || codes) && !ShaderChecks::env_is_set();
+        // context's checks, and the two builds are cached apart.
+        let unchecked = rows >= UNCHECKED_MIN_ROWS && !ShaderChecks::env_is_set();
+        {
+            let cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kernel) = cache.get(&(key, unchecked)) {
+                return Arc::clone(kernel);
+            }
+        }
+        let mut src = source_with(key, self.frag);
+        if self.immediates {
+            src = immediate_source(&src);
+        }
+        #[cfg(any(test, feature = "coop-emulate"))]
+        if self.emulated {
+            src = emulate::emulated(&src);
+        }
+        let built = Self::compile_wgsl_kernel(ctx, src, unchecked);
         let mut cache = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(cache.entry((key, unchecked)).or_insert_with(|| {
-            let mut src = match key.weight {
-                WeightKind::Q4Codes { lg, rows, .. } => {
-                    codes::source(key, (u32::from(lg), rows), self.int16)
-                }
-                _ => source_with(key, self.frag),
-            };
-            if self.immediates {
-                src = immediate_source(&src);
+        Arc::clone(cache.entry((key, unchecked)).or_insert(built))
+    }
+
+    fn compile_wgsl_kernel(ctx: &WgpuContext, src: String, unchecked: bool) -> Arc<Kernel> {
+        let checks = if unchecked {
+            ShaderChecks {
+                loop_bounding: false,
+                bounds: false,
+                ..ctx.shader_checks()
             }
-            #[cfg(any(test, feature = "coop-emulate"))]
-            if self.emulated {
-                src = emulate::emulated(&src);
-            }
-            #[cfg(any(
-                windows,
-                target_os = "linux",
-                target_os = "android",
-                target_os = "freebsd",
-                target_os = "netbsd",
-            ))]
-            {
-                let eight = matches!(
-                    key.weight,
-                    WeightKind::Q4Codes {
-                        rows: Rows::Eight,
-                        ..
-                    }
-                );
-                if eight && !self.emulated() {
-                    return Arc::new(bytes::kernel(ctx, &src, self.immediates));
-                }
-            }
-            let checks = if unchecked {
-                ShaderChecks {
-                    loop_bounding: false,
-                    bounds: false,
-                    ..ctx.shader_checks()
-                }
-            } else {
-                ctx.shader_checks()
-            };
-            let module = checks.module(&ctx.device, "matmul_coop", src);
-            let pipeline = Arc::new(ctx.device.create_compute_pipeline(
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("matmul_coop"),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some("matmul_coop"),
-                    // The kernel writes every workgroup value before reading it.
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        zero_initialize_workgroup_memory: false,
-                        ..Default::default()
-                    },
-                    cache: None,
+        } else {
+            ctx.shader_checks()
+        };
+        let module = checks.module(&ctx.device, "matmul_coop", src);
+        let pipeline = Arc::new(ctx.device.create_compute_pipeline(
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("matmul_coop"),
+                layout: None,
+                module: &module,
+                entry_point: Some("matmul_coop"),
+                // The kernel writes every workgroup value before reading it.
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
                 },
-            ));
-            let layout = pipeline.get_bind_group_layout(0);
-            Arc::new(Kernel {
-                pipeline,
-                layout,
-                entry_point: "matmul_coop",
-                exact_sizes: false,
-            })
-        }))
+                cache: None,
+            },
+        ));
+        let layout = pipeline.get_bind_group_layout(0);
+        Arc::new(Kernel {
+            pipeline,
+            layout,
+            entry_point: "matmul_coop",
+            exact_sizes: false,
+        })
     }
 }
 
@@ -831,18 +755,11 @@ impl ComputeEngine {
     /// off, `8x8` Metal adapters stay off when unset, and training never calls it.
     pub fn enable_inference_coop_quant(&self) {
         if let Some(coop) = self.coop.as_ref() {
-            if inference_coop_quant_allows(coop.frag, coop.quant_env) {
+            if !coop.quant_refused.load(Relaxed)
+                && inference_coop_quant_allows(coop.frag, coop.quant_env)
+            {
                 coop.quant.store(true, Relaxed);
             }
-        }
-    }
-
-    /// Disables cooperative-matrix routing for 4-bit and 8-bit weights on this
-    /// engine (even when `FERROTENSOR_COOP_QUANT=1` was set), for inference
-    /// modes whose drafting path has no overflow-retry guard.
-    pub fn disable_coop_quant(&self) {
-        if let Some(coop) = self.coop.as_ref() {
-            coop.quant.store(false, Relaxed);
         }
     }
 
@@ -869,6 +786,15 @@ impl ComputeEngine {
     #[must_use]
     pub fn coop_weight_gradient_active(&self) -> bool {
         self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
+    /// Whether the first-use self-check refused quantized/MoE cooperative
+    /// routing on this engine.
+    #[must_use]
+    pub(crate) fn coop_quant_refused(&self) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|c| c.quant_refused.load(Relaxed))
     }
 
     /// Whether the first-use self-check refused the cooperative-matrix kernels
@@ -915,6 +841,19 @@ impl ComputeEngine {
         }
     }
 
+    /// Number of cooperative-matrix (or checked f16-staging) dispatches recorded
+    /// against this engine's overflow counter since creation.
+    #[must_use]
+    pub fn coop_dispatches(&self) -> u64 {
+        self.coop.as_ref().map_or(0, |c| c.dispatches.load(Relaxed))
+    }
+
+    pub(in crate::engine) fn record_coop_dispatch(&self) {
+        if let Some(coop) = self.coop.as_ref() {
+            coop.dispatches.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Staging threads of the cooperative-matrix matmul that met an input
     /// value beyond the f16 range (or NaN) since the engine was created; 0
     /// without the kernel. Reading it waits for the GPU.
@@ -941,21 +880,6 @@ impl ComputeEngine {
         self.coop.as_ref().map(|coop| &coop.overflows)
     }
 
-    /// Whether some kernel multiplies the codes of 4-bit weights on cooperative matrices.
-    pub(super) fn coop_multiplies_codes(&self) -> bool {
-        self.coop
-            .as_ref()
-            .is_some_and(|c| c.frag == Frag::Sixteen && c.f16_sums)
-    }
-
-    /// Whether this device has the 16x16 f16-accumulating cooperative matrices
-    /// that multiply 4-bit weight codes directly.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn coop_codes_available(&self) -> bool {
-        self.coop_multiplies_codes()
-    }
-
     /// Whether the cooperative matrices are those of 16x16 that a kernel of
     /// [`coop_text`](Self::coop_text) needs.
     pub(super) fn coop_sixteen(&self) -> bool {
@@ -973,7 +897,6 @@ impl ComputeEngine {
         }
         src
     }
-
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
@@ -983,13 +906,6 @@ impl ComputeEngine {
                 dtype,
                 (m, k, n),
             )
-    }
-
-    /// As [`coop_routes`](Self::coop_routes) for an opt-in inference weight layout
-    /// (blocked 4-bit weights or 8-bit inputs), which uses cooperative matrices
-    /// whenever they are active without `FERROTENSOR_COOP_QUANT`.
-    pub(super) fn coop_routes_optin(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
-        self.coop_matmul_active() && shape_routes(dtype, (m, k, n))
     }
 
     /// Runs `out = alpha * a[M, K] @ op(b) + beta * out` (`ep`) on the
@@ -1056,18 +972,7 @@ impl ComputeEngine {
         }
         let dims = (*m as u32, *k as u32, *n as u32);
         let sb_t = sb_transposed(weight, transposed_b);
-        let group = b.q4_group().map_or(0, |g| g.size() as u32);
-        // A weight that takes its inputs in 8 bits runs on matrices of bytes alone here.
-        let bytes = b.inputs_in_8_bits() && !transposed_b;
-        let fits = |t: CoopTile| {
-            if bytes {
-                coop.takes_bytes(t, (group, dims.1), sb_t)
-            } else {
-                coop.fits(t, sb_t)
-                    && coop.takes(t, (group, dims.1), sb_t)
-                    && (t.codes > 0 || !b.q4_in_blocks())
-            }
-        };
+        let fits = |t: CoopTile| coop.fits(t, sb_t);
         let config = match config {
             Some(c) if fits(c.tile) && grid_fits(c.tile, dims.0, dims.2, c.split) => Some(c),
             Some(c) => {
@@ -1084,42 +989,15 @@ impl ComputeEngine {
                 "matmul_coop_into: no tile fits {m} x {n} on this device"
             ));
         };
-        let rows = if bytes { Rows::Eight } else { Rows::Half };
         self.matmul_coop_run(
             ctx,
-            (transposed_b, LoaderKind::Plain, rows),
+            (transposed_b, LoaderKind::Plain),
             dims,
             [a, b, out],
             (config, None),
             ep,
         )
-        .ok_or_else(|| "matmul_coop_into: no cooperative-matrix kernel".into())
-    }
-
-    /// Records `a[M, K] @ b[K, N]` against a 4-bit weight on matrices of bytes, its rows
-    /// rounded to 8 bits; false (recording nothing) when the device has none, the
-    /// product has a single row, or no tile fits.
-    pub(super) fn matmul_bytes(
-        &self,
-        ctx: &WgpuContext,
-        dims: (u32, u32, u32),
-        tensors: [&UnifiedTensor; 3],
-        ep: Epilogue,
-    ) -> bool {
-        let Some(coop) = self.coop.as_ref() else {
-            return false;
-        };
-        if !coop.bytes || !self.coop_routes_optin(tensors[1].dtype, dims) {
-            return false;
-        }
-        let group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
-        let fits = |t: CoopTile| coop.takes_bytes(t, (group, dims.1), true);
-        let Some(config) = plan_codes(dims, coop.target, fits) else {
-            return false;
-        };
-        let kinds = (false, LoaderKind::Plain, Rows::Eight);
-        self.matmul_coop_run(ctx, kinds, dims, tensors, (config, None), ep)
-            .is_some()
+        .ok_or_else(|| "matmul_coop_into: no cooperative-matrix kernel".to_string())
     }
 
     /// Records the cooperative-matrix matmul, with `a` read by `loader`
@@ -1140,13 +1018,14 @@ impl ComputeEngine {
         let Some(weight) = weight_kind(tensors[1].dtype) else {
             return false;
         };
+        if matches!(weight, WeightKind::Q4 { .. } | WeightKind::Q8) && self.coop_quant_active() {
+            self.coop_quant_first_use_check(ctx);
+            if !self.coop_quant_active() {
+                return false;
+            }
+        }
         let sb_t = sb_transposed(weight, transposed_b);
-        let group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
-        // Only the tiles that multiply codes read them from blocks.
-        let blocks = tensors[1].q4_in_blocks();
-        let fits = |t: CoopTile| {
-            coop.fits(t, sb_t) && coop.takes(t, (group, dims.1), sb_t) && (t.codes > 0 || !blocks)
-        };
+        let fits = |t: CoopTile| coop.fits(t, sb_t);
         let planned = if loader == LoaderKind::TransposedA {
             coop.planned_dw(dims, fits)
         } else {
@@ -1155,28 +1034,19 @@ impl ComputeEngine {
         let Some(config) = planned else {
             return false;
         };
-        let tune_weight = if blocks {
-            WeightKind::Q4Codes {
-                lg: group.trailing_zeros() as u8,
-                rows: Rows::Half,
-                blocks: true,
-            }
-        } else {
-            weight
-        };
+        let q4_group = tensors[1].q4_group().map_or(0, |g| g.size() as u32);
         let (config, tune) = coop.autotuned_weight(
             ctx,
             sb_t,
-            tune_weight,
+            (weight, q4_group),
             (loader, EpilogueKind::AlphaBeta),
             ep.beta == 0.0,
             dims,
             config,
-            &fits,
         );
         self.matmul_coop_run(
             ctx,
-            (transposed_b, loader, Rows::Half),
+            (transposed_b, loader),
             dims,
             tensors,
             (config, tune),
@@ -1291,54 +1161,15 @@ impl ComputeEngine {
         Some(tuner.report())
     }
 
-    /// Records the pass that prepares `a` (`[m, k]`) for the kernel of `tile` that
-    /// multiplies the codes of a weight in groups of `group`: its rows rounded to `to`,
-    /// and the factors and sums of each group of them.
-    fn coop_rows(
-        &self,
-        ctx: &WgpuContext,
-        coop: &Coop,
-        a: &UnifiedTensor,
-        (m, k): (u32, u32),
-        (tile, group, to): (CoopTile, u32, Rows),
-    ) -> (UnifiedTensor, UnifiedTensor) {
-        let kernel = {
-            let mut cache = coop.rows.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(cache.entry((group, to)).or_insert_with(|| {
-                let mut src = codes::rows_source(group, Prepared::For(to));
-                if coop.immediates {
-                    src = super::immediate_params(&src);
-                }
-                let module = ctx.shader_checks().module(&ctx.device, "coop_rows", src);
-                Arc::new(Kernel::new(ctx, &module, "coop_rows"))
-            }))
-        };
-        let dims = (m as usize, k as usize);
-        let (rows, sums) = codes::rows_len(dims, tile.bm as usize, group as usize, to);
-        let rows = UnifiedTensor::empty(ctx, &[rows]);
-        let sums = UnifiedTensor::empty(ctx, &[sums]);
-        let params = uniform(ctx, bytemuck::cast_slice(&[m, k, tile.bm, tile.bk]));
-        let entries: [(u32, &dyn Arg); 4] = [
-            (0, a.buffer()),
-            (1, rows.buffer()),
-            (2, sums.buffer()),
-            (3, &params),
-        ];
-        let groups = (k / group, m.div_ceil(codes::ROWS_AT_ONCE), 1);
-        self.run(ctx, &kernel, &entries, groups);
-        (rows, sums)
-    }
-
     /// Records `config` for the product: one pass that applies `ep`, or with
     /// K split, one pass of partial sums and the reduction that adds them in
     /// slice order and applies `ep`. The dispatches carry the autotuner's
     /// sample id `tune` when the run is a timing. Returns the configuration
-    /// that ran, or `None` (recording nothing) without the kernel. A tile that multiplies
-    /// codes does so against rows rounded to `rows`.
+    /// that ran, or `None` (recording nothing) without the kernel.
     fn matmul_coop_run(
         &self,
         ctx: &WgpuContext,
-        (transposed_b, loader, rows): (bool, LoaderKind, Rows),
+        (transposed_b, loader): (bool, LoaderKind),
         (m, k, n): (u32, u32, u32),
         [a, b, out]: [&UnifiedTensor; 3],
         (config, tune): (CoopConfig, Option<u64>),
@@ -1349,13 +1180,8 @@ impl ComputeEngine {
         let sb_t = sb_transposed(weight, transposed_b);
         let tile = config.tile;
         let q4_group = b.q4_group().map_or(0, |g| g.size() as u32);
-        let weight_of = (weight, q4_group, rows, b.q4_in_blocks());
-        let key = coop_key(tile, weight_of, (sb_t, loader), (k, n));
-        let step = match key.weight {
-            WeightKind::Q4Codes { .. } => codes::slice_step(tile, q4_group),
-            _ => tile.bk,
-        };
-        let (split, kps) = split_k(k, step, config.split);
+        let key = coop_key(tile, (weight, q4_group), (sb_t, loader), (k, n));
+        let (split, kps) = split_k(k, tile.bk, config.split);
         let compiling = Instant::now();
         let kernel = coop.kernel(ctx, key, m);
         if tune.is_some() {
@@ -1369,7 +1195,7 @@ impl ComputeEngine {
         let kernel_ep = if split == 1 { ep } else { Epilogue::STORE };
         let (alpha, beta) = (kernel_ep.alpha.to_bits(), kernel_ep.beta.to_bits());
         let q4_lg = match weight {
-            WeightKind::Q4 { .. } | WeightKind::Q4Codes { .. } => q4_group.trailing_zeros(),
+            WeightKind::Q4 { .. } => q4_group.trailing_zeros(),
             WeightKind::F16 | WeightKind::Q8 => 0,
         };
         let words = [m, k, n, kps, alpha, beta, q4_lg, 0];
@@ -1378,10 +1204,6 @@ impl ComputeEngine {
             entry: "matmul_coop",
             layout: match (loader, key.weight, transposed_b) {
                 (LoaderKind::TransposedA, _, _) => "aT@b",
-                (_, WeightKind::Q4Codes { rows, .. }, _) => match rows {
-                    Rows::Half => "a@b(q4 codes)",
-                    Rows::Eight => "a@b(q4 codes, 8-bit rows)",
-                },
                 (_, WeightKind::F16, false) => "a@b",
                 (_, WeightKind::F16, true) => "a@bT",
                 (_, WeightKind::Q4 { .. }, false) => "a@b(q4)",
@@ -1392,30 +1214,20 @@ impl ComputeEngine {
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
-        let prepared = matches!(key.weight, WeightKind::Q4Codes { .. })
-            .then(|| self.coop_rows(ctx, coop, a, (m, k), (tile, q4_group, rows)));
         let product = |out: &UnifiedTensor, split: u32| {
-            let (rows, count) = match &prepared {
-                Some((rows, sums)) => (rows, sums),
-                None => (a, &coop.overflows),
-            };
             let mut entries: Vec<(u32, &dyn Arg)> = vec![
-                (0, rows.buffer()),
+                (0, a.buffer()),
                 (1, b.buffer()),
                 (2, out.buffer()),
                 (3, &params),
-                (codes::SUMS_BINDING, count.buffer()),
+                (4, coop.overflows.buffer()),
             ];
-            let scales = match key.weight {
-                WeightKind::Q4 { words } => key.b_vec8 && words > 1,
-                WeightKind::Q4Codes { .. } => true,
-                WeightKind::F16 | WeightKind::Q8 => false,
-            };
-            if scales {
+            if matches!(key.weight, WeightKind::Q4 { words } if key.b_vec8 && words > 1) {
                 entries.push((Q4_SCALES_BINDING, b.buffer()));
             }
             self.run_tagged(ctx, &kernel, label, &entries, (gx, gy, split), tune);
         };
+        coop.dispatches.fetch_add(1, Relaxed);
         if split == 1 {
             product(out, 1);
         } else {
@@ -1473,6 +1285,81 @@ pub(super) fn source(key: CoopKey) -> String {
     source_with(key, Frag::Sixteen)
 }
 
+/// Statement setting the per-row overflow bit for local tile row `row_expr`
+/// (`0 <= row < bm`). Per-row NaN marks stay in the cooperative kernels so
+/// row-batched MoE and DeltaNet steps keep row-level overflow isolation.
+pub(super) fn mark_row_ov(bm: u32, row_expr: &str) -> String {
+    let words = bm.div_ceil(32);
+    if words == 1 {
+        return format!("ov0 |= 1u << {row_expr};");
+    }
+    let mut s = String::new();
+    for w in 0..words {
+        let base = w * 32;
+        if w == 0 {
+            s.push_str(&format!(
+                "if ({row_expr} < 32u) {{ ov0 |= 1u << {row_expr}; }}"
+            ));
+        } else if w + 1 < words {
+            s.push_str(&format!(
+                " else if ({row_expr} < {}u) {{ ov{w} |= 1u << ({row_expr} - {base}u); }}",
+                base + 32
+            ));
+        } else {
+            s.push_str(&format!(
+                " else {{ ov{w} |= 1u << ({row_expr} - {base}u); }}"
+            ));
+        }
+    }
+    s
+}
+
+/// Declarations and epilogue poison loop for per-row `a` overflows (`ov0..`)
+/// and whole-tile `b` weight overflows (`overflow`).
+fn overflow_blocks(bm: u32, poison_stmt: &str) -> (String, String) {
+    let words = bm.div_ceil(32);
+    let mut decls = String::from("  var overflow = false;\n");
+    for w in 0..words {
+        decls.push_str(&format!("  var ov{w} = 0u;\n"));
+    }
+    let ov_any: String = (0..words)
+        .map(|w| format!("ov{w}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut row_loops = String::new();
+    for w in 0..words {
+        let base = w * 32;
+        row_loops.push_str(&format!(
+            "    if (ov{w} != 0u) {{
+      for (var b = 0u; b < 32u; b++) {{
+        if ((ov{w} & (1u << b)) != 0u) {{
+          let r = m0 + {base}u + b;
+          if (r < m && n0 < n) {{
+            {poison_stmt}
+          }}
+        }}
+      }}
+    }}
+"
+        ));
+    }
+    let epilogue = format!(
+        "  if (overflow) {{
+    atomicAdd(&overflows[0], 1u);
+    for (var r_loc = 0u; r_loc < BM; r_loc++) {{
+      let r = m0 + r_loc;
+      if (r < m && n0 < n) {{
+        {poison_stmt}
+      }}
+    }}
+  }} else if (({ov_any}) != 0u) {{
+    atomicAdd(&overflows[0], 1u);
+{row_loops}  }}
+"
+    );
+    (decls, epilogue)
+}
+
 /// The WGSL of the kernel for `key` on hardware fragments of size `frag`,
 /// entry point `matmul_coop`. Params are
 /// `[M, K, N, K per slice]` and `[alpha bits, beta bits, 0, 0]`, then, for a
@@ -1527,6 +1414,7 @@ pub(super) fn source_with(key: CoopKey, frag: Frag) -> String {
     let helpers = loader::helpers(key.loader, key.a_vec4)
         + &epilogue::helpers(key.epilogue)
         + &loader::q4_helpers(key);
+    let (ov_decls, ov_epilogue) = overflow_blocks(t.bm, poison(key.epilogue));
     format!(
         "enable f16;
 enable wgpu_cooperative_matrix;
@@ -1565,17 +1453,11 @@ fn matmul_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
   let base = wg.z * m * n;
   for (var i = li; i < {cs_len}u; i += {nt}u) {{ cs[i] = 0.0; }}
   workgroupBarrier();
-{init}  var overflow = false;
-{main}{store}  // After the epilogue's writes, so the poison is the last write to that element.
+{init}{ov_decls}{main}{store}  // After the epilogue's writes, so the poison is the last write to that element.
   storageBarrier();
-  if (overflow) {{
-    atomicAdd(&overflows[0], 1u);
-    {poison}
-  }}
-}}
+{ov_epilogue}}}
 ",
         params_len = params_vec4s(key.loader, key.epilogue),
-        poison = poison(key.epilogue),
         a_ty = if key.a_vec4 { "vec4<f32>" } else { "f32" },
         b_ty = match key.weight {
             WeightKind::F16 if key.b_vec8 => "vec4<u32>",
@@ -1777,235 +1659,235 @@ mod tests {
     /// They are also the hashes of the kernels before the grouped raster, so an
     /// ungrouped product runs the same WGSL as before it.
     const SOURCE_HASHES: [u64; 112] = [
-        11561312270760404045,
-        16338313531991227733,
-        9010546721910603871,
-        7214329663846250259,
-        9607423787901123493,
-        8128846506299421923,
-        7239040440319821139,
-        3412286513356263805,
-        15595660647109403214,
-        579611057845456106,
-        601902565835543782,
-        4099647960230469486,
-        12502018620123221006,
-        5459227258467642672,
-        12443708731755832342,
-        7308542388084856196,
-        4897971386158317493,
-        3297169156890725017,
-        1984468199060606420,
-        13158515166100180318,
-        7814938532924414675,
-        11530719362987660629,
-        1999278991572451510,
-        13220500856541170890,
-        6941566466834223097,
-        8836585966891193904,
-        1915243291982673644,
-        13435980326272029181,
-        15919405857711020237,
-        4359916927262016070,
-        17201816066131280700,
-        3909783345644213739,
-        8991267765447629719,
-        12874584056793892770,
-        10502676686481907884,
-        14285653725314264009,
-        3551184382933523739,
-        17457262648324930164,
-        17192545923066284116,
-        6716064907120819239,
-        5705213084781656430,
-        11196061078061873843,
-        13844279647717840859,
-        5231307273082178342,
-        14140342794670242888,
-        11761345679114077775,
-        11380179797312661621,
-        4381321902460619430,
-        5647962463574057465,
-        4695158620340452280,
-        9175515654119603634,
-        1132382089057769739,
-        15278350468023714265,
-        906434759824789146,
-        5627191109216927730,
-        7449795567811122673,
-        8847409965015831360,
-        1628376108900066209,
-        10134675602787364615,
-        5822001216917074486,
-        699834945472453194,
-        2817226727796315169,
-        2542265629306818229,
-        2475930343174372170,
-        17603989580741825145,
-        14400635087337062584,
-        3253416376929679960,
-        12421142389766028381,
-        16379276515244398249,
-        13872524082229259710,
-        12865437715842395396,
-        10758315331840950747,
-        14657062585320360824,
-        13990108799418449171,
-        16011988347940110159,
-        17992581380810958460,
-        8817136085765490806,
-        18202174108224877779,
-        6070401494196168761,
-        2075198274904942004,
-        519087706390674095,
-        18422322472158980160,
-        6322005717419358751,
-        4796521073218356314,
-        1995258627920552639,
-        17294978783991052974,
-        15576576722883854715,
-        3979962472191413516,
-        8509402793535655015,
-        15985314220800305542,
-        12372349888182113975,
-        13210012642405315192,
-        1787528791770232875,
-        11607010899401908800,
-        13160061647858470851,
-        17437721834362212862,
-        13981647278746972373,
-        7140709782510070004,
-        2564830905277548225,
-        5833933849203377918,
-        18314251420692429939,
-        3023482341568362160,
-        12407080566531949459,
-        6184908848448135830,
-        5197016299101613876,
-        11412694723498967743,
-        7844484645919387129,
-        8658057791489555218,
-        10501481690006856666,
-        9418398957548768311,
-        13147694747433239255,
-        15820869452388351058,
+        14095100071125895649,
+        557766870758091677,
+        16815435304417112631,
+        2697834231203469479,
+        16259297376904841913,
+        6200826830882909751,
+        13548632641920985091,
+        3365574933309820173,
+        4745478461997129362,
+        7991731414754610546,
+        4582395560339298910,
+        15430729991610805250,
+        3514778506057280950,
+        1861774361490941960,
+        3996702773816711722,
+        13696144369161606064,
+        10478211821904531453,
+        2309156387878802041,
+        11382053690948181034,
+        16590825544691791784,
+        17179478023285671567,
+        3448056414310598685,
+        11233015958031789568,
+        4927858088857884676,
+        2277643964905152285,
+        16607777141265233172,
+        8954800652663513980,
+        11715173134392050605,
+        12418297870767732209,
+        7995514339027219546,
+        7533255189197970384,
+        12835083784882725079,
+        5207435265582097115,
+        3210826921603910814,
+        16225203922285735624,
+        8230845594101024101,
+        12941608082009075771,
+        12915992385237225268,
+        13550859723013463752,
+        1819874744600268211,
+        10716650647715880114,
+        8018698073168570827,
+        14156757477293687603,
+        3799562865812258698,
+        17262604925161307288,
+        15412278190906847587,
+        6767367696373410661,
+        2586871012890508890,
+        7725250918205584985,
+        14637757475988580480,
+        9741863806224149450,
+        10432084324003962707,
+        6807178732404726337,
+        17197628220954954514,
+        14608224676303500966,
+        5451438055233571333,
+        16419616354337845528,
+        17655506167296338633,
+        13446216699236593595,
+        9202923336409220802,
+        14964097769791485610,
+        13269150311624138533,
+        7028429660771394181,
+        3133579939662383206,
+        11119429255014486441,
+        16178252821271579452,
+        11610442271071669068,
+        16887174415384134445,
+        17967971151035645069,
+        11303643915272169078,
+        2314664416296068520,
+        774949066067421259,
+        4603828887375581034,
+        4329029618437055571,
+        11342823284709193517,
+        14819279133421654876,
+        9011543194422192848,
+        5183218957978661675,
+        4260476954958900891,
+        17986048951809996920,
+        5902181404023267427,
+        1160107573929812052,
+        10287031877348009541,
+        16565127196747123724,
+        8458512363306272183,
+        12847420954773371362,
+        13534649119837150865,
+        14295677625597375346,
+        7783985368680215385,
+        16899821199608632874,
+        10727118335171033053,
+        18165039162744935504,
+        4779386529085678969,
+        16167244885778547384,
+        1514530110749528737,
+        812491682377011238,
+        13198217732731512441,
+        9829147619057654088,
+        7309929221532084639,
+        16742536511544053648,
+        13669578092080424287,
+        14363569629604364488,
+        13431270922448335421,
+        18096826641510466008,
+        11112107444550447950,
+        6972659647250772597,
+        2355716998098248791,
+        10566728234816494212,
+        12815202486163642180,
+        10426811633802426105,
+        12455350533596961105,
+        5464434326720008068,
     ];
 
     /// FNV-1a 64 of the WGSL of every key of [`keys_with`]`(true)` in order,
     /// with the default group of 8 (it is the text of the grouped raster).
     const GROUPED_SOURCE_HASHES: [u64; 112] = [
-        6409254719821465726,
-        12362183355494718850,
-        15724217108186389712,
-        11668617656355535208,
-        9719651257319491322,
-        8293494478080373484,
-        16295030883298495024,
-        12859698817071569934,
-        540297674645252651,
-        10658145239872514443,
-        12050547188158091923,
-        1297259160391276743,
-        5986572268384075491,
-        6478711574162007969,
-        13841112332921757851,
-        8020721159636024397,
-        5103651184425438876,
-        16381412007240750802,
-        13045909008299483855,
-        9146265108996819443,
-        5196042121664466334,
-        797257188504858390,
-        17565182107796691049,
-        9275142482074149811,
-        1136056083983508660,
-        1460774266848722553,
-        9311408699763658465,
-        4171795012858325140,
-        10946245121702566964,
-        8930931523793068651,
-        500208016450841981,
-        2791364511894921822,
-        8930936733909741208,
-        16980034154305236529,
-        4903541771078071739,
-        18077472802244353906,
-        16539328802203004492,
-        12817736338331090323,
-        17390872808263024427,
-        16991360231045983000,
-        7688463622823301383,
-        17780756982753378778,
-        16464147515971255666,
-        14222557830619853127,
-        10636574255179610325,
-        17056612978974465310,
-        4182295171909621776,
-        10703687835416452247,
-        17521176236745891206,
-        1354671279833546389,
-        2882876554257660297,
-        4892634333482524134,
-        17391363820225031778,
-        1669044325063327267,
-        4611401005809321461,
-        18006808931115494048,
-        7371630166445411503,
-        2040917113426781502,
-        6553671754278406528,
-        17175777862459508865,
-        13855144656847690329,
-        5924165076393021146,
-        3049904525599951774,
-        8346549215981208825,
-        12294945230972176142,
-        16967527435461176355,
-        7015402264277623439,
-        12940895244026491846,
-        1590231311568550966,
-        14903266123847589449,
-        15450239571772660619,
-        888239506653986460,
-        16701096443851315029,
-        10057982485102487408,
-        4798908403422832918,
-        212270811267863791,
-        13175965949027332711,
-        1095109731542368084,
-        1484381595441487988,
-        11692233741700498955,
-        7414066871514876192,
-        6656576184238384643,
-        17470947115036275750,
-        17265234031058390951,
-        15884799721923416488,
-        1513370883630330513,
-        6633129632407665882,
-        4049683377432685649,
-        2091009567624558328,
-        8131410943789649271,
-        16725003153120438866,
-        3877737658727968387,
-        14587069163867877576,
-        15455140122993461525,
-        14405987295919378506,
-        2858241301269138357,
-        819456684246469768,
-        15495532619810523913,
-        7724375070566913926,
-        9760290101852179353,
-        9880167061212023838,
-        11424101815086477733,
-        9271220207619149096,
-        4807978026365330609,
-        5882131738330346735,
-        13823116172736357624,
-        1238853389870761070,
-        1332224315573234625,
-        16048981656201170125,
-        1203357970495176840,
-        16917445978796897052,
-        9024970674147165913,
+        14053175597568539326,
+        6979838608563567622,
+        5417544438661991684,
+        398323115379862080,
+        17951904782004562126,
+        12831624750421622880,
+        5865574225433261168,
+        16328585777389268550,
+        18394665390922791675,
+        9614839182411886839,
+        222420805014227279,
+        4378612287049847591,
+        5334858488438833763,
+        3059080203532504697,
+        5566951384036434287,
+        3208527046788127681,
+        13741817219864870976,
+        1939862381290718830,
+        15624488154698832229,
+        16914342579254012965,
+        2882822078043169954,
+        8829457877688819686,
+        14365278586327828055,
+        15443952526702871393,
+        244500774486889112,
+        8695011624431802501,
+        17760112364519749885,
+        16669363067658239232,
+        10649829028622088528,
+        3232517415123354303,
+        11847971366714766749,
+        3475835403891074718,
+        5844825916515277664,
+        15812464185969482329,
+        11998314202034243403,
+        1152484308963210298,
+        17921602554009029904,
+        9656910095857675159,
+        14671088935846272347,
+        889354248831533472,
+        2894049600299949947,
+        386831237861143770,
+        6876586807614615886,
+        5236228070445928543,
+        9067379681780245205,
+        1454463043357523082,
+        9036574617444274444,
+        6942589201881428815,
+        3785164109323338458,
+        7790820838889537421,
+        10047662964983000093,
+        5778832925730153294,
+        11202318526391987102,
+        12700121706479568059,
+        16368101836025709565,
+        6759203451542025532,
+        9858622977920959347,
+        2756169815799222666,
+        12851484789430361016,
+        8288713897793585705,
+        5163869709043900197,
+        12668521705250807234,
+        6925393663453952794,
+        11415478575537607097,
+        15439968267618301374,
+        12994181627062759191,
+        13916041458602753535,
+        10362124182327050018,
+        5848315803707685994,
+        8818613276626695385,
+        11017523094644846435,
+        10144781370341604064,
+        17568123145370855907,
+        4603810041758046940,
+        4142861309907832184,
+        31655261042010731,
+        6720801389417234005,
+        14931434083415406224,
+        12683424246564685034,
+        11525704153349843099,
+        9618468364936654240,
+        7167562887505912283,
+        7592091989672024876,
+        15569917917101191657,
+        2944110941710454980,
+        531717208343019489,
+        16758632396041425952,
+        14798678848893759127,
+        10904440300703251518,
+        6280592646168800055,
+        4704986997998995500,
+        16854358958545786495,
+        2013490061249466810,
+        7137686549110651937,
+        9900342126088192156,
+        16879422370513558849,
+        2024748620161599356,
+        18332532440486061469,
+        18313578776962316680,
+        4080353686595373551,
+        16048006407747495506,
+        18445684038097516989,
+        4253102112708456150,
+        13018582108795115183,
+        2116455041891585597,
+        6548467822017441066,
+        385939982410770624,
+        8636952459544627879,
+        3491121996032519291,
+        3074073579218008054,
+        9061297883038974290,
+        4824139585524986775,
     ];
 
     #[test]
@@ -2018,6 +1900,16 @@ mod tests {
         };
         assert_eq!(hashes(false), SOURCE_HASHES);
         assert_eq!(hashes(true), GROUPED_SOURCE_HASHES);
+        // Verify per-row overflow tracking poisons `(r, n0)` rather than `(m0, n0)`.
+        for key in keys_with(false).into_iter().take(4) {
+            let src = source(key);
+            assert!(src.contains("var ov0 = 0u;"), "{key:?}");
+            assert!(
+                src.contains("c[base + r * n + n0] = bitcast<f32>(0x7fc00000u);"),
+                "{key:?}"
+            );
+            assert!(!src.contains("c[base + m0 * n + n0]"), "{key:?}");
+        }
     }
 
     /// The `(k, n)` of the base-weight products of SmolLM2 135M, 360M and 1.7B,
@@ -2411,7 +2303,7 @@ mod tests {
                     let (k, n) = if sb_t { (len, 64) } else { (64, len) };
                     let key = super::coop_key(
                         tile,
-                        (WeightKind::Q4 { words: 1 }, 64, super::Rows::Half, false),
+                        (WeightKind::Q4 { words: 1 }, 64),
                         (sb_t, LoaderKind::Plain),
                         (k, n),
                     );

@@ -11,14 +11,13 @@ use super::{device_supports, Coop, Frag};
 use crate::WgpuContext;
 use std::collections::HashMap;
 
-/// A fragment `coopLoad` or `coopStore` names: the array, whether it holds vec4s and
-/// whether those are of bytes, the offset of its first element, the stride, and whether
-/// rows (the names with a `T`) or columns follow each other in memory. Offset and
-/// stride count the elements of the array, as in SPIR-V.
+/// A fragment `coopLoad` or `coopStore` names: the array, whether it holds
+/// vec4s, the offset of its first element, the stride, and whether rows (the
+/// names with a `T`) or columns follow each other in memory. Offset and stride
+/// count the elements of the array, as in SPIR-V.
 struct Fragment<'a> {
     array: &'a str,
     vec4s: bool,
-    bytes: bool,
     first: &'a str,
     stride: &'a str,
     row_major: bool,
@@ -31,7 +30,6 @@ impl<'a> Fragment<'a> {
         let (array, first) = at.split_once('[').unwrap_or_else(|| panic!("{at}"));
         Self {
             array,
-            bytes: src.contains(&format!("var<workgroup> {array}: array<vec4<u32>")),
             vec4s: ["workgroup", "storage, read"]
                 .iter()
                 .any(|space| src.contains(&format!("var<{space}> {array}: array<vec4<"))),
@@ -49,12 +47,7 @@ impl<'a> Fragment<'a> {
             (column, row)
         };
         let line = format!("{}[{} + {major} * {}", self.array, self.first, self.stride);
-        if self.bytes {
-            // The sign of a byte is the sign of the word whose highest byte it is.
-            format!(
-                "(bitcast<i32>({line} + {minor} / 16u][{minor} / 4u % 4u] << (24u - {minor} % 4u * 8u)) >> 24u)"
-            )
-        } else if self.vec4s {
+        if self.vec4s {
             format!("{line} + {minor} / 4u][{minor} % 4u]")
         } else {
             format!("{line} + {minor}]")
@@ -74,12 +67,8 @@ fn between<'a>(line: &'a str, open: &str, close: &str) -> &'a str {
     &line[from..from + len]
 }
 
-/// `src`, a kernel of [`Frag::Sixteen`], without cooperative matrices. One that loads
-/// them from `u32`s stands for matrices of bytes, 32 wide along K, with sums in `i32`
-/// (see `bytes.rs`).
+/// `src`, a kernel of [`Frag::Sixteen`], without cooperative matrices.
 pub(super) fn emulated(src: &str) -> String {
-    let bytes = src.contains("var<workgroup> sa: array<vec4<u32>");
-    let (number, wide) = if bytes { ("i32", 32) } else { ("f32", 16) };
     let mut fragments: HashMap<&str, Fragment<'_>> = HashMap::new();
     let mut out = String::with_capacity(src.len() * 2);
     for line in src.lines() {
@@ -92,7 +81,7 @@ pub(super) fn emulated(src: &str) -> String {
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
         } else if trimmed.starts_with("let zero = coopLoad<") {
-            out.push_str(&format!("  var zero = array<{number}, 256>();\n"));
+            out.push_str("  var zero = array<f32, 256>();\n");
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
             let fragment = Fragment::at(
@@ -112,7 +101,7 @@ pub(super) fn emulated(src: &str) -> String {
         for (var er = 0u; er < 16u; er++) {{
           for (var ec = 0u; ec < 16u; ec++) {{
             var sum = {acc}[er * 16u + ec];
-            for (var ek = 0u; ek < {wide}u; ek++) {{ sum += {number}({}) * {number}({}); }}
+            for (var ek = 0u; ek < 16u; ek++) {{ sum += f32({}) * f32({}); }}
             {acc}[er * 16u + ec] = sum;
           }}
         }}
@@ -126,11 +115,6 @@ pub(super) fn emulated(src: &str) -> String {
             let rows = trimmed.starts_with("coopStoreT(");
             let to = Fragment::at(src, at, between(trimmed, "], ", ");"), rows);
             let sum = format!("{acc}[er * 16u + ec]");
-            let sum = if bytes {
-                format!("bitcast<f32>({sum})")
-            } else {
-                sum
-            };
             out.push_str(&format!(
                 "    if (li % 32u == 0u) {{
       for (var er = 0u; er < 16u; er++) {{
@@ -144,11 +128,6 @@ pub(super) fn emulated(src: &str) -> String {
             out.push('\n');
         }
     }
-    // Sums in f16 are the hardware's; here they stay as they are, so that nothing hides
-    // what else a kernel rounds.
-    let out = out
-        .replace("cs: array<vec4<f16>,", "cs: array<vec4<f32>,")
-        .replace("cs[i] = vec4<f16>();", "cs[i] = vec4<f32>();");
     // The entry point keeps its name, `matmul_coop`.
     for left in ["coop_mat", "coopLoad", "coopStore", "coopMultiplyAdd"] {
         assert!(!out.contains(left), "{left} is left in the kernel");
@@ -178,10 +157,10 @@ impl Coop {
         coop.emulated = true;
         coop.quant_env = quant_env;
         coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
+        // Emulated test engines skip the on-disk self-check cache.
+        coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
         // The attention kernels have no emulation.
         coop.flash = None;
-        coop.f16_sums = frag == Frag::Sixteen;
-        coop.bytes = frag == Frag::Sixteen;
         // The plans of a discrete GPU are the ones to check.
         coop.tuned = true;
         Some(coop)
@@ -242,15 +221,21 @@ mod tests {
         Some((ctx, engine))
     }
 
-    /// The largest |got - want| over the largest |want|.
+    /// The largest |got - want| over the largest |want|, returning infinity if
+    /// any element is non-finite.
     fn error(got: &[f32], want: &[f64]) -> f64 {
         assert_eq!(got.len(), want.len());
-        let peak = want.iter().fold(1e-12f64, |m, v| m.max(v.abs()));
-        got.iter()
-            .zip(want)
-            .map(|(g, w)| (f64::from(*g) - w).abs())
-            .fold(0.0, f64::max)
-            / peak
+        let mut max_abs = 0.0f64;
+        let mut scale = 1e-12f64;
+        for (&g, &w) in got.iter().zip(want) {
+            let gf = f64::from(g);
+            if !gf.is_finite() || !w.is_finite() {
+                return f64::INFINITY;
+            }
+            max_abs = max_abs.max((gf - w).abs());
+            scale = scale.max(w.abs());
+        }
+        max_abs / scale
     }
 
     fn values_of_a_weight(n: usize, seed: u64) -> Vec<f32> {
@@ -272,54 +257,6 @@ mod tests {
         let tensor =
             UnifiedTensor::from_q4_words(ctx, &words, [k, n], group).expect("packed weights");
         (tensor, decoded)
-    }
-
-    /// The product of `a[m, k]` rounded to f16 and `w[k, n]` as it is, in f64:
-    /// what the kernel that multiplies codes computes up to its f32 sums.
-    fn reference_of_codes(a: &[f32], w: &[f32], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
-        let mut out = vec![0.0; m * n];
-        for (row, out) in a.chunks(k).zip(out.chunks_mut(n)) {
-            for (x, w) in row.iter().zip(w.chunks(n)) {
-                for (o, w) in out.iter_mut().zip(w) {
-                    *o += half(*x) * f64::from(*w);
-                }
-            }
-        }
-        out
-    }
-
-    /// Values `[m, k]` in [-1, 1) that no two ways to compute their 8-bit form in f32 round
-    /// apart, and what they are rounded to in groups of `size`.
-    fn values_for_8_bits((m, k): (usize, usize), size: usize, seed: u64) -> (Vec<f32>, Vec<f64>) {
-        let mut a = values(m * k, seed);
-        let mut rounded = vec![0.0; m * k];
-        for (group, rounded) in a.chunks_mut(size).zip(rounded.chunks_mut(size)) {
-            // Its largest magnitude, below 1, is that of the first value.
-            group[0] = group[0].signum() * (0.5 + 0.49 * group[0].abs());
-            let most = group[0].abs();
-            for (x, r) in group.iter_mut().zip(rounded).skip(1) {
-                let whole = (*x * 126.0).round();
-                *r = f64::from(whole) * f64::from(most) / 127.0;
-                *x = (whole + 0.4 * (*x * 9999.0).fract()) * most / 127.0;
-            }
-        }
-        for (group, rounded) in a.chunks(size).zip(rounded.chunks_mut(size)) {
-            rounded[0] = f64::from(group[0]);
-        }
-        (a, rounded)
-    }
-
-    /// The product of `a[m, k]` and `w[k, n]` as they are, in f64.
-    fn exact(a: &[f64], w: &[f32], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
-        let mut out = vec![0.0; m * n];
-        for (row, out) in a.chunks(k).zip(out.chunks_mut(n)) {
-            for (x, w) in row.iter().zip(w.chunks(n)) {
-                for (o, w) in out.iter_mut().zip(w) {
-                    *o += x * f64::from(*w);
-                }
-            }
-        }
-        out
     }
 
     /// What the f32 sums may add to the f16-rounded product. A second rounding
@@ -403,112 +340,17 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn every_tile_that_multiplies_codes_rounds_the_input_and_not_the_weight() {
-        let (Some((ctx, engine)), Some((_, mut unpacking))) = (engine(), engine()) else {
-            return;
-        };
-        // The other way from the bits of a code to an f16.
-        if let Some(coop) = unpacking.coop.as_mut() {
-            coop.int16 = false;
-        }
-        let mut worst = 0f64;
-        let mut check = |engine: &ComputeEngine, tile: CoopTile, size: usize, splits: &[u32]| {
-            // Rows off a 16-row tile, columns on and off every tile, and a K that
-            // leaves the last of three slices short.
-            let step = size.max((tile.bk * tile.codes) as usize);
-            let (m, k, n) = (19, 5 * step, 192);
-            let (a, rounded) = values_for_8_bits((m, k), size, 21);
-            let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-            let (w_t, w) = weight(&ctx, (k, n), size, 22);
-            // Matrices of f16, then of bytes against the same weight in blocks.
-            let group = Q4Group::new(size).expect("a group size");
-            let words = q4::quantize(&values_of_a_weight(k * n, 22), k, n, group);
-            let words = words.expect("finite weights");
-            let of_bytes = UnifiedTensor::from_q4_words_in_blocks(&ctx, &words, [k, n], group)
-                .expect("packed weights")
-                .with_inputs_in_8_bits();
-            let both = [
-                (&w_t, reference_of_codes(&a, &w, (m, k, n))),
-                (&of_bytes, exact(&rounded, &w, (m, k, n))),
-            ];
-            for (w_t, want) in both {
-                for &split in splits {
-                    let out = UnifiedTensor::zeros(&ctx, &[m, n]);
-                    let config = Some(CoopConfig { tile, split });
-                    let tensors = [&a_t, w_t, &out];
-                    let ran = engine.matmul_coop_config_into(
-                        &ctx,
-                        false,
-                        tensors,
-                        config,
-                        Epilogue::STORE,
-                    );
-                    assert_eq!(ran.as_ref().map(|c| c.split), Ok(split), "{ran:?}");
-                    let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
-                    let err = error(&got, &want);
-                    let (name, bytes) = (tile.name(), w_t.inputs_in_8_bits());
-                    assert!(
-                        err < TOLERANCE,
-                        "{name} split {split}, groups of {size}, bytes {bytes}: {err}"
-                    );
-                    worst = worst.max(err);
-                }
-            }
-        };
-        let tile = |name: &str| CoopTile::by_name(name).expect("a tile of the list");
-        // Bursts shorter than a group, as long and longer; steps of 32 and 64; one
-        // to four fragments a subgroup along N and two along M; one to four
-        // subgroups. The device compiles the loops that stand in for the matrices
-        // slowly, so every tile is tried only on request.
-        for (name, size, splits) in [
-            ("16x64/w16x16/k64/c1", 64, &[1, 3][..]),
-            ("16x64/w16x16/k64/c1", 256, &[3]),
-            ("16x64/w16x16/k64/c2", 128, &[1]),
-            ("16x64/w16x32/k64/c4", 128, &[3]),
-            ("16x128/w16x32/k32/c2", 64, &[1]),
-            ("16x128/w16x64/k32/c4", 64, &[1]),
-            ("32x128/w32x32/k32/c4", 64, &[1]),
-        ] {
-            check(&engine, tile(name), size, splits);
-        }
-        check(&unpacking, tile("16x64/w16x16/k64/c1"), 64, &[1]);
-        if std::env::var_os("FERROTENSOR_EVERY_CODE_TILE").is_some() {
-            // The sums take twice their memory here.
-            let sums = |t: &CoopTile| t.bm * t.bn * 2;
-            let room = ctx.profile().max_workgroup_storage_bytes;
-            let fits = |t: &CoopTile| t.workgroup_bytes(true) + sums(t) <= room;
-            for tile in CoopTile::CODES.into_iter().filter(fits) {
-                check(&engine, tile, 256, &[1, 3]);
-            }
-        }
-        eprintln!("within {worst:.2e} of the product");
-    }
-
-    #[test]
-    #[ignore = "needs a GPU"]
     fn the_router_gives_the_rounded_product_at_any_number_of_rows() {
         let Some((ctx, engine)) = engine() else {
             return;
         };
         let (k, n) = (256, 256);
         let (w_t, w) = weight(&ctx, (k, n), 256, 5);
-        let of_bytes = w_t.clone().with_inputs_in_8_bits();
-        for (m, w_t) in [2, 16, 17, 33, 300]
-            .into_iter()
-            .map(|m| (m, &w_t))
-            .chain([1, 2, 17, 33, 300].map(|m| (m, &of_bytes)))
-        {
-            let (a, rounded) = values_for_8_bits((m, k), 256, 6 + m as u64);
+        for m in [2, 16, 17, 33, 300] {
+            let a = values(m * k, 6 + m as u64);
             let old = values(m * n, 7);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-            // Every number of rows runs on a tile that multiplies the codes, which rounds
-            // the input alone, but a single one against `of_bytes`, whose input is rounded
-            // before the kernel for one row.
-            let product = if w_t.inputs_in_8_bits() {
-                exact(&rounded, &w, (m, k, n))
-            } else {
-                reference_of_codes(&a, &w, (m, k, n))
-            };
+            let product = reference(&a, &w, (m, k, n));
             for ep in [
                 Epilogue::STORE,
                 Epilogue {
@@ -517,7 +359,7 @@ mod tests {
                 },
             ] {
                 let out = UnifiedTensor::new(&ctx, &old, &[m, n]);
-                engine.matmul_into(&ctx, &a_t, w_t, &out, ep);
+                engine.matmul_into(&ctx, &a_t, &w_t, &out, ep);
                 let want: Vec<f64> = product
                     .iter()
                     .zip(&old)
@@ -525,8 +367,7 @@ mod tests {
                     .collect();
                 let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
                 let err = error(&got, &want);
-                let bytes = w_t.inputs_in_8_bits();
-                eprintln!("{m} rows, bytes {bytes}, {ep:?}: within {err:.2e}");
+                eprintln!("{m} rows, {ep:?}: within {err:.2e}");
                 assert!(err < TOLERANCE, "{m} rows, {ep:?}: {err}");
             }
         }
@@ -534,52 +375,48 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn an_input_past_f16_poisons_a_decoding_tile_and_is_right_on_one_of_codes() {
+    fn an_input_past_f16_is_counted_and_poisons_output() {
         let Some((ctx, engine)) = engine() else {
             return;
         };
         let (m, k, n) = (7, 256, 200);
-        let (w_t, w) = weight(&ctx, (k, n), 256, 8);
-        let tile = |name: &str| CoopTile::by_name(name).expect("a tile of the list");
+        let (w_t, _) = weight(&ctx, (k, n), 256, 8);
+        let tile = CoopTile::by_name("32x32/w16x16/k32").expect("a tile of the list");
         let mut before = 0;
-        for name in ["32x32/w16x16/k32", "16x64/w16x16/k64/c1"] {
-            let codes = tile(name).codes > 0;
-            for past in [70_000.0, 3e30, f32::NEG_INFINITY, f32::NAN] {
-                // Value 5 of row 5.
-                let mut a = values(m * k, 9);
-                a[5 * k + 5] = past;
-                let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-                let out = UnifiedTensor::zeros(&ctx, &[m, n]);
-                let config = Some(CoopConfig {
-                    tile: tile(name),
-                    split: 1,
-                });
-                let tensors = [&a_t, &w_t, &out];
-                engine
-                    .matmul_coop_config_into(&ctx, false, tensors, config, Epilogue::STORE)
-                    .expect("the kernel runs");
-                let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
-                let overflows = pollster::block_on(engine.coop_f16_overflows(&ctx));
-                let overflows = overflows.expect("a readback");
-                if !codes {
-                    assert!(got[0].is_nan(), "{past}: {}", got[0]);
-                    assert!(overflows > before, "{past} is counted");
-                    before = overflows;
+        for past in [70_000.0, 3e30, f32::NEG_INFINITY, f32::NAN] {
+            let mut a = values(m * k, 9);
+            a[5 * k + 5] = past;
+            let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
+            let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+            let config = Some(CoopConfig { tile, split: 1 });
+            let tensors = [&a_t, &w_t, &out];
+            engine
+                .matmul_coop_config_into(&ctx, false, tensors, config, Epilogue::STORE)
+                .expect("the kernel runs");
+            let got = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
+            let overflows =
+                pollster::block_on(engine.coop_f16_overflows(&ctx)).expect("a readback");
+            assert!(
+                overflows > before,
+                "{past} must increment coop_f16_overflows (before {before}, after {overflows})"
+            );
+            before = overflows;
+            for n0 in (0..n).step_by(tile.bn as usize) {
+                assert!(
+                    got[5 * n + n0].is_nan(),
+                    "{past}: poisoned row 5 tile {n0} got {}",
+                    got[5 * n + n0]
+                );
+            }
+            for r in 0..m {
+                if r == 5 {
                     continue;
                 }
-                assert_eq!(overflows, before, "nothing is counted");
-                let (row, rest) = (5 * n..6 * n, [&got[..5 * n], &got[6 * n..]].concat());
-                a[5 * k..6 * k].fill(0.0);
-                let mut want = reference_of_codes(&a, &w, (m, k, n));
-                want.drain(row.clone());
-                assert!(error(&rest, &want) < TOLERANCE, "the other rows");
-                for (got, w) in got[row].iter().zip(&w[5 * n..6 * n]) {
-                    // The rest of the row adds less than 40.
-                    let want = f64::from(past) * f64::from(*w);
-                    let near = (f64::from(*got) - want).abs() <= want.abs() / 1024.0 + 40.0;
+                for col in 0..n {
                     assert!(
-                        if past.is_finite() { near } else { got.is_nan() },
-                        "{past}: {got}"
+                        got[r * n + col].is_finite(),
+                        "{past}: unaffected row {r} col {col} must stay finite, got {}",
+                        got[r * n + col]
                     );
                 }
             }
@@ -590,12 +427,7 @@ mod tests {
     fn a_kernel_loses_its_cooperative_matrices_and_nothing_else() {
         use super::super::{coop_key, source, LoaderKind, WeightKind};
         let tile = CoopTile::FEW_ROWS[0];
-        let q4 = (
-            WeightKind::Q4 { words: 1 },
-            256,
-            super::super::Rows::Half,
-            false,
-        );
+        let q4 = (WeightKind::Q4 { words: 1 }, 256);
         let key = coop_key(tile, q4, (true, LoaderKind::Plain), (6656, 8704));
         let (src, out) = (source(key), emulated(&source(key)));
         let count = |text: &str, what: &str| text.matches(what).count();
@@ -609,5 +441,13 @@ mod tests {
             assert!(count(&src, same) > 0, "expected {same} in source");
             assert_eq!(count(&out, same), count(&src, same), "{same}");
         }
+    }
+
+    #[test]
+    fn error_returns_infinity_on_non_finite_values() {
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, f32::INFINITY], &[1.0, 1.0]).is_infinite());
+        assert!(error(&[1.0, 1.0], &[1.0, f64::NAN]).is_infinite());
+        assert!(error(&[f32::NAN, 1.0], &[1.0, 1.0]) >= TOLERANCE);
     }
 }

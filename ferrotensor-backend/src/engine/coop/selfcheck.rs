@@ -18,10 +18,14 @@ use crate::engine::{ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, Matmul
 use crate::q4::Q4Group;
 use crate::{ReadbackError, UnifiedTensor, WgpuContext};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::PoisonError;
 
 /// File name of the verdict, next to the autotune cache file.
 const FILE_NAME: &str = "coop-check.txt";
+
+/// File name of the optional quantized/MoE verdict, next to the autotune cache file.
+const QUANT_FILE_NAME: &str = "coop-quant-check.txt";
 
 /// Relative error the coop matmul may have against the scalar one. The coop
 /// kernel rounds `a` to f16 (2^-11 per element), the scalar one does not.
@@ -45,6 +49,14 @@ pub(super) fn check_path(
     platform: Platform,
 ) -> Option<PathBuf> {
     cache_path(get, platform).map(|p| p.with_file_name(FILE_NAME))
+}
+
+/// The optional quantized/MoE verdict file's path: beside the autotune cache file.
+pub(super) fn quant_check_path(
+    get: &dyn Fn(&str) -> Option<String>,
+    platform: Platform,
+) -> Option<PathBuf> {
+    cache_path(get, platform).map(|p| p.with_file_name(QUANT_FILE_NAME))
 }
 
 /// The file's text for `verdict` under `header`; the free text of a failure
@@ -215,6 +227,8 @@ impl ComputeEngine {
         );
         let was_on = self.flash_coop_active();
         let runs = self.flash_coop_runs().0;
+        // Safe to toggle on self: every caller outside tests runs the first-use
+        // check on a freshly built engine before sharing it.
         self.set_flash_coop_unchecked(true);
         self.flash_attention_v2(ctx, &q, &k, &v, &coop, true, 0.0, 0, None);
         let routed = self.flash_coop_runs().0 > runs;
@@ -338,21 +352,25 @@ impl ComputeEngine {
             top_k: 1,
             shared: false,
         };
-        let Some(coop) = self.coop.as_ref() else {
-            return Ok(failed(name));
-        };
-        let was_routed = coop.routed.swap(true, Relaxed);
-        let was_quant = coop.quant.swap(true, Relaxed);
-        let has_kernels = self.moe_coop_rows_kernels(ctx).is_some();
-        let coop_ran = if has_kernels {
-            self.moe_routed_rows(ctx, &slots, picks, (&logits, &x), &coop_out)
-        } else {
-            Err("coop moe rows kernels unavailable".to_owned())
-        };
-        coop.quant.store(false, Relaxed);
-        let scalar_ran = self.moe_routed_rows(ctx, &slots, picks, (&logits, &x), &scalar_out);
-        coop.routed.store(was_routed, Relaxed);
-        coop.quant.store(was_quant, Relaxed);
+        let mut coop_ran = Err("coop moe rows kernels unavailable".to_owned());
+        if self.moe_coop_rows_kernels_unchecked(ctx).is_some() {
+            coop_ran = self.moe_routed_rows_with_coop_mode(
+                ctx,
+                &slots,
+                picks,
+                (true, false, Some(true)),
+                (&logits, &x),
+                &coop_out,
+            );
+        }
+        let scalar_ran = self.moe_routed_rows_with_coop_mode(
+            ctx,
+            &slots,
+            picks,
+            (true, false, Some(false)),
+            (&logits, &x),
+            &scalar_out,
+        );
         if coop_ran.is_err() || scalar_ran.is_err() {
             return Ok(failed(name));
         }
@@ -364,20 +382,19 @@ impl ComputeEngine {
         })
     }
 
-    /// Checks the cooperative-matrix kernels against the scalar ones: f16
-    /// matmuls on the one-pass route (`a @ b` and `a @ b^T`), one with K split,
-    /// 4-bit and 8-bit quantized matmuls, 16x16 4-bit MoE expert rows (where
-    /// the adapter supports them), flash attention at head size 64 (where the
-    /// device has the kernels), and that none of them counted an f16 overflow.
-    /// Empty on a device without the kernels.
-    ///
-    /// # Errors
-    ///
-    /// [`ReadbackError`] when a result cannot be read back from the GPU.
-    pub async fn coop_check(&self, ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
-        if !self.coop_matmul_available() {
-            return Ok(Vec::new());
-        }
+    /// Whether cooperative flash attention should be tested in self-check:
+    /// skip when switched off (e.g. `FERROTENSOR_FLASH_COOP=0`), while still
+    /// running it if it was switched on by policy and then disabled by a core
+    /// self-check refusal so `info --check` cannot hide a failing flash kernel.
+    pub(super) fn should_check_flash_coop(&self) -> bool {
+        self.flash_coop_available()
+            && (self.flash_coop_active()
+                || (self.coop_refused() && self.flash_coop_configured_enabled()))
+    }
+
+    /// Core f16 cooperative-matrix checks (f16 routed matmul, split-K matmul,
+    /// flash attention when switched on, and zero f16 overflow on in-range inputs).
+    async fn coop_core_check(&self, ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
         let before = self.coop_f16_overflows(ctx).await?;
         let mut results = vec![
             self.coop_matmul_check(ctx, (64, 128, 96), (None, false), "routed")
@@ -387,6 +404,29 @@ impl ComputeEngine {
             self.coop_matmul_check(ctx, (32, 1024, 64), (Some(4), false), "split-K")
                 .await?,
         ];
+        // Both fragment sizes have attention kernels; skip when switched off
+        // (e.g. FERROTENSOR_FLASH_COOP=0).
+        if self.should_check_flash_coop() {
+            results.push(self.coop_flash_check(ctx).await?);
+        }
+        let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
+        results.push(CheckResult {
+            name: "coop f16 overflows on in-range inputs".into(),
+            max_abs_err: grown as f32,
+            tolerance: 0.0,
+        });
+        Ok(results)
+    }
+
+    /// Optional quantized/MoE cooperative-matrix checks (4-bit and 8-bit
+    /// matmuls, plus 16x16 4-bit MoE expert rows). Failures here disable only
+    /// quantized cooperative routing and never turn off core f16 kernels.
+    async fn coop_optional_check(
+        &self,
+        ctx: &WgpuContext,
+    ) -> Result<Vec<CheckResult>, ReadbackError> {
+        let before = self.coop_f16_overflows(ctx).await?;
+        let mut results = Vec::new();
         if let Ok(group) = Q4Group::new(32) {
             if let Ok(b_q4) =
                 UnifiedTensor::from_f32_as_q4(ctx, &values(128 * 96, 6), &[128, 96], group)
@@ -410,17 +450,113 @@ impl ComputeEngine {
         if self.moe_coop_rows_supported() {
             results.push(self.coop_moe_q4_check(ctx).await?);
         }
-        // Both fragment sizes have attention kernels.
-        if self.flash_coop_available() {
-            results.push(self.coop_flash_check(ctx).await?);
-        }
         let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
-        results.push(CheckResult {
-            name: "coop f16 overflows on in-range inputs".into(),
-            max_abs_err: grown as f32,
-            tolerance: 0.0,
-        });
+        if grown > 0 {
+            results.push(CheckResult {
+                name: "coop quant/moe f16 overflows on in-range inputs".into(),
+                max_abs_err: grown as f32,
+                tolerance: 0.0,
+            });
+        }
         Ok(results)
+    }
+
+    /// Checks the active cooperative-matrix kernels against the scalar ones: f16
+    /// matmuls on the one-pass route (`a @ b` and `a @ b^T`), one with K split,
+    /// flash attention at head size 64 (when switched on), plus 4-bit, 8-bit,
+    /// and 16x16 4-bit MoE expert rows when quantized cooperative routing is
+    /// switched on (including after a first-use check refused it so `info
+    /// --check` never hides a failing quantized kernel), and verifies none
+    /// counted an f16 overflow. Empty on a device without the kernels.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadbackError`] when a result cannot be read back from the GPU.
+    pub async fn coop_check(&self, ctx: &WgpuContext) -> Result<Vec<CheckResult>, ReadbackError> {
+        if !self.coop_matmul_available() {
+            return Ok(Vec::new());
+        }
+        let mut results = self.coop_core_check(ctx).await?;
+        if self.coop_quant_active() || self.coop_quant_refused() {
+            results.extend(self.coop_optional_check(ctx).await?);
+        }
+        Ok(results)
+    }
+
+    /// Applies an optional quantized/MoE self-check verdict: disables only
+    /// quantized coop routing on failure, leaving core f16 matmul/attention
+    /// active and leaving the cached core driver verdict untouched. One switch
+    /// covers 4-bit, 8-bit, and 4-bit MoE because all three share the same
+    /// f16-staged quantized cooperative path.
+    fn apply_optional_verdict(&self, verdict: &Verdict) {
+        if let Verdict::Fail(why) = verdict {
+            log::warn!(
+                "optional quantized/MoE cooperative kernels failed self-check ({why}); \
+                 keeping core f16 cooperative kernels on and disabling quantized/MoE cooperative routing."
+            );
+            if let Some(coop) = self.coop.as_ref() {
+                coop.quant_refused.store(true, Relaxed);
+                coop.quant.store(false, Relaxed);
+            }
+        }
+    }
+
+    /// Lazy first-use check for quantized/MoE cooperative kernels. Runs at most
+    /// once per engine and ONLY when quantized cooperative routing is enabled,
+    /// caching its verdict in `coop-quant-check.txt` beside `coop-check.txt`.
+    pub(in crate::engine) fn coop_quant_first_use_check(&self, ctx: &WgpuContext) {
+        let path = quant_check_path(&|name| std::env::var(name).ok(), Platform::current());
+        self.coop_quant_first_use_check_with_path(ctx, path.as_deref());
+    }
+
+    fn coop_quant_first_use_check_with_path(&self, ctx: &WgpuContext, path: Option<&Path>) {
+        let Some(coop) = self.coop.as_ref().filter(|c| !c.forced) else {
+            return;
+        };
+        if coop.quant_checked.load(Acquire) {
+            return;
+        }
+        let _guard = coop
+            .quant_check_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if coop.quant_checked.load(Relaxed) {
+            return;
+        }
+        let header = adapter_header(ctx);
+        let cached = path.and_then(|p| load(p, &header));
+        let verdict = match cached {
+            Some(verdict) => verdict,
+            None => {
+                let verdict = match pollster::block_on(self.coop_optional_check(ctx)) {
+                    Ok(results) => match results.iter().find(|r| !r.passed()) {
+                        None => Verdict::Pass,
+                        Some(bad) => Verdict::Fail(format!(
+                            "{} differs from the scalar kernel by {} (limit {})",
+                            bad.name, bad.max_abs_err, bad.tolerance
+                        )),
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "optional quantized/MoE cooperative self-check readback failed: {e}; \
+                             keeping core f16 cooperative kernels on and disabling quantized cooperative routing."
+                        );
+                        coop.quant_refused.store(true, Relaxed);
+                        coop.quant.store(false, Relaxed);
+                        coop.quant_checked.store(true, Release);
+                        return;
+                    }
+                };
+                if let Some(path) = path {
+                    if let Err(e) = write_atomic(path, &render(&header, &verdict)) {
+                        log::warn!("cannot write {}: {e}", path.display());
+                    }
+                }
+                verdict
+            }
+        };
+        self.apply_optional_verdict(&verdict);
+        coop.quant_checked.store(true, Release);
     }
 
     /// The first-use check of an engine whose policy is the default: read the
@@ -428,16 +564,28 @@ impl ComputeEngine {
     /// store it, and on a failure keep the cooperative kernels off with one
     /// warning. Does nothing when `FERROTENSOR_EXPERIMENTAL=1` forces them.
     pub(crate) fn coop_first_use_check(&self, ctx: &WgpuContext) {
+        let core_path = check_path(&|name| std::env::var(name).ok(), Platform::current());
+        let quant_path = quant_check_path(&|name| std::env::var(name).ok(), Platform::current());
+        self.coop_first_use_check_with_paths(ctx, core_path.as_deref(), quant_path.as_deref());
+    }
+
+    fn coop_first_use_check_with_paths(
+        &self,
+        ctx: &WgpuContext,
+        core_path: Option<&Path>,
+        quant_path: Option<&Path>,
+    ) {
         let Some(coop) = self.coop.as_ref().filter(|c| !c.forced) else {
             return;
         };
         let header = adapter_header(ctx);
-        let path = check_path(&|name| std::env::var(name).ok(), Platform::current());
-        let cached = path.as_deref().and_then(|p| load(p, &header));
+        let cached = core_path.and_then(|p| load(p, &header));
         let verdict = match cached {
             Some(verdict) => verdict,
             None => {
-                let verdict = match pollster::block_on(self.coop_check(ctx)) {
+                let checked_all_core =
+                    !self.flash_coop_available() || self.should_check_flash_coop();
+                let verdict = match pollster::block_on(self.coop_core_check(ctx)) {
                     Ok(results) => match results.iter().find(|r| !r.passed()) {
                         None => Verdict::Pass,
                         Some(bad) => Verdict::Fail(format!(
@@ -457,9 +605,11 @@ impl ComputeEngine {
                         return;
                     }
                 };
-                if let Some(path) = &path {
-                    if let Err(e) = write_atomic(path, &render(&header, &verdict)) {
-                        log::warn!("cannot write {}: {e}", path.display());
+                if matches!(verdict, Verdict::Fail(_)) || checked_all_core {
+                    if let Some(path) = core_path {
+                        if let Err(e) = write_atomic(path, &render(&header, &verdict)) {
+                            log::warn!("cannot write {}: {e}", path.display());
+                        }
                     }
                 }
                 verdict
@@ -473,6 +623,13 @@ impl ComputeEngine {
             );
             coop.refused.store(true, Relaxed);
             self.disable_coop();
+            return;
+        }
+        // Only run the optional Q4/Q8/MoE self-check at startup when quantized
+        // routing is already enabled (e.g. FERROTENSOR_COOP_QUANT=1). Otherwise
+        // it runs lazily on first quantized cooperative dispatch.
+        if self.coop_quant_active() {
+            self.coop_quant_first_use_check_with_path(ctx, quant_path);
         }
     }
 }
@@ -501,10 +658,20 @@ mod tests {
             check_path(&env, Platform::Other),
             Some(PathBuf::from("/tmp/x/coop-check.txt"))
         );
+        assert_eq!(
+            quant_check_path(&env, Platform::Other),
+            Some(PathBuf::from("/tmp/x/coop-quant-check.txt"))
+        );
         let home = |name: &str| (name == "HOME").then(|| "/home/u".to_owned());
         assert_eq!(
             check_path(&home, Platform::Other),
             Some(PathBuf::from("/home/u/.cache/ferrotensor/coop-check.txt"))
+        );
+        assert_eq!(
+            quant_check_path(&home, Platform::Other),
+            Some(PathBuf::from(
+                "/home/u/.cache/ferrotensor/coop-quant-check.txt"
+            ))
         );
     }
 
@@ -570,9 +737,37 @@ mod tests {
     fn coop_check_exercises_f16_q4_q8_and_moe_expert_products() {
         let ctx = pollster::block_on(WgpuContext::new());
         let Some(engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "coop_check_exercises_f16_q4_q8_and_moe_expert_products: skipped (adapter {} lacks 16x16 coop or shader_f16)",
+                ctx.adapter_info()
+            );
             return;
         };
-        let results = pollster::block_on(engine.coop_check(&ctx)).expect("coop_check");
+        // With quantized cooperative routing off (the default), coop_check runs
+        // only the core f16 checks and skips the switched-off quantized/MoE checks.
+        let core_only = pollster::block_on(engine.coop_check(&ctx)).expect("coop_check core");
+        for needle in ["coop matmul routed", "coop matmul split-K"] {
+            assert!(
+                core_only.iter().any(|r| r.name.contains(needle)),
+                "missing {needle} in {core_only:?}"
+            );
+        }
+        assert!(
+            !core_only
+                .iter()
+                .any(|r| r.name.contains("q4") || r.name.contains("q8") || r.name.contains("moe")),
+            "switched-off quantized/MoE checks must not run in coop_check: {core_only:?}"
+        );
+        for r in &core_only {
+            assert!(r.passed(), "core self-check failed: {r:?}");
+        }
+
+        // With quantized cooperative routing switched on, coop_check covers
+        // core f16 plus Q4, Q8, and 4-bit MoE rows.
+        engine.enable_inference_coop_quant();
+        assert!(engine.coop_matmul_active());
+        assert!(engine.coop_quant_active());
+        let results = pollster::block_on(engine.coop_check(&ctx)).expect("coop_check all");
         for needle in [
             "coop matmul routed",
             "coop matmul split-K",
@@ -588,5 +783,176 @@ mod tests {
         for r in &results {
             assert!(r.passed(), "self-check failed: {r:?}");
         }
+
+        // An optional Q4/Q8/MoE self-check failure must disable ONLY
+        // quantized coop routing and leave core f16 matmul/attention active.
+        engine.apply_optional_verdict(&Verdict::Fail("coop moe q4 rows simulated failure".into()));
+        assert!(
+            engine.coop_matmul_active(),
+            "optional failure must not disable core f16 coop"
+        );
+        assert!(
+            !engine.coop_refused(),
+            "optional failure must not mark core coop refused"
+        );
+        assert!(
+            !engine.coop_quant_active(),
+            "optional failure must disable quant coop"
+        );
+        engine.enable_inference_coop_quant();
+        assert!(
+            !engine.coop_quant_active(),
+            "refused optional quant coop must stay off"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn coop_check_runs_quant_checks_after_first_use_sets_quant_refused() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(mut engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "coop_check_runs_quant_checks_after_first_use_sets_quant_refused: skipped (adapter {} lacks 16x16 coop or shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        // Simulate FERROTENSOR_COOP_QUANT=1 on a fresh default-policy engine:
+        // info --check (adapters::self_check_engine) calls coop_first_use_check
+        // first, which sets quant_refused=true and quant=false on failure, and
+        // then calls coop_check.
+        if let Some(coop) = engine.coop.as_mut() {
+            coop.forced = false;
+            coop.quant.store(true, Relaxed);
+            coop.quant_refused.store(false, Relaxed);
+            coop.quant_checked.store(false, Relaxed);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-coopcheck-order-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let core_path = dir.join(FILE_NAME);
+        let quant_path = dir.join(QUANT_FILE_NAME);
+        let h = adapter_header(&ctx);
+        write_atomic(&core_path, &render(&h, &Verdict::Pass)).expect("write core pass");
+        write_atomic(
+            &quant_path,
+            &render(
+                &h,
+                &Verdict::Fail("coop moe q4 rows simulated failure".into()),
+            ),
+        )
+        .expect("write quant fail");
+
+        // Exact order of `info --check`: first-use check runs first, refusing
+        // quantized routing and switching coop.quant off.
+        engine.coop_first_use_check_with_paths(&ctx, Some(&core_path), Some(&quant_path));
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert!(engine.coop_matmul_active());
+        assert!(
+            engine.coop_quant_refused(),
+            "first-use check must set quant_refused"
+        );
+        assert!(
+            !engine.coop_quant_active(),
+            "first-use check must switch quant off on refusal"
+        );
+
+        // Immediately calling coop_check must still run 4-bit, 8-bit, and MoE
+        // checks rather than skipping them and reporting only core "ok".
+        let results = pollster::block_on(engine.coop_check(&ctx)).expect("coop_check");
+        for needle in ["coop matmul q4", "coop matmul q8", "coop moe q4 rows"] {
+            assert!(
+                results.iter().any(|r| r.name.contains(needle)),
+                "coop_check skipped {needle} after first-use set quant_refused: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn coop_check_skips_flash_attention_when_flash_coop_is_switched_off() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(mut engine) = ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            eprintln!(
+                "coop_check_skips_flash_attention_when_flash_coop_is_switched_off: skipped (adapter {} lacks 16x16 coop or shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+
+        // On hardware that natively supports cooperative flash attention, verify
+        // coop_check includes it when switched on and omits it when switched off.
+        if engine.flash_coop_available() {
+            engine.set_flash_coop(true);
+            let with_flash = pollster::block_on(engine.coop_check(&ctx)).expect("with flash");
+            assert!(
+                with_flash
+                    .iter()
+                    .any(|r| r.name.contains("coop flash attention")),
+                "expected flash attention check when switched on: {with_flash:?}"
+            );
+            engine.set_flash_coop(false);
+            let without_flash = pollster::block_on(engine.coop_check(&ctx)).expect("without flash");
+            assert!(
+                !without_flash
+                    .iter()
+                    .any(|r| r.name.contains("coop flash attention")),
+                "switched-off flash attention must not run in coop_check: {without_flash:?}"
+            );
+        }
+
+        // Explicitly construct FlashCoop with FERROTENSOR_FLASH_COOP=0 policy:
+        // flash_coop_available() is true, yet coop_check must omit flash
+        // attention (even if core coop was refused).
+        if let Some(coop) = engine.coop.as_mut() {
+            coop.flash = Some(crate::engine::flash_coop::FlashCoop::new_with_env(
+                Some("0"),
+                None,
+                super::super::Frag::Sixteen,
+                None,
+            ));
+        }
+        assert!(engine.flash_coop_available());
+        assert!(!engine.flash_coop_active());
+        assert!(!engine.should_check_flash_coop());
+        let off_results =
+            pollster::block_on(engine.coop_check(&ctx)).expect("coop_check flash off");
+        assert!(
+            !off_results
+                .iter()
+                .any(|r| r.name.contains("coop flash attention")),
+            "FERROTENSOR_FLASH_COOP=0 must prevent coop_flash_check: {off_results:?}"
+        );
+        // Even if core refusal happens, FERROTENSOR_FLASH_COOP=0 keeps flash unchecked.
+        if let Some(coop) = engine.coop.as_ref() {
+            coop.refused.store(true, Relaxed);
+        }
+        assert!(!engine.should_check_flash_coop());
+        let refused_off =
+            pollster::block_on(engine.coop_check(&ctx)).expect("coop_check refused + flash off");
+        assert!(
+            !refused_off
+                .iter()
+                .any(|r| r.name.contains("coop flash attention")),
+            "FERROTENSOR_FLASH_COOP=0 must stay unchecked after refusal: {refused_off:?}"
+        );
+
+        // Conversely, when FERROTENSOR_FLASH_COOP is unset (enabled by policy)
+        // and core refusal disables flash, should_check_flash_coop remains true
+        // so info --check still reports a failing flash kernel.
+        if let Some(coop) = engine.coop.as_mut() {
+            coop.flash = Some(crate::engine::flash_coop::FlashCoop::new_with_env(
+                None,
+                None,
+                super::super::Frag::Sixteen,
+                None,
+            ));
+            coop.refused.store(true, Relaxed);
+        }
+        engine.set_flash_coop(false);
+        assert!(!engine.flash_coop_active());
+        assert!(engine.should_check_flash_coop());
     }
 }

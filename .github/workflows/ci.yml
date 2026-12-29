@@ -134,10 +134,32 @@ jobs:
           "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
           "$venv/bin/pip" install -q transformers==5.20.2 peft==0.21.2 safetensors==0.8.0
           "$venv/bin/python" scripts/gen_family_fixtures.py "$RUNNER_TEMP/family-fixtures"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/bin/python" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
+          for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
+            "$venv/bin/python" scripts/qwen35_reference.py "$RUNNER_TEMP/qwen35-$kind" "$kind"
+          done
       - name: GPU suites (ignored tests)
         env:
           FERROTENSOR_FAMILY_FIXTURES: ${{ runner.temp }}/family-fixtures
         run: cargo test --release --workspace -- --ignored --test-threads=1
+      - name: Muse and Qwen3.5 fixture parity
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}/muse-tiny-f32:${{ runner.temp }}/muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}/muse-tiny-draft
+          FERROTENSOR_QWEN35_TINY_FIXTURE: ${{ runner.temp }}/qwen35-qwen3_5:${{ runner.temp }}/qwen35-qwen3_5_moe:${{ runner.temp }}/qwen35-qwen3_moe
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: |
+          cargo test --release -p ferrotensor-graph \
+            --test gpu_muse_tiny --test gpu_muse_draft --test gpu_qwen35 \
+            -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-graph --test gpu_paged_model \
+            -- --ignored --test-threads=1 \
+            conversations_with_muse_side_by_side_get_the_logits_they_get_alone \
+            conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone \
+            a_draft_head_proposes_what_the_reference_proposes \
+            replies_with_a_draft_head_are_those_without_one
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and
       # the model `merge` writes from it the same logits in transformers. The
@@ -201,6 +223,7 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_REQUIRE_FIXTURES: "1"
       FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
@@ -257,6 +280,7 @@ jobs:
     env:
       WGPU_BACKEND: vulkan
       FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_REQUIRE_FIXTURES: "1"
       FERROTENSOR_QWEN4_TINY_FIXTURE: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_MODEL: ${{ github.workspace }}/qwen4-tiny
       FERROTENSOR_QWEN4_TINY_PACK: ${{ github.workspace }}/qwen4-tiny.ft.gguf
@@ -356,9 +380,38 @@ jobs:
       - name: GPU suites (CLI)
         if: ${{ !cancelled() && matrix.slice == 'cli' }}
         run: cargo test --release -p ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Tiny Muse and Qwen3.5 fixtures
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        run: |
+          venv="$RUNNER_TEMP/family-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install -q torch==2.14.1 transformers==5.20.2 safetensors==0.8.0
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/bin/python" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/bin/python" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
+          for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
+            "$venv/bin/python" scripts/qwen35_reference.py "$RUNNER_TEMP/qwen35-$kind" "$kind"
+          done
       - name: GPU suites (workspace without CLI)
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Muse and Qwen3.5 fixture parity
+        if: ${{ !cancelled() && matrix.slice == 'workspace' }}
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}/muse-tiny-f32:${{ runner.temp }}/muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}/muse-tiny-draft
+          FERROTENSOR_QWEN35_TINY_FIXTURE: ${{ runner.temp }}/qwen35-qwen3_5:${{ runner.temp }}/qwen35-qwen3_5_moe:${{ runner.temp }}/qwen35-qwen3_moe
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: |
+          cargo test --release -p ferrotensor-graph \
+            --test gpu_muse_tiny --test gpu_muse_draft --test gpu_qwen35 \
+            --no-fail-fast -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-graph --test gpu_paged_model \
+            --no-fail-fast -- --ignored --test-threads=1 \
+            conversations_with_muse_side_by_side_get_the_logits_they_get_alone \
+            conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone \
+            a_draft_head_proposes_what_the_reference_proposes \
+            replies_with_a_draft_head_are_those_without_one
       - name: Autograd finite-difference checks
         if: ${{ !cancelled() && matrix.slice == 'workspace' }}
         run: cargo test --release -p ferrotensor-autograd --test grad_check -- --test-threads=1
@@ -450,11 +503,41 @@ jobs:
       # skipped (they run on Metal and Vulkan), and the rest of the suite runs
       # on main and develop, weekly and by hand; a pull request splits the
       # kernel subset across slices 1/4 through 4/4 below.
+      - name: Tiny Muse and Qwen3.5 fixtures
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
+        run: |
+          venv="$RUNNER_TEMP/family-venv"
+          python -m venv "$venv"
+          "$venv/Scripts/pip.exe" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          "$venv/Scripts/pip.exe" install -q transformers==5.20.2 safetensors==0.8.0
+          "$venv/Scripts/python.exe" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-f32"
+          "$venv/Scripts/python.exe" scripts/muse_reference.py "$RUNNER_TEMP/muse-tiny-int4" --int4
+          "$venv/Scripts/python.exe" scripts/muse_draft_reference.py "$RUNNER_TEMP/muse-tiny-draft" --muse "$RUNNER_TEMP/muse-tiny-int4"
+          for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
+            "$venv/Scripts/python.exe" scripts/qwen35_reference.py "$RUNNER_TEMP/qwen35-$kind" "$kind"
+          done
       - name: GPU suites (ignored tests)
         if: ${{ !cancelled() && matrix.slice == 'full' }}
         run: |
           echo "skipping the ferrotensor-cli end-to-end tests on DX12 (see the comment in ci.yml)"
           cargo test --release --workspace --exclude ferrotensor-cli --no-fail-fast -- --ignored --test-threads=1
+      - name: Muse and Qwen3.5 fixture parity
+        if: ${{ !cancelled() && matrix.slice == 'full' }}
+        env:
+          FERROTENSOR_MUSE_TINY_FIXTURE: ${{ runner.temp }}\muse-tiny-f32;${{ runner.temp }}\muse-tiny-int4
+          FERROTENSOR_MUSE_DRAFT_FIXTURE: ${{ runner.temp }}\muse-tiny-draft
+          FERROTENSOR_QWEN35_TINY_FIXTURE: ${{ runner.temp }}\qwen35-qwen3_5;${{ runner.temp }}\qwen35-qwen3_5_moe;${{ runner.temp }}\qwen35-qwen3_moe
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        run: |
+          cargo test --release -p ferrotensor-graph \
+            --test gpu_muse_tiny --test gpu_muse_draft --test gpu_qwen35 \
+            --no-fail-fast -- --ignored --test-threads=1
+          cargo test --release -p ferrotensor-graph --test gpu_paged_model \
+            --no-fail-fast -- --ignored --test-threads=1 \
+            conversations_with_muse_side_by_side_get_the_logits_they_get_alone \
+            conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone \
+            a_draft_head_proposes_what_the_reference_proposes \
+            replies_with_a_draft_head_are_those_without_one
       - name: GPU kernels (small_m, multirow, split_decode)
         if: ${{ !cancelled() && matrix.slice == '1/4, small-m and tensor API' }}
         run: |
@@ -480,8 +563,12 @@ jobs:
       # split into f32 and f16 slices on pull requests.
       - name: GPU kernels with workgroup memory zeroed (DX12)
         if: ${{ !cancelled() && (matrix.slice == '3/4, zeroed f32' || matrix.slice == '4/4, zeroed f16' || matrix.slice == 'full') }}
+        # WARP compiles a kernel at its first dispatch, inside the wait for the
+        # result. In ten runs that took up to 441 s, close to the default limit
+        # of 600 s.
         env:
           FERROTENSOR_SHADER_CHECKS: ""
+          FERROTENSOR_GPU_TIMEOUT_SECS: "1800"
         run: |
           case "${{ matrix.slice }}" in
             "3/4, zeroed f32") filter=matmul_epilogue_matches_cpu_on_every_path_f32 ;;

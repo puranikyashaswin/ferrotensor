@@ -156,7 +156,16 @@ impl ModelSource {
                 })?;
                 let config = text("tokenizer_config.json")?;
                 let model_config = text("config.json")?;
-                let jinja = text("chat_template.jinja")?;
+                let jinja = match text("chat_template.jinja") {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: cannot read chat_template.jinja of {}: {e}",
+                            origin.display()
+                        );
+                        None
+                    }
+                };
                 if config.is_none() {
                     eprintln!(
                         "note: {} holds no tokenizer_config.json (it was written by an older ferrotensor), so the beginning-of-text and end-of-sequence tokens fall back to config.json and the vocabulary",
