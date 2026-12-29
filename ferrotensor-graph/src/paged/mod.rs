@@ -54,11 +54,11 @@ pub struct LayerShape {
     /// Whether this layer belongs to an autoregressive draft head whose KV positions lag
     /// the main sequence by 1 (`0..T.saturating_sub(1)`).
     pub draft: bool,
-    /// Optional auxiliary `f32` values stored per 128-token page alongside K and V (such
-    /// as QSA completed group keys `[32, 128]` = `4096` `f32`s); `0` when unused.
+    /// Optional auxiliary `f32` values stored per 128-token page alongside K and V; `0`
+    /// when unused.
     pub page_aux_f32: usize,
-    /// Number of tokens represented by one auxiliary group inside a page (for example
-    /// `config.indexer.group` for QSA); `0` when `page_aux_f32 == 0`.
+    /// Number of tokens represented by one auxiliary group inside a page; `0` when
+    /// `page_aux_f32 == 0`.
     pub aux_group_tokens: usize,
 }
 
@@ -1062,9 +1062,8 @@ impl Conversations {
 
     /// Puts the tokens of `parts` through `model` in one step, and returns the logits
     /// that the parts ask for, a row each, in order; `None` when none does. The
-    /// sequences go on with [`advance`](Self::advance) or
-    /// [`advance_model`](Self::advance_model); without it the same step can run again,
-    /// over the same places.
+    /// sequences go on with [`advance`](Self::advance); without it the same step can
+    /// run again, over the same places.
     ///
     /// # Errors
     /// A sentence when a sequence of `parts` was not begun here, or cannot go on.
@@ -1241,14 +1240,8 @@ impl Conversations {
                 return Err(err);
             }
         };
-        for (part, &is_verify) in parts
-            .iter_mut()
-            .filter(|p| !p.ids.is_empty())
-            .zip(&verify_mask)
-        {
+        for part in parts.iter_mut().filter(|p| !p.ids.is_empty()) {
             part.sequence.ran_tokens(part.ids);
-            part.sequence
-                .set_verify_gen(is_verify.then_some(verify_gen));
         }
         Ok((!outputs.is_empty()).then_some(logits))
     }
@@ -1505,75 +1498,6 @@ impl Conversations {
         Ok(DraftPass { tensors, included })
     }
 
-    /// Discards pages extended for an aborted draft pass and clears any uncommitted
-    /// tail slots written on the current partial draft page of each sequence in `blocks`.
-    pub fn discard_draft(&mut self, drafter: &dyn Drafter, blocks: &mut [(&mut Sequence, u32)]) {
-        let of = &self.cache.layout.layers[drafter.layers()];
-        let elem_bytes = match self.cache.dtype {
-            DType::FP16 => 2usize,
-            _ => 4usize,
-        };
-        let mut encoders: Vec<Option<ferrotensor_backend::wgpu::CommandEncoder>> =
-            (0..self.cache.homes.len()).map(|_| None).collect();
-        for (sequence, _) in blocks.iter_mut() {
-            self.book.discard_uncommitted(sequence);
-            for &(group, column) in of {
-                let filled = self.book.group_filled_len(group, sequence.len());
-                let in_page = filled % PAGE;
-                if in_page == 0 {
-                    continue;
-                }
-                let Some(place) = self.book.page_at(sequence, group, filled / PAGE) else {
-                    continue;
-                };
-                let pool = self.cache.layout.groups[group].pool;
-                let shape = &self.cache.layout.pools[pool].0;
-                let ctx = &self.cache.homes[shape.device].ctx;
-                let enc = encoders[shape.device].get_or_insert_with(|| {
-                    ctx.flush();
-                    ctx.device.create_command_encoder(
-                        &ferrotensor_backend::wgpu::CommandEncoderDescriptor {
-                            label: Some("discard_draft"),
-                        },
-                    )
-                });
-                let row_bytes = shape.head_dim * elem_bytes;
-                let head_page_bytes = PAGE * row_bytes;
-                let page_bytes = shape.kv_heads * head_page_bytes;
-                let tail_bytes = ((PAGE - in_page) * row_bytes) as u64;
-                if let Some(layer) = self.cache.pools[pool].get(column) {
-                    for h in 0..shape.kv_heads {
-                        let off = (place as usize * page_bytes
-                            + h * head_page_bytes
-                            + in_page * row_bytes) as u64;
-                        enc.clear_buffer(layer.key.buffer(), off, Some(tail_bytes));
-                        enc.clear_buffer(layer.value.buffer(), off, Some(tail_bytes));
-                    }
-                }
-                if let Some(Some(aux)) = self.cache.aux_pools[pool].get(column) {
-                    let group_tokens = shape.aux_group_tokens;
-                    if group_tokens > 0 && PAGE.is_multiple_of(group_tokens) {
-                        let qsa_groups = PAGE / group_tokens;
-                        if shape.page_aux_f32 > 0 && shape.page_aux_f32.is_multiple_of(qsa_groups) {
-                            let group_bytes = (shape.page_aux_f32 / qsa_groups) * 4;
-                            let start_group = in_page / group_tokens;
-                            let off = (place as usize * shape.page_aux_f32 * 4
-                                + start_group * group_bytes)
-                                as u64;
-                            let len = ((qsa_groups - start_group) * group_bytes) as u64;
-                            enc.clear_buffer(aux.buffer(), off, Some(len));
-                        }
-                    }
-                }
-            }
-        }
-        for (home, enc) in self.cache.homes.iter().zip(encoders) {
-            if let Some(enc) = enc {
-                home.ctx.queue.submit([enc.finish()]);
-            }
-        }
-    }
-
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their
     /// sequence. What the step wrote for the others is written over by the next.
     ///
@@ -1581,49 +1505,7 @@ impl Conversations {
     /// Returns an error if `sequence` was not begun in this cache or if `ids` did not run
     /// in the preceding [`run`](Self::run) call.
     pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
-        sequence.set_verify_gen(None);
         self.book.advance(sequence, ids)
-    }
-
-    /// As [`advance`](Self::advance), replaying partial state updates via
-    /// [`PagedModel::commit_partial_states`] when `sequence` is stateful and `ids` is a
-    /// strict non-empty prefix of the rows that [`run`](Self::run) just executed.
-    ///
-    /// # Errors
-    /// When the preceding step did not save replay scratch, or partial state replay fails
-    /// on the device.
-    pub fn advance_model(
-        &mut self,
-        model: &dyn PagedModel,
-        engine: &ComputeEngine,
-        sequence: &mut Sequence,
-        ids: &[u32],
-    ) -> Result<(), String> {
-        let start_pos = sequence.len();
-        let accepted = ids.len();
-        if self.cache.has_states() && accepted > 0 && start_pos + accepted < sequence.ran_end() {
-            let verify_gen = sequence.verify_gen().ok_or_else(|| {
-                "cannot commit partial state: preceding run() did not save verification scratch (requires Wanted::All with more than one token)".to_string()
-            })?;
-            let [from, to] = sequence
-                .states()
-                .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
-            let commit = PartialStateCommit {
-                cache_id: self.cache_id,
-                verify_gen,
-                from_place: (start_pos > 0).then_some(from),
-                to_place: to,
-                start_pos,
-                accepted,
-                prev_tokens: self.prev_tokens_of(sequence),
-                states: &self.cache.states.tensors,
-            };
-            no_grad(|| model.commit_partial_states(engine, commit))?;
-            sequence.ran(accepted);
-        }
-        sequence.set_verify_gen(None);
-        self.book.advance(sequence, ids);
-        Ok(())
     }
 
     /// Takes `ids` into `sequence` without running them, so that a benchmark has a long
@@ -1658,6 +1540,9 @@ impl Conversations {
 
     /// Keeps the state of `sequence` for the next turn of its conversation.
     pub fn keep(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
+        if self.book.check_owner(sequence).is_err() {
+            return;
+        }
         self.place_for_state(engine);
         let copy = self.book.keep(sequence);
         self.copy_state(engine, copy);
@@ -1665,6 +1550,9 @@ impl Conversations {
 
     /// Keeps the state of `sequence` for other conversations with the same start.
     pub fn keep_branch(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
+        if self.book.check_owner(sequence).is_err() {
+            return;
+        }
         self.place_for_state(engine);
         let copy = self.book.keep_branch(sequence);
         self.copy_state(engine, copy);

@@ -700,6 +700,7 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         let held = slots.weights.buffer();
         if let Some((coop_rows, ov)) = coop_q4 {
+            self.record_coop_dispatch();
             self.run(
                 ctx,
                 &coop_rows.gate_up_q4,
@@ -713,6 +714,7 @@ impl ComputeEngine {
                 ],
                 (to_u32(slots.inter.div_ceil(32))?, tiles, 1),
             );
+            self.record_coop_dispatch();
             self.run(
                 ctx,
                 &coop_rows.down_q4,
@@ -1727,10 +1729,16 @@ mod tests {
             top_k,
             shared: false,
         };
+        let d0 = coop_engine.coop_dispatches();
         let ov0 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov0");
         coop_engine
             .moe_routed_rows(&ctx, &slots, picks, (&lt, &xt), &out)
             .expect("coop x overflow");
+        let d1 = coop_engine.coop_dispatches();
+        assert!(
+            d1 > d0,
+            "cooperative Q4 MoE dispatch must increment coop_dispatches: {d0} -> {d1}"
+        );
         let ov1 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov1");
         let got = pollster::block_on(out.to_vec(&ctx)).expect("read out");
         assert!(
@@ -1770,6 +1778,53 @@ mod tests {
         );
         let rel_retry = rel_err_f64(&got_retry, &want_f32);
         assert!(rel_retry <= 1e-5, "f32 repeat rel err {rel_retry:e} > 1e-5");
+
+        // Part A2: single-row (M=1) Q4 cooperative MoE overflow also increments coop_dispatches,
+        // triggers disable_coop, and recovers cleanly in f32 without NaN.
+        let Some(coop_one) = emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
+        else {
+            return;
+        };
+        coop_one.enable_inference_coop_quant();
+        let mut x1 = det_values(hidden, 92, 0.5);
+        x1[3] = 70_000.0;
+        let l1 = vec![5.0f32, -10.0, -10.0, -10.0];
+        let xt1 = UnifiedTensor::new(&ctx, &x1, &[1, hidden]);
+        let lt1 = UnifiedTensor::new(&ctx, &l1, &[1, experts]);
+        let out1 = UnifiedTensor::zeros(&ctx, &[1, hidden]);
+        let d_before = coop_one.coop_dispatches();
+        let ov_before = pollster::block_on(coop_one.coop_f16_overflows(&ctx)).expect("ov1_0");
+        coop_one
+            .moe_routed_rows(&ctx, &slots, picks, (&lt1, &xt1), &out1)
+            .expect("1-row coop overflow");
+        let d_after = coop_one.coop_dispatches();
+        let ov_after = pollster::block_on(coop_one.coop_f16_overflows(&ctx)).expect("ov1_1");
+        assert!(
+            d_after > d_before,
+            "1-row Q4 coop MoE must increment coop_dispatches: {d_before} -> {d_after}"
+        );
+        assert!(
+            ov_after > ov_before,
+            "1-row Q4 coop MoE must record f16 overflow: {ov_before} -> {ov_after}"
+        );
+        let got1_bad = pollster::block_on(out1.to_vec(&ctx)).expect("read 1-row bad");
+        assert!(got1_bad.iter().any(|v| v.is_nan()));
+        coop_one.disable_coop();
+        let out1_ok = UnifiedTensor::zeros(&ctx, &[1, hidden]);
+        coop_one
+            .moe_routed_rows(&ctx, &slots, picks, (&lt1, &xt1), &out1_ok)
+            .expect("1-row f32 recovery");
+        let got1_ok = pollster::block_on(out1_ok.to_vec(&ctx)).expect("read 1-row ok");
+        assert!(got1_ok.iter().all(|v| v.is_finite()));
+        let want1 = routed_ref_f64(
+            &pool,
+            &x1,
+            &l1,
+            (1, hidden, inter, experts, top_k),
+            (true, 0.0, false),
+        );
+        let rel1 = rel_err_f64(&got1_ok, &want1);
+        assert!(rel1 <= 1e-5, "1-row f32 recovery rel err {rel1:e} > 1e-5");
 
         // Part B: decoded Q4 weight overflow (code=15 * scale=5000.0 = 75000.0 > 65504.0).
         let Some(coop_w) = emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)

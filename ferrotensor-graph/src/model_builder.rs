@@ -2297,6 +2297,9 @@ mod tests {
         assert!(!module_matches("all", embed) && module_matches("full", embed));
         assert!(module_matches("all", norm) && module_matches("norm", norm));
         assert!(!module_matches("attn", norm));
+        let delta = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+        assert!(module_matches("attn", delta) && module_matches("attention", delta));
+        assert!(module_matches("layers.0", delta) && !module_matches("mlp", delta));
         assert!(module_matches("layers.0", norm) && !module_matches("layers.1-9", norm));
         // Not a layer range: matched as a name part.
         assert!(module_matches("layers.", norm) && !module_matches("layers.x", norm));

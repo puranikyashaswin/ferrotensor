@@ -1028,29 +1028,35 @@ fn muse(gpu: &Gpu, dir: &Path) -> MuseModel {
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_MUSE_TINY_FIXTURE"]
 fn conversations_with_muse_side_by_side_get_the_logits_they_get_alone() {
+    let Some(fixtures) = support::fixture_dirs("FERROTENSOR_MUSE_TINY_FIXTURE") else {
+        return;
+    };
     let gpu = common::gpu();
     // Products of several rows round to f16 on the cooperative kernels, and those
     // of one row do not.
     gpu.engine.set_coop_routed(false);
-    let fixtures = std::env::var("FERROTENSOR_MUSE_TINY_FIXTURE").unwrap_or_default();
-    for dir in fixtures.split(':').filter(|d| !d.is_empty()) {
-        let model = muse(&gpu, Path::new(dir));
+    for dir in fixtures {
+        let model = muse(&gpu, &dir);
         let vocab = 300;
         let whole = |ids: &[u32]| {
-            let logits = model.forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None);
+            let logits = model
+                .forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None)
+                .unwrap();
             read(&gpu, &logits)
         };
-        check(dir, &gpu, &model, &whole, vocab);
+        check(&dir.display().to_string(), &gpu, &model, &whole, vocab);
     }
 }
 
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
 fn conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone() {
-    let dirs = std::env::var("FERROTENSOR_QWEN35_TINY_FIXTURE").unwrap_or_default();
+    let Some(dirs) = support::fixture_dirs("FERROTENSOR_QWEN35_TINY_FIXTURE") else {
+        return;
+    };
     let gpu = common::gpu();
-    for dir in dirs.split(':').filter(|dir| !dir.is_empty()) {
-        qwen35_side_by_side(&gpu, Path::new(dir));
+    for dir in dirs {
+        qwen35_side_by_side(&gpu, &dir);
     }
 }
 
@@ -1103,7 +1109,7 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
         logits: Wanted::None,
     }];
     cache.run(&model, &gpu.engine, &mut parts).unwrap();
-    cache.advance(&mut sequence, &start);
+    cache.advance(&mut sequence, &start).unwrap();
     cache.keep_branch(&gpu.engine, &sequence);
     // A step can run again, but when it is not taken as it ran none can follow.
     let more = ids(5, 43, 300);
@@ -1114,7 +1120,7 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
     }];
     cache.run(&model, &gpu.engine, &mut parts).unwrap();
     cache.run(&model, &gpu.engine, &mut parts).unwrap();
-    cache.advance(&mut sequence, &more[..3]);
+    cache.advance(&mut sequence, &more[..3]).unwrap();
     let mut parts = [Part {
         sequence: &mut sequence,
         ids: &more[3..],
@@ -1132,17 +1138,21 @@ fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
 /// The last of the reduced Muses, each with the reduced heads that
 /// `scripts/muse_draft_reference.py` wrote for it.
 fn drafted_muses(gpu: &Gpu) -> Vec<(String, DraftedMuse)> {
-    let read = |name: &str| std::env::var(name).unwrap_or_default();
-    let muses = read("FERROTENSOR_MUSE_TINY_FIXTURE");
-    let heads = read("FERROTENSOR_MUSE_DRAFT_FIXTURE");
-    let Some(dir) = muses.split(':').rfind(|d| !d.is_empty()) else {
+    let Some(muses) = support::fixture_dirs("FERROTENSOR_MUSE_TINY_FIXTURE") else {
         return Vec::new();
     };
+    let Some(heads) = support::fixture_dirs("FERROTENSOR_MUSE_DRAFT_FIXTURE") else {
+        return Vec::new();
+    };
+    let dir = muses.last().unwrap();
     heads
-        .split(':')
-        .filter(|head| Path::new(head).join("expected.safetensors").exists())
-        .map(|head| {
-            let path = Path::new(head);
+        .into_iter()
+        .map(|path| {
+            assert!(
+                path.join("expected.safetensors").is_file(),
+                "missing expected.safetensors in {}",
+                path.display()
+            );
             let (config, draft) = load_draft_config(&path.join("config.json")).unwrap();
             let mut weights = WeightsContext::new();
             let file = path.join("model.safetensors");
@@ -1151,8 +1161,11 @@ fn drafted_muses(gpu: &Gpu) -> Vec<(String, DraftedMuse)> {
                 Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
                     .build_muse_draft(&draft)
                     .unwrap();
-            let muse = muse(gpu, Path::new(dir));
-            (head.to_string(), DraftedMuse::new(muse, draft).unwrap())
+            let muse = muse(gpu, dir);
+            (
+                path.display().to_string(),
+                DraftedMuse::new(muse, draft).unwrap(),
+            )
         })
         .collect()
 }
@@ -1184,8 +1197,9 @@ fn draft_values(
     model: &DraftedMuse,
     blocks: &mut [(&mut Sequence, u32)],
 ) -> Vec<Vec<f32>> {
-    let out = cache.draft(model, &gpu.engine, blocks).unwrap();
-    let out: Vec<&UnifiedTensor> = out.iter().collect();
+    let pass = cache.draft(model, &gpu.engine, blocks).unwrap();
+    assert_eq!(pass.included.len(), blocks.len());
+    let out: Vec<&UnifiedTensor> = pass.tensors.iter().collect();
     pollster::block_on(UnifiedTensor::read_many(&gpu.ctx, &out)).unwrap()
 }
 
@@ -1235,7 +1249,7 @@ fn a_draft_head_proposes_what_the_reference_proposes() {
                 .unwrap()
                 .is_none());
             for part in parts {
-                cache.advance(part.sequence, part.ids);
+                cache.advance(part.sequence, part.ids).unwrap();
             }
             let last: Vec<u32> = at.iter().map(|&at| tokens[at as usize]).collect();
             let mut blocks: Vec<_> = sequences.iter_mut().zip(last.iter().copied()).collect();
@@ -1343,14 +1357,14 @@ fn drafted_replies(
             }
             if chat.ids.len() == chat.prompt {
                 chat.ids.push(best(rows.next().unwrap()));
-                cache.advance(&mut chat.sequence, ids);
+                cache.advance(&mut chat.sequence, ids).unwrap();
                 continue;
             }
             let given: Vec<u32> = rows.by_ref().take(ids.len()).map(best).collect();
             let taken = given.iter().zip(&ids[1..]).take_while(|(a, b)| a == b);
             let taken = taken.count();
             chat.ids.extend(&given[..=taken]);
-            cache.advance(&mut chat.sequence, &ids[..=taken]);
+            cache.advance(&mut chat.sequence, &ids[..=taken]).unwrap();
         }
         rounds += 1;
     }
@@ -1374,7 +1388,8 @@ fn replies_with_a_draft_head_are_those_without_one() {
         let whole = |ids: &[u32]| {
             let logits = model
                 .muse
-                .forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None);
+                .forward_last_row(&gpu.ctx, &gpu.engine, ids, 0, None)
+                .unwrap();
             read(&gpu, &logits)
         };
         // One prompt that fills most of a page, one longer than the head's window, and
@@ -1414,7 +1429,7 @@ fn replies_with_a_draft_head_are_those_without_one() {
                 logits: Wanted::None,
             }];
             cache.run(&model, &gpu.engine, &mut part).unwrap();
-            cache.advance(&mut sequence, &before[kept..]);
+            cache.advance(&mut sequence, &before[kept..]).unwrap();
             let values = draft_values(&gpu, cache, &model, &mut [(&mut sequence, *last)]);
             cache.finish(sequence);
             (values, kept)

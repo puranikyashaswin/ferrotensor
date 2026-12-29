@@ -19,7 +19,8 @@ use crate::paged::{LayerShape, PagedModel, StateShape, StateStep, Step};
 use crate::{Attention, Linear, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{
-    ComputeEngine, DeltaDims, ExpertSlots, GateAct, RowPicks, UnifiedTensor, WgpuContext,
+    ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct, RowPicks, UnifiedTensor,
+    WgpuContext,
 };
 use safetensors::Dtype;
 use std::sync::Arc;
@@ -145,7 +146,10 @@ impl DeltaNet {
 }
 
 /// What moves information from one token to the next in a layer.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "models hold at most a few dozen layers; boxing adds indirection on every forward step"
+)]
 pub enum Mixer {
     /// Attention over the keys and values in the cache.
     Attention(Attention),
@@ -175,7 +179,10 @@ impl Experts {
 }
 
 /// The feed-forward of a layer.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "models hold at most a few dozen layers; boxing adds indirection on every forward step"
+)]
 pub enum FeedForward {
     /// One for every token.
     Dense(MLP),
@@ -216,6 +223,103 @@ impl Qwen35Model {
     pub fn has_experts(&self) -> bool {
         let experts = |layer: &Qwen35Layer| matches!(layer.mlp, FeedForward::Experts(_));
         self.layers.iter().any(experts)
+    }
+
+    fn has_linear_dtype(&self, dtype: DType) -> bool {
+        let is = |linear: &Linear| linear.weight.data.dtype == dtype;
+        let in_layer = |layer: &Qwen35Layer| {
+            let mixer_hit = match &layer.mixer {
+                Mixer::Attention(attn) => {
+                    is(&attn.q_proj)
+                        || is(&attn.k_proj)
+                        || is(&attn.v_proj)
+                        || is(&attn.o_proj)
+                        || attn.out_gate.as_ref().is_some_and(is)
+                }
+                Mixer::Delta(delta) => {
+                    is(&delta.in_qkv) || is(&delta.in_z) || is(&delta.in_ba) || is(&delta.out_proj)
+                }
+            };
+            let mlp_hit = match &layer.mlp {
+                FeedForward::Dense(mlp) => {
+                    mlp.gate_proj.as_ref().is_some_and(is) || is(&mlp.up_proj) || is(&mlp.down_proj)
+                }
+                FeedForward::Experts(experts) => is(&experts.router),
+            };
+            mixer_hit || mlp_hit
+        };
+        self.layers.iter().any(in_layer) || self.lm_head.iter().any(is)
+    }
+
+    pub(crate) fn has_q4_weights(&self) -> bool {
+        let q4_experts = self.layers.iter().any(|layer| {
+            matches!(
+                &layer.mlp,
+                FeedForward::Experts(experts)
+                    if matches!(experts.slots.encoding(), ExpertEncoding::Q4 { .. })
+            )
+        });
+        q4_experts || self.has_linear_dtype(DType::Q4)
+    }
+
+    pub(crate) fn has_q8_weights(&self) -> bool {
+        self.has_linear_dtype(DType::Q8)
+    }
+
+    /// Checks whether the logits projections for `rows` output rows fit the device limits:
+    /// only the widest split `lm_head` part is held to `max_binding` (each part's matmul
+    /// binds only its own output), while the joined `[rows, vocab]` buffer is held to
+    /// `max_buffer` (parts are joined by buffer copies).
+    ///
+    /// # Errors
+    /// Returns an error if the byte count overflows or exceeds either limit.
+    pub fn check_logits_fit_with(
+        &self,
+        rows: usize,
+        max_binding: u64,
+        max_buffer: u64,
+    ) -> Result<(), String> {
+        let mut total_vocab: usize = 0;
+        let mut widest_part: usize = 0;
+        for part in &self.lm_head {
+            let cols = part.out_features();
+            widest_part = widest_part.max(cols);
+            total_vocab = total_vocab
+                .checked_add(cols)
+                .ok_or_else(|| "vocabulary size overflows".to_string())?;
+        }
+        let part_bytes = (rows as u64)
+            .checked_mul(widest_part as u64)
+            .and_then(|elems| elems.checked_mul(4))
+            .ok_or_else(|| {
+                format!("logits part byte size overflows for {rows} rows x {widest_part} cols")
+            })?;
+        if part_bytes > max_binding {
+            return Err(format!(
+                "logits part for {rows} rows x {widest_part} cols requires {part_bytes} bytes, \
+                 exceeding storage binding limit {max_binding}"
+            ));
+        }
+        let total_bytes = (rows as u64)
+            .checked_mul(total_vocab as u64)
+            .and_then(|elems| elems.checked_mul(4))
+            .ok_or_else(|| {
+                format!("logits byte size overflows for {rows} rows x {total_vocab} vocab")
+            })?;
+        if total_bytes > max_buffer {
+            return Err(format!(
+                "logits for {rows} rows x {total_vocab} vocab require {total_bytes} bytes, \
+                 exceeding buffer limit {max_buffer}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_logits_fit(&self, ctx: &WgpuContext, rows: usize) -> Result<(), String> {
+        let limits = ctx.device.limits();
+        let max_buffer = limits.max_buffer_size;
+        let max_binding = limits.max_storage_buffer_binding_size.min(max_buffer);
+        self.check_logits_fit_with(rows, max_binding, max_buffer)
     }
 }
 
@@ -261,7 +365,7 @@ impl PagedModel for Qwen35Model {
             let mixed = match &layer.mixer {
                 Mixer::Attention(attn) => {
                     attentions += 1;
-                    attn.forward_paged(engine, &normed, step.layer(attentions - 1))
+                    attn.forward_paged(engine, &normed, step.layer(attentions - 1)?)?
                 }
                 Mixer::Delta(delta) => {
                     states += 1;
@@ -282,12 +386,19 @@ impl PagedModel for Qwen35Model {
             }
         }
         // A prompt is spared the vocabulary-sized product of its other rows.
-        if outputs.len() < ids.len() {
-            match Tensor::gather_rows(&x, outputs, engine) {
-                Some(rows) if !outputs.is_empty() => x = rows,
-                _ => return Ok(x),
-            }
+        if outputs.is_empty() {
+            return Ok(x);
         }
+        if outputs.len() < ids.len() {
+            x = Tensor::gather_rows(&x, outputs, engine).ok_or_else(|| {
+                format!(
+                    "cannot gather {} output rows from hidden shape {:?}",
+                    outputs.len(),
+                    x.data.shape
+                )
+            })?;
+        }
+        self.check_logits_fit(&x.ctx, outputs.len())?;
         let normed = self.norm.forward(engine, &x);
         let parts = self
             .lm_head

@@ -39,6 +39,8 @@ pub struct Qwen35TextConfig {
     pub rotary_dim: usize,
     /// The RoPE base frequency.
     pub rope_theta: f64,
+    /// Whether the attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`) carry biases.
+    pub attention_bias: bool,
 }
 
 /// The sizes of a Gated DeltaNet layer.
@@ -86,12 +88,15 @@ struct Fields {
     #[serde(default)]
     layer_types: Vec<String>,
     attn_output_gate: Option<bool>,
+    attention_bias: Option<bool>,
     output_gate_type: Option<String>,
     use_sliding_window: Option<bool>,
     rope_parameters: Option<Rope>,
     rope_scaling: Option<serde_json::Value>,
     rope_theta: Option<f64>,
+    partial_rotary_factor: Option<f64>,
     num_experts: Option<usize>,
+    num_local_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
     moe_intermediate_size: Option<usize>,
     shared_expert_intermediate_size: Option<usize>,
@@ -130,7 +135,18 @@ impl Fields {
 
     /// The experts, whose weights the model divides by their sum when `normalised`.
     fn experts(&self, normalised: bool) -> Result<Option<ExpertsConfig>, String> {
-        let Some(count) = self.num_experts.filter(|n| *n > 0) else {
+        if let (Some(a), Some(b)) = (self.num_experts, self.num_local_experts) {
+            if a != b {
+                return Err(format!(
+                    "num_experts ({a}) and num_local_experts ({b}) disagree"
+                ));
+            }
+        }
+        let Some(count) = self
+            .num_experts
+            .or(self.num_local_experts)
+            .filter(|n| *n > 0)
+        else {
             return Ok(None);
         };
         let sizes = self.num_experts_per_tok.zip(self.moe_intermediate_size);
@@ -160,7 +176,7 @@ impl Fields {
     }
 
     /// The RoPE base frequency and the share of a head that is turned.
-    fn rope(&self) -> Result<(f64, f64), String> {
+    fn rope(&self, gated: bool) -> Result<(f64, f64), String> {
         let none = Rope::default();
         let rope = self.rope_parameters.as_ref().unwrap_or(&none);
         let kind = rope.rope_type.as_deref().unwrap_or("default");
@@ -169,7 +185,13 @@ impl Fields {
         }
         let theta = rope.rope_theta.or(self.rope_theta);
         let theta = theta.ok_or("rope_theta is not set")?;
-        Ok((theta, rope.partial_rotary_factor.unwrap_or(1.0)))
+        // transformers defaults Qwen3.5 (gated) to 0.25 and Qwen3-MoE to 1.0.
+        let default_rotary = if gated { 0.25 } else { 1.0 };
+        let turned = rope
+            .partial_rotary_factor
+            .or(self.partial_rotary_factor)
+            .unwrap_or(default_rotary);
+        Ok((theta, turned))
     }
 }
 
@@ -217,9 +239,11 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
     }
     let recurrent = fields.recurrent(decoder.num_hidden_layers, gated);
     let recurrent = recurrent.map_err(bad)?;
-    let normalised = gated || fields.norm_topk_prob == Some(true);
+    // Qwen3.5 MoE omits norm_topk_prob because its router always normalises, but an explicit
+    // `false` must still be refused; Qwen3-MoE requires explicit `true`.
+    let normalised = fields.norm_topk_prob.unwrap_or(gated);
     let experts = fields.experts(normalised).map_err(bad)?;
-    let (rope_theta, turned) = fields.rope().map_err(bad)?;
+    let (rope_theta, turned) = fields.rope(gated).map_err(bad)?;
     if !turned.is_finite() || !(0.0..=1.0).contains(&turned) {
         return Err(bad(format!(
             "partial_rotary_factor {turned} must be finite and in 0..=1"
@@ -259,6 +283,7 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
         experts,
         rotary_dim,
         rope_theta,
+        attention_bias: fields.attention_bias.unwrap_or(false),
     };
     Ok((decoder, model))
 }
@@ -417,5 +442,69 @@ mod tests {
             let error = read(&config).unwrap_err();
             assert!(error.contains(says), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn partial_rotary_factor_defaults_to_quarter_and_reads_top_level() {
+        let mut omitted = text();
+        omitted["rope_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partial_rotary_factor");
+        let (_, model) = read(&omitted).unwrap();
+        assert_eq!(
+            model.rotary_dim, 64,
+            "Qwen3.5 default partial_rotary_factor"
+        );
+
+        let mut top = omitted;
+        top["partial_rotary_factor"] = json!(0.5);
+        let (_, model) = read(&top).unwrap();
+        assert_eq!(model.rotary_dim, 128, "top-level partial_rotary_factor");
+
+        let (_, q3) = read(&qwen3_with_experts()).unwrap();
+        assert_eq!(
+            q3.rotary_dim, 128,
+            "Qwen3-MoE default partial_rotary_factor"
+        );
+    }
+
+    #[test]
+    fn qwen35_moe_refuses_unnormalised_topk_prob() {
+        let mut config = text();
+        let fields = config.as_object_mut().unwrap();
+        for (name, value) in [
+            ("model_type", json!("qwen3_5_moe_text")),
+            ("num_experts", json!(12)),
+            ("num_experts_per_tok", json!(3)),
+            ("moe_intermediate_size", json!(64)),
+            ("shared_expert_intermediate_size", json!(64)),
+            ("norm_topk_prob", json!(false)),
+        ] {
+            fields.insert(name.into(), value);
+        }
+        let err = read(&config).unwrap_err();
+        assert!(err.contains("add up to 1"), "{err}");
+    }
+
+    #[test]
+    fn qwen3_moe_reads_num_local_experts() {
+        let mut config = qwen3_with_experts();
+        let fields = config.as_object_mut().unwrap();
+        fields.remove("num_experts");
+        fields.insert("num_local_experts".into(), json!(128));
+        let (_, model) = read(&config).unwrap();
+        assert_eq!(model.experts.unwrap().count, 128);
+
+        let mut both = config.clone();
+        both["num_experts"] = json!(128);
+        assert_eq!(read(&both).unwrap().1.experts.unwrap().count, 128);
+        both["num_experts"] = json!(64);
+        assert!(read(&both).unwrap_err().contains("disagree"));
+
+        let mut biased = text();
+        biased["attention_bias"] = json!(true);
+        assert!(read(&biased).unwrap().1.attention_bias);
+        assert!(!read(&text()).unwrap().1.attention_bias);
     }
 }

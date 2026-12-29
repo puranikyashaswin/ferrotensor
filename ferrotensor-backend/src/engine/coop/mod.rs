@@ -848,6 +848,12 @@ impl ComputeEngine {
         self.coop.as_ref().map_or(0, |c| c.dispatches.load(Relaxed))
     }
 
+    pub(in crate::engine) fn record_coop_dispatch(&self) {
+        if let Some(coop) = self.coop.as_ref() {
+            coop.dispatches.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Staging threads of the cooperative-matrix matmul that met an input
     /// value beyond the f16 range (or NaN) since the engine was created; 0
     /// without the kernel. Reading it waits for the GPU.

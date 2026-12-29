@@ -52,7 +52,8 @@ KINDS = {
                    "norm_topk_prob": True, "decoder_sparse_step": 1, "mlp_only_layers": [], "rope_theta": 10000.0,
                    "rope_scaling": None, "use_sliding_window": False, "sliding_window": None}),
 }
-TOKENS = 90
+# Spans 3 KV pages (PAGE = 128) so automatic CI checks exercise multi-page attention and chunking.
+TOKENS = 300
 
 
 def model_of(kind, text):
@@ -83,11 +84,28 @@ def stored(kind, name, w):
     return parts
 
 
+def q4_roundtrip_rows(w, group=64):
+    """Matches ferrotensor_backend::q4::quantize_rows + dequantize with Q4Group::DEFAULT."""
+    shape = w.shape
+    v = w.float().contiguous().view(-1, group)
+    mn = v.min(dim=1, keepdim=True).values
+    mx = v.max(dim=1, keepdim=True).values
+    s16 = ((mx - mn) / 15.0).half().float()
+    m16 = mn.half().float()
+    scaled = torch.where(s16 > 0, (v - m16) / s16, torch.zeros_like(v))
+    # Rust f32::round rounds halfway away from zero; compute in f64 so 0.49999997 + 0.5 does not round to 1.
+    q = torch.sign(scaled) * torch.floor(scaled.abs().double() + 0.5)
+    q = q.float().clamp(0.0, 15.0)
+    return (q * s16 + m16).view(shape)
+
+
 def tiny(out, kind):
     torch.manual_seed(20261222)
     text = KINDS[kind][2]
     model = model_of(kind, text)
     state = {}
+    q4_params = {}
+    steers = ("in_proj_a.", "in_proj_b.", ".gate.", "expert_gate.", "conv1d.")
     for name, p in model.named_parameters():
         short = name.rsplit(".", 2)[-2:]
         if name.endswith("A_log"):
@@ -108,13 +126,33 @@ def tiny(out, kind):
         w = w.half().float() if "expert" in name else w.float()
         p.data = w.double()
         state.update(stored(kind, name, w))
+        kept = w.ndim < 2 or any(part in name for part in steers)
+        q4_params[name] = q4_roundtrip_rows(w).double() if (".layers." in name and not kept) else w.double()
     save_file({k: v.contiguous() for k, v in state.items()}, out / "model.safetensors")
     released = text if kind == "qwen3_moe" else {"model_type": kind, "tie_word_embeddings": False, "text_config": text}
     (out / "config.json").write_text(json.dumps(released, indent=1))
     ids = torch.randint(0, text["vocab_size"], (TOKENS,)).tolist()
     logits = logits_of(model, ids)
-    save_file({"ids": torch.tensor(ids), "logits": logits.contiguous()}, out / "expected.safetensors")
-    print(f"{kind}: {len(state)} tensors, {TOKENS} tokens, largest logit {logits.abs().max():.2f}")
+    model.load_state_dict(q4_params, strict=True)
+    logits_q4 = logits_of(model, ids)
+    model_f32 = model_of(kind, text).float()
+    model_f32.load_state_dict({k: v.float() for k, v in q4_params.items()}, strict=True)
+    logits_q4_f32 = logits_of(model_f32, ids).double()
+    denom = max(float(logits_q4.abs().max().item()), 1e-12)
+    q4_f32_rel = float((logits_q4_f32 - logits_q4).abs().max().item()) / denom
+    save_file(
+        {
+            "ids": torch.tensor(ids),
+            "logits": logits.contiguous(),
+            "logits_q4": logits_q4.contiguous(),
+            "q4_f32_rel": torch.tensor([q4_f32_rel], dtype=torch.float64),
+        },
+        out / "expected.safetensors",
+    )
+    print(
+        f"{kind}: {len(state)} tensors, {TOKENS} tokens, largest logit {logits.abs().max():.2f}, "
+        f"q4 f32-vs-f64 {q4_f32_rel:.2e}"
+    )
 
 
 def released(out, folder, ids):
