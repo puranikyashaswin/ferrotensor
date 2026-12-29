@@ -60,16 +60,13 @@ pub fn validate_config_model_type(
     }
 }
 
-/// Returns whether the base model's tokenizer prepends BOS on `encode` and its
-/// `(bos_token_id, bos_token_str)` if available.
-pub(crate) fn base_tokenizer_bos(model_dir: &Path) -> (bool, Option<(u32, String)>) {
+/// Returns the `(bos_token_id, bos_token_str)` prepended by the base model's
+/// tokenizer post-processor on `encode`, if any.
+pub(crate) fn base_tokenizer_bos(model_dir: &Path) -> Option<(u32, String)> {
     let Ok(tok) = Tokenizer::from_file(model_dir.join("tokenizer.json")) else {
-        return (false, None);
+        return None;
     };
-    match tok.prepended_bos_token() {
-        Some((id, s)) => (true, Some((id, s.to_string()))),
-        None => (false, None),
-    }
+    tok.prepended_bos_token().map(|(id, s)| (id, s.to_string()))
 }
 
 /// Returns the Jinja chat template to supply when the base model has no chat
@@ -93,38 +90,31 @@ pub(crate) fn resolve_training_chat_template(
         .map(|t| t.jinja_with_bos(prepend_bos))
 }
 
-fn value_has_chat_template(value: &serde_json::Value) -> bool {
-    crate::gguf::extract_chat_template_str(value).is_some()
-}
-
+/// Whether `model_dir` already ships a chat template in any form, including
+/// `chat_template.jinja` (even empty or non-UTF-8), `chat_template.json` (even
+/// broken JSON or named-only), an unreadable/broken `tokenizer_config.json`, or
+/// a non-null `"chat_template"` key in `tokenizer_config.json` (including a
+/// `tool_use`-only list, object, or empty string).
+///
+/// When this returns `true`, `merge_adapter` preserves every base template file
+/// byte-for-byte.
 pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
-    let jinja = model_dir.join("chat_template.jinja");
-    if jinja.is_file() {
-        match std::fs::read_to_string(&jinja) {
-            Ok(s) if !s.trim().is_empty() => return true,
-            Ok(_) => {}
-            Err(e) => eprintln!("warning: cannot read {}: {e}", jinja.display()),
-        }
-    }
-    let template_json = model_dir.join("chat_template.json");
-    if let Ok(text) = std::fs::read_to_string(&template_json) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            let has_template = v
-                .get("chat_template")
-                .map_or_else(|| value_has_chat_template(&v), value_has_chat_template);
-            if has_template {
-                return true;
-            }
-        }
+    if model_dir.join("chat_template.jinja").exists()
+        || model_dir.join("chat_template.json").exists()
+    {
+        return true;
     }
     let cfg_path = model_dir.join("tokenizer_config.json");
-    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+    if !cfg_path.exists() {
         return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return true;
     };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("chat_template").map(value_has_chat_template))
-        .unwrap_or(false)
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return true;
+    };
+    v.get("chat_template").is_some_and(|val| !val.is_null())
 }
 
 /// Name of the weights file [`merge_adapter`] writes.
@@ -877,11 +867,12 @@ pub fn merge_adapter(
     })?;
 
     let base_has_template = base_dir_has_chat_template(model_dir);
-    let (prepend_bos, bos_info) = if base_has_template {
-        (false, None)
+    let bos_info = if base_has_template {
+        None
     } else {
         base_tokenizer_bos(model_dir)
     };
+    let prepend_bos = bos_info.is_some();
     let override_jinja =
         resolve_training_chat_template(Some(adapter), base_has_template, prepend_bos);
 
@@ -906,7 +897,7 @@ pub fn merge_adapter(
                 "chat_template".to_string(),
                 serde_json::Value::String(jinja.to_string()),
             );
-            if prepend_bos && obj.get("bos_token").is_none_or(serde_json::Value::is_null) {
+            if obj.get("bos_token").is_none_or(serde_json::Value::is_null) {
                 if let Some((_, bos_str)) = &bos_info {
                     obj.insert(
                         "bos_token".to_string(),
@@ -915,10 +906,6 @@ pub fn merge_adapter(
                 }
             }
             std::fs::write(out_dir.join(name), serde_json::to_string_pretty(&tok_cfg)?)?;
-        } else if matches!(name, "chat_template.jinja" | "chat_template.json")
-            && override_jinja.is_some()
-        {
-            // Omit stale base chat template files when writing the training template.
         } else if from.is_file() {
             std::fs::copy(&from, out_dir.join(name))?;
         }

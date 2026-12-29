@@ -285,6 +285,7 @@ pub(super) enum Stmt {
     /// `{% filter name %}...{% endfilter %}`
     FilterBlock(Expr, Vec<Stmt>),
     With(Vec<(Target, Expr)>, Vec<Stmt>),
+    Generation(Vec<Stmt>),
     Macro(Arc<Macro>),
     Break,
     Continue,
@@ -765,7 +766,7 @@ impl Parser {
             // Marks the reply for training code; it prints what it holds.
             "generation" => {
                 t.end()?;
-                out.push(Stmt::With(Vec::new(), self.block("endgeneration")?));
+                out.push(Stmt::Generation(self.block("endgeneration")?));
             }
             other => return error(t.line, format!("the tag {other:?} is not supported")),
         }
@@ -1215,6 +1216,9 @@ impl Tokens {
                 }
             }
             first = false;
+            if args.positional.len() + args.named.len() >= MAX_CHAIN {
+                return error(self.line, "too many arguments in a call");
+            }
             let named = matches!(self.tokens.get(1), Some(Token::Op("=")));
             if named {
                 let name = self.name()?.into();
