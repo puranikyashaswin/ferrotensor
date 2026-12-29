@@ -321,30 +321,37 @@ impl ModelShape {
 /// `limit` bytes of one buffer (`max_storage_buffer_binding_size`), or `None`
 /// when it can. `lm_head` multiplies by its whole weight in one binding, in
 /// training and in decoding, and it is the largest weight of a decoder: the
-/// vocabulary is wider than the MLP. The frozen embedding table of the same size
-/// is looked up on the host. The device is opened with the limit its adapter
-/// reports and wgpu refuses a larger binding, so nothing that would run is
-/// refused here.
+/// vocabulary is wider than the MLP. With a 4-bit `lm_head` its largest buffer
+/// is the codes, at 4 bits per weight, and the frozen embedding table of the
+/// same size is looked up on the host. The device is opened with the limit its
+/// adapter reports and wgpu refuses a larger binding, so nothing that would run
+/// is refused here.
 pub(crate) fn too_large_to_bind(
     shape: &ModelShape,
     precision: Precision,
+    q4_head: bool,
     limit: u64,
 ) -> Option<String> {
-    let bytes = |shape: &ModelShape, precision: Precision| {
+    let bytes = |shape: &ModelShape, precision: Precision, q4_head: bool| {
         let weights = shape.vocab as f64 * shape.hidden as f64;
-        (weights * precision.lm_head_bytes_per_weight()).ceil() as u64
+        let per_weight = if precision == Precision::Q4 && q4_head {
+            0.5
+        } else {
+            precision.lm_head_bytes_per_weight()
+        };
+        (weights * per_weight).ceil() as u64
     };
-    let needs = bytes(shape, precision);
+    let needs = bytes(shape, precision, q4_head);
     if needs <= limit {
         return None;
     }
     let mut advice = Vec::new();
-    if precision == Precision::F32 && bytes(shape, Precision::F16) <= limit {
+    if precision == Precision::F32 && bytes(shape, Precision::F16, false) <= limit {
         advice.push("train an adapter without --f32-weights".to_string());
     }
     if let Some(smaller) = ModelShape::documented()
         .iter()
-        .rfind(|smaller| bytes(smaller, precision) <= limit)
+        .rfind(|smaller| bytes(smaller, precision, q4_head) <= limit)
     {
         advice.push(format!(
             "use a model with a smaller vocabulary or width, such as HuggingFaceTB/{}",
@@ -546,6 +553,8 @@ pub struct Pinned {
     pub checkpointing: Option<Checkpointing>,
     /// `--head-memory-mib` in bytes [the trainer's default].
     pub head_bytes: Option<u64>,
+    /// Whether `lm_head` is stored at 4 bits.
+    pub q4_head: bool,
 }
 
 /// A chosen configuration and whether it fits the budget.
@@ -1440,7 +1449,9 @@ fn plan_model(
             "--checkpoint-blocks took 19% to 39% more time per step in the measured runs".into(),
         );
     }
-    let too_large = |precision| limit.and_then(|limit| too_large_to_bind(&shape, precision, limit));
+    let too_large = |precision| {
+        limit.and_then(|limit| too_large_to_bind(&shape, precision, pinned.q4_head, limit))
+    };
     let unbindable = too_large(precision);
     if !plan.fits && precision == Precision::F16 {
         let q8 = choose_for(
@@ -1527,7 +1538,8 @@ fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned, limit: Opti
     let mut notes = Vec::new();
     for shape in ModelShape::documented() {
         let mut plan = choose(&shape, budget_mib, args.weights, args.lora_rank, pinned);
-        let unbindable = limit.and_then(|limit| too_large_to_bind(&shape, args.weights, limit));
+        let unbindable =
+            limit.and_then(|limit| too_large_to_bind(&shape, args.weights, false, limit));
         plan.fits &= unbindable.is_none();
         notes.extend(unbindable);
         any_fits |= plan.fits;
@@ -1876,7 +1888,7 @@ mod tests {
         let llama = shape("llama", 2048, 128_256);
         let (llvmpipe, h100) = (134_217_728, 2_147_483_644);
         assert_eq!(
-            too_large_to_bind(&qwen, Precision::F16, llvmpipe).as_deref(),
+            too_large_to_bind(&qwen, Precision::F16, false, llvmpipe).as_deref(),
             Some(
                 "Qwen/Qwen2.5-0.5B-Instruct cannot run on this GPU: its lm_head.weight (151936 x \
                  896, f16) takes 272269312 bytes, and a shader here reads at most 134217728 bytes \
@@ -1885,7 +1897,7 @@ mod tests {
             )
         );
         let refused = |shape: &ModelShape, precision, limit| {
-            too_large_to_bind(shape, precision, limit).is_some()
+            too_large_to_bind(shape, precision, false, limit).is_some()
         };
         assert!(refused(&llama, Precision::Q4, 525_336_575));
         assert!(!refused(&llama, Precision::Q4, 525_336_576));
@@ -1900,10 +1912,27 @@ mod tests {
         // SmolLM2-360M takes 94 MB in f16 and 189 MB in f32.
         let small = smollm2("SmolLM2-360M");
         assert!(!refused(&small, Precision::F16, llvmpipe));
-        let why = too_large_to_bind(&small, Precision::F32, llvmpipe);
+        let why = too_large_to_bind(&small, Precision::F32, false, llvmpipe);
         assert!(why.is_some_and(
             |w| w.contains("; train an adapter without --f32-weights, or use a model")
         ));
+    }
+
+    #[test]
+    fn a_q4_head_needs_its_codes_bound_not_its_f16_size() {
+        let shape = ModelShape {
+            name: "qwen".to_string(),
+            hidden: 896,
+            vocab: 151_936,
+            ..smollm2("SmolLM2-135M")
+        };
+        let head = 151_936 * 896;
+        let f16 = head * 2;
+        let q4_codes = head / 2;
+        assert!(too_large_to_bind(&shape, Precision::Q4, false, q4_codes).is_some());
+        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes).is_none());
+        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes - 1).is_some());
+        assert!(f16 > q4_codes);
     }
 
     #[test]

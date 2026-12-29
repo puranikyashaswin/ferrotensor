@@ -151,13 +151,23 @@ impl Licence {
                 continue;
             }
             in_list = false;
-            match line.split_once(':') {
-                Some(("license", value)) => {
-                    found.ids.extend(scalar(value));
-                    in_list = found.ids.is_empty();
-                }
-                Some(("license_name", value)) => found.name = scalar(value),
-                Some(("license_link", value)) => found.link = scalar(value),
+            // An indented key belongs to something else.
+            if line.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            match scalar(key).as_deref() {
+                Some("license") => match scalar_list(value) {
+                    Some(ids) => found.ids.extend(ids),
+                    None => {
+                        found.ids.extend(scalar(value));
+                        in_list = found.ids.is_empty();
+                    }
+                },
+                Some("license_name") => found.name = scalar(value),
+                Some("license_link") => found.link = scalar(value),
                 _ => {}
             }
         }
@@ -178,14 +188,60 @@ impl Licence {
     }
 }
 
-/// A YAML scalar without its quotes; `None` when it is empty.
+/// A YAML scalar without its quotes or trailing comment; `None` when empty.
 fn scalar(value: &str) -> Option<String> {
-    let value = value.trim();
+    let value = strip_comment(value).trim();
     let quoted = ['"', '\'']
         .iter()
         .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q));
     let value = quoted.unwrap_or(value).trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The ids of an inline list such as `[mit, apache-2.0]`, or `None` when the
+/// value is not one.
+fn scalar_list(value: &str) -> Option<Vec<String>> {
+    let value = strip_comment(value).trim();
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?;
+    Some(inner.split(',').filter_map(scalar).collect())
+}
+
+/// `value` without a trailing `#` comment that follows whitespace outside
+/// quotes.
+fn strip_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after_space = false;
+    for (index, c) in value.char_indices() {
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quote = None;
+                }
+                after_space = false;
+                continue;
+            }
+            Some(_) => {
+                if c == '\'' {
+                    quote = None;
+                }
+                after_space = false;
+                continue;
+            }
+            None => {}
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '#' if after_space => return &value[..index],
+            _ => {}
+        }
+        after_space = c.is_whitespace();
+    }
+    value
 }
 
 /// The model that was fine-tuned.
@@ -468,20 +524,74 @@ pub(crate) fn is_ours(card: &str) -> bool {
 ///
 /// Exit code 2 when it holds something else.
 pub(crate) fn check_replaceable(merged: &Path) -> Result<()> {
-    let empty = match std::fs::read_dir(merged) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(unmet(format!("cannot use {}: {e}", merged.display()))),
+    let cannot_use = |e: std::io::Error| unmet(format!("cannot use {}: {e}", merged.display()));
+    let entries = match std::fs::read_dir(merged) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(cannot_use(e)),
     };
+    let mut others = Vec::new();
+    let mut empty = true;
+    for entry in entries {
+        let entry = entry.map_err(cannot_use)?;
+        empty = false;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !written_by_finetune(&name) || !entry.file_type().map_err(cannot_use)?.is_file() {
+            others.push(name);
+        }
+    }
     let ours = |bytes: Vec<u8>| is_ours(&String::from_utf8_lossy(&bytes));
-    if empty || std::fs::read(merged.join("README.md")).is_ok_and(ours) {
+    if empty || others.is_empty() && std::fs::read(merged.join("README.md")).is_ok_and(ours) {
         return Ok(());
     }
+    let which = others
+        .iter()
+        .min()
+        .map_or(String::new(), |name| format!(" ({name})"));
     Err(unmet(format!(
-        "{} holds files that finetune did not write, and the merged model goes there; move them \
-         away, choose another --out, or pass --no-merge",
+        "{} holds files that finetune did not write{which}, and the merged model goes there; move \
+         them away, choose another --out, or pass --no-merge",
         merged.display()
     )))
+}
+
+/// Whether `name` is one that `merge_adapter` or `write_merged` writes into
+/// the merged model folder, or the one that Finder leaves in it.
+fn written_by_finetune(name: &str) -> bool {
+    const COPIED: [&str; 11] = [
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "vocab.json",
+        "merges.txt",
+        "chat_template.jinja",
+        "chat_template.json",
+    ];
+    if matches!(
+        name,
+        "README.md" | ".DS_Store" | "model.safetensors" | "model.safetensors.index.json"
+    ) || crate::hub_download::LICENCE_FILES.contains(&name)
+        || COPIED.contains(&name)
+    {
+        return true;
+    }
+    let Some(rest) = name
+        .strip_prefix("model-")
+        .and_then(|name| name.strip_suffix(".safetensors"))
+    else {
+        return false;
+    };
+    let Some((first, last)) = rest.split_once("-of-") else {
+        return false;
+    };
+    first.len() == 5
+        && last.len() == 5
+        && first.bytes().all(|c| c.is_ascii_digit())
+        && last.bytes().all(|c| c.is_ascii_digit())
 }
 
 /// Adds a heading and a table of two columns.
@@ -562,6 +672,23 @@ mod tests {
             of("---\nlicense:\n- mit\n- apache-2.0\ntags:\n- z\n---\n").ids,
             ["mit", "apache-2.0"]
         );
+        assert_eq!(
+            of("---\nlicense: [mit, apache-2.0]\n---\n").ids,
+            ["mit", "apache-2.0"]
+        );
+        assert_eq!(
+            of("---\nlicense: apache-2.0 # Apache 2.0\n---\n").ids,
+            ["apache-2.0"]
+        );
+        assert_eq!(
+            of("---\nlicense:\n- mit # MIT\n- apache-2.0 # Apache\n---\n").ids,
+            ["mit", "apache-2.0"]
+        );
+        assert_eq!(
+            of("---\n\"license\": mit\n'license': apache-2.0\n---\n").ids,
+            ["mit", "apache-2.0"]
+        );
+        assert_eq!(of("---\nlicense: apache#2.0\n---\n").ids, ["apache#2.0"]);
         // A nested key belongs to something else.
         assert_eq!(of("---\ndata:\n  license: mit\n---\n"), Licence::default());
         assert_eq!(of("# A card\nlicense: mit\n"), Licence::default());

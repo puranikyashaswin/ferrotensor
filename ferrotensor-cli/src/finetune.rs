@@ -100,6 +100,7 @@ fn pinned(args: &TrainArgs, user_set: UserSet) -> Result<Pinned> {
             .transpose()?,
         checkpointing: args.checkpoint_blocks.then_some(Checkpointing::Blocks),
         head_bytes: args.head_memory_mib.map(crate::head_memory_bytes),
+        q4_head: q4_head(&args.model),
     })
 }
 
@@ -333,10 +334,9 @@ fn fetch_model(
         model.id(),
         model.cache_dir().display()
     ));
-    let dir = match cached {
-        Some(dir) => dir,
-        None => model.fetch_small_files()?,
-    };
+    // A cached snapshot whose weights are missing may come from an interrupted
+    // download, so its small files may be incomplete too.
+    let dir = model.fetch_small_files()?;
     crate::model_id::pin(model.id(), &dir);
     let checked = check(args, no_merge)?;
     model.fetch_weights(&dir, hub_download::stated_weight_bytes(&dir)?)?;
@@ -371,7 +371,15 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     }
     let not_merged = why_not_merged(args, no_merge, &model);
     if not_merged.is_none() {
-        model_card::check_replaceable(&args.out.join(MERGED_DIR))?;
+        let merged = args.out.join(MERGED_DIR);
+        for path in std::iter::once(&args.model.model)
+            .chain(std::iter::once(&args.data.data))
+            .chain(args.eval_data.iter())
+            .chain(args.resume.iter())
+        {
+            check_not_inside_merged(path, &merged)?;
+        }
+        model_card::check_replaceable(&merged)?;
     }
     // Training pads each micro-batch to its longest sequence, so the memory
     // follows the data, not --seq-len.
@@ -389,6 +397,30 @@ fn check(args: &TrainArgs, no_merge: bool) -> Result<Checked> {
     })
 }
 
+/// Refuses an input path inside `merged`, because [`write_merged`] removes
+/// that folder before it reads the model.
+///
+/// # Errors
+///
+/// Exit code 2 when the canonical path of `path` starts with the canonical
+/// path of `merged`; nothing when either cannot be canonicalized.
+fn check_not_inside_merged(path: &Path, merged: &Path) -> Result<()> {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return Ok(());
+    };
+    let Ok(merged) = std::fs::canonicalize(merged) else {
+        return Ok(());
+    };
+    if !path.starts_with(&merged) {
+        return Ok(());
+    }
+    Err(unmet(format!(
+        "{} is in {}, which finetune replaces; choose another --out or pass --no-merge",
+        path.display(),
+        merged.display()
+    )))
+}
+
 /// Checks that the GPU can bind the largest weight of the run, `limit` being the
 /// most bytes of one buffer that its shaders read.
 ///
@@ -403,10 +435,18 @@ pub(crate) fn check_binding(args: &TrainArgs, config: &Lfm2Config, limit: u64) -
         Precision::F32
     };
     let shape = ModelShape::from_config(args.model.model.display().to_string(), config);
-    match plan::too_large_to_bind(&shape, precision, limit) {
+    let q4_head = q4_head(&args.model);
+    match plan::too_large_to_bind(&shape, precision, q4_head, limit) {
         Some(why) => Err(unmet(why)),
         None => Ok(()),
     }
+}
+
+/// Whether `--q4-weights` with its selection stores `lm_head` at 4 bits.
+fn q4_head(model: &ModelArgs) -> bool {
+    model
+        .q4_selection()
+        .is_some_and(|selection| selection.selects("lm_head.weight"))
 }
 
 /// The precision of the frozen weights, and whether the user chose it.
@@ -845,6 +885,7 @@ mod tests {
                 grad_accum: None,
                 checkpointing: None,
                 head_bytes: None,
+                q4_head: false,
             }
         );
         let (args_ga, user_set_ga) = parse(&["--grad-accum", "2"]);

@@ -484,7 +484,7 @@ fn parse_q4_group(value: &str) -> std::result::Result<Q4Group, String> {
 
 impl ModelArgs {
     /// The 4-bit selection `--q4-weights` asks for, if it is given.
-    fn q4_selection(&self) -> Option<Q4Selection> {
+    pub(crate) fn q4_selection(&self) -> Option<Q4Selection> {
         self.q4_weights.then(|| {
             let default = Q4Selection::default();
             Q4Selection {
