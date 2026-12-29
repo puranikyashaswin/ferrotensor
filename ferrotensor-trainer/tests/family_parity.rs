@@ -4,8 +4,10 @@
 //! every layer), Qwen3 (per-head q/k norms and a different head size), Llama 3
 //! (scaled RoPE), Phi-3 (fused qkv and gate_up weights, a sliding window on
 //! every layer), Granite (embedding, residual, attention and logits scaling
-//! multipliers), SmolLM3 (a layer without RoPE) and GPT-2 (LayerNorm, learned positions, no RoPE, a fused
-//! `c_attn`, a plain GELU MLP, an odd vocabulary of 97).
+//! multipliers), SmolLM3 (a layer without RoPE), GPT-2 (LayerNorm, learned
+//! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
+//! of 97) and OPT (LayerNorm, learned positions with fixed offset 2, no RoPE, a
+//! plain ReLU MLP).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -71,6 +73,17 @@ const GPT2_LINEARS: &[&str] = &[
     "mlp.c_proj",
 ];
 
+/// OPT names its attention output projection `out_proj` and its plain MLP
+/// projections `fc1` and `fc2` directly under `model.layers.N`.
+const OPT_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "fc1",
+    "fc2",
+];
+
 /// What differs between the rows of the fixture table.
 struct Family {
     /// The row of `gen_family_fixtures.py` and the fixture subdirectory.
@@ -107,6 +120,10 @@ fn drop_biases(model: &mut Lfm2Model) {
 
 fn drop_positions(model: &mut Lfm2Model) {
     model.embed_positions = None;
+}
+
+fn drop_position_offset(model: &mut Lfm2Model) {
+    model.embed_positions_offset = 0;
 }
 
 fn drop_rope_scaling(model: &mut Lfm2Model) {
@@ -298,6 +315,20 @@ const GPT2: Family = Family {
     control: drop_positions,
     // With the dot: "attn.bias" alone would also match `c_attn.bias`.
     unread: &[".attn.bias", ".attn.masked_bias"],
+};
+
+/// OPT: biases on every projection, learned positions with fixed offset 2
+/// instead of RoPE, and a plain ReLU MLP. The control drops the offset.
+const OPT: Family = Family {
+    name: "opt",
+    linears: OPT_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+    vocab: 96,
+    biased: &["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_position_offset,
+    unread: &[],
 };
 
 #[derive(Deserialize)]
@@ -674,6 +705,7 @@ family!(phi3, PHI3);
 family!(granite, GRANITE);
 family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
+family!(opt, OPT);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
 /// reads the scaled table and the window too: its logits and loss stay with
@@ -1044,4 +1076,52 @@ fn smollm3_fused_decode_takes_rope_layer_only() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "smollm3 cached decoding");
+}
+
+/// OPT has no RoPE, no gate projection and a bias on every projection, so
+/// neither `enable_fused_projections` nor `enable_fused_decode` builds any
+/// group: forcing the fused mode builds none, the training forward still
+/// matches transformers, and cached decoding without a gradient still matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn opt_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(OPT.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "OPT has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "OPT training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "OPT has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "OPT cached decoding");
 }

@@ -1078,6 +1078,12 @@ pub(crate) fn load_validated_checkpoint(
     source.check_not_pre_quantized(&config)?;
     let family = family_spec(&config)
         .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
+    if family.architecture == Architecture::Opt {
+        return Err(crate::unmet(format!(
+            "{}: plan and finetune do not support opt models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            source.config_label().display()
+        )));
+    }
     Ok(ValidatedCheckpoint {
         source,
         config,
@@ -2626,5 +2632,35 @@ mod tests {
                 .to_string();
             assert_eq!(error, format!("{flag} must be positive"));
         }
+    }
+
+    #[test]
+    fn opt_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-opt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "opt",
+                "hidden_size": 16,
+                "ffn_dim": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "max_position_embeddings": 64,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("opt must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("opt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

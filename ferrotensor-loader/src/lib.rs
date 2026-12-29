@@ -101,10 +101,16 @@ pub struct Lfm2Config {
     #[serde(alias = "n_embd")]
     pub hidden_size: usize,
     /// Width of the feed-forward (MLP) hidden layer. GPT-2 calls it `n_inner`
-    /// and leaves it `null` for four times the hidden size;
-    /// [`ModelLoader::load_config`] fills that in, so a config parsed any
+    /// and leaves it `null` for four times the hidden size; OPT calls it
+    /// `ffn_dim` and defaults to 3072.
+    /// [`ModelLoader::load_config`] fills those in, so a config parsed any
     /// other way has 0 here. Another family without the key fails validation.
-    #[serde(default, alias = "n_inner", deserialize_with = "zero_if_null")]
+    #[serde(
+        default,
+        alias = "n_inner",
+        alias = "ffn_dim",
+        deserialize_with = "zero_if_null"
+    )]
     pub intermediate_size: usize,
     /// Number of attention heads (`n_head` in GPT-2 configs).
     #[serde(alias = "n_head")]
@@ -227,6 +233,30 @@ pub struct Lfm2Config {
     /// `transformers`).
     #[serde(default)]
     pub no_rope_layer_interval: Option<usize>,
+    /// OPT: whether to apply LayerNorm before attention and MLP (default
+    /// `true`; `false` is post-LN and is refused).
+    #[serde(default)]
+    pub do_layer_norm_before: Option<bool>,
+    /// OPT: word embedding projection width (defaults to `hidden_size`; a
+    /// different value is refused).
+    #[serde(default)]
+    pub word_embed_proj_dim: Option<usize>,
+    /// OPT: whether attention and MLP linear layers carry a bias (default
+    /// `true`).
+    #[serde(default)]
+    pub enable_bias: Option<bool>,
+    /// OPT: whether LayerNorm has learnable weight and bias (default `true`;
+    /// `false` is refused).
+    #[serde(default)]
+    pub layer_norm_elementwise_affine: Option<bool>,
+    /// OPT: whether the final LayerNorm is omitted (default `false`; `true`
+    /// is refused).
+    #[serde(default, rename = "_remove_final_layer_norm")]
+    pub remove_final_layer_norm: Option<bool>,
+    /// OPT: layer drop probability (default `0.0`; non-zero values are
+    /// refused).
+    #[serde(default)]
+    pub layerdrop: Option<f32>,
 }
 
 impl Lfm2Config {
@@ -490,8 +520,20 @@ pub type LlamaConfig = Lfm2Config;
 /// The checks both ways of reading a config share.
 fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, LoaderError> {
     // GPT-2 leaves `n_inner` out or null for four times the hidden size.
-    if config.intermediate_size == 0 && config.model_type.as_deref() == Some("gpt2") {
-        config.intermediate_size = config.hidden_size.saturating_mul(4);
+    // OPT defaults `ffn_dim` to 3072 and `max_position_embeddings` to 2048.
+    match config.model_type.as_deref() {
+        Some("gpt2") if config.intermediate_size == 0 => {
+            config.intermediate_size = config.hidden_size.saturating_mul(4);
+        }
+        Some("opt") => {
+            if config.intermediate_size == 0 {
+                config.intermediate_size = 3072;
+            }
+            if config.max_position_embeddings.is_none() {
+                config.max_position_embeddings = Some(2048);
+            }
+        }
+        _ => {}
     }
     validate_config(path, &config)?;
     Ok(config)
@@ -1433,5 +1475,56 @@ mod tests {
         );
         assert_eq!(smol.no_rope_layers, Some(vec![1, -1]));
         assert_eq!(smol.no_rope_layer_interval, Some(0));
+    }
+
+    #[test]
+    fn opt_config_reads_aliases_and_fills_defaults() {
+        let minimal = r#"{
+            "model_type": "opt",
+            "hidden_size": 768,
+            "num_attention_heads": 12,
+            "num_hidden_layers": 12,
+            "vocab_size": 50272
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 3072);
+        assert_eq!(cfg.max_position_embeddings, Some(2048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.do_layer_norm_before, None);
+        assert_eq!(cfg.word_embed_proj_dim, None);
+        assert_eq!(cfg.enable_bias, None);
+        assert_eq!(cfg.layer_norm_elementwise_affine, None);
+        assert_eq!(cfg.remove_final_layer_norm, None);
+        assert_eq!(cfg.layerdrop, None);
+
+        let full = r#"{
+            "model_type": "opt",
+            "hidden_size": 16,
+            "ffn_dim": 64,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 96,
+            "max_position_embeddings": 128,
+            "activation_function": "relu",
+            "do_layer_norm_before": false,
+            "word_embed_proj_dim": 8,
+            "enable_bias": false,
+            "layer_norm_elementwise_affine": false,
+            "_remove_final_layer_norm": true,
+            "layerdrop": 0.1
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 64);
+        assert_eq!(cfg.max_position_embeddings, Some(128));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("relu"));
+        assert_eq!(cfg.do_layer_norm_before, Some(false));
+        assert_eq!(cfg.word_embed_proj_dim, Some(8));
+        assert_eq!(cfg.enable_bias, Some(false));
+        assert_eq!(cfg.layer_norm_elementwise_affine, Some(false));
+        assert_eq!(cfg.remove_final_layer_norm, Some(true));
+        assert_eq!(cfg.layerdrop, Some(0.1));
     }
 }

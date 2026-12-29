@@ -432,7 +432,7 @@ impl Lfm2Block {
         );
         map.extend(
             self.mlp
-                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch)),
+                .named_params_as(&mlp_prefix(prefix, mlp), mlp_names(arch)),
         );
         map
     }
@@ -460,7 +460,7 @@ impl Lfm2Block {
         };
         map.extend(
             self.mlp
-                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch))
+                .named_params_as(&mlp_prefix(prefix, mlp), mlp_names(arch))
                 .into_iter()
                 .filter(|(name, _)| name.contains("lora_")),
         );
@@ -474,6 +474,14 @@ fn block_names(arch: Architecture) -> [&'static str; 3] {
     [names.operator_norm, names.ffn_norm, names.mlp]
 }
 
+fn mlp_prefix(prefix: &str, mlp: &str) -> String {
+    if mlp.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}.{mlp}")
+    }
+}
+
 /// The names the model gives the query, key, value and output projections of
 /// an attention layer of `arch`. Llama and LFM2 models have always used the
 /// Llama names here; GPT-2 names the output projection `c_proj`, and the
@@ -481,16 +489,18 @@ fn block_names(arch: Architecture) -> [&'static str; 3] {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
+        Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
 }
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for GPT-2, whose gate name is empty and unused.
+/// names of the family table for GPT-2 and OPT, whose gate name is empty and
+/// unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
-        Architecture::Gpt2 => arch.names().mlp_proj,
+        Architecture::Gpt2 | Architecture::Opt => arch.names().mlp_proj,
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
 }
@@ -585,11 +595,14 @@ pub struct Lfm2Model {
     /// Hugging Face LFM2 use one; LFM2's `embedding_norm` is its final norm).
     pub embedding_norm: Option<RMSNorm>,
     /// Learned position embeddings `[positions, hidden]`, added to the token
-    /// embeddings (GPT-2); `None` for a model that rotates q and k with RoPE.
+    /// embeddings (GPT-2, OPT); `None` for a model that rotates q and k with RoPE.
     /// Frozen unless a call of
     /// [`with_trainable_base_weights`](Self::with_trainable_base_weights)
     /// selects it.
     pub embed_positions: Option<Tensor>,
+    /// Offset added to each position index before reading
+    /// [`embed_positions`](Self::embed_positions) (0 for GPT-2, 2 for OPT).
+    pub embed_positions_offset: usize,
     /// Blocks.
     pub layers: Vec<Lfm2Block>,
     /// Final norm.
@@ -632,6 +645,7 @@ impl Lfm2Model {
             },
             embedding_norm,
             embed_positions: None,
+            embed_positions_offset: 0,
             layers,
             norm_f,
             lm_head,
@@ -664,11 +678,18 @@ impl Lfm2Model {
     /// Adds learned position embeddings `table` (`[positions, hidden]`), which
     /// the model adds to the token embeddings at positions `start..start + seq`
     /// of each pass, as GPT-2 does. The table is frozen.
-    pub fn with_learned_positions(mut self, table: Tensor) -> Self {
+    pub fn with_learned_positions(self, table: Tensor) -> Self {
+        self.with_learned_positions_offset(table, 0)
+    }
+
+    /// Adds learned position embeddings `table` (`[usable + offset, hidden]`)
+    /// with row `p + offset` for position `p` (2 for OPT). The table is frozen.
+    pub fn with_learned_positions_offset(mut self, table: Tensor, offset: usize) -> Self {
         self.embed_positions = Some(Tensor {
             requires_grad: false,
             ..table
         });
+        self.embed_positions_offset = offset;
         self
     }
 
@@ -1555,13 +1576,24 @@ impl Lfm2Model {
         x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(table) = &self.embed_positions {
             let positions = table.data.shape.first().copied().unwrap_or(0);
+            let offset = self.embed_positions_offset;
+            let usable = positions.saturating_sub(offset);
             let last = at.iter().flat_map(|row| row.iter()).max();
             assert!(
-                last.is_none_or(|&last| (last as usize) < positions),
-                "position {} runs past the {positions} learned position embeddings of the model",
+                last.is_none_or(|&last| (last as usize) < usable),
+                "position {} runs past the {usable} learned position embeddings of the model",
                 last.copied().unwrap_or(0)
             );
-            let learned = Tensor::embedding_gpu(table, at, engine);
+            let learned = if offset == 0 {
+                Tensor::embedding_gpu(table, at, engine)
+            } else {
+                let shifted: Vec<Vec<u32>> = at
+                    .iter()
+                    .map(|row| row.iter().map(|&p| p + offset as u32).collect())
+                    .collect();
+                let shifted: Vec<&[u32]> = shifted.iter().map(Vec::as_slice).collect();
+                Tensor::embedding_gpu(table, &shifted, engine)
+            };
             x = Tensor::add(&x, &learned, engine);
         }
         if let Some(norm) = &self.embedding_norm {
@@ -1889,6 +1921,7 @@ impl PagedModel for Lfm2Model {
             embed_tokens: _,
             embedding_norm: _,
             embed_positions: _,
+            embed_positions_offset: _,
             layers,
             norm_f: _,
             lm_head: _,
@@ -1937,6 +1970,7 @@ impl PagedModel for Lfm2Model {
         self.embed_positions
             .as_ref()
             .and_then(|t| t.data.shape.first().copied())
+            .map(|rows| rows.saturating_sub(self.embed_positions_offset))
     }
 
     fn vocab_size(&self) -> Option<usize> {
@@ -2085,5 +2119,22 @@ mod tests {
         assert!(PackedRows::new(4, &[4, 4]).is_none(), "nothing is padded");
         assert!(PackedRows::new(4, &[0, 4]).is_none(), "an empty sequence");
         assert!(PackedRows::new(4, &[5, 1]).is_none(), "longer than its row");
+    }
+
+    #[test]
+    fn opt_names_and_mlp_prefix_omit_empty_module() {
+        use super::{attn_names, mlp_names, mlp_prefix};
+        use crate::family::OPT_NAMES;
+        assert_eq!(
+            block_names(Architecture::Opt),
+            [OPT_NAMES.operator_norm, OPT_NAMES.ffn_norm, OPT_NAMES.mlp]
+        );
+        assert_eq!(
+            attn_names(Architecture::Opt),
+            ["q_proj", "k_proj", "v_proj", "out_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::Opt), ["", "fc1", "fc2"]);
+        assert_eq!(mlp_prefix("model.layers.0", ""), "model.layers.0");
+        assert_eq!(mlp_prefix("model.layers.0", "mlp"), "model.layers.0.mlp");
     }
 }

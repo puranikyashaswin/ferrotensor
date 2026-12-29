@@ -530,7 +530,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - Batched LoRA training and f16 base weights ([measured](docs/examples/lora-sft.md#batching-f16-base-weights-and-lower-host-memory-06))
 - Gradient parity with PyTorch autograd in CI, PEFT adapter export
 - Lower GPU memory for LoRA: gradients released early, freed buffers reused, `--checkpoint-blocks`
-- More model families: GPT-2 (LayerNorm, learned positions) and Llama 3 RoPE scaling load, with parity tests against tiny checkpoints from Hugging Face `transformers` (`ferrotensor-trainer/tests/family_parity.rs`), and Qwen3 attention (a norm on each query and key head) is in the model builder, checked on a synthetic model against a CPU reference (real checkpoints are not measured)
+- More model families: GPT-2 (LayerNorm, learned positions), OPT (LayerNorm, learned positions with offset 2, ReLU) and Llama 3 RoPE scaling load, with parity tests against tiny checkpoints from Hugging Face `transformers` (`ferrotensor-trainer/tests/family_parity.rs`), and Qwen3 attention (a norm on each query and key head) is in the model builder, checked on a synthetic model against a CPU reference (real checkpoints are not measured)
 - Qwen4-35B-A3B on a machine with less memory than the model: `ferrotensor pack` writes a 4-bit FerroPack file ([ready to download](https://huggingface.co/puranikyashaswinsharma/qwen4-35b-a3b-ferrotensor-q4), 32.3 GB), and `generate --raw`, `chat` and `serve` run it from a small pool of experts on the GPU ([guide](docs/qwen4.md)); `chat --fast` replies 3 to 5 times as fast on an 8 GB Mac and less exactly ([measured](docs/qwen4.md#fast-mode))
 - `ferrotensor serve`, a local OpenAI-style chat completions server, and `ferrotensor pack`, a model (with an adapter, if given) as one FerroPack file that `plan`, `finetune`, `train`, `eval`, `generate`, `chat` and `serve` take as `--model` ([CLI README](ferrotensor-cli/README.md))
 - 8-bit frozen base weights (`--q8-weights`, measured in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)) and an experimental 4-bit option (`--q4-weights`, which still fails its quality gate)
@@ -543,7 +543,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - The cause of the `Buffer is not mapped` failure in the full DX12 run on WARP
 - Op fusion measured on each of these GPUs as it is now, on by default with a compiled kernel per chain shape (the A10G and T4 figures are from before both)
 - Release benchmarks on four GPU types (A10G, L4, L40S and V520), against PyTorch + PEFT on the NVIDIA GPUs, with a matched memory comparison
-- More model families: Llama, Mistral, Qwen2, Qwen3, Granite, SmolLM3, GPT-2 and Qwen4 load today (released LFM2 checkpoints are rejected because per-head q/k layernorm and conv B/C gating are not wired up yet); OPT, GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
+- More model families: Llama, Mistral, Qwen2, Qwen3, Granite, SmolLM3, GPT-2, OPT and Qwen4 load today (released LFM2 checkpoints are rejected because per-head q/k layernorm and conv B/C gating are not wired up yet); GPT-NeoX and BLOOM have the LayerNorm kernels they need and no loader
 - LoRA measured on models larger than 1.7B on a 48 GB GPU
 - `f16`/`bf16` tensors in the `ferrotensor` API and f16/bf16 training, convolutions, sort/top-k
 - Linux arm64 wheels and CLI, tested on Arm64 with an NVIDIA GPU

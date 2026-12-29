@@ -120,7 +120,7 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   on older installs). `finetune` is the one command that runs it for you
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`gpt2`,
-  `granite`, `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`,
+  `granite`, `lfm2`, `llama`, `mistral`, `opt`, `phi3`, `qwen2`, `qwen3`,
   `smollm3`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
@@ -504,6 +504,8 @@ and says on stderr which of the six stages begins:
 - `--no-merge` stops after training. A pack file, `--train-modules` other than
   `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
   before, and one line says why no merged model is written.
+- An OPT model is refused, because the plan does not model its MLP. `train`
+  takes it.
 - A run that is stopped and continued with `--resume` ends with the same
   adapter, merged model and card as one that never stopped.
 - The disk check reads `df`. Where there is none (Windows) one line says that

@@ -1122,3 +1122,201 @@ fn every_model_offered_by_download_model_script_passes_model_builder() {
             .expect("offered model must build");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn opt_checkpoint_loads_with_prefix_offset_biases_and_lora() {
+    let gpu = gpu();
+    let max_pos = 16usize;
+    let offset = crate::family::OPT_POSITION_OFFSET;
+
+    for (prefix, tied) in [("model.", true), ("", false)] {
+        let dir = TempDir::new(&format!("opt-load-{tied}"));
+        let config = serde_json::json!({
+            "model_type": "opt",
+            "hidden_size": HIDDEN,
+            "ffn_dim": FFN,
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": 1,
+            "max_position_embeddings": max_pos,
+            "vocab_size": VOCAB,
+            "activation_function": "relu",
+            "do_layer_norm_before": true,
+            "enable_bias": true,
+            "layer_norm_elementwise_affine": true,
+            "_remove_final_layer_norm": false,
+            "word_embed_proj_dim": HIDDEN,
+            "layerdrop": 0.0,
+            "tie_word_embeddings": tied,
+        });
+        std::fs::write(dir.0.join("config.json"), config.to_string()).expect("config");
+
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            (
+                format!("{prefix}decoder.embed_tokens.weight"),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 1),
+            ),
+            (
+                format!("{prefix}decoder.embed_positions.weight"),
+                vec![max_pos + offset, HIDDEN],
+                det_f32((max_pos + offset) * HIDDEN, 2),
+            ),
+            (
+                format!("{prefix}decoder.final_layer_norm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}decoder.final_layer_norm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}decoder.layers.0.self_attn_layer_norm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}decoder.layers.0.self_attn_layer_norm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}decoder.layers.0.final_layer_norm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}decoder.layers.0.final_layer_norm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+        ];
+        for (i, name) in ["q_proj", "k_proj", "v_proj", "out_proj"]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = 10 + i as u64;
+            tensors.push((
+                format!("{prefix}decoder.layers.0.self_attn.{name}.weight"),
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, seed),
+            ));
+            tensors.push((
+                format!("{prefix}decoder.layers.0.self_attn.{name}.bias"),
+                vec![HIDDEN],
+                det_f32(HIDDEN, seed + 20),
+            ));
+        }
+        tensors.push((
+            format!("{prefix}decoder.layers.0.fc1.weight"),
+            vec![FFN, HIDDEN],
+            det_f32(FFN * HIDDEN, 40),
+        ));
+        tensors.push((
+            format!("{prefix}decoder.layers.0.fc1.bias"),
+            vec![FFN],
+            det_f32(FFN, 41),
+        ));
+        tensors.push((
+            format!("{prefix}decoder.layers.0.fc2.weight"),
+            vec![HIDDEN, FFN],
+            det_f32(HIDDEN * FFN, 42),
+        ));
+        tensors.push((
+            format!("{prefix}decoder.layers.0.fc2.bias"),
+            vec![HIDDEN],
+            det_f32(HIDDEN, 43),
+        ));
+        if !tied {
+            tensors.push((
+                "lm_head.weight".to_string(),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 50),
+            ));
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(&dir.0, &borrowed);
+
+        let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+        let mut w = WeightsContext::new();
+        w.load_model_dir(&dir.0).expect("weights");
+        let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+            .with_lora(crate::model_builder::LoRaConfig {
+                rank: 2,
+                alpha: 4.0,
+                target_modules: ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            })
+            .build()
+            .expect("build opt");
+
+        assert_eq!(model.architecture(), crate::family::Architecture::Opt);
+        assert_eq!(model.embed_positions_offset, offset);
+        assert_eq!(
+            model
+                .embed_positions
+                .as_ref()
+                .expect("positions")
+                .data
+                .shape,
+            [max_pos + offset, HIDDEN]
+        );
+        assert!(!model.supports_token_buffer(&gpu.engine));
+        assert_eq!(
+            model
+                .enable_fused_decode(&gpu.engine)
+                .expect("fused decode"),
+            (0, 0)
+        );
+        assert_eq!(
+            model
+                .enable_fused_projections(&gpu.engine, crate::FusedMode::Force)
+                .expect("fused proj"),
+            0
+        );
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert!(!attn.rope);
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_some());
+            assert!(lin.lora.is_some());
+        }
+        assert!(model.layers[0].mlp.gate_proj.is_none());
+        assert_eq!(model.layers[0].mlp.act, crate::family::Act::Relu);
+        assert!(model.layers[0].mlp.up_proj.bias.is_some());
+        assert!(model.layers[0].mlp.up_proj.lora.is_some());
+        assert!(model.layers[0].mlp.down_proj.bias.is_some());
+        assert!(model.layers[0].mlp.down_proj.lora.is_some());
+        let lora_names = model.named_lora_params();
+        assert_eq!(lora_names.len(), 12);
+        assert!(lora_names.contains_key("model.layers.0.fc1.lora_A.weight"));
+        assert!(lora_names.contains_key("model.layers.0.fc2.lora_B.weight"));
+        assert!(lora_names.contains_key("model.layers.0.self_attn.out_proj.lora_A.weight"));
+
+        // Forward with offset 2 differs from offset 0.
+        let logits_with = model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+        let vals_with = pollster::block_on(logits_with.data.to_vec(&gpu.ctx)).expect("readback");
+        assert!(vals_with.iter().all(|v| v.is_finite()));
+        model.embed_positions_offset = 0;
+        let logits_without = model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+        let vals_without =
+            pollster::block_on(logits_without.data.to_vec(&gpu.ctx)).expect("readback");
+        let max_diff = vals_with
+            .iter()
+            .zip(&vals_without)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-4,
+            "offset 2 must change logits: max_diff={max_diff}"
+        );
+    }
+}

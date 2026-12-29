@@ -3004,4 +3004,11 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn opt_is_refused_by_gguf_arch_lookup() {
+        assert_eq!(Arch::of(Some("opt")), None);
+        assert_eq!(Arch::of(Some("gpt2")), None);
+        assert_eq!(Arch::of(Some("llama")), Some(Arch::Llama));
+    }
 }

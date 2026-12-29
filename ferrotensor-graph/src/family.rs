@@ -29,8 +29,14 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "gpt2", "granite", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3", "smollm3",
+    "gpt2", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2", "qwen3", "smollm3",
 ];
+
+/// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
+pub const OPT_POSITION_OFFSET: usize = 2;
+
+/// Default `max_position_embeddings` of `OPTConfig` in `transformers` 5.27.1.
+pub const OPT_DEFAULT_MAX_POSITIONS: usize = 2048;
 
 /// Checks whether `raw` is an accepted `model_type` value.
 ///
@@ -61,6 +67,10 @@ pub enum Architecture {
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
     /// splits it into three projections.
     Gpt2,
+    /// OPT naming: LayerNorm with a bias, learned position embeddings with
+    /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
+    /// two-matrix MLP (`fc1`, `fc2`).
+    Opt,
 }
 
 impl Architecture {
@@ -71,6 +81,7 @@ impl Architecture {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
+            Self::Opt => &OPT_NAMES,
         }
     }
 }
@@ -203,6 +214,22 @@ pub(crate) const GPT2_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// OPT names, relative to the optional `model.` prefix (`model.decoder.*` for
+/// `OPTForCausalLM`, `decoder.*` for base `OPTModel`). The empty `mlp` name
+/// says `fc1` and `fc2` sit directly on the layer, and the empty gate name
+/// says the MLP has no gate.
+pub(crate) const OPT_NAMES: Names = Names {
+    layers: "decoder.layers",
+    operator_norm: "self_attn_layer_norm",
+    ffn_norm: "final_layer_norm",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "out_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "",
+    mlp_proj: ["", "fc1", "fc2"],
+    final_norms: &["decoder.final_layer_norm"],
+};
+
 /// Everything the model builder takes from a `config.json` besides sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FamilySpec {
@@ -257,7 +284,7 @@ impl FamilySpec {
     pub fn layer(&self, index: usize) -> Result<LayerKind, BuildError> {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
-            Architecture::Llama | Architecture::Gpt2 => {
+            Architecture::Llama | Architecture::Gpt2 | Architecture::Opt => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
                     // Only a family that reads the window gets here with a window
@@ -300,13 +327,27 @@ impl FamilySpec {
             .unwrap_or(self.positions == Positions::Rope)
     }
 
+    /// Offset added to a token's position when indexing a learned position
+    /// table (2 for OPT, 0 otherwise).
+    #[must_use]
+    pub fn position_offset(&self) -> usize {
+        match self.architecture {
+            Architecture::Opt => OPT_POSITION_OFFSET,
+            _ => 0,
+        }
+    }
+
     /// How many positions the model can run when it has a learned position
-    /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
-    /// with RoPE, which has no hard limit.
+    /// table (GPT-2: `n_positions`, OPT: `max_position_embeddings`, default
+    /// 2048); `None` for a family that rotates q and k with RoPE, which has
+    /// no hard limit.
     pub fn position_limit(&self, config: &Lfm2Config) -> Option<usize> {
-        (self.positions == Positions::Learned)
-            .then_some(config.max_position_embeddings)
-            .flatten()
+        if self.positions != Positions::Learned {
+            return None;
+        }
+        config
+            .max_position_embeddings
+            .or((self.architecture == Architecture::Opt).then_some(OPT_DEFAULT_MAX_POSITIONS))
     }
 
     /// Checks that `tokens` positions fit the learned position table, so that
@@ -323,9 +364,16 @@ impl FamilySpec {
         what: &str,
     ) -> Result<(), BuildError> {
         match self.position_limit(config) {
-            Some(limit) if tokens > limit => Err(BuildError::Other(format!(
-                "{what} {tokens} is longer than the {limit} learned position embeddings of the model (n_positions)"
-            ))),
+            Some(limit) if tokens > limit => {
+                let key = if self.architecture == Architecture::Opt {
+                    "max_position_embeddings"
+                } else {
+                    "n_positions"
+                };
+                Err(BuildError::Other(format!(
+                    "{what} {tokens} is longer than the {limit} learned position embeddings of the model ({key})"
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -538,12 +586,16 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
 
     let gpt2 = model_type == Some("gpt2");
+    let opt = model_type == Some("opt");
     let lfm2 = !gpt2
+        && !opt
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
     let (architecture, names) = if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
+    } else if opt {
+        (Architecture::Opt, OPT_NAMES)
     } else if lfm2 {
         (Architecture::Lfm2, LFM2_NAMES)
     } else {
@@ -556,11 +608,20 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             Act::GeluTanh,
             "activation_function",
         )?
+    } else if opt {
+        parse_act(
+            config.hidden_act.as_deref(),
+            Act::Relu,
+            "activation_function",
+        )?
     } else {
         parse_act(config.hidden_act.as_deref(), Act::Silu, "hidden_act")?
     };
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
+    }
+    if opt {
+        refuse_opt_options(config)?;
     }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
@@ -623,17 +684,18 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             (1.0, 1.0, None, 1.0)
         };
 
+    let (norm, positions, gated_mlp) = match architecture {
+        Architecture::Gpt2 | Architecture::Opt => (NormKind::Layer, Positions::Learned, false),
+        Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
+    };
+
     Ok(FamilySpec {
         architecture,
         names,
         act,
-        norm: if gpt2 { NormKind::Layer } else { NormKind::Rms },
-        positions: if gpt2 {
-            Positions::Learned
-        } else {
-            Positions::Rope
-        },
-        gated_mlp: !gpt2,
+        norm,
+        positions,
+        gated_mlp,
         rope,
         rope_theta,
         assumed_model_type: assumed_model_type(config),
@@ -697,6 +759,45 @@ fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> 
              attention divides its scores by the square root of the head size"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuses the OPT config options that the forward pass does not compute.
+fn refuse_opt_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.do_layer_norm_before == Some(false) {
+        return Err(BuildError::Other(
+            "do_layer_norm_before false is not supported: post-LN OPT layers are not computed"
+                .into(),
+        ));
+    }
+    if config.remove_final_layer_norm == Some(true) {
+        return Err(BuildError::Other(
+            "_remove_final_layer_norm true is not supported: \
+             the model always applies the final LayerNorm"
+                .into(),
+        ));
+    }
+    if let Some(proj_dim) = config.word_embed_proj_dim {
+        if proj_dim != config.hidden_size {
+            return Err(BuildError::Other(format!(
+                "word_embed_proj_dim ({proj_dim}) != hidden_size ({}) is not supported: \
+                 project_in and project_out projections are not computed",
+                config.hidden_size
+            )));
+        }
+    }
+    if config.layer_norm_elementwise_affine == Some(false) {
+        return Err(BuildError::Other(
+            "layer_norm_elementwise_affine false is not supported: \
+             LayerNorm always uses weight and bias"
+                .into(),
+        ));
+    }
+    if let Some(p) = config.layerdrop.filter(|&p| p != 0.0) {
+        return Err(BuildError::Other(format!(
+            "layerdrop ({p}) is not supported: only 0.0 is supported"
+        )));
     }
     Ok(())
 }
@@ -1838,6 +1939,7 @@ mod tests {
                 "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
+                "opt" => opt_config(),
                 "qwen2" => qwen2_5_config(),
                 "qwen3" => qwen3_config(),
                 "smollm3" => smollm3_config(),
@@ -1929,5 +2031,128 @@ mod tests {
             family_spec(&lfm2_cfg).expect("omitted model_type with layers assumes lfm2");
         assert_eq!(lfm2_family.architecture, Architecture::Lfm2);
         assert_eq!(lfm2_family.assumed_model_type, Some("lfm2"));
+    }
+
+    fn opt_config() -> serde_json::Value {
+        serde_json::json!({
+            "_remove_final_layer_norm": false,
+            "activation_function": "relu",
+            "architectures": ["OPTForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 2,
+            "do_layer_norm_before": true,
+            "dropout": 0.1,
+            "enable_bias": true,
+            "eos_token_id": 2,
+            "ffn_dim": 3072,
+            "hidden_size": 768,
+            "layer_norm_elementwise_affine": true,
+            "layerdrop": 0.0,
+            "max_position_embeddings": 2048,
+            "model_type": "opt",
+            "num_attention_heads": 12,
+            "num_hidden_layers": 12,
+            "pad_token_id": 1,
+            "tie_word_embeddings": true,
+            "vocab_size": 50272,
+            "word_embed_proj_dim": 768
+        })
+    }
+
+    #[test]
+    fn opt_spec_reads_keys_and_defaults() {
+        let cfg = config(opt_config());
+        let spec = family_spec(&cfg).expect("opt spec");
+        assert_eq!(spec.architecture, Architecture::Opt);
+        assert_eq!(spec.names, OPT_NAMES);
+        assert_eq!(spec.act, Act::Relu);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Learned);
+        assert_eq!(spec.position_offset(), 2);
+        assert!(!spec.gated_mlp);
+        assert_eq!(spec.rope, None);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.layer(11), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), Some(2048));
+        assert_eq!(spec.check_positions(&cfg, 2048, "--seq-len"), Ok(()));
+        assert_eq!(
+            spec.check_positions(&cfg, 2049, "--seq-len"),
+            Err(BuildError::Other(
+                "--seq-len 2049 is longer than the 2048 learned position embeddings of the model (max_position_embeddings)"
+                    .to_string()
+            ))
+        );
+
+        let mut omitted = opt_config();
+        let obj = omitted.as_object_mut().expect("object");
+        for key in [
+            "activation_function",
+            "do_layer_norm_before",
+            "enable_bias",
+            "layer_norm_elementwise_affine",
+            "_remove_final_layer_norm",
+            "word_embed_proj_dim",
+            "layerdrop",
+            "max_position_embeddings",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_cfg = config(omitted);
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted opt spec");
+        assert_eq!(omitted_spec.act, Act::Relu);
+        assert_eq!(omitted_spec.position_limit(&omitted_cfg), Some(2048));
+        assert_eq!(omitted_spec.position_offset(), 2);
+    }
+
+    #[test]
+    fn opt_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"do_layer_norm_before": false}),
+                "do_layer_norm_before false is not supported: post-LN OPT layers are not computed",
+            ),
+            (
+                serde_json::json!({"_remove_final_layer_norm": true}),
+                "_remove_final_layer_norm true is not supported: the model always applies the final LayerNorm",
+            ),
+            (
+                serde_json::json!({"word_embed_proj_dim": 512}),
+                "word_embed_proj_dim (512) != hidden_size (768) is not supported: project_in and project_out projections are not computed",
+            ),
+            (
+                serde_json::json!({"layer_norm_elementwise_affine": false}),
+                "layer_norm_elementwise_affine false is not supported: LayerNorm always uses weight and bias",
+            ),
+            (
+                serde_json::json!({"layerdrop": 0.1}),
+                "layerdrop (0.1) is not supported: only 0.0 is supported",
+            ),
+            (
+                serde_json::json!({"activation_function": "quick_gelu"}),
+                "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"opt\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(opt_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn opt_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "do_layer_norm_before": false,
+            "_remove_final_layer_norm": true,
+            "word_embed_proj_dim": 16,
+            "layer_norm_elementwise_affine": false,
+            "layerdrop": 0.5
+        }))
+        .expect("qwen2 ignores OPT keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
     }
 }

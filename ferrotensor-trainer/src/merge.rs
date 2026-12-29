@@ -649,6 +649,14 @@ pub fn merge_adapter(
         }
     }
     validate_config_model_type(&config, &config_path)?;
+    if config.get("model_type").and_then(serde_json::Value::as_str) == Some("opt") {
+        return Err(format!(
+            "{}: merge does not support OPT checkpoints: their tensor names \
+             (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)",
+            config_path.display()
+        )
+        .into());
+    }
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -1053,6 +1061,39 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("quantization_config"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_opt_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_opt_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "opt",
+                "hidden_size": 16,
+                "ffn_dim": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("OPT"), "{err}");
+        assert!(err.contains("model.decoder.layers.N.*"), "{err}");
+        assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
