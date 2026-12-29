@@ -208,18 +208,19 @@ impl Lfm2Block {
 
     /// The block on the rows of a step over a cache in pages (see
     /// [`Attention::forward_paged`]).
-    #[expect(
-        clippy::panic,
-        reason = "a model with a conv block refuses such a step before its cache is made"
-    )]
-    fn forward_paged(&self, engine: &ComputeEngine, x: &Tensor, step: LayerStep<'_>) -> Tensor {
+    fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        step: LayerStep<'_>,
+    ) -> Result<Tensor, String> {
         let Lfm2LayerOp::Attention(attn) = &self.op else {
-            panic!("a conv block has no key-value cache");
+            return Err("a conv block has no key-value cache".to_string());
         };
         let normed = self.operator_norm.forward(engine, x);
-        let h = Tensor::add(x, &attn.forward_paged(engine, &normed, step), engine);
+        let h = Tensor::add(x, &attn.forward_paged(engine, &normed, step)?, engine);
         let m = self.ffn_norm.forward(engine, &h);
-        self.mlp.forward_residual(engine, (&m, &h), false)
+        Ok(self.mlp.forward_residual(engine, (&m, &h), false))
     }
 
     /// The block, with the residual adds folded into the output projections
@@ -1815,6 +1816,16 @@ impl PagedModel for Lfm2Model {
             .collect()
     }
 
+    fn max_positions(&self) -> Option<usize> {
+        self.embed_positions
+            .as_ref()
+            .and_then(|t| t.data.shape.first().copied())
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        Some(self.lm_head.out_features())
+    }
+
     fn forward_step(
         &self,
         engine: &ComputeEngine,
@@ -1825,7 +1836,7 @@ impl PagedModel for Lfm2Model {
         let ctx = self.embed_tokens.ctx.clone();
         let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
         for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward_paged(engine, &x, step.layer(i));
+            x = layer.forward_paged(engine, &x, step.layer(i)?)?;
         }
         Ok(if outputs.is_empty() {
             x

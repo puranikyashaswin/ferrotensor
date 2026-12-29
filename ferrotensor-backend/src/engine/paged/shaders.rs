@@ -172,14 +172,19 @@ impl Variant {
         }
         let _ = write!(
             s,
-            "    if (vp < PA_P) {{
+            "    // Only the values that the row sees: 0 times an infinity is not 0.
+    let low = max(see.x, item.z) - item.z;
+    if (vp < PA_P) {{
         for (var j = vp; j < len; j += {LOADS}u * PA_P) {{
 "
         );
         for l in 0..LOADS {
             let _ = writeln!(
                 s,
-                "            let v_{l} = pa_load_v(kv0 + (j + {l}u * PA_P) * PA_D4 + vd);"
+                "            var v_{l} = vec4<f32>(0.0);
+            if (j + {l}u * PA_P >= low && j + {l}u * PA_P < len) {{
+                v_{l} = pa_load_v(kv0 + (j + {l}u * PA_P) * PA_D4 + vd);
+            }}"
             );
         }
         for v in 0..self.heads {

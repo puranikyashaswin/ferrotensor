@@ -60,12 +60,27 @@ fn main() {
             (1, 2000, 1024, 2048),
         ]
     };
+    let limits = ctx.device.limits();
+    let max_binding = limits.max_storage_buffer_binding_size;
+    let max_buffer = limits.max_buffer_size;
     for &(sequences, position, rows, window) in cases {
         let of_one = (position + rows).div_ceil(PAGE);
         let pages = sequences * of_one;
         for half in [true, false] {
             let dtype = if half { DType::FP16 } else { DType::FP32 };
             let shape = [pages, KV_HEADS, PAGE, HEAD_DIM];
+            let cache_bytes = (pages as u64)
+                * (KV_HEADS as u64)
+                * (PAGE as u64)
+                * (HEAD_DIM as u64)
+                * if half { 2 } else { 4 };
+            if cache_bytes > max_binding || cache_bytes > max_buffer {
+                eprintln!(
+                    "skipping sequences={sequences}, position={position}, rows={rows}, half={half}: \
+                     cache buffer ({cache_bytes} B) exceeds device limit (binding {max_binding} B, buffer {max_buffer} B)"
+                );
+                continue;
+            }
             let caches: Vec<[UnifiedTensor; 2]> = (0..CACHES)
                 .map(|_| [0, 1].map(|_| UnifiedTensor::empty_unpooled(&ctx, &shape, dtype)))
                 .collect();
@@ -84,7 +99,15 @@ fn main() {
                     block: false,
                 })
                 .collect();
-            for (most, pass_mb) in [(None, 64), (Some(16), 64), (None, 256)] {
+            for pass_mb in [64, 256] {
+                let pass_bytes = (pass_mb as u64) << 20;
+                if pass_bytes > max_binding || pass_bytes > max_buffer {
+                    eprintln!(
+                        "skipping sequences={sequences}, position={position}, rows={rows}, half={half}, pass_mb={pass_mb}: \
+                         pass scratch ({pass_bytes} B) exceeds device limit (binding {max_binding} B, buffer {max_buffer} B)"
+                    );
+                    continue;
+                }
                 let slots = (pass_mb << 20) / (HEADS * HEAD_DIM * 4);
                 let window = (window > 0).then_some(window as u32);
                 let heads = (HEADS, HEAD_DIM);
@@ -92,10 +115,13 @@ fn main() {
                     .expect("the pages of every row");
                 let run = |[k, v]: &[UnifiedTensor; 2]| {
                     let kv = (k, v, KV_HEADS);
-                    engine.paged_attention_in_parts(&ctx, &table, &q, kv, &out, most)
+                    engine.paged_attention_in_parts(&ctx, &table, &q, kv, &out, None)
                 };
-                if run(&caches[0]).is_err() {
-                    continue;
+                if let Err(e) = run(&caches[0]) {
+                    panic!(
+                        "paged_attention_in_parts failed (sequences={sequences}, position={position}, rows={rows}, window={:?}, half={half}, pass_mb={pass_mb}): {e}",
+                        window
+                    );
                 }
                 ctx.synchronize();
                 let mut wall: Vec<f64> = (0..reps.max(1))
@@ -110,10 +136,9 @@ fn main() {
                     .collect();
                 wall.sort_by(f64::total_cmp);
                 println!(
-                    "{{\"kernel\":\"paged\",\"sequences\":{sequences},\"rows\":{all},\"keys\":{},\"window\":{},\"half\":{half},\"by_row\":{},\"pass_mb\":{pass_mb},\"us\":{:.1}}}",
+                    "{{\"kernel\":\"paged\",\"sequences\":{sequences},\"rows\":{all},\"keys\":{},\"window\":{},\"half\":{half},\"pass_mb\":{pass_mb},\"us\":{:.1}}}",
                     position + rows,
                     window.unwrap_or(0),
-                    most.is_some(),
                     wall[wall.len() / 2],
                 );
             }

@@ -859,8 +859,12 @@ fn fused_coop_counts_f16_overflow_and_poisons_its_tile() {
         assert_eq!(overflows(), before + 1, "source {big_source} {config:?}");
         let got = read(g, &out);
         assert!(
-            got[0].is_nan(),
-            "{config:?}: the tile's first element is poisoned"
+            got[0].is_finite(),
+            "{config:?}: row 0 did not overflow and must remain clean"
+        );
+        assert!(
+            got[3 * n].is_nan(),
+            "{config:?}: overflowing row 3 must be poisoned with NaN"
         );
     }
 }

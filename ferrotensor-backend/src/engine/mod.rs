@@ -467,6 +467,49 @@ fn groups64(n: usize) -> (u32, u32, u32) {
     grid((n as u32).div_ceil(64))
 }
 
+/// Largest storage buffer binding accepted by `ctx`, capped to `u32::MAX`
+/// because WGSL kernels address elements with `u32` indices.
+pub(super) fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
+    let limits = ctx.device.limits();
+    limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+        .min(u64::from(u32::MAX))
+}
+
+/// Checks that a storage buffer of `bytes` fits in one binding of `ctx`.
+pub(super) fn check_storage_binding_bytes(
+    ctx: &WgpuContext,
+    what: &str,
+    bytes: u64,
+) -> Result<(), String> {
+    let limit = storage_binding_limit(ctx);
+    if bytes > limit {
+        return Err(format!(
+            "{what} takes {bytes} bytes, above the {limit} of one storage binding"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that `tensor`'s backing buffer fits in one storage binding of `ctx`.
+pub(super) fn check_tensor_binding(
+    ctx: &WgpuContext,
+    what: &str,
+    tensor: &UnifiedTensor,
+) -> Result<(), String> {
+    check_storage_binding_bytes(ctx, what, tensor.buffer().size())
+}
+
+impl ComputeEngine {
+    /// Largest single storage binding supported by `ctx` (in bytes), capped to
+    /// `u32::MAX` for WGSL `u32` indexing.
+    #[must_use]
+    pub fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
+        storage_binding_limit(ctx)
+    }
+}
+
 /// A kernel's parameters: the bytes of its `var<uniform>` (a `var<immediate>`
 /// when the context uses immediates), and the uniform buffer holding them
 /// when it does not.
