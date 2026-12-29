@@ -2,7 +2,7 @@
 
 use super::builtins;
 use super::parse::{Args, Binary, Compare, Expr, Macro, Stmt, Target};
-use super::value::{Callable, Namespace, Value, MAX_VALUE_DEPTH};
+use super::value::{find, Callable, Namespace, Value, MAX_VALUE_DEPTH};
 use super::TemplateError;
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,11 +21,18 @@ pub(super) const MAX_COLLECTION: usize = 1_000_000;
 /// The most evaluation steps a single template render may execute.
 const MAX_STEPS: usize = 1_000_000;
 
-/// The most values a single render may compare, order, print or write as JSON,
-/// with one more for each 256 bytes of text compared and each 16 bytes of text
-/// written. It is apart from [`MAX_STEPS`] so that a long chat may scan all its
-/// messages once for each of them: 4,001 messages take 16 million values with
-/// `selectattr` and 20 million with `in`.
+/// The steps each new text or tuple takes where one call makes many, as making
+/// and dropping one costs several comparisons.
+pub(super) const MADE_STEPS: usize = 4;
+
+/// The most values a single render may compare, order, copy, print or write as
+/// JSON, with one more for each 256 bytes of text compared, copied or searched
+/// with `in`, and each 16 bytes of text written, read by the character, searched
+/// by a method or copied in pieces over 8 MiB. A change of case takes one for
+/// each 16 bytes of ASCII and one for each byte of other text, and a lookup one
+/// for each 16 names it passes over. It is apart from [`MAX_STEPS`] so that a
+/// long chat may scan all its messages once for each of them: 4,001 messages
+/// take 16 million values with `selectattr` and 20 million with `in`.
 const MAX_WALK_STEPS: usize = 32_000_000;
 
 pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
@@ -38,7 +45,12 @@ type Scope = super::value::Pairs;
 /// Takes one of the steps a render has left, of its statements and expressions
 /// or of its walks over values.
 pub(super) fn step(steps: &mut usize) -> Result<()> {
-    let Some(rest) = steps.checked_sub(1) else {
+    take(steps, 1)
+}
+
+/// Takes `n` steps, before the work that they pay for.
+pub(super) fn take(steps: &mut usize, n: usize) -> Result<()> {
+    let Some(rest) = steps.checked_sub(n) else {
         return fail("the template runs too many steps");
     };
     *steps = rest;
@@ -50,16 +62,45 @@ pub(super) fn compared_text(steps: &mut usize, bytes: usize) {
     *steps = steps.saturating_sub(bytes >> 8);
 }
 
+/// Takes the steps that passing over `pairs` names in search of `name` costs.
+/// A small mapping costs nothing.
+pub(super) fn passed_names(steps: &mut usize, pairs: usize, name: &str) -> Result<()> {
+    take(
+        steps,
+        (pairs >> 4).saturating_add(pairs.saturating_mul(name.len()) >> 8),
+    )
+}
+
+/// Takes the steps of copying or searching `bytes` of text. Over 8 MiB it
+/// is past the caches, and as slow as writing.
+pub(super) fn copied_text(steps: &mut usize, bytes: usize) -> Result<()> {
+    take(steps, bytes >> if bytes > 8 << 20 { 4 } else { 8 })
+}
+
+/// Takes the steps of reading `bytes` of text one character at a time.
+pub(super) fn rewritten_text(steps: &mut usize, bytes: usize) -> Result<()> {
+    take(steps, bytes >> 4)
+}
+
+/// Takes the steps of changing the case of `text` and the like, letter by
+/// letter. ASCII goes many times faster than other text.
+pub(super) fn letters_text(steps: &mut usize, text: &str) -> Result<()> {
+    take(steps, text.len() >> if text.is_ascii() { 4 } else { 0 })
+}
+
 /// Takes the steps that writing `bytes` of text costs, which is far slower.
 pub(super) fn written_text(steps: &mut usize, bytes: usize) {
     *steps = steps.saturating_sub(bytes >> 4);
 }
 
-fn assign(scope: &mut Scope, name: &Arc<str>, value: Value) {
-    match scope.iter_mut().find(|(k, _)| k == name) {
-        Some(slot) => slot.1 = value,
+fn assign(scope: &mut Scope, name: &Arc<str>, value: Value, steps: &mut usize) -> Result<()> {
+    let at = scope.iter().position(|(k, _)| k == name);
+    passed_names(steps, at.unwrap_or(scope.len()), name)?;
+    match at {
+        Some(at) => scope[at].1 = value,
         None => scope.push((name.clone(), value)),
     }
+    Ok(())
 }
 
 /// The arguments of a call, evaluated.
@@ -170,16 +211,24 @@ impl<'a> Machine<'a> {
         Ok(out)
     }
 
-    fn lookup(&self, name: &str) -> Value {
+    fn lookup(&mut self, name: &str) -> Result<Value> {
+        let mut passed = 0;
         let own = self.scopes.iter().rev().flatten();
-        if let Some((_, value)) = own.into_iter().find(|(k, _)| &**k == name) {
-            return value.clone();
+        let mut found = own
+            .inspect(|_| passed += 1)
+            .find(|(k, _)| &**k == name)
+            .map(|(_, value)| value.clone());
+        if found.is_none() {
+            let given = self.context.iter().inspect(|_| passed += 1);
+            found = { given }
+                .find(|(k, _)| k == name)
+                .map(|(_, value)| value.clone());
         }
-        if let Some((_, value)) = self.context.iter().find(|(k, _)| k == name) {
-            return value.clone();
-        }
-        builtins::function(name)
-            .map_or(Value::Undefined, |f| Value::Callable(Callable::Function(f)))
+        passed_names(&mut self.walk_steps, passed, name)?;
+        Ok(found.unwrap_or_else(|| {
+            builtins::function(name)
+                .map_or(Value::Undefined, |f| Value::Callable(Callable::Function(f)))
+        }))
     }
 
     fn set(&mut self, target: &Target, value: Value) -> Result<()> {
@@ -193,17 +242,17 @@ impl<'a> Machine<'a> {
         match target {
             Target::Name(name) => {
                 if let Some(scope) = self.scopes.last_mut() {
-                    assign(scope, name, value);
+                    assign(scope, name, value, &mut self.walk_steps)?;
                 }
                 Ok(())
             }
-            Target::Attr(name, attribute) => match self.lookup(name) {
+            Target::Attr(name, attribute) => match self.lookup(name)? {
                 Value::Namespace(ref ns) => {
                     let ns_ptr = Arc::as_ptr(&ns.0) as usize;
-                    let has_ns = value.check_nesting(Some(ns_ptr))?;
+                    let has_ns = value.check_nesting(Some(ns_ptr), &mut self.walk_steps)?;
                     {
                         let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        assign(&mut attributes, attribute, value);
+                        assign(&mut attributes, attribute, value, &mut self.walk_steps)?;
                     }
                     // Held by its variable, the list of this render and `ns`
                     // alone, it lies inside no other value, and the check of
@@ -211,7 +260,7 @@ impl<'a> Machine<'a> {
                     if has_ns && Arc::strong_count(&ns.0) > 3 {
                         self.steps = self.steps.saturating_sub(self.namespaces.len());
                         self.tick()?;
-                        Value::check_namespaces(&self.namespaces)?;
+                        Value::check_namespaces(&self.namespaces, &mut self.walk_steps)?;
                     }
                     Ok(())
                 }
@@ -221,7 +270,7 @@ impl<'a> Machine<'a> {
                 )),
             },
             Target::Tuple(targets) => {
-                let items = value.items()?;
+                let items = value.items(&mut self.walk_steps)?;
                 if items.len() != targets.len() {
                     return fail(format!(
                         "{} values cannot be unpacked into {} names",
@@ -231,7 +280,7 @@ impl<'a> Machine<'a> {
                 }
                 targets
                     .iter()
-                    .zip(items)
+                    .zip(items.iter().cloned())
                     .try_for_each(|(target, item)| self.set_at(target, item, depth + 1))
             }
         }
@@ -281,10 +330,10 @@ impl<'a> Machine<'a> {
                 body,
                 otherwise,
             } => {
-                let mut items = self.eval(items)?.items()?;
+                let mut items = self.eval(items)?.items(&mut self.walk_steps)?;
                 if let Some(filter) = filter {
                     let mut kept = Vec::with_capacity(items.len());
-                    for item in items {
+                    for item in items.iter() {
                         self.tick()?;
                         self.scopes.push(Scope::new());
                         let keep = self
@@ -292,10 +341,10 @@ impl<'a> Machine<'a> {
                             .and_then(|()| self.eval(filter));
                         self.scopes.pop();
                         if keep?.truthy() {
-                            kept.push(item);
+                            kept.push(item.clone());
                         }
                     }
-                    items = kept;
+                    items = Arc::new(kept);
                 }
                 if items.is_empty() {
                     return self.scoped(Scope::new(), otherwise, out);
@@ -343,6 +392,7 @@ impl<'a> Machine<'a> {
     fn captured(&mut self, filter: Option<&Expr>, body: &[Stmt]) -> Result<Value> {
         let mut text = String::new();
         self.scoped(Scope::new(), body, &mut text)?;
+        copied_text(&mut self.walk_steps, text.len())?;
         let text = Value::str(text);
         match filter {
             Some(filter) => self.block_filter(filter, text),
@@ -421,7 +471,7 @@ impl<'a> Machine<'a> {
         self.tick()?;
         Ok(match expr {
             Expr::Const(value) => value.clone(),
-            Expr::Name(name) => self.lookup(name),
+            Expr::Name(name) => self.lookup(name)?,
             Expr::List(items) | Expr::Tuple(items) => {
                 let values = items
                     .iter()
@@ -431,7 +481,7 @@ impl<'a> Machine<'a> {
                     Expr::Tuple(_) => Value::tuple(values),
                     _ => Value::list(values),
                 };
-                built.check_nesting(None)?;
+                built.check_nesting(None, &mut self.walk_steps)?;
                 built
             }
             Expr::Dict(pairs) => {
@@ -441,19 +491,22 @@ impl<'a> Machine<'a> {
                     out.push((key, self.eval(value)?));
                 }
                 let built = Value::dict(out);
-                built.check_nesting(None)?;
+                built.check_nesting(None, &mut self.walk_steps)?;
                 built
             }
             Expr::Attr(base, name) => {
                 let value = self.eval(base)?;
                 defined(&value, base)?;
-                attribute(&value, name)
+                attribute(&value, name, &mut self.walk_steps)?
             }
             Expr::Item(base, key) => {
                 let value = self.eval(base)?;
                 defined(&value, base)?;
                 let key = self.eval(key)?;
-                item(&value, &key)
+                if let (Value::Str(s), Some(_)) = (&value, key.integer()) {
+                    rewritten_text(&mut self.walk_steps, s.len())?;
+                }
+                item(&value, &key, &mut self.walk_steps)?
             }
             Expr::Slice(base, parts) => {
                 let value = self.eval(base)?;
@@ -471,7 +524,7 @@ impl<'a> Machine<'a> {
                         },
                     };
                 }
-                slice(&value, bounds)?
+                slice(&value, bounds, &mut self.walk_steps)?
             }
             Expr::Call(callee, args) => {
                 let function = self.eval(callee)?;
@@ -619,6 +672,7 @@ impl<'a> Machine<'a> {
         self.scopes.truncate(1);
         self.scopes.extend(inner);
         run?;
+        copied_text(&mut self.walk_steps, out.len())?;
         Ok(Value::str(out))
     }
 }
@@ -650,37 +704,42 @@ fn name_of(expr: &Expr) -> String {
 }
 
 /// `value.name`: a method, or what an object holds under the name.
-pub(super) fn attribute(value: &Value, name: &Arc<str>) -> Value {
-    if builtins::has_method(value, name) {
-        return Value::Callable(Callable::Method(Arc::new(value.clone()), name.clone()));
+pub(super) fn attribute(value: &Value, name: &Arc<str>, steps: &mut usize) -> Result<Value> {
+    // Only the loop object has `cycle`, so a mapping is searched to tell.
+    if let (Value::Dict(pairs), "cycle") = (value, &**name) {
+        passed_names(steps, pairs.len(), name)?;
     }
-    match value {
+    if builtins::has_method(value, name) {
+        let method = Callable::Method(Arc::new(value.clone()), name.clone());
+        return Ok(Value::Callable(method));
+    }
+    Ok(match value {
         Value::Namespace(ns) => {
             let attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let found = attributes.iter().find(|(k, _)| k == name);
-            found.map(|(_, v)| v.clone()).unwrap_or_default()
+            let found = find(&attributes, name, steps)?;
+            found.cloned().unwrap_or_default()
         }
-        other => other.get(name).cloned().unwrap_or_default(),
-    }
+        other => other.get_within(name, steps)?.cloned().unwrap_or_default(),
+    })
 }
 
 /// `value[key]`
-fn item(value: &Value, key: &Value) -> Value {
+fn item(value: &Value, key: &Value, steps: &mut usize) -> Result<Value> {
     if let Value::Str(name) = key {
-        return match value.get(name) {
-            Some(found) => found.clone(),
+        return match value.get_within(name, steps)? {
+            Some(found) => Ok(found.clone()),
             // As the reference does: an attribute when there is no such key.
-            None => attribute(value, name),
+            None => attribute(value, name, steps),
         };
     }
     let Some(index) = key.integer() else {
-        return Value::Undefined;
+        return Ok(Value::Undefined);
     };
     let place = |len: usize| {
         let len = i64::try_from(len).unwrap_or(i64::MAX);
         usize::try_from(if index < 0 { index + len } else { index }).ok()
     };
-    match value {
+    Ok(match value {
         Value::List(items) | Value::Tuple(items) => {
             let at = place(items.len());
             at.and_then(|i| items.get(i)).cloned().unwrap_or_default()
@@ -692,11 +751,11 @@ fn item(value: &Value, key: &Value) -> Value {
                 .unwrap_or_default()
         }
         _ => Value::Undefined,
-    }
+    })
 }
 
 /// `value[start:stop:step]` of a list or a string, by Python's rules.
-fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> {
+fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3], steps: &mut usize) -> Result<Value> {
     let step = step.unwrap_or(1);
     if step == 0 {
         return fail("the step of a slice cannot be zero");
@@ -714,19 +773,24 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
         } else {
             (bound(start, high), bound(stop, low))
         };
-        let mut out = Vec::new();
-        while (step > 0 && at < end) || (step < 0 && at > end) {
-            out.extend(usize::try_from(at).ok());
+        let span = if step > 0 {
+            end.saturating_sub(at)
+        } else {
+            at.saturating_sub(end)
+        };
+        // Counted first, so that a list pays before it is built.
+        let count = usize::try_from(span.max(0).unsigned_abs().div_ceil(step.unsigned_abs()));
+        (0..count.unwrap_or(usize::MAX)).map(move |_| {
+            let found = usize::try_from(at).unwrap_or(usize::MAX);
             at = at.saturating_add(step);
-        }
-        out
+            found
+        })
     };
     match value {
         Value::List(items) | Value::Tuple(items) => {
-            let picked = picks(items.len())
-                .into_iter()
-                .filter_map(|i| items.get(i).cloned())
-                .collect();
+            let picked = picks(items.len());
+            take(steps, picked.len())?;
+            let picked = picked.map(|i| items[i].clone()).collect();
             Ok(match value {
                 Value::Tuple(_) => Value::tuple(picked),
                 _ => Value::list(picked),
@@ -738,11 +802,9 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
             {
                 return fail("a text is too long to slice");
             }
+            rewritten_text(steps, s.len())?;
             let chars: Vec<char> = s.chars().collect();
-            let text: String = picks(chars.len())
-                .into_iter()
-                .filter_map(|i| chars.get(i))
-                .collect();
+            let text: String = picks(chars.len()).filter_map(|i| chars.get(i)).collect();
             Ok(Value::str(text))
         }
         other => fail(format!("{} has no slices", other.kind())),
@@ -764,23 +826,23 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value, steps: &mut usize)
             if a.len().saturating_add(b.len()) > MAX_OUTPUT {
                 return fail("a text is too long");
             }
+            copied_text(steps, a.len() + b.len())?;
             return Ok(Value::str(format!("{a}{b}")));
         }
         (Binary::Add, Value::List(a), Value::List(b)) => {
             if a.len().saturating_add(b.len()) > MAX_COLLECTION {
                 return fail("a list is too long");
             }
-            let built = Value::list(a.iter().chain(&**b).cloned().collect());
-            built.check_nesting(None)?;
-            return Ok(built);
+            // A joined list is no deeper than its parts, and needs no walk.
+            take(steps, a.len() + b.len())?;
+            return Ok(Value::list(a.iter().chain(&**b).cloned().collect()));
         }
         (Binary::Add, Value::Tuple(a), Value::Tuple(b)) => {
             if a.len().saturating_add(b.len()) > MAX_COLLECTION {
                 return fail("a tuple is too long");
             }
-            let built = Value::tuple(a.iter().chain(&**b).cloned().collect());
-            built.check_nesting(None)?;
-            return Ok(built);
+            take(steps, a.len() + b.len())?;
+            return Ok(Value::tuple(a.iter().chain(&**b).cloned().collect()));
         }
         (Binary::Mul, Value::Str(s), n) | (Binary::Mul, n, Value::Str(s)) => {
             if let Some(n) = n.integer() {
@@ -788,6 +850,7 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value, steps: &mut usize)
                 if s.len().saturating_mul(n) > MAX_OUTPUT {
                     return fail("a text is repeated too often");
                 }
+                copied_text(steps, s.len() * n)?;
                 return Ok(Value::str(s.repeat(n)));
             }
         }
@@ -902,12 +965,39 @@ pub(super) fn compare(op: Compare, left: &Value, right: &Value, steps: &mut usiz
     })
 }
 
+/// The places in `text` where a match of `part` could begin: those with its
+/// first byte and, when its last byte is another one, that byte as far on as in
+/// `part`. A part of one byte has none to count.
+fn match_starts(text: &[u8], part: &[u8]) -> usize {
+    let [first, .., last] = part else {
+        return 0;
+    };
+    let far = if last == first { 0 } else { part.len() - 1 };
+    let (other, later) = (part[far], text.get(far..).unwrap_or_default());
+    let fits = |(a, b): (&u8, &u8)| u8::from(a == first) & u8::from(*b == other);
+    // Summed in bytes, 255 at a time, so that it is many at once.
+    let blocks = text.chunks(255).zip(later.chunks(255));
+    blocks
+        .map(|(a, b)| usize::from(a.iter().zip(b).map(fits).sum::<u8>()))
+        .sum()
+}
+
 /// Whether `value in container`.
 fn contains(container: &Value, value: &Value, steps: &mut usize) -> Result<bool> {
     match container {
         Value::Undefined => Ok(false),
         Value::Str(text) => match value {
-            Value::Str(part) => Ok(text.contains(&**part)),
+            Value::Str(part) => {
+                // A short part is found with vector instructions. It takes one
+                // step more for each 8 places where a match could begin.
+                if part.len() > 32 {
+                    rewritten_text(steps, text.len().saturating_add(part.len()))?;
+                } else {
+                    copied_text(steps, text.len())?;
+                    take(steps, match_starts(text.as_bytes(), part.as_bytes()) >> 3)?;
+                }
+                Ok(text.contains(&**part))
+            }
             other => fail(format!("{} cannot be in a string", other.kind())),
         },
         Value::List(items) | Value::Tuple(items) => {
@@ -918,9 +1008,10 @@ fn contains(container: &Value, value: &Value, steps: &mut usize) -> Result<bool>
             }
             Ok(false)
         }
-        Value::Dict(_) => Ok(value
-            .as_str()
-            .is_some_and(|key| container.get(key).is_some())),
+        Value::Dict(_) => match value.as_str() {
+            Some(key) => Ok(container.get_within(key, steps)?.is_some()),
+            None => Ok(false),
+        },
         other => fail(format!("nothing can be in {}", other.kind())),
     }
 }

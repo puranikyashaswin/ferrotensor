@@ -1,6 +1,8 @@
 //! The values a chat template works with, and how Python prints them.
 
-use super::eval::{compared_text, step, written_text, MAX_COLLECTION};
+use super::eval::{
+    compared_text, copied_text, passed_names, step, take, written_text, MADE_STEPS, MAX_COLLECTION,
+};
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -54,6 +56,35 @@ pub enum Value {
 
 /// Values by name, in the order they were added.
 pub(super) type Pairs = Vec<(Arc<str>, Value)>;
+
+/// Puts each of `new` at the end of `out`, or in the place of the first pair of
+/// its key.
+pub(super) fn put_pairs(out: &mut Pairs, new: Pairs) {
+    // A few keys are searched for, more are looked up in a map.
+    let mapped = new.len() > 4;
+    let mut places = HashMap::new();
+    if mapped {
+        for (at, (key, _)) in out.iter().enumerate() {
+            places.entry(key.clone()).or_insert(at);
+        }
+    }
+    for (key, value) in new {
+        let found = if mapped {
+            places.get(&key).copied()
+        } else {
+            out.iter().position(|(k, _)| *k == key)
+        };
+        match found {
+            Some(at) => out[at].1 = value,
+            None => {
+                if mapped {
+                    places.insert(key.clone(), out.len());
+                }
+                out.push((key, value));
+            }
+        }
+    }
+}
 
 /// The attributes of a `namespace(...)`, shared by every copy of the value.
 #[doc(hidden)]
@@ -175,11 +206,35 @@ impl Value {
     }
 }
 
+/// The value of `name` among `pairs`, taking the steps for those passed over.
+pub(super) fn find<'a>(
+    pairs: &'a [(Arc<str>, Value)],
+    name: &str,
+    steps: &mut usize,
+) -> super::eval::Result<Option<&'a Value>> {
+    let at = pairs.iter().position(|(k, _)| &**k == name);
+    passed_names(steps, at.unwrap_or(pairs.len()), name)?;
+    Ok(at.map(|at| &pairs[at].1))
+}
+
+/// Whether a walk has something to look for inside `value`.
+fn holds_values(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::List(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::Namespace(_)
+            | Value::Callable(Callable::Method(..))
+    )
+}
+
 fn subtree_height(
     value: &Value,
     depth: usize,
     ancestors: &mut HashSet<usize>,
     memo: &mut HashMap<usize, (usize, bool)>,
+    steps: &mut usize,
 ) -> Result<(usize, bool), TemplateError> {
     if depth > MAX_NESTING {
         return Err(TemplateError::new("a value nests too deeply"));
@@ -195,10 +250,34 @@ fn subtree_height(
         return Err(TemplateError::new("a value nests too deeply"));
     }
     if let Some(&(cached, has_ns)) = memo.get(&ptr) {
+        step(steps)?;
         if depth.saturating_add(cached) > MAX_NESTING {
             return Err(TemplateError::new("a value nests too deeply"));
         }
         return Ok((cached, has_ns));
+    }
+    // A step for the container and one for each 8 values in it, as most are
+    // passed over at once.
+    let len = match value {
+        Value::List(arc) | Value::Tuple(arc) => arc.len(),
+        Value::Dict(arc) => arc.len(),
+        Value::Namespace(ns) => ns.0.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        _ => 1,
+    };
+    take(steps, 1 + len / 8)?;
+    // A few values with none inside are one level high, and quicker to look at
+    // again than to remember.
+    let flat = len <= 8
+        && match value {
+            Value::List(arc) | Value::Tuple(arc) => !arc.iter().any(holds_values),
+            Value::Dict(arc) => !arc.iter().any(|(_, v)| holds_values(v)),
+            _ => false,
+        };
+    if flat {
+        if depth >= MAX_NESTING {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        return Ok((1, false));
     }
     ancestors.insert(ptr);
     let res = (|| -> Result<(usize, bool), TemplateError> {
@@ -206,15 +285,15 @@ fn subtree_height(
         let mut has_ns = matches!(value, Value::Namespace(_));
         match value {
             Value::List(arc) | Value::Tuple(arc) => {
-                for item in arc.iter() {
-                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                for item in arc.iter().filter(|v| holds_values(v)) {
+                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo, steps)?;
                     max_child = max_child.max(h);
                     has_ns |= ns;
                 }
             }
             Value::Dict(arc) => {
-                for (_, item) in arc.iter() {
-                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                for (_, item) in arc.iter().filter(|(_, v)| holds_values(v)) {
+                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo, steps)?;
                     max_child = max_child.max(h);
                     has_ns |= ns;
                 }
@@ -225,13 +304,13 @@ fn subtree_height(
                     guard.iter().map(|(_, v)| v.clone()).collect()
                 };
                 for item in &values {
-                    let (h, child_ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    let (h, child_ns) = subtree_height(item, depth + 1, ancestors, memo, steps)?;
                     max_child = max_child.max(h);
                     has_ns |= child_ns;
                 }
             }
             Value::Callable(Callable::Method(arc, _)) => {
-                let (h, child_ns) = subtree_height(arc, depth + 1, ancestors, memo)?;
+                let (h, child_ns) = subtree_height(arc, depth + 1, ancestors, memo, steps)?;
                 max_child = max_child.max(h);
                 has_ns |= child_ns;
             }
@@ -266,15 +345,24 @@ impl Value {
     /// earlier one, in the earlier one's place.
     #[must_use]
     pub fn dict<K: AsRef<str>>(pairs: impl IntoIterator<Item = (K, Value)>) -> Self {
+        let new = pairs
+            .into_iter()
+            .map(|(key, value)| (Arc::from(key.as_ref()), value));
         let mut out = Pairs::new();
-        for (key, value) in pairs {
-            let key = key.as_ref();
-            match out.iter_mut().find(|(k, _)| &**k == key) {
-                Some(slot) => slot.1 = value,
-                None => out.push((Arc::from(key), value)),
-            }
-        }
+        put_pairs(&mut out, new.collect());
         Self::Dict(Arc::new(out))
+    }
+
+    /// [`Self::get`], taking the steps for the pairs it passes over.
+    pub(super) fn get_within(
+        &self,
+        key: &str,
+        steps: &mut usize,
+    ) -> super::eval::Result<Option<&Value>> {
+        match self {
+            Self::Dict(pairs) => find(pairs, key, steps),
+            _ => Ok(None),
+        }
     }
 
     /// The value of `key` when this is an object that has it.
@@ -437,8 +525,12 @@ impl Value {
     /// Checks that container nesting stays within [`MAX_NESTING`] and holds no
     /// namespace cycle (optionally treating `forbid_ns` as an enclosing
     /// namespace being assigned into). Returns whether the subtree contains
-    /// any namespace.
-    pub(super) fn check_nesting(&self, forbid_ns: Option<usize>) -> Result<bool, TemplateError> {
+    /// any namespace. The walk takes `steps` for what it passes.
+    pub(super) fn check_nesting(
+        &self,
+        forbid_ns: Option<usize>,
+        steps: &mut usize,
+    ) -> Result<bool, TemplateError> {
         let mut ancestors = HashSet::new();
         let mut memo = HashMap::new();
         let base_depth = if let Some(ptr) = forbid_ns {
@@ -447,7 +539,7 @@ impl Value {
         } else {
             0
         };
-        let (height, has_ns) = subtree_height(self, base_depth, &mut ancestors, &mut memo)?;
+        let (height, has_ns) = subtree_height(self, base_depth, &mut ancestors, &mut memo, steps)?;
         if base_depth.saturating_add(height) > MAX_NESTING {
             return Err(TemplateError::new("a value nests too deeply"));
         }
@@ -456,7 +548,10 @@ impl Value {
 
     /// Checks all tracked namespaces with one shared memo table so bottom-up
     /// namespace chaining cannot exceed [`MAX_NESTING`] or form cycles.
-    pub(super) fn check_namespaces(namespaces: &[Namespace]) -> Result<(), TemplateError> {
+    pub(super) fn check_namespaces(
+        namespaces: &[Namespace],
+        steps: &mut usize,
+    ) -> Result<(), TemplateError> {
         let mut ancestors = HashSet::new();
         let mut memo = HashMap::new();
         for ns in namespaces {
@@ -464,8 +559,8 @@ impl Value {
             if memo.contains_key(&ptr) {
                 continue;
             }
-            let (height, _) =
-                subtree_height(&Self::Namespace(ns.clone()), 0, &mut ancestors, &mut memo)?;
+            let ns = Self::Namespace(ns.clone());
+            let (height, _) = subtree_height(&ns, 0, &mut ancestors, &mut memo, steps)?;
             if height > MAX_NESTING {
                 return Err(TemplateError::new("a value nests too deeply"));
             }
@@ -474,21 +569,25 @@ impl Value {
     }
 
     /// The items a loop runs over: those of a list, the keys of an object, the
-    /// characters of a string, and none of an undefined value.
-    pub(super) fn items(&self) -> Result<Vec<Value>, TemplateError> {
+    /// characters of a string, and none of an undefined value. Those of a list
+    /// are shared; the others are made, and take `steps`.
+    pub(super) fn items(&self, steps: &mut usize) -> Result<Arc<Vec<Value>>, TemplateError> {
         match self {
-            Self::Undefined => Ok(Vec::new()),
+            Self::Undefined => Ok(Arc::default()),
             Self::List(items) | Self::Tuple(items) => {
                 if items.len() > MAX_COLLECTION {
                     return Err(TemplateError::new("a list is too long"));
                 }
-                Ok(items.to_vec())
+                Ok(items.clone())
             }
             Self::Dict(pairs) => {
                 if pairs.len() > MAX_COLLECTION {
                     return Err(TemplateError::new("a mapping is too long"));
                 }
-                Ok(pairs.iter().map(|(k, _)| Self::Str(k.clone())).collect())
+                take(steps, pairs.len())?;
+                Ok(Arc::new(
+                    pairs.iter().map(|(k, _)| Self::Str(k.clone())).collect(),
+                ))
             }
             Self::Str(s) => {
                 if s.len() / 4 > MAX_COLLECTION
@@ -496,10 +595,13 @@ impl Value {
                 {
                     return Err(TemplateError::new("a text is too long to iterate over"));
                 }
+                take(steps, s.chars().count() * MADE_STEPS)?;
                 let mut one = [0_u8; 4];
-                Ok(s.chars()
-                    .map(|c| Self::str(c.encode_utf8(&mut one)))
-                    .collect())
+                Ok(Arc::new(
+                    s.chars()
+                        .map(|c| Self::str(c.encode_utf8(&mut one)))
+                        .collect(),
+                ))
             }
             other => Err(TemplateError::new(format!(
                 "{} cannot be iterated over",
@@ -516,10 +618,13 @@ impl Value {
     }
 
     /// [`display`](Self::display), taking one of `steps` for each value printed
-    /// and more for long text in a list or a mapping.
+    /// and more for long text.
     pub(super) fn display_within(&self, steps: &mut usize) -> Result<String, TemplateError> {
         Ok(match self {
-            Self::Str(s) => s.to_string(),
+            Self::Str(s) => {
+                copied_text(steps, s.len())?;
+                s.to_string()
+            }
             other => {
                 let mut out = String::new();
                 other.repr(&mut out, 0, steps)?;
@@ -622,12 +727,13 @@ impl Value {
         if out.len() > MAX_VALUE_TEXT {
             return Err(TemplateError::new("the JSON text is too long"));
         }
-        let line = |out: &mut String, depth: usize| {
+        let line = |out: &mut String, depth: usize, steps: &mut usize| {
             if let Some(indent) = &style.indent {
                 out.push('\n');
                 for _ in 0..depth {
                     out.push_str(indent);
                 }
+                written_text(steps, indent.len() * depth);
             }
         };
         match self {
@@ -652,11 +758,11 @@ impl Value {
                     if i > 0 {
                         out.push_str(&style.item);
                     }
-                    line(out, depth + 1);
+                    line(out, depth + 1, steps);
                     item.write_json(style, depth + 1, out, steps)?;
                 }
                 if !items.is_empty() {
-                    line(out, depth);
+                    line(out, depth, steps);
                 }
                 out.push(']');
             }
@@ -670,7 +776,7 @@ impl Value {
                     if i > 0 {
                         out.push_str(&style.item);
                     }
-                    line(out, depth + 1);
+                    line(out, depth + 1, steps);
                     let start = out.len();
                     write_json_str(key, style.ascii, out)?;
                     written_text(steps, out.len() - start);
@@ -678,7 +784,7 @@ impl Value {
                     value.write_json(style, depth + 1, out, steps)?;
                 }
                 if !pairs.is_empty() {
-                    line(out, depth);
+                    line(out, depth, steps);
                 }
                 out.push('}');
             }

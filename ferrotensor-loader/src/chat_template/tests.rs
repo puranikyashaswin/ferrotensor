@@ -519,6 +519,77 @@ fn a_list_put_into_itself_many_times_is_an_error_and_not_an_overflow() {
     });
 }
 
+/// Repeats `used`, which would run for minutes if copies were free, and checks
+/// that the step limit ends it.
+fn check_copies(setup: &str, used: &str) {
+    let source = format!("{setup}{{% for i in range(100000) %}}{used}{{% endfor %}}");
+    let err = render_template(&source).expect_err(used).to_string();
+    assert!(err.contains("too many steps"), "{used}: {err}");
+}
+
+const LARGE_LIST: &str = "{% set l = range(100000) | list %}";
+const LARGE_TEXT: &str = "{% set s = 'a' * 10000000 %}";
+
+#[test]
+fn copies_of_large_lists_and_texts_stop_at_the_step_limit() {
+    on_2mb_stack(|| {
+        check_copies(LARGE_LIST, "{% set m = l + [1] %}");
+        check_copies(LARGE_LIST, "{% set m = l | reverse | list %}");
+        check_copies(LARGE_TEXT, "{% set t = s + 'b' %}");
+    });
+}
+
+#[test]
+#[ignore = "takes minutes in a debug build"]
+fn every_copy_of_large_values_stops_at_the_step_limit() {
+    on_2mb_stack(|| {
+        for used in [
+            "l | reverse | list",
+            "l[::-1]",
+            "l | sort",
+            "l | unique",
+            "l | join",
+            "l | map('string')",
+            "l | map(attribute='a')",
+            "l | select",
+            "l | rejectattr('a')",
+        ] {
+            check_copies(LARGE_LIST, &format!("{{% set m = {used} %}}"));
+        }
+        for used in [
+            "s ~ 'b'",
+            "'b' in s",
+            "s | upper",
+            "s | title",
+            "s | e",
+            "s | trim",
+            "s.split('x')",
+            "s | replace('a', 'b')",
+            "s | length",
+            "[s] | join",
+        ] {
+            check_copies(LARGE_TEXT, &format!("{{% set t = {used} %}}"));
+        }
+        let grown = "{% set ns = namespace(d={}) %}";
+        check_copies(grown, "{% set ns.d = dict(ns.d, {i: 1}) %}");
+        // Every place matches, and every name is passed over.
+        check_copies(LARGE_TEXT, "{% set n = s.count('a') %}");
+        let mapping = "{% set ns = namespace(d={}) %}{% for i in range(3000) %}\
+                       {% set ns.d = dict(ns.d, {i: 1}) %}{% endfor %}";
+        check_copies(mapping, "{% set x = ns.d.none %}");
+    });
+}
+
+#[test]
+fn a_large_mapping_keeps_its_order_and_keys() {
+    let source = "{% set d = dict({'a': 1, 'b': 2}, {'c': 3, 'a': 4, 'd': 5, 'e': 6, 'f': 7}, \
+                  g=8, b=9, h=0, i=1, c=2) %}{{ d.keys() | join }} {{ d.values() | join }} \
+                  {{ {1: 'a', 1.0: 'b', True: 'c', '1': 'd', 2: 'e', 3: 'f', 4: 'g'} }}";
+    let want = "abcdefghi 492567801 \
+                {'1': 'd', '1.0': 'b', 'True': 'c', '2': 'e', '3': 'f', '4': 'g'}";
+    assert_eq!(render_template(source).as_deref(), Ok(want));
+}
+
 fn chat_of(n: usize) -> Value {
     let message = |i: usize| {
         let role = if i.is_multiple_of(2) {
