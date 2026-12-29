@@ -71,12 +71,14 @@ copy. `pack`, `export-gguf`, `merge`, `q4-report` and `pretrain` need a director
 and exit with code 2 for a GGUF file; a pack that is hostile or does not match its
 `config.json` also exits with 2.
 
-`chat` needs a tokenizer with a chat template it knows: ChatML (SmolLM2, Qwen2),
-Llama 3, Mistral with `[INST]` tokens (v0.3), or `<|user|>`, `<|assistant|>` and
-`</s>` when the markers are tokens (the published TinyLlama and Zephyr
-tokenizers hold them as plain text and are not detected). `finetune`, `train`,
-`eval`, `generate` and `serve` format with the same template, and with ChatML
-when none is detected. `generate --raw` works with any model.
+`chat` uses the model's shipped Jinja chat template (`chat_template.jinja` or
+`tokenizer_config.json`) when present, and otherwise needs a built-in template
+it knows: ChatML (SmolLM2, Qwen2), Llama 3, Mistral with `[INST]` tokens
+(v0.3), or `<|user|>`, `<|assistant|>` and `</s>` when the markers are tokens
+(the published TinyLlama and Zephyr tokenizers hold them as plain text and are
+only handled through their shipped Jinja template). `finetune`, `train`, `dpo`,
+`eval`, `generate` and `serve` format with the same template, falling back to
+ChatML when none is shipped or detected. `generate --raw` works with any model.
 
 In a terminal (stdin and stdout both terminals, no `--json`, no `--plain`) `chat`
 opens a full-screen chat (Enter sends, Esc twice stops a reply, `/` or Ctrl-P lists

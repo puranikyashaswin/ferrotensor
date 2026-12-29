@@ -451,10 +451,11 @@ pipx install "huggingface_hub[cli]"
 pipx ensurepath
 ```
 
-`chat` needs a tokenizer with a chat template it knows: ChatML (SmolLM2 has it),
-Llama 3, Mistral v0.3, or `<|user|>` and `<|assistant|>` markers that are tokens
-(in the published TinyLlama tokenizer they are not); `generate --raw` works with
-any model.
+`chat` uses the model's shipped Jinja chat template (`chat_template.jinja` or
+`tokenizer_config.json`) when present, and otherwise needs a built-in template
+it knows: ChatML (SmolLM2 has it), Llama 3, Mistral v0.3, or `<|user|>` and
+`<|assistant|>` markers that are tokens (in the published TinyLlama tokenizer
+they are not); `generate --raw` works with any model.
 
 `finetune` picks the batch size, sequence length, gradient accumulation and
 block checkpointing that fit this machine's GPU memory, prints that plan,

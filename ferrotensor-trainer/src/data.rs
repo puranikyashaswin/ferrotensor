@@ -284,7 +284,6 @@ impl TextDataset {
         }
 
         let content = fs::read_to_string(path)?;
-        let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
         let lines: Vec<(usize, &str)> = content
             .lines()
             .enumerate()
@@ -308,7 +307,12 @@ impl TextDataset {
                 use_chat_template,
                 max_len,
             )
-            .map_err(|e| std::io::Error::other(format!("line {}: {e}", line_no + 1)))
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {}: {e}", line_no + 1),
+                )
+            })
         })?;
         let samples: Vec<TrainingExample> = parsed.into_iter().flatten().collect();
         Ok(Self::owned(samples))
@@ -1094,11 +1098,6 @@ fn mask_released_conversation_turns(
         let supervised_slice = tokenizer
             .strip_released_turn_trailing_sep(&render.trimmed_full[reply_start..bounded_end]);
         let reply_end = reply_start + supervised_slice.len();
-        if reply_end <= reply_start {
-            return Err(format!(
-                "chat template assistant turn {k} has no supervised bytes after border validation"
-            ));
-        }
         while tok_cursor < render.offsets.len() {
             let (_, oe) = render.offsets[tok_cursor];
             if oe <= reply_start {
@@ -3065,5 +3064,227 @@ mod tests {
         let every_target = masked(mask.clone());
         mask[5] = 0;
         assert_ne!(every_target, masked(mask));
+    }
+
+    #[test]
+    fn mask_released_conversation_turns_refuses_all_twelve_invalid_cases() {
+        let mut tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let vocab = tok_json["model"]["vocab"].as_object_mut().unwrap();
+        for (id, s) in [(259u64, "<|u|>"), (260, "<|a|>"), (261, "<|e|>")] {
+            vocab.insert(s.into(), id.into());
+        }
+        tok_json["added_tokens"] = serde_json::json!([
+            {"id":259,"content":"<|u|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":260,"content":"<|a|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+            {"id":261,"content":"<|e|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        ]);
+        let cfg = serde_json::json!({
+            "bos_token": "<s>", "eos_token": "<|e|>", "add_bos_token": false,
+            "chat_template": "{% for m in messages %}{% if m['role'] == 'user' %}<|u|>{{ m['content'] }}<|e|>\n{% else %}<|a|>{{ m['content'] }}<|e|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|a|>{% endif %}"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("refusals.json"),
+            &tok_json.to_string(),
+            Some(&cfg.to_string()),
+        )
+        .unwrap();
+
+        let msg = |role: ChatRole, content: &str| ChatMessage {
+            role,
+            content: content.into(),
+        };
+        // Full text: "<|u|>hi<|e|>\n<|a|>yo<|e|>\n" (len 25); trimmed: "<|u|>hi<|e|>\n<|a|>yo<|e|>" (len 24)
+        // turn0: 0..13, turn1: 13..25, reply_start: 18 ("<|a|>" = 5 bytes), reply_end: 24 ("yo<|e|>")
+        let base_full = "<|u|>hi<|e|>\n<|a|>yo<|e|>\n";
+        let base_trim = "<|u|>hi<|e|>\n<|a|>yo<|e|>";
+        let ua = || vec![msg(ChatRole::User, "hi"), msg(ChatRole::Assistant, "yo")];
+
+        struct Case {
+            name: &'static str,
+            messages: Vec<ChatMessage>,
+            full_raw: &'static str,
+            trimmed_full: &'static str,
+            turns: Vec<Option<(usize, usize)>>,
+            generations: Vec<Option<(usize, usize)>>,
+            tokens: Vec<u32>,
+            offsets: Vec<(usize, usize)>,
+            want: &'static str,
+        }
+
+        let cases = vec![
+            Case {
+                name: "1_offset_count_mismatch",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1, 2],
+                offsets: vec![(0, 1)],
+                want: "byte offsets for every token",
+            },
+            Case {
+                name: "2_no_assistant_turn",
+                messages: vec![msg(ChatRole::User, "hi")],
+                full_raw: "<|u|>hi<|e|>\n",
+                trimmed_full: "<|u|>hi<|e|>",
+                turns: vec![Some((0, 13))],
+                generations: vec![None],
+                tokens: vec![1],
+                offsets: vec![(0, 12)],
+                want: "no assistant turn",
+            },
+            Case {
+                name: "3_assistant_first",
+                messages: vec![msg(ChatRole::Assistant, "yo")],
+                full_raw: "<|a|>yo<|e|>\n",
+                trimmed_full: "<|a|>yo<|e|>",
+                turns: vec![Some((0, 13))],
+                generations: vec![None],
+                tokens: vec![1],
+                offsets: vec![(0, 12)],
+                want: "no prompt before the first assistant turn",
+            },
+            Case {
+                name: "4_non_assistant_out_of_order",
+                messages: vec![
+                    msg(ChatRole::System, "s"),
+                    msg(ChatRole::User, "hi"),
+                    msg(ChatRole::Assistant, "yo"),
+                ],
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((5, 10)), Some((2, 6)), Some((13, 25))],
+                generations: vec![None, None, None],
+                tokens: vec![1],
+                offsets: vec![(18, 24)],
+                want: "rendered out of order",
+            },
+            Case {
+                name: "5_untrackable_assistant_span",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), None],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(18, 24)],
+                want: "did not emit a trackable span",
+            },
+            Case {
+                name: "6_overlapping_or_oob_assistant_span",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 15)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(18, 24)],
+                want: "overlaps or is out of bounds",
+            },
+            Case {
+                name: "7_missing_assistant_header",
+                messages: ua(),
+                full_raw: "<|u|>hi<|e|>\nWRONGyo<|e|>\n",
+                trimmed_full: "<|u|>hi<|e|>\nWRONGyo<|e|>",
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(18, 24)],
+                want: "does not start with expected assistant header",
+            },
+            Case {
+                name: "8_empty_reply_span",
+                messages: vec![
+                    msg(ChatRole::User, "hi"),
+                    msg(ChatRole::Assistant, "yo"),
+                    msg(ChatRole::User, "x"),
+                ],
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25)), Some((18, 24))],
+                generations: vec![None, None, None],
+                tokens: vec![1],
+                offsets: vec![(18, 24)],
+                want: "empty reply span",
+            },
+            Case {
+                name: "9_token_straddles_turn_border",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(12, 19)],
+                want: "straddles turn border",
+            },
+            Case {
+                name: "10_token_straddles_reply_end_border",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, Some((18, 20))],
+                tokens: vec![1],
+                offsets: vec![(18, 23)],
+                want: "straddles reply end border",
+            },
+            Case {
+                name: "11_token_straddles_reply_start_border",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(17, 20)],
+                want: "straddles reply start border",
+            },
+            Case {
+                name: "12_zero_supervised_tokens",
+                messages: ua(),
+                full_raw: base_full,
+                trimmed_full: base_trim,
+                turns: vec![Some((0, 13)), Some((13, 25))],
+                generations: vec![None, None],
+                tokens: vec![1],
+                offsets: vec![(0, 13)],
+                want: "zero supervised tokens",
+            },
+        ];
+
+        assert_eq!(cases.len(), 12);
+        for case in &cases {
+            let pairs: Vec<(&str, &str)> = case
+                .messages
+                .iter()
+                .map(|m| (m.role.name(), m.content.as_str()))
+                .collect();
+            let spans = ferrotensor_loader::chat_template::MessageSpans {
+                turns: case.turns.clone(),
+                generations: case.generations.clone(),
+            };
+            let err = mask_released_conversation_turns(
+                &tok,
+                &ConversationRender {
+                    messages: &case.messages,
+                    pairs: &pairs,
+                    full_raw: case.full_raw,
+                    trimmed_full: case.trimmed_full,
+                    spans: &spans,
+                    row_tokens: &case.tokens,
+                    offsets: &case.offsets,
+                },
+            )
+            .expect_err(case.name);
+            assert!(
+                err.contains(case.want),
+                "{}: expected {:?}, got {:?}",
+                case.name,
+                case.want,
+                err
+            );
+        }
     }
 }

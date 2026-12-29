@@ -1929,7 +1929,7 @@ fn load_json_sft(
         ))
     })?;
     let mut ds = TextDataset::new();
-    for s in samples {
+    for (i, s) in samples.into_iter().enumerate() {
         if let Some(ex) = build_sft_example(
             tokenizer,
             &s.prompt,
@@ -1937,7 +1937,9 @@ fn load_json_sft(
             s.system.as_deref(),
             chat,
             seq,
-        )? {
+        )
+        .map_err(|e| unmet(format!("{}: row {}: {e}", path.display(), i + 1)))?
+        {
             ds.add_example(ex);
         }
     }
@@ -5716,6 +5718,77 @@ mod tests {
             message.contains("bad.json: expected a JSON array of"),
             "{message}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refused_template_row_exits_with_2_and_names_file_and_row_in_jsonl_json_and_dpo() {
+        let (dir, _, config) = dataset_fixture("refused-row");
+        let tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let cfg_json = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "add_bos_token": false,
+            "chat_template": "{% for m in messages %}{% if 'FORBIDDEN' in m['content'] %}{{ raise_exception('forbidden content') }}{% endif %}<|{{ m['role'] }}|>{{ m['content'] }}</s>{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}"
+        });
+        let tokenizer = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &tok_json.to_string(),
+            Some(&cfg_json.to_string()),
+        )
+        .unwrap();
+
+        let jsonl = dir.join("sft.jsonl");
+        fs::write(
+            &jsonl,
+            "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}\n",
+        )
+        .unwrap();
+        let err_jsonl = load_dataset(&sft_args(jsonl), &tokenizer, &config)
+            .err()
+            .expect("row 2 must be refused");
+        assert_eq!(Exit::for_error(err_jsonl.as_ref()), Exit::Unmet);
+        let msg_jsonl = err_jsonl.to_string();
+        assert!(
+            msg_jsonl.contains("sft.jsonl: line 2:") && msg_jsonl.contains("forbidden content"),
+            "{msg_jsonl}"
+        );
+
+        let json = dir.join("sft.json");
+        fs::write(
+            &json,
+            "[{\"prompt\":\"ok\",\"response\":\"yes\"},{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}]",
+        )
+        .unwrap();
+        let err_json = load_dataset(&sft_args(json), &tokenizer, &config)
+            .err()
+            .expect("row 2 must be refused");
+        assert_eq!(Exit::for_error(err_json.as_ref()), Exit::Unmet);
+        let msg_json = err_json.to_string();
+        assert!(
+            msg_json.contains("sft.json: row 2:") && msg_json.contains("forbidden content"),
+            "{msg_json}"
+        );
+
+        let dpo_path = dir.join("prefs.jsonl");
+        fs::write(
+            &dpo_path,
+            "{\"prompt\":\"ok\",\"chosen\":\"a\",\"rejected\":\"b\"}\n{\"prompt\":\"FORBIDDEN\",\"chosen\":\"a\",\"rejected\":\"b\"}\n",
+        )
+        .unwrap();
+        let mut dpo_args = sft_args(dpo_path);
+        dpo_args.task = Task::Dpo;
+        let records = dpo::read_records(&dpo_args).unwrap();
+        let family = family_spec(&config).unwrap();
+        let err_dpo = dpo::build_pairs(&records, &dpo_args, &tokenizer, &config, &family)
+            .expect_err("record 2 must be refused");
+        assert_eq!(Exit::for_error(err_dpo.as_ref()), Exit::Unmet);
+        let msg_dpo = err_dpo.to_string();
+        assert!(
+            msg_dpo.contains("prefs.jsonl: record 2:") && msg_dpo.contains("forbidden content"),
+            "{msg_dpo}"
+        );
+
         fs::remove_dir_all(&dir).unwrap();
     }
 
