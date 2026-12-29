@@ -1823,6 +1823,10 @@ impl PagedModel for Lfm2Model {
     }
 
     fn vocab_size(&self) -> Option<usize> {
+        self.embed_tokens.data.shape.first().copied()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
         Some(self.lm_head.out_features())
     }
 
@@ -1858,16 +1862,6 @@ impl PagedModel for Lfm2Model {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
-        let embed_vocab = self.embed_tokens.data.shape.first().copied().unwrap_or(0);
-        if let Some((idx, &id)) = ids
-            .iter()
-            .enumerate()
-            .find(|(_, &id)| (id as usize) >= embed_vocab)
-        {
-            return Err(format!(
-                "token id {id} at step index {idx} is outside embedding table size {embed_vocab}"
-            ));
-        }
         let ctx = self.embed_tokens.ctx.clone();
         let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
         for (i, layer) in self.layers.iter().enumerate() {

@@ -1377,6 +1377,69 @@ fn paged_run_guards_vocab_drop_chunk_precheck_and_wanted_all() {
     }
     all_cache.finish(s1);
     all_cache.finish(s2);
+
+    // 5. Embedding table with more rows (64) than lm_head (32): token id 40 must
+    //    run cleanly and match forward_last_row while token id 64 is refused.
+    let mut wide_embed = common::build_model(&gpu, dir.path(), None, false);
+    let extra_emb = UnifiedTensor::new(
+        &gpu.ctx,
+        &pseudo_random(64 * HIDDEN, 71, 0.5),
+        &[64, HIDDEN],
+    );
+    wide_embed.embed_tokens = Tensor::frozen(gpu.ctx.clone(), extra_emb);
+    wide_embed.clear_host_embeddings();
+    assert_eq!(wide_embed.vocab_size(), Some(64));
+    assert_eq!(wide_embed.logits_width(), Some(VOCAB));
+    let mut we_cache = Conversations::new(
+        &wide_embed,
+        &gpu.engine,
+        CacheLimits {
+            bytes: one_page_bytes * 2,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+    let extra_ids = [1u32, 40, 63];
+    let mut s_extra = we_cache
+        .begin(&gpu.engine, &extra_ids, 16)
+        .expect("begin extra")
+        .sequence;
+    let out_extra = we_cache
+        .run(
+            &wide_embed,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s_extra,
+                ids: &extra_ids,
+                logits: Wanted::Last,
+            }],
+        )
+        .expect("token id 40 inside 64-row embed_tokens must succeed")
+        .unwrap();
+    assert_eq!(out_extra.data.shape, [1, VOCAB]);
+    let want_extra = read(
+        &gpu,
+        &wide_embed.forward_last_row(&gpu.engine, &extra_ids, 0, None),
+    );
+    assert!(rel_err(&read(&gpu, &out_extra), &want_extra) < 2e-5);
+    assert!(
+        we_cache
+            .run(
+                &wide_embed,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut s_extra,
+                    ids: &[64],
+                    logits: Wanted::Last,
+                }],
+            )
+            .is_err(),
+        "token id 64 outside 64-row embed_tokens must be refused"
+    );
+    we_cache.finish(s_extra);
 }
 
 struct CountingModel<'a> {
@@ -1399,6 +1462,10 @@ impl PagedModel for CountingModel<'_> {
 
     fn vocab_size(&self) -> Option<usize> {
         self.inner.vocab_size()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
+        self.inner.logits_width()
     }
 
     fn widest_row(&self) -> Option<usize> {
@@ -1425,9 +1492,7 @@ fn external_engine_coop_overflow_does_not_taint_next_paged_step() {
     common::write_tiny_llama(dir.path(), &weights);
     let gpu = common::gpu();
     if !gpu.engine.coop_matmul_active() {
-        eprintln!(
-            "note: cooperative matmul inactive on this adapter; skipping external coop overflow isolation check"
-        );
+        eprintln!("skipped: adapter does not support cooperative matrices");
         return;
     }
     let llama_f16 = common::build_model(&gpu, dir.path(), None, true);
