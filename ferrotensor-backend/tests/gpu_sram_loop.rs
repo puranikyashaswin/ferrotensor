@@ -471,6 +471,22 @@ fn worst(got: &[f32], want: &[f64]) -> f64 {
         )
 }
 
+/// The largest error seen and the configuration it came from; a NaN counts as the largest.
+#[derive(Default)]
+struct Worst {
+    error: f64,
+    at: String,
+}
+
+impl Worst {
+    fn keep(&mut self, error: f64, at: &str) {
+        if error.is_nan() || error > self.error {
+            self.error = error;
+            at.clone_into(&mut self.at);
+        }
+    }
+}
+
 #[track_caller]
 fn assert_within(what: &str, got: &[f32], want: &[f64], tol: f64) -> f64 {
     let error = worst(got, want);
@@ -529,7 +545,9 @@ fn check_against_reference(
 fn forward_equals_the_ordinary_ops_and_the_reference() {
     let _guard = gpu_lock::lock();
     let (ctx, engine) = setup();
-    let (mut to_ops, mut to_reference) = (0.0f64, 0.0f64);
+    let mut kernel_to_ops = Worst::default();
+    let mut kernel_to_reference = Worst::default();
+    let mut ops_to_reference = Worst::default();
     for (gated, residual) in [(false, false), (false, true), (true, false), (true, true)] {
         // 5 rows of 64: a row's elements belong to several subgroups.
         let case = Case::new(5, 64, gated, 11);
@@ -539,15 +557,34 @@ fn forward_equals_the_ordinary_ops_and_the_reference() {
                 let spec = spec(steps, act, residual);
                 let out = gpu_forward(&ctx, &engine, &t, spec);
                 let ops = ordinary_ops(&ctx, &engine, &case, spec);
-                let ops: Vec<f64> = ops.iter().map(|&x| f64::from(x)).collect();
-                let what = format!("gated {gated} {spec:?}");
-                to_ops = to_ops.max(assert_within(&what, &out, &ops, FORWARD_TOL));
+                let ops_f64: Vec<f64> = ops.iter().map(|&x| f64::from(x)).collect();
                 let want = reference_forward(&case.reference(), case.hidden, spec);
-                to_reference = to_reference.max(assert_within(&what, &out, &want, FORWARD_TOL));
+                let at = format!("gated {gated} {spec:?}");
+                kernel_to_ops.keep(worst(&out, &ops_f64), &at);
+                kernel_to_reference.keep(worst(&out, &want), &at);
+                ops_to_reference.keep(worst(&ops, &want), &at);
             }
         }
     }
-    eprintln!("forward: worst vs ordinary ops {to_ops:e}, vs f64 reference {to_reference:e}");
+    // All three are printed before any assert, so a failing run reports them.
+    for (what, seen) in [
+        ("loop kernel vs ordinary ops", &kernel_to_ops),
+        ("loop kernel vs f64 reference", &kernel_to_reference),
+        ("ordinary ops vs f64 reference", &ops_to_reference),
+    ] {
+        eprintln!("forward, {what}: {:e} at {}", seen.error, seen.at);
+    }
+    for (what, seen) in [
+        ("loop kernel vs f64 reference", &kernel_to_reference),
+        ("loop kernel vs ordinary ops", &kernel_to_ops),
+    ] {
+        let Worst { error, at } = seen;
+        // Written so that a NaN fails.
+        assert!(
+            *error <= FORWARD_TOL,
+            "{what}, {at}: off by {error:e}, allowed {FORWARD_TOL:e}"
+        );
+    }
 }
 
 /// Central differences of the f64 reference's loss for one tensor of `p`.
