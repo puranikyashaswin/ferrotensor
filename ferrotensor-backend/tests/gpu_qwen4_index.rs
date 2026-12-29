@@ -98,6 +98,7 @@ impl Indexer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
@@ -648,4 +649,70 @@ fn a_list_the_attention_cannot_use_is_refused() {
         .qwen4_attention_selected(ctx, ATTN, &args, &short, 2)
         .unwrap_err();
     assert!(error.contains("at least 2 positions"), "{error}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
+    use ferrotensor_backend::PAGE;
+    let (_lock, g) = gpu();
+    let ctx = &g.ctx;
+    let shape = Qwen4IndexShape {
+        heads: 4,
+        head_dim: 128,
+        rot_dim: 64,
+        group: 4,
+        budget_groups: 32,
+    };
+    let n = 301usize;
+    let mut rng = Rng(123);
+    let q_w = rng.vec(shape.head_dim, 0.5);
+    let k_w = rng.vec(shape.head_dim, 0.5);
+    let tokens: Vec<Vec<f32>> = (0..n)
+        .map(|_| rng.vec((shape.heads + 1) * shape.head_dim, 2.0))
+        .collect();
+    let contig = Indexer::new(g, shape, n, &q_w, &k_w);
+    let pages_host: [u32; 3] = [3, 0, 2];
+    let pages_dev = UnifiedTensor::from_u32(ctx, &pages_host, &[pages_host.len()]);
+    let page_groups = PAGE / shape.group;
+    let aux = UnifiedTensor::zeros(ctx, &[5, page_groups, shape.head_dim]);
+    let krows = UnifiedTensor::zeros(ctx, &[shape.group, shape.head_dim]);
+    let q_buf = UnifiedTensor::zeros(ctx, &[shape.heads * shape.head_dim]);
+    let scores_buf = UnifiedTensor::zeros(ctx, &[n.div_ceil(shape.group)]);
+    let selected_buf = UnifiedTensor::zeros(ctx, &[shape.selected_tokens()]);
+    for (pos, qk_vals) in tokens.iter().enumerate() {
+        let rope_vals = qwen4_index_rope(1.0e7, shape.rot_dim, pos, shape.group);
+        let c_cnt = contig.step(g, qk_vals, &rope_vals, pos, 1e-6);
+        let qk_t = UnifiedTensor::new(ctx, qk_vals, &[qk_vals.len()]);
+        let rope_t = UnifiedTensor::new(ctx, &rope_vals, &[2, shape.rot_dim]);
+        let p_cnt = g
+            .engine
+            .qwen4_index(
+                ctx,
+                shape,
+                &Qwen4IndexArgs {
+                    qk: &qk_t,
+                    q_norm: &contig.q_norm,
+                    k_norm: &contig.k_norm,
+                    rope: &rope_t,
+                    q: &q_buf,
+                    krows: &krows,
+                    keys: &aux,
+                    pages: Some((&pages_dev, &pages_host)),
+                    scores: &scores_buf,
+                    selected: &selected_buf,
+                    pos,
+                    eps: 1e-6,
+                },
+            )
+            .unwrap();
+        assert_eq!(c_cnt, p_cnt, "pos {pos}");
+        if let Some(count) = c_cnt {
+            let p_kept: Vec<u32> = contig.read(g, &selected_buf)[..count]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(contig.kept(g, count), p_kept, "pos {pos}");
+        }
+    }
 }

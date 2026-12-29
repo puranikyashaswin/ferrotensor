@@ -80,11 +80,31 @@ fn read_npy(path: &std::path::Path) -> Npy {
 }
 
 fn fixture(var: &str) -> Option<PathBuf> {
-    let Ok(dir) = std::env::var(var) else {
-        eprintln!("skipping: set {var}");
-        return None;
-    };
-    Some(PathBuf::from(dir))
+    let required = matches!(
+        std::env::var("FERROTENSOR_CI_QWEN4_SUITE").as_deref(),
+        Ok("parity" | "fast")
+    ) && matches!(
+        var,
+        "FERROTENSOR_QWEN4_TINY_FIXTURE" | "FERROTENSOR_QWEN4_TINY_PACK"
+    );
+    match std::env::var(var) {
+        Ok(dir) => {
+            let trimmed = dir.trim();
+            assert!(!trimmed.is_empty(), "{var} is set but empty");
+            let path = PathBuf::from(trimmed);
+            assert!(
+                path.exists(),
+                "{var} points to missing path {}",
+                path.display()
+            );
+            Some(path)
+        }
+        Err(_) if required => panic!("CI requires {var} to be set, but it is missing"),
+        Err(_) => {
+            eprintln!("skipping: set {var}");
+            None
+        }
+    }
 }
 
 fn config(dir: &Path) -> Qwen4Config {
