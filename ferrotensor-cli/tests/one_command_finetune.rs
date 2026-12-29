@@ -144,9 +144,8 @@ const SHARDS: [&str; 2] = [
     "model-00002-of-00002.safetensors",
 ];
 
-/// Splits the weights in `repo` into two files with an index, as the hub has
-/// large models.
-fn shard(repo: &Path) {
+/// Splits the weights in `repo` into files named `shard_names` with an index.
+fn shard_with(repo: &Path, shard_names: &[&str]) {
     let whole = repo.join("model.safetensors");
     let bytes = std::fs::read(&whole).expect("read weights");
     let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
@@ -154,7 +153,10 @@ fn shard(repo: &Path) {
     names.sort();
     let mut map = serde_json::Map::new();
     let mut total = 0;
-    for (file, part) in SHARDS.iter().zip(names.chunks(names.len().div_ceil(2))) {
+    for (file, part) in shard_names
+        .iter()
+        .zip(names.chunks(names.len().div_ceil(shard_names.len())))
+    {
         let views: HashMap<String, _> = part
             .iter()
             .map(|name| (name.clone(), tensors.tensor(name).expect("a tensor")))
@@ -170,6 +172,12 @@ fn shard(repo: &Path) {
     std::fs::write(repo.join("model.safetensors.index.json"), index.to_string())
         .expect("write index");
     std::fs::remove_file(whole).expect("remove the whole file");
+}
+
+/// Splits the weights in `repo` into two files with an index, as the hub has
+/// large models.
+fn shard(repo: &Path) {
+    shard_with(repo, &SHARDS);
 }
 
 /// Prompt and response rows in the words of the tiny tokenizer.
@@ -251,7 +259,7 @@ fn sha256sum(path: &Path) -> String {
 /// The download needs no GPU: without an adapter the run ends after it.
 #[test]
 fn a_hub_id_is_downloaded_once_and_only_files_that_are_read() {
-    let hub = Hub::new("wp-e-download");
+    let hub = Hub::new("finetune-download");
     let without_gpu = |hub: &Hub| {
         let out = run(hub
             .finetune(&["--memory-mib", "100000"])
@@ -308,7 +316,7 @@ fn refused(hub: &Hub, command: &mut Command) -> String {
 
 #[test]
 fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
-    let hub = Hub::new("wp-e-data");
+    let hub = Hub::new("finetune-data");
     let with = |name: &str| {
         let data = hub.text(name);
         let args = ["finetune", "--model", "org/tiny", "--json", "--data", &data];
@@ -375,7 +383,7 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
 
 #[test]
 fn inputs_inside_merged_and_foreign_files_are_refused() {
-    let hub = Hub::new("wp-e-merged-guards");
+    let hub = Hub::new("finetune-merged-guards");
     let merged = hub.path("run/merged");
     std::fs::create_dir_all(&merged).expect("create run/merged");
     common::write_tiny_llama(&merged);
@@ -537,11 +545,11 @@ fn inputs_inside_merged_and_foreign_files_are_refused() {
 
 #[test]
 fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
-    let hub = Hub::new("wp-e-model");
+    let hub = Hub::new("finetune-model");
     let too_large = refused(&hub, &mut hub.finetune(&["--json", "--memory-mib", "1"]));
     assert!(too_large.contains("no configuration fits"), "{too_large}");
 
-    let hub = Hub::new("wp-e-type");
+    let hub = Hub::new("finetune-type");
     let config = hub.path("repo/config.json");
     let text = std::fs::read_to_string(&config).expect("read config");
     std::fs::write(&config, text.replace("\"llama\"", "\"made_up\"")).expect("write config");
@@ -552,7 +560,7 @@ fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
     // Pre-quantized hub checkpoints (GPTQ, AWQ, bitsandbytes) are refused after
     // fetching config.json, before any weights are downloaded.
     for quant in ["gptq", "awq", "bitsandbytes"] {
-        let hub = Hub::new(&format!("wp-e-quant-{quant}"));
+        let hub = Hub::new(&format!("finetune-quant-{quant}"));
         let cfg_path = hub.path("repo/config.json");
         let mut cfg: Value =
             serde_json::from_slice(&std::fs::read(&cfg_path).expect("read config"))
@@ -561,6 +569,31 @@ fn a_model_that_cannot_be_trained_is_refused_before_its_weights_are_fetched() {
         std::fs::write(&cfg_path, cfg.to_string()).expect("write config");
         let error = refused(&hub, &mut hub.finetune(&["--json"]));
         assert!(error.contains("pre-quantized"), "{quant}: {error}");
+    }
+
+    // A hub index naming an unsafe shard filename is refused during the
+    // download flow before any weights are fetched.
+    for unsafe_shard in ["shard 1.safetensors", "-flag.safetensors"] {
+        let hub = Hub::new("finetune-bad-shard");
+        std::fs::write(
+            hub.path("repo/model.safetensors.index.json"),
+            json!({"weight_map": {"w": unsafe_shard}}).to_string(),
+        )
+        .expect("write bad index");
+        let error = refused(
+            &hub,
+            &mut hub.finetune(&["--json", "--memory-mib", "100000"]),
+        );
+        assert!(
+            error.contains("is not the name of a safetensors file"),
+            "{unsafe_shard}: {error}"
+        );
+        assert_eq!(
+            hub.calls().len(),
+            1,
+            "{unsafe_shard}: hf must not be called for weights: {:?}",
+            hub.calls()
+        );
     }
 }
 
@@ -594,7 +627,7 @@ fn set_head_size(repo: &Path, vocab: u64, width: u64) {
 /// row too many, not two, and a config that the program reads.
 #[test]
 fn a_head_one_row_over_the_limit_exists_for_every_gpu() {
-    let hub = Hub::new("wp-e-sizes");
+    let hub = Hub::new("finetune-sizes");
     let repo = hub.text("repo");
     for limit in [
         134_217_728,
@@ -641,7 +674,7 @@ fn a_head_one_row_over_the_limit_exists_for_every_gpu() {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
-    let hub = Hub::new("wp-e-binding");
+    let hub = Hub::new("finetune-binding");
     let info = run(&mut hub.command(&["info", "--json"]));
     let info: Value = serde_json::from_slice(&info.stdout).expect("info json");
     let selected = info["adapters"].as_array().expect("adapters").iter();
@@ -708,7 +741,7 @@ fn a_head_that_the_gpu_cannot_bind_is_refused_before_the_weights_are_fetched() {
 /// planner counts 1 MiB for the adapter: 1,213,696 bytes in all.
 #[test]
 fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
-    let hub = Hub::new("wp-e-disk");
+    let hub = Hub::new("finetune-disk");
     let config = hub.path("repo/config.json");
     let mut json: Value =
         serde_json::from_slice(&std::fs::read(&config).expect("read config")).expect("parse");
@@ -772,11 +805,34 @@ fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
         let out = run(&mut with_free(&kib, &[]));
         let stderr = text(&out.stderr);
         assert_eq!(stderr.contains("train: into"), enough, "{kib}: {stderr}");
+        if !enough {
+            let stdout = text(&out.stdout);
+            assert!(
+                stdout.contains("room for both merged models"),
+                "expected second-run merged room note: {stdout}"
+            );
+            assert!(
+                stdout.contains("delete outputs/run/merged"),
+                "expected OUT/merged deletion hint: {stdout}"
+            );
+            assert!(stdout.contains("--no-merge"), "{stdout}");
+        }
     }
     assert!(old.join("model.safetensors").is_file(), "deleted too early");
+    // A leftover `merged.partial` from a killed merge can hold `.tmp.*` files
+    // and non-weight files; every file in it is removed before writing, so all
+    // of their bytes must be subtracted.
     let partial = hub.path("outputs/run/merged.partial");
     std::fs::create_dir_all(&partial).expect("create partial folder");
-    std::fs::copy(&weights, partial.join("model.safetensors")).expect("copy partial weights");
+    let raw_weights = std::fs::read(&weights).expect("read weights");
+    let split_at = raw_weights.len() / 2;
+    std::fs::write(
+        partial.join("model.safetensors.tmp.1234.0"),
+        &raw_weights[..split_at],
+    )
+    .expect("write partial temp weights");
+    std::fs::write(partial.join("tokenizer.json"), &raw_weights[split_at..])
+        .expect("write partial non-weight file");
     for (kib, enough) in [("1023", false), ("1024", true)] {
         let out = run(&mut with_free(kib, &[]));
         let stderr = text(&out.stderr);
@@ -797,7 +853,7 @@ fn a_disk_without_room_is_refused_before_the_download_and_before_training() {
 #[test]
 #[ignore = "needs a GPU"]
 fn held_out_rows_are_measured_and_not_trained_on() {
-    let hub = Hub::new("wp-e-hold-out");
+    let hub = Hub::new("finetune-hold-out");
     let all = rows(0..24);
     // The middles of four stretches of six rows.
     let held = [3, 9, 15, 21];
@@ -861,7 +917,7 @@ fn held_out_rows_are_measured_and_not_trained_on() {
 #[test]
 #[ignore = "needs a GPU"]
 fn csv_and_json_rows_train_like_the_same_rows_in_jsonl() {
-    let hub = Hub::new("wp-e-csv");
+    let hub = Hub::new("finetune-csv");
     let rows: Vec<Value> = std::fs::read_to_string(hub.path("rows.jsonl"))
         .expect("read rows")
         .lines()
@@ -922,7 +978,7 @@ fn csv_and_json_rows_train_like_the_same_rows_in_jsonl() {
 /// which downloads where the others do not.
 #[test]
 fn the_help_says_that_a_model_id_is_downloaded() {
-    let hub = Hub::new("wp-e-help");
+    let hub = Hub::new("finetune-help");
     let help = |command: &str| {
         let out = run(&mut hub.command(&[command, "--help"]));
         assert_eq!(out.status.code(), Some(0));
@@ -948,7 +1004,7 @@ fn the_help_says_that_a_model_id_is_downloaded() {
 /// help.
 #[test]
 fn without_hf_the_command_says_how_to_get_it() {
-    let hub = Hub::new("wp-e-no-hf");
+    let hub = Hub::new("finetune-no-hf");
     let out = run(hub.finetune(&["--json"]).env("PATH", hub.path("cache")));
     let json: Value = serde_json::from_slice(&out.stdout).expect("one object");
     let error = json["error"].as_str().expect("an error");
@@ -967,7 +1023,7 @@ fn without_hf_the_command_says_how_to_get_it() {
 #[test]
 #[ignore = "needs a GPU"]
 fn one_command_downloads_trains_merges_and_writes_the_card() {
-    let hub = Hub::new("wp-e-all");
+    let hub = Hub::new("finetune-all");
     let held_out = hub.text("held_out.jsonl");
     let args = [
         "--out",
@@ -1163,7 +1219,7 @@ fn one_command_downloads_trains_merges_and_writes_the_card() {
 #[test]
 fn a_killed_download_is_finished_by_the_next_run() {
     for kills in ["hf", "both"] {
-        let hub = Hub::new("wp-e-kill-download");
+        let hub = Hub::new("finetune-kill-download");
         shard(&hub.path("repo"));
         let command = || {
             let mut command = hub.finetune(&["--memory-mib", "100000"]);
@@ -1220,7 +1276,7 @@ fn a_killed_download_is_finished_by_the_next_run() {
 /// of a cache leaves it.
 #[test]
 fn a_weights_file_cut_short_is_refused_by_name() {
-    let hub = Hub::new("wp-e-cut");
+    let hub = Hub::new("finetune-cut");
     let command = |extra: &[&str]| {
         let mut command = hub.finetune(&["--memory-mib", "100000"]);
         command.args(extra).env("WGPU_BACKEND", "dx12");
@@ -1316,7 +1372,7 @@ fn assert_same_outputs(hub: &Hub, whole: &str, parts: &str) {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_run_stopped_in_training_and_killed_in_the_merge_ends_like_one_run() {
-    let hub = Hub::new("wp-e-kill-merge");
+    let hub = Hub::new("finetune-kill-merge");
     add_ballast(&hub.path("repo/model.safetensors"));
     let out = run(&mut hub.finetune(&refs(&whole_run("whole"))));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -1392,7 +1448,7 @@ fn a_run_stopped_in_training_and_killed_in_the_merge_ends_like_one_run() {
 #[test]
 #[ignore = "needs a GPU"]
 fn overlong_prompt_rows_are_counted_and_reported() {
-    let hub = Hub::new("wp-e-skipped");
+    let hub = Hub::new("finetune-skipped");
     let long_prompt = vec!["w5"; 40].join(" ");
     let mut jsonl = rows(0..6);
     jsonl.push_str(&format!(
@@ -1821,7 +1877,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
-    let hub = Hub::new("wp-e-families");
+    let hub = Hub::new("finetune-families");
     let cases = [
         ("gpt2", false),
         ("lfm2", true),
@@ -2001,7 +2057,7 @@ fn scale_f32_safetensors(path: &Path, factor: f32) {
 #[test]
 #[ignore = "needs a GPU"]
 fn revision_pins_snapshot_and_next_commands_and_refuses_bad_revisions() {
-    let hub = Hub::new("wp-e-revision");
+    let hub = Hub::new("finetune-revision");
 
     // Both refusals in hub_download::HubModel::from_args exit with code 2.
     let err_local = refused(
@@ -2176,6 +2232,50 @@ fn revision_pins_snapshot_and_next_commands_and_refuses_bad_revisions() {
         (auto_merged - v1_plus_lora).abs() < 1e-5,
         "auto merged {auto_merged} vs v1+lora {v1_plus_lora}"
     );
+
+    // 3. When the merge fails under `--revision`, the recovery command must
+    // point to v1's snapshot (not bare `org/tiny`) and keep the finished
+    // `OUT/merged.partial`.
+    let old_merged = hub.path("run-v1-merged/merged");
+    std::fs::set_permissions(&old_merged, std::fs::Permissions::from_mode(0o555))
+        .expect("make run-v1-merged/merged read-only");
+    let fail_out = run(&mut hub.finetune(&[
+        "--revision",
+        "v1",
+        "--out",
+        "run-v1-merged",
+        "--max-steps",
+        "1",
+        "--memory-mib",
+        "100000",
+        "--json",
+    ]));
+    std::fs::set_permissions(&old_merged, std::fs::Permissions::from_mode(0o755))
+        .expect("restore run-v1-merged/merged permissions");
+    let fail_stdout = text(&fail_out.stdout);
+    assert_eq!(fail_out.status.code(), Some(1), "{fail_stdout}");
+    let fail_json: Value = serde_json::from_str(&fail_stdout).expect("fail json");
+    let fail_err = fail_json["error"].as_str().expect("error string");
+    assert!(
+        fail_err.contains(&format!(
+            "ferrotensor merge --model {v1_str} --lora run-v1-merged/lora_adapters.safetensors --out DIR"
+        )),
+        "expected v1 snapshot in merge failure hint:\n{fail_err}"
+    );
+    assert!(
+        !fail_err.contains("--model org/tiny"),
+        "merge failure hint must not print bare org/tiny:\n{fail_err}"
+    );
+    assert!(
+        fail_err.contains("run-v1-merged/merged")
+            && fail_err.contains("run-v1-merged/merged.partial"),
+        "merge failure must name both folders:\n{fail_err}"
+    );
+    assert!(
+        hub.path("run-v1-merged/merged.partial/model.safetensors")
+            .is_file(),
+        "whole merged.partial must be kept on replacement failure"
+    );
 }
 
 /// Resuming with a different `--hold-out` count or different held-out rows is
@@ -2183,7 +2283,7 @@ fn revision_pins_snapshot_and_next_commands_and_refuses_bad_revisions() {
 #[test]
 #[ignore = "needs a GPU"]
 fn resume_refuses_mismatched_hold_out_rows() {
-    let hub = Hub::new("wp-e-resume-holdout");
+    let hub = Hub::new("finetune-resume-holdout");
     let repo = hub.text("repo");
 
     // Run 1: trained on all rows (no --hold-out).
@@ -2235,6 +2335,43 @@ fn resume_refuses_mismatched_hold_out_rows() {
         ]),
     );
     assert!(err.contains("--hold-out"), "{err}");
+    assert!(err.contains("may already have been trained on"), "{err}");
+    assert!(err.contains("--eval-data"), "{err}");
+
+    // Resuming from the adapter alone (no `.state.json` beside it) with
+    // `--hold-out` must get the same exit-code-2 refusal.
+    std::fs::remove_file(hub.path("run-all/lora_adapters.safetensors.state.json"))
+        .expect("remove state json");
+    let err_no_state = refused(
+        &hub,
+        &mut hub.command(&[
+            "finetune",
+            "--model",
+            &repo,
+            "--data",
+            "rows.jsonl",
+            "--out",
+            "run-all",
+            "--resume",
+            "run-all/lora_adapters.safetensors",
+            "--hold-out",
+            "4",
+            "--seq-len",
+            "32",
+            "--lora-rank",
+            "4",
+            "--max-steps",
+            "4",
+            "--memory-mib",
+            "100000",
+            "--json",
+        ]),
+    );
+    assert!(
+        err_no_state.contains("may already have been trained on"),
+        "{err_no_state}"
+    );
+    assert!(err_no_state.contains("--eval-data"), "{err_no_state}");
 
     // Run 2: trained with --hold-out 4.
     let (json, _) = json_of(&mut hub.command(&[
@@ -2323,7 +2460,7 @@ fn resume_refuses_mismatched_hold_out_rows() {
 #[test]
 #[ignore = "needs a GPU"]
 fn world_size_two_writes_valid_metrics_and_merges() {
-    let hub = Hub::new("wp-e-world2");
+    let hub = Hub::new("finetune-world2");
     let repo = hub.text("repo");
     let spawn_rank = |rank: &str| {
         hub.command(&[
@@ -2406,7 +2543,7 @@ fn world_size_two_writes_valid_metrics_and_merges() {
 #[test]
 #[ignore = "needs a GPU"]
 fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
-    let hub = Hub::new("wp-e-b5-b7");
+    let hub = Hub::new("finetune-plan-counts");
     let repo = hub.text("repo");
 
     // 1. Without --seq-len, prompts of ~150 tokens fit 256 but NOT plan-chosen 128.
@@ -2499,9 +2636,14 @@ fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
         "--max-samples must not claim every row is trained on:\n{max_stderr}"
     );
 
-    // 3. With --no-chat-template, an empty response is counted under its own name.
+    // 3. With --no-chat-template, an empty response and a one-token-each-side
+    // row are both counted under their own name.
     let mut with_empty = rows(0..4);
-    with_empty.push_str(&format!("{}\n", json!({"prompt": "w5 w6", "response": ""})));
+    with_empty.push_str(&format!(
+        "{}\n{}\n",
+        json!({"prompt": "w5 w6", "response": ""}),
+        json!({"prompt": "w5", "response": "w6"})
+    ));
     std::fs::write(hub.path("empty_resp.jsonl"), with_empty).expect("write empty_resp.jsonl");
     let (_, empty_stderr) = json_of(&mut hub.command(&[
         "finetune",
@@ -2521,12 +2663,12 @@ fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
         "--json",
     ]));
     assert!(
-        empty_stderr.contains("1 row skipped (empty prompt or response)"),
-        "expected empty prompt/response skip note:\n{empty_stderr}"
+        empty_stderr.contains("2 rows skipped (empty, or only one token)"),
+        "expected empty/one-token skip note:\n{empty_stderr}"
     );
     assert!(
         !empty_stderr.contains("prompt did not fit --seq-len"),
-        "empty response must not be reported as overlong prompt:\n{empty_stderr}"
+        "empty/one-token row must not be reported as overlong prompt:\n{empty_stderr}"
     );
     assert!(
         !empty_stderr.contains("every row is trained on"),
@@ -2536,11 +2678,11 @@ fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
         std::fs::read_to_string(hub.path("run-empty/merged/README.md")).expect("empty card");
     assert_eq!(
         card_row(&empty_card, "Skipped rows"),
-        "1 row with an empty prompt or response"
+        "2 rows (empty, or only one token)"
     );
     assert_eq!(card_row(&empty_card, "Training examples"), "4");
 
-    // 4. (B7) finetune --task pretrain must not suggest --hold-out.
+    // 4. finetune --task pretrain must not suggest --hold-out.
     let corpus = (0..12)
         .map(|_| "w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20\n")
         .collect::<String>();
@@ -2577,13 +2719,13 @@ fn plan_chosen_seq_len_max_samples_empty_answers_and_pretrain_advice() {
 #[test]
 #[ignore = "needs a GPU"]
 fn local_sharded_model_with_spaces_plus_and_null_quant_config_trains_and_merges() {
-    let hub = Hub::new("wp-e-local-shards");
+    let hub = Hub::new("finetune-local-shards");
     let local = hub.path("local-model");
     std::fs::create_dir_all(&local).expect("create local model");
     for name in ["config.json", "tokenizer.json", "model.safetensors"] {
         std::fs::copy(hub.path("repo").join(name), local.join(name)).expect("copy model file");
     }
-    // Add `"quantization_config": null` to exercise B4 end-to-end.
+    // Add `"quantization_config": null` to verify null quantization config merges.
     let cfg_path = local.join("config.json");
     let mut cfg: Value =
         serde_json::from_slice(&std::fs::read(&cfg_path).expect("read config")).expect("parse");
@@ -2591,36 +2733,10 @@ fn local_sharded_model_with_spaces_plus_and_null_quant_config_trains_and_merges(
     std::fs::write(&cfg_path, cfg.to_string()).expect("write config");
 
     // Split into two shards whose filenames contain a space and a `+`.
-    let whole = local.join("model.safetensors");
-    let bytes = std::fs::read(&whole).expect("read weights");
-    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
-    let mut tensor_names: Vec<String> = tensors.names().into_iter().cloned().collect();
-    tensor_names.sort();
-    let shard_names = ["model shard 1.safetensors", "model+shard2.safetensors"];
-    let mut map = serde_json::Map::new();
-    let mut total = 0;
-    for (file, part) in shard_names
-        .iter()
-        .zip(tensor_names.chunks(tensor_names.len().div_ceil(2)))
-    {
-        let views: HashMap<String, _> = part
-            .iter()
-            .map(|name| (name.clone(), tensors.tensor(name).expect("tensor")))
-            .collect();
-        total += views.values().map(|v| v.data().len()).sum::<usize>();
-        for name in part {
-            map.insert(name.clone(), json!(file));
-        }
-        let data = safetensors::tensor::serialize(views, &None).expect("serialize shard");
-        std::fs::write(local.join(file), data).expect("write shard");
-    }
-    let index = json!({"metadata": {"total_size": total}, "weight_map": map});
-    std::fs::write(
-        local.join("model.safetensors.index.json"),
-        index.to_string(),
-    )
-    .expect("write index");
-    std::fs::remove_file(whole).expect("remove single weights file");
+    shard_with(
+        &local,
+        &["model shard 1.safetensors", "model+shard2.safetensors"],
+    );
 
     let (json, _) = json_of(&mut hub.command(&[
         "finetune",

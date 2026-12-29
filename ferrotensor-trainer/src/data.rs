@@ -243,8 +243,8 @@ impl TextDataset {
         self.dropped_long
     }
 
-    /// Supervised rows skipped while loading because their prompt or response
-    /// encoded to no tokens.
+    /// Supervised rows skipped while loading because they were empty or had
+    /// only one input token.
     pub fn dropped_empty(&self) -> usize {
         self.dropped_empty
     }
@@ -338,8 +338,15 @@ impl TextDataset {
         max_len: usize,
     ) -> Result<Self, String> {
         let built = try_map(rows, |(line, row)| {
-            row.encode_outcome(tokenizer, use_chat_template, max_len)
-                .map_err(|e| format!("line {line}: {e}"))
+            encode_sft_row(
+                tokenizer,
+                &row.prompt,
+                &row.response,
+                row.system.as_deref(),
+                use_chat_template,
+                max_len,
+            )
+            .map_err(|e| format!("line {line}: {e}"))
         })?;
         let mut samples = Vec::with_capacity(built.len());
         let mut dropped_long = 0;
@@ -702,43 +709,49 @@ impl SftRow {
             Err(_) => String::new(),
         }
     }
-
-    /// The row encoded with the reason if it was skipped.
-    fn encode_outcome(
-        &self,
-        tokenizer: &Tokenizer,
-        use_chat_template: bool,
-        max_len: usize,
-    ) -> Result<SftRowOutcome, String> {
-        let (prompt_tokens, response_tokens) = if use_chat_template {
-            render_sft_row(
-                tokenizer,
-                &self.prompt,
-                &self.response,
-                self.system.as_deref(),
-            )?
-        } else {
-            (
-                tokenizer.encode(&self.prompt)?,
-                tokenizer.encode_continuation(&self.response)?,
-            )
-        };
-        Ok(sft_example_outcome_from_tokens(
-            prompt_tokens,
-            response_tokens,
-            max_len,
-        ))
-    }
 }
 
 /// Result of encoding one supervised row into a training example.
 enum SftRowOutcome {
     Keep(TrainingExample),
-    /// Prompt or response encoded to zero tokens (or the pair had only one
-    /// input token).
+    /// Prompt or response encoded to zero tokens, or the pair had only one
+    /// input token.
     Empty,
     /// Prompt left no room for a supervised response token within `max_len`.
     TooLong,
+}
+
+impl SftRowOutcome {
+    fn into_example(self) -> Option<TrainingExample> {
+        match self {
+            Self::Keep(example) => Some(example),
+            Self::Empty | Self::TooLong => None,
+        }
+    }
+}
+
+/// Encodes one SFT row and records why it was skipped when it cannot be kept.
+fn encode_sft_row(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    response: &str,
+    system: Option<&str>,
+    use_chat_template: bool,
+    max_len: usize,
+) -> Result<SftRowOutcome, String> {
+    let (prompt_tokens, response_tokens) = if use_chat_template {
+        render_sft_row(tokenizer, prompt, response, system)?
+    } else {
+        (
+            tokenizer.encode(prompt)?,
+            tokenizer.encode_continuation(response)?,
+        )
+    };
+    Ok(sft_example_outcome_from_tokens(
+        prompt_tokens,
+        response_tokens,
+        max_len,
+    ))
 }
 
 /// Tokenize one SFT pair into a response-masked example of at most
@@ -763,17 +776,15 @@ pub fn build_sft_example(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Option<TrainingExample>, String> {
-    let row = SftRow {
-        prompt: prompt.to_string(),
-        response: response.to_string(),
-        system: system.map(str::to_string),
-    };
-    Ok(
-        match row.encode_outcome(tokenizer, use_chat_template, max_len)? {
-            SftRowOutcome::Keep(example) => Some(example),
-            SftRowOutcome::Empty | SftRowOutcome::TooLong => None,
-        },
-    )
+    Ok(encode_sft_row(
+        tokenizer,
+        prompt,
+        response,
+        system,
+        use_chat_template,
+        max_len,
+    )?
+    .into_example())
 }
 
 /// The tokens of one SFT row in the tokenizer's chat template (ChatML when none is detected): the prompt turns up to the assistant header,
@@ -1181,20 +1192,6 @@ fn sft_example_outcome_from_tokens(
     SftRowOutcome::Keep(example)
 }
 
-/// The tokenized half of [`build_sft_example`]: `prompt_tokens` followed by
-/// `response_tokens`, response-masked and cut to `max_len` input tokens, or
-/// `None` when the prompt leaves no room for a supervised response token.
-fn sft_example_from_tokens(
-    prompt_tokens: Vec<u32>,
-    response_tokens: Vec<u32>,
-    max_len: usize,
-) -> Option<TrainingExample> {
-    match sft_example_outcome_from_tokens(prompt_tokens, response_tokens, max_len) {
-        SftRowOutcome::Keep(example) => Some(example),
-        SftRowOutcome::Empty | SftRowOutcome::TooLong => None,
-    }
-}
-
 /// One DPO example: a prompt with a preferred (`chosen`) and a dispreferred
 /// (`rejected`) response, each a response-masked [`TrainingExample`] built
 /// as [`build_sft_example`] builds one, so both start with the same prompt.
@@ -1223,8 +1220,10 @@ impl PreferencePair {
         max_len: usize,
     ) -> Option<Self> {
         Some(Self {
-            chosen: sft_example_from_tokens(prompt.to_vec(), chosen.to_vec(), max_len)?,
-            rejected: sft_example_from_tokens(prompt.to_vec(), rejected.to_vec(), max_len)?,
+            chosen: sft_example_outcome_from_tokens(prompt.to_vec(), chosen.to_vec(), max_len)
+                .into_example()?,
+            rejected: sft_example_outcome_from_tokens(prompt.to_vec(), rejected.to_vec(), max_len)
+                .into_example()?,
         })
     }
 
@@ -2877,11 +2876,19 @@ mod tests {
                     system: None,
                 },
             ),
+            (
+                5,
+                SftRow {
+                    prompt: "a".to_string(),
+                    response: "b".to_string(),
+                    system: None,
+                },
+            ),
         ];
         let ds = TextDataset::from_sft_rows(rows, &tok, false, 8).expect("from_sft_rows");
         assert_eq!(ds.len(), 1);
         assert_eq!(ds.dropped_long(), 1);
-        assert_eq!(ds.dropped_empty(), 2);
+        assert_eq!(ds.dropped_empty(), 3);
         assert_eq!(ds.truncated_rows(), 0);
 
         let jsonl = temp_file(

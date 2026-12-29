@@ -19,15 +19,17 @@ pub(crate) fn pin(id: &str, snapshot: &Path, from_revision: bool) {
     PINNED.get_or_init(|| (id.to_string(), snapshot.to_path_buf(), from_revision));
 }
 
-/// The pinned snapshot path when `arg` is the hub id pinned by
-/// `finetune --revision`, so printed follow-up commands target that snapshot
-/// instead of `refs/main`.
-pub(crate) fn pinned_revision_snapshot(arg: &Path) -> Option<&Path> {
-    let id = arg.to_str()?;
-    PINNED
-        .get()
-        .filter(|(pinned, _, from_revision)| *from_revision && pinned == id)
-        .map(|(_, snapshot, _)| snapshot.as_path())
+/// The model path to print in follow-up commands: the pinned snapshot when
+/// `finetune --revision` chose one, otherwise `arg` as given.
+pub(crate) fn hint_model(arg: &Path) -> &Path {
+    arg.to_str()
+        .and_then(|id| {
+            PINNED
+                .get()
+                .filter(|(pinned, _, from_revision)| *from_revision && pinned == id)
+                .map(|(_, snapshot, _)| snapshot.as_path())
+        })
+        .unwrap_or(arg)
 }
 
 /// The directory `--model arg` names. An existing directory wins; otherwise

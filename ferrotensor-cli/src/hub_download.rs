@@ -889,13 +889,14 @@ mod tests {
     }
 
     #[test]
-    fn local_index_allows_spaces_and_plus_while_download_check_refuses_them() {
+    fn local_index_allows_spaces_and_plus_while_download_paths_refuse_them() {
         let dir = std::env::temp_dir().join(format!(
             "ferrotensor-hub-local-shards-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("config.json"), r#"{"dtype":"float16"}"#).expect("write config");
         std::fs::write(
             dir.join(INDEX_FILE),
             r#"{"weight_map":{"a":"shard 1.safetensors","b":"shard+2.safetensors"}}"#,
@@ -906,8 +907,12 @@ mod tests {
             .expect("local index with space and plus must load")
             .expect("index present");
         assert_eq!(index.files, ["shard 1.safetensors", "shard+2.safetensors"]);
-        assert!(check_download_shards(&dir, &index.files).is_err());
 
+        // Both real download call paths (`bytes_to_fetch` and `HubModel::fetch_weights`)
+        // refuse unsafe shard names before any `hf` invocation.
+        let model = HubModel::from_args(Path::new("org/tiny"), None)
+            .expect("hub args")
+            .expect("hub model");
         for unsafe_name in [
             "-flag.safetensors",
             "*.safetensors",
@@ -916,9 +921,35 @@ mod tests {
             "shard 1.safetensors",
             "shard+2.safetensors",
         ] {
-            assert!(!is_hf_download_shard(unsafe_name), "{unsafe_name}");
+            std::fs::write(
+                dir.join(INDEX_FILE),
+                format!(r#"{{"weight_map":{{"a":{unsafe_name:?}}}}}"#),
+            )
+            .expect("write unsafe index");
+            let err_bytes = bytes_to_fetch(&dir, 100)
+                .expect_err("bytes_to_fetch must refuse unsafe shard name")
+                .to_string();
+            assert!(
+                err_bytes.contains("is not the name of a safetensors file"),
+                "{unsafe_name}: {err_bytes}"
+            );
+            let err_fetch = model
+                .fetch_weights(&dir, None)
+                .expect_err("fetch_weights must refuse unsafe shard name")
+                .to_string();
+            assert!(
+                err_fetch.contains("is not the name of a safetensors file"),
+                "{unsafe_name}: {err_fetch}"
+            );
         }
-        assert!(is_hf_download_shard("model-00001-of-00002.safetensors"));
+
+        // A valid hub shard name passes `bytes_to_fetch`.
+        std::fs::write(
+            dir.join(INDEX_FILE),
+            r#"{"metadata":{"total_size":128},"weight_map":{"a":"model-00001-of-00002.safetensors"}}"#,
+        )
+        .expect("write valid index");
+        assert_eq!(bytes_to_fetch(&dir, 100).expect("valid index"), Some(128));
 
         // Path traversal is still refused locally.
         std::fs::write(

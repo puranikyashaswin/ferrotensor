@@ -246,7 +246,8 @@ const MERGED_DIR: &str = "merged";
 /// Folds `adapter` into the model in `model_dir` and writes the result with
 /// `card` as its `README.md` to `OUT/merged`. The directory is made whole under
 /// `OUT/merged.partial` first; an earlier `OUT/merged` is removed only right
-/// before the rename, so a failed or killed merge leaves it intact.
+/// before the rename, so a failed or killed merge leaves it intact, and once
+/// `OUT/merged.partial` is whole it is kept if replacing `OUT/merged` fails.
 ///
 /// # Errors
 ///
@@ -267,7 +268,7 @@ fn write_merged(
         std::fs::remove_dir_all(&partial)
             .map_err(|e| format!("cannot remove {}: {e}", partial.display()))?;
     }
-    let mut write = || -> Result<()> {
+    let mut build_partial = || -> Result<()> {
         ferrotensor_trainer::merge::merge_adapter(model_dir, &lora, &partial)?;
         for name in hub_download::LICENCE_FILES {
             let from = model_dir.join(name);
@@ -280,22 +281,42 @@ fn write_merged(
         stages.begin(&format!("{}", readme.display()));
         std::fs::write(partial.join("README.md"), card.render())
             .map_err(|e| format!("cannot write {}: {e}", readme.display()))?;
-        model_card::check_replaceable(&target)?;
-        if target.exists() {
-            std::fs::remove_dir_all(&target)
-                .map_err(|e| format!("cannot remove {}: {e}", target.display()))?;
-        }
-        std::fs::rename(&partial, &target)
-            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
         Ok(())
     };
-    let written = write();
-    if written.is_err() && partial.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&partial) {
-            log::warn!("cannot remove {}: {e}", partial.display());
+    if let Err(err) = build_partial() {
+        if partial.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&partial) {
+                log::warn!("cannot remove {}: {e}", partial.display());
+            }
         }
+        return Err(err);
     }
-    written.map(|()| target)
+    // `partial` now holds the finished merged model; keep it if replacing
+    // `target` fails.
+    model_card::check_replaceable(&target).map_err(|e| {
+        unmet(format!(
+            "{e}; the new merged model remains in {}",
+            partial.display()
+        ))
+    })?;
+    if target.exists() {
+        std::fs::remove_dir_all(&target).map_err(|e| {
+            format!(
+                "cannot remove {}: {e}; the new merged model remains in {}",
+                target.display(),
+                partial.display()
+            )
+        })?;
+    }
+    std::fs::rename(&partial, &target).map_err(|e| {
+        format!(
+            "cannot rename {} to {}: {e}; the new merged model remains in {}",
+            partial.display(),
+            target.display(),
+            partial.display()
+        )
+    })?;
+    Ok(target)
 }
 
 /// Finds the model of a hub id in the cache or downloads it, and makes the id
@@ -565,6 +586,29 @@ fn weights_precision(model: &ModelArgs) -> (Precision, &'static str) {
     }
 }
 
+/// Total bytes of every regular file in `dir` (recursively), or 0 when `dir`
+/// does not exist.
+fn dir_bytes(dir: &Path) -> Result<u64> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display()).into()),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_bytes(&path)?);
+        }
+    }
+    Ok(total)
+}
+
 /// Checks that the disks hold what the run writes: the weights still to
 /// `download` into the given cache, the adapter with its state, and the merged
 /// model, which is about as large as the base.
@@ -595,12 +639,16 @@ fn check_room(
         dir: args.out.clone(),
         bytes: trained,
     }];
+    let existing_merged = checked
+        .not_merged
+        .is_none()
+        .then(|| args.out.join(MERGED_DIR))
+        .filter(|path| path.exists());
     if checked.not_merged.is_none() {
         // `write_merged` writes the new model whole into `OUT/merged.partial`
         // before removing an earlier `OUT/merged`, so only a leftover
         // `OUT/merged.partial` is freed before the write.
-        let replaced =
-            hub_download::bytes_of_weights(&args.out.join(format!("{MERGED_DIR}.partial")))?;
+        let replaced = dir_bytes(&args.out.join(format!("{MERGED_DIR}.partial")))?;
         needs.push(Need {
             what: "the merged model",
             dir: args.out.clone(),
@@ -614,7 +662,7 @@ fn check_room(
             bytes,
         });
     }
-    disk_room::check(&needs)
+    disk_room::check(&needs, existing_merged.as_deref())
 }
 
 /// What `finetune --json` prints: the plan, then the `train` summary, then
@@ -850,11 +898,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
 
     let json = train_args.json;
     let grad_accum = train_args.grad_accum;
-    let hint_model = if revision.is_some() {
-        model_dir.clone()
-    } else {
-        train_args.model.model.clone()
-    };
+    let hint_model = crate::model_id::hint_model(&train_args.model.model).to_path_buf();
     stages.begin(&format!("into {}", train_args.out.display()));
     let train = pollster::block_on(crate::train_without_family_note(train_args))?;
     let measured_mib = train.measured_peak_mib;
@@ -957,7 +1001,7 @@ fn report_data_summary(summary: &DataSummary, seq_len: usize, supervised: bool, 
             "rows"
         };
         skips.push(format!(
-            "{} {noun} skipped (empty prompt or response)",
+            "{} {noun} skipped (empty, or only one token)",
             summary.dropped_empty
         ));
     }
@@ -1379,18 +1423,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn merge_failure_message_points_to_snapshot_when_revision_was_used() {
-        let msg = merge_failure_message(
-            Path::new("run/lora_adapters.safetensors"),
-            Path::new("/cache/models--org--tiny/snapshots/v1commit"),
-            &"disk full",
+    fn write_merged_keeps_whole_partial_when_replacing_old_merged_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-write-merged-keep-partial-{}",
+            std::process::id()
+        ));
+        let merged = dir.join(MERGED_DIR);
+        if merged.exists() {
+            let _ = std::fs::set_permissions(&merged, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&merged).expect("create merged");
+        std::fs::write(
+            merged.join("README.md"),
+            "---\ntags:\n- ferrotensor\n---\n# Old\n",
+        )
+        .expect("write card");
+        std::fs::write(merged.join("model.safetensors"), b"old-weights")
+            .expect("write old weights");
+
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&base_dir).expect("create base");
+        std::fs::write(base_dir.join("config.json"), r#"{"model_type":"llama"}"#)
+            .expect("write config");
+        let w_bytes: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let w_view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 2], &w_bytes)
+                .expect("w view");
+        let base_st = safetensors::tensor::serialize(
+            std::collections::HashMap::from([("model.layers.0.self_attn.q_proj.weight", w_view)]),
+            &None,
+        )
+        .expect("serialize base");
+        std::fs::write(base_dir.join("model.safetensors"), base_st).expect("write base weights");
+
+        let adapter = dir.join("lora_adapters.safetensors");
+        let a_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = [0.5f32, -0.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let a_view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 1], &a_bytes)
+                .expect("a view");
+        let b_view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1, 2], &b_bytes)
+                .expect("b view");
+        let meta = std::collections::HashMap::from([
+            ("format".to_string(), "ferrotensor-lora".to_string()),
+            ("rank".to_string(), "1".to_string()),
+            ("alpha".to_string(), "1".to_string()),
+            ("target_modules".to_string(), "q_proj".to_string()),
+        ]);
+        let st = safetensors::tensor::serialize(
+            std::collections::HashMap::from([
+                ("model.layers.0.self_attn.q_proj.lora_A.weight", a_view),
+                ("model.layers.0.self_attn.q_proj.lora_B.weight", b_view),
+            ]),
+            &Some(meta),
+        )
+        .expect("serialize adapter");
+        std::fs::write(&adapter, st).expect("write adapter");
+
+        let data_path = dir.join("d.jsonl");
+        std::fs::write(&data_path, "{}\n").expect("write data");
+        let base = BaseModel::of_dir(&base_dir).expect("base model");
+        let data = DataFile::read(&data_path).expect("read data");
+        let used = model_card::RunUsed::default();
+        let card = Card {
+            base: &base,
+            data: &data,
+            held_out_data: None,
+            used: &used,
+            losses: LoggedLosses::default(),
+            held_out_after: None,
+            kept_step: None,
+        };
+
+        // Read-only old `merged` lets `check_replaceable` and `merge_adapter`
+        // finish `merged.partial`, then fails `remove_dir_all(&target)`.
+        std::fs::set_permissions(&merged, std::fs::Permissions::from_mode(0o555))
+            .expect("make merged read-only");
+        let mut stages = Stages::new(true);
+        let res = write_merged(&mut stages, &base_dir, &adapter, &dir, &card);
+        std::fs::set_permissions(&merged, std::fs::Permissions::from_mode(0o755))
+            .expect("restore merged permissions");
+
+        let partial = dir.join(format!("{MERGED_DIR}.partial"));
+        let err = res
+            .expect_err("read-only old merged must fail replacement")
+            .to_string();
+        assert!(
+            err.contains(&merged.display().to_string()),
+            "error must name old merged folder: {err}"
         );
         assert!(
-            msg.contains(
-                "ferrotensor merge --model /cache/models--org--tiny/snapshots/v1commit --lora run/lora_adapters.safetensors --out DIR"
-            ),
-            "{msg}"
+            err.contains(&partial.display().to_string()),
+            "error must name kept partial folder: {err}"
         );
+        assert!(
+            partial.join("model.safetensors").is_file(),
+            "whole merged.partial weights must be kept"
+        );
+        assert!(
+            partial.join("README.md").is_file(),
+            "whole merged.partial card must be kept"
+        );
+        assert_eq!(
+            std::fs::read(merged.join("model.safetensors")).expect("old merged survived"),
+            b"old-weights"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

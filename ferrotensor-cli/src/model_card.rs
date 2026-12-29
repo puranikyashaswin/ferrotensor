@@ -557,7 +557,7 @@ impl Card<'_> {
                 "rows"
             };
             skipped.push(format!(
-                "{} {noun} with an empty prompt or response",
+                "{} {noun} (empty, or only one token)",
                 self.used.dropped_empty
             ));
         }
@@ -892,7 +892,7 @@ mod tests {
         }
         .render();
         assert!(
-            empty_card.contains("| Skipped rows | 1 row with an empty prompt or response |"),
+            empty_card.contains("| Skipped rows | 1 row (empty, or only one token) |"),
             "{empty_card}"
         );
         assert!(
@@ -917,7 +917,7 @@ mod tests {
         .render();
         assert!(
             both_card.contains(
-                "| Skipped rows | 2 rows whose prompt did not fit --seq-len; 3 rows with an empty prompt or response |"
+                "| Skipped rows | 2 rows whose prompt did not fit --seq-len; 3 rows (empty, or only one token) |"
             ),
             "{both_card}"
         );

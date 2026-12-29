@@ -443,8 +443,10 @@ and says on stderr which of the six stages begins:
 4. `train`: as `train`, whose flags work here except `--lite` and `--task dpo`
    (both exit with 2).
 5. `merge`: the adapter folded into the base, in `OUT/merged`. It takes as much
-   disk as the base. The `merged` of an earlier run is replaced; a folder with
-   other files in it is refused before training.
+   disk as the base. The `merged` of an earlier run is replaced only once the
+   new one is whole, so a second run into the same `--out` needs room for both
+   (delete `OUT/merged` first or pass `--no-merge` when disk space is tight); a
+   folder with other files in it is refused before training.
 6. `card`: `OUT/merged/README.md` in the form the Hugging Face hub reads, with
    the base model, its commit and licence, the name and SHA-256 of the data,
    the settings as the run used them, the steps taken and skipped, the

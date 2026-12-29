@@ -42,7 +42,9 @@ pub(crate) fn check_resume(
     match (saved_rows, current_rows) {
         (None, None) => Ok(()),
         (None, Some(rows)) => Err(format!(
-            "checkpoint was trained without --hold-out, so resuming with --hold-out {rows} would evaluate rows it already trained on"
+            "no --hold-out was recorded for this checkpoint, so resuming with --hold-out {rows} \
+             would evaluate rows that may already have been trained on; pass --eval-data with a \
+             file of new rows"
         )),
         (Some(saved), None) => Err(format!(
             "checkpoint was trained with --hold-out {saved}; pass --hold-out {saved} with the same --data to resume"
@@ -145,8 +147,11 @@ mod tests {
     fn resume_refuses_different_hold_out_rows() {
         assert!(check_resume(None, None, None, None).is_ok());
         assert!(check_resume(Some(4), Some(99), Some(4), Some(99)).is_ok());
-        assert!(check_resume(None, None, Some(200), Some(1))
-            .is_err_and(|e| e.contains("trained without --hold-out")));
+        assert!(
+            check_resume(None, None, Some(200), Some(1)).is_err_and(|e| {
+                e.contains("may already have been trained on") && e.contains("--eval-data")
+            })
+        );
         assert!(check_resume(Some(200), Some(1), None, None)
             .is_err_and(|e| e.contains("trained with --hold-out 200")));
         assert!(check_resume(Some(200), Some(1), Some(100), Some(2))

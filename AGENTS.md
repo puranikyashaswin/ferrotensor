@@ -289,8 +289,10 @@ when no adapter could be selected;
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
 with `--lora-plus-ratio` when no `lora_B` matrix trains, or with `--resume`
-from an adapter trained with the other `--rslora` setting or from a state
-saved with another `--lora-plus-ratio`; a `--resume` whose `.state.json` and
+from an adapter trained with the other `--rslora` setting, from a state
+saved with another `--lora-plus-ratio`, or with a `--hold-out` that differs
+from the checkpoint's saved held-out split (including `--resume` with
+`--hold-out` when the checkpoint has no saved `--hold-out` or no `.state.json`); a `--resume` whose `.state.json` and
 adapter are not those of the save that its `.state.safetensors` holds (files of
 different saves or runs put together; nothing is changed); `train` or
 `finetune` with

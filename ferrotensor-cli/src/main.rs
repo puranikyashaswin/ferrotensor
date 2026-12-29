@@ -1925,7 +1925,7 @@ fn load_dataset_with_family(
     };
     if ds.is_empty() {
         let why = if ds.dropped_empty() > 0 && ds.dropped_long() == 0 {
-            "empty, or every row had an empty prompt or response".to_string()
+            "every row was empty, or only one token".to_string()
         } else {
             format!("empty, or every prompt is longer than --seq-len {seq}")
         };
@@ -3378,7 +3378,7 @@ async fn train_with_options(
         if dropped_empty > 0 {
             let noun = if dropped_empty == 1 { "row" } else { "rows" };
             eprintln!(
-                "note:   skipped {dropped_empty} {noun} from {} with an empty prompt or response",
+                "note:   skipped {dropped_empty} {noun} from {} (empty, or only one token)",
                 args.data.data.display()
             );
         }
@@ -3406,7 +3406,7 @@ async fn train_with_options(
                 if eval_empty > 0 {
                     let noun = if eval_empty == 1 { "row" } else { "rows" };
                     eprintln!(
-                        "note:   skipped {eval_empty} {noun} from {} with an empty prompt or response",
+                        "note:   skipped {eval_empty} {noun} from {} (empty, or only one token)",
                         path.display()
                     );
                 }
@@ -3846,8 +3846,11 @@ async fn train_with_options(
                     )));
                 }
             }
-            lora_variants::check_resume_ratio(ckpt.training_state.lora_plus_ratio, args.lora_plus_ratio)
-                .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
+            lora_variants::check_resume_ratio(
+                ckpt.training_state.lora_plus_ratio,
+                args.lora_plus_ratio,
+            )
+            .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             pretrain::check_resume_precision(&ckpt.training_state.precision, args.precision)
                 .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             hold_out::check_resume(
@@ -3900,16 +3903,20 @@ async fn train_with_options(
                     resume.display()
                 ),
             }
-        } else if trainer.model.layers.iter().any(|l| {
-            matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
-        }) {
-            eprintln!(
-                "warning: no training state at {}, so the step counter is not restored: \
-                 attention-dropout masks restart from step 0 (seeded by --seed {}) \
-                 instead of continuing the original run's sequence",
-                resume_state.display(),
-                args.seed
-            );
+        } else {
+            hold_out::check_resume(None, None, hold_out_rows, hold_out_digest)
+                .map_err(|e| unmet(format!("{}: {e}", resume.display())))?;
+            if trainer.model.layers.iter().any(|l| {
+                matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
+            }) {
+                eprintln!(
+                    "warning: no training state at {}, so the step counter is not restored: \
+                     attention-dropout masks restart from step 0 (seeded by --seed {}) \
+                     instead of continuing the original run's sequence",
+                    resume_state.display(),
+                    args.seed
+                );
+            }
         }
         eprintln!(
             "resume: {} ({n} tensors), continuing at step {start_step}",
@@ -4492,8 +4499,7 @@ async fn train_with_options(
         stream_text("\n", args.json)?;
     }
     let chat = base.tokenizer.chat_template().is_some();
-    let hint_model =
-        model_id::pinned_revision_snapshot(&args.model.model).unwrap_or(&args.model.model);
+    let hint_model = model_id::hint_model(&args.model.model);
     let next = if is_root && lora_on && !args.json {
         next_hints(hint_model, &adapter_path, &args.out, base.is_pack, chat)
     } else {

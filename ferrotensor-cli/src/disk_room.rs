@@ -34,7 +34,7 @@ struct Disk {
 ///
 /// Exit code 2 when a disk is too full; the message has what is needed, what is
 /// free, and what to do.
-pub(crate) fn check(needs: &[Need]) -> Result<()> {
+pub(crate) fn check(needs: &[Need], existing_merged: Option<&Path>) -> Result<()> {
     let mut disks: Vec<(Disk, Vec<&Need>)> = Vec::new();
     for need in needs.iter().filter(|need| need.bytes > 0) {
         let disk = match disk_of(&need.dir) {
@@ -67,10 +67,23 @@ pub(crate) fn check(needs: &[Need]) -> Result<()> {
                     format!("{mib} MiB for {} in {}", need.what, need.dir.display())
                 })
                 .collect();
+            let second_run = existing_merged
+                .filter(|old| {
+                    needs
+                        .iter()
+                        .any(|need| old.parent() == Some(need.dir.as_path()))
+                })
+                .map_or_else(String::new, |old| {
+                    format!(
+                        "a second run into the same --out needs room for both merged models, so \
+                         delete {} first, or ",
+                        old.display()
+                    )
+                });
             return Err(unmet(format!(
                 "the disk mounted on {} has {} MiB free, and this run needs about {} MiB there: {}; \
-                 free some space, or choose a folder on a larger disk (--out for the results, \
-                 HF_HOME for downloads), or leave the merged model out with --no-merge",
+                 {second_run}free some space, or choose a folder on a larger disk (--out for the \
+                 results, HF_HOME for downloads), or leave the merged model out with --no-merge",
                 disk.mounted_on,
                 disk.free / MIB,
                 all.div_ceil(MIB),
