@@ -270,7 +270,10 @@ pub fn pack(
     let mut gguf_entries = Vec::with_capacity(tensors.len());
     let mut data_len = 0u64;
     for tensor in &tensors {
-        gguf_entries.push(gguf_entry(tensor, data_offset + data_len));
+        // The reader takes what is not in the checkpoint from config.json.
+        if tensor.values.is_none() {
+            gguf_entries.push(gguf_entry(tensor, data_offset + data_len));
+        }
         data_len += tensor.byte_len().next_multiple_of(PACK_ALIGNMENT) as u64;
     }
     // Each tensor is padded to the alignment, so the data region ends on a
@@ -397,13 +400,7 @@ pub fn pack(
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
-            let mut written = Ok(());
-            weights
-                .read_bytes(&tensor.source, |bytes, _| {
-                    written = write_tensor(tensor, bytes, &mut *file, PACK_ALIGNMENT);
-                })
-                .map_err(std::io::Error::other)?;
-            written?;
+            write_tensor(&weights, tensor, file, PACK_ALIGNMENT)?;
         }
         if file.stream_position()? != tail_offset {
             return Err(std::io::Error::other(
@@ -453,7 +450,9 @@ pub fn pack(
 )]
 mod tests {
     use super::*;
-    use crate::gguf::tests::{parse, rank2_adapter, tiny_values, write_tiny_model, Parsed};
+    use crate::gguf::tests::{
+        parse, rank2_adapter, tiny_values, write_tiny_llama3, write_tiny_model, Parsed,
+    };
     use crate::gguf::{export_gguf, GgufPrecision};
     use crate::merge::temp_files_of;
     use std::collections::HashMap;
@@ -1189,6 +1188,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// llama.cpp reads the rotary factors from the GGUF part; Ferrotensor
+    /// computes them from `config.json`, so the index leaves them out.
+    #[test]
+    fn a_llama_3_pack_has_the_rope_factors_in_its_gguf_part_only() {
+        let dir = write_tiny_llama3("pack_llama3", true);
+        let file = dir.join("tiny.ft.gguf");
+        let report = pack(&dir, "tiny", None, &file).unwrap();
+        assert_eq!(report.gguf_tensors, 13);
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(parse(&bytes).tensors[0].0, "rope_freqs.weight");
+        let index = read_pack_index(&bytes).unwrap();
+        let base = index.entries.iter().filter(|e| e.store == "gguf");
+        assert_eq!(base.count(), 12);
+        let opened = PackFile::open(&file).unwrap();
+        let config = opened.blob("config.json").unwrap().unwrap();
+        let config = ModelLoader::config_from_bytes(&file, config).unwrap();
+        opened.check_config(&config).unwrap();
+        assert!(ferrotensor_graph::rope::rope_scaling(&config)
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn write_own_handles_non_tile_aligned_shapes() {
         let (n, k) = (35usize, 37usize);
@@ -1200,6 +1222,7 @@ mod tests {
             name: "blk.0.attn_q.weight".into(),
             source: "model.layers.0.self_attn.q_proj.weight".into(),
             shape: vec![n, k],
+            values: None,
             stored: crate::merge::Float::F32,
             target: crate::merge::Float::F16,
             rope_heads: None,

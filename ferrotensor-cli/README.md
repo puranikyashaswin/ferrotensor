@@ -1047,8 +1047,14 @@ the Hugging Face order, which is the order llama.cpp rotates for `qwen2`. No
 `qwen3` file of this export has been run in llama.cpp yet: the tests read it
 back with their own parser.
 
+A `llama` model with `rope_type` `llama3` (Llama 3.1 and later) gets the tensor
+`rope_freqs.weight`, the divisor of each rotary frequency, which llama.cpp
+computes with in place of the scaling's settings; a `qwen2` or `qwen3` model with
+that scaling is refused, because llama.cpp reads the tensor for `llama` only.
+
 The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of
-SmolLM or of Qwen2 (llama.cpp `gpt-2`, `smollm` and `qwen2`), or SentencePiece
+SmolLM, of Qwen2 or of Llama 3 (llama.cpp `gpt-2`, `smollm`, `qwen2` and
+`llama-bpe`), or SentencePiece
 in the form of TinyLlama's `tokenizer.json`: BPE with byte fallback, no
 pre-tokenizer, and a normalizer that puts `▁` in front of the text and turns
 each space into `▁` (llama.cpp `llama`). `tokenizer.json` keeps no
@@ -1058,8 +1064,8 @@ the merge list, as `tokenizers` does. A Metaspace pre-tokenizer is refused: it
 leaves out the leading `▁` where llama.cpp puts one, before text that starts
 with a space and, with `prepend_scheme` `first`, after a special token. An
 existing `--out`, any other
-`model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
+`model_type`, a `model.ignore_merges` other than llama.cpp's own (true for
+Llama 3, false for the others), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
 or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
 On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,

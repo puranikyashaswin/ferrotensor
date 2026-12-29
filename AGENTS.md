@@ -285,15 +285,15 @@ model's context; and `merge`
 refusing its input (a non-empty `--out`, a quantized base, an adapter that
 does not match the base); `export-gguf` refusing its input (an `--out` that
 exists, a `model_type` other than `llama`, `qwen2` or `qwen3`, a config `family_spec`
-refuses such as scaled RoPE (Llama 3.1 and later: the
-model builder accepts it, the GGUF file cannot carry it), a sliding window (Qwen2
+refuses, `rope_type` `llama3` on a `qwen2` or `qwen3` model (the builder runs it,
+llama.cpp reads the factors for `llama` only), a sliding window (Qwen2
 with `use_sliding_window`: the builder runs it, the file has no window), a
 `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act`
 other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
 run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
-is neither byte-level BPE with the GPT-2, SmolLM or Qwen2 pre-tokenizer nor SentencePiece in
-TinyLlama's form, an adapter that
+is neither byte-level BPE with the GPT-2, SmolLM, Qwen2 or Llama 3 pre-tokenizer nor SentencePiece in
+TinyLlama's form, a `model.ignore_merges` that llama.cpp reads otherwise, an adapter that
 does not match the base; with `--adapter-only`, which writes the adapter
 alone, a scaled RoPE, a sliding window, an activation, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or

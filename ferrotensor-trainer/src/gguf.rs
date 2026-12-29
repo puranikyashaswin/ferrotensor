@@ -21,8 +21,8 @@ use crate::merge::{
     adapters_by_target, check_output_parent, write_through_temp_file, Float, LowRank,
 };
 use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
-use ferrotensor_graph::rope::rope_scaling;
-use ferrotensor_loader::{Lfm2Config, ModelLoader, WeightsContext};
+use ferrotensor_graph::rope::Llama3Scaling;
+use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use serde_json::Value as Json;
 use std::collections::HashMap;
 use std::io::Write;
@@ -176,8 +176,12 @@ impl MetaValue {
 /// A tensor of the output file and where its rows come from.
 struct GgufTensor<'a> {
     name: String,
-    /// Base tensor read for it (the embeddings for an `lm_head` tied to them).
+    /// Base tensor read for it (the embeddings for an `lm_head` tied to them);
+    /// empty when `values` holds the tensor.
     source: String,
+    /// The tensor itself where the checkpoint has none, such as the rotary
+    /// factors llama.cpp reads from the file.
+    values: Option<Vec<f32>>,
     /// Shape in PyTorch order, outermost first.
     shape: Vec<usize>,
     stored: Float,
@@ -299,6 +303,7 @@ fn describe_tensor<'a>(
     Ok(GgufTensor {
         name,
         source,
+        values: None,
         shape: meta.shape,
         stored,
         target,
@@ -321,9 +326,18 @@ const QWEN2_SPLIT: &str = concat!(
     r"|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
+/// The split of Llama 3's pre-tokenizer in `tokenizer.json`: Qwen2's with up
+/// to three digits in one piece. llama.cpp's `llama-bpe` pre-tokenizer is this
+/// expression with the case-insensitive group spelled out.
+const LLAMA3_SPLIT: &str = concat!(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*",
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+",
+);
+
 /// llama.cpp's name for a byte-level pre-tokenizer it implements: `gpt-2`
 /// for GPT-2's split, `smollm` for single digits split off first, `qwen2`
-/// for Qwen2's own split followed by a byte-level step without one.
+/// and `llama-bpe` for Qwen2's and Llama 3's own split followed by a
+/// byte-level step without one.
 fn pre_tokenizer_name(pre: &Json) -> Option<&'static str> {
     let byte_level = |p: &Json| {
         p["type"] == "ByteLevel" && p["use_regex"] != false && p["add_prefix_space"] != true
@@ -343,14 +357,17 @@ fn pre_tokenizer_name(pre: &Json) -> Option<&'static str> {
         [split, bytes]
             if pre["type"] == "Sequence"
                 && split["type"] == "Split"
-                && split["pattern"]["Regex"] == QWEN2_SPLIT
                 && split["behavior"] == "Isolated"
                 && split["invert"] != true
                 && bytes["type"] == "ByteLevel"
                 && bytes["use_regex"] == false
                 && bytes["add_prefix_space"] != true =>
         {
-            Some("qwen2")
+            match split["pattern"]["Regex"].as_str()? {
+                QWEN2_SPLIT => Some("qwen2"),
+                LLAMA3_SPLIT => Some("llama-bpe"),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -477,10 +494,26 @@ fn tokenizer_metadata(
     if pre.is_none() && !sentencepiece {
         return Err(format!(
             "tokenizer.json has the pre-tokenizer {} and the normalizer {}; export-gguf knows the \
-             byte-level ones of GPT-2, SmolLM and Qwen2 (llama.cpp `gpt-2`, `smollm` and `qwen2`) \
-             and SentencePiece with byte fallback, no pre-tokenizer and a normalizer that puts \
+             byte-level ones of GPT-2, SmolLM, Qwen2 and Llama 3 (llama.cpp `gpt-2`, `smollm`, \
+             `qwen2` and `llama-bpe`) and SentencePiece with byte fallback, no pre-tokenizer and a normalizer that puts \
              \u{2581} in front and turns spaces into \u{2581}, as TinyLlama's (llama.cpp `llama`)",
             tokenizer["pre_tokenizer"], tokenizer["normalizer"]
+        )
+        .into());
+    }
+    // llama.cpp takes a word that is itself a token without looking at the
+    // merges for `llama-bpe`, and for no other name written here.
+    if (model["ignore_merges"] == true) != (pre == Some("llama-bpe")) {
+        return Err(format!(
+            "tokenizer.json has model.ignore_merges {}, but llama.cpp's `{}` tokenizer {}, so it \
+             would split some words into other tokens",
+            model["ignore_merges"],
+            pre.unwrap_or("llama"),
+            if pre == Some("llama-bpe") {
+                "ignores the merges of a word that is a token"
+            } else {
+                "always merges"
+            }
         )
         .into());
     }
@@ -595,8 +628,20 @@ fn tokenizer_metadata(
         metadata.push(("tokenizer.ggml.merges".to_string(), MetaValue::Strs(merges)));
     }
     metadata.extend(special_ids);
-    for key in ["add_bos_token", "add_eos_token"] {
-        if let Some(add) = tokenizer_config[key].as_bool() {
+    // Without the key llama.cpp puts a BOS before a `llama-bpe` prompt and
+    // Ollama does not, so say what this tokenizer does.
+    let adds_bos = match tokenizer_config["add_bos_token"].as_bool() {
+        None if pre == Some("llama-bpe") => {
+            let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
+            Some(tokenizer.prepended_bos_token().is_some())
+        }
+        declared => declared,
+    };
+    for (key, add) in [
+        ("add_bos_token", adds_bos),
+        ("add_eos_token", tokenizer_config["add_eos_token"].as_bool()),
+    ] {
+        if let Some(add) = add {
             metadata.push((format!("tokenizer.ggml.{key}"), MetaValue::Bool(add)));
         }
     }
@@ -727,6 +772,33 @@ fn rope_source_row(r: usize, rows: usize, heads: usize) -> usize {
     head * head_dim + (i % 2) * (head_dim / 2) + i / 2
 }
 
+/// The divisor of each of the `head_dim / 2` rotary frequencies of base
+/// `theta` under `scaling`, which llama.cpp reads from `rope_freqs.weight`.
+///
+/// As [`Llama3Scaling::inv_freq`] the arithmetic runs in `f64` and is rounded
+/// once.
+fn llama3_rope_factors(scaling: &Llama3Scaling, head_dim: usize, theta: f64) -> Vec<f32> {
+    let low_wavelen = scaling.original_max_position_embeddings / scaling.low_freq_factor;
+    let high_wavelen = scaling.original_max_position_embeddings / scaling.high_freq_factor;
+    (0..head_dim / 2)
+        .map(|pair| {
+            let wavelen =
+                2.0 * std::f64::consts::PI * theta.powf(2.0 * pair as f64 / head_dim as f64);
+            let factor = if wavelen < high_wavelen {
+                1.0
+            } else if wavelen > low_wavelen {
+                scaling.factor
+            } else {
+                let smooth = (scaling.original_max_position_embeddings / wavelen
+                    - scaling.low_freq_factor)
+                    / (scaling.high_freq_factor - scaling.low_freq_factor);
+                1.0 / ((1.0 - smooth) / scaling.factor + smooth)
+            };
+            factor as f32
+        })
+        .collect()
+}
+
 /// Writes `count` zero bytes.
 fn write_zeros(out: &mut impl Write, mut count: usize) -> std::io::Result<()> {
     const ZEROS: [u8; 4096] = [0; 4096];
@@ -738,9 +810,32 @@ fn write_zeros(out: &mut impl Write, mut count: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes `tensor`, read from `weights` unless it holds its own values, then
+/// zeros up to `alignment`.
+fn write_tensor(
+    weights: &WeightsContext,
+    tensor: &GgufTensor<'_>,
+    out: &mut impl Write,
+    alignment: usize,
+) -> std::io::Result<()> {
+    if let Some(values) = &tensor.values {
+        let mut bytes = Vec::with_capacity(tensor.byte_len());
+        tensor.target.encode(values, &mut bytes);
+        out.write_all(&bytes)?;
+        return write_zeros(out, bytes.len().next_multiple_of(alignment) - bytes.len());
+    }
+    let mut written = Ok(());
+    weights
+        .read_bytes(&tensor.source, |bytes, _| {
+            written = write_rows(tensor, bytes, &mut *out, alignment);
+        })
+        .map_err(std::io::Error::other)?;
+    written
+}
+
 /// Writes the rows of `tensor` from its source `bytes`, with the adapter
 /// added, in the target type, then zeros up to `alignment`.
-fn write_tensor(
+fn write_rows(
     tensor: &GgufTensor<'_>,
     bytes: &[u8],
     out: &mut impl Write,
@@ -829,15 +924,14 @@ fn prepare_export<'a>(
         spec.layer(layer)
             .map_err(|e| format!("{}: {e}", config_path.display()))?;
     }
-    // The file carries no rotary scaling, so a scaled RoPE would load and
-    // give wrong logits.
-    if rope_scaling(&config)
-        .map_err(|e| format!("{}: {e}", config_path.display()))?
-        .is_some()
-    {
+    // llama.cpp reads the factors of a scaled RoPE for `llama` only; for the
+    // other architectures it would run plain RoPE and give wrong logits.
+    if spec.rope.is_some() && arch != Arch::Llama {
         return Err(format!(
-            "{}: scaled RoPE (rope_type \"llama3\") is not supported: the GGUF export writes unscaled RoPE",
-            config_path.display()
+            "{}: scaled RoPE (rope_type \"llama3\") is not supported for model_type {}: llama.cpp \
+             reads its factors for llama models only",
+            config_path.display(),
+            arch.name()
         )
         .into());
     }
@@ -892,7 +986,20 @@ fn prepare_export<'a>(
         Some(adapter) => adapters_by_target(adapter, &weights)?,
         None => HashMap::new(),
     };
-    let mut tensors = Vec::with_capacity(hf_names.len() + 1);
+    let mut tensors = Vec::with_capacity(hf_names.len() + 2);
+    if let Some(scaling) = &spec.rope {
+        let factors = llama3_rope_factors(scaling, head_dim, spec.rope_theta);
+        tensors.push(GgufTensor {
+            name: "rope_freqs.weight".to_string(),
+            source: String::new(),
+            shape: vec![factors.len()],
+            values: Some(factors),
+            stored: Float::F32,
+            target: Float::F32,
+            rope_heads: None,
+            low_rank: None,
+        });
+    }
     for hf_name in hf_names {
         // llama.cpp computes the rotary frequencies itself.
         if hf_name.ends_with(".rotary_emb.inv_freq") {
@@ -959,12 +1066,7 @@ fn prepare_export<'a>(
         ),
         (
             key("rope.freq_base"),
-            MetaValue::F32(
-                config
-                    .rope_theta
-                    .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
-                    .unwrap_or(10_000.0) as f32,
-            ),
+            MetaValue::F32(spec.rope_theta as f32),
         ),
         u32_of(&key("rope.dimension_count"), head_dim),
         u32_of(&key("vocab_size"), n_vocab),
@@ -1013,13 +1115,7 @@ pub fn export_gguf(
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
-            let mut written = Ok(());
-            weights
-                .read_bytes(&tensor.source, |bytes, _| {
-                    written = write_tensor(tensor, bytes, &mut *file, ALIGNMENT);
-                })
-                .map_err(std::io::Error::other)?;
-            written?;
+            write_tensor(&weights, tensor, file, ALIGNMENT)?;
         }
         Ok(())
     })?;
@@ -1095,7 +1191,6 @@ pub fn export_gguf_adapter(
 
     let heads = config.num_attention_heads;
     let mut tensors = Vec::with_capacity(2 * adapted.len());
-    let mut factors = Vec::with_capacity(2 * adapted.len());
     for (target, (source, low_rank)) in &adapted {
         if target != source {
             return Err(format!(
@@ -1145,13 +1240,13 @@ pub fn export_gguf_adapter(
             tensors.push(GgufTensor {
                 name: format!("{tensor}.{suffix}"),
                 source: String::new(),
+                values: Some(values),
                 shape,
                 stored: Float::F32,
                 target: Float::F32,
                 rope_heads: None,
                 low_rank: None,
             });
-            factors.push(values);
         }
     }
     if tensors.is_empty() {
@@ -1182,13 +1277,8 @@ pub fn export_gguf_adapter(
     let header = gguf_header(&metadata, &tensors, ALIGNMENT);
     write_through_temp_file(out, |file| {
         file.write_all(&header)?;
-        let mut bytes = Vec::new();
-        for values in &factors {
-            bytes.clear();
-            Float::F32.encode(values, &mut bytes);
-            file.write_all(&bytes)?;
-            let len = bytes.len();
-            file.write_all(&[0; ALIGNMENT][..len.next_multiple_of(ALIGNMENT) - len])?;
+        for tensor in &tensors {
+            write_tensor(&weights, tensor, file, ALIGNMENT)?;
         }
         Ok(())
     })?;
@@ -1994,8 +2084,21 @@ mod tests {
         .unwrap()
     }
 
+    /// The pre-tokenizer of Llama-3.2-1B-Instruct's `tokenizer.json`, as it is
+    /// spelled there.
+    fn llama3_pre_tokenizer() -> Json {
+        serde_json::from_str(
+            r#"{"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+                 "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true,
+                 "use_regex": false}]}"#,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn names_the_three_pre_tokenizers_and_no_other() {
+    fn names_the_four_pre_tokenizers_and_no_other() {
         let byte_level = serde_json::json!({ "type": "ByteLevel", "add_prefix_space": false });
         assert_eq!(pre_tokenizer_name(&byte_level), Some("gpt-2"));
         let metaspace = serde_json::json!({ "type": "Metaspace", "replacement": "▁" });
@@ -2004,6 +2107,10 @@ mod tests {
         assert_eq!(pre_tokenizer_name(&no_regex), None);
 
         assert_eq!(pre_tokenizer_name(&qwen2_pre_tokenizer()), Some("qwen2"));
+        assert_eq!(
+            pre_tokenizer_name(&llama3_pre_tokenizer()),
+            Some("llama-bpe")
+        );
         // Another split, or a byte-level step that splits again, is not Qwen2's.
         let mut other_split = qwen2_pre_tokenizer();
         other_split["pretokenizers"][0]["pattern"]["Regex"] = "\\s+".into();
@@ -2091,19 +2198,169 @@ mod tests {
         );
     }
 
+    /// The `rope_scaling` of Llama-3.2-1B with another factor and original
+    /// context.
+    fn llama3_scaling(factor: f64, original: usize) -> Json {
+        serde_json::json!({
+            "rope_type": "llama3", "factor": factor, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0, "original_max_position_embeddings": original
+        })
+    }
+
+    /// Makes the tokenizer of [`write_tiny_tokenizer`] one of Llama 3, whose
+    /// post-processor puts `<|endoftext|>` in front when `bos` is set.
+    fn write_llama3_tokenizer(dir: &Path, bos: bool) {
+        let path = dir.join("tokenizer.json");
+        let mut tokenizer = read_json(&path).unwrap();
+        tokenizer["pre_tokenizer"] = llama3_pre_tokenizer();
+        tokenizer["model"]["ignore_merges"] = true.into();
+        tokenizer["model"]["merges"] = serde_json::json!(["a b", "ab b"]);
+        for added in tokenizer["added_tokens"].as_array_mut().unwrap() {
+            for flag in ["single_word", "lstrip", "rstrip", "normalized"] {
+                added[flag] = false.into();
+            }
+        }
+        if bos {
+            tokenizer["post_processor"] = serde_json::json!({
+                "type": "TemplateProcessing",
+                "single": [
+                    { "SpecialToken": { "id": "<|endoftext|>", "type_id": 0 } },
+                    { "Sequence": { "id": "A", "type_id": 0 } }
+                ],
+                "pair": [
+                    { "Sequence": { "id": "A", "type_id": 0 } },
+                    { "Sequence": { "id": "B", "type_id": 1 } }
+                ],
+                "special_tokens": { "<|endoftext|>": {
+                    "id": "<|endoftext|>", "ids": [4], "tokens": ["<|endoftext|>"]
+                } }
+            });
+        }
+        write_json(&path, &tokenizer);
+        let path = dir.join("tokenizer_config.json");
+        let mut config = read_json(&path).unwrap();
+        config.as_object_mut().unwrap().remove("add_bos_token");
+        write_json(&path, &config);
+    }
+
+    pub(super) fn write_tiny_llama3(tag: &str, bos: bool) -> PathBuf {
+        let dir = write_tiny_model(tag);
+        let mut config = tiny_config();
+        config["rope_scaling"] = llama3_scaling(8.0, 1024);
+        write_json(&dir.join("config.json"), &config);
+        write_llama3_tokenizer(&dir, bos);
+        dir
+    }
+
+    /// The factors `LlamaModel.generate_extra_tensors` of llama.cpp's
+    /// converter (commit 7b923e60) gives for base 500000, low factor 1, high
+    /// factor 4 and original context 8192: head size 64 with factor 32
+    /// (Llama 3.2 1B) and head size 128 with factor 8 (Llama 3.1 8B). It works
+    /// in f32 where we round once, so the blended ones differ in the last bits.
     #[test]
-    fn refuses_scaled_rope_and_qwen2_style_biases() {
+    fn rope_factors_are_those_of_llama_cpps_converter() {
+        let blended_1b: [f32; 3] = [1.651_329_3, 3.292_262_8, 9.666_731];
+        let blended_8b: [f32; 6] = [
+            1.207_483_9,
+            1.553_414_6,
+            2.026_313,
+            2.694_53,
+            3.684_253_2,
+            5.257_327,
+        ];
+        for (head_dim, factor, kept, blended) in [
+            (64, 32.0, 15, blended_1b.as_slice()),
+            (128, 8.0, 29, blended_8b.as_slice()),
+        ] {
+            let scaling = Llama3Scaling {
+                factor,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: 8192.0,
+            };
+            let mut expected = vec![1.0; kept];
+            expected.extend(blended);
+            expected.resize(head_dim / 2, factor as f32);
+            let got = llama3_rope_factors(&scaling, head_dim, 500_000.0);
+            assert_eq!(got.len(), expected.len());
+            for (pair, (got, want)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (got - want).abs() <= 1e-6 * want,
+                    "head size {head_dim}, pair {pair}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_llama_3_export_has_the_rope_factors_first_and_says_whether_it_adds_a_bos() {
+        for bos in [true, false] {
+            let dir = write_tiny_llama3(&format!("llama3-{bos}"), bos);
+            let out = dir.join("tiny.gguf");
+            let report = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+            assert_eq!(report.tensors, 13);
+            let bytes = std::fs::read(&out).unwrap();
+            let parsed = parse(&bytes);
+            assert_eq!(parsed.tensors[0].0, "rope_freqs.weight");
+            let (dims, factors) = tensor_f32(&bytes, &parsed, "rope_freqs.weight");
+            assert_eq!(dims, [2]);
+            // The same function of the converter for this config.
+            assert_eq!(factors[0], 1.0);
+            assert!((factors[1] - 3.239_642_1).abs() <= 1e-6 * 3.239_642_1);
+
+            let mut expected = expected_metadata(1);
+            for (key, value) in &mut expected {
+                match key.as_str() {
+                    "tokenizer.ggml.pre" => *value = MetaValue::Str("llama-bpe".into()),
+                    "tokenizer.ggml.add_bos_token" => *value = MetaValue::Bool(bos),
+                    _ => {}
+                }
+            }
+            assert_eq!(parsed.metadata, expected);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn refuses_merges_that_llama_cpp_reads_otherwise() {
+        let err = refusal("merges-kept", |dir| {
+            write_llama3_tokenizer(dir, true);
+            let path = dir.join("tokenizer.json");
+            let mut tokenizer = read_json(&path).unwrap();
+            tokenizer["model"]["ignore_merges"] = false.into();
+            write_json(&path, &tokenizer);
+        });
+        assert_eq!(
+            err,
+            "tokenizer.json has model.ignore_merges false, but llama.cpp's `llama-bpe` tokenizer \
+             ignores the merges of a word that is a token, so it would split some words into \
+             other tokens"
+        );
+        let err = refusal("merges-ignored", |dir| {
+            let path = dir.join("tokenizer.json");
+            let mut tokenizer = read_json(&path).unwrap();
+            tokenizer["model"]["ignore_merges"] = true.into();
+            write_json(&path, &tokenizer);
+        });
+        assert_eq!(
+            err,
+            "tokenizer.json has model.ignore_merges true, but llama.cpp's `smollm` tokenizer \
+             always merges, so it would split some words into other tokens"
+        );
+    }
+
+    #[test]
+    fn refuses_scaled_rope_of_another_family_and_qwen2_style_biases() {
         let err = refusal("rope-scaling", |dir| {
             let mut config = tiny_config();
-            config["rope_scaling"] = serde_json::json!({
-                "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
-                "high_freq_factor": 4.0, "original_max_position_embeddings": 8192
-            });
+            config["model_type"] = "qwen2".into();
+            config["rope_scaling"] = llama3_scaling(8.0, 8192);
             write_json(&dir.join("config.json"), &config);
         });
         assert!(
             err.ends_with(
-                "config.json: scaled RoPE (rope_type \"llama3\") is not supported: the GGUF export writes unscaled RoPE"
+                "config.json: scaled RoPE (rope_type \"llama3\") is not supported for model_type \
+                 qwen2: llama.cpp reads its factors for llama models only"
             ),
             "{err}"
         );
@@ -2785,10 +3042,10 @@ mod tests {
                 write_json(&dir.join("tokenizer.json"), &tokenizer);
             })
         };
-        let tail = "export-gguf knows the byte-level ones of GPT-2, SmolLM and Qwen2 (llama.cpp \
-                    `gpt-2`, `smollm` and `qwen2`) and SentencePiece with byte fallback, no \
-                    pre-tokenizer and a normalizer that puts \u{2581} in front and turns spaces \
-                    into \u{2581}, as TinyLlama's (llama.cpp `llama`)";
+        let tail = "export-gguf knows the byte-level ones of GPT-2, SmolLM, Qwen2 and Llama 3 \
+                    (llama.cpp `gpt-2`, `smollm`, `qwen2` and `llama-bpe`) and SentencePiece with \
+                    byte fallback, no pre-tokenizer and a normalizer that puts \u{2581} in front \
+                    and turns spaces into \u{2581}, as TinyLlama's (llama.cpp `llama`)";
         // A Metaspace pre-tokenizer leaves out the `▁` that llama.cpp puts
         // in front of " Hello".
         let err = refused("metaspace", |tokenizer| {
