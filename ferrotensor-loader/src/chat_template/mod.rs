@@ -38,7 +38,14 @@ use parse::{Args, Expr, Stmt};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The stack of the thread a template runs on. The interpreter's limits bound
+/// its recursion, but to more than the 2 or 8 MiB a thread usually has. The
+/// deepest template found (40 macro calls, each inside 58 blocks around an
+/// expression 256 deep) needs 119 MiB in a debug build and 15 MiB in release.
+const RENDER_STACK_BYTES: usize = 256 << 20;
 
 /// Why a template could not be read or run: a message for whoever wrote the
 /// template or the conversation.
@@ -223,6 +230,23 @@ impl ChatTemplate {
         (body, variables)
     }
 
+    fn on_render_thread<T: Send>(
+        work: impl FnOnce() -> Result<T, TemplateError> + Send,
+    ) -> Result<T, TemplateError> {
+        thread::scope(|scope| {
+            let worker = thread::Builder::new()
+                .name("chat-template".to_string())
+                .stack_size(RENDER_STACK_BYTES)
+                .spawn_scoped(scope, work)
+                .map_err(|e| {
+                    TemplateError::new(format!("cannot start the template thread: {e}"))
+                })?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     /// [`render`](Self::render) at a given time, in seconds since 1970.
     ///
     /// # Errors
@@ -235,7 +259,7 @@ impl ChatTemplate {
         extra: Vec<(String, Value)>,
     ) -> Result<String, TemplateError> {
         let (body, variables) = self.prepare_render(messages, tools, extra);
-        run(body, &variables, now)
+        Self::on_render_thread(|| run(body, &variables, now))
     }
 
     /// Like [`render`](Self::render), also returning the byte span `(start, end)`
@@ -264,9 +288,11 @@ impl ChatTemplate {
             _ => Vec::new(),
         };
         let (body, variables) = self.prepare_render(messages, tools, extra);
-        let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
-        let out = machine.run(body)?;
-        Ok((out, machine.take_spans()))
+        Self::on_render_thread(|| {
+            let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
+            let out = machine.run(body)?;
+            Ok((out, machine.take_spans()))
+        })
     }
 
     /// Whether any expression in the compiled template names the exact role
