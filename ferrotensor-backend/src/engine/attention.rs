@@ -1,6 +1,6 @@
 //! Rotary embeddings and fused (flash) attention.
 
-use super::decode_split::DecodeShape;
+use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
 use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -417,7 +417,7 @@ impl ComputeEngine {
     /// Attention over a key-value cache kept in f16 (see
     /// [`kv_store_f16`](Self::kv_store_f16)); `q` and `out` are f32.
     // The split decode kernel reads the f16 cache as it is. Every other call
-    // (many queries, a mask, saved statistics, dropout, a device that cannot
+    // (more than a few queries, a mask, saved statistics, dropout, a device that cannot
     // build the kernel) widens the rows it can see to f32 and runs the f32
     // route, so a cache that is f16 never changes what a call computes beyond
     // the rounding already in the cache.
@@ -438,24 +438,12 @@ impl ComputeEngine {
             v.shape
         );
         let dims = AttentionDims::new(q, k);
-        if dims.seq_q == 1
+        if decode_split::routes(dims.seq_q, opts)
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
             && opts.dropout_prob <= 0.0
-            && self.flash_decode_split(
-                ctx,
-                DecodeShape {
-                    batch: dims.batch,
-                    heads: dims.heads,
-                    kv_heads: dims.kv_heads,
-                    head_dim: dims.head_dim,
-                    seq_k: dims.seq_k,
-                },
-                [q, k, v, out],
-                opts,
-                None,
-            )
+            && self.flash_decode_split(ctx, dims.decode_shape(), [q, k, v, out], opts, None)
         {
             return;
         }
@@ -528,27 +516,16 @@ impl ComputeEngine {
                 return;
             }
         }
-        // One query against a cache, with no mask, dropout, stats or rotation,
-        // runs split over the keys when the split kernels can take it; the
-        // kernels below stay for everything else.
-        if dims.seq_q == 1
+        // One query against a cache, or a few that follow others in it, with no
+        // mask, dropout, stats or rotation, run split over the keys when the
+        // split kernels can take them; the kernels below stay for everything
+        // else.
+        if decode_split::routes(dims.seq_q, opts)
             && stats.is_none()
             && mask.is_none()
             && rope.is_none()
             && opts.dropout_prob <= 0.0
-            && self.flash_decode_split(
-                ctx,
-                DecodeShape {
-                    batch: dims.batch,
-                    heads: dims.heads,
-                    kv_heads: dims.kv_heads,
-                    head_dim: dims.head_dim,
-                    seq_k: dims.seq_k,
-                },
-                [q, k, v, out],
-                opts,
-                None,
-            )
+            && self.flash_decode_split(ctx, dims.decode_shape(), [q, k, v, out], opts, None)
         {
             return;
         }
@@ -1017,6 +994,18 @@ impl AttentionDims {
             dims.kv_heads
         );
         dims
+    }
+
+    /// The call as the split decode kernels take it.
+    fn decode_shape(&self) -> DecodeShape {
+        DecodeShape {
+            batch: self.batch,
+            rows: self.seq_q,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            seq_k: self.seq_k,
+        }
     }
 
     /// Panics unless `stats` holds two `f32` values per (batch, head, query) row.
