@@ -589,6 +589,51 @@ fn print_error_by_step(ctx: &WgpuContext, engine: &ComputeEngine, case: &Case, s
     }
 }
 
+/// Prints whether eight dispatches of one step end in the same bits as one
+/// dispatch of eight steps, and the error after eight steps of the loop kernel
+/// and of the ordinary ops over 32 seeds, since one seed can be a lucky one for
+/// either side.
+fn print_error_by_seed(ctx: &WgpuContext, engine: &ComputeEngine, spec: LoopSpec) {
+    let (mut kernel_worse, mut log_ratio, mut same_bits) = (0, 0.0, 0);
+    let (mut kernel_errors, mut ops_errors) = (Vec::new(), Vec::new());
+    for seed in 0..32 {
+        let mut case = Case::new(5, 64, true, 11 + 100 * seed);
+        let want = reference_forward(&case.reference(), case.hidden, spec);
+        let kernel = gpu_forward(ctx, engine, &case.upload(ctx), spec);
+        let ops = ordinary_ops(ctx, engine, &case, spec);
+        let (k, o) = (rms_error(&kernel, &want), rms_error(&ops, &want));
+        kernel_worse += usize::from(k > o);
+        log_ratio += (k / o).ln();
+        kernel_errors.push(worst(&kernel, &want));
+        ops_errors.push(worst(&ops, &want));
+        for _ in 0..spec.steps {
+            case.values[H] = gpu_forward(
+                ctx,
+                engine,
+                &case.upload(ctx),
+                LoopSpec { steps: 1, ..spec },
+            );
+        }
+        same_bits += usize::from(
+            case.values[H]
+                .iter()
+                .zip(&kernel)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+        );
+    }
+    eprintln!("error by seed, gated true {spec:?}, 32 seeds:");
+    eprintln!("  one-step dispatches end in the bits of the whole loop: {same_bits} of 32");
+    eprintln!(
+        "  kernel worse than ops: {kernel_worse} of 32, geometric mean of the ratio {:.2}",
+        (log_ratio / 32.0).exp()
+    );
+    for (side, errors) in [("kernel", &mut kernel_errors), ("ops", &mut ops_errors)] {
+        errors.sort_by(f64::total_cmp);
+        let all: Vec<String> = errors.iter().map(|e| format!("{e:.1e}")).collect();
+        eprintln!("  largest error, {side}, sorted: {}", all.join(" "));
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn forward_equals_the_ordinary_ops_and_the_reference() {
@@ -618,6 +663,7 @@ fn forward_equals_the_ordinary_ops_and_the_reference() {
     // The case with the largest error on DX12.
     let case = Case::new(5, 64, true, 11);
     print_error_by_step(&ctx, &engine, &case, spec(8, LoopAct::Relu, false));
+    print_error_by_seed(&ctx, &engine, spec(8, LoopAct::Relu, false));
     // All three are printed before any assert, so a failing run reports them.
     for (what, seen) in [
         ("loop kernel vs ordinary ops", &kernel_to_ops),
