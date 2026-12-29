@@ -1048,6 +1048,52 @@ fn paged_attention_selected_guards_bounds_and_extreme_scores() {
             "{label} NaN key in paged_attention_selected must propagate NaN"
         );
     }
+
+    // Multi-chunk -inf: chunk 0 has only -inf scores (q=[-1,0,0,0], k=[+inf,0,0,0])
+    // while chunk 1 has finite key 0 -> chunk 0 gets weight 0 and finite chunk 1 wins.
+    let mut k_inf_host = k_host.clone();
+    k_inf_host[4] = f32::INFINITY; // slot 1 key -> score -inf with q=[-1,0,0,0]
+    let k_inf = UnifiedTensor::new(&g.ctx, &k_inf_host, &[2, kv_heads, PAGE, head_dim]);
+    let q_neg1 = UnifiedTensor::new(&g.ctx, &[-1.0, 0.0, 0.0, 0.0], &[1, heads * head_dim]);
+    let mut sel_neginf_mix = vec![1u32; 130]; // chunk 0 (0..128) all slot 1 (-inf)
+    sel_neginf_mix[128] = 0; // chunk 1 has finite slot 0
+    sel_neginf_mix[129] = 1;
+    let sel_neginf_mix_t = UnifiedTensor::from_u32(&g.ctx, &sel_neginf_mix, &[130]);
+    let out_neginf_mix = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_neg1, &out_neginf_mix),
+            (&k_inf, &v),
+            (&sel_neginf_mix_t, 130),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert_eq!(
+        read(&g.ctx, &out_neginf_mix),
+        vec![1.0, 2.0, 3.0, 4.0],
+        "all -inf chunk must not poison a finite chunk in multi-chunk paged_attention_selected"
+    );
+
+    // Multi-chunk all -inf across every chunk -> NaN (not 0.0).
+    let sel_all_neginf = vec![1u32; 130];
+    let sel_all_neginf_t = UnifiedTensor::from_u32(&g.ctx, &sel_all_neginf, &[130]);
+    let out_all_neginf = UnifiedTensor::zeros(&g.ctx, &[1, heads * head_dim]);
+    g.engine
+        .paged_attention_selected(
+            &g.ctx,
+            (heads, kv_heads, head_dim),
+            (&q_neg1, &out_all_neginf),
+            (&k_inf, &v),
+            (&sel_all_neginf_t, 130),
+            (&pages_01, 1),
+        )
+        .unwrap();
+    assert!(
+        read(&g.ctx, &out_all_neginf).iter().all(|x| x.is_nan()),
+        "multi-chunk all -inf valid keys must yield NaN"
+    );
 }
 
 #[test]
