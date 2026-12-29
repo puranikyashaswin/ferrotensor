@@ -7,7 +7,8 @@ use crate::{build_with_adapter, load_base, model_id, open_device, unmet, Result}
 use ferrotensor_backend::{ComputeEngine, KernelTiming, WgpuContext};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse_draft::DraftedMuse;
-use ferrotensor_graph::paged::PagedModel;
+use ferrotensor_graph::muse_stages::MuseStages;
+use ferrotensor_graph::paged::{PagedModel, Place};
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::qwen35_config::{load_qwen35_config, QWEN35_MODEL_TYPES};
@@ -208,6 +209,18 @@ async fn load_qwen35(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     Ok((Box::new(model), ctx, engine, tokenizer, config))
 }
 
+/// The GPUs `numbers`, each with an engine.
+async fn open_places(numbers: &[usize]) -> Result<Vec<Place>> {
+    let mut places = Vec::with_capacity(numbers.len());
+    for &number in numbers {
+        let ctx = Arc::new(WgpuContext::try_new_at(number, KernelTiming::Off).await?);
+        let engine = Arc::new(ComputeEngine::new(&ctx));
+        engine.enable_inference_coop_quant();
+        places.push(Place { ctx, engine });
+    }
+    Ok(places)
+}
+
 /// The text model of Muse Glimmer, in BF16 or in Meta's INT4 build.
 async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
     if args.lora.is_some() {
@@ -230,6 +243,26 @@ async fn load_muse(args: &ServeArgs, dir: &Path) -> Result<Loaded> {
         config.vocab_size
     );
     let int8 = args.activations == Activations::Int8;
+    if args.model.gpu.len() > 1 {
+        if args.draft.is_some() {
+            return Err(unmet("--draft needs the whole model on one GPU for now"));
+        }
+        let places = open_places(&args.model.gpu).await?;
+        let model = MuseStages::build(&places, (&weights, &config), &muse, int8)?;
+        for (place, layers) in places.iter().zip(model.layers()) {
+            let of = place.ctx.adapter_info();
+            eprintln!(
+                "device: {of}, layers {} to {}",
+                layers.start,
+                layers.end - 1
+            );
+        }
+        eprintln!("{model_line}");
+        let Some(Place { ctx, engine }) = places.last().cloned() else {
+            return Err(unmet("--gpu names no GPU"));
+        };
+        return Ok((Box::new(model), ctx, engine, tokenizer, config));
+    }
     let (ctx, engine) = open_device(&args.model, KernelTiming::Off).await?;
     engine.enable_inference_coop_quant();
     eprintln!("device: {}", ctx.adapter_info());

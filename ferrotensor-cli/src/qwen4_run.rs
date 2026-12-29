@@ -1309,6 +1309,17 @@ pub(crate) fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
         .sum()
 }
 
+/// These models open the GPU that `ferrotensor info` marks and no other.
+///
+/// # Errors
+/// When `--gpu` names one.
+pub(crate) fn refuse_gpu_number(args: &crate::ModelArgs) -> Result<()> {
+    if args.gpu.is_empty() {
+        return Ok(());
+    }
+    Err(unmet("--gpu is not supported for qwen4_moe models yet"))
+}
+
 /// What `build_run` hands back: the device, the built model and the pieces
 /// that watch it.
 pub(crate) struct Run {

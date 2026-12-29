@@ -1983,6 +1983,15 @@ layers of Qwen3.5 keep one state of the whole conversation: 20 MB for the 0.8B m
 for the 4B, 66 MB for the 35B and 157 MB for the 27B. `--cache-gb` has to hold two for every
 conversation that runs and one for each that may go on, beside the keys and values.
 
+`--gpu N` runs the server on another GPU than the one marked in `ferrotensor info`,
+by the number it has there. To answer more people with several GPUs, start a server
+on each, with a `--port` of its own: nothing passes between them, and a conversation
+that stays with one server finds its prompt in the cache there. `--gpu 0,1` divides the
+layers of Muse Glimmer over several GPUs, which makes room for a model that one of them
+does not hold. A step goes through the GPUs in turn, by way of the memory of the
+computer, so an answer takes as long as on one GPU and a little more. `--draft` does not
+work with that yet, and `--cache-gb` counts for all of them together.
+
 ### Web pages cannot use the server
 
 A web page in the browser of the person who runs `serve` can send requests to

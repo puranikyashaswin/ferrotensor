@@ -21,6 +21,7 @@ pub mod lfm;
 pub mod model_builder;
 pub mod muse;
 pub mod muse_draft;
+pub mod muse_stages;
 pub mod paged;
 pub mod qwen35;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.

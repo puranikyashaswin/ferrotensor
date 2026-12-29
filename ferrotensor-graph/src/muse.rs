@@ -552,7 +552,12 @@ impl MuseModel {
     }
 
     /// The embeddings of `ids` as the first layer takes them.
-    fn embedded(&self, ctx: &WgpuContext, engine: &ComputeEngine, ids: &[u32]) -> Tensor {
+    pub(crate) fn embedded(
+        &self,
+        ctx: &WgpuContext,
+        engine: &ComputeEngine,
+        ids: &[u32],
+    ) -> Tensor {
         let x = self.embed_tokens.forward(ctx, engine, ids);
         self.embed_norm.forward(engine, &x)
     }
@@ -633,6 +638,19 @@ impl MuseModel {
     ) -> (Tensor, Vec<Tensor>) {
         let past = |i: usize| Past::Pages(step.layer(i));
         self.run_layers_with(self.device(), engine, ids, past, keep)
+    }
+
+    /// The layers on the rows `x` of a step, for a part of the model whose first layer is
+    /// layer `first` of the whole: their output, as it is and through the final norm.
+    pub(crate) fn step_on(
+        &self,
+        engine: &ComputeEngine,
+        x: Tensor,
+        step: Step<'_>,
+        first: usize,
+    ) -> [Tensor; 2] {
+        let past = |i: usize| Past::Pages(step.layer(first + i));
+        self.run_on(engine, x, past, &[]).0
     }
 
     /// The logits of the rows `outputs` of the `rows` rows `normed`, outputs of the
