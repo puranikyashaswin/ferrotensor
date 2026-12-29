@@ -16,7 +16,7 @@ const MAX_CALLS: usize = 40;
 pub(super) const MAX_OUTPUT: usize = 256 << 20;
 
 /// The most elements an intermediate list or tuple concatenation may hold.
-const MAX_COLLECTION: usize = 1_000_000;
+pub(super) const MAX_COLLECTION: usize = 1_000_000;
 
 /// The most evaluation steps a single template render may execute.
 const MAX_STEPS: usize = 1_000_000;
@@ -81,6 +81,9 @@ pub(super) struct Machine<'a> {
     context: &'a [(String, Value)],
     /// The template's own variables, then those of each block inside.
     scopes: Vec<Scope>,
+    /// All namespaces created during this render, cleared on exit to break any
+    /// cycle and checked on nested namespace mutations.
+    namespaces: Vec<Namespace>,
     calls: usize,
     steps: usize,
     /// Seconds since 1970, for `strftime_now`.
@@ -92,10 +95,17 @@ impl<'a> Machine<'a> {
         Self {
             context,
             scopes: vec![Scope::new()],
+            namespaces: Vec::new(),
             calls: 0,
             steps: 0,
             now,
         }
+    }
+
+    pub(super) fn new_namespace(&mut self, attributes: Scope) -> Value {
+        let ns = Namespace(Arc::new(Mutex::new(attributes)));
+        self.namespaces.push(ns.clone());
+        Value::Namespace(ns)
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -106,6 +116,18 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    pub(super) fn enter_call(&mut self, message: &str) -> Result<()> {
+        if self.calls >= MAX_CALLS {
+            return fail(message);
+        }
+        self.calls += 1;
+        Ok(())
+    }
+
+    pub(super) fn leave_call(&mut self) {
+        self.calls = self.calls.saturating_sub(1);
+    }
+
     pub(super) fn now(&self) -> u64 {
         self.now
     }
@@ -113,7 +135,11 @@ impl<'a> Machine<'a> {
     /// Runs a whole template.
     pub(super) fn run(&mut self, body: &[Stmt]) -> Result<String> {
         let mut out = String::new();
-        self.statements(body, &mut out)?;
+        let res = self.statements(body, &mut out);
+        for ns in self.namespaces.drain(..) {
+            ns.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+        res?;
         Ok(out)
     }
 
@@ -145,9 +171,16 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             Target::Attr(name, attribute) => match self.lookup(name) {
-                Value::Namespace(ns) => {
-                    let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    assign(&mut attributes, attribute, value);
+                Value::Namespace(ref ns) => {
+                    let ns_ptr = Arc::as_ptr(&ns.0) as usize;
+                    let has_ns = value.check_nesting(Some(ns_ptr))?;
+                    {
+                        let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        assign(&mut attributes, attribute, value);
+                    }
+                    if has_ns {
+                        Value::check_namespaces(&self.namespaces)?;
+                    }
                     Ok(())
                 }
                 other => fail(format!(
@@ -198,7 +231,7 @@ impl<'a> Machine<'a> {
         match stmt {
             Stmt::Text(text) => out.push_str(text),
             Stmt::Print(value) => match self.eval(value)? {
-                Value::Str(s) => out.push_str(&s),
+                Value::Str(ref s) => out.push_str(s),
                 other => out.push_str(&other.display()),
             },
             Stmt::If(branches, otherwise) => {
@@ -362,10 +395,12 @@ impl<'a> Machine<'a> {
                     .iter()
                     .map(|item| self.eval(item))
                     .collect::<Result<_>>()?;
-                match expr {
+                let built = match expr {
                     Expr::Tuple(_) => Value::tuple(values),
                     _ => Value::list(values),
-                }
+                };
+                built.check_nesting(None)?;
+                built
             }
             Expr::Dict(pairs) => {
                 let mut out = Vec::with_capacity(pairs.len());
@@ -373,7 +408,9 @@ impl<'a> Machine<'a> {
                     let key = self.eval(key)?.display();
                     out.push((key, self.eval(value)?));
                 }
-                Value::dict(out)
+                let built = Value::dict(out);
+                built.check_nesting(None)?;
+                built
             }
             Expr::Attr(base, name) => {
                 let value = self.eval(base)?;
@@ -407,8 +444,8 @@ impl<'a> Machine<'a> {
             Expr::Call(callee, args) => {
                 let function = self.eval(callee)?;
                 let args = self.given(args)?;
-                match function {
-                    Value::Callable(function) => self.call(&function, args)?,
+                match &function {
+                    Value::Callable(function) => self.call(function, args)?,
                     Value::Undefined => return fail(format!("{} is undefined", name_of(callee))),
                     other => {
                         return fail(format!(
@@ -662,6 +699,11 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
             })
         }
         Value::Str(s) => {
+            if s.len() / 4 > MAX_COLLECTION
+                || s.chars().take(MAX_COLLECTION + 1).count() > MAX_COLLECTION
+            {
+                return fail("a text is too long to slice");
+            }
             let chars: Vec<char> = s.chars().collect();
             let text: String = picks(chars.len())
                 .into_iter()
@@ -694,13 +736,17 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
             if a.len().saturating_add(b.len()) > MAX_COLLECTION {
                 return fail("a list is too long");
             }
-            return Ok(Value::list(a.iter().chain(&**b).cloned().collect()));
+            let built = Value::list(a.iter().chain(&**b).cloned().collect());
+            built.check_nesting(None)?;
+            return Ok(built);
         }
         (Binary::Add, Value::Tuple(a), Value::Tuple(b)) => {
             if a.len().saturating_add(b.len()) > MAX_COLLECTION {
                 return fail("a tuple is too long");
             }
-            return Ok(Value::tuple(a.iter().chain(&**b).cloned().collect()));
+            let built = Value::tuple(a.iter().chain(&**b).cloned().collect());
+            built.check_nesting(None)?;
+            return Ok(built);
         }
         (Binary::Mul, Value::Str(s), n) | (Binary::Mul, n, Value::Str(s)) => {
             if let Some(n) = n.integer() {
@@ -839,9 +885,4 @@ fn contains(container: &Value, value: &Value) -> Result<bool> {
             .is_some_and(|key| container.get(key).is_some())),
         other => fail(format!("nothing can be in {}", other.kind())),
     }
-}
-
-/// A new namespace with `attributes`.
-pub(super) fn namespace(attributes: Scope) -> Value {
-    Value::Namespace(Namespace(Arc::new(Mutex::new(attributes))))
 }

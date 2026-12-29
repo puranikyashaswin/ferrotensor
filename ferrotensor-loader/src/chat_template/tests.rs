@@ -199,7 +199,13 @@ fn hostile_templates_hit_bounds_without_overflow_or_panic() {
     );
     assert!(render(&long_block_filter).is_err());
     let long_postfix = format!("{{{{ x{} }}}}", ".a".repeat(5_000));
-    assert!(render(&long_postfix).is_err());
+    let postfix_err = ChatTemplate::parse(&long_postfix).expect_err("long postfix chain");
+    assert!(
+        postfix_err
+            .to_string()
+            .contains("an operator chain is too long"),
+        "{postfix_err}"
+    );
 
     // Nested parenthesized operator chains also hit the tag-wide chain and
     // expression depth caps without stack overflow during parsing or Drop.
@@ -254,4 +260,128 @@ fn jinja_file_overrides_tokenizer_config_tool_use_template() {
         )
         .expect("render");
     assert_eq!(rendered, "override");
+}
+
+fn render_template(source: &str) -> Result<String, TemplateError> {
+    ChatTemplate::parse(source)?.render(Value::list(Vec::new()), None, Vec::new())
+}
+
+#[test]
+fn loop_built_nesting_and_deep_drop_do_not_overflow_2mb_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let nested = "{% set ns = namespace(x=0) %}{% for _ in range(500) %}{% for _ in range(400) %}{% set ns.x = [ns.x] %}{% endfor %}{% endfor %}{{ ns.x }}";
+            let err = render_template(nested).expect_err("loop nesting must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let nested_ns = "{% set outer = namespace(v=namespace(x=0)) %}{% for _ in range(400) %}{% set outer.v = namespace(x=outer.v) %}{% endfor %}{{ outer.v }}";
+            let err = render_template(nested_ns).expect_err("namespace nesting must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let bottom_up = "{% set root = namespace(next=0) %}{% set box = namespace(tail=root) %}{% for _ in range(400) %}{% set cur = box.tail %}{% set child = namespace(next=0) %}{% set cur.next = [child] %}{% set box.tail = child %}{% endfor %}{{ root }}";
+            let err =
+                render_template(bottom_up).expect_err("bottom-up namespace chain must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let cycle = "{% set ns = namespace() %}{% set ns.self = ns %}ok";
+            let err = render_template(cycle).expect_err("namespace cycle must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let method_cycle = "{% set ns = namespace() %}{% set ns.self = {'k': ns}.get %}ok";
+            let err = render_template(method_cycle)
+                .expect_err("method-wrapped namespace cycle must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let method_nest = "{% set ns = namespace(x=0) %}{% for _ in range(400) %}{% set ns.x = [ns.x].count %}{% endfor %}ok";
+            let err = render_template(method_nest)
+                .expect_err("method-wrapped nesting must be refused");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            // Even a deeply nested Value built directly in Rust formats and drops iteratively.
+            let mut deep = Value::Int(0);
+            for _ in 0..200_000 {
+                deep = Value::list(vec![deep]);
+            }
+            assert!(!format!("{deep:?}").is_empty());
+            drop(deep);
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
+}
+
+#[test]
+fn recursive_map_filter_and_many_call_args_do_not_overflow_2mb_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let deep_map = format!("{{{{ 'a' | map({}) }}}}", vec!["'map'"; 100].join(", "));
+            let err = render_template(&deep_map).expect_err("recursive map must be refused");
+            assert!(err.to_string().contains("filters nest too deeply"), "{err}");
+
+            let many_args = format!("{{{{ 'a' | map({}) }}}}", vec!["'map'"; 20_000].join(", "));
+            let err = ChatTemplate::parse(&many_args).expect_err("20,000 args must be refused");
+            assert!(err.to_string().contains("too many arguments"), "{err}");
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
+}
+
+#[test]
+fn huge_string_iteration_join_filter_and_tojson_indent_stay_bounded() {
+    let huge_iter = "{% for c in 'a' * 268435456 %}{{ c }}{% endfor %}";
+    let err = render_template(huge_iter).expect_err("iterating 256 MiB string must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+
+    let huge_join = "{% set big = 'a' * 1000000 %}{% set ns = namespace(xs=[]) %}{% for _ in range(300) %}{% set ns.xs = ns.xs + [big] %}{% endfor %}{{ ns.xs | join(',') }}";
+    let err = render_template(huge_join).expect_err("oversized join must fail");
+    assert!(err.to_string().contains("a text is too long"), "{err}");
+
+    let ok_indent = "{{ {'a': 1} | tojson(indent=' ' * 64) }}";
+    assert!(render_template(ok_indent).is_ok());
+    let bad_indent = "{{ {'a': 1} | tojson(indent=' ' * 65) }}";
+    let err = render_template(bad_indent).expect_err("oversized string indent must fail");
+    assert!(
+        err.to_string().contains("tojson indent is too long"),
+        "{err}"
+    );
+
+    let big_sep = "{{ [1, 2] | tojson(separators=('a' * 65, ':')) }}";
+    let err = render_template(big_sep).expect_err("oversized tojson separator must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+
+    let non_str_sep = "{{ [1, 2] | tojson(separators=[['a' * 268435456], ':']) }}";
+    let err = render_template(non_str_sep).expect_err("non-string tojson separator must fail");
+    assert!(err.to_string().contains("takes a string"), "{err}");
+
+    let big_slice = "{{ ('a' * 268435456)[:] }}";
+    let err = render_template(big_slice).expect_err("slicing 256 MiB string must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+
+    let big_split = "{{ ('a ' * 2000000).split() }}";
+    let err = render_template(big_split).expect_err("splitting >1M words must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+
+    let big_escape = "{{ ('&' * 100000000) | escape }}";
+    let err = render_template(big_escape).expect_err("escaping >256 MiB expansion must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+}
+
+#[test]
+fn broken_tool_use_entry_keeps_valid_default_template() {
+    let cfg = r#"{"chat_template": [{"name": "default", "template": "ok:{{ messages[0].content }}"}, {"name": "tool_use", "template": "{{ unclosed"}]}"#;
+    let (template, source) = ChatTemplate::from_texts(None, Some(cfg), None)
+        .expect("valid default must survive broken tool_use")
+        .expect("present");
+    assert_eq!(source, "ok:{{ messages[0].content }}");
+    let msgs = Value::list(vec![Value::dict([
+        ("role", Value::str("user")),
+        ("content", Value::str("hi")),
+    ])]);
+    assert_eq!(
+        template.render(msgs, None, Vec::new()).expect("render"),
+        "ok:hi"
+    );
 }
