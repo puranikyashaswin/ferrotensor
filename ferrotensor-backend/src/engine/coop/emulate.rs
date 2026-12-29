@@ -384,7 +384,25 @@ mod tests {
                 "{past} must increment coop_f16_overflows (before {before}, after {overflows})"
             );
             before = overflows;
-            assert!(got[0].is_nan(), "{past}: {}", got[0]);
+            for n0 in (0..n).step_by(tile.bn as usize) {
+                assert!(
+                    got[5 * n + n0].is_nan(),
+                    "{past}: poisoned row 5 tile {n0} got {}",
+                    got[5 * n + n0]
+                );
+            }
+            for r in 0..m {
+                if r == 5 {
+                    continue;
+                }
+                for col in 0..n {
+                    assert!(
+                        got[r * n + col].is_finite(),
+                        "{past}: unaffected row {r} col {col} must stay finite, got {}",
+                        got[r * n + col]
+                    );
+                }
+            }
         }
     }
 
