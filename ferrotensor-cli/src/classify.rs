@@ -371,6 +371,7 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         target_modules: args.lora_targets.clone(),
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     };
     let model = build_up_to_deepest_tap(&mut base, &taps, &lora)?;
     let (rows, cut) = tokenize(&base.tokenizer, &records, args.max_len, &args.data)?;

@@ -267,6 +267,7 @@ fn checkpoint_resume_round_trip_continues_identically() {
         target_modules: lora_config().target_modules,
         trained_modules: None,
         pissa_base: None,
+        chat_template: None,
     };
 
     // Run A: 5 steps, checkpoint, 3 more steps.
