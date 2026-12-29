@@ -134,10 +134,17 @@ jobs:
           "$venv/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
           "$venv/bin/pip" install -q transformers==5.20.2 peft==0.21.2 safetensors==0.8.0
           "$venv/bin/python" scripts/gen_family_fixtures.py "$RUNNER_TEMP/family-fixtures"
+          "$venv/bin/python" -I scripts/deepseek_moe_reference.py "$RUNNER_TEMP/deepseek-moe-fixture"
+          "$venv/bin/python" -I scripts/deepseek_reference.py "$RUNNER_TEMP/deepseek-text-fixture"
       - name: GPU suites (ignored tests)
         env:
           FERROTENSOR_FAMILY_FIXTURES: ${{ runner.temp }}/family-fixtures
-        run: cargo test --release --workspace -- --ignored --test-threads=1
+          FERROTENSOR_DEEPSEEK_MOE_FIXTURE: ${{ runner.temp }}/deepseek-moe-fixture
+          FERROTENSOR_DEEPSEEK_TEXT_FIXTURE: ${{ runner.temp }}/deepseek-text-fixture
+          FERROTENSOR_REQUIRE_FIXTURES: "1"
+        # Skip only the external full-checkpoint parity test, which needs the
+        # published checkpoint on disk and fails under FERROTENSOR_REQUIRE_FIXTURES=1.
+        run: cargo test --release --workspace -- --ignored --test-threads=1 --skip the_published_weights_give_what_the_reference_gives
       # A LoRA adapter trained here, exported with `export-adapter --format
       # peft`, must give the same logits in PyTorch + PEFT (CPU wheels), and
       # the model `merge` writes from it the same logits in transformers. The
@@ -470,6 +477,7 @@ jobs:
         if: ${{ !cancelled() && matrix.slice == '2/4, backend and Qwen4 kernels' }}
         run: |
           cargo test --release -p ferrotensor-backend --test gpu_counters \
+            --test gpu_deepseek_moe \
             --test gpu_moe_route --test gpu_q4_lanes --test gpu_qwen4_attention --test gpu_qwen4_index \
             --test gpu_qwen4_moe --test gpu_qwen4_step --test gpu_slot_memory \
             --no-fail-fast -- --ignored --test-threads=1

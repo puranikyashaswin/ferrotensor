@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod classifier;
+/// DeepSeek-V4.1-Flash text layers and Engram n-gram lookup.
+pub mod deepseek;
 pub mod dropout;
 pub mod family;
 pub mod flash_attention;

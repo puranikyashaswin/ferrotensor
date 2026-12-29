@@ -18,6 +18,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod deepseek_text;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -52,6 +53,10 @@ pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use deepseek_text::{
+    DeepseekRounding, DeepseekStream, DeepseekVectors, DEEPSEEK_COPIES, DEEPSEEK_IN_STORE,
+    DEEPSEEK_MIXES, DEEPSEEK_NO_POSITION, DEEPSEEK_PLACES,
+};
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -62,8 +67,8 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 #[doc(hidden)]
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
-    moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots, RowBuffers,
+    moe_route, moe_route_skipping, moe_route_sqrt_softplus, ExpertEncoding, ExpertSlots,
+    ExpertStore, MoeBlock, MoeRouting, PlacedExperts, ResolveSlots, RowBuffers,
 };
 pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
 pub use moe_route_gpu::{
@@ -381,9 +386,9 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split decode_split_half kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode qwen4_attn qwen4_idx moe moe_late moe_route coop skinny
-                fused_ref lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b
-                fused_adamw_exact
+                q4_lanes q8 fused_decode deepseek_text qwen4_attn qwen4_idx moe moe_late
+                moe_route coop skinny fused_ref lora_group sram_loop immediates stub_read
+                stub_rw_a stub_rw_b fused_adamw_exact
         )
     }
 
@@ -683,6 +688,9 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// What the layers of DeepSeek-V4.1-Flash have between their products, compiled on the
+    /// first use.
+    deepseek_text: std::sync::OnceLock<Result<deepseek_text::DeepseekTextKernels, String>>,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -904,6 +912,7 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            deepseek_text: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),

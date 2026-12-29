@@ -68,6 +68,13 @@ struct MoParams {
     // the section the kernel reads starts, and the first tile of the call.
     table_off: u32,
     tile0: u32,
+    // With a positive value, the up product is clamped to -swiglu_limit ..=
+    // swiglu_limit and the gate product to at most swiglu_limit before
+    // silu(gate) * up, as DeepSeek-V4's experts do; 0 clamps nothing.
+    swiglu_limit: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(0) var<uniform> mo_params: MoParams;
 
@@ -94,20 +101,27 @@ fn mo_load(i: u32) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
 }
 
-// The dot product of x (eight values, two vec4, with precomputed sum `x_sum`)
-// with the eight codes of word `w`, decoded with the scale and minimum word `sm`.
-fn mo_q4_dot(w: u32, sm: u32, x0: vec4<f32>, x1: vec4<f32>, x_sum: f32) -> f32 {
-    let sc = unpack2x16float(sm);
-    let q0 = vec4<f32>(
-        f32(w & 15u), f32((w >> 4u) & 15u), f32((w >> 8u) & 15u), f32((w >> 12u) & 15u));
-    let q1 = vec4<f32>(
-        f32((w >> 16u) & 15u), f32((w >> 20u) & 15u), f32((w >> 24u) & 15u), f32(w >> 28u));
-    return (dot(x0, q0) + dot(x1, q1)) * sc.x + x_sum * sc.y;
-}
+// mo_4bit_scale and mo_4bit_dot, for the format of the slots: moe_q4_format.wgsl or
+// moe_fp4_format.wgsl.
+%MO_4BIT%
 
 // silu(g) = g / (1 + exp(-g)), with the exponent held to +-40.
 fn mo_silu(g: f32) -> f32 {
     return g / (1.0 + exp(-clamp(g, -40.0, 40.0)));
+}
+
+// silu(gate) * up, with the clamp of swiglu_limit when it is positive.
+fn mo_swiglu(g: f32, u: f32) -> f32 {
+    let lim = mo_params.swiglu_limit;
+    let gc = select(g, min(g, lim), lim > 0.0);
+    let uc = select(u, clamp(u, -lim, lim), lim > 0.0);
+    let val = mo_silu(gc) * uc;
+    let is_nan = ((bitcast<u32>(g) & 0x7fffffffu) > 0x7f800000u)
+        || ((bitcast<u32>(u) & 0x7fffffffu) > 0x7f800000u);
+    // Select canonical NaN in u32 domain after float arithmetic with a runtime
+    // uniform word (_pad0 == 0) so no OpConstant %float NaN can be folded away.
+    let nan_bits = 0x7fc00000u | (mo_params._pad0 & 1u);
+    return bitcast<f32>(select(bitcast<u32>(val), nan_bits, is_nan));
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -146,7 +160,7 @@ fn moe_gate_up(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
@@ -210,9 +224,9 @@ fn moe_gate_up_q4(
             let x0 = mo_x[p.x_off / 4u + 2u * c];
             let x1 = mo_x[p.x_off / 4u + 2u * c + 1u];
             let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-            g_sum += mo_q4_dot(mo_qw[base + word], mo_qw[base + codes + group], x0, x1, x_sum);
+            g_sum += mo_4bit_dot(mo_qw[base + word], mo_4bit_scale(base + codes, group), x0, x1, x_sum);
             let up = base + p.up_words;
-            u_sum += mo_q4_dot(mo_qw[up + word], mo_qw[up + codes + group], x0, x1, x_sum);
+            u_sum += mo_4bit_dot(mo_qw[up + word], mo_4bit_scale(up + codes, group), x0, x1, x_sum);
         }
     }
     mo_gred[lid] = g_sum;
@@ -226,7 +240,7 @@ fn moe_gate_up_q4(
         workgroupBarrier();
     }
     if (lane == 0u && i < p.inter) {
-        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_silu(mo_gred[lid]) * mo_ured[lid];
+        mo_act_w[mo_ids[p.experts + j] * p.inter + i] = mo_swiglu(mo_gred[lid], mo_ured[lid]);
     }
 }
 
@@ -252,8 +266,8 @@ fn moe_down_q4(
                 let x0 = mo_act_r[j * i4 + 2u * c];
                 let x1 = mo_act_r[j * i4 + 2u * c + 1u];
                 let x_sum = dot(x0 + x1, vec4<f32>(1.0));
-                part += mo_q4_dot(
-                    mo_qw[base + word], mo_qw[base + codes + word * 8u / p.group], x0, x1, x_sum);
+                part += mo_4bit_dot(
+                    mo_qw[base + word], mo_4bit_scale(base + codes, word * 8u / p.group), x0, x1, x_sum);
             }
             sum += mo_wt[j] * part;
         }
@@ -286,7 +300,11 @@ fn moe_scalar_gate(@builtin(local_invocation_index) lid: u32) {
         workgroupBarrier();
     }
     if (lid == 0u) {
-        mo_gate_out[0] = 1.0 / (1.0 + exp(-clamp(mo_gred[0], -40.0, 40.0)));
+        let raw = mo_gred[0];
+        let is_nan = (bitcast<u32>(raw) & 0x7fffffffu) > 0x7f800000u;
+        let sig = 1.0 / (1.0 + exp(-clamp(raw, -40.0, 40.0)));
+        let nan_bits = 0x7fc00000u | (mo_params._pad0 & 1u);
+        mo_gate_out[0] = bitcast<f32>(select(bitcast<u32>(sig), nan_bits, is_nan));
     }
 }
 
@@ -392,7 +410,7 @@ fn moe_gate_up_rows(
         for (var r = 0u; r < MO_R; r++) {
             if (r < n) {
                 mo_act_w[(start + r) * p.inter + i] =
-                    mo_silu(mo_gred_r[r * 256u + lid]) * mo_ured_r[r * 256u + lid];
+                    mo_swiglu(mo_gred_r[r * 256u + lid], mo_ured_r[r * 256u + lid]);
             }
         }
     }
@@ -510,7 +528,7 @@ fn moe_gate_up_q4_rows(
         for (var r = 0u; r < MO_R; r++) {
             if (r < n) {
                 mo_act_w[(start + r) * p.inter + i] =
-                    mo_silu(mo_gred_r[r * 256u + lid]) * mo_ured_r[r * 256u + lid];
+                    mo_swiglu(mo_gred_r[r * 256u + lid], mo_ured_r[r * 256u + lid]);
             }
         }
     }
