@@ -18,6 +18,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod draft_conv;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -36,6 +37,7 @@ mod moe_route_gpu;
 mod moe_rows;
 mod multirow;
 mod muon;
+mod muse_layer;
 mod norm;
 mod paged;
 mod q4_blocks;
@@ -56,6 +58,7 @@ pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
 pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -76,6 +79,7 @@ pub use moe_route_gpu::{
 };
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
+pub use muse_layer::{MuseHeads, MuseRows};
 pub use norm::LayerNormError;
 pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
@@ -387,9 +391,9 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode paged top_logits round_inputs q4_blocks qwen4_attn
-                qwen4_idx moe moe_late moe_route coop skinny fused_ref lora_group sram_loop
-                immediates stub_read stub_rw_a stub_rw_b fused_adamw_exact
+                q4_lanes q8 fused_decode muse_layer paged top_logits draft_conv round_inputs
+                q4_blocks qwen4_attn qwen4_idx moe moe_late moe_route coop skinny fused_ref
+                lora_group sram_loop immediates stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
     }
 
@@ -686,11 +690,16 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels between the products of a Muse Glimmer layer, compiled the
+    /// first time one is needed; `None` inside when the device refused them.
+    muse_layer: std::sync::OnceLock<Option<muse_layer::MuseLayerKernels>>,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernels that pick the best logits of a row; `None` inside when the device
     /// refused them.
     top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
+    /// The convolution of a draft head, or why the device refused it.
+    draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
     /// The pass that rounds the inputs of a product to 8 bits, by the group size of the
     /// weight.
     round_inputs: std::sync::Mutex<std::collections::HashMap<u32, Arc<Kernel>>>,
@@ -916,8 +925,10 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            muse_layer: std::sync::OnceLock::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
+            draft_conv: std::sync::OnceLock::new(),
             round_inputs: std::sync::Mutex::default(),
             q4_blocks: std::sync::Mutex::default(),
             qwen4_attn: std::sync::OnceLock::new(),
@@ -1179,6 +1190,7 @@ mod shader_tests {
         let sources = [
             super::immediate_params(&super::shader_source()),
             super::immediate_params(&super::top_logits::source()),
+            super::immediate_params(&super::draft_conv::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,

@@ -109,6 +109,48 @@ pub trait PagedModel {
     fn logit_cap(&self) -> Option<f32> {
         None
     }
+
+    /// A draft head that proposes tokens for [`Conversations::draft`], if this model has
+    /// one.
+    fn drafter(&self) -> Option<&dyn Drafter> {
+        None
+    }
+}
+
+/// A draft head that proposes the next tokens of a batch of sequences in one pass over
+/// their blocks (see [`Conversations::draft`]).
+pub trait Drafter {
+    /// The rows of a block.
+    fn block(&self) -> usize;
+
+    /// The layers of the head among those of
+    /// [`layer_shapes`](PagedModel::layer_shapes).
+    fn layers(&self) -> std::ops::Range<usize>;
+
+    /// The pass over a block for each of the tokens `last`, whose sequences hold every
+    /// token before them: what [`choose`](Self::choose) needs, to be read back.
+    ///
+    /// # Errors
+    /// What the device refuses.
+    fn draft_step(
+        &self,
+        engine: &ComputeEngine,
+        last: &[u32],
+        step: Step<'_>,
+    ) -> Result<Vec<UnifiedTensor>, String>;
+
+    /// The proposals of each block, at most `block() - 1`, from the values read back.
+    fn choose(&self, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<Proposal>>;
+}
+
+/// A token that a draft head proposes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Proposal {
+    /// The token.
+    pub id: u32,
+    /// How sure the head is of it, from 0 to 1: its share among the candidates that the
+    /// head chose from, given that the tokens before it are right.
+    pub sure: f32,
 }
 
 /// The rows of a step and the cache they run against.
@@ -574,6 +616,42 @@ impl Conversations {
         };
         let logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
         Ok((!outputs.is_empty()).then_some(logits))
+    }
+
+    /// Runs `drafter` over one block for each `(sequence, last_token)` in `blocks`,
+    /// returning the device tensors that [`Drafter::choose`] turns into proposals.
+    ///
+    /// # Errors
+    /// A sentence when a sequence cannot extend or the device refuses a kernel.
+    pub fn draft(
+        &mut self,
+        drafter: &dyn Drafter,
+        engine: &ComputeEngine,
+        blocks: &mut [(&mut Sequence, u32)],
+    ) -> Result<Vec<UnifiedTensor>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layers = drafter.layers();
+        let of = &self.cache.layout.layers[layers];
+        let runs = |g| of.iter().any(|(group, _)| *group == g);
+        let last: Vec<u32> = blocks.iter().map(|(_, id)| *id).collect();
+        let rows = drafter.block();
+        for (sequence, _) in blocks.iter_mut() {
+            self.book.extend(sequence, rows);
+        }
+        let parts: Vec<(&Sequence, usize)> = blocks.iter().map(|(s, _)| (&**s, rows)).collect();
+        let groups = self.rows(&parts, true, runs)?;
+        let positions: Vec<u32> = parts
+            .iter()
+            .flat_map(|(s, _)| (s.len()..s.len() + rows).map(|p| p as u32))
+            .collect();
+        let step = Step {
+            cache: &self.cache,
+            groups: &groups,
+            positions: &positions,
+        };
+        no_grad(|| drafter.draft_step(engine, &last, step))
     }
 
     /// Takes `ids`, the first tokens of a part that [`run`](Self::run) has run, into their

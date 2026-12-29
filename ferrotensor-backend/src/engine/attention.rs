@@ -2,6 +2,7 @@
 
 use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
+use super::matvec_q4_fast::Measured;
 use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
@@ -348,6 +349,30 @@ impl ComputeEngine {
         mask: Option<&UnifiedTensor>,
     ) {
         self.attention_forward(ctx, q, k, v, out, None, opts, mask, None);
+    }
+
+    /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) without a
+    /// mask, for a pass that records no gradient and need not give the bits of
+    /// one that does. On the GPUs where the split decode kernels were measured
+    /// faster on a whole prompt, they take any number of causal rows.
+    // On an RTX PRO 4500 Blackwell (22 December 2026) a prompt of 2471 tokens took
+    // 7.0 ms in a layer of Muse Glimmer 1.5 (32 query and 2 KV heads of 128) with a
+    // window of 2048 on the split kernels and 10.0 on the others, and 7.5 against
+    // 10.3 in a layer without one.
+    pub fn flash_attention_inference(
+        &self,
+        ctx: &WgpuContext,
+        [q, k, v, out]: [&UnifiedTensor; 4],
+        opts: &AttentionOptions,
+    ) {
+        let measured = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
+        if measured && opts.dropout_prob <= 0.0 {
+            let shape = AttentionDims::new(q, k).decode_shape();
+            if self.flash_decode_split(ctx, shape, [q, k, v, out], opts, None) {
+                return;
+            }
+        }
+        self.flash_attention_v2_with(ctx, q, k, v, out, opts, None);
     }
 
     /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) that also
