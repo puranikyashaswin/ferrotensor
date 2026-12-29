@@ -469,18 +469,20 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   bands of 8, and rows that share a band are joined in DataTrove's order
   (band by band, by band value, union by size); the first row of the first
   pair wins a tie and is kept. A text of fewer than five words has no
-  shingle and is never a near duplicate. For prompt and response rows, a
-  boundary token separates prompt and response shingles, 5-word shingles
-  appearing in 8 or more kept rows (shared task instructions, reading
-  passages or boilerplate replies) are excluded in a filtered candidate pass
-  while rows without a long row-specific shingle span also match on their
-  full signatures so near-duplicate rows repeated 8 or more times are still
-  found, every pair in a candidate band bucket is checked, and a pair merges
-  only when their responses and full texts share a band and at most 1 word in
-  20 differs across the aligned prompts and responses. Plain documents keep
-  exact DataTrove rules. Whenever more than a fifth (`> 20%`) of rows are dropped
-  as near duplicates, stderr prints a warning with the count and one example
-  pair.
+  shingle and is never a near duplicate. Plain documents keep exact DataTrove
+  rules. Whenever more than a fifth (`> 20%`) of rows are dropped as near
+  duplicates, stderr prints a warning with the count and one example pair.
+
+  For prompt and response rows, a boundary token separates prompt and
+  response shingles, and 5-word shingles appearing in 8 or more kept rows are
+  ignored so shared instructions, passages and boilerplate replies do not
+  merge unrelated rows. Candidate pairs merge only when their responses and
+  full texts each share a band, at most 1 word in 20 differs across the
+  aligned prompts and responses, and any change of more than 2 words in a
+  prompt or response spans at most a quarter of the differing middle after
+  stripping common prefix and suffix words. On purpose, a row that comes back
+  eight times or more, each time with another small change, cannot be told
+  from different rows behind one instruction and is kept.
 - The split is seeded and row-independent: the same input, settings and seed
   give the same bytes in every file, with any valid `--threads` (default: all
   available CPUs, refused above the worker limit). For two or more kept rows,

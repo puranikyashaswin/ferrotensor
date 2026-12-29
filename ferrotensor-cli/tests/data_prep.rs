@@ -1356,128 +1356,87 @@ fn small_template_groups_stay_while_true_near_duplicates_and_documents_dedup() {
 }
 
 #[test]
-fn high_multiplicity_near_duplicate_rows_are_found_without_collapsing_shared_context() {
-    struct Rng(u64);
-    impl Rng {
-        fn idx(&mut self, bound: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (self.0 >> 33) as usize % bound
-        }
-        fn words(&mut self, vocab: &[String], n: usize) -> String {
-            (0..n)
-                .map(|_| vocab[self.idx(vocab.len())].as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-        fn word_vec(&mut self, vocab: &[String], n: usize) -> Vec<String> {
-            (0..n)
-                .map(|_| vocab[self.idx(vocab.len())].clone())
-                .collect()
-        }
-        fn shuffle<T>(&mut self, items: &mut [T]) {
-            for i in (1..items.len()).rev() {
-                let j = self.idx(i + 1);
-                items.swap(i, j);
-            }
-        }
-    }
-
-    let dir = common::TempDir::new("data-prep-e1");
+fn distinct_questions_on_shared_passage_with_sentence_answers_all_stay() {
+    let dir = common::TempDir::new("data-prep-shared-passage-qs");
     let vocab: Vec<String> = (0..150).map(word).collect();
-    let mut rng = Rng(11);
+    let mut state = 23u64;
+    let mut next_idx = |bound: usize| -> usize {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as usize % bound
+    };
+    let mut next_words = |n: usize| -> String {
+        (0..n)
+            .map(|_| vocab[next_idx(vocab.len())].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let answers = [
+        "Yes, according to the text this is true.",
+        "No, according to the text this is false.",
+    ];
 
-    // e1 with 8 and 40 copies: every row repeated `size` times with 1 random word of 80 changed
-    // in the prompt. Must find at least 95% of the expected duplicates in both cases.
-    for size in [8usize, 40] {
-        let groups = 1200 / size;
-        let mut lines = Vec::with_capacity(groups * size);
-        for _ in 0..groups {
-            let p = rng.word_vec(&vocab, 80);
-            let r = rng.words(&vocab, 40);
-            for _ in 0..size {
-                let mut copy = p.clone();
-                let pos = rng.idx(copy.len());
-                copy[pos] = vocab[rng.idx(vocab.len())].clone();
-                lines.push(row(&copy.join(" "), &r));
+    // Five different 6-word questions per 300-word passage (both after and before the passage),
+    // each with one of two sentence answers: every row must stay.
+    for (tag, before) in [("after", false), ("before", true)] {
+        let mut lines = Vec::with_capacity(200);
+        for g in 0..40 {
+            let passage = next_words(300);
+            for k in 0..5 {
+                let q: String = (0..6)
+                    .map(|j| format!("q{g}_{k}_{j}_{}", word(g * 31 + k * 7 + j)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let prompt = if before {
+                    format!("Is it true that {q}?\n\n{passage}")
+                } else {
+                    format!("{passage}\n\nQuestion: is it true that {q}?")
+                };
+                lines.push(row(&prompt, answers[(g + k) % 2]));
             }
         }
-        rng.shuffle(&mut lines);
-        let expected = lines.len() - groups;
-        let f = dir.path().join(format!("e1-{size}.jsonl"));
-        std::fs::write(&f, format!("{}\n", lines.join("\n"))).expect("write e1");
+        let f = dir.path().join(format!("questions-{tag}.jsonl"));
+        std::fs::write(&f, format!("{}\n", lines.join("\n"))).expect("write questions");
         let rep = data(
             &[&f],
-            &dir.path().join(format!("out-e1-{size}")),
+            &dir.path().join(format!("out-{tag}")),
             &["--eval-fraction", "0"],
         );
-        let found = rep["exact_duplicates"].as_u64().expect("exact")
-            + rep["near_duplicates"].as_u64().expect("near");
-        assert!(
-            found * 100 >= expected as u64 * 95,
-            "e1 size={size}: expected >= 95% of {expected}, got found={found} ({rep})"
-        );
+        assert_eq!(rep["near_duplicates"], 0, "tag={tag}: {rep}");
+        assert_eq!(rep["written_train"], 200, "tag={tag}: {rep}");
     }
+}
 
-    // d3c shape: 40 copies per row with 1 random word of 40 changed in the response.
-    let mut d3c_lines = Vec::with_capacity(20 * 40);
-    for _ in 0..20 {
-        let p = rng.words(&vocab, 80);
-        let r = rng.word_vec(&vocab, 40);
-        for _ in 0..40 {
-            let mut copy = r.clone();
-            let pos = rng.idx(copy.len());
-            copy[pos] = vocab[rng.idx(vocab.len())].clone();
-            d3c_lines.push(row(&p, &copy.join(" ")));
-        }
-    }
-    rng.shuffle(&mut d3c_lines);
-    let d3c_expected = (20 * 39) as u64;
-    let d3c_file = dir.path().join("d3c.jsonl");
-    std::fs::write(&d3c_file, format!("{}\n", d3c_lines.join("\n"))).expect("write d3c");
-    let d3c_rep = data(
-        &[&d3c_file],
-        &dir.path().join("out-d3c"),
+#[test]
+fn one_word_inputs_behind_shared_instruction_with_sentence_answers_all_stay() {
+    let dir = common::TempDir::new("data-prep-one-word-inputs");
+    let vocab: Vec<String> = (0..150).map(word).collect();
+    let mut state = 31u64;
+    let inst: String = (0..100)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            vocab[(state >> 33) as usize % vocab.len()].as_str()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let answers = [
+        "The word is a noun in this case.",
+        "The word is a verb in this case.",
+    ];
+    let lines: Vec<String> = (0..120)
+        .map(|i| {
+            row(
+                &format!("{inst}\n\nWord: item{i}{}", word(i)),
+                answers[i % 2],
+            )
+        })
+        .collect();
+    let f = dir.path().join("one-word.jsonl");
+    std::fs::write(&f, format!("{}\n", lines.join("\n"))).expect("write one-word");
+    let rep = data(
+        &[&f],
+        &dir.path().join("out-one-word"),
         &["--eval-fraction", "0"],
     );
-    let d3c_found = d3c_rep["exact_duplicates"].as_u64().expect("exact")
-        + d3c_rep["near_duplicates"].as_u64().expect("near");
-    assert!(
-        d3c_found * 100 >= d3c_expected * 95,
-        "d3c: expected >= 95% of {d3c_expected}, got found={d3c_found} ({d3c_rep})"
-    );
-
-    // Mixed file: 80 distinct questions on one 300-word passage with the same refusal stay intact,
-    // while 40 near-duplicate copies of one question on that same passage collapse to 1.
-    let ctx = rng.word_vec(&vocab, 300);
-    let ctx_str = ctx.join(" ");
-    let refusal = "It is not stated in the text, so I cannot say.";
-    let mut mixed_lines = Vec::with_capacity(120);
-    for _ in 0..80 {
-        mixed_lines.push(row(
-            &format!("{ctx_str}\n\nQuestion: {}?", rng.words(&vocab, 9)),
-            refusal,
-        ));
-    }
-    let dup_q = rng.words(&vocab, 9);
-    for _ in 0..40 {
-        let mut copy = ctx.clone();
-        let pos = rng.idx(copy.len());
-        copy[pos] = vocab[rng.idx(vocab.len())].clone();
-        mixed_lines.push(row(
-            &format!("{}\n\nQuestion: {dup_q}?", copy.join(" ")),
-            refusal,
-        ));
-    }
-    let mixed_file = dir.path().join("mixed.jsonl");
-    std::fs::write(&mixed_file, format!("{}\n", mixed_lines.join("\n"))).expect("write mixed");
-    let mixed_rep = data(
-        &[&mixed_file],
-        &dir.path().join("out-mixed"),
-        &["--eval-fraction", "0"],
-    );
-    let kept = mixed_rep["written_train"].as_u64().expect("written_train");
-    assert!(
-        (81..=82).contains(&kept),
-        "mixed: expected 80 distinct + 1 collapsed copy (81..=82), got {mixed_rep}"
-    );
+    assert_eq!(rep["near_duplicates"], 0, "{rep}");
+    assert_eq!(rep["written_train"], 120, "{rep}");
 }
