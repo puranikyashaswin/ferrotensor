@@ -1,7 +1,9 @@
 //! Tiny random checkpoints of each supported model family against Hugging
 //! Face transformers: Qwen2 (biased query, key and value projections), Qwen2
 //! with a sliding window on its second layer, Mistral (a sliding window on
-//! every layer), Llama 3 (scaled RoPE) and GPT-2 (LayerNorm, learned
+//! every layer), Qwen3 (per-head q/k norms and a different head size), Llama 3
+//! (scaled RoPE), Phi-3 (fused qkv and gate_up weights, a sliding window on
+//! every layer) and GPT-2 (LayerNorm, learned
 //! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
 //! of 97).
 //!
@@ -123,6 +125,15 @@ fn drop_windows(model: &mut Lfm2Model) {
     }
 }
 
+fn drop_qk_norms(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+            attn.q_norm = None;
+            attn.k_norm = None;
+        }
+    }
+}
+
 const LLAMA_TARGETS: &[&str] = &[
     "q_proj",
     "k_proj",
@@ -184,6 +195,34 @@ const LLAMA3: Family = Family {
     // One entry per rotation pair of the 16-wide head.
     rope_table: Some(8),
     control: drop_rope_scaling,
+    unread: &[],
+};
+
+/// Qwen3: bias-free projections, per-head q/k norms, head_dim different from
+/// hidden_size divided by heads, tied embeddings, and a RoPE base of 1e6.
+const QWEN3: Family = Family {
+    name: "qwen3",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_qk_norms,
+    unread: &[],
+};
+
+/// Phi-3: fused `qkv_proj` and `gate_up_proj` weights, an untied head and a
+/// window of 4 tokens on every layer.
+const PHI3: Family = Family {
+    name: "phi3",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[Some(4), Some(4)],
+    control: drop_windows,
     unread: &[],
 };
 
@@ -358,7 +397,7 @@ fn logits_match_transformers(family: &Family) {
         windows.push(attn.window);
     }
     assert_eq!(windows, family.windows, "attention window of each layer");
-    // Tied: no lm_head.weight in the file, so the head is embed_tokens^T.
+    // The output head, tied to the embeddings or a checkpoint tensor of its own.
     assert_eq!(
         (model.lm_head.in_features(), model.lm_head.out_features()),
         (64, family.vocab)
@@ -582,6 +621,8 @@ family!(qwen2, QWEN2);
 family!(qwen2_window, QWEN2_WINDOW);
 family!(mistral, MISTRAL);
 family!(llama3, LLAMA3);
+family!(qwen3, QWEN3);
+family!(phi3, PHI3);
 family!(gpt2, GPT2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
