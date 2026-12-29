@@ -771,3 +771,189 @@ fn delta_norm_sigmoid_gate_propagates_nan() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn delta_rows_refuse_aliased_read_and_write_buffers() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+
+    let dims = DeltaDims {
+        key_heads: 1,
+        value_heads: 1,
+        key_dim: 4,
+        value_dim: 4,
+    };
+    let taps = 4usize;
+    let channels = dims.channels();
+
+    // 1. delta_norm: out aliasing x, z, or weight must return Err, while x == z
+    //    (both read-only) remains allowed.
+    let rows1 = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: 1,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let x_norm = UnifiedTensor::zeros(&ctx, &[1, 1, 4]);
+    let x_norm_flat = x_norm.reshaped(&[4]);
+    let z_norm = UnifiedTensor::zeros(&ctx, &[1, 1, 4]);
+    let w_norm = UnifiedTensor::zeros(&ctx, &[4]);
+    let out_norm = UnifiedTensor::zeros(&ctx, &[1, 1, 4]);
+    for (label, out) in [
+        ("x", &x_norm),
+        ("x_flat", &x_norm_flat),
+        ("z", &z_norm),
+        ("weight", &w_norm),
+    ] {
+        let err = engine
+            .delta_norm(
+                &ctx,
+                &rows1,
+                (dims, taps),
+                (&x_norm, &z_norm),
+                (&w_norm, EPS, GateAct::Silu),
+                out,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("alias"),
+            "delta_norm {label} alias returned unexpected error: {err}"
+        );
+    }
+    assert!(engine
+        .delta_norm(
+            &ctx,
+            &rows1,
+            (dims, taps),
+            (&x_norm, &x_norm),
+            (&w_norm, EPS, GateAct::Silu),
+            &out_norm,
+        )
+        .is_ok());
+
+    // 2. ple_conv_rows / delta_conv: out or state aliasing any other bound
+    //    buffer (x, weight, or each other) must return Err.
+    let rows_taps = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: taps,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let x_conv = UnifiedTensor::zeros(&ctx, &[taps, channels]);
+    let w_conv = UnifiedTensor::zeros(&ctx, &[taps, channels]);
+    let state_conv = UnifiedTensor::zeros(&ctx, &[1, taps - 1, channels]);
+    for (label, res) in [
+        (
+            "ple out==x",
+            engine.ple_conv_rows(
+                &ctx,
+                &rows_taps,
+                (taps, 1, channels),
+                (&x_conv, &w_conv),
+                &state_conv,
+                &x_conv,
+            ),
+        ),
+        (
+            "delta_conv out==x",
+            engine.delta_conv(
+                &ctx,
+                &rows_taps,
+                (dims, taps),
+                (&x_conv, &w_conv),
+                &state_conv,
+                &x_conv,
+            ),
+        ),
+        (
+            "ple out==weight",
+            engine.ple_conv_rows(
+                &ctx,
+                &rows_taps,
+                (taps, 1, channels),
+                (&x_conv, &w_conv),
+                &state_conv,
+                &w_conv,
+            ),
+        ),
+    ] {
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("alias"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+    let rows_span = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: taps - 1,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let x_span = UnifiedTensor::zeros(&ctx, &[taps - 1, channels]);
+    let out_span = UnifiedTensor::zeros(&ctx, &[taps - 1, channels]);
+    for (label, state, out) in [
+        ("ple state==x", &x_span, &out_span),
+        ("ple out==state", &state_conv, &state_conv),
+    ] {
+        let err = engine
+            .ple_conv_rows(
+                &ctx,
+                &rows_span,
+                (taps, 1, channels),
+                (&x_span, &w_conv),
+                state,
+                out,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("alias"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+
+    // 3. delta_rule: out aliasing state (same size when rows == places * key_dim)
+    //    must return Err before the compute pass.
+    let rows_kd = StateRows::new(
+        &ctx,
+        &[StateSpan {
+            rows: dims.key_dim,
+            from: None,
+            to: 0,
+            prev_tokens: [0; 2],
+        }],
+    )
+    .unwrap();
+    let qkv = UnifiedTensor::zeros(&ctx, &[dims.key_dim, channels]);
+    let ba = UnifiedTensor::zeros(&ctx, &[dims.key_dim, 2 * dims.value_heads]);
+    let heads = UnifiedTensor::zeros(&ctx, &[2, dims.value_heads]);
+    let rec_state =
+        UnifiedTensor::zeros(&ctx, &[1, dims.value_heads, dims.value_dim, dims.key_dim]);
+    let err = engine
+        .delta_rule(
+            &ctx,
+            &rows_kd,
+            (dims, taps),
+            (&qkv, &ba, &heads),
+            &rec_state,
+            &rec_state,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("alias"),
+        "delta_rule out==state returned unexpected error: {err}"
+    );
+}

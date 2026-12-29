@@ -2499,3 +2499,114 @@ fn shared_expert_gate_propagates_nan() {
         &got_rows[..4]
     );
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn moe_workgroup_limits_return_err() {
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
+    let max_wg = g.ctx.device.limits().max_compute_workgroups_per_dimension as usize;
+
+    // 1. moe_experts with max_wg + 1 (65,536) slot ids exceeds the y workgroup limit.
+    let small = ExpertSlots::new(&g.ctx, 1, 4, 4).unwrap();
+    let too_many_ids = vec![0u32; max_wg + 1];
+    let weights = UnifiedTensor::zeros(&g.ctx, &[max_wg + 1]);
+    let x4 = UnifiedTensor::zeros(&g.ctx, &[1, 4]);
+    let out4 = UnifiedTensor::zeros(&g.ctx, &[1, 4]);
+    let err = g
+        .engine
+        .moe_experts(
+            &g.ctx,
+            &small,
+            &x4,
+            0,
+            &too_many_ids,
+            &weights,
+            &out4,
+            false,
+        )
+        .unwrap_err();
+    assert!(err.contains("workgroups"), "unexpected error: {err}");
+
+    // 2. moe_routed_rows with inter or hidden = (max_wg + 1) * 8 (524,288)
+    //    exceeds the x workgroup limit on gate_up / down even though the 12 MiB
+    //    slot buffer fits well inside a 128 MiB storage binding.
+    let too_wide = (max_wg + 1) * 8;
+    let picks = RowPicks {
+        experts: 1,
+        top_k: 1,
+        shared: false,
+    };
+    let logits1 = UnifiedTensor::zeros(&g.ctx, &[1, 1]);
+    if let Ok(wide_inter) = ExpertSlots::new(&g.ctx, 1, 4, too_wide) {
+        let err = g
+            .engine
+            .moe_routed_rows(&g.ctx, &wide_inter, picks, (&logits1, &x4), &out4)
+            .unwrap_err();
+        assert!(err.contains("workgroups"), "unexpected error: {err}");
+    } else {
+        eprintln!(
+            "skipped wide_inter workgroup check: 1x4x{too_wide} exceeds device storage binding limit"
+        );
+    }
+    if let Ok(wide_hidden) = ExpertSlots::new(&g.ctx, 1, too_wide, 4) {
+        let x_wide = UnifiedTensor::zeros(&g.ctx, &[1, too_wide]);
+        let out_wide = UnifiedTensor::zeros(&g.ctx, &[1, too_wide]);
+        let err = g
+            .engine
+            .moe_routed_rows(&g.ctx, &wide_hidden, picks, (&logits1, &x_wide), &out_wide)
+            .unwrap_err();
+        assert!(err.contains("workgroups"), "unexpected error: {err}");
+    } else {
+        eprintln!(
+            "skipped wide_hidden workgroup check: 1x{too_wide}x4 exceeds device storage binding limit"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn overflowing_slot_and_row_buffer_sizes_return_err() {
+    let (_lock, g_owned) = gpu();
+    let g = &g_owned;
+    let half = 1usize << (usize::BITS / 2);
+    assert_eq!(half.wrapping_mul(half), 0);
+
+    // Without checked multiplication, release builds wrapped hidden * inter to 0
+    // and returned Ok with a 4-byte buffer.
+    for (label, res) in [
+        ("f16 hidden*inter", ExpertSlots::new(&g.ctx, 1, half, half)),
+        (
+            "q4 hidden*inter",
+            ExpertSlots::with_encoding(&g.ctx, 1, half, half, ExpertEncoding::Q4 { group: 32 }),
+        ),
+        (
+            "slots*slot_bytes",
+            ExpertSlots::new(&g.ctx, usize::MAX / 6 + 1, 4, 4),
+        ),
+    ] {
+        let err = res.err().unwrap();
+        assert!(
+            err.contains("overflows"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+
+    let small = ExpertSlots::new(&g.ctx, 1, 4, 4).unwrap();
+    for (label, res) in [
+        (
+            "entries*5",
+            RowBuffers::with_capacity(&g.ctx, &small, 1, usize::MAX / 5 + 1),
+        ),
+        (
+            "table+rows",
+            RowBuffers::with_capacity(&g.ctx, &small, usize::MAX, 1),
+        ),
+    ] {
+        let err = res.err().unwrap();
+        assert!(
+            err.contains("overflows"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+}

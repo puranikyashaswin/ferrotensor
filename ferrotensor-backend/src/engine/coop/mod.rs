@@ -38,7 +38,7 @@ use std::time::Instant;
 
 mod autotune;
 pub(crate) mod autotune_cache;
-#[cfg(any(test, feature = "coop-emulate"))]
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 mod emulate;
 mod epilogue;
@@ -278,7 +278,7 @@ pub(super) struct Coop {
     /// matmuls directly when `FERROTENSOR_AUTOTUNE` is off.
     seed_without_tuner: bool,
     /// Whether loops stand in for the cooperative matrices (see `emulate`).
-    #[cfg(any(test, feature = "coop-emulate"))]
+    #[cfg(test)]
     emulated: bool,
 }
 
@@ -501,7 +501,7 @@ impl Coop {
             tuner: tuner.map(Mutex::new),
             calibrated,
             seed_without_tuner,
-            #[cfg(any(test, feature = "coop-emulate"))]
+            #[cfg(test)]
             emulated: false,
         }
     }
@@ -673,7 +673,7 @@ impl Coop {
         if self.immediates {
             src = immediate_source(&src);
         }
-        #[cfg(any(test, feature = "coop-emulate"))]
+        #[cfg(test)]
         if self.emulated {
             src = emulate::emulated(&src);
         }
@@ -759,13 +759,20 @@ impl ComputeEngine {
         }
     }
 
+    /// Whether cooperative-matrix matmuls are running on real hardware
+    /// fragments rather than software emulation.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::engine) fn coop_hardware_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| !c.emulated)
+    }
+
     /// Creates an engine with real `16x16` cooperative matrices when the adapter
     /// provides them, or emulated `16x16` cooperative matrices on an `f16`
-    /// adapter without hardware support (for cross-crate overflow-rollback tests).
-    #[cfg(any(test, feature = "coop-emulate"))]
-    #[doc(hidden)]
+    /// adapter without hardware support (for unit tests).
+    #[cfg(test)]
     #[must_use]
-    pub fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
+    pub(super) fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
         let mut engine = Self::build(ctx);
         if engine.coop_sixteen() {
             return Some(engine);
@@ -874,7 +881,7 @@ impl ComputeEngine {
         if self.immediates {
             src = immediate_source(&src);
         }
-        #[cfg(any(test, feature = "coop-emulate"))]
+        #[cfg(test)]
         if self.coop.as_ref().is_some_and(|c| c.emulated) {
             src = emulate::emulated(&src);
         }

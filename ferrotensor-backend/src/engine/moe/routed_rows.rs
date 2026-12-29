@@ -7,24 +7,9 @@ use super::{
     ComputeEngine, CoopRowsKernels, ExpertEncoding, ExpertSlots, Kernel, MoeBlock, Params,
     RowsKernels, ROWS, ROW_TILE,
 };
-use crate::engine::{immediate_params, uniform};
+use crate::engine::{check_workgroups, holds, immediate_params, to_u32, uniform};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
-
-fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
-    let got = t.shape.iter().product::<usize>();
-    if t.dtype != DType::FP32 || got != want {
-        return Err(format!(
-            "{name} must be {want} f32 values, got {got} {:?}",
-            t.dtype
-        ));
-    }
-    Ok(())
-}
-
-fn to_u32(n: usize) -> Result<u32, String> {
-    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
-}
 
 /// Rows per entry tile of the cooperative-matrix Q4 rows kernels (`moe_sort_rows_16`).
 const ROW_TILE_COOP: usize = 16;
@@ -96,7 +81,29 @@ pub(in crate::engine) struct PickKernels {
 pub(in crate::engine) type PickCell = OnceLock<Result<PickKernels, String>>;
 
 fn source() -> String {
-    include_str!("../../shaders/moe_sort_rows.wgsl").to_string()
+    format!(
+        "{}\n{}",
+        crate::engine::moe_route_gpu::ROUTE_FP64_COMMON,
+        include_str!("../../shaders/moe_sort_rows.wgsl")
+    )
+    .replace("\r\n", "\n")
+}
+
+/// Compute dispatch grid `(x, y, z)`.
+type Grid = (u32, u32, u32);
+
+/// Validates and returns the `(gate_up, down)` dispatch grids for
+/// [`ComputeEngine::run_expert_rows_pair`].
+fn expert_rows_groups(
+    slots: &ExpertSlots,
+    tiles: u32,
+    coop_q4: bool,
+    max_wg: u32,
+) -> Result<(Grid, Grid), String> {
+    let (gu_div, dn_div) = if coop_q4 { (32, 64) } else { (ROWS, ROWS) };
+    let gate_up = check_workgroups((to_u32(slots.inter.div_ceil(gu_div))?, tiles, 1), max_wg)?;
+    let down = check_workgroups((to_u32(slots.hidden.div_ceil(dn_div))?, tiles, 1), max_wg)?;
+    Ok((gate_up, down))
 }
 
 /// The most rows (up to [`ROWS_AT_ONCE`]) whose `act` (`[entries, inter]`) and
@@ -513,6 +520,25 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         let (moe, by_expert) = (self.moe_kernels_checked(ctx)?, self.moe_rows_kernels(ctx)?);
         let h = shared.hidden;
+        let coop_q4 = matches!(shared.encoding, ExpertEncoding::Q4 { .. })
+            .then(|| {
+                self.moe_coop_rows_kernels(ctx)
+                    .zip(self.coop_overflow_counter())
+            })
+            .flatten();
+        let tile_rows = if coop_q4.is_some() {
+            ROW_TILE_COOP
+        } else {
+            ROW_TILE
+        };
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let gate_groups = check_workgroups((1, to_u32(rows)?, 1), max_wg)?;
+        let (tiles, entry_rows, row_offsets, table_words) =
+            shared_rows_table(first, rows, tile_rows)?;
+        let tiles_u32 = to_u32(tiles)?;
+        let expert_groups = expert_rows_groups(shared, tiles_u32, coop_q4.is_some(), max_wg)?;
+        let combine_groups =
+            check_workgroups((to_u32(h.div_ceil(256))?, to_u32(rows)?, 1), max_wg)?;
         let gates = UnifiedTensor::empty(ctx, &[rows]);
         let mut words = [0u32; 16];
         [words[0], words[2], words[3]] = [to_u32(h)?, 1, to_u32(first * h)?];
@@ -526,21 +552,8 @@ impl ComputeEngine {
                 (7, gates.buffer()),
                 (8, shared_gate.buffer()),
             ],
-            (1, to_u32(rows)?, 1),
+            gate_groups,
         );
-        let coop_q4 = matches!(shared.encoding, ExpertEncoding::Q4 { .. })
-            .then(|| {
-                self.moe_coop_rows_kernels(ctx)
-                    .zip(self.coop_overflow_counter())
-            })
-            .flatten();
-        let tile_rows = if coop_q4.is_some() {
-            ROW_TILE_COOP
-        } else {
-            ROW_TILE
-        };
-        let (tiles, entry_rows, row_offsets, table_words) =
-            shared_rows_table(first, rows, tile_rows)?;
         let table = UnifiedTensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&table_words),
@@ -555,8 +568,8 @@ impl ComputeEngine {
             by_expert,
             coop_q4,
             (&params, x, &act, &part, &table),
-            to_u32(tiles)?,
-        )?;
+            expert_groups,
+        );
         let combine_params = rows_params(ctx, shared, row_offsets, first, false)?;
         self.run(
             ctx,
@@ -568,7 +581,7 @@ impl ComputeEngine {
                 (11, table.buffer()),
                 (12, part.buffer()),
             ],
-            (to_u32(h.div_ceil(256))?, to_u32(rows)?, 1),
+            combine_groups,
         );
         Ok(())
     }
@@ -607,6 +620,14 @@ impl ComputeEngine {
         let entry_rows = 3 * tiles;
         let row_offsets = entry_rows + entries;
         let row_entries = row_offsets + rows + 1;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let pick_groups = check_workgroups((to_u32(rows)?, 1, 1), max_wg)?;
+        let tiles_u32 = to_u32(tiles)?;
+        let expert_groups = expert_rows_groups(slots, tiles_u32, coop_q4.is_some(), max_wg)?;
+        let combine_groups = check_workgroups(
+            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
+            max_wg,
+        )?;
         let empty = |shape: &[usize]| UnifiedTensor::empty(ctx, shape);
         let picked = empty(&[rows, each, 2]);
         let (table, weights) = (empty(&[row_entries + entries]), empty(&[entries]));
@@ -621,7 +642,7 @@ impl ComputeEngine {
             ctx,
             &kernels.pick,
             &[(0, logits.buffer()), (1, picked.buffer()), (2, &params)],
-            (to_u32(rows)?, 1, 1),
+            pick_groups,
         );
         let words = [
             rows,
@@ -663,8 +684,8 @@ impl ComputeEngine {
             by_expert,
             coop_q4,
             (&params, x, &act, &part, &table),
-            to_u32(tiles)?,
-        )?;
+            expert_groups,
+        );
         let params = rows_params(ctx, slots, row_offsets, first, accumulate)?;
         self.run(
             ctx,
@@ -676,7 +697,7 @@ impl ComputeEngine {
                 (11, table.buffer()),
                 (12, part.buffer()),
             ],
-            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
+            combine_groups,
         );
         Ok(())
     }
@@ -696,8 +717,8 @@ impl ComputeEngine {
             &UnifiedTensor,
             &UnifiedTensor,
         ),
-        tiles: u32,
-    ) -> Result<(), String> {
+        (gate_up_groups, down_groups): (Grid, Grid),
+    ) {
         let held = slots.weights.buffer();
         if let Some((coop_rows, ov)) = coop_q4 {
             self.run(
@@ -711,7 +732,7 @@ impl ComputeEngine {
                     (11, table.buffer()),
                     (13, ov.buffer()),
                 ],
-                (to_u32(slots.inter.div_ceil(32))?, tiles, 1),
+                gate_up_groups,
             );
             self.run(
                 ctx,
@@ -724,7 +745,7 @@ impl ComputeEngine {
                     (12, part.buffer()),
                     (13, ov.buffer()),
                 ],
-                (to_u32(slots.hidden.div_ceil(64))?, tiles, 1),
+                down_groups,
             );
         } else {
             let (gate_up, down, binding) = match slots.encoding {
@@ -741,7 +762,7 @@ impl ComputeEngine {
                     (4, act.buffer()),
                     (11, table.buffer()),
                 ],
-                (to_u32(slots.inter.div_ceil(ROWS))?, tiles, 1),
+                gate_up_groups,
             );
             self.run(
                 ctx,
@@ -753,10 +774,9 @@ impl ComputeEngine {
                     (11, table.buffer()),
                     (12, part.buffer()),
                 ],
-                (to_u32(slots.hidden.div_ceil(ROWS))?, tiles, 1),
+                down_groups,
             );
         }
-        Ok(())
     }
 }
 
@@ -1253,23 +1273,57 @@ mod tests {
         out
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CoopCheckMode {
+        Scalar,
+        EmulatedCoop,
+        HardwareCoop,
+    }
+
+    impl CoopCheckMode {
+        fn of(engine: &ComputeEngine) -> Self {
+            if engine.coop_hardware_active() {
+                Self::HardwareCoop
+            } else if engine.coop_matmul_active() {
+                Self::EmulatedCoop
+            } else {
+                Self::Scalar
+            }
+        }
+
+        fn rounded_ceiling(self) -> f64 {
+            // Against the f16-rounded f64 reference, the ordinary cooperative
+            // path measures 3.118e-5 on real hardware (NVIDIA H100 NVL), while
+            // software-Vulkan emulation measures at most 1.681e-5 and keeps 3e-5.
+            match self {
+                Self::HardwareCoop => 1e-4,
+                Self::EmulatedCoop | Self::Scalar => 3e-5,
+            }
+        }
+
+        fn exact_ceiling(self) -> f64 {
+            // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
+            // while 2-hop f16 cooperative matmuls (hardware or emulated) incur
+            // ~5e-4 f16 rounding (measured 4.745e-4..5.128e-4 on H100 NVL,
+            // bounded at 1e-3) so a NaN or broken ordinary run cannot inflate
+            // the 2x bound.
+            match self {
+                Self::HardwareCoop | Self::EmulatedCoop => 1e-3,
+                Self::Scalar => 3e-5,
+            }
+        }
+    }
+
     fn assert_within_twice_ordinary(
         label: &str,
         got: &[f32],
         ordinary: &[f32],
         exact_f64: &[f64],
         rounded_f64: &[f64],
-        coop_active: bool,
+        mode: CoopCheckMode,
     ) {
-        // Against the f16-rounded f64 reference, the ordinary cooperative path
-        // itself measures 3.118e-5 on NVIDIA H100 NVL, so use 1e-4 when
-        // cooperative matrices are active and 3e-5 elsewhere.
-        let rounded_ceiling = if coop_active { 1e-4 } else { 3e-5 };
-        // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
-        // while 2-hop f16 cooperative Tensor Core matmuls incur ~5e-4 f16
-        // rounding (measured 4.745e-4..5.128e-4 on H100 NVL, bounded at 1e-3)
-        // so a NaN or broken ordinary run cannot inflate the 2x bound.
-        let ordinary_ceiling = if coop_active { 1e-3 } else { 3e-5 };
+        let rounded_ceiling = mode.rounded_ceiling();
+        let ordinary_ceiling = mode.exact_ceiling();
 
         let ordinary_rounded = rel_err_f64(ordinary, rounded_f64);
         let ours_rounded = rel_err_f64(got, rounded_f64);
@@ -1305,13 +1359,52 @@ mod tests {
     #[test]
     #[should_panic(expected = "ordinary_vs_f16_f64")]
     fn twice_ordinary_check_rejects_nan_ordinary_and_got() {
-        assert_within_twice_ordinary("nan-check", &[f32::NAN], &[f32::NAN], &[1.0], &[1.0], true);
+        assert_within_twice_ordinary(
+            "nan-check",
+            &[f32::NAN],
+            &[f32::NAN],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
     #[should_panic(expected = "ordinary_vs_f16_f64")]
     fn twice_ordinary_check_rejects_ordinary_above_rounded_ceiling() {
-        assert_within_twice_ordinary("ceiling-check", &[1.0002], &[1.0002], &[1.0], &[1.0], true);
+        assert_within_twice_ordinary(
+            "ceiling-check",
+            &[1.0002],
+            &[1.0002],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f16_f64")]
+    fn twice_ordinary_check_keeps_3e5_rounded_ceiling_under_emulation() {
+        assert_within_twice_ordinary(
+            "emulated-rounded-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            CoopCheckMode::EmulatedCoop,
+        );
+    }
+
+    #[test]
+    fn twice_ordinary_check_allows_1e4_rounded_ceiling_on_hardware_coop() {
+        assert_within_twice_ordinary(
+            "hardware-rounded-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
@@ -1323,14 +1416,21 @@ mod tests {
             &[1.00005],
             &[1.00005],
             &[1.0],
-            false,
+            CoopCheckMode::Scalar,
         );
     }
 
     #[test]
     #[should_panic(expected = "ordinary_vs_f64")]
     fn twice_ordinary_check_rejects_ordinary_above_exact_ceiling() {
-        assert_within_twice_ordinary("exact-ceiling", &[1.002], &[1.002], &[1.0], &[1.002], true);
+        assert_within_twice_ordinary(
+            "exact-ceiling",
+            &[1.002],
+            &[1.002],
+            &[1.0],
+            &[1.002],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
@@ -1342,14 +1442,21 @@ mod tests {
             &[1.00005],
             &[1.0],
             &[1.00005],
-            false,
+            CoopCheckMode::Scalar,
         );
     }
 
     #[test]
     #[should_panic(expected = "limit=0.000e0")]
     fn twice_ordinary_check_has_no_floor_when_ordinary_is_exact() {
-        assert_within_twice_ordinary("no-floor", &[1.0 + 5e-7], &[1.0], &[1.0], &[1.0], false);
+        assert_within_twice_ordinary(
+            "no-floor",
+            &[1.0 + 5e-7],
+            &[1.0],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::Scalar,
+        );
     }
 
     #[test]
@@ -1414,7 +1521,15 @@ mod tests {
         // Chained end-to-end check against the exact unrounded f64 reference, bounded by
         // twice develop's ordinary whole-pass cooperative f16-weight matmul path on the
         // same inputs (each individual tile above is bounded at <= 1e-5).
-        let coop_active = coop_engine.coop_matmul_active();
+        let check_mode = CoopCheckMode::of(&coop_engine);
+        assert_eq!(
+            check_mode,
+            if coop_engine.coop_hardware_active() {
+                CoopCheckMode::HardwareCoop
+            } else {
+                CoopCheckMode::EmulatedCoop
+            }
+        );
         for norm_topk in [true, false] {
             let out = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
             coop_engine
@@ -1450,7 +1565,7 @@ mod tests {
                 &ordinary_got,
                 &exact_want,
                 &rounded_want,
-                coop_active,
+                check_mode,
             );
         }
 
@@ -1505,7 +1620,7 @@ mod tests {
             &ordinary_all,
             &exact_all,
             &rounded_all,
-            coop_active,
+            check_mode,
         );
 
         // Case 3: top_k = 2 + shared_rows_part (moe_block_routed_rows) + non-64 inter=16 swiglu_limit.
@@ -1592,7 +1707,7 @@ mod tests {
             &ordinary_blk,
             &exact_blk,
             &rounded_blk,
-            coop_active,
+            check_mode,
         );
 
         let (h2, i2, e2, k2, r2) = (64, 16, 4, 2, 20);
@@ -1679,7 +1794,7 @@ mod tests {
             &ordinary2,
             &exact2,
             &rounded2,
-            coop_active,
+            check_mode,
         );
         let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
         assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");

@@ -521,10 +521,13 @@ splits K, and (when cooperative flash attention is on) the attention forward
 pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
-they run at startup during the first-use check, while with the variable unset
-they run lazily on first quantized cooperative use; a failure there turns off
-only quantized/MoE cooperative routing while leaving core f16 kernels on. A
-core failure turns the kernels off with one warning on stderr, and later runs
+they run at startup during the first-use check; with the variable unset,
+quantized/MoE cooperative routing stays off in all CLI commands (no command
+calls `ComputeEngine::enable_inference_coop_quant` yet) so those checks do not
+run unless a library caller opts in via `enable_inference_coop_quant`, in which
+case they run lazily on first quantized cooperative dispatch. A failure there
+turns off only quantized/MoE cooperative routing while leaving core f16 kernels
+on. A core failure turns the kernels off with one warning on stderr, and later runs
 on that driver skip them without a recheck. `ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
@@ -606,7 +609,7 @@ warning.
   The Qwen4 tests read one family of variables and skip with a message when
   the one they need is unset (in `ferrotensor-backend/tests/gpu_qwen4_moe.rs`,
   `FERROTENSOR_REQUIRE_FIXTURES=1` turns a missing fixture into a failure,
-  which CI sets in `gpu-qwen4` and `gpu-qwen4-fast`; the other Qwen4 test
+  which CI sets in `gpu-qwen4`; the other Qwen4 test
   suites still skip when their variable is unset):
   `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
   random checkpoint with its transformers reference: `config.json`,

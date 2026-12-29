@@ -461,6 +461,44 @@ fn groups64(n: usize) -> (u32, u32, u32) {
     grid((n as u32).div_ceil(64))
 }
 
+/// Checked product of `shape` dimensions.
+pub(in crate::engine) fn checked_product(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("{name} size overflows"))
+}
+
+/// Refuses a tensor `t` that is not `want` `f32` values.
+pub(in crate::engine) fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
+    let got = checked_product(name, &t.shape)?;
+    if t.dtype != crate::DType::FP32 || got != want {
+        return Err(format!(
+            "{name} must be {want} f32 values, got {got} {:?}",
+            t.dtype
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a host dimension/count to `u32`.
+pub(in crate::engine) fn to_u32(n: usize) -> Result<u32, String> {
+    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
+}
+
+/// Refuses a compute dispatch grid whose dimension exceeds the device limit `max_wg`.
+pub(in crate::engine) fn check_workgroups(
+    (x, y, z): (u32, u32, u32),
+    max_wg: u32,
+) -> Result<(u32, u32, u32), String> {
+    if x > max_wg || y > max_wg || z > max_wg {
+        return Err(format!(
+            "dispatch grid ({x}, {y}, {z}) exceeds device limit of {max_wg} workgroups per dimension"
+        ));
+    }
+    Ok((x, y, z))
+}
+
 /// A kernel's parameters: the bytes of its `var<uniform>` (a `var<immediate>`
 /// when the context uses immediates), and the uniform buffer holding them
 /// when it does not.

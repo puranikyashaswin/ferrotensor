@@ -13,10 +13,11 @@ enable wgpu_cooperative_matrix;
 //
 // Sparse tiles (1 <= n < 16) pad rows n..16 with 0.0h in shared memory, read
 // the expert's weights once, execute uniform 16x16 MMA, and guard stores with
-// r < n. Out-of-f16-range or non-finite inputs poison only the overflowing row
-// `(start + r)` with NaN while sibling rows stay finite; an overflowing decoded
-// weight poisons every active row `0..n` in the tile; mo_ov[0] increments once
-// per overflowing tile.
+// r < n. Out-of-f16-range or non-finite inputs poison the first element of each
+// output column tile (`col0`, every 32 outputs in gate_up and every 64 outputs
+// in down) of only the overflowing row `(start + r)` with NaN while sibling rows
+// stay finite; an overflowing decoded weight does the same for every active row
+// `0..n` in the tile; mo_ov[0] increments once per overflowing tile.
 
 const MC_BK: u32 = 64u;
 const MC_AP4: u32 = 18u; // 72 f16s = 18 vec4<f16> = 144 B/row (16B aligned)

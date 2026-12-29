@@ -108,8 +108,8 @@ impl ComputeEngine {
             }
             Ok(())
         };
-        let ids_len = super::delta_rows::checked_product("embedding ids", &ids.shape)?;
-        let elements = super::delta_rows::checked_product("embedding output", &out.shape)?;
+        let ids_len = super::checked_product("embedding ids", &ids.shape)?;
+        let elements = super::checked_product("embedding output", &out.shape)?;
         if table.shape.len() != 2 {
             return Err(format!(
                 "embedding table must be 2-D, got {:?} {:?}",
