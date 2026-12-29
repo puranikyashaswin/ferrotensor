@@ -4,9 +4,10 @@ use super::eval::{alloc_work, Steps, MAX_COLLECTION, STEP};
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 /// Work units charged per node visited during container nesting walks.
 const VISIT_WORK: usize = 8;
@@ -80,27 +81,70 @@ pub enum Callable {
     Method(Arc<Value>, Arc<str>),
 }
 
+static EMPTY_SEQ: LazyLock<Arc<Vec<Value>>> = LazyLock::new(|| Arc::new(Vec::new()));
+static EMPTY_PAIRS: LazyLock<Arc<Pairs>> = LazyLock::new(|| Arc::new(Pairs::new()));
+static EMPTY_NS: LazyLock<Arc<Mutex<Pairs>>> = LazyLock::new(|| Arc::new(Mutex::new(Pairs::new())));
+static EMPTY_VAL: LazyLock<Arc<Value>> = LazyLock::new(|| Arc::new(Value::Undefined));
+
+thread_local! {
+    static VALUE_DROPPING: Cell<bool> = const { Cell::new(false) };
+    static VALUE_DROP_QUEUE: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+struct DropGuard;
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        VALUE_DROPPING.with(|flag| flag.set(false));
+    }
+}
+
+fn has_unique_children(value: &Value) -> bool {
+    match value {
+        Value::List(arc) | Value::Tuple(arc) => Arc::strong_count(arc) == 1 && !arc.is_empty(),
+        Value::Dict(arc) => Arc::strong_count(arc) == 1 && !arc.is_empty(),
+        Value::Namespace(ns) => Arc::strong_count(&ns.0) == 1,
+        Value::Callable(Callable::Method(arc, _)) => {
+            Arc::strong_count(arc) == 1 && !matches!(&**arc, Value::Undefined)
+        }
+        _ => false,
+    }
+}
+
+/// Drains a uniquely owned container's children into `stack`. When a `Weak`
+/// reference prevents `Arc::get_mut`, drops the `Arc` directly while
+/// `VALUE_DROPPING` is set so nested child `Value::drop` calls enqueue onto
+/// `VALUE_DROP_QUEUE` instead of recursing down the call stack.
 fn drain_unique_children(value: &mut Value, stack: &mut Vec<Value>) {
     match value {
         Value::List(arc) | Value::Tuple(arc) => {
             if let Some(items) = Arc::get_mut(arc) {
                 stack.append(items);
+            } else if Arc::strong_count(arc) == 1 && !arc.is_empty() {
+                drop(std::mem::replace(arc, Arc::clone(&EMPTY_SEQ)));
             }
         }
         Value::Dict(arc) => {
             if let Some(pairs) = Arc::get_mut(arc) {
                 stack.extend(pairs.drain(..).map(|(_, v)| v));
+            } else if Arc::strong_count(arc) == 1 && !arc.is_empty() {
+                drop(std::mem::replace(arc, Arc::clone(&EMPTY_PAIRS)));
             }
         }
         Value::Namespace(ns) => {
             if let Some(mutex) = Arc::get_mut(&mut ns.0) {
                 let pairs = mutex.get_mut().unwrap_or_else(PoisonError::into_inner);
                 stack.extend(pairs.drain(..).map(|(_, v)| v));
+                drop(std::mem::replace(&mut ns.0, Arc::clone(&EMPTY_NS)));
+            } else if Arc::strong_count(&ns.0) == 1 {
+                drop(std::mem::replace(&mut ns.0, Arc::clone(&EMPTY_NS)));
             }
         }
         Value::Callable(Callable::Method(arc, _)) => {
             if let Some(inner) = Arc::get_mut(arc) {
                 stack.push(std::mem::take(inner));
+            } else if Arc::strong_count(arc) == 1 {
+                drop(std::mem::replace(arc, Arc::clone(&EMPTY_VAL)));
             }
         }
         _ => {}
@@ -109,10 +153,41 @@ fn drain_unique_children(value: &mut Value, stack: &mut Vec<Value>) {
 
 impl Drop for Value {
     fn drop(&mut self) {
+        if !has_unique_children(self) {
+            return;
+        }
+        let already_dropping = VALUE_DROPPING.with(|flag| {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        });
+        if already_dropping {
+            let moved = std::mem::take(self);
+            VALUE_DROP_QUEUE.with(|q| q.borrow_mut().push(moved));
+            return;
+        }
+        let _guard = DropGuard;
         let mut stack = Vec::new();
         drain_unique_children(self, &mut stack);
-        while let Some(mut child) = stack.pop() {
-            drain_unique_children(&mut child, &mut stack);
+        loop {
+            while let Some(mut child) = stack.pop() {
+                drain_unique_children(&mut child, &mut stack);
+            }
+            let more = VALUE_DROP_QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                if q.is_empty() {
+                    false
+                } else {
+                    stack.append(&mut *q);
+                    true
+                }
+            });
+            if !more {
+                break;
+            }
         }
     }
 }

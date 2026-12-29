@@ -314,13 +314,20 @@ fn loop_built_nesting_and_deep_drop_do_not_overflow_2mb_stack() {
                 .expect_err("method-wrapped nesting must be refused");
             assert!(err.to_string().contains("nests too deeply"), "{err}");
 
-            // Even a deeply nested Value built directly in Rust formats and drops iteratively.
+            // Even a deeply nested Value built directly in Rust formats and drops iteratively,
+            // including when live Weak handles prevent Arc::get_mut from succeeding.
             let mut deep = Value::Int(0);
+            let mut weaks = Vec::with_capacity(200_000);
             for _ in 0..200_000 {
                 deep = Value::list(vec![deep]);
+                if let Value::List(ref arc) = deep {
+                    weaks.push(Arc::downgrade(arc));
+                }
             }
             assert!(!format!("{deep:?}").is_empty());
             drop(deep);
+            assert!(weaks.iter().all(|w| w.strong_count() == 0));
+            drop(weaks);
         })
         .expect("spawn 2 MiB thread")
         .join()
@@ -633,11 +640,11 @@ fn hostile_recursion_dag_comparison_and_alias_nesting_are_stopped() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            // Recursive macro inside a long expression hits eval depth without overflowing 2 MiB.
+            // Recursive macro inside a long expression stops without overflowing 2 MiB.
             let adds = " + 1".repeat(250);
             let stack_macro = format!("{{% macro m() %}}{{{{ m(){adds} }}}}{{% endmacro %}}{{{{ m() }}}}");
             let err = render_template(&stack_macro).expect_err("deep macro expr must stop");
-            assert!(err.to_string().contains("nests too deeply"), "{err}");
+            assert!(err.to_string().contains("too deeply"), "{err}");
 
             // Exponential DAG comparisons and rendering stop at the work budget.
             let dbl = "{% set n = namespace(x=[0]) %}{% for _ in range(24) %}{% set n.x = [n.x, n.x] %}{% endfor %}";
@@ -1023,4 +1030,200 @@ fn repeated_large_string_predicate_wordcount_strip_and_slice_scans_hit_bounds() 
         .expect("spawn 2 MiB thread")
         .join()
         .expect("2 MiB thread must not overflow stack");
+}
+
+#[test]
+fn map_list_nesting_is_checked_on_2mb_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            for (label, step) in [
+                ("map default nesting", "{% set x = [0]|map('d',x,1) %}"),
+                (
+                    "map default + list nesting",
+                    "{% set x = [0]|map('d',x,1)|list %}",
+                ),
+            ] {
+                let tpl = format!("{{% set x = [0] %}}{}ok", step.repeat(400));
+                let err = render_template(&tpl).expect_err(label);
+                assert!(
+                    err.to_string().contains("nests too deeply"),
+                    "{label}: {err}"
+                );
+            }
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
+}
+
+#[test]
+fn long_arguments_same_key_lookup_and_multi_set_charge_work() {
+    for (label, tpl) in [
+        (
+            "same 100 MB dict key lookup",
+            "{% set k='a'*100000000 %}{% set d={k:1} %}{% for i in range(100000) %}{% set x=d[k] %}{% endfor %}ok",
+        ),
+        (
+            "map with 50 MB attribute",
+            "{{ range(100000)|map(attribute='0'*50000000)|list|length }}",
+        ),
+        (
+            "find with 100 MB needle",
+            "{% set b='a'*100000000 %}{% for i in range(100000) %}{% set x='x'.find(b) %}{% endfor %}ok",
+        ),
+        (
+            "replace/split/count/startswith with 100 MB needle",
+            "{% set b='a'*100000000 %}{% for i in range(100000) %}{% set x='x'.replace(b,'y') %}{% set x='x'.split(b) %}{% set x='x'.count(b) %}{% set x='x'.startswith(b) %}{% endfor %}ok",
+        ),
+    ] {
+        let err = render_template(tpl).expect_err(label);
+        assert!(err.to_string().contains("too many steps"), "{label}: {err}");
+    }
+
+    let names = (0..1000)
+        .map(|i| format!("a{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let multi_set = format!(
+        "{{% set l = range(1000)|list %}}{{% for i in range(100000) %}}{{% set {names} = l %}}{{% endfor %}}ok"
+    );
+    let err = render_template(&multi_set).expect_err("multi-target set must charge per name");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+}
+
+#[test]
+fn expanding_upper_and_long_error_messages_stay_bounded() {
+    let expanding = "{{ ('\u{390}' * 60000000) | upper | length }}";
+    let err = render_template(expanding).expect_err("expanding upper must hit budget");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("a text is too long") || msg.contains("too much memory"),
+        "{msg}"
+    );
+
+    let huge_index = "{{ 'x'.index('\x7f' * 250000000) }}";
+    let err = render_template(huge_index).expect_err("huge missing substring must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.len() < 1024,
+        "error message must stay bounded, got {} bytes",
+        msg.len()
+    );
+
+    let long_index = "{{ 'x'.index('\x7f' * 10000000) }}";
+    let err = render_template(long_index).expect_err("missing substring must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("is not in the text"), "{msg}");
+    assert!(
+        msg.len() < 1024,
+        "error preview must be bounded, got {} bytes",
+        msg.len()
+    );
+
+    let long_raise = "{{ raise_exception('x' * 100000) }}";
+    let err = render_template(long_raise).expect_err("raise_exception must fail");
+    assert!(
+        err.to_string().len() < 10_000,
+        "raise_exception message must be bounded"
+    );
+}
+
+#[test]
+fn pending_string_queries_and_true_read_then_append_work() {
+    let messages: Vec<Value> = (0..5000)
+        .map(|i| {
+            Value::dict([
+                (
+                    "role",
+                    Value::from(if i % 2 == 0 { "user" } else { "assistant" }),
+                ),
+                (
+                    "content",
+                    Value::from(format!("{i} {}", "abcd".repeat(100)).as_str()),
+                ),
+            ])
+        })
+        .collect();
+    let messages_val = Value::list(messages);
+
+    // Truthiness check before appending does not flush the buffer.
+    let tpl_if = "{% set ns = namespace(t='') %}{% for m in messages %}{% if ns.t %}{% set ns.t = ns.t + '\\n' %}{% endif %}{% set ns.t = ns.t + m.content %}{% endfor %}{{ ns.t }}";
+    let out_if = ChatTemplate::parse(tpl_if)
+        .expect("parse")
+        .render(messages_val.clone(), None, Vec::new())
+        .expect("render truthy check");
+    assert!(out_if.starts_with("0 abcd"));
+    assert!(out_if.ends_with(&format!("\n4999 {}", "abcd".repeat(100))));
+
+    // Length check before appending does not flush the buffer.
+    let tpl_len = "{% set ns = namespace(t='', last='') %}{% for m in messages %}{% if ns.t|length > 0 and ns.last != m.role %}{% set ns.t = ns.t ~ '<|' ~ m.role ~ '|>' %}{% endif %}{% set ns.t = ns.t ~ m.content %}{% set ns.last = m.role %}{% endfor %}{{ ns.t }}";
+    let out_len = ChatTemplate::parse(tpl_len)
+        .expect("parse")
+        .render(messages_val.clone(), None, Vec::new())
+        .expect("render length check");
+    assert!(out_len.contains("<|assistant|>1 "));
+    assert!(out_len.contains("<|user|>2 "));
+
+    // endswith / startswith / [-1] / == '' on a pending string stay O(1) and preserve semantics.
+    let tpl_methods = "{% set ns = namespace(t='') %}{% for m in messages %}{% if ns.t != '' and not ns.t.endswith('\\n') %}{% set ns.t = ns.t + '\\n' %}{% endif %}{% set ns.t = ns.t + m.content %}{% endfor %}{{ ns.t.startswith('0 ') }}|{{ ns.t[-1] }}|{{ ns.t|length }}";
+    let out_methods = ChatTemplate::parse(tpl_methods)
+        .expect("parse")
+        .render(messages_val, None, Vec::new())
+        .expect("render method checks");
+    assert_eq!(out_methods, format!("True|d|{}", out_if.chars().count()));
+
+    // A true read keeps the old snapshot intact while later appends reuse the buffer.
+    let tpl_read = "{% set ns = namespace(t='') %}{% for i in range(1000) %}{% set ns.t = ns.t + 'abcd' %}{% endfor %}{% set snap = ns.t %}{% for i in range(1000) %}{% set ns.t = ns.t + 'xy' %}{% endfor %}{{ snap|length }}|{{ ns.t|length }}|{{ snap[-4:] }}|{{ ns.t[-4:] }}";
+    let out_read = render_template(tpl_read).expect("read then append");
+    assert_eq!(out_read, "4000|6000|abcd|xyxy");
+
+    // Mutating ns.t inside an endswith argument evaluates the receiver before the argument.
+    let tpl_alias = "{% set ns = namespace(t='hi') %}{% set ns.t = ns.t + '!' %}{% macro poke() %}{% set ns.t = 'nope' %}{{ '!' }}{% endmacro %}{{ ns.t.endswith(poke()) }}|{{ ns.t }}";
+    assert_eq!(
+        render_template(tpl_alias).expect("alias endswith"),
+        "True|nope"
+    );
+}
+
+#[test]
+fn flat_operator_chains_render_iteratively_up_to_parser_limit() {
+    for n in [125_usize, 135, 250] {
+        let tpl = format!("{{{{ 1{} }}}}", " + 1".repeat(n));
+        assert_eq!(
+            render_template(&tpl).expect("flat addition chain"),
+            (n + 1).to_string()
+        );
+    }
+    let concat_250 = format!("{{{{ 'a'{} }}}}", " ~ 'b'".repeat(250));
+    let out = render_template(&concat_250).expect("250 concat chain");
+    assert_eq!(out.len(), 251);
+    assert!(out.starts_with("ab"));
+
+    let concat_300 = format!("{{{{ 'a'{} }}}}", " ~ 'b'".repeat(300));
+    let err = ChatTemplate::parse(&concat_300).expect_err("300 concat chain must fail parse");
+    assert!(
+        err.to_string().contains("operator chain is too long"),
+        "{err}"
+    );
+
+    // Precedence and associativity stay exact under iterative evaluation.
+    assert_eq!(
+        render_template("{{ 1 + 2 * 3 + 4 * 5 }}").expect("prec"),
+        "27"
+    );
+    assert_eq!(render_template("{{ 10 - 3 - 2 }}").expect("left sub"), "5");
+    assert_eq!(
+        render_template("{{ 2 ** 3 ** 2 }}").expect("left pow"),
+        "64"
+    );
+    assert_eq!(render_template("{{ 2 ** 3 * 4 }}").expect("pow mul"), "32");
+    assert_eq!(
+        render_template(&format!("{{{{ {}1 }}}}", "-".repeat(50))).expect("unary chain"),
+        "1"
+    );
+    assert_eq!(
+        render_template(&format!("{{{{ {}true }}}}", "not ".repeat(201))).expect("not chain"),
+        "False"
+    );
 }

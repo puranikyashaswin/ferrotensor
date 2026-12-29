@@ -73,11 +73,11 @@ fn call_inner(machine: &mut Machine<'_>, name: &str, args: Given) -> Result<Valu
     match name {
         "raise_exception" => {
             let [message] = args.bind(name, ["message"])?;
-            fail(
-                message
-                    .unwrap_or_default()
-                    .display_bounded(MAX_OUTPUT, &mut machine.steps)?,
-            )
+            let text = message
+                .unwrap_or_default()
+                .display_bounded(8192, &mut machine.steps)
+                .unwrap_or_else(|_| "exception message too long".into());
+            fail(text)
         }
         "strftime_now" => {
             let [format] = args.bind(name, ["format"])?;
@@ -373,10 +373,10 @@ fn method_inner(
                     return Ok(count(i));
                 }
             }
-            fail(format!(
-                "{} is not in the list",
-                wanted.display_bounded(MAX_OUTPUT, &mut machine.steps)?
-            ))
+            let shown = wanted
+                .display_bounded(256, &mut machine.steps)
+                .unwrap_or_else(|_| "a value".into());
+            fail(format!("{shown} is not in the list"))
         }
         other => fail(format!("{} has no method {name}", other.kind())),
     }
@@ -535,30 +535,42 @@ fn split(
             if separator.is_empty() {
                 return fail("split takes no empty separator");
             }
-            let parts = most.saturating_add(1);
-            let limit = MAX_COLLECTION + 1;
-            let pieces: Vec<&str> = if last {
-                let mut pieces: Vec<&str> = s.rsplitn(parts, &*separator).take(limit).collect();
-                if pieces.len() > MAX_COLLECTION {
-                    return fail("a list is too long");
-                }
-                pieces.reverse();
-                pieces
+            machine.steps.charge(scan_work(separator.len()))?;
+            if separator.len() > s.len() {
+                vec![s]
             } else {
-                let pieces: Vec<&str> = s.splitn(parts, &*separator).take(limit).collect();
-                if pieces.len() > MAX_COLLECTION {
-                    return fail("a list is too long");
+                let parts = most.saturating_add(1);
+                let limit = MAX_COLLECTION + 1;
+                if last {
+                    let mut pieces: Vec<&str> = s.rsplitn(parts, &*separator).take(limit).collect();
+                    if pieces.len() > MAX_COLLECTION {
+                        return fail("a list is too long");
+                    }
+                    pieces.reverse();
+                    pieces
+                } else {
+                    let pieces: Vec<&str> = s.splitn(parts, &*separator).take(limit).collect();
+                    if pieces.len() > MAX_COLLECTION {
+                        return fail("a list is too long");
+                    }
+                    pieces
                 }
-                pieces
-            };
-            pieces
+            }
         }
     };
     tracked_string_seq(machine, &pieces, false)
 }
 
 fn replace(machine: &mut Machine<'_>, s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
-    machine.steps.charge(alloc_work(s.len()))?;
+    machine.steps.charge(
+        alloc_work(s.len())
+            .saturating_add(scan_work(old.len()))
+            .saturating_add(alloc_work(new.len())),
+    )?;
+    if !old.is_empty() && old.len() > s.len() {
+        machine.check_live_budget(s.len())?;
+        return Ok(Value::str(s));
+    }
     let limit = usize::try_from(most).ok();
     let expected = if new.len() > old.len() {
         let hits = if old.is_empty() {
@@ -585,49 +597,178 @@ fn replace(machine: &mut Machine<'_>, s: &str, old: &str, new: &str, most: i64) 
     })
 }
 
-fn join_bounded<S: AsRef<str>>(machine: &mut Machine<'_>, parts: &[S], sep: &str) -> Result<Value> {
-    let sep_bytes = sep.len().saturating_mul(parts.len().saturating_sub(1));
-    let total = parts.iter().fold(sep_bytes, |acc, part| {
-        acc.saturating_add(part.as_ref().len())
-    });
-    if total > MAX_OUTPUT {
+fn push_char_bounded(machine: &mut Machine<'_>, out: &mut String, c: char) -> Result<()> {
+    let next = out.len().saturating_add(c.len_utf8());
+    if next > MAX_OUTPUT {
         return fail("a text is too long");
     }
-    machine.check_live_budget(total)?;
-    let mut out = String::with_capacity(total);
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            out.push_str(sep);
+    if next > out.capacity() {
+        let doubled = out.capacity().saturating_mul(2);
+        let projected = doubled.max(next).min(MAX_OUTPUT);
+        machine.check_live_budget(projected)?;
+        if doubled > MAX_OUTPUT {
+            out.reserve_exact(projected.saturating_sub(out.len()));
         }
-        out.push_str(part.as_ref());
+    }
+    out.push(c);
+    Ok(())
+}
+
+fn upper_bounded(machine: &mut Machine<'_>, s: &str) -> Result<Value> {
+    machine.steps.charge(alloc_work(s.len()))?;
+    machine.check_live_budget(s.len())?;
+    if s.is_ascii() {
+        return Ok(Value::str(s.to_ascii_uppercase()));
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        for u in c.to_uppercase() {
+            push_char_bounded(machine, &mut out, u)?;
+        }
+    }
+    Ok(Value::str(out))
+}
+
+fn lower_bounded(machine: &mut Machine<'_>, s: &str) -> Result<Value> {
+    machine.steps.charge(alloc_work(s.len()))?;
+    machine.check_live_budget(s.len())?;
+    if s.is_ascii() {
+        return Ok(Value::str(s.to_ascii_lowercase()));
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        for l in c.to_lowercase() {
+            push_char_bounded(machine, &mut out, l)?;
+        }
     }
     Ok(Value::str(out))
 }
 
 /// The first letter in upper case and the others in lower case.
-fn capitalize(s: &str) -> String {
+fn capitalize_bounded(machine: &mut Machine<'_>, s: &str) -> Result<Value> {
+    machine.steps.charge(alloc_work(s.len()))?;
+    machine.check_live_budget(s.len())?;
     let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first
-            .to_uppercase()
-            .chain(chars.as_str().to_lowercase().chars())
-            .collect(),
-        None => String::new(),
+    let Some(first) = chars.next() else {
+        return Ok(Value::str(""));
+    };
+    let mut out = String::with_capacity(s.len());
+    for u in first.to_uppercase() {
+        push_char_bounded(machine, &mut out, u)?;
     }
+    for c in chars {
+        for l in c.to_lowercase() {
+            push_char_bounded(machine, &mut out, l)?;
+        }
+    }
+    Ok(Value::str(out))
 }
 
 /// Every letter in lower case but those that `starts` a word after the character
 /// before them.
-fn title(s: &str, starts: impl Fn(char) -> bool) -> String {
+fn title_bounded(
+    machine: &mut Machine<'_>,
+    s: &str,
+    starts: impl Fn(char) -> bool,
+) -> Result<Value> {
+    machine.steps.charge(alloc_work(s.len()))?;
+    machine.check_live_budget(s.len())?;
     let mut out = String::with_capacity(s.len());
     let mut before = None;
     for c in s.chars() {
         if before.is_none_or(&starts) {
-            out.extend(c.to_uppercase());
+            for u in c.to_uppercase() {
+                push_char_bounded(machine, &mut out, u)?;
+            }
         } else {
-            out.extend(c.to_lowercase());
+            for l in c.to_lowercase() {
+                push_char_bounded(machine, &mut out, l)?;
+            }
         }
         before = Some(c);
+    }
+    Ok(Value::str(out))
+}
+
+fn join_values(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    separator: &str,
+    segments: Option<&[Segment]>,
+    strings_only: bool,
+) -> Result<Value> {
+    let owned;
+    let slice: &[Value] = match value {
+        Value::List(items) | Value::Tuple(items) => {
+            if items.len() > MAX_COLLECTION {
+                return fail("a list is too long");
+            }
+            items
+        }
+        _ => {
+            owned = machine.items_of(value)?;
+            &owned
+        }
+    };
+    let sep_bytes = separator
+        .len()
+        .saturating_mul(slice.len().saturating_sub(1));
+    if sep_bytes > MAX_OUTPUT {
+        return fail("a text is too long");
+    }
+    let mut out = String::new();
+    for (i, item) in slice.iter().enumerate() {
+        let owned_piece;
+        let piece: &str = if strings_only {
+            match item {
+                Value::Str(s) => s,
+                other => return fail(format!("join takes a string, not {}", other.kind())),
+            }
+        } else {
+            match (segments, item) {
+                (None, Value::Str(s)) => s,
+                (Some(segments), _) => {
+                    owned_piece = by_segments(machine, item, segments)?
+                        .display_bounded(MAX_OUTPUT, &mut machine.steps)?;
+                    &owned_piece
+                }
+                (None, other) => {
+                    owned_piece = other.display_bounded(MAX_OUTPUT, &mut machine.steps)?;
+                    &owned_piece
+                }
+            }
+        };
+        let next_len = out
+            .len()
+            .saturating_add(usize::from(i > 0).saturating_mul(separator.len()))
+            .saturating_add(piece.len());
+        if next_len > MAX_OUTPUT {
+            return fail("a text is too long");
+        }
+        if next_len > out.capacity() {
+            let doubled = out.capacity().saturating_mul(2);
+            let projected = doubled.max(next_len).min(MAX_OUTPUT);
+            machine.check_live_budget(projected)?;
+            if doubled > MAX_OUTPUT {
+                out.reserve_exact(projected.saturating_sub(out.len()));
+            }
+        }
+        if i > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(piece);
+    }
+    Ok(Value::str(out))
+}
+
+fn short_preview(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(128) {
+        out.push(c);
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
     }
     out
 }
@@ -694,9 +835,13 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
         "partition" | "rpartition" => {
             let [separator] = args.bind(name, ["sep"])?;
             let separator = text(separator.unwrap_or_default(), name)?;
-            machine.steps.charge(scan_work(s.len()))?;
+            machine
+                .steps
+                .charge(scan_work(s.len()).saturating_add(scan_work(separator.len())))?;
             let last = name == "rpartition";
-            let cut = if last {
+            let cut = if !separator.is_empty() && separator.len() > s.len() {
+                None
+            } else if last {
                 s.rsplit_once(&*separator)
             } else {
                 s.split_once(&*separator)
@@ -748,56 +893,46 @@ fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) ->
             let new = text(new.unwrap_or_default(), name)?;
             replace(machine, s, &old, &new, whole(most, -1, name)?)
         }
-        "upper" => {
-            machine.steps.charge(alloc_work(s.len()))?;
-            machine.check_live_budget(s.len())?;
-            Ok(Value::str(s.to_uppercase()))
-        }
-        "lower" => {
-            machine.steps.charge(alloc_work(s.len()))?;
-            machine.check_live_budget(s.len())?;
-            Ok(Value::str(s.to_lowercase()))
-        }
-        "title" => {
-            machine.steps.charge(alloc_work(s.len()))?;
-            machine.check_live_budget(s.len())?;
-            Ok(Value::str(title(s, |c| !c.is_alphabetic())))
-        }
-        "capitalize" => {
-            machine.steps.charge(alloc_work(s.len()))?;
-            machine.check_live_budget(s.len())?;
-            Ok(Value::str(capitalize(s)))
-        }
+        "upper" => upper_bounded(machine, s),
+        "lower" => lower_bounded(machine, s),
+        "title" => title_bounded(machine, s, |c| !c.is_alphabetic()),
+        "capitalize" => capitalize_bounded(machine, s),
         "find" | "rfind" | "index" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
-            machine.steps.charge(scan_work(s.len()))?;
-            let at = if name == "rfind" {
+            machine
+                .steps
+                .charge(scan_work(s.len()).saturating_add(scan_work(part.len())))?;
+            let at = if part.len() > s.len() {
+                None
+            } else if name == "rfind" {
                 s.rfind(&*part)
             } else {
                 s.find(&*part)
             };
             match place(at) {
                 Some(at) => Ok(at),
-                None if name == "index" => fail(format!("{part:?} is not in the text")),
+                None if name == "index" => {
+                    fail(format!("{:?} is not in the text", short_preview(&part)))
+                }
                 None => Ok(Value::Int(-1)),
             }
         }
         "count" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
-            machine.steps.charge(scan_work(s.len()))?;
+            machine
+                .steps
+                .charge(scan_work(s.len()).saturating_add(scan_work(part.len())))?;
+            if part.len() > s.len() {
+                return Ok(count(0));
+            }
             Ok(count(s.matches(&*part).count()))
         }
         "join" => {
             let [list] = args.bind(name, ["iterable"])?;
             let list = list.unwrap_or_default();
-            let parts = machine.items_of(&list)?;
-            let parts = parts
-                .into_iter()
-                .map(|part| text(part, name))
-                .collect::<Result<Vec<_>>>()?;
-            join_bounded(machine, &parts, s)
+            join_values(machine, &list, s, None, true)
         }
         "isdigit" => {
             machine.steps.charge(scan_work(s.len()))?;
@@ -861,7 +996,7 @@ pub(super) fn test(
 ) -> Result<bool> {
     machine.charge_value(value)?;
     for arg in args {
-        machine.charge_value(arg)?;
+        machine.charge_arg(arg)?;
     }
     let argument = || match args.first() {
         Some(arg) => Ok(arg),
@@ -935,9 +1070,14 @@ pub(super) fn test(
 // ---------------------------------------------------------------------------
 // Filters
 
+struct Segment {
+    name: String,
+    index: Option<usize>,
+}
+
 /// Splits an `attribute` path once via bounded display so loops never
-/// re-render `path` on every element.
-fn parse_path(machine: &mut Machine<'_>, path: &Value) -> Result<Vec<String>> {
+/// re-render or re-parse `path` on every element.
+fn parse_path(machine: &mut Machine<'_>, path: &Value) -> Result<Vec<Segment>> {
     let text = machine.display_value(path)?;
     machine.steps.charge(scan_work(text.len()))?;
     let slices: Vec<&str> = text.split('.').take(MAX_COLLECTION + 1).collect();
@@ -948,22 +1088,32 @@ fn parse_path(machine: &mut Machine<'_>, path: &Value) -> Result<Vec<String>> {
     machine.check_live_budget(
         slices
             .len()
-            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_mul(std::mem::size_of::<Segment>())
             .saturating_add(text.len()),
     )?;
-    Ok(slices.into_iter().map(str::to_owned).collect())
+    Ok(slices
+        .into_iter()
+        .map(|part| Segment {
+            index: part.parse::<usize>().ok(),
+            name: part.to_owned(),
+        })
+        .collect())
 }
 
 /// The attribute `segments` of `value`, as `a.b.0` names it.
-fn by_segments(machine: &mut Machine<'_>, value: &Value, segments: &[String]) -> Result<Value> {
+fn by_segments(machine: &mut Machine<'_>, value: &Value, segments: &[Segment]) -> Result<Value> {
     let mut at = value.clone();
     for (i, part) in segments.iter().enumerate() {
-        machine.steps.charge(if i == 0 { 16 } else { STEP })?;
-        at = match (&at, part.parse::<usize>()) {
-            (Value::List(items) | Value::Tuple(items), Ok(idx)) => {
-                items.get(idx).cloned().unwrap_or_default()
-            }
-            (Value::Dict(pairs), _) => lookup_dict(pairs, part, &mut machine.steps)?
+        machine
+            .steps
+            .charge((if i == 0 { 16 } else { STEP }).saturating_add(alloc_work(part.name.len())))?;
+        at = match &at {
+            Value::List(items) | Value::Tuple(items) => part
+                .index
+                .and_then(|idx| items.get(idx))
+                .cloned()
+                .unwrap_or_default(),
+            Value::Dict(pairs) => lookup_dict(pairs, &part.name, &mut machine.steps)?
                 .cloned()
                 .unwrap_or_default(),
             _ => return Ok(Value::Undefined),
@@ -977,7 +1127,7 @@ fn by_segments(machine: &mut Machine<'_>, value: &Value, segments: &[String]) ->
 fn key(
     machine: &mut Machine<'_>,
     value: &Value,
-    segments: Option<&[String]>,
+    segments: Option<&[Segment]>,
     cased: bool,
 ) -> Result<Value> {
     let value = match segments {
@@ -986,8 +1136,7 @@ fn key(
     };
     match &value {
         Value::Str(s) if !cased => {
-            machine.check_live_budget(s.len())?;
-            let lower = Value::str(s.to_lowercase());
+            let lower = lower_bounded(machine, s)?;
             machine.track_value(&lower)?;
             Ok(lower)
         }
@@ -1275,6 +1424,8 @@ pub(super) fn filter(
     }
     if let Some(h) = clean {
         machine.set_clean_height(&out, h);
+    } else if name == "map" {
+        machine.record_nesting(&out)?;
     }
     Ok(out)
 }
@@ -1294,28 +1445,20 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         "string" => Ok(Value::Str(machine.display_value(&value)?)),
         "upper" => {
             let shown = machine.display_value(&value)?;
-            machine.steps.charge(alloc_work(shown.len()))?;
-            machine.check_live_budget(shown.len())?;
-            Ok(Value::str(shown.to_uppercase()))
+            upper_bounded(machine, &shown)
         }
         "lower" => {
             let shown = machine.display_value(&value)?;
-            machine.steps.charge(alloc_work(shown.len()))?;
-            machine.check_live_budget(shown.len())?;
-            Ok(Value::str(shown.to_lowercase()))
+            lower_bounded(machine, &shown)
         }
         "capitalize" => {
             let shown = machine.display_value(&value)?;
-            machine.steps.charge(alloc_work(shown.len()))?;
-            machine.check_live_budget(shown.len())?;
-            Ok(Value::str(capitalize(&shown)))
+            capitalize_bounded(machine, &shown)
         }
         "title" => {
             let shown = machine.display_value(&value)?;
-            machine.steps.charge(alloc_work(shown.len()))?;
-            machine.check_live_budget(shown.len())?;
             let starts = |c: char| is_space(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-            Ok(Value::str(title(&shown, starts)))
+            title_bounded(machine, &shown, starts)
         }
         "safe" => Ok(value),
         "escape" | "e" => {
@@ -1446,56 +1589,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 Some(ref path) => Some(parse_path(machine, path)?),
                 None => None,
             };
-            let owned;
-            let slice: &[Value] = match &value {
-                Value::List(items) | Value::Tuple(items) => {
-                    if items.len() > MAX_COLLECTION {
-                        return fail("a list is too long");
-                    }
-                    items
-                }
-                _ => {
-                    owned = machine.items_of(&value)?;
-                    &owned
-                }
-            };
-            let sep_bytes = separator
-                .len()
-                .saturating_mul(slice.len().saturating_sub(1));
-            if sep_bytes > MAX_OUTPUT {
-                return fail("a text is too long");
-            }
-            let mut out = String::new();
-            for (i, item) in slice.iter().enumerate() {
-                let owned_piece;
-                let piece: &str = match (&segments, item) {
-                    (None, Value::Str(s)) => s,
-                    (Some(segments), _) => {
-                        owned_piece = by_segments(machine, item, segments)?
-                            .display_bounded(MAX_OUTPUT, &mut machine.steps)?;
-                        &owned_piece
-                    }
-                    (None, other) => {
-                        owned_piece = other.display_bounded(MAX_OUTPUT, &mut machine.steps)?;
-                        &owned_piece
-                    }
-                };
-                let next_len = out
-                    .len()
-                    .saturating_add(usize::from(i > 0).saturating_mul(separator.len()))
-                    .saturating_add(piece.len());
-                if next_len > MAX_OUTPUT {
-                    return fail("a text is too long");
-                }
-                if next_len > out.capacity() {
-                    machine.check_live_budget(next_len)?;
-                }
-                if i > 0 {
-                    out.push_str(&separator);
-                }
-                out.push_str(piece);
-            }
-            Ok(Value::str(out))
+            join_values(machine, &value, &separator, segments.as_deref(), false)
         }
         "items" => match &value {
             Value::Undefined => Ok(Value::list(Vec::new())),

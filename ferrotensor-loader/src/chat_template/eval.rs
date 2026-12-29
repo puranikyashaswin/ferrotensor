@@ -141,6 +141,17 @@ fn shallow_work(value: &Value) -> usize {
     }
 }
 
+/// Work units charged for every argument passed to a filter, method, function,
+/// or test so huge string arguments cannot trigger unpaid preprocessing.
+fn arg_work(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len().saturating_mul(2),
+        Value::List(items) | Value::Tuple(items) => items.len().saturating_mul(3),
+        Value::Dict(pairs) => pairs.len().saturating_mul(3),
+        _ => 0,
+    }
+}
+
 pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(TemplateError::new(message))
 }
@@ -148,8 +159,19 @@ pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
 /// Variables by name; there are few in a scope.
 type Scope = super::value::Pairs;
 
-/// Exclusive `String` buffers backing `ns.attr` slots while grown in place.
-type PendingStrings = HashMap<(usize, Arc<str>), (Weak<Mutex<Pairs>>, String)>;
+/// Exclusive `String` buffer backing an `ns.attr` slot while grown in place,
+/// with its cached UTF-8 character length and an optional `Arc<str>` snapshot
+/// from the most recent full read (dropped on the next append without copying
+/// `buf`).
+struct PendingString {
+    weak_ns: Weak<Mutex<Pairs>>,
+    buf: String,
+    char_count: usize,
+    cached: Option<Arc<str>>,
+}
+
+type PendingKey = (usize, Arc<str>);
+type PendingStrings = HashMap<PendingKey, PendingString>;
 
 /// Guards an in-progress `ns.attr = ns.attr + ...` statement against a macro on
 /// the right-hand side mutating `ns.attr` before the append finishes.
@@ -277,10 +299,10 @@ impl<'a> Machine<'a> {
         self.live_estimate = live;
         self.next_alloc_prune = self.tracked_allocs.len().saturating_mul(2).max(4096);
         let mut pending = 0usize;
-        self.pending_strings.retain(|_, (weak, buf)| {
-            let alive = weak.strong_count() > 0;
+        self.pending_strings.retain(|_, entry| {
+            let alive = entry.weak_ns.strong_count() > 0;
             if alive {
-                pending = pending.saturating_add(buf.capacity());
+                pending = pending.saturating_add(entry.buf.capacity());
             }
             alive
         });
@@ -288,19 +310,20 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    fn live_now(&self, incoming: usize) -> usize {
+        self.live_estimate
+            .saturating_add(self.active_output_bytes)
+            .saturating_add(self.active_loop_bytes)
+            .saturating_add(self.pending_string_bytes)
+            .saturating_add(incoming)
+    }
+
     pub(super) fn check_live_budget(&mut self, incoming: usize) -> Result<()> {
-        let live_now = |this: &Self| {
-            this.live_estimate
-                .saturating_add(this.active_output_bytes)
-                .saturating_add(this.active_loop_bytes)
-                .saturating_add(this.pending_string_bytes)
-                .saturating_add(incoming)
-        };
-        if live_now(self) <= MAX_RENDER_BYTES {
+        if self.live_now(incoming) <= MAX_RENDER_BYTES {
             return Ok(());
         }
         self.compact_live_bytes()?;
-        if live_now(self) > MAX_RENDER_BYTES {
+        if self.live_now(incoming) > MAX_RENDER_BYTES {
             return fail("the template uses too much memory");
         }
         Ok(())
@@ -385,24 +408,90 @@ impl<'a> Machine<'a> {
     }
 
     fn drop_pending_string(&mut self, ns_ptr: usize, attr: &Arc<str>) {
-        if let Some((_, buf)) = self.pending_strings.remove(&(ns_ptr, attr.clone())) {
-            self.pending_string_bytes = self.pending_string_bytes.saturating_sub(buf.capacity());
+        if let Some(entry) = self.pending_strings.remove(&(ns_ptr, attr.clone())) {
+            self.pending_string_bytes = self
+                .pending_string_bytes
+                .saturating_sub(entry.buf.capacity());
         }
     }
 
     fn flush_pending_string(&mut self, ns: &Namespace, attr: &Arc<str>) -> Result<()> {
         let key = (Arc::as_ptr(&ns.0) as usize, attr.clone());
-        let Some((weak, buf)) = self.pending_strings.remove(&key) else {
+        let Some(entry) = self.pending_strings.remove(&key) else {
             return Ok(());
         };
-        self.pending_string_bytes = self.pending_string_bytes.saturating_sub(buf.capacity());
-        if weak.strong_count() > 0 {
-            let val = Value::str(buf);
-            self.track_value(&val)?;
+        self.pending_string_bytes = self
+            .pending_string_bytes
+            .saturating_sub(entry.buf.capacity());
+        if entry.weak_ns.strong_count() > 0 {
+            let val = match entry.cached {
+                Some(arc) => Value::Str(arc),
+                None => {
+                    let val = Value::str(entry.buf);
+                    self.track_value(&val)?;
+                    val
+                }
+            };
             let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
             assign(&mut attributes, attr, val);
         }
         Ok(())
+    }
+
+    /// Returns a `Value::Str` view of a pending `ns.attr` buffer while keeping
+    /// the mutable `String` buffer in `pending_strings` whenever both fit in
+    /// the live memory budget, so a later append reuses the buffer without
+    /// copying the prefix.
+    fn read_pending_string(&mut self, ns: &Namespace, attr: &Arc<str>) -> Result<Option<Value>> {
+        let key = (Arc::as_ptr(&ns.0) as usize, attr.clone());
+        let Some(entry) = self.pending_strings.get(&key) else {
+            return Ok(None);
+        };
+        if entry.weak_ns.strong_count() == 0 {
+            self.drop_pending_string(key.0, attr);
+            return Ok(None);
+        }
+        if let Some(ref arc) = entry.cached {
+            return Ok(Some(Value::Str(arc.clone())));
+        }
+        let len = entry.buf.len();
+        self.steps.charge(alloc_work(len))?;
+        if self.live_now(len) > MAX_RENDER_BYTES {
+            self.compact_live_bytes()?;
+            if self.live_now(len) > MAX_RENDER_BYTES {
+                self.flush_pending_string(ns, attr)?;
+                return Ok(None);
+            }
+        }
+        let Some(entry) = self.pending_strings.get(&key) else {
+            return Ok(None);
+        };
+        let arc: Arc<str> = Arc::from(entry.buf.as_str());
+        let val = Value::Str(arc.clone());
+        self.track_value(&val)?;
+        if let Some(entry) = self.pending_strings.get_mut(&key) {
+            entry.cached = Some(arc);
+        }
+        Ok(Some(val))
+    }
+
+    /// If `expr` names `ns.attr` and that slot holds a live pending string,
+    /// returns `(ns, attr, (ns_ptr, attr))` without flushing the buffer.
+    fn pending_str_target(&self, expr: &Expr) -> Option<(Namespace, Arc<str>, PendingKey)> {
+        let Expr::Attr(base, field) = expr else {
+            return None;
+        };
+        let Expr::Name(ns_name) = base.as_ref() else {
+            return None;
+        };
+        let Value::Namespace(ref ns) = self.lookup(ns_name) else {
+            return None;
+        };
+        let key = (Arc::as_ptr(&ns.0) as usize, field.clone());
+        self.pending_strings
+            .get(&key)
+            .filter(|e| e.weak_ns.strong_count() > 0)
+            .map(|_| (ns.clone(), field.clone(), key))
     }
 
     pub(super) fn set_clean_height(&mut self, value: &Value, height: u16) {
@@ -525,32 +614,39 @@ impl<'a> Machine<'a> {
         Ok(count)
     }
 
-    pub(super) fn items_of(&mut self, value: &Value) -> Result<Vec<Value>> {
-        match value {
+    fn items_of_with_bytes(&mut self, value: &Value) -> Result<(Vec<Value>, usize)> {
+        let item_bytes = match value {
             Value::Str(s) => {
                 let count = self.checked_str_char_len(s)?;
-                let item_bytes = count.saturating_mul(std::mem::size_of::<Value>() + 32);
-                self.steps.charge(alloc_work(item_bytes))?;
-                self.check_live_budget(item_bytes)?;
+                let bytes = count.saturating_mul(std::mem::size_of::<Value>() + 32);
+                self.steps.charge(alloc_work(bytes))?;
+                self.check_live_budget(bytes)?;
+                bytes
             }
             Value::List(items) | Value::Tuple(items) => {
                 if items.len() > MAX_COLLECTION {
                     return fail("a list is too long");
                 }
-                let item_bytes = items.len().saturating_mul(std::mem::size_of::<Value>());
-                self.check_live_budget(item_bytes)?;
+                let bytes = items.len().saturating_mul(std::mem::size_of::<Value>());
+                self.check_live_budget(bytes)?;
+                bytes
             }
             Value::Dict(pairs) => {
                 if pairs.len() > MAX_COLLECTION {
                     return fail("a mapping is too long");
                 }
-                let item_bytes = pairs.len().saturating_mul(std::mem::size_of::<Value>());
-                self.steps.charge(alloc_work(item_bytes))?;
-                self.check_live_budget(item_bytes)?;
+                let bytes = pairs.len().saturating_mul(std::mem::size_of::<Value>());
+                self.steps.charge(alloc_work(bytes))?;
+                self.check_live_budget(bytes)?;
+                bytes
             }
-            _ => {}
-        }
-        value.items()
+            _ => 0,
+        };
+        Ok((value.items()?, item_bytes))
+    }
+
+    pub(super) fn items_of(&mut self, value: &Value) -> Result<Vec<Value>> {
+        Ok(self.items_of_with_bytes(value)?.0)
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -561,16 +657,20 @@ impl<'a> Machine<'a> {
         self.steps.charge(shallow_work(value))
     }
 
+    pub(super) fn charge_arg(&mut self, value: &Value) -> Result<()> {
+        self.steps.charge(arg_work(value))
+    }
+
     pub(super) fn enter_op(&mut self, inputs: &[&Value], args: Option<&Given>) -> Result<()> {
         for value in inputs {
             self.charge_value(value)?;
         }
         if let Some(args) = args {
             for value in &args.positional {
-                self.charge_value(value)?;
+                self.charge_arg(value)?;
             }
             for (_, value) in &args.named {
-                self.charge_value(value)?;
+                self.charge_arg(value)?;
             }
         }
         Ok(())
@@ -647,6 +747,9 @@ impl<'a> Machine<'a> {
         }
         match target {
             Target::Name(name) => {
+                let scope_len = self.scopes.last().map_or(0, Vec::len);
+                self.steps
+                    .charge(STEP.saturating_add(scope_len.saturating_mul(4)))?;
                 if let Some(scope) = self.scopes.last_mut() {
                     assign(scope, name, value);
                 }
@@ -724,16 +827,34 @@ impl<'a> Machine<'a> {
         self.tick()?;
         match stmt {
             Stmt::Text(text) => self.push_out(out, text)?,
-            Stmt::Print(value) => match self.eval(value)? {
-                Value::Str(ref s) => self.push_out(out, s)?,
-                other => {
-                    let text = other.display_bounded(MAX_OUTPUT, &mut self.steps)?;
-                    self.push_out(out, &text)?;
+            Stmt::Print(value) => {
+                if let Some((_, _, key)) = self.pending_str_target(value) {
+                    self.tick()?;
+                    let len = self
+                        .pending_strings
+                        .get(&key)
+                        .map_or(0, |entry| entry.buf.len());
+                    if out.len().saturating_add(len) > MAX_OUTPUT {
+                        return fail("the template prints too much text");
+                    }
+                    self.check_live_budget(len)?;
+                    if let Some(entry) = self.pending_strings.get(&key) {
+                        out.push_str(&entry.buf);
+                        self.active_output_bytes = self.active_output_bytes.saturating_add(len);
+                    }
+                } else {
+                    match self.eval(value)? {
+                        Value::Str(ref s) => self.push_out(out, s)?,
+                        other => {
+                            let text = other.display_bounded(MAX_OUTPUT, &mut self.steps)?;
+                            self.push_out(out, &text)?;
+                        }
+                    }
                 }
-            },
+            }
             Stmt::If(branches, otherwise) => {
                 for (test, body) in branches {
-                    if self.eval(test)?.truthy() {
+                    if self.eval_truthy(test)? {
                         return self.statements(body, out);
                     }
                 }
@@ -755,22 +876,28 @@ impl<'a> Machine<'a> {
                         if arc.is_empty() {
                             return self.scoped(Scope::new(), otherwise, out);
                         }
-                        return self.repeat(target, arc, body, out);
+                        return self.repeat_iter(target, arc.len(), arc.iter().cloned(), body, out);
                     }
                     if let Value::Str(ref text) = iter_val {
-                        return self.repeat_str(target, text, body, otherwise, out);
+                        let count = self.checked_str_char_len(text)?;
+                        if count == 0 {
+                            return self.scoped(Scope::new(), otherwise, out);
+                        }
+                        return self.repeat_iter(
+                            target,
+                            count,
+                            text.chars().map(|c| {
+                                let mut one = [0_u8; 4];
+                                Value::str(c.encode_utf8(&mut one))
+                            }),
+                            body,
+                            out,
+                        );
                     }
                 }
                 self.charge_value(&iter_val)?;
-                let item_size = std::mem::size_of::<Value>()
-                    + if matches!(iter_val, Value::Str(_)) {
-                        32
-                    } else {
-                        0
-                    };
-                let mut items = self.items_of(&iter_val)?;
-                let mut held_bytes = items.len().saturating_mul(item_size);
-                self.check_live_budget(held_bytes)?;
+                let (mut items, mut held_bytes) = self.items_of_with_bytes(&iter_val)?;
+                let item_size = held_bytes.checked_div(items.len()).unwrap_or(0);
                 self.active_loop_bytes = self.active_loop_bytes.saturating_add(held_bytes);
                 let res = (|| -> Result<Flow> {
                     if let Some(filter) = filter {
@@ -780,9 +907,9 @@ impl<'a> Machine<'a> {
                             self.scopes.push(Scope::new());
                             let keep = self
                                 .set(target, item.clone())
-                                .and_then(|()| self.eval(filter));
+                                .and_then(|()| self.eval_truthy(filter));
                             self.scopes.pop();
-                            if keep?.truthy() {
+                            if keep? {
                                 kept.push(item);
                             }
                         }
@@ -797,7 +924,7 @@ impl<'a> Machine<'a> {
                     if items.is_empty() {
                         return self.scoped(Scope::new(), otherwise, out);
                     }
-                    self.repeat(target, &items, body, out)
+                    self.repeat_iter(target, items.len(), items.iter().cloned(), body, out)
                 })();
                 self.active_loop_bytes = self.active_loop_bytes.saturating_sub(held_bytes);
                 return res;
@@ -879,14 +1006,17 @@ impl<'a> Machine<'a> {
         builtins::filter(self, name, value, args)
     }
 
-    fn repeat(
+    fn repeat_iter<I>(
         &mut self,
         target: &Target,
-        items: &[Value],
+        count: usize,
+        mut items: I,
         body: &[Stmt],
         out: &mut String,
-    ) -> Result<Flow> {
-        let count = items.len();
+    ) -> Result<Flow>
+    where
+        I: Iterator<Item = Value>,
+    {
         let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         let name: Arc<str> = Arc::from("loop");
         let keys: [Arc<str>; 9] = [
@@ -905,91 +1035,7 @@ impl<'a> Machine<'a> {
                 .map(|k| (k.clone(), Value::Undefined))
                 .collect::<Pairs>(),
         );
-        self.scopes.push(Vec::with_capacity(2));
-        for (i, item) in items.iter().enumerate() {
-            if let Err(e) = self.tick() {
-                self.scopes.pop();
-                return Err(e);
-            }
-            let near =
-                |at: Option<usize>| at.and_then(|at| items.get(at)).cloned().unwrap_or_default();
-            let vals = [
-                int(i + 1),
-                int(i),
-                Value::Bool(i == 0),
-                Value::Bool(i + 1 == count),
-                int(count),
-                int(count - i),
-                int(count - i - 1),
-                near(i.checked_sub(1)),
-                near(Some(i + 1)),
-            ];
-            if let Some(pairs) = Arc::get_mut(&mut state_arc) {
-                for (slot, val) in pairs.iter_mut().zip(vals) {
-                    slot.1 = val;
-                }
-            } else {
-                state_arc = Arc::new(keys.iter().cloned().zip(vals).collect());
-            }
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.clear();
-                scope.push((name.clone(), Value::Dict(state_arc.clone())));
-            }
-            let flow = self
-                .set(target, item.clone())
-                .and_then(|()| self.statements(body, out));
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.clear();
-            }
-            match flow {
-                Ok(Flow::Break) => break,
-                Ok(Flow::Next | Flow::Continue) => {}
-                Err(e) => {
-                    self.scopes.pop();
-                    return Err(e);
-                }
-            }
-        }
-        self.scopes.pop();
-        Ok(Flow::Next)
-    }
-
-    fn repeat_str(
-        &mut self,
-        target: &Target,
-        text: &Arc<str>,
-        body: &[Stmt],
-        otherwise: &[Stmt],
-        out: &mut String,
-    ) -> Result<Flow> {
-        let count = self.checked_str_char_len(text)?;
-        if count == 0 {
-            return self.scoped(Scope::new(), otherwise, out);
-        }
-        let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
-        let name: Arc<str> = Arc::from("loop");
-        let keys: [Arc<str>; 9] = [
-            Arc::from("index"),
-            Arc::from("index0"),
-            Arc::from("first"),
-            Arc::from("last"),
-            Arc::from("length"),
-            Arc::from("revindex"),
-            Arc::from("revindex0"),
-            Arc::from("previtem"),
-            Arc::from("nextitem"),
-        ];
-        let mut state_arc = Arc::new(
-            keys.iter()
-                .map(|k| (k.clone(), Value::Undefined))
-                .collect::<Pairs>(),
-        );
-        let char_val = |c: char| {
-            let mut one = [0_u8; 4];
-            Value::str(c.encode_utf8(&mut one))
-        };
-        let mut chars = text.chars();
-        let mut next_cur = chars.next().map(char_val);
+        let mut next_cur = items.next();
         let mut prev = Value::Undefined;
         let mut i = 0usize;
         self.scopes.push(Vec::with_capacity(2));
@@ -998,7 +1044,7 @@ impl<'a> Machine<'a> {
                 self.scopes.pop();
                 return Err(e);
             }
-            next_cur = chars.next().map(char_val);
+            next_cur = items.next();
             let next = next_cur.clone().unwrap_or(Value::Undefined);
             let vals = [
                 int(i + 1),
@@ -1041,6 +1087,73 @@ impl<'a> Machine<'a> {
         }
         self.scopes.pop();
         Ok(Flow::Next)
+    }
+
+    fn eval_truthy(&mut self, expr: &Expr) -> Result<bool> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return fail("an expression nests too deeply");
+        }
+        self.eval_depth += 1;
+        let res = self.eval_truthy_inner(expr);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_truthy_inner(&mut self, expr: &Expr) -> Result<bool> {
+        let mut flips = false;
+        let mut cur = expr;
+        while let Expr::Not(inner) = cur {
+            self.tick()?;
+            flips = !flips;
+            cur = inner.as_ref();
+        }
+        let val = match cur {
+            Expr::And(_, _) => {
+                let mut parts = Vec::new();
+                let mut node = cur;
+                while let Expr::And(left, right) = node {
+                    parts.push(right.as_ref());
+                    node = left.as_ref();
+                }
+                let mut ok = self.eval_truthy(node)?;
+                for right in parts.into_iter().rev() {
+                    if !ok {
+                        break;
+                    }
+                    self.tick()?;
+                    ok = self.eval_truthy(right)?;
+                }
+                ok
+            }
+            Expr::Or(_, _) => {
+                let mut parts = Vec::new();
+                let mut node = cur;
+                while let Expr::Or(left, right) = node {
+                    parts.push(right.as_ref());
+                    node = left.as_ref();
+                }
+                let mut ok = self.eval_truthy(node)?;
+                for right in parts.into_iter().rev() {
+                    if ok {
+                        break;
+                    }
+                    self.tick()?;
+                    ok = self.eval_truthy(right)?;
+                }
+                ok
+            }
+            _ => {
+                if let Some((_, _, key)) = self.pending_str_target(cur) {
+                    self.tick()?;
+                    self.pending_strings
+                        .get(&key)
+                        .is_some_and(|entry| !entry.buf.is_empty())
+                } else {
+                    self.eval(cur)?.truthy()
+                }
+            }
+        };
+        Ok(if flips { !val } else { val })
     }
 
     fn given(&mut self, args: &Args) -> Result<Given> {
@@ -1100,12 +1213,55 @@ impl<'a> Machine<'a> {
                 self.record_nesting(&built)?;
                 built
             }
-            Expr::Attr(base, name) => {
-                let value = self.eval(base)?;
-                defined(&value, base)?;
-                attribute(self, &value, name)?
+            Expr::Attr(_, _) => {
+                let mut attrs = Vec::new();
+                let mut cur = expr;
+                while let Expr::Attr(base, name) = cur {
+                    attrs.push((base.as_ref(), name));
+                    cur = base.as_ref();
+                }
+                let mut value = self.eval(cur)?;
+                for (base, name) in attrs.into_iter().rev() {
+                    self.tick()?;
+                    defined(&value, base)?;
+                    value = attribute(self, &value, name)?;
+                }
+                value
             }
             Expr::Item(base, key) => {
+                if let Some((ns, attr, pkey)) = self.pending_str_target(base) {
+                    self.active_appends.push(ActiveAppend {
+                        ns_ptr: pkey.0,
+                        attr: attr.clone(),
+                        saved: None,
+                    });
+                    let key_res = self.eval(key);
+                    let saved = self.active_appends.pop().and_then(|e| e.saved);
+                    let key_val = key_res?;
+                    if saved.is_none() {
+                        if let Some(idx @ (0 | -1)) = key_val.integer() {
+                            if let Some(entry) = self
+                                .pending_strings
+                                .get(&pkey)
+                                .filter(|e| e.weak_ns.strong_count() > 0)
+                            {
+                                let ch = if idx == 0 {
+                                    entry.buf.chars().next()
+                                } else {
+                                    entry.buf.chars().next_back()
+                                };
+                                return Ok(ch
+                                    .map(|c| Value::str(c.to_string()))
+                                    .unwrap_or_default());
+                            }
+                        }
+                    }
+                    let val = match saved {
+                        Some(prev) => prev,
+                        None => attribute(self, &Value::Namespace(ns), &attr)?,
+                    };
+                    return item(self, &val, &key_val);
+                }
                 let value = self.eval(base)?;
                 defined(&value, base)?;
                 let key = self.eval(key)?;
@@ -1130,6 +1286,64 @@ impl<'a> Machine<'a> {
                 slice(self, &value, bounds)?
             }
             Expr::Call(callee, args) => {
+                if let Expr::Attr(obj, mname) = callee.as_ref() {
+                    if matches!(&**mname, "endswith" | "startswith") {
+                        if let Some((ns, attr, pkey)) = self.pending_str_target(obj) {
+                            self.active_appends.push(ActiveAppend {
+                                ns_ptr: pkey.0,
+                                attr: attr.clone(),
+                                saved: None,
+                            });
+                            let args_res = self.given(args);
+                            let saved = self.active_appends.pop().and_then(|e| e.saved);
+                            let given = args_res?;
+                            if saved.is_none()
+                                && self
+                                    .pending_strings
+                                    .get(&pkey)
+                                    .is_some_and(|e| e.weak_ns.strong_count() > 0)
+                            {
+                                self.enter_op(&[], Some(&given))?;
+                                let [wanted] = given.bind(mname, ["prefix"])?;
+                                let wanted_val = wanted.unwrap_or_default();
+                                let items = match &wanted_val {
+                                    Value::Tuple(several) => several.to_vec(),
+                                    _ => vec![wanted_val],
+                                };
+                                let mut needles = Vec::with_capacity(items.len());
+                                for one in &items {
+                                    match one {
+                                        Value::Str(s) => {
+                                            self.steps.charge(scan_work(s.len()))?;
+                                            needles.push(s.clone());
+                                        }
+                                        other => {
+                                            return fail(format!(
+                                                "{mname} takes a string, not {}",
+                                                other.kind()
+                                            ));
+                                        }
+                                    }
+                                }
+                                let found = self.pending_strings.get(&pkey).is_some_and(|entry| {
+                                    needles.iter().any(|needle| {
+                                        if &**mname == "startswith" {
+                                            entry.buf.starts_with(&**needle)
+                                        } else {
+                                            entry.buf.ends_with(&**needle)
+                                        }
+                                    })
+                                });
+                                return Ok(Value::Bool(found));
+                            }
+                            let receiver = match saved {
+                                Some(prev) => prev,
+                                None => attribute(self, &Value::Namespace(ns), &attr)?,
+                            };
+                            return builtins::method(self, &receiver, mname, given);
+                        }
+                    }
+                }
                 let function = self.eval(callee)?;
                 let args = self.given(args)?;
                 match &function {
@@ -1144,13 +1358,43 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            Expr::Filter(value, name, args) => {
-                let value = match value {
-                    Some(value) => self.eval(value)?,
-                    None => return fail(format!("the filter {name} has no value")),
+            Expr::Filter(_, _, _) => {
+                let mut stages = Vec::new();
+                let mut cur = expr;
+                while let Expr::Filter(Some(inner), name, args) = cur {
+                    stages.push((name, args));
+                    cur = inner.as_ref();
+                }
+                if let Expr::Filter(None, name, _) = cur {
+                    return fail(format!("the filter {name} has no value"));
+                }
+                let mut acc = if let Some((name, args)) = stages.last() {
+                    if matches!(&***name, "length" | "count")
+                        && args.positional.is_empty()
+                        && args.named.is_empty()
+                    {
+                        if let Some((_, _, pkey)) = self.pending_str_target(cur) {
+                            stages.pop();
+                            let len = self
+                                .pending_strings
+                                .get(&pkey)
+                                .map_or(0, |entry| entry.char_count);
+                            Value::Int(i64::try_from(len).unwrap_or(i64::MAX))
+                        } else {
+                            self.eval(cur)?
+                        }
+                    } else {
+                        self.eval(cur)?
+                    }
+                } else {
+                    self.eval(cur)?
                 };
-                let args = self.given(args)?;
-                builtins::filter(self, name, value, args)?
+                for (name, args) in stages.into_iter().rev() {
+                    self.tick()?;
+                    let args = self.given(args)?;
+                    acc = builtins::filter(self, name, acc, args)?;
+                }
+                acc
             }
             Expr::Test(value, name, args) => {
                 let value = self.eval(value)?;
@@ -1160,53 +1404,144 @@ impl<'a> Machine<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 Value::Bool(builtins::test(self, name, &value, &args)?)
             }
-            Expr::Not(value) => Value::Bool(!self.eval(value)?.truthy()),
-            Expr::Neg(value) => match self.eval(value)? {
-                Value::Float(x) => Value::Float(-x),
-                other => match other.integer().and_then(i64::checked_neg) {
-                    Some(n) => Value::Int(n),
-                    None => return fail(format!("{} has no negative", other.kind())),
-                },
-            },
-            Expr::Plus(value) => {
-                let value = self.eval(value)?;
-                if value.number().is_none() {
-                    return fail(format!("+ cannot stand before {}", value.kind()));
+            Expr::Not(_) => Value::Bool(self.eval_truthy_inner(expr)?),
+            Expr::Neg(_) | Expr::Plus(_) => {
+                let mut ops = Vec::new();
+                let mut cur = expr;
+                loop {
+                    match cur {
+                        Expr::Neg(inner) => {
+                            self.tick()?;
+                            ops.push(true);
+                            cur = inner.as_ref();
+                        }
+                        Expr::Plus(inner) => {
+                            self.tick()?;
+                            ops.push(false);
+                            cur = inner.as_ref();
+                        }
+                        _ => break,
+                    }
                 }
-                value
-            }
-            Expr::Binary(op, left, right) => {
-                let left = self.eval(left)?;
-                let right = self.eval(right)?;
-                binary(self, *op, &left, &right)?
-            }
-            Expr::And(left, right) => {
-                let left = self.eval(left)?;
-                if left.truthy() {
-                    self.eval(right)?
-                } else {
-                    left
+                let mut val = self.eval(cur)?;
+                for is_neg in ops.into_iter().rev() {
+                    if is_neg {
+                        val = match val {
+                            Value::Float(x) => Value::Float(-x),
+                            other => match other.integer().and_then(i64::checked_neg) {
+                                Some(n) => Value::Int(n),
+                                None => return fail(format!("{} has no negative", other.kind())),
+                            },
+                        };
+                    } else if val.number().is_none() {
+                        return fail(format!("+ cannot stand before {}", val.kind()));
+                    }
                 }
+                val
             }
-            Expr::Or(left, right) => {
-                let left = self.eval(left)?;
-                if left.truthy() {
-                    left
-                } else {
-                    self.eval(right)?
+            Expr::Binary(_, _, _) => {
+                let mut ops = Vec::new();
+                let mut cur = expr;
+                while let Expr::Binary(op, left, right) = cur {
+                    ops.push((*op, right.as_ref()));
+                    cur = left.as_ref();
                 }
+                let mut acc = self.eval(cur)?;
+                for (op, right) in ops.into_iter().rev() {
+                    self.tick()?;
+                    let rhs = self.eval(right)?;
+                    acc = binary(self, op, &acc, &rhs)?;
+                }
+                acc
             }
-            Expr::If(then, test, otherwise) => {
-                if self.eval(test)?.truthy() {
-                    self.eval(then)?
-                } else {
+            Expr::And(_, _) => {
+                let mut parts = Vec::new();
+                let mut cur = expr;
+                while let Expr::And(left, right) = cur {
+                    parts.push(right.as_ref());
+                    cur = left.as_ref();
+                }
+                let mut acc = self.eval(cur)?;
+                for right in parts.into_iter().rev() {
+                    if !acc.truthy() {
+                        return Ok(acc);
+                    }
+                    self.tick()?;
+                    acc = self.eval(right)?;
+                }
+                acc
+            }
+            Expr::Or(_, _) => {
+                let mut parts = Vec::new();
+                let mut cur = expr;
+                while let Expr::Or(left, right) = cur {
+                    parts.push(right.as_ref());
+                    cur = left.as_ref();
+                }
+                let mut acc = self.eval(cur)?;
+                for right in parts.into_iter().rev() {
+                    if acc.truthy() {
+                        return Ok(acc);
+                    }
+                    self.tick()?;
+                    acc = self.eval(right)?;
+                }
+                acc
+            }
+            Expr::If(_, _, _) => {
+                let mut cur = expr;
+                loop {
+                    let Expr::If(then, test, otherwise) = cur else {
+                        break self.eval(cur)?;
+                    };
+                    if self.eval_truthy(test)? {
+                        break self.eval(then)?;
+                    }
                     match otherwise {
-                        Some(otherwise) => self.eval(otherwise)?,
-                        None => Value::Undefined,
+                        Some(next) => {
+                            self.tick()?;
+                            cur = next.as_ref();
+                        }
+                        None => break Value::Undefined,
                     }
                 }
             }
             Expr::Compare(first, rest) => {
+                if rest.len() == 1 && matches!(rest[0].0, Compare::Eq | Compare::Ne) {
+                    if let Some((ns, attr, pkey)) = self.pending_str_target(first) {
+                        self.active_appends.push(ActiveAppend {
+                            ns_ptr: pkey.0,
+                            attr: attr.clone(),
+                            saved: None,
+                        });
+                        let rhs_res = self.eval(&rest[0].1);
+                        let saved = self.active_appends.pop().and_then(|e| e.saved);
+                        let rhs = rhs_res?;
+                        if saved.is_none() {
+                            if let Value::Str(ref s) = rhs {
+                                if s.is_empty() {
+                                    if let Some(entry) = self
+                                        .pending_strings
+                                        .get(&pkey)
+                                        .filter(|e| e.weak_ns.strong_count() > 0)
+                                    {
+                                        let eq = entry.buf.is_empty();
+                                        return Ok(Value::Bool(if rest[0].0 == Compare::Eq {
+                                            eq
+                                        } else {
+                                            !eq
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        let lhs = match saved {
+                            Some(prev) => prev,
+                            None => attribute(self, &Value::Namespace(ns), &attr)?,
+                        };
+                        return Ok(Value::Bool(compare(self, rest[0].0, &lhs, &rhs)?));
+                    }
+                }
                 let mut left = self.eval(first)?;
                 for (op, right) in rest {
                     let right = self.eval(right)?;
@@ -1315,7 +1650,7 @@ impl<'a> Machine<'a> {
         let initially_pending = self
             .pending_strings
             .get(&key)
-            .is_some_and(|(w, _)| w.strong_count() > 0);
+            .is_some_and(|e| e.weak_ns.strong_count() > 0);
         let initial_is_str = if initially_pending {
             true
         } else {
@@ -1363,7 +1698,7 @@ impl<'a> Machine<'a> {
             let pending_alive = self
                 .pending_strings
                 .get(&key)
-                .is_some_and(|(w, _)| w.strong_count() > 0);
+                .is_some_and(|e| e.weak_ns.strong_count() > 0);
             if initial_is_str {
                 let string_rhs_ok = vals
                     .iter()
@@ -1389,6 +1724,13 @@ impl<'a> Machine<'a> {
                         let added = parts
                             .iter()
                             .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+                        let added_chars = parts.iter().fold(0usize, |acc, s| {
+                            acc.saturating_add(if s.is_ascii() {
+                                s.len()
+                            } else {
+                                s.chars().count()
+                            })
+                        });
                         if !pending_alive {
                             let Some(existing) = ({
                                 let mut attrs = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1417,6 +1759,11 @@ impl<'a> Machine<'a> {
                                 assign(&mut attrs, attr, existing);
                                 return Err(err);
                             }
+                            let existing_chars = if arc.is_ascii() {
+                                arc.len()
+                            } else {
+                                arc.chars().count()
+                            };
                             let mut buf = String::with_capacity(total);
                             buf.push_str(arc);
                             for s in &parts {
@@ -1427,12 +1774,17 @@ impl<'a> Machine<'a> {
                             if self.pending_strings.len() >= self.next_alloc_prune {
                                 self.compact_live_bytes()?;
                             }
-                            if let Some((_, old)) = self
-                                .pending_strings
-                                .insert(key, (Arc::downgrade(&ns.0), buf))
-                            {
+                            if let Some(old) = self.pending_strings.insert(
+                                key,
+                                PendingString {
+                                    weak_ns: Arc::downgrade(&ns.0),
+                                    buf,
+                                    char_count: existing_chars.saturating_add(added_chars),
+                                    cached: None,
+                                },
+                            ) {
                                 self.pending_string_bytes =
-                                    self.pending_string_bytes.saturating_sub(old.capacity());
+                                    self.pending_string_bytes.saturating_sub(old.buf.capacity());
                             }
                             self.pending_string_bytes =
                                 self.pending_string_bytes.saturating_add(cap);
@@ -1442,21 +1794,25 @@ impl<'a> Machine<'a> {
                         let (cur_len, cur_cap) = self
                             .pending_strings
                             .get(&key)
-                            .map_or((0, 0), |(_, buf)| (buf.len(), buf.capacity()));
+                            .map_or((0, 0), |e| (e.buf.len(), e.buf.capacity()));
                         let new_len = cur_len.saturating_add(added);
                         if new_len > MAX_OUTPUT {
                             return fail("a text is too long");
                         }
                         self.steps.charge(alloc_work(added))?;
+                        if let Some(entry) = self.pending_strings.get_mut(&key) {
+                            entry.cached = None;
+                        }
                         let growth_check = if new_len > cur_cap { new_len } else { added };
                         self.check_live_budget(growth_check)?;
                         let mut grew = false;
-                        if let Some((_, buf)) = self.pending_strings.get_mut(&key) {
-                            let old_cap = buf.capacity();
+                        if let Some(entry) = self.pending_strings.get_mut(&key) {
+                            let old_cap = entry.buf.capacity();
                             for s in &parts {
-                                buf.push_str(s);
+                                entry.buf.push_str(s);
                             }
-                            let new_cap = buf.capacity();
+                            entry.char_count = entry.char_count.saturating_add(added_chars);
+                            let new_cap = entry.buf.capacity();
                             if new_cap != old_cap {
                                 grew = new_cap > old_cap;
                                 self.pending_string_bytes = self
@@ -1614,10 +1970,8 @@ pub(super) fn lookup_dict<'a>(
 ) -> Result<Option<&'a Value>> {
     steps.charge(pairs.len())?;
     for (k, v) in pairs {
-        if !std::ptr::eq(k.as_ptr(), name.as_ptr()) {
-            steps.charge(k.len().min(name.len()) / 16)?;
-        }
-        if &**k == name {
+        steps.charge(alloc_work(k.len().min(name.len())))?;
+        if (std::ptr::eq(k.as_ptr(), name.as_ptr()) && k.len() == name.len()) || &**k == name {
             return Ok(Some(v));
         }
     }
@@ -1668,7 +2022,9 @@ pub(super) fn attribute(
     }
     match value {
         Value::Namespace(ns) => {
-            machine.flush_pending_string(ns, name)?;
+            if let Some(val) = machine.read_pending_string(ns, name)? {
+                return Ok(val);
+            }
             let attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
             Ok(lookup_dict(&attributes, name, &mut machine.steps)?
                 .cloned()
@@ -1737,11 +2093,12 @@ fn slice(
     machine.enter_op(&[value], None)?;
     let out = slice_inner(machine, value, [start, stop, step])?;
     machine.leave_op(&out)?;
-    if matches!(value, Value::List(_) | Value::Tuple(_))
-        && (out.as_list().is_some_and(<[Value]>::is_empty)
-            || machine.clean_height_of(value) == Some(1))
-    {
-        machine.set_clean_height(&out, 1);
+    if matches!(value, Value::List(_) | Value::Tuple(_)) {
+        if out.as_list().is_some_and(<[Value]>::is_empty) {
+            machine.set_clean_height(&out, 1);
+        } else if let Some(h) = machine.clean_height_of(value) {
+            machine.set_clean_height(&out, h);
+        }
     }
     Ok(out)
 }

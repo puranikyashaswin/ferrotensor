@@ -10,8 +10,9 @@ type Result<T> = std::result::Result<T, TemplateError>;
 
 /// How deep expressions and blocks may nest, which bounds the parser's stack.
 const MAX_DEPTH: usize = 60;
-/// Maximum flat operator/postfix/filter chain length and total expression AST height,
-/// bounding both recursive evaluation and `Drop` stack usage.
+/// Maximum flat operator/postfix/filter chain length and total expression AST
+/// height, bounding `Drop` stack usage (flat chains evaluate iteratively;
+/// nested expressions and blocks are bounded at runtime by `MAX_EVAL_DEPTH = 128`).
 const MAX_CHAIN: usize = 256;
 
 fn check_expr_depth(expr: &Expr, depth: usize, line: usize) -> Result<()> {
