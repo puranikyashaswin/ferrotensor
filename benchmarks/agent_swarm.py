@@ -344,6 +344,8 @@ def run_round(options: argparse.Namespace, round_index: int, size: int) -> dict:
     waiting = [result["speed_with_waiting"] for result in results if result["speed_with_waiting"]]
     turns = [turn for result in results for turn in result["turns"]]
     waits = [turn for turn in turns if turn["first_text_seconds"] is not None]
+    # A failed request has no counts and says nothing about the server's.
+    sources = {turn["tokens_counted_from"] for turn in turns if not turn["error"]}
     return {
         "agents": size,
         "finished": sum(result["finished"] for result in results),
@@ -358,7 +360,7 @@ def run_round(options: argparse.Namespace, round_index: int, size: int) -> dict:
         "first_text_later_turns": spread([t["first_text_seconds"] for t in waits if t["turn"] > 1]),
         "prompt_tokens": sum(result["prompt_tokens"] for result in results),
         "new_tokens": sum(result["new_tokens"] for result in results),
-        "tokens_counted_from": "chunks" if any(t["tokens_counted_from"] == "chunks" for t in turns) else "usage",
+        "tokens_counted_from": "chunks" if "chunks" in sources else "usage",
         "failures": [
             {"agent": result["agent"], "turn": turn["turn"], "reason": turn["error"]}
             for result in results

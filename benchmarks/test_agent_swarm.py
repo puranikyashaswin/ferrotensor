@@ -134,6 +134,7 @@ class AgentSwarm(unittest.TestCase):
                 self.assertEqual((one["failures"][0]["agent"], one["failures"][0]["turn"]), (2, 1))
                 self.assertIn(reason, one["failures"][0]["reason"])
                 self.assertIn("failed: 3 agents, agent 2, turn 1", printed)
+                self.assertNotIn("no token counts", printed)
                 self.assertIsNone(one["slowest"])
 
     def test_without_usage_the_pieces_count(self):
