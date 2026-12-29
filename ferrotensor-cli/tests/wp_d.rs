@@ -78,9 +78,9 @@ fn every_row_is_counted_with_its_reason() {
     let lines_a = [
         // Line 1, after a byte order mark: kept.
         row("Name a colour.", "Blue."),
-        // 2 and 3: the same text after DataTrove's normalisation (case, punctuation, spaces).
-        row("name a colour", "blue"),
-        row("NAME   a colour!", "Blue"),
+        // 2 and 3: the same text but for its whitespace.
+        row(" Name  a colour. ", "Blue."),
+        row("Name a\tcolour.", " Blue.\n"),
         // 4: not JSON.
         "{\"prompt\": \"cut off".to_string(),
         // 5: blank, not a row.
@@ -113,7 +113,7 @@ fn every_row_is_counted_with_its_reason() {
     std::fs::write(&empty, "").expect("write empty.jsonl");
     let b = dir.path().join("b.json");
     let rows_b = serde_json::json!([
-        {"prompt": "Name a colour", "response": "blue."},
+        {"prompt": "Name a colour.", "response": "Blue. "},
         {"prompt": "What is two and two?", "response": "Four."}
     ]);
     std::fs::write(&b, rows_b.to_string()).expect("write b.json");
@@ -223,7 +223,7 @@ fn word(mut n: usize) -> String {
 }
 
 /// 3,000 groups of rows, more than one chunk of the reader; a group whose number is a multiple
-/// of 3 or 7 has two more rows that normalise to the same text.
+/// of 3 or 7 has two more rows that differ from the first only in whitespace.
 fn many_rows(path: &Path) -> usize {
     let mut out = String::new();
     for g in 0..3000 {
@@ -235,13 +235,13 @@ fn many_rows(path: &Path) -> usize {
         out.push('\n');
         if g % 3 == 0 || g % 7 == 0 {
             out.push_str(&row(
-                &format!("TELL ME ABOUT {w}"),
-                &format!("{w}: is a word"),
+                &format!("Tell  me about {w}."),
+                &format!("{w} is a word. "),
             ));
             out.push('\n');
             out.push_str(&row(
-                &format!("tell me about {w}?!"),
-                &format!("{w} is  a word"),
+                &format!("Tell me\tabout {w}."),
+                &format!(" {w} is a word."),
             ));
             out.push('\n');
         }
@@ -314,12 +314,39 @@ fn no_duplicate_lies_on_both_sides_of_the_split() {
 }
 
 #[test]
+fn rows_that_differ_in_numbers_case_punctuation_or_accents_all_stay() {
+    let dir = common::TempDir::new("wp-d-differ");
+    let input = dir.path().join("rows.jsonl");
+    let pairs = [
+        ("Calculate the sum of 2+2.", "4"),
+        ("Calculate the sum of 8+5.", "13"),
+        ("Add 1,250 and 3.", "1,253"),
+        ("Add 1,251 and 3.", "1,254"),
+        ("Write true in Python.", "True"),
+        ("Write TRUE in Python.", "TRUE"),
+        ("Is x<y?", "x<y"),
+        ("Is x>y?", "x>y"),
+        ("Simplify x+1.", "x+1"),
+        ("Simplify x-1.", "x-1"),
+        ("¿Qué es un año?", "Doce meses."),
+        ("¿Qué es un ano?", "Doce meses."),
+    ];
+    let lines: Vec<String> = pairs.iter().map(|(p, r)| row(p, r)).collect();
+    std::fs::write(&input, lines.join("\n")).expect("write rows");
+    let out = dir.path().join("out");
+    let report = data(&[&input], &out, &["--eval-fraction", "0"]);
+    assert_eq!(report["exact_duplicates"], 0, "{report}");
+    assert_eq!(report["written_train"], pairs.len(), "{report}");
+}
+
+#[test]
 fn documents_become_text_lines() {
     let dir = common::TempDir::new("wp-d-docs");
     let txt = dir.path().join("docs.txt");
+    // Documents are compared as DataTrove compares them, but numbers count.
     std::fs::write(
         &txt,
-        "First document.\n\nSecond, document!\nsecond document\nThird one.\n",
+        "First document.\n\nSecond, document!\nsecond document\nThird one.\nPage 1 of 2.\nPage 2 of 2.\n",
     )
     .expect("write docs.txt");
     let jsonl = dir.path().join("more.jsonl");
@@ -340,7 +367,7 @@ fn documents_become_text_lines() {
     assert_eq!(report["invalid_reasons"]["other_kind"], 1);
     assert_eq!(
         std::fs::read_to_string(out.join("train.txt")).expect("train.txt"),
-        "First document.\nSecond, document!\nThird one.\nFourth\nwith a line break.\n"
+        "First document.\nSecond, document!\nThird one.\nPage 1 of 2.\nPage 2 of 2.\nFourth\nwith a line break.\n"
     );
 }
 

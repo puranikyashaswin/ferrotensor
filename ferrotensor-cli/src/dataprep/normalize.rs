@@ -1,13 +1,17 @@
-//! DataTrove 0.11.0's `simplify_text` with its default `TextNormConfig`: the text that exact
-//! duplicates are hashed on and MinHash shingles are cut from.
+//! The text that exact duplicates are hashed on and MinHash shingles are cut from: DataTrove
+//! 0.11.0's `simplify_text`, with `TextNormConfig(norm_numbers=False)` for documents and only
+//! the whitespace step for rows of a prompt and a response.
 //!
-//! The steps run in DataTrove's order: Python's `str.lower`, numbers to `0`, punctuation to
-//! spaces, whitespace stripped and collapsed, NFD with the nonspacing marks left out, and a last
-//! strip. The Unicode data comes from the Python and `regex` that DataTrove runs on
-//! (`tables.rs`), so a character lowers, splits and decomposes as it does there.
+//! For documents the steps run in DataTrove's order: Python's `str.lower`, punctuation to
+//! spaces, whitespace stripped and collapsed, NFD with the nonspacing marks left out, and a
+//! last strip. Numbers stay: with DataTrove's default every number is `0`, and "the sum of
+//! 8+5" is a duplicate of "the sum of 2+2". Rows keep case, punctuation and accents too,
+//! since `x < y` and `x > y`, or `TRUE` and `True`, are different answers. The Unicode data
+//! comes from the Python that DataTrove runs on (`tables.rs`), so a character lowers, splits
+//! and decomposes as it does there.
 
 use super::tables::{
-    CASED, CASE_IGNORABLE, DECIMAL, DECOMPOSE, LOWER, NONSPACING, NON_STARTER, PUNCTUATION,
+    CASED, CASE_IGNORABLE, DECOMPOSE, LOWER, NONSPACING, NON_STARTER, PUNCTUATION,
     SPACING_NON_STARTER, WHITESPACE,
 };
 
@@ -19,14 +23,6 @@ fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
 
 fn is_space(c: char) -> bool {
     in_ranges(WHITESPACE, c)
-}
-
-fn is_decimal(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_digit()
-    } else {
-        in_ranges(DECIMAL, c)
-    }
 }
 
 /// The one-character `str.lower` of `c`, or `c`.
@@ -79,41 +75,16 @@ fn lower(chars: &[char]) -> Vec<char> {
     out
 }
 
-/// `\p{Nd}+([.,،٫⎖⎗⎘]\p{Nd}+)?` to `0`.
-fn numbers(chars: &[char]) -> Vec<char> {
-    const SEPARATORS: [char; 7] = [
-        '.', ',', '\u{60c}', '\u{66b}', '\u{2396}', '\u{2397}', '\u{2398}',
-    ];
-    let digits_from = |mut j: usize| {
-        while j < chars.len() && is_decimal(chars[j]) {
-            j += 1;
-        }
-        j
-    };
-    let mut out = Vec::with_capacity(chars.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if !is_decimal(chars[i]) {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let mut j = digits_from(i);
-        if j + 1 < chars.len() && SEPARATORS.contains(&chars[j]) && is_decimal(chars[j + 1]) {
-            j = digits_from(j + 1);
-        }
-        out.push('0');
-        i = j;
-    }
-    out
-}
-
-/// Punctuation to spaces, then `\s+` to one space with the ends stripped.
-fn punctuation_and_space(chars: &[char]) -> Vec<char> {
+/// `\s+` to one space with the ends stripped, punctuation first made a space when `punctuation`.
+fn collapse_space(chars: &[char], punctuation: bool) -> Vec<char> {
     let mut out = Vec::with_capacity(chars.len());
     let mut pending_space = false;
     for &c in chars {
-        let c = if in_ranges(PUNCTUATION, c) { ' ' } else { c };
+        let c = if punctuation && in_ranges(PUNCTUATION, c) {
+            ' '
+        } else {
+            c
+        };
         if is_space(c) {
             pending_space = !out.is_empty();
         } else {
@@ -199,33 +170,62 @@ fn decompose_without_marks(chars: &[char]) -> String {
     out
 }
 
-/// `simplify_text(text)` of DataTrove 0.11.0 with the default `TextNormConfig`.
-pub(crate) fn simplify(text: &str) -> String {
+/// Which of DataTrove's normalisation steps run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Norm {
+    /// Whitespace only: `TextNormConfig(lowercase=False, remove_punctuation=False,
+    /// norm_unicode_diacritics=False, norm_numbers=False)`.
+    Rows,
+    /// `TextNormConfig(norm_numbers=False)`.
+    Documents,
+}
+
+/// DataTrove 0.11.0's `simplify_text(text, config)` with the config of `norm`.
+pub(crate) fn simplify(text: &str, norm: Norm) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let chars = punctuation_and_space(&numbers(&lower(&chars)));
-    let out = decompose_without_marks(&chars);
-    out.trim_matches(is_space).to_string()
+    match norm {
+        Norm::Rows => collapse_space(&chars, false).into_iter().collect(),
+        Norm::Documents => {
+            let out = decompose_without_marks(&collapse_space(&lower(&chars), true));
+            out.trim_matches(is_space).to_string()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::simplify;
+    use super::{simplify, Norm};
 
     #[test]
     fn follows_datatrove_on_its_steps() {
-        // Each expected value is DataTrove 0.11.0's simplify_text on Python 3.14.11.
-        assert_eq!(simplify("  Hello,   WORLD!\n"), "hello world");
-        assert_eq!(simplify("Price: 1,234.50 or 3.14.15"), "price 0 0 or 0 0");
-        assert_eq!(simplify("Ünïcödé café"), "unicode cafe");
-        assert_eq!(simplify("ΟΔΟΣ Σ"), "οδος σ");
-        assert_eq!(simplify("İstanbul"), "istanbul");
+        // Each expected value is DataTrove 0.11.0's simplify_text on Python 3.14.11 with
+        // TextNormConfig(norm_numbers=False), and for rows also lowercase,
+        // remove_punctuation and norm_unicode_diacritics False.
+        let cases = [
+            ("  Hello,   WORLD!\n", "hello world", "Hello, WORLD!"),
+            (
+                "Sum of 8+5 is 1,234.5",
+                "sum of 8 5 is 1 234 5",
+                "Sum of 8+5 is 1,234.5",
+            ),
+            ("Ünïcödé café", "unicode cafe", "Ünïcödé café"),
+            ("ΟΔΟΣ Σ", "οδος σ", "ΟΔΟΣ Σ"),
+            ("İstanbul", "istanbul", "İstanbul"),
+            ("a \u{301} b", "a  b", "a \u{301} b"),
+            (
+                "tab\there\u{3000}and\u{1c}fs",
+                "tab here and fs",
+                "tab here and fs",
+            ),
+            ("‘quoted’ x<y", "‘quoted x y", "‘quoted’ x<y"),
+        ];
+        for (text, document, row) in cases {
+            assert_eq!(simplify(text, Norm::Documents), document, "{text:?}");
+            assert_eq!(simplify(text, Norm::Rows), row, "{text:?}");
+        }
         assert_eq!(
-            simplify("한국어"),
+            simplify("한국어", Norm::Documents),
             "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}\u{110b}\u{1165}"
         );
-        assert_eq!(simplify("a \u{301} b"), "a  b");
-        assert_eq!(simplify("\u{663}\u{664}\u{66b}\u{665} x"), "0 x");
-        assert_eq!(simplify("tab\there\u{3000}and\u{1c}fs"), "tab here and fs");
-        assert_eq!(simplify("‘quoted’"), "‘quoted");
     }
 }

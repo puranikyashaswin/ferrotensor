@@ -441,14 +441,17 @@ ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.j
   reads one), `other_kind` and `broken_text` (U+FFFD, the mark of a wrong
   decoding, or a control character other than tab, line feed and carriage
   return). A blank line is not a row; `blank_lines` counts them.
-- Exact duplicates: two rows are the same when DataTrove 0.11.0's
-  `simplify_text` gives the same text for them (lower case, every number
-  `0`, punctuation to spaces, whitespace collapsed, accents removed) and
-  that text has the same XXH64 hash, as in DataTrove's exact deduplication
-  with that text. For a row the text is the prompt and the response on two
-  lines; the system prompt is left out, since many rows share one. The
-  first row of a cluster is kept. Rows that differ only in their numbers
-  are duplicates by this rule.
+- Exact duplicates have the same XXH64 hash of their normalised text, as in
+  DataTrove 0.11.0's exact deduplication with `simplify_text` and that
+  setting. Rows of a prompt and a response are compared on the prompt and the
+  response on two lines (the system prompt is left out, since many rows share
+  one) with only the whitespace collapsed: case, punctuation, accents and
+  numbers count, as `x < y` and `x > y`, or `TRUE` and `True`, are different
+  answers. Documents are compared as DataTrove compares them, in lower case,
+  with punctuation made spaces, whitespace collapsed and accents removed
+  (`TextNormConfig(norm_numbers=False)`), but numbers count there too: with
+  DataTrove's default every number is `0`, and "the sum of 8+5" is a
+  duplicate of "the sum of 2+2". The first row of a cluster is kept.
 - The split is seeded: the same input, settings and seed give the same bytes
   in every file, with any `--threads` (default: all cores). The held-out
   share is `--eval-fraction` of the kept rows, rounded. A row's side comes

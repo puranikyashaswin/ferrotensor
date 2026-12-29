@@ -3,7 +3,7 @@
 //!
 //! A row goes through the steps in this order and stops at the first that drops it: it is read
 //! (or counted as invalid, with its reason), its length is checked, exact duplicates by a hash
-//! of DataTrove's normalised text are dropped, and the rest is split by the seed. The steps
+//! of its normalised text are dropped, and the rest is split by the seed. The steps
 //! keep a few numbers per row, not its text, so memory follows the number of rows; the text is
 //! read again from the files when the kept rows are written.
 
@@ -16,6 +16,7 @@ mod xxh64;
 use crate::{print_json, unmet, Result};
 use clap::Args;
 use input::{Chunk, Format, InputFile, Invalid, Kind, Record};
+use normalize::Norm;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -109,7 +110,11 @@ fn judge(record: &Record, limits: Limits) -> (Fate, u64) {
     if limits.max_chars.is_some_and(|max| chars > max) {
         return (Fate::TooLong, 0);
     }
-    let hash = xxh64::xxh64(normalize::simplify(&text).as_bytes());
+    let norm = match record {
+        Record::Exchange { .. } => Norm::Rows,
+        Record::Document(_) => Norm::Documents,
+    };
+    let hash = xxh64::xxh64(normalize::simplify(&text, norm).as_bytes());
     (Fate::Kept, hash)
 }
 
