@@ -1078,9 +1078,17 @@ pub(crate) fn load_validated_checkpoint(
     source.check_not_pre_quantized(&config)?;
     let family = family_spec(&config)
         .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
-    if family.architecture == Architecture::Opt {
+    if matches!(
+        family.architecture,
+        Architecture::GptNeo | Architecture::Opt
+    ) {
+        let name = if family.architecture == Architecture::GptNeo {
+            "gpt_neo"
+        } else {
+            "opt"
+        };
         return Err(crate::unmet(format!(
-            "{}: plan and finetune do not support opt models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            "{}: plan and finetune do not support {name} models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
             source.config_label().display()
         )));
     }
@@ -2661,6 +2669,39 @@ mod tests {
             .expect("opt must be refused");
         assert!(err.is::<crate::Unmet>(), "{err}");
         assert!(err.to_string().contains("opt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_neo_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-gpt-neo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neo",
+                "hidden_size": 16,
+                "intermediate_size": null,
+                "num_heads": 4,
+                "num_layers": 2,
+                "max_position_embeddings": 64,
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 4,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("gpt_neo must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("gpt_neo"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

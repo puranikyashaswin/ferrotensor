@@ -29,6 +29,13 @@
 //!   code that matches adapter names to checkpoint tensors (`merge`) does
 //!   not find a weight with the wrong layout. The `attn.bias` and
 //!   `attn.masked_bias` buffers of old checkpoints are never read.
+//! * **GPT-Neo** (`model_type` `gpt_neo`, see [`family_spec`]): LayerNorm with
+//!   a bias, learned position embeddings, no RoPE, unscaled attention scores
+//!   (`1.0`), per-layer global or local causal attention, standard `[out, in]`
+//!   weights named `attn.attention.{q_proj,k_proj,v_proj}` (no bias),
+//!   `attn.attention.out_proj` (with bias) and `mlp.{c_fc,c_proj}` (with bias),
+//!   and optional `transformer.` prefix. The `attn.attention.bias` and
+//!   `attn.attention.masked_bias` buffers are never read.
 //! * **OPT** (`model_type` `opt`, see [`family_spec`]): LayerNorm with a bias,
 //!   learned position embeddings with fixed offset 2 (`max_position_embeddings + 2`
 //!   rows), no RoPE, separate `self_attn.{q,k,v,out}_proj` and plain
@@ -1141,12 +1148,16 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
-    /// The learned position table (`{ckpt_prefix}wpe.weight` for GPT-2,
-    /// `{ckpt_prefix}decoder.embed_positions.weight` for OPT),
+    /// The learned position table (`{ckpt_prefix}wpe.weight` for GPT-2 and
+    /// GPT-Neo, `{ckpt_prefix}decoder.embed_positions.weight` for OPT),
     /// `[max_positions + offset, hidden]`, as an f32 tensor.
     fn load_positions(&self, spec: &FamilySpec, ckpt_prefix: &str) -> Result<Tensor> {
         let offset = spec.position_offset();
         let (name, limit_key) = match spec.architecture {
+            Architecture::GptNeo => (
+                format!("{ckpt_prefix}wpe.weight"),
+                "max_position_embeddings",
+            ),
             Architecture::Opt => (
                 format!("{ckpt_prefix}decoder.embed_positions.weight"),
                 "max_position_embeddings",
@@ -1186,14 +1197,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
     }
 
-    /// The checkpoint's prefix for GPT-2 (`transformer.` or empty) or OPT
-    /// (`model.` or empty).
+    /// The checkpoint's prefix for GPT-2 and GPT-Neo (`transformer.` or empty)
+    /// or OPT (`model.` or empty).
     fn family_prefix(&self, arch: Architecture) -> Result<&'static str> {
         match arch {
             Architecture::Gpt2 => self.optional_prefix(
                 "transformer.",
                 "wte.weight",
                 "no GPT-2 token embedding (transformer.wte.weight or wte.weight)",
+            ),
+            Architecture::GptNeo => self.optional_prefix(
+                "transformer.",
+                "wte.weight",
+                "no GPT-Neo token embedding (transformer.wte.weight or wte.weight)",
             ),
             Architecture::Opt => self.optional_prefix(
                 "model.",
@@ -1304,7 +1320,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let ckpt_prefix = self.family_prefix(arch)?;
         let embed_name = match arch {
-            Architecture::Gpt2 => format!("{ckpt_prefix}wte"),
+            Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
             Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
             Architecture::Llama | Architecture::Lfm2 => "model.embed_tokens".to_string(),
         };
@@ -1313,9 +1329,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
         for i in 0..n_layers {
             layers.push(match arch {
                 Architecture::Gpt2 => self.build_gpt2_layer(&spec, ckpt_prefix, i)?,
-                Architecture::Llama | Architecture::Lfm2 | Architecture::Opt => {
-                    self.build_layer(&spec, ckpt_prefix, i)?
-                }
+                Architecture::Llama
+                | Architecture::Lfm2
+                | Architecture::GptNeo
+                | Architecture::Opt => self.build_layer(&spec, ckpt_prefix, i)?,
             });
         }
 
@@ -1658,6 +1675,29 @@ mod tests {
             "layers",
             "model.decoder.layers.0.self_attn.out_proj.weight"
         ));
+    }
+
+    #[test]
+    fn gpt_neo_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.out_proj.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.c_fc.weight",
+            "model.layers.0.mlp.c_proj.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+        assert!(module_matches("embed", "model.embed_positions.weight"));
     }
 
     /// The linear weights of a three-layer Llama model and an LFM2 block.
