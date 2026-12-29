@@ -57,6 +57,22 @@ first text and every failed request. The texts are made up, so it measures load
 and speed and does not show whether a model solves a task. It needs Python 3.9
 or newer and no packages.
 
+`agent_jobs.py` gives the agents real work: each one repairs faults in modules of
+the Python standard library with five file tools, until its context is near
+`--max-context`, and a new agent takes its place for the whole of `--minutes`.
+Some agents leave in the middle of a reply. It reports the slowest and the median
+agent, the first and the last ten minutes, the wait for the first text by prompt
+size, cached tokens, peak memory and the number of tickets solved.
+
+```bash
+python3 benchmarks/agent_jobs.py --url http://127.0.0.1:8080 --agents 8 --minutes 30 --no-sandbox --out jobs.json
+python3 benchmarks/agent_jobs.py --url http://127.0.0.1:8080 --one-at-a-time --jobs 8 --no-sandbox
+```
+
+The checks run code that the model wrote, so it wants a command that shuts them in
+(`--sandbox`), or `--no-sandbox` on a machine that may be thrown away. `--tools text` is for servers that take no
+`tools` field, `--history dropped` leaves the reasoning out of earlier turns.
+
 ## How it measures
 
 Each case first runs 3 warm-up calls. It then dispatches the kernel in batches
