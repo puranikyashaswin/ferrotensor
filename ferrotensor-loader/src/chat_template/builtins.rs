@@ -4,11 +4,14 @@
 //! is silently wrong.
 
 use super::eval::{
-    binary, compare, fail, order, Given, Machine, Result, MAX_COLLECTION, MAX_OUTPUT,
+    binary, compare, fail, lookup_dict, order, upsert_dict, Given, Machine, Result, MAX_COLLECTION,
+    MAX_OUTPUT, STEP,
 };
 use super::parse::{Binary, Compare};
 use super::value::{JsonStyle, Pairs, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// The most numbers `range` gives, as in Jinja2's sandbox.
@@ -57,36 +60,54 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 }
 
 pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result<Value> {
+    machine.enter_op(&[], Some(&args))?;
+    let out = call_inner(machine, name, args)?;
+    machine.leave_op(&out)?;
+    if name == "range" {
+        machine.set_clean_height(&out, 1);
+    }
+    Ok(out)
+}
+
+fn call_inner(machine: &mut Machine<'_>, name: &str, args: Given) -> Result<Value> {
     match name {
         "raise_exception" => {
             let [message] = args.bind(name, ["message"])?;
-            fail(message.unwrap_or_default().display())
+            fail(
+                message
+                    .unwrap_or_default()
+                    .display_bounded(MAX_OUTPUT, &mut machine.steps)?,
+            )
         }
         "strftime_now" => {
             let [format] = args.bind(name, ["format"])?;
             let format = text(format.unwrap_or_default(), name)?;
-            Ok(Value::str(strftime(&format, machine.now())?))
+            Ok(Value::str(strftime(machine, &format, machine.now())?))
         }
         "namespace" | "dict" => {
             let mut pairs = Pairs::new();
+            let mut bytes = 0usize;
             for value in args.positional {
                 match &value {
-                    Value::Dict(given) => pairs.extend(given.iter().cloned()),
+                    Value::Dict(given) => {
+                        for (k, v) in given.iter() {
+                            upsert_dict(machine, &mut pairs, &mut bytes, k.clone(), v.clone())?;
+                        }
+                    }
                     other => return fail(format!("{name} takes a mapping, not {}", other.kind())),
                 }
             }
             for (key, value) in args.named {
-                match pairs.iter_mut().find(|(k, _)| *k == key) {
-                    Some(slot) => slot.1 = value,
-                    None => pairs.push((key, value)),
-                }
+                upsert_dict(machine, &mut pairs, &mut bytes, key, value)?;
             }
             let built = if name == "dict" {
-                Value::dict(pairs)
+                let d = Value::Dict(Arc::new(pairs));
+                machine.track_value(&d)?;
+                d
             } else {
-                machine.new_namespace(pairs)
+                machine.new_namespace(pairs)?
             };
-            built.check_nesting(None)?;
+            machine.record_nesting(&built)?;
             Ok(built)
         }
         "range" => {
@@ -115,7 +136,7 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
 }
 
 /// The date of `seconds` since 1970 in UTC, as `strftime` writes `format`.
-fn strftime(format: &str, seconds: u64) -> Result<String> {
+fn strftime(machine: &mut Machine<'_>, format: &str, seconds: u64) -> Result<String> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -175,9 +196,22 @@ fn strftime(format: &str, seconds: u64) -> Result<String> {
     let twelve = (hour + 11) % 12 + 1;
     let mut out = String::new();
     let mut chars = format.chars();
+    let push_piece = |machine: &mut Machine<'_>, out: &mut String, piece: &str| -> Result<()> {
+        let next = out.len().saturating_add(piece.len());
+        if next > MAX_OUTPUT {
+            return fail("a text is too long");
+        }
+        if next > out.capacity() {
+            machine.check_live_budget(next)?;
+        }
+        out.push_str(piece);
+        Ok(())
+    };
     while let Some(c) = chars.next() {
+        machine.steps.charge(16)?;
         if c != '%' {
-            out.push(c);
+            let mut one = [0_u8; 4];
+            push_piece(machine, &mut out, c.encode_utf8(&mut one))?;
             continue;
         }
         let mut code = chars.next().unwrap_or('%');
@@ -193,30 +227,31 @@ fn strftime(format: &str, seconds: u64) -> Result<String> {
                 format!("{n:02}")
             }
         };
-        out.push_str(&match code {
-            'Y' => year.to_string(),
-            'y' => two(year % 100),
-            'm' => two(month as u64),
-            'd' => two(day),
-            'e' => format!("{day:2}"),
-            'B' => name.to_string(),
-            'b' | 'h' => name[..3].to_string(),
-            'A' => weekday.to_string(),
-            'a' => weekday[..3].to_string(),
-            'H' => two(hour),
-            'I' => two(twelve),
-            'M' => two(minute),
-            'S' => two(second),
-            'p' => if hour < 12 { "AM" } else { "PM" }.to_string(),
-            'j' if bare => day_of_year.to_string(),
-            'j' => format!("{day_of_year:03}"),
-            'F' => format!("{year}-{month:02}-{day:02}"),
-            'T' => format!("{hour:02}:{minute:02}:{second:02}"),
-            'Z' => "UTC".to_string(),
-            'z' => "+0000".to_string(),
-            '%' => "%".to_string(),
+        let piece: Cow<'_, str> = match code {
+            'Y' => Cow::Owned(year.to_string()),
+            'y' => Cow::Owned(two(year % 100)),
+            'm' => Cow::Owned(two(month as u64)),
+            'd' => Cow::Owned(two(day)),
+            'e' => Cow::Owned(format!("{day:2}")),
+            'B' => Cow::Borrowed(name),
+            'b' | 'h' => Cow::Borrowed(&name[..3]),
+            'A' => Cow::Borrowed(weekday),
+            'a' => Cow::Borrowed(&weekday[..3]),
+            'H' => Cow::Owned(two(hour)),
+            'I' => Cow::Owned(two(twelve)),
+            'M' => Cow::Owned(two(minute)),
+            'S' => Cow::Owned(two(second)),
+            'p' => Cow::Borrowed(if hour < 12 { "AM" } else { "PM" }),
+            'j' if bare => Cow::Owned(day_of_year.to_string()),
+            'j' => Cow::Owned(format!("{day_of_year:03}")),
+            'F' => Cow::Owned(format!("{year}-{month:02}-{day:02}")),
+            'T' => Cow::Owned(format!("{hour:02}:{minute:02}:{second:02}")),
+            'Z' => Cow::Borrowed("UTC"),
+            'z' => Cow::Borrowed("+0000"),
+            '%' => Cow::Borrowed("%"),
             other => return fail(format!("strftime_now does not know %{other}")),
-        });
+        };
+        push_piece(machine, &mut out, &piece)?;
     }
     Ok(out)
 }
@@ -268,20 +303,43 @@ pub(super) fn has_method(value: &Value, name: &str) -> bool {
     }
 }
 
-pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
+pub(super) fn method(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    name: &str,
+    args: Given,
+) -> Result<Value> {
+    machine.enter_op(&[value], Some(&args))?;
+    let out = method_inner(machine, value, name, args)?;
+    machine.leave_op(&out)?;
+    if matches!(name, "split" | "rsplit" | "splitlines" | "keys") {
+        machine.set_clean_height(&out, 1);
+    }
+    Ok(out)
+}
+
+fn method_inner(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    name: &str,
+    args: Given,
+) -> Result<Value> {
     match value {
-        Value::Str(s) => string_method(s, name, args),
+        Value::Str(s) => string_method(machine, s, name, args),
         Value::Dict(pairs) => match name {
             "items" => {
                 let [] = args.bind(name, [])?;
-                items(pairs)
+                items(machine, pairs)
             }
-            "keys" => Ok(Value::list(value.items()?)),
+            "keys" => Ok(Value::list(machine.items_of(value)?)),
             "values" => Ok(Value::list(pairs.iter().map(|(_, v)| v.clone()).collect())),
             "get" => {
                 let [key, default] = args.bind(name, ["key", "default"])?;
                 let key = key.unwrap_or_default();
-                let found = key.as_str().and_then(|key| value.get(key)).cloned();
+                let found = match key.as_str() {
+                    Some(key) => lookup_dict(pairs, key, &mut machine.steps)?.cloned(),
+                    None => None,
+                };
                 Ok(found.or(default).unwrap_or(Value::None))
             }
             // `loop.cycle(a, b)`
@@ -304,46 +362,117 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
             if name == "count" {
                 let mut found = 0_usize;
                 for v in list.iter() {
-                    if v.equals_checked(&wanted)? {
+                    if v.equals_checked(&wanted, &mut machine.steps)? {
                         found += 1;
                     }
                 }
                 return Ok(count(found));
             }
             for (i, v) in list.iter().enumerate() {
-                if v.equals_checked(&wanted)? {
+                if v.equals_checked(&wanted, &mut machine.steps)? {
                     return Ok(count(i));
                 }
             }
-            fail(format!("{} is not in the list", wanted.display()))
+            fail(format!(
+                "{} is not in the list",
+                wanted.display_bounded(MAX_OUTPUT, &mut machine.steps)?
+            ))
         }
         other => fail(format!("{} has no method {name}", other.kind())),
     }
 }
 
-fn items(pairs: &[(Arc<str>, Value)]) -> Result<Value> {
+fn items(machine: &mut Machine<'_>, pairs: &[(Arc<str>, Value)]) -> Result<Value> {
+    machine.check_live_budget(pairs.len().saturating_mul(std::mem::size_of::<Value>() * 3))?;
     let built = Value::list(
         pairs
             .iter()
             .map(|(k, v)| Value::tuple(vec![Value::Str(k.clone()), v.clone()]))
             .collect(),
     );
-    built.check_nesting(None)?;
+    machine.track_value(&built)?;
+    machine.record_nesting(&built)?;
     Ok(built)
 }
 
 /// `text` without the characters `chars` (whitespace by default) at the chosen ends.
-fn strip(s: &str, chars: Option<Value>, (start, end): (bool, bool)) -> Result<Value> {
-    let set: Option<Vec<char>> = match chars {
+fn strip(
+    machine: &mut Machine<'_>,
+    s: &str,
+    chars: Option<Value>,
+    (start, end): (bool, bool),
+) -> Result<Value> {
+    let set = match chars {
         None | Some(Value::None) => None,
-        Some(chars) => Some(text(chars, "strip")?.chars().collect()),
+        Some(chars) => {
+            let chars = text(chars, "strip")?;
+            let mut ascii = [0_u64; 2];
+            let mut extra: Option<HashSet<char>> = None;
+            if chars.is_ascii() {
+                for &b in chars.as_bytes() {
+                    ascii[usize::from(b) >> 6] |= 1_u64 << (b & 63);
+                }
+            } else {
+                for c in chars.chars() {
+                    if c.is_ascii() {
+                        ascii[(c as usize) >> 6] |= 1_u64 << ((c as usize) & 63);
+                    } else {
+                        extra.get_or_insert_with(HashSet::new).insert(c);
+                    }
+                }
+            }
+            Some((ascii, extra))
+        }
     };
     let drop = |c: char| match &set {
-        Some(set) => set.contains(&c),
+        Some((ascii, extra)) => {
+            if c.is_ascii() {
+                (ascii[(c as usize) >> 6] & (1_u64 << ((c as usize) & 63))) != 0
+            } else {
+                extra.as_ref().is_some_and(|set| set.contains(&c))
+            }
+        }
         None => is_space(c),
     };
     let s = if start { s.trim_start_matches(drop) } else { s };
-    Ok(Value::str(if end { s.trim_end_matches(drop) } else { s }))
+    let s = if end { s.trim_end_matches(drop) } else { s };
+    machine.check_live_budget(s.len())?;
+    Ok(Value::str(s))
+}
+
+/// Allocates a sequence of newly created string pieces while tracking both
+/// large individual strings and aggregate small-string bytes against the live
+/// memory budget.
+fn tracked_string_seq(machine: &mut Machine<'_>, pieces: &[&str], tuple: bool) -> Result<Value> {
+    const INDIVIDUAL_THRESHOLD: usize = 256;
+    let total_str_bytes: usize = pieces
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+    machine.check_live_budget(
+        pieces
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(total_str_bytes),
+    )?;
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut small_bytes = 0usize;
+    for &piece in pieces {
+        let v = Value::str(piece);
+        if piece.len() >= INDIVIDUAL_THRESHOLD {
+            machine.track_value(&v)?;
+        } else {
+            small_bytes = small_bytes.saturating_add(piece.len());
+        }
+        out.push(v);
+    }
+    let built = if tuple {
+        Value::tuple(out)
+    } else {
+        Value::list(out)
+    };
+    machine.track_value(&built)?;
+    machine.add_tracked_bytes(&built, small_bytes)?;
+    Ok(built)
 }
 
 /// What Python's `str.isspace` takes for whitespace: Unicode's, and the four
@@ -354,7 +483,13 @@ fn is_space(c: char) -> bool {
 
 /// The pieces of `s` around `separator`, or its words when that is none; at most
 /// `most` cuts are made, from the end when `last`.
-fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec<Value>> {
+fn split(
+    machine: &mut Machine<'_>,
+    s: &str,
+    separator: Option<Value>,
+    most: i64,
+    last: bool,
+) -> Result<Value> {
     let most = usize::try_from(most).unwrap_or(usize::MAX);
     let pieces: Vec<&str> = match separator {
         None | Some(Value::None) => {
@@ -415,12 +550,12 @@ fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec
             pieces
         }
     };
-    Ok(pieces.into_iter().map(Value::str).collect())
+    tracked_string_seq(machine, &pieces, false)
 }
 
-fn replace(s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
+fn replace(machine: &mut Machine<'_>, s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
     let limit = usize::try_from(most).ok();
-    if new.len() > old.len() {
+    let expected = if new.len() > old.len() {
         let hits = if old.is_empty() {
             s.chars().count() + 1
         } else {
@@ -433,14 +568,18 @@ fn replace(s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
         if grown > MAX_OUTPUT {
             return fail("a text is too long");
         }
-    }
+        grown
+    } else {
+        s.len()
+    };
+    machine.check_live_budget(expected)?;
     Ok(match limit {
         Some(most) => Value::str(s.replacen(old, new, most)),
         None => Value::str(s.replace(old, new)),
     })
 }
 
-fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str) -> Result<Value> {
+fn join_bounded<S: AsRef<str>>(machine: &mut Machine<'_>, parts: &[S], sep: &str) -> Result<Value> {
     let sep_bytes = sep.len().saturating_mul(parts.len().saturating_sub(1));
     let total = parts.iter().fold(sep_bytes, |acc, part| {
         acc.saturating_add(part.as_ref().len())
@@ -448,6 +587,7 @@ fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str) -> Result<Value> {
     if total > MAX_OUTPUT {
         return fail("a text is too long");
     }
+    machine.check_live_budget(total)?;
     let mut out = String::with_capacity(total);
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
@@ -486,19 +626,19 @@ fn title(s: &str, starts: impl Fn(char) -> bool) -> String {
     out
 }
 
-fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
+fn string_method(machine: &mut Machine<'_>, s: &str, name: &str, args: Given) -> Result<Value> {
     // The place of a character, for a byte index of `find`.
     let place = |at: Option<usize>| at.map(|i| count(s[..i].chars().count()));
     let all = |test: fn(char) -> bool| Value::Bool(!s.is_empty() && s.chars().all(test));
     match name {
         "strip" | "lstrip" | "rstrip" => {
             let [chars] = args.bind(name, ["chars"])?;
-            strip(s, chars, (name != "rstrip", name != "lstrip"))
+            strip(machine, s, chars, (name != "rstrip", name != "lstrip"))
         }
         "split" | "rsplit" => {
             let [separator, most] = args.bind(name, ["sep", "maxsplit"])?;
             let most = whole(most, -1, name)?;
-            Ok(Value::list(split(s, separator, most, name == "rsplit")?))
+            split(machine, s, separator, most, name == "rsplit")
         }
         "splitlines" => {
             let [] = args.bind(name, [])?;
@@ -533,9 +673,16 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
                     i += 1;
                 }
             }
+            machine.check_live_budget(
+                breaks
+                    .saturating_add(1)
+                    .saturating_mul(std::mem::size_of::<Value>())
+                    .saturating_add(s.len().saturating_mul(2)),
+            )?;
             let normal = s.replace("\r\n", "\n").replace('\r', "\n");
             let lines = normal.strip_suffix('\n').unwrap_or(&normal);
-            Ok(Value::list(lines.split('\n').map(Value::str).collect()))
+            let pieces: Vec<&str> = lines.split('\n').collect();
+            tracked_string_seq(machine, &pieces, false)
         }
         "partition" | "rpartition" => {
             let [separator] = args.bind(name, ["sep"])?;
@@ -551,7 +698,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
                 None if last => ["", "", s],
                 None => [s, "", ""],
             };
-            Ok(Value::tuple(parts.into_iter().map(Value::str).collect()))
+            tracked_string_seq(machine, &parts, true)
         }
         "startswith" | "endswith" => {
             let [wanted] = args.bind(name, ["prefix"])?;
@@ -562,6 +709,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
             };
             for one in wanted {
                 let one = text(one, name)?;
+                machine.steps.charge(s.len().min(one.len()) / 16)?;
                 let found = if name == "startswith" {
                     s.starts_with(&*one)
                 } else {
@@ -581,18 +729,32 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
             } else {
                 s.strip_suffix(&*part)
             };
-            Ok(Value::str(left.unwrap_or(s)))
+            let kept = left.unwrap_or(s);
+            machine.check_live_budget(kept.len())?;
+            Ok(Value::str(kept))
         }
         "replace" => {
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let old = text(old.unwrap_or_default(), name)?;
             let new = text(new.unwrap_or_default(), name)?;
-            replace(s, &old, &new, whole(most, -1, name)?)
+            replace(machine, s, &old, &new, whole(most, -1, name)?)
         }
-        "upper" => Ok(Value::str(s.to_uppercase())),
-        "lower" => Ok(Value::str(s.to_lowercase())),
-        "title" => Ok(Value::str(title(s, |c| !c.is_alphabetic()))),
-        "capitalize" => Ok(Value::str(capitalize(s))),
+        "upper" => {
+            machine.check_live_budget(s.len())?;
+            Ok(Value::str(s.to_uppercase()))
+        }
+        "lower" => {
+            machine.check_live_budget(s.len())?;
+            Ok(Value::str(s.to_lowercase()))
+        }
+        "title" => {
+            machine.check_live_budget(s.len())?;
+            Ok(Value::str(title(s, |c| !c.is_alphabetic())))
+        }
+        "capitalize" => {
+            machine.check_live_budget(s.len())?;
+            Ok(Value::str(capitalize(s)))
+        }
         "find" | "rfind" | "index" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
@@ -614,12 +776,13 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
         }
         "join" => {
             let [list] = args.bind(name, ["iterable"])?;
-            let parts = list.unwrap_or_default().items()?;
+            let list = list.unwrap_or_default();
+            let parts = machine.items_of(&list)?;
             let parts = parts
                 .into_iter()
                 .map(|part| text(part, name))
                 .collect::<Result<Vec<_>>>()?;
-            join_bounded(&parts, s)
+            join_bounded(machine, &parts, s)
         }
         "isdigit" => Ok(all(char::is_numeric)),
         "isalpha" => Ok(all(char::is_alphabetic)),
@@ -639,7 +802,16 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
 // Tests
 
 /// Whether `value is name(args)`.
-pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
+pub(super) fn test(
+    machine: &mut Machine<'_>,
+    name: &str,
+    value: &Value,
+    args: &[Value],
+) -> Result<bool> {
+    machine.charge_value(value)?;
+    for arg in args {
+        machine.charge_value(arg)?;
+    }
     let argument = || match args.first() {
         Some(arg) => Ok(arg),
         None => fail(format!("the test {name} needs an argument")),
@@ -669,20 +841,26 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
             (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-            (a, b) => a.equals_checked(b)?,
+            (a, b) => a.equals_checked(b, &mut machine.steps)?,
         },
-        "eq" | "equalto" => value.equals_checked(argument()?)?,
-        "ne" => !value.equals_checked(argument()?)?,
-        "lt" | "lessthan" => compare(Compare::Lt, value, argument()?)?,
-        "le" => compare(Compare::Le, value, argument()?)?,
-        "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?)?,
-        "ge" => compare(Compare::Ge, value, argument()?)?,
-        "in" => compare(Compare::In, value, argument()?)?,
+        "eq" | "equalto" => value.equals_checked(argument()?, &mut machine.steps)?,
+        "ne" => !value.equals_checked(argument()?, &mut machine.steps)?,
+        "lt" | "lessthan" => compare(machine, Compare::Lt, value, argument()?)?,
+        "le" => compare(machine, Compare::Le, value, argument()?)?,
+        "gt" | "greaterthan" => compare(machine, Compare::Gt, value, argument()?)?,
+        "ge" => compare(machine, Compare::Ge, value, argument()?)?,
+        "in" => compare(machine, Compare::In, value, argument()?)?,
         "odd" => divided(2, 1)?,
         "even" => divided(2, 0)?,
         "divisibleby" => divided(whole(args.first().cloned(), 0, name)?, 0)?,
-        "lower" => value.display().to_lowercase() == value.display(),
-        "upper" => value.display().to_uppercase() == value.display(),
+        "lower" => {
+            let shown = machine.display_value(value)?;
+            shown.to_lowercase() == *shown
+        }
+        "upper" => {
+            let shown = machine.display_value(value)?;
+            shown.to_uppercase() == *shown
+        }
         other => return fail(format!("the test {other} is not supported")),
     })
 }
@@ -690,42 +868,90 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
 // ---------------------------------------------------------------------------
 // Filters
 
-/// The attribute `path` of `value`, as `a.b.0` names it.
-fn by_path(value: &Value, path: &Value) -> Value {
+/// Splits an `attribute` path once via bounded display so loops never
+/// re-render `path` on every element.
+fn parse_path(machine: &mut Machine<'_>, path: &Value) -> Result<Vec<String>> {
+    let text = machine.display_value(path)?;
+    let slices: Vec<&str> = text.split('.').take(MAX_COLLECTION + 1).collect();
+    if slices.len() > MAX_COLLECTION {
+        return fail("an attribute path is too long");
+    }
+    machine.steps.charge(slices.len().saturating_mul(STEP))?;
+    machine.check_live_budget(
+        slices
+            .len()
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(text.len()),
+    )?;
+    Ok(slices.into_iter().map(str::to_owned).collect())
+}
+
+/// The attribute `segments` of `value`, as `a.b.0` names it.
+fn by_segments(machine: &mut Machine<'_>, value: &Value, segments: &[String]) -> Result<Value> {
     let mut at = value.clone();
-    for part in path.display().split('.') {
+    for (i, part) in segments.iter().enumerate() {
+        machine.steps.charge(if i == 0 { 16 } else { STEP })?;
         at = match (&at, part.parse::<usize>()) {
-            (Value::List(items) | Value::Tuple(items), Ok(i)) => {
-                items.get(i).cloned().unwrap_or_default()
+            (Value::List(items) | Value::Tuple(items), Ok(idx)) => {
+                items.get(idx).cloned().unwrap_or_default()
             }
-            _ => at.get(part).cloned().unwrap_or_default(),
+            (Value::Dict(pairs), _) => lookup_dict(pairs, part, &mut machine.steps)?
+                .cloned()
+                .unwrap_or_default(),
+            _ => return Ok(Value::Undefined),
         };
     }
-    at
+    Ok(at)
 }
 
 /// What `sort`, `unique` and `dictsort` compare: a string without its case,
 /// unless `cased`.
-fn key(value: &Value, attribute: Option<&Value>, cased: bool) -> Value {
-    let value = match attribute {
-        Some(path) if !matches!(path, Value::None) => by_path(value, path),
-        _ => value.clone(),
+fn key(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    segments: Option<&[String]>,
+    cased: bool,
+) -> Result<Value> {
+    let value = match segments {
+        Some(segments) => by_segments(machine, value, segments)?,
+        None => value.clone(),
     };
     match &value {
-        Value::Str(s) if !cased => Value::str(s.to_lowercase()),
-        _ => value,
+        Value::Str(s) if !cased => {
+            machine.check_live_budget(s.len())?;
+            let lower = Value::str(s.to_lowercase());
+            machine.track_value(&lower)?;
+            Ok(lower)
+        }
+        _ => Ok(value),
     }
 }
 
 /// `items` in the order of their keys, by a stable fallible merge sort.
-fn sorted(items: Vec<Value>, by: impl Fn(&Value) -> Value, reverse: bool) -> Result<Value> {
-    let mut keyed: Vec<(Value, Value)> = items.into_iter().map(|v| (by(&v), v)).collect();
+fn sorted(
+    machine: &mut Machine<'_>,
+    items: Vec<Value>,
+    attribute: Option<&Value>,
+    cased: bool,
+    reverse: bool,
+) -> Result<Value> {
+    let segments = match attribute {
+        Some(path) if !matches!(path, Value::None) => Some(parse_path(machine, path)?),
+        _ => None,
+    };
+    machine.check_live_budget(items.len().saturating_mul(std::mem::size_of::<Value>() * 4))?;
+    let mut keyed = Vec::with_capacity(items.len());
+    for v in items {
+        let k = key(machine, &v, segments.as_deref(), cased)?;
+        keyed.push((k, v));
+    }
     let mut scratch = Vec::with_capacity(keyed.len());
-    merge_sort_fallible(&mut keyed, &mut scratch, reverse)?;
+    merge_sort_fallible(machine, &mut keyed, &mut scratch, reverse)?;
     Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
 }
 
 fn merge_sort_fallible(
+    machine: &mut Machine<'_>,
     items: &mut [(Value, Value)],
     scratch: &mut Vec<(Value, Value)>,
     reverse: bool,
@@ -735,15 +961,15 @@ fn merge_sort_fallible(
         return Ok(());
     }
     let mid = len / 2;
-    merge_sort_fallible(&mut items[..mid], scratch, reverse)?;
-    merge_sort_fallible(&mut items[mid..], scratch, reverse)?;
+    merge_sort_fallible(machine, &mut items[..mid], scratch, reverse)?;
+    merge_sort_fallible(machine, &mut items[mid..], scratch, reverse)?;
     scratch.clear();
     let (mut i, mut j) = (0, mid);
     while i < mid && j < len {
         let cmp = if reverse {
-            order(&items[j].0, &items[i].0)?
+            order(&items[j].0, &items[i].0, &mut machine.steps)?
         } else {
-            order(&items[i].0, &items[j].0)?
+            order(&items[i].0, &items[j].0, &mut machine.steps)?
         };
         if cmp != Ordering::Greater {
             scratch.push(items[i].clone());
@@ -810,10 +1036,19 @@ fn json_style(args: Given) -> Result<JsonStyle> {
 
 /// The items of `value` that a test keeps, or drops when `reject`. The test is
 /// that of the first argument after the `attribute`, or whether the item is true.
-fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Result<Value> {
-    let path = match (attribute, args.positional.is_empty()) {
+fn select(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    mut args: Given,
+    attribute: bool,
+    reject: bool,
+) -> Result<Value> {
+    let segments = match (attribute, args.positional.is_empty()) {
         (true, true) => return fail("selectattr needs an attribute"),
-        (true, false) => Some(args.positional.remove(0)),
+        (true, false) => {
+            let path = args.positional.remove(0);
+            Some(parse_path(machine, &path)?)
+        }
         (false, _) => None,
     };
     let name = if args.positional.is_empty() {
@@ -822,12 +1057,14 @@ fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Resu
         Some(text(args.positional.remove(0), "select")?)
     };
     let mut out = Vec::new();
-    for item in value.items()? {
-        let subject = path
-            .as_ref()
-            .map_or_else(|| item.clone(), |path| by_path(&item, path));
+    for item in machine.items_of(value)? {
+        machine.tick()?;
+        let subject = match &segments {
+            Some(segments) => by_segments(machine, &item, segments)?,
+            None => item.clone(),
+        };
         let kept = match &name {
-            Some(name) => test(operator_test(name), &subject, &args.positional)?,
+            Some(name) => test(machine, operator_test(name), &subject, &args.positional)?,
             None => subject.truthy(),
         };
         if kept != reject {
@@ -857,9 +1094,11 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
     };
     let mut out = Vec::new();
     if let Some(path) = named(&mut args, "attribute") {
+        let segments = parse_path(machine, &path)?;
         let default = named(&mut args, "default");
-        for item in value.items()? {
-            let found = by_path(&item, &path);
+        for item in machine.items_of(value)? {
+            machine.tick()?;
+            let found = by_segments(machine, &item, &segments)?;
             out.push(match (&found, &default) {
                 (Value::Undefined, Some(default)) => default.clone(),
                 _ => found,
@@ -871,7 +1110,7 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
         return fail("map needs a filter or an attribute");
     }
     let name = text(args.positional.remove(0), "map")?;
-    for item in value.items()? {
+    for item in machine.items_of(value)? {
         machine.tick()?;
         let given = Given {
             positional: args.positional.clone(),
@@ -883,23 +1122,31 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
 }
 
 /// The largest item, or the smallest.
-fn extreme(value: &Value, args: Given, want: Ordering, what: &str) -> Result<Value> {
+fn extreme(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    args: Given,
+    want: Ordering,
+    what: &str,
+) -> Result<Value> {
     let [cased, attribute] = args.bind(what, ["case_sensitive", "attribute"])?;
     let cased = is_true(cased);
-    let mut best: Option<Value> = None;
-    for item in value.items()? {
+    let segments = match attribute {
+        Some(ref path) if !matches!(path, Value::None) => Some(parse_path(machine, path)?),
+        _ => None,
+    };
+    let mut best: Option<(Value, Value)> = None;
+    for item in machine.items_of(value)? {
+        let item_key = key(machine, &item, segments.as_deref(), cased)?;
         let better = match &best {
             None => true,
-            Some(best) => {
-                let by = |v: &Value| key(v, attribute.as_ref(), cased);
-                order(&by(&item), &by(best))? == want
-            }
+            Some((_, best_key)) => order(&item_key, best_key, &mut machine.steps)? == want,
         };
         if better {
-            best = Some(item);
+            best = Some((item, item_key));
         }
     }
-    Ok(best.unwrap_or_default())
+    Ok(best.map_or_else(Value::default, |(v, _)| v))
 }
 
 fn number_of(value: &Value) -> Option<f64> {
@@ -909,19 +1156,28 @@ fn number_of(value: &Value) -> Option<f64> {
     }
 }
 
-enum JoinPiece<'a> {
-    Borrowed(&'a str),
-    Shared(Arc<str>),
-    Owned(String),
-}
-
-impl AsRef<str> for JoinPiece<'_> {
-    fn as_ref(&self) -> &str {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Shared(s) => s,
-            Self::Owned(s) => s,
+fn edge(value: &Value, first: bool) -> Result<Value> {
+    match value {
+        Value::Undefined => Ok(Value::Undefined),
+        Value::List(items) | Value::Tuple(items) => {
+            Ok(if first { items.first() } else { items.last() }
+                .cloned()
+                .unwrap_or_default())
         }
+        Value::Dict(pairs) => Ok(if first { pairs.first() } else { pairs.last() }
+            .map(|(k, _)| Value::Str(k.clone()))
+            .unwrap_or_default()),
+        Value::Str(s) => Ok(if first {
+            s.chars().next()
+        } else {
+            s.chars().next_back()
+        }
+        .map(|c| {
+            let mut one = [0_u8; 4];
+            Value::str(c.encode_utf8(&mut one))
+        })
+        .unwrap_or_default()),
+        other => fail(format!("{} cannot be iterated over", other.kind())),
     }
 }
 
@@ -931,37 +1187,61 @@ pub(super) fn filter(
     value: Value,
     args: Given,
 ) -> Result<Value> {
+    machine.enter_op(&[&value], Some(&args))?;
+    let clean = match (name, &value) {
+        ("list", Value::Str(_) | Value::Dict(_) | Value::Undefined)
+        | ("reverse", Value::Dict(_) | Value::Undefined) => Some(1),
+        ("list" | "reverse", _) => machine.clean_height_of(&value),
+        _ => None,
+    };
     machine.enter_call("filters nest too deeply")?;
     let res = filter_inner(machine, name, value, args);
     machine.leave_call();
-    res
+    let out = res?;
+    machine.leave_op(&out)?;
+    if let Some(h) = clean {
+        machine.set_clean_height(&out, h);
+    }
+    Ok(out)
 }
 
 fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given) -> Result<Value> {
-    // A filter that reads a string takes the text of any other value.
-    let shown = |value: &Value| -> Arc<str> {
-        match value {
-            Value::Str(s) => s.clone(),
-            other => other.display().into(),
-        }
-    };
     match name {
-        "tojson" => Ok(Value::str(value.to_json(&json_style(args)?)?)),
+        "tojson" => Ok(Value::str(value.to_json_bounded(
+            &json_style(args)?,
+            MAX_OUTPUT,
+            &mut machine.steps,
+        )?)),
         "trim" => {
             let [chars] = args.bind(name, ["chars"])?;
-            strip(&shown(&value), chars, (true, true))
+            let shown = machine.display_value(&value)?;
+            strip(machine, &shown, chars, (true, true))
         }
-        "string" => Ok(Value::Str(shown(&value))),
-        "upper" => Ok(Value::str(shown(&value).to_uppercase())),
-        "lower" => Ok(Value::str(shown(&value).to_lowercase())),
-        "capitalize" => Ok(Value::str(capitalize(&shown(&value)))),
+        "string" => Ok(Value::Str(machine.display_value(&value)?)),
+        "upper" => {
+            let shown = machine.display_value(&value)?;
+            machine.check_live_budget(shown.len())?;
+            Ok(Value::str(shown.to_uppercase()))
+        }
+        "lower" => {
+            let shown = machine.display_value(&value)?;
+            machine.check_live_budget(shown.len())?;
+            Ok(Value::str(shown.to_lowercase()))
+        }
+        "capitalize" => {
+            let shown = machine.display_value(&value)?;
+            machine.check_live_budget(shown.len())?;
+            Ok(Value::str(capitalize(&shown)))
+        }
         "title" => {
+            let shown = machine.display_value(&value)?;
+            machine.check_live_budget(shown.len())?;
             let starts = |c: char| is_space(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-            Ok(Value::str(title(&shown(&value), starts)))
+            Ok(Value::str(title(&shown, starts)))
         }
         "safe" => Ok(value),
         "escape" | "e" => {
-            let s = shown(&value);
+            let s = machine.display_value(&value)?;
             let mut total = 0usize;
             for c in s.chars() {
                 let add = match c {
@@ -975,6 +1255,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                     return fail("a text is too long");
                 }
             }
+            machine.check_live_budget(total)?;
             let mut out = String::with_capacity(total);
             for c in s.chars() {
                 match c {
@@ -992,7 +1273,10 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
             let most = whole(most, -1, name)?;
-            replace(&shown(&value), &shown(&old), &shown(&new), most)
+            let s = machine.display_value(&value)?;
+            let old = machine.display_value(&old)?;
+            let new = machine.display_value(&new)?;
+            replace(machine, &s, &old, &new, most)
         }
         "indent" => {
             let [width, first, blank] = args.bind(name, ["width", "first", "blank"])?;
@@ -1005,26 +1289,36 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 ),
             };
             let (first, blank) = (is_true(first), is_true(blank));
-            let text = shown(&value);
-            let mut total = text.len();
-            let mut lines = Vec::new();
+            let text = machine.display_value(&value)?;
+            machine.check_live_budget(text.len())?;
+            let mut out = String::with_capacity(text.len());
             for (i, line) in text.split('\n').enumerate() {
+                machine.tick()?;
                 let padded = if i == 0 {
                     first
                 } else {
                     blank || !line.is_empty()
                 };
-                if padded {
-                    total = total.saturating_add(pad.len());
-                    if total > MAX_OUTPUT {
-                        return fail("a text is too long");
-                    }
-                    lines.push(format!("{pad}{line}"));
-                } else {
-                    lines.push(line.to_string());
+                let next_len = out
+                    .len()
+                    .saturating_add(usize::from(i > 0))
+                    .saturating_add(if padded { pad.len() } else { 0 })
+                    .saturating_add(line.len());
+                if next_len > MAX_OUTPUT {
+                    return fail("a text is too long");
                 }
+                if next_len > out.capacity() {
+                    machine.check_live_budget(next_len)?;
+                }
+                if i > 0 {
+                    out.push('\n');
+                }
+                if padded {
+                    out.push_str(&pad);
+                }
+                out.push_str(line);
             }
-            Ok(Value::str(lines.join("\n")))
+            Ok(Value::str(out))
         }
         "length" | "count" => match &value {
             Value::Undefined => Ok(Value::Int(0)),
@@ -1033,7 +1327,9 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             Value::Dict(pairs) => Ok(count(pairs.len())),
             other => fail(format!("{} has no length", other.kind())),
         },
-        "wordcount" => Ok(count(shown(&value).split_whitespace().count())),
+        "wordcount" => Ok(count(
+            machine.display_value(&value)?.split_whitespace().count(),
+        )),
         "default" | "d" => {
             let [default, falsy] = args.bind(name, ["default_value", "boolean"])?;
             let missing = matches!(value, Value::Undefined) || (is_true(falsy) && !value.truthy());
@@ -1043,48 +1339,82 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 value
             })
         }
-        "first" => Ok(value.items()?.into_iter().next().unwrap_or_default()),
-        "last" => Ok(value.items()?.pop().unwrap_or_default()),
-        "list" => Ok(Value::list(value.items()?)),
+        "first" => edge(&value, true),
+        "last" => edge(&value, false),
+        "list" => Ok(Value::list(machine.items_of(&value)?)),
         "reverse" => {
-            let mut items = value.items()?;
+            if let Value::Str(ref s) = value {
+                machine.check_live_budget(s.len())?;
+                return Ok(Value::str(s.chars().rev().collect::<String>()));
+            }
+            let mut items = machine.items_of(&value)?;
             items.reverse();
-            Ok(match value {
-                Value::Str(_) => Value::str(items.iter().map(Value::display).collect::<String>()),
-                _ => Value::list(items),
-            })
+            Ok(Value::list(items))
         }
         "join" => {
             let [separator, attribute] = args.bind(name, ["d", "attribute"])?;
-            let separator = separator.map(|s| s.display()).unwrap_or_default();
-            let items = value.items()?;
-            let mut total = separator
+            let separator = match separator {
+                Some(s) => machine.display_value(&s)?,
+                None => Arc::from(""),
+            };
+            let segments = match attribute {
+                Some(ref path) => Some(parse_path(machine, path)?),
+                None => None,
+            };
+            let owned;
+            let slice: &[Value] = match &value {
+                Value::List(items) | Value::Tuple(items) => {
+                    if items.len() > MAX_COLLECTION {
+                        return fail("a list is too long");
+                    }
+                    items
+                }
+                _ => {
+                    owned = machine.items_of(&value)?;
+                    &owned
+                }
+            };
+            let sep_bytes = separator
                 .len()
-                .saturating_mul(items.len().saturating_sub(1));
-            if total > MAX_OUTPUT {
+                .saturating_mul(slice.len().saturating_sub(1));
+            if sep_bytes > MAX_OUTPUT {
                 return fail("a text is too long");
             }
-            let mut parts: Vec<JoinPiece<'_>> = Vec::with_capacity(items.len());
-            for item in &items {
-                let piece = match (&attribute, item) {
-                    (None, Value::Str(s)) => JoinPiece::Borrowed(s),
-                    (Some(path), _) => match by_path(item, path) {
-                        Value::Str(ref s) => JoinPiece::Shared(s.clone()),
-                        other => JoinPiece::Owned(other.display()),
-                    },
-                    (None, other) => JoinPiece::Owned(other.display()),
+            let mut out = String::new();
+            for (i, item) in slice.iter().enumerate() {
+                let owned_piece;
+                let piece: &str = match (&segments, item) {
+                    (None, Value::Str(s)) => s,
+                    (Some(segments), _) => {
+                        owned_piece = by_segments(machine, item, segments)?
+                            .display_bounded(MAX_OUTPUT, &mut machine.steps)?;
+                        &owned_piece
+                    }
+                    (None, other) => {
+                        owned_piece = other.display_bounded(MAX_OUTPUT, &mut machine.steps)?;
+                        &owned_piece
+                    }
                 };
-                total = total.saturating_add(piece.as_ref().len());
-                if total > MAX_OUTPUT {
+                let next_len = out
+                    .len()
+                    .saturating_add(usize::from(i > 0).saturating_mul(separator.len()))
+                    .saturating_add(piece.len());
+                if next_len > MAX_OUTPUT {
                     return fail("a text is too long");
                 }
-                parts.push(piece);
+                if next_len > out.capacity() {
+                    machine.check_live_budget(next_len)?;
+                }
+                if i > 0 {
+                    out.push_str(&separator);
+                }
+                out.push_str(piece);
             }
-            join_bounded(&parts, &separator)
+            Ok(Value::str(out))
         }
         "items" => match &value {
             Value::Undefined => Ok(Value::list(Vec::new())),
-            Value::Dict(pairs) => items(pairs),
+            Value::Dict(pairs) => items(machine, pairs),
             other => fail(format!("items takes a mapping, not {}", other.kind())),
         },
         "dictsort" => {
@@ -1094,29 +1424,31 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             };
             let at = i64::from(by.is_some_and(|by| by.as_str() == Some("value")));
             let cased = is_true(cased);
-            let all = items(pairs)?.items()?;
+            let pair_list = items(machine, pairs)?;
+            let all = machine.items_of(&pair_list)?;
             let part = Value::Int(at);
-            sorted(all, |pair| key(pair, Some(&part), cased), is_true(reverse))
+            sorted(machine, all, Some(&part), cased, is_true(reverse))
         }
         "sort" => {
             let names = ["reverse", "case_sensitive", "attribute"];
             let [reverse, cased, attribute] = args.bind(name, names)?;
             let cased = is_true(cased);
-            sorted(
-                value.items()?,
-                |item| key(item, attribute.as_ref(), cased),
-                is_true(reverse),
-            )
+            let all = machine.items_of(&value)?;
+            sorted(machine, all, attribute.as_ref(), cased, is_true(reverse))
         }
         "unique" => {
             let [cased, attribute] = args.bind(name, ["case_sensitive", "attribute"])?;
             let cased = is_true(cased);
+            let segments = match attribute {
+                Some(ref path) if !matches!(path, Value::None) => Some(parse_path(machine, path)?),
+                _ => None,
+            };
             let (mut seen, mut out): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
-            for item in value.items()? {
-                let k = key(&item, attribute.as_ref(), cased);
+            for item in machine.items_of(&value)? {
+                let k = key(machine, &item, segments.as_deref(), cased)?;
                 let mut duplicate = false;
                 for s in &seen {
-                    if s.equals_checked(&k)? {
+                    if s.equals_checked(&k, &mut machine.steps)? {
                         duplicate = true;
                         break;
                     }
@@ -1129,21 +1461,25 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             Ok(Value::list(out))
         }
         "map" => map(machine, &value, args),
-        "select" => select(&value, args, false, false),
-        "reject" => select(&value, args, false, true),
-        "selectattr" => select(&value, args, true, false),
-        "rejectattr" => select(&value, args, true, true),
-        "max" => extreme(&value, args, Ordering::Greater, name),
-        "min" => extreme(&value, args, Ordering::Less, name),
+        "select" => select(machine, &value, args, false, false),
+        "reject" => select(machine, &value, args, false, true),
+        "selectattr" => select(machine, &value, args, true, false),
+        "rejectattr" => select(machine, &value, args, true, true),
+        "max" => extreme(machine, &value, args, Ordering::Greater, name),
+        "min" => extreme(machine, &value, args, Ordering::Less, name),
         "sum" => {
             let [attribute, start] = args.bind(name, ["attribute", "start"])?;
+            let segments = match attribute {
+                Some(ref path) if !matches!(path, Value::None) => Some(parse_path(machine, path)?),
+                _ => None,
+            };
             let mut total = start.unwrap_or(Value::Int(0));
-            for item in value.items()? {
-                let item = match &attribute {
-                    Some(path) if !matches!(path, Value::None) => by_path(&item, path),
-                    _ => item,
+            for item in machine.items_of(&value)? {
+                let item = match &segments {
+                    Some(segments) => by_segments(machine, &item, segments)?,
+                    None => item,
                 };
-                total = binary(Binary::Add, &total, &item)?;
+                total = binary(machine, Binary::Add, &total, &item)?;
             }
             Ok(total)
         }

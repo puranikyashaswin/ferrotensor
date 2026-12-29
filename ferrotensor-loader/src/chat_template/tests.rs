@@ -57,12 +57,24 @@ fn templates_print_what_jinja2_prints() {
 
 /// The released templates of models, rendered by Jinja2 into files of cases:
 /// `FERROTENSOR_CHAT_TEMPLATE_CASES` names the files, with colons between them; without
-/// it the test is skipped.
+/// it the test fails when `FERROTENSOR_REQUIRE_FIXTURES=1` and prints a skip line otherwise.
 #[test]
 #[ignore = "needs files of cases made from released templates"]
 fn released_templates_print_what_jinja2_prints() {
     let files = std::env::var("FERROTENSOR_CHAT_TEMPLATE_CASES").unwrap_or_default();
-    for file in files.split(':').filter(|file| !file.is_empty()) {
+    let paths: Vec<&str> = files.split(':').filter(|file| !file.is_empty()).collect();
+    if paths.is_empty() {
+        assert!(
+            std::env::var("FERROTENSOR_REQUIRE_FIXTURES")
+                .ok()
+                .as_deref()
+                != Some("1"),
+            "FERROTENSOR_CHAT_TEMPLATE_CASES is required when FERROTENSOR_REQUIRE_FIXTURES=1"
+        );
+        eprintln!("skipped: FERROTENSOR_CHAT_TEMPLATE_CASES is not set");
+        return;
+    }
+    for file in paths {
         check(Path::new(file));
     }
 }
@@ -402,4 +414,277 @@ fn many_namespaces_stay_cheap_and_shared_ones_are_still_checked() {
     let cycle = "{% set a = namespace(v=0) %}{% set b = namespace(v=a) %}{% set a.v = [b] %}ok";
     let err = render_template(cycle).expect_err("a cycle through a second namespace");
     assert!(err.to_string().contains("nests too deeply"), "{err}");
+}
+
+#[test]
+fn normal_long_conversations_and_lookups_complete() {
+    let make_messages = |n: usize| {
+        Value::list(
+            (0..n)
+                .map(|i| {
+                    let role = match i % 4 {
+                        0 => "user",
+                        1 | 3 => "assistant",
+                        _ => "tool",
+                    };
+                    let mut pairs = vec![
+                        ("role", Value::from(role)),
+                        (
+                            "content",
+                            Value::from(format!("{i} some words of a normal message").as_str()),
+                        ),
+                    ];
+                    if i % 4 == 1 {
+                        pairs.push(("tool_calls", Value::list(vec![Value::Int(1)])));
+                    }
+                    Value::dict(pairs)
+                })
+                .collect(),
+        )
+    };
+
+    // Looking up the last user message inside the message loop (1,000 and 3,000 messages).
+    let last_user = "{% for m in messages %}{% set u = messages | selectattr('role', 'equalto', 'user') | list | last %}{% if m.content == u.content %}[{{ m.content }}]{% endif %}{% endfor %}";
+    let tpl = ChatTemplate::parse(last_user).expect("parse last_user");
+    let out_1k = tpl
+        .render(make_messages(1000), None, Vec::new())
+        .expect("1,000 messages last-user lookup");
+    assert_eq!(out_1k, "[996 some words of a normal message]");
+    let out_3k = tpl
+        .render(make_messages(3000), None, Vec::new())
+        .expect("3,000 messages last-user lookup");
+    assert_eq!(out_3k, "[2996 some words of a normal message]");
+
+    // Aliased list append under a second name (5,000 messages) plus immutability.
+    let aliased_list = "{% set ns = namespace(l=[]) %}{% set keep = ns %}{% for i in range(5000) %}{% set old = ns.l %}{% set ns.l = ns.l + [{'role': 'user', 'content': 'x'*200}] %}{% endfor %}{{ ns.l|length }} {{ old|length }}";
+    assert_eq!(
+        render_template(aliased_list).expect("aliased 5,000-message list"),
+        "5000 0"
+    );
+    let immutable = "{% set ns = namespace(l=[1]) %}{% set old = ns.l %}{% set ns.l = ns.l + [2] %}{% set t = 'ab' %}{% set u = t %}{% set t = t ~ 'c' %}{{ old|length }},{{ ns.l|length }},{{ u }},{{ t }}";
+    assert_eq!(
+        render_template(immutable).expect("immutability"),
+        "1,2,ab,abc"
+    );
+
+    // Agent lookahead loop at 1,201 messages.
+    let lookahead = "{% for m in messages %}{% if m.role == 'assistant' and 'tool_calls' in m %}{% set f = namespace(found=false) %}{% for fut in messages[loop.index:] %}{% if fut.role == 'assistant' and 'tool_calls' not in fut %}{% set f.found = true %}{% endif %}{% endfor %}{% if f.found %}+{% endif %}{% endif %}{% endfor %}";
+    let out_agent = ChatTemplate::parse(lookahead)
+        .expect("parse lookahead")
+        .render(make_messages(1201), None, Vec::new())
+        .expect("1,201-message agent lookahead");
+    assert_eq!(out_agent.len(), 300);
+
+    // Stepwise string building (1 MB ~ and 4 MB +) and ~1M-token (4 MB) conversation.
+    let concat_1mb = "{% set ns = namespace(t='') %}{% for _ in range(1000) %}{% set ns.t = ns.t ~ 'a'*1024 %}{% endfor %}{{ ns.t|length }}";
+    assert_eq!(render_template(concat_1mb).expect("1 MB ~"), "1024000");
+    let add_4mb = "{% set ns = namespace(t='') %}{% for _ in range(2000) %}{% set ns.t = ns.t + 'a'*2048 %}{% endfor %}{{ ns.t|length }}";
+    assert_eq!(render_template(add_4mb).expect("4 MB +"), "4096000");
+    let big_body = "word ".repeat(200_000);
+    let long_conv = Value::list(
+        (0..4)
+            .map(|i| {
+                Value::dict([
+                    (
+                        "role",
+                        Value::from(if i % 2 == 0 { "user" } else { "assistant" }),
+                    ),
+                    ("content", Value::from(big_body.as_str())),
+                ])
+            })
+            .collect(),
+    );
+    let rendered =
+        ChatTemplate::parse("{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}")
+            .expect("parse conv")
+            .render(long_conv, None, Vec::new())
+            .expect("4 MB conversation");
+    assert!(rendered.len() > 4_000_000);
+}
+
+#[test]
+fn hostile_memory_and_copy_attacks_are_stopped() {
+    // 100,000 references to one 10 MB string sorted (lowercased sort keys tracked).
+    let sort_lower =
+        "{{ range(100000) | map(attribute='x', default='a' * 10000000) | sort | length }}";
+    let err = render_template(sort_lower).expect_err("sort key copies must hit memory budget");
+    assert!(err.to_string().contains("too much memory"), "{err}");
+
+    // Case-sensitive sort over distinct long strings charges string byte comparisons.
+    let sort_cased = "{% set a = 'a' * 20000000 %}{% set b = 'a' * 19999999 + 'b' %}{% set xs = range(5000) | map(attribute='x', default=a) | list %}{% set ys = range(5000) | map(attribute='x', default=b) | list %}{{ (xs + ys) | sort(case_sensitive=true) | length }}";
+    let err = render_template(sort_cased).expect_err("long string sort must charge byte compares");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // Identical Arc<str> references sort quickly via pointer equality.
+    let sort_shared =
+        "{{ range(5000) | map(attribute='x', default='a' * 20000000) | sort(case_sensitive=true) | length }}";
+    assert_eq!(
+        render_template(sort_shared).expect("shared string sort"),
+        "5000"
+    );
+
+    // 100 MB dict key repeated 200 times (dict keys tracked).
+    let big_keys = "{% set n = namespace(x=[]) %}{% set b = 'a'*100000000 %}{% for _ in range(200) %}{% set n.x = n.x + [{b: 1}] %}{% endfor %}ok";
+    let err = render_template(big_keys).expect_err("dict key copies must hit memory budget");
+    assert!(err.to_string().contains("too much memory"), "{err}");
+
+    // strip over 100M characters uses a bitset instead of linear scan.
+    let big_strip = "{{ ('a' * 1000000).strip('b' * 100000000 + 'a') }}";
+    let start = std::time::Instant::now();
+    assert_eq!(render_template(big_strip).expect("bitset strip"), "");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+    // first of a 1M list 100,000 times stops at the work budget.
+    let repeat_first = "{% set l = ('a' * 1000000)|list %}{% for _ in range(100000) %}{% set x = l|first %}{% endfor %}ok";
+    let err = render_template(repeat_first).expect_err("repeated large filter calls must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // reverse + join of a 1M list 1,000 times stops at the work budget.
+    let repeat_rev_join = "{% set l = ('a' * 1000000)|list %}{% for _ in range(1000) %}{% set x = l|reverse|join %}{% endfor %}ok";
+    let err = render_template(repeat_rev_join).expect_err("repeated reverse+join must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // Child strings allocated by partition/split count against live memory.
+    for expr in ["s.partition('x')", "s.split('x')", "s.splitlines()"] {
+        let tpl = format!(
+            "{{% set s = 'a' * 100000000 %}}{{% set n = namespace(xs=[]) %}}{{% for _ in range(10) %}}{{% set n.xs = n.xs + [{expr}] %}}{{% endfor %}}ok"
+        );
+        let err = render_template(&tpl).expect_err("retained split/partition strings must stop");
+        assert!(err.to_string().contains("too much memory"), "{expr}: {err}");
+    }
+
+    // Retained join results count against live memory; discarded namespaces drop immediately.
+    let retained_join = "{% set s = 'a' * 100000000 %}{% set n = namespace(xs=[]) %}{% for _ in range(10) %}{% set n.xs = n.xs + [[s, 'b'] | join] %}{% endfor %}ok";
+    let err = render_template(retained_join).expect_err("retained joined strings must hit memory");
+    assert!(err.to_string().contains("too much memory"), "{err}");
+
+    let discarded_ns =
+        "{% for _ in range(10) %}{% set n = namespace(t='a' * 50000000) %}{% endfor %}ok";
+    assert_eq!(
+        render_template(discarded_ns).expect("discarded namespaces free memory via Weak"),
+        "ok"
+    );
+
+    // Streaming indent and strftime_now enforce output and work bounds.
+    let huge_indent = "{{ ('\\n' * 50000000) | indent }}";
+    let err = render_template(huge_indent).expect_err("50M-line indent must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    let huge_strftime = "{{ strftime_now('%B' * 50000000) }}";
+    let err = render_template(huge_strftime).expect_err("expanding strftime_now must stop");
+    assert!(
+        err.to_string().contains("too long") || err.to_string().contains("too much memory"),
+        "{err}"
+    );
+
+    // String end indexing (s[0], s[-1]) stays O(1); deep offset indexing charges scan distance.
+    let end_idx = "{% set s = 'a' * 10000000 %}{% for _ in range(50000) %}{% set x = s[0] %}{% set y = s[-1] %}{% endfor %}ok";
+    let start = std::time::Instant::now();
+    assert_eq!(render_template(end_idx).expect("end indexing"), "ok");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+    let deep_idx =
+        "{% set s = 'a' * 10000000 %}{% for _ in range(50000) %}{% set x = s[5000000] %}{% endfor %}ok";
+    let err = render_template(deep_idx).expect_err("deep string indexing scan must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // map(attribute=...) resolves path once, short-circuits on undefined, and checks DAG bounds.
+    let long_path = "{{ range(100000) | map(attribute='.' * 500000) | length }}";
+    let start = std::time::Instant::now();
+    assert_eq!(
+        render_template(long_path).expect("long dotted path"),
+        "100000"
+    );
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+    let huge_path = "{{ [1] | map(attribute='.' * 200000000) | length }}";
+    let err = render_template(huge_path).expect_err("oversized attribute path must fail");
+    assert!(err.to_string().contains("too long"), "{err}");
+
+    let dag_path = "{% set n = namespace(x=[0]) %}{% for _ in range(24) %}{% set n.x = [n.x, n.x] %}{% endfor %}{{ range(10) | map(attribute=n.x) | length }}";
+    let err = render_template(dag_path).expect_err("exponential DAG path must stop");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // Dict equality, dict.get, and repeated dict(...) merges over long keys charge work.
+    let dict_eq = "{% set k1 = 'a' * 10000000 %}{% set k2 = 'a' * 9999999 + 'b' %}{% set d1 = {k1: 1, k2: 2} %}{% set d2 = {k2: 2, k1: 1} %}{% for _ in range(5000) %}{% set eq = d1 == d2 %}{% endfor %}ok";
+    let err = render_template(dict_eq).expect_err("large dict equality must charge work");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    let dict_get = "{% set k1 = 'a' * 10000000 %}{% set k2 = 'a' * 9999999 + 'b' %}{% set d = {k1: 1} %}{% for _ in range(5000) %}{% set v = d.get(k2) %}{% endfor %}ok";
+    let err = render_template(dict_get).expect_err("dict.get with long keys must charge work");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    let dict_merge = "{% set n = namespace(d={}) %}{% for i in range(6000) %}{% set n.d = dict(n.d, {'k' ~ i: i}) %}{% endfor %}ok";
+    let err = render_template(dict_merge).expect_err("quadratic dict merge must hit work budget");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    let dict_long_upsert = "{% set k1 = 'a' * 10000000 %}{% set k2 = 'a' * 9999999 + 'b' %}{% set d1 = {k1: 1} %}{% set d2 = {k2: 2} %}{% for _ in range(5000) %}{% set m = dict(d1, d2) %}{% endfor %}ok";
+    let err = render_template(dict_long_upsert)
+        .expect_err("dict merge over distinct long keys must charge work");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+}
+
+#[test]
+fn hostile_recursion_dag_comparison_and_alias_nesting_are_stopped() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // Recursive macro inside a long expression hits eval depth without overflowing 2 MiB.
+            let adds = " + 1".repeat(250);
+            let stack_macro = format!("{{% macro m() %}}{{{{ m(){adds} }}}}{{% endmacro %}}{{{{ m() }}}}");
+            let err = render_template(&stack_macro).expect_err("deep macro expr must stop");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            // Exponential DAG comparisons and rendering stop at the work budget.
+            let dbl = "{% set n = namespace(x=[0]) %}{% for _ in range(24) %}{% set n.x = [n.x, n.x] %}{% endfor %}";
+            for suffix in [
+                "{{ n.x == n.x }}",
+                "{{ n.x in [n.x] }}",
+                "{{ n.x < n.x }}",
+                "{{ n.x | string | length }}",
+                "{{ n.x | tojson | length }}",
+            ] {
+                let err = render_template(&format!("{dbl}{suffix}"))
+                    .expect_err("exponential DAG operation must stop");
+                assert!(err.to_string().contains("too many steps"), "{suffix}: {err}");
+            }
+
+            // Unclean list containing a namespace charges every visit during nesting walks.
+            let ns_list = "{% set a = namespace(v=0) %}{% set p = a %}{% set l = [a] + range(90000)|list %}{% for _ in range(5000) %}{% set a.v = [0] %}{% endfor %}ok";
+            let err = render_template(ns_list).expect_err("namespace list walk must count work");
+            assert!(err.to_string().contains("too many steps"), "{err}");
+
+            // Enclosing namespace, plain variable, or outer `with` scope nesting past MAX_NESTING is refused.
+            let via_ns = "{% set a = namespace(v=0) %}{% set b = namespace(v=a) %}{% for _ in range(255) %}{% set a.v = [a.v] %}{% endfor %}ok";
+            let err = render_template(via_ns).expect_err("enclosing namespace overflow must fail");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let via_var = format!(
+                "{{% set a = namespace(v=0) %}}{{% set b = {}a{} %}}{{% for _ in range(255) %}}{{% set a.v = [a.v] %}}{{% endfor %}}ok",
+                "[".repeat(20),
+                "]".repeat(20)
+            );
+            let err = render_template(&via_var).expect_err("enclosing variable overflow must fail");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            let via_macro_with = format!(
+                "{{% macro grow(a) %}}{{% for _ in range(250) %}}{{% set a.v = [a.v] %}}{{% endfor %}}{{% endmacro %}}{{% set a = namespace(v=0) %}}{{% with b = {}a{} %}}{{{{ grow(a) }}}}{{% endwith %}}ok",
+                "[".repeat(20),
+                "]".repeat(20)
+            );
+            let err = render_template(&via_macro_with)
+                .expect_err("outer with-scope alias overflow via macro must fail");
+            assert!(err.to_string().contains("nests too deeply"), "{err}");
+
+            // repr_str overflow returns an error instead of truncating silently.
+            let big_repr = "{{ ['\\'' * 150000000] }}";
+            let err = render_template(big_repr).expect_err("oversized repr must fail");
+            assert!(
+                err.to_string().contains("too long") || err.to_string().contains("too much memory"),
+                "{err}"
+            );
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("2 MiB thread must not overflow stack");
 }

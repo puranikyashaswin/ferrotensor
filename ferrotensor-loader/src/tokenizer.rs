@@ -232,20 +232,20 @@ impl Tokenizer {
             .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
         let config_text = read_sibling_text(path, "tokenizer_config.json")?;
         let model_config_text = read_sibling_text(path, "config.json").ok().flatten();
-        let jinja_text = match read_sibling_text(path, "chat_template.jinja") {
-            Ok(text) => text,
+        let (jinja_text, jinja_failed) = match read_sibling_text(path, "chat_template.jinja") {
+            Ok(text) => (text, false),
             Err(e) => {
                 eprintln!(
                     "warning: cannot read chat_template.jinja of {}: {e}",
                     path.display()
                 );
-                None
+                (None, true)
             }
         };
         let mut content = String::new();
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut content)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        Self::from_json_text_with_config_and_templates(
+        let tok = Self::from_json_text_with_config_and_templates(
             path,
             &content,
             config_text.as_deref(),
@@ -253,7 +253,20 @@ impl Tokenizer {
             jinja_text.as_deref(),
             None,
             None,
-        )
+        )?;
+        Ok(if jinja_failed {
+            tok.without_released_chat_template()
+        } else {
+            tok
+        })
+    }
+
+    /// Drops any released chat template so callers fall back to built-in
+    /// templates when a standalone `chat_template.jinja` cannot be read.
+    #[must_use]
+    pub fn without_released_chat_template(mut self) -> Self {
+        self.released_template = None;
+        self
     }
 
     /// Loads a tokenizer from the text of a `tokenizer.json` that `origin`
@@ -3540,13 +3553,32 @@ mod tests {
         assert!(!tok_jinja.has_released_chat_template());
         assert_eq!(tok_jinja.decode(&tok_jinja.encode("hello")?)?, "hello");
 
-        // 3. Invalid UTF-8 chat_template.jinja also warns and falls back cleanly.
+        // 3. Invalid UTF-8 or non-file chat_template.jinja warns and falls back
+        //    to built-in templates rather than silently picking up tokenizer_config.json.
+        let competing_cfg = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "COMPETING_CONFIG:{{ messages[0].content }}"
+        });
+        std::fs::write(dir.join("tokenizer_config.json"), competing_cfg.to_string())?;
         let jinja_path = dir.join("chat_template.jinja");
         std::fs::write(&jinja_path, [0xff_u8, 0xfe_u8])?;
         let tok_utf8 = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         assert!(!tok_utf8.has_released_chat_template());
         assert_eq!(tok_utf8.chat_template(), Some(ChatTemplate::ChatMl));
-        assert_eq!(tok_utf8.decode(&tok_utf8.encode("hello")?)?, "hello");
+        assert_eq!(
+            tok_utf8.decode(&tok_utf8.encode_chat(None, "hello")?)?,
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        );
+        std::fs::remove_file(&jinja_path)?;
+        std::fs::create_dir(&jinja_path)?;
+        let tok_dir = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert!(!tok_dir.has_released_chat_template());
+        assert_eq!(
+            tok_dir.decode(&tok_dir.encode_chat(None, "hello")?)?,
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        );
+        std::fs::remove_dir(&jinja_path)?;
 
         // 4. Unreadable chat_template.jinja (mode 000) warns and falls back cleanly.
         #[cfg(unix)]

@@ -1,12 +1,20 @@
 //! The values a chat template works with, and how Python prints them.
 
-use super::eval::MAX_COLLECTION;
+use super::eval::{Steps, MAX_COLLECTION, STEP};
 use super::parse::Macro;
 use super::TemplateError;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// Work units charged per node visited during container nesting walks.
+const VISIT_WORK: usize = 8;
+
+pub(super) const VALUE_TAG_SEQ: u8 = 1;
+pub(super) const VALUE_TAG_DICT: u8 = 2;
+pub(super) const VALUE_TAG_STR: u8 = 3;
+pub(super) const VALUE_TAG_NS: u8 = 4;
 
 /// Maximum nesting depth when comparing, formatting, or serializing values.
 pub(super) const MAX_VALUE_DEPTH: usize = 64;
@@ -180,17 +188,27 @@ fn subtree_height(
     depth: usize,
     ancestors: &mut HashSet<usize>,
     memo: &mut HashMap<usize, (usize, bool)>,
+    steps: &mut Steps,
+    clean_height: &impl Fn(u8, usize) -> Option<u16>,
 ) -> Result<(usize, bool), TemplateError> {
+    steps.charge(VISIT_WORK)?;
     if depth > MAX_NESTING {
         return Err(TemplateError::new("a value nests too deeply"));
     }
-    let ptr = match value {
-        Value::List(arc) | Value::Tuple(arc) => Arc::as_ptr(arc) as usize,
-        Value::Dict(arc) => Arc::as_ptr(arc) as usize,
-        Value::Namespace(ns) => Arc::as_ptr(&ns.0) as usize,
-        Value::Callable(Callable::Method(arc, _)) => Arc::as_ptr(arc) as usize,
+    let (tag, ptr) = match value {
+        Value::List(arc) | Value::Tuple(arc) => (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize),
+        Value::Dict(arc) => (VALUE_TAG_DICT, Arc::as_ptr(arc) as usize),
+        Value::Namespace(ns) => (VALUE_TAG_NS, Arc::as_ptr(&ns.0) as usize),
+        Value::Callable(Callable::Method(arc, _)) => (0, Arc::as_ptr(arc) as usize),
         _ => return Ok((0, false)),
     };
+    if let Some(h) = clean_height(tag, ptr) {
+        let h = usize::from(h);
+        if depth.saturating_add(h) > MAX_NESTING {
+            return Err(TemplateError::new("a value nests too deeply"));
+        }
+        return Ok((h, false));
+    }
     if ancestors.contains(&ptr) {
         return Err(TemplateError::new("a value nests too deeply"));
     }
@@ -207,14 +225,16 @@ fn subtree_height(
         match value {
             Value::List(arc) | Value::Tuple(arc) => {
                 for item in arc.iter() {
-                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    let (h, ns) =
+                        subtree_height(item, depth + 1, ancestors, memo, steps, clean_height)?;
                     max_child = max_child.max(h);
                     has_ns |= ns;
                 }
             }
             Value::Dict(arc) => {
                 for (_, item) in arc.iter() {
-                    let (h, ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    let (h, ns) =
+                        subtree_height(item, depth + 1, ancestors, memo, steps, clean_height)?;
                     max_child = max_child.max(h);
                     has_ns |= ns;
                 }
@@ -225,13 +245,15 @@ fn subtree_height(
                     guard.iter().map(|(_, v)| v.clone()).collect()
                 };
                 for item in &values {
-                    let (h, child_ns) = subtree_height(item, depth + 1, ancestors, memo)?;
+                    let (h, child_ns) =
+                        subtree_height(item, depth + 1, ancestors, memo, steps, clean_height)?;
                     max_child = max_child.max(h);
                     has_ns |= child_ns;
                 }
             }
             Value::Callable(Callable::Method(arc, _)) => {
-                let (h, child_ns) = subtree_height(arc, depth + 1, ancestors, memo)?;
+                let (h, child_ns) =
+                    subtree_height(arc, depth + 1, ancestors, memo, steps, clean_height)?;
                 max_child = max_child.max(h);
                 has_ns |= child_ns;
             }
@@ -360,24 +382,40 @@ impl Value {
     }
 
     /// Whether the two are equal, failing if container nesting exceeds
-    /// [`MAX_VALUE_DEPTH`].
-    pub(super) fn equals_checked(&self, other: &Value) -> Result<bool, TemplateError> {
-        self.equals_at(other, 0)
+    /// [`MAX_VALUE_DEPTH`] or the render's work budget runs out.
+    pub(super) fn equals_checked(
+        &self,
+        other: &Value,
+        steps: &mut Steps,
+    ) -> Result<bool, TemplateError> {
+        self.equals_at(other, 0, steps)
     }
 
-    fn equals_at(&self, other: &Value, depth: usize) -> Result<bool, TemplateError> {
+    fn equals_at(
+        &self,
+        other: &Value,
+        depth: usize,
+        steps: &mut Steps,
+    ) -> Result<bool, TemplateError> {
+        steps.charge(STEP)?;
         if depth > MAX_VALUE_DEPTH {
             return Err(TemplateError::new("a value nests too deeply"));
         }
         Ok(match (self, other) {
             (Self::Undefined, Self::Undefined) | (Self::None, Self::None) => true,
-            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    return Ok(true);
+                }
+                steps.charge(a.len().min(b.len()) / 16)?;
+                a == b
+            }
             (Self::List(a), Self::List(b)) | (Self::Tuple(a), Self::Tuple(b)) => {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
                 for (a, b) in a.iter().zip(&**b) {
-                    if !a.equals_at(b, depth + 1)? {
+                    if !a.equals_at(b, depth + 1, steps)? {
                         return Ok(false);
                     }
                 }
@@ -387,11 +425,24 @@ impl Value {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
+                steps.charge(a.len().saturating_mul(b.len()).saturating_mul(STEP))?;
                 for (k, v) in a.iter() {
-                    let Some(w) = other.get(k) else {
+                    let mut found = None;
+                    for (bk, bv) in b.iter() {
+                        if Arc::ptr_eq(k, bk) {
+                            found = Some(bv);
+                            break;
+                        }
+                        steps.charge(k.len().min(bk.len()) / 16)?;
+                        if k == bk {
+                            found = Some(bv);
+                            break;
+                        }
+                    }
+                    let Some(w) = found else {
                         return Ok(false);
                     };
-                    if !v.equals_at(w, depth + 1)? {
+                    if !v.equals_at(w, depth + 1, steps)? {
                         return Ok(false);
                     }
                 }
@@ -407,9 +458,13 @@ impl Value {
 
     /// Checks that container nesting stays within [`MAX_NESTING`] and holds no
     /// namespace cycle (optionally treating `forbid_ns` as an enclosing
-    /// namespace being assigned into). Returns whether the subtree contains
-    /// any namespace.
-    pub(super) fn check_nesting(&self, forbid_ns: Option<usize>) -> Result<bool, TemplateError> {
+    /// namespace being assigned into). Returns `(height, has_namespace)`.
+    pub(super) fn check_nesting(
+        &self,
+        forbid_ns: Option<usize>,
+        steps: &mut Steps,
+        clean_height: impl Fn(u8, usize) -> Option<u16>,
+    ) -> Result<(usize, bool), TemplateError> {
         let mut ancestors = HashSet::new();
         let mut memo = HashMap::new();
         let base_depth = if let Some(ptr) = forbid_ns {
@@ -418,28 +473,52 @@ impl Value {
         } else {
             0
         };
-        let (height, has_ns) = subtree_height(self, base_depth, &mut ancestors, &mut memo)?;
-        if base_depth.saturating_add(height) > MAX_NESTING {
-            return Err(TemplateError::new("a value nests too deeply"));
-        }
-        Ok(has_ns)
+        subtree_height(
+            self,
+            base_depth,
+            &mut ancestors,
+            &mut memo,
+            steps,
+            &clean_height,
+        )
     }
 
-    /// Checks all tracked namespaces with one shared memo table so bottom-up
-    /// namespace chaining cannot exceed [`MAX_NESTING`] or form cycles.
-    pub(super) fn check_namespaces(namespaces: &[Namespace]) -> Result<(), TemplateError> {
+    /// Checks every variable in active and saved outer scopes and every live
+    /// namespace with one shared memo table so mutations through an alias
+    /// cannot exceed [`MAX_NESTING`] or form cycles.
+    pub(super) fn check_roots(
+        scopes: &[Pairs],
+        saved_outer_scopes: &[Vec<Pairs>],
+        namespaces: &[Weak<Mutex<Pairs>>],
+        steps: &mut Steps,
+        clean_height: impl Fn(u8, usize) -> Option<u16>,
+    ) -> Result<(), TemplateError> {
         let mut ancestors = HashSet::new();
         let mut memo = HashMap::new();
-        for ns in namespaces {
-            let ptr = Arc::as_ptr(&ns.0) as usize;
+        for (_, value) in scopes.iter().flatten() {
+            subtree_height(value, 0, &mut ancestors, &mut memo, steps, &clean_height)?;
+        }
+        for saved in saved_outer_scopes {
+            for (_, value) in saved.iter().flatten() {
+                subtree_height(value, 0, &mut ancestors, &mut memo, steps, &clean_height)?;
+            }
+        }
+        for weak in namespaces {
+            let Some(arc) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Arc::as_ptr(&arc) as usize;
             if memo.contains_key(&ptr) {
                 continue;
             }
-            let (height, _) =
-                subtree_height(&Self::Namespace(ns.clone()), 0, &mut ancestors, &mut memo)?;
-            if height > MAX_NESTING {
-                return Err(TemplateError::new("a value nests too deeply"));
-            }
+            subtree_height(
+                &Self::Namespace(Namespace(arc)),
+                0,
+                &mut ancestors,
+                &mut memo,
+                steps,
+                &clean_height,
+            )?;
         }
         Ok(())
     }
@@ -486,42 +565,84 @@ impl Value {
             Self::Str(s) => s.to_string(),
             other => {
                 let mut out = String::new();
-                other.repr(&mut out, 0);
+                other.repr(&mut out, 0, MAX_VALUE_TEXT, None);
                 out
             }
         }
     }
 
-    /// Appends what Python's `repr` gives, bounded by [`MAX_VALUE_DEPTH`] and
-    /// [`MAX_VALUE_TEXT`].
-    fn repr(&self, out: &mut String, depth: usize) {
-        if out.len() > MAX_VALUE_TEXT {
-            return;
+    /// The text of `{{ value }}`, failing when it exceeds `limit` bytes or
+    /// exhausts `steps`.
+    pub(super) fn display_bounded(
+        &self,
+        limit: usize,
+        steps: &mut Steps,
+    ) -> Result<String, TemplateError> {
+        match self {
+            Self::Str(s) => {
+                if s.len() > limit {
+                    return Err(TemplateError::new("a text is too long"));
+                }
+                Ok(s.to_string())
+            }
+            other => {
+                let mut out = String::new();
+                match other.repr(&mut out, 0, limit, Some(steps)) {
+                    ReprStop::Fit => Ok(out),
+                    ReprStop::Limit => Err(TemplateError::new("a text is too long")),
+                    ReprStop::Steps(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// Appends what Python's `repr` gives, bounded by [`MAX_VALUE_DEPTH`],
+    /// `limit`, and optional render `steps`.
+    fn repr(
+        &self,
+        out: &mut String,
+        depth: usize,
+        limit: usize,
+        mut steps: Option<&mut Steps>,
+    ) -> ReprStop {
+        if let Some(s) = steps.as_deref_mut() {
+            if let Err(err) = s.charge(STEP) {
+                return ReprStop::Steps(err);
+            }
+        }
+        if out.len() > limit {
+            return ReprStop::Limit;
         }
         if depth > MAX_VALUE_DEPTH {
             out.push_str("...");
-            return;
+            return if out.len() > limit {
+                ReprStop::Limit
+            } else {
+                ReprStop::Fit
+            };
         }
         match self {
             Self::Undefined => {}
             Self::None => out.push_str("None"),
             Self::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
-            Self::Int(n) => {
-                let _ = write!(out, "{n}");
-            }
+            Self::Int(n) => out.push_str(&n.to_string()),
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => repr_str(s, out),
+            Self::Str(s) => {
+                if !repr_str(s, out, limit) {
+                    return ReprStop::Limit;
+                }
+            }
             Self::List(items) | Self::Tuple(items) => {
                 let tuple = matches!(self, Self::Tuple(_));
                 out.push(if tuple { '(' } else { '[' });
                 for (i, item) in items.iter().enumerate() {
-                    if out.len() > MAX_VALUE_TEXT {
-                        break;
-                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.repr(out, depth + 1);
+                    let stop = item.repr(out, depth + 1, limit, steps.as_deref_mut());
+                    if stop != ReprStop::Fit {
+                        return stop;
+                    }
                 }
                 out.push_str(match (tuple, items.len()) {
                     (true, 1) => ",)",
@@ -532,20 +653,27 @@ impl Value {
             Self::Dict(pairs) => {
                 out.push('{');
                 for (i, (key, value)) in pairs.iter().enumerate() {
-                    if out.len() > MAX_VALUE_TEXT {
-                        break;
-                    }
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    repr_str(key, out);
+                    if !repr_str(key, out, limit) {
+                        return ReprStop::Limit;
+                    }
                     out.push_str(": ");
-                    value.repr(out, depth + 1);
+                    let stop = value.repr(out, depth + 1, limit, steps.as_deref_mut());
+                    if stop != ReprStop::Fit {
+                        return stop;
+                    }
                 }
                 out.push('}');
             }
             Self::Namespace(_) => out.push_str("<Namespace>"),
             Self::Callable(_) => out.push_str("<function>"),
+        }
+        if out.len() > limit {
+            ReprStop::Limit
+        } else {
+            ReprStop::Fit
         }
     }
 
@@ -556,7 +684,19 @@ impl Value {
     /// one.
     pub fn to_json(&self, style: &JsonStyle) -> Result<String, TemplateError> {
         let mut out = String::new();
-        self.write_json(style, 0, &mut out)?;
+        self.write_json(style, 0, MAX_VALUE_TEXT, None, &mut out)?;
+        Ok(out)
+    }
+
+    /// JSON text bounded by `limit` bytes and the render's `steps`.
+    pub(super) fn to_json_bounded(
+        &self,
+        style: &JsonStyle,
+        limit: usize,
+        steps: &mut Steps,
+    ) -> Result<String, TemplateError> {
+        let mut out = String::new();
+        self.write_json(style, 0, limit, Some(steps), &mut out)?;
         Ok(out)
     }
 
@@ -564,12 +704,17 @@ impl Value {
         &self,
         style: &JsonStyle,
         depth: usize,
+        limit: usize,
+        mut steps: Option<&mut Steps>,
         out: &mut String,
     ) -> Result<(), TemplateError> {
+        if let Some(s) = steps.as_deref_mut() {
+            s.charge(STEP)?;
+        }
         if depth > MAX_VALUE_DEPTH {
             return Err(TemplateError::new("a value nests too deeply"));
         }
-        if out.len() > MAX_VALUE_TEXT {
+        if out.len() > limit {
             return Err(TemplateError::new("the JSON text is too long"));
         }
         let line = |out: &mut String, depth: usize| {
@@ -583,15 +728,13 @@ impl Value {
         match self {
             Self::None => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Int(n) => {
-                let _ = write!(out, "{n}");
-            }
+            Self::Int(n) => out.push_str(&n.to_string()),
             Self::Float(x) if x.is_nan() => out.push_str("NaN"),
             Self::Float(x) if x.is_infinite() => {
                 out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" });
             }
             Self::Float(x) => out.push_str(&python_float(*x)),
-            Self::Str(s) => write_json_str(s, style.ascii, out)?,
+            Self::Str(s) => write_json_str(s, style.ascii, limit, out)?,
             Self::List(items) | Self::Tuple(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -599,7 +742,7 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
-                    item.write_json(style, depth + 1, out)?;
+                    item.write_json(style, depth + 1, limit, steps.as_deref_mut(), out)?;
                 }
                 if !items.is_empty() {
                     line(out, depth);
@@ -617,9 +760,9 @@ impl Value {
                         out.push_str(&style.item);
                     }
                     line(out, depth + 1);
-                    write_json_str(key, style.ascii, out)?;
+                    write_json_str(key, style.ascii, limit, out)?;
                     out.push_str(&style.key);
-                    value.write_json(style, depth + 1, out)?;
+                    value.write_json(style, depth + 1, limit, steps.as_deref_mut(), out)?;
                 }
                 if !pairs.is_empty() {
                     line(out, depth);
@@ -632,6 +775,9 @@ impl Value {
                     self.kind()
                 )))
             }
+        }
+        if out.len() > limit {
+            return Err(TemplateError::new("the JSON text is too long"));
         }
         Ok(())
     }
@@ -678,10 +824,22 @@ impl Default for JsonStyle {
     }
 }
 
-fn write_json_str(text: &str, ascii: bool, out: &mut String) -> Result<(), TemplateError> {
+#[derive(Clone, PartialEq, Eq)]
+enum ReprStop {
+    Fit,
+    Limit,
+    Steps(TemplateError),
+}
+
+fn write_json_str(
+    text: &str,
+    ascii: bool,
+    limit: usize,
+    out: &mut String,
+) -> Result<(), TemplateError> {
     out.push('"');
     for c in text.chars() {
-        if out.len() > MAX_VALUE_TEXT {
+        if out.len() > limit {
             return Err(TemplateError::new("the JSON text is too long"));
         }
         match c {
@@ -695,22 +853,22 @@ fn write_json_str(text: &str, ascii: bool, out: &mut String) -> Result<(), Templ
             c if u32::from(c) < 0x20 || (ascii && !c.is_ascii()) => {
                 let mut units = [0_u16; 2];
                 for unit in c.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{unit:04x}");
+                    out.push_str(&format!("\\u{unit:04x}"));
                 }
             }
             c => out.push(c),
         }
     }
-    out.push('"');
-    if out.len() > MAX_VALUE_TEXT {
+    if out.len() >= limit {
         return Err(TemplateError::new("the JSON text is too long"));
     }
+    out.push('"');
     Ok(())
 }
 
 /// Python's `repr` of a string: single quotes, or double ones around a text that
 /// has single quotes and no double ones.
-fn repr_str(text: &str, out: &mut String) {
+fn repr_str(text: &str, out: &mut String, limit: usize) -> bool {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -718,8 +876,8 @@ fn repr_str(text: &str, out: &mut String) {
     };
     out.push(quote);
     for c in text.chars() {
-        if out.len() > MAX_VALUE_TEXT {
-            break;
+        if out.len() > limit {
+            return false;
         }
         match c {
             '\\' => out.push_str("\\\\"),
@@ -731,12 +889,16 @@ fn repr_str(text: &str, out: &mut String) {
                 out.push(c);
             }
             c if u32::from(c) < 0x20 || c == '\u{7f}' => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
+                out.push_str(&format!("\\x{:02x}", u32::from(c)));
             }
             c => out.push(c),
         }
     }
+    if out.len() >= limit {
+        return false;
+    }
     out.push(quote);
+    true
 }
 
 /// A float as Python's `repr` writes it: the shortest digits that read back as

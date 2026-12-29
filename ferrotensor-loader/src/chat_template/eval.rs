@@ -2,24 +2,125 @@
 
 use super::builtins;
 use super::parse::{Args, Binary, Compare, Expr, Macro, Stmt, Target};
-use super::value::{Callable, Namespace, Value, MAX_VALUE_DEPTH};
+use super::value::{
+    Callable, Namespace, Pairs, Value, MAX_VALUE_DEPTH, VALUE_TAG_DICT, VALUE_TAG_NS,
+    VALUE_TAG_SEQ, VALUE_TAG_STR,
+};
 use super::TemplateError;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub(super) type Result<T> = std::result::Result<T, TemplateError>;
 
 /// How deep macros may call each other, which bounds the stack.
 const MAX_CALLS: usize = 40;
 
+/// How deep nested expressions and blocks may evaluate across calls, chosen so
+/// debug and release builds never overflow a 2 MiB thread stack.
+const MAX_EVAL_DEPTH: usize = 128;
+
 /// The most bytes a template or intermediate string may hold.
 pub(super) const MAX_OUTPUT: usize = 256 << 20;
+
+/// The most live bytes a single render may hold across tracked values and
+/// active output buffers.
+const MAX_RENDER_BYTES: usize = 260 << 20;
 
 /// The most elements an intermediate list or tuple concatenation may hold.
 pub(super) const MAX_COLLECTION: usize = 1_000_000;
 
-/// The most evaluation steps a single template render may execute.
-const MAX_STEPS: usize = 1_000_000;
+/// Work units per evaluation step, so shallow container work and tree walks
+/// share one counter with statement and expression steps.
+pub(super) const STEP: usize = 64;
+
+/// Chosen on an AMD EPYC 9R14 release build so an empty loop ends after about
+/// two seconds while long real conversations (such as 4,001-message agent
+/// sessions) finish.
+pub(super) const MAX_WORK: usize = 25_000_000 * STEP;
+
+/// Shared work counter for a single render.
+pub(super) struct Steps {
+    used: usize,
+}
+
+impl Steps {
+    pub(super) fn new() -> Self {
+        Self { used: 0 }
+    }
+
+    pub(super) fn charge(&mut self, work: usize) -> Result<()> {
+        self.used = self.used.saturating_add(work);
+        if self.used > MAX_WORK {
+            return fail("the template runs too many steps");
+        }
+        Ok(())
+    }
+}
+
+enum TrackedWeak {
+    Str(Weak<str>),
+    Seq(Weak<Vec<Value>>),
+    Dict(Weak<Pairs>),
+    Ns(Weak<Mutex<Pairs>>),
+}
+
+impl TrackedWeak {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Str(w) => w.strong_count() > 0,
+            Self::Seq(w) => w.strong_count() > 0,
+            Self::Dict(w) => w.strong_count() > 0,
+            Self::Ns(w) => w.strong_count() > 0,
+        }
+    }
+}
+
+struct TrackedAlloc {
+    weak: TrackedWeak,
+    bytes: usize,
+    clean_height: Option<u16>,
+}
+
+fn clean_height_in(
+    tracked: &HashMap<(u8, usize), TrackedAlloc>,
+    tag: u8,
+    ptr: usize,
+) -> Option<u16> {
+    tracked
+        .get(&(tag, ptr))
+        .filter(|entry| entry.weak.is_alive())
+        .and_then(|entry| entry.clean_height)
+}
+
+fn value_has_children(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::List(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::Namespace(_)
+            | Value::Callable(Callable::Method(_, _))
+    )
+}
+
+fn dict_bytes(pairs: &[(Arc<str>, Value)]) -> usize {
+    pairs.iter().fold(0usize, |acc, (k, _)| {
+        acc.saturating_add(k.len())
+            .saturating_add(std::mem::size_of::<(Arc<str>, Value)>())
+    })
+}
+
+/// Shallow size of a value in work units, charged at the door of every filter,
+/// method, builtin function, and operator.
+fn shallow_work(value: &Value) -> usize {
+    match value {
+        Value::Str(s) => s.len() / 64,
+        Value::List(items) | Value::Tuple(items) => items.len().saturating_mul(3),
+        Value::Dict(pairs) => pairs.len().saturating_mul(3),
+        _ => 0,
+    }
+}
 
 pub(super) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(TemplateError::new(message))
@@ -81,11 +182,19 @@ pub(super) struct Machine<'a> {
     context: &'a [(String, Value)],
     /// The template's own variables, then those of each block inside.
     scopes: Vec<Scope>,
-    /// All namespaces created during this render, cleared on exit to break any
-    /// cycle and checked on nested namespace mutations.
-    namespaces: Vec<Namespace>,
+    /// Outer block scopes temporarily parked during macro calls so nesting
+    /// checks still see aliases held outside the macro.
+    saved_outer_scopes: Vec<Vec<Scope>>,
+    /// Weak references to namespaces created during this render, cleared on
+    /// exit if still live and checked on nested namespace mutations.
+    namespaces: Vec<Weak<Mutex<Pairs>>>,
     calls: usize,
-    steps: usize,
+    eval_depth: usize,
+    pub(super) steps: Steps,
+    tracked_allocs: HashMap<(u8, usize), TrackedAlloc>,
+    live_estimate: usize,
+    next_alloc_prune: usize,
+    active_output_bytes: usize,
     /// Seconds since 1970, for `strftime_now`.
     now: u64,
 }
@@ -95,24 +204,219 @@ impl<'a> Machine<'a> {
         Self {
             context,
             scopes: vec![Scope::new()],
+            saved_outer_scopes: Vec::new(),
             namespaces: Vec::new(),
             calls: 0,
-            steps: 0,
+            eval_depth: 0,
+            steps: Steps::new(),
+            tracked_allocs: HashMap::new(),
+            live_estimate: 0,
+            next_alloc_prune: 4096,
+            active_output_bytes: 0,
             now,
         }
     }
 
-    pub(super) fn new_namespace(&mut self, attributes: Scope) -> Value {
+    fn compact_live_bytes(&mut self) {
+        self.tracked_allocs.retain(|_, entry| entry.weak.is_alive());
+        self.live_estimate = self
+            .tracked_allocs
+            .values()
+            .fold(0usize, |acc, entry| acc.saturating_add(entry.bytes));
+        self.next_alloc_prune = self.tracked_allocs.len().saturating_mul(2).max(4096);
+    }
+
+    pub(super) fn check_live_budget(&mut self, incoming: usize) -> Result<()> {
+        if self
+            .live_estimate
+            .saturating_add(self.active_output_bytes)
+            .saturating_add(incoming)
+            <= MAX_RENDER_BYTES
+        {
+            return Ok(());
+        }
+        self.compact_live_bytes();
+        if self
+            .live_estimate
+            .saturating_add(self.active_output_bytes)
+            .saturating_add(incoming)
+            > MAX_RENDER_BYTES
+        {
+            return fail("the template uses too much memory");
+        }
+        Ok(())
+    }
+
+    pub(super) fn track_value(&mut self, value: &Value) -> Result<()> {
+        let (tag, ptr, weak, bytes) = match value {
+            Value::Str(arc) => (
+                VALUE_TAG_STR,
+                Arc::as_ptr(arc) as *const u8 as usize,
+                TrackedWeak::Str(Arc::downgrade(arc)),
+                arc.len(),
+            ),
+            Value::List(arc) | Value::Tuple(arc) => (
+                VALUE_TAG_SEQ,
+                Arc::as_ptr(arc) as usize,
+                TrackedWeak::Seq(Arc::downgrade(arc)),
+                arc.len().saturating_mul(std::mem::size_of::<Value>()),
+            ),
+            Value::Dict(arc) => (
+                VALUE_TAG_DICT,
+                Arc::as_ptr(arc) as usize,
+                TrackedWeak::Dict(Arc::downgrade(arc)),
+                dict_bytes(arc),
+            ),
+            Value::Namespace(ns) => {
+                let bytes = dict_bytes(&ns.0.lock().unwrap_or_else(PoisonError::into_inner));
+                (
+                    VALUE_TAG_NS,
+                    Arc::as_ptr(&ns.0) as usize,
+                    TrackedWeak::Ns(Arc::downgrade(&ns.0)),
+                    bytes,
+                )
+            }
+            _ => return Ok(()),
+        };
+        if self
+            .tracked_allocs
+            .get(&(tag, ptr))
+            .is_some_and(|entry| entry.weak.is_alive())
+        {
+            return Ok(());
+        }
+        self.check_live_budget(bytes)?;
+        if self.tracked_allocs.len() >= self.next_alloc_prune {
+            self.compact_live_bytes();
+        }
+        if let Some(prev) = self.tracked_allocs.insert(
+            (tag, ptr),
+            TrackedAlloc {
+                weak,
+                bytes,
+                clean_height: None,
+            },
+        ) {
+            self.live_estimate = self.live_estimate.saturating_sub(prev.bytes);
+        }
+        self.live_estimate = self.live_estimate.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(super) fn add_tracked_bytes(&mut self, value: &Value, extra: usize) -> Result<()> {
+        if extra == 0 {
+            return Ok(());
+        }
+        let key = match value {
+            Value::List(arc) | Value::Tuple(arc) => (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize),
+            Value::Dict(arc) => (VALUE_TAG_DICT, Arc::as_ptr(arc) as usize),
+            _ => return Ok(()),
+        };
+        self.check_live_budget(extra)?;
+        if let Some(entry) = self.tracked_allocs.get_mut(&key) {
+            entry.bytes = entry.bytes.saturating_add(extra);
+            self.live_estimate = self.live_estimate.saturating_add(extra);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_clean_height(&mut self, value: &Value, height: u16) {
+        let key = match value {
+            Value::List(arc) | Value::Tuple(arc) => (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize),
+            Value::Dict(arc) => (VALUE_TAG_DICT, Arc::as_ptr(arc) as usize),
+            _ => return,
+        };
+        if let Some(entry) = self.tracked_allocs.get_mut(&key) {
+            entry.clean_height = Some(height);
+        }
+    }
+
+    pub(super) fn new_namespace(&mut self, attributes: Scope) -> Result<Value> {
+        let bytes = dict_bytes(&attributes);
+        self.check_live_budget(bytes)?;
         let ns = Namespace(Arc::new(Mutex::new(attributes)));
-        self.namespaces.push(ns.clone());
-        Value::Namespace(ns)
+        if self.namespaces.len() >= 65_536 {
+            self.namespaces.retain(|w| w.strong_count() > 0);
+        }
+        self.namespaces.push(Arc::downgrade(&ns.0));
+        let value = Value::Namespace(ns);
+        self.track_value(&value)?;
+        Ok(value)
+    }
+
+    pub(super) fn clean_height_of(&self, value: &Value) -> Option<u16> {
+        let (tag, ptr) = match value {
+            Value::List(arc) | Value::Tuple(arc) => (VALUE_TAG_SEQ, Arc::as_ptr(arc) as usize),
+            Value::Dict(arc) => (VALUE_TAG_DICT, Arc::as_ptr(arc) as usize),
+            _ => return None,
+        };
+        clean_height_in(&self.tracked_allocs, tag, ptr)
+    }
+
+    pub(super) fn record_nesting(&mut self, value: &Value) -> Result<()> {
+        let (height, has_ns) = value.check_nesting(None, &mut self.steps, |tag, ptr| {
+            clean_height_in(&self.tracked_allocs, tag, ptr)
+        })?;
+        if !has_ns {
+            if let Ok(h) = u16::try_from(height) {
+                self.set_clean_height(value, h);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn display_value(&mut self, value: &Value) -> Result<Arc<str>> {
+        match value {
+            Value::Str(s) => Ok(s.clone()),
+            other => {
+                let arc: Arc<str> = Arc::from(other.display_bounded(MAX_OUTPUT, &mut self.steps)?);
+                self.track_value(&Value::Str(arc.clone()))?;
+                Ok(arc)
+            }
+        }
+    }
+
+    pub(super) fn items_of(&mut self, value: &Value) -> Result<Vec<Value>> {
+        let items = value.items()?;
+        self.check_live_budget(items.len().saturating_mul(std::mem::size_of::<Value>()))?;
+        Ok(items)
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
-        self.steps += 1;
-        if self.steps > MAX_STEPS {
-            return fail("the template runs too many steps");
+        self.steps.charge(STEP)
+    }
+
+    pub(super) fn charge_value(&mut self, value: &Value) -> Result<()> {
+        self.steps.charge(shallow_work(value))
+    }
+
+    pub(super) fn enter_op(&mut self, inputs: &[&Value], args: Option<&Given>) -> Result<()> {
+        for value in inputs {
+            self.charge_value(value)?;
         }
+        if let Some(args) = args {
+            for value in &args.positional {
+                self.charge_value(value)?;
+            }
+            for (_, value) in &args.named {
+                self.charge_value(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn leave_op(&mut self, out: &Value) -> Result<()> {
+        self.charge_value(out)?;
+        self.track_value(out)
+    }
+
+    fn push_out(&mut self, out: &mut String, text: &str) -> Result<()> {
+        if out.len().saturating_add(text.len()) > MAX_OUTPUT {
+            return fail("the template prints too much text");
+        }
+        self.check_live_budget(text.len())?;
+        out.push_str(text);
+        self.active_output_bytes = self.active_output_bytes.saturating_add(text.len());
         Ok(())
     }
 
@@ -136,8 +440,11 @@ impl<'a> Machine<'a> {
     pub(super) fn run(&mut self, body: &[Stmt]) -> Result<String> {
         let mut out = String::new();
         let res = self.statements(body, &mut out);
-        for ns in self.namespaces.drain(..) {
-            ns.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.active_output_bytes = self.active_output_bytes.saturating_sub(out.len());
+        for weak in self.namespaces.drain(..) {
+            if let Some(arc) = weak.upgrade() {
+                arc.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            }
         }
         res?;
         Ok(out)
@@ -173,18 +480,27 @@ impl<'a> Machine<'a> {
             Target::Attr(name, attribute) => match self.lookup(name) {
                 Value::Namespace(ref ns) => {
                     let ns_ptr = Arc::as_ptr(&ns.0) as usize;
-                    let has_ns = value.check_nesting(Some(ns_ptr))?;
+                    value.check_nesting(Some(ns_ptr), &mut self.steps, |tag, ptr| {
+                        clean_height_in(&self.tracked_allocs, tag, ptr)
+                    })?;
+                    let has_children = value_has_children(&value);
                     {
                         let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
                         assign(&mut attributes, attribute, value);
                     }
-                    // Held by its variable, the list of this render and `ns`
-                    // alone, it lies inside no other value, and the check of
-                    // `value` above covers all that is below it.
-                    if has_ns && Arc::strong_count(&ns.0) > 3 {
-                        self.steps = self.steps.saturating_add(self.namespaces.len());
-                        self.tick()?;
-                        Value::check_namespaces(&self.namespaces)?;
+                    // Held by its variable and `ns` alone (the render list holds
+                    // only a Weak), it lies inside no other value, and the check
+                    // of `value` above covers all that is below it.
+                    if has_children && Arc::strong_count(&ns.0) > 2 {
+                        self.steps
+                            .charge(self.namespaces.len().saturating_mul(STEP))?;
+                        Value::check_roots(
+                            &self.scopes,
+                            &self.saved_outer_scopes,
+                            &self.namespaces,
+                            &mut self.steps,
+                            |tag, ptr| clean_height_in(&self.tracked_allocs, tag, ptr),
+                        )?;
                     }
                     Ok(())
                 }
@@ -194,7 +510,7 @@ impl<'a> Machine<'a> {
                 )),
             },
             Target::Tuple(targets) => {
-                let items = value.items()?;
+                let items = self.items_of(&value)?;
                 if items.len() != targets.len() {
                     return fail(format!(
                         "{} values cannot be unpacked into {} names",
@@ -219,6 +535,19 @@ impl<'a> Machine<'a> {
     }
 
     fn statements(&mut self, body: &[Stmt], out: &mut String) -> Result<Flow> {
+        if body.is_empty() {
+            return Ok(Flow::Next);
+        }
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return fail("an expression nests too deeply");
+        }
+        self.eval_depth += 1;
+        let res = self.statements_inner(body, out);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn statements_inner(&mut self, body: &[Stmt], out: &mut String) -> Result<Flow> {
         for stmt in body {
             match self.statement(stmt, out)? {
                 Flow::Next => {}
@@ -234,10 +563,13 @@ impl<'a> Machine<'a> {
     fn statement(&mut self, stmt: &Stmt, out: &mut String) -> Result<Flow> {
         self.tick()?;
         match stmt {
-            Stmt::Text(text) => out.push_str(text),
+            Stmt::Text(text) => self.push_out(out, text)?,
             Stmt::Print(value) => match self.eval(value)? {
-                Value::Str(ref s) => out.push_str(s),
-                other => out.push_str(&other.display()),
+                Value::Str(ref s) => self.push_out(out, s)?,
+                other => {
+                    let text = other.display_bounded(MAX_OUTPUT, &mut self.steps)?;
+                    self.push_out(out, &text)?;
+                }
             },
             Stmt::If(branches, otherwise) => {
                 for (test, body) in branches {
@@ -254,7 +586,20 @@ impl<'a> Machine<'a> {
                 body,
                 otherwise,
             } => {
-                let mut items = self.eval(items)?.items()?;
+                let iter_val = self.eval(items)?;
+                if filter.is_none() {
+                    if let Value::List(ref arc) | Value::Tuple(ref arc) = iter_val {
+                        if arc.len() > MAX_COLLECTION {
+                            return fail("a list is too long");
+                        }
+                        if arc.is_empty() {
+                            return self.scoped(Scope::new(), otherwise, out);
+                        }
+                        return self.repeat(target, arc, body, out);
+                    }
+                }
+                self.charge_value(&iter_val)?;
+                let mut items = self.items_of(&iter_val)?;
                 if let Some(filter) = filter {
                     let mut kept = Vec::with_capacity(items.len());
                     for item in items {
@@ -285,7 +630,8 @@ impl<'a> Machine<'a> {
             }
             Stmt::FilterBlock(filter, body) => {
                 let text = self.captured(Some(filter), body)?;
-                out.push_str(&text.display());
+                let shown = text.display_bounded(MAX_OUTPUT, &mut self.steps)?;
+                self.push_out(out, &shown)?;
             }
             Stmt::With(sets, body) => {
                 // The values are those of the scope outside.
@@ -315,8 +661,11 @@ impl<'a> Machine<'a> {
     /// The text `body` prints, through `filter`.
     fn captured(&mut self, filter: Option<&Expr>, body: &[Stmt]) -> Result<Value> {
         let mut text = String::new();
-        self.scoped(Scope::new(), body, &mut text)?;
+        let res = self.scoped(Scope::new(), body, &mut text);
+        self.active_output_bytes = self.active_output_bytes.saturating_sub(text.len());
+        res?;
         let text = Value::str(text);
+        self.track_value(&text)?;
         match filter {
             Some(filter) => self.block_filter(filter, text),
             None => Ok(text),
@@ -325,6 +674,16 @@ impl<'a> Machine<'a> {
 
     /// The filters of a block, whose innermost one has no value of its own.
     fn block_filter(&mut self, filter: &Expr, text: Value) -> Result<Value> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return fail("an expression nests too deeply");
+        }
+        self.eval_depth += 1;
+        let res = self.block_filter_inner(filter, text);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn block_filter_inner(&mut self, filter: &Expr, text: Value) -> Result<Value> {
         let Expr::Filter(inner, name, args) = filter else {
             return fail("a block can only be filtered");
         };
@@ -346,32 +705,68 @@ impl<'a> Machine<'a> {
         let count = items.len();
         let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         let name: Arc<str> = Arc::from("loop");
+        let keys: [Arc<str>; 9] = [
+            Arc::from("index"),
+            Arc::from("index0"),
+            Arc::from("first"),
+            Arc::from("last"),
+            Arc::from("length"),
+            Arc::from("revindex"),
+            Arc::from("revindex0"),
+            Arc::from("previtem"),
+            Arc::from("nextitem"),
+        ];
+        let mut state_arc = Arc::new(
+            keys.iter()
+                .map(|k| (k.clone(), Value::Undefined))
+                .collect::<Pairs>(),
+        );
+        self.scopes.push(Vec::with_capacity(2));
         for (i, item) in items.iter().enumerate() {
-            self.tick()?;
-            let near = |at: Option<usize>| {
-                let item = at.and_then(|at| items.get(at));
-                item.cloned().unwrap_or_default()
-            };
-            let state = Value::dict([
-                ("index", int(i + 1)),
-                ("index0", int(i)),
-                ("first", Value::Bool(i == 0)),
-                ("last", Value::Bool(i + 1 == count)),
-                ("length", int(count)),
-                ("revindex", int(count - i)),
-                ("revindex0", int(count - i - 1)),
-                ("previtem", near(i.checked_sub(1))),
-                ("nextitem", near(Some(i + 1))),
-            ]);
-            self.scopes.push(vec![(name.clone(), state)]);
+            if let Err(e) = self.tick() {
+                self.scopes.pop();
+                return Err(e);
+            }
+            let near =
+                |at: Option<usize>| at.and_then(|at| items.get(at)).cloned().unwrap_or_default();
+            let vals = [
+                int(i + 1),
+                int(i),
+                Value::Bool(i == 0),
+                Value::Bool(i + 1 == count),
+                int(count),
+                int(count - i),
+                int(count - i - 1),
+                near(i.checked_sub(1)),
+                near(Some(i + 1)),
+            ];
+            if let Some(pairs) = Arc::get_mut(&mut state_arc) {
+                for (slot, val) in pairs.iter_mut().zip(vals) {
+                    slot.1 = val;
+                }
+            } else {
+                state_arc = Arc::new(keys.iter().cloned().zip(vals).collect());
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.clear();
+                scope.push((name.clone(), Value::Dict(state_arc.clone())));
+            }
             let flow = self
                 .set(target, item.clone())
                 .and_then(|()| self.statements(body, out));
-            self.scopes.pop();
-            if let Flow::Break = flow? {
-                break;
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.clear();
+            }
+            match flow {
+                Ok(Flow::Break) => break,
+                Ok(Flow::Next | Flow::Continue) => {}
+                Err(e) => {
+                    self.scopes.pop();
+                    return Err(e);
+                }
             }
         }
+        self.scopes.pop();
         Ok(Flow::Next)
     }
 
@@ -391,6 +786,16 @@ impl<'a> Machine<'a> {
 
     /// The value of `expr`.
     pub(super) fn eval(&mut self, expr: &Expr) -> Result<Value> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return fail("an expression nests too deeply");
+        }
+        self.eval_depth += 1;
+        let res = self.eval_inner(expr);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_inner(&mut self, expr: &Expr) -> Result<Value> {
         self.tick()?;
         Ok(match expr {
             Expr::Const(value) => value.clone(),
@@ -404,29 +809,34 @@ impl<'a> Machine<'a> {
                     Expr::Tuple(_) => Value::tuple(values),
                     _ => Value::list(values),
                 };
-                built.check_nesting(None)?;
+                self.track_value(&built)?;
+                self.record_nesting(&built)?;
                 built
             }
             Expr::Dict(pairs) => {
-                let mut out = Vec::with_capacity(pairs.len());
+                let mut out: Pairs = Vec::with_capacity(pairs.len());
+                let mut bytes = 0usize;
                 for (key, value) in pairs {
-                    let key = self.eval(key)?.display();
-                    out.push((key, self.eval(value)?));
+                    let key = self.eval(key)?;
+                    let key = self.display_value(&key)?;
+                    let val = self.eval(value)?;
+                    upsert_dict(self, &mut out, &mut bytes, key, val)?;
                 }
-                let built = Value::dict(out);
-                built.check_nesting(None)?;
+                let built = Value::Dict(Arc::new(out));
+                self.track_value(&built)?;
+                self.record_nesting(&built)?;
                 built
             }
             Expr::Attr(base, name) => {
                 let value = self.eval(base)?;
                 defined(&value, base)?;
-                attribute(&value, name)
+                attribute(self, &value, name)?
             }
             Expr::Item(base, key) => {
                 let value = self.eval(base)?;
                 defined(&value, base)?;
                 let key = self.eval(key)?;
-                item(&value, &key)
+                item(self, &value, &key)?
             }
             Expr::Slice(base, parts) => {
                 let value = self.eval(base)?;
@@ -444,7 +854,7 @@ impl<'a> Machine<'a> {
                         },
                     };
                 }
-                slice(&value, bounds)?
+                slice(self, &value, bounds)?
             }
             Expr::Call(callee, args) => {
                 let function = self.eval(callee)?;
@@ -475,7 +885,7 @@ impl<'a> Machine<'a> {
                     .iter()
                     .map(|arg| self.eval(arg))
                     .collect::<Result<Vec<_>>>()?;
-                Value::Bool(builtins::test(name, &value, &args)?)
+                Value::Bool(builtins::test(self, name, &value, &args)?)
             }
             Expr::Not(value) => Value::Bool(!self.eval(value)?.truthy()),
             Expr::Neg(value) => match self.eval(value)? {
@@ -495,7 +905,7 @@ impl<'a> Machine<'a> {
             Expr::Binary(op, left, right) => {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
-                binary(*op, &left, &right)?
+                binary(self, *op, &left, &right)?
             }
             Expr::And(left, right) => {
                 let left = self.eval(left)?;
@@ -527,7 +937,7 @@ impl<'a> Machine<'a> {
                 let mut left = self.eval(first)?;
                 for (op, right) in rest {
                     let right = self.eval(right)?;
-                    if !compare(*op, &left, &right)? {
+                    if !compare(self, *op, &left, &right)? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;
@@ -541,7 +951,7 @@ impl<'a> Machine<'a> {
         match function {
             Callable::Macro(m) => self.call_macro(m, args),
             Callable::Function(name) => builtins::call(self, name, args),
-            Callable::Method(value, name) => builtins::method(value, name, args),
+            Callable::Method(value, name) => builtins::method(self, value, name, args),
         }
     }
 
@@ -570,6 +980,7 @@ impl<'a> Machine<'a> {
             }
         }
         let inner = self.scopes.split_off(1);
+        self.saved_outer_scopes.push(inner);
         self.scopes.push(Scope::new());
         self.calls += 1;
         let mut out = String::new();
@@ -586,11 +997,16 @@ impl<'a> Machine<'a> {
                 self.set(&Target::Name(name.clone()), value)
             })
             .and_then(|()| self.statements(&m.body, &mut out));
+        self.active_output_bytes = self.active_output_bytes.saturating_sub(out.len());
         self.calls -= 1;
         self.scopes.truncate(1);
-        self.scopes.extend(inner);
+        if let Some(inner) = self.saved_outer_scopes.pop() {
+            self.scopes.extend(inner);
+        }
         run?;
-        Ok(Value::str(out))
+        let text = Value::str(out);
+        self.track_value(&text)?;
+        Ok(text)
     }
 }
 
@@ -620,54 +1036,149 @@ fn name_of(expr: &Expr) -> String {
     }
 }
 
+pub(super) fn lookup_dict<'a>(
+    pairs: &'a Pairs,
+    name: &str,
+    steps: &mut Steps,
+) -> Result<Option<&'a Value>> {
+    steps.charge(pairs.len())?;
+    for (k, v) in pairs {
+        if !std::ptr::eq(k.as_ptr(), name.as_ptr()) {
+            steps.charge(k.len().min(name.len()) / 16)?;
+        }
+        if &**k == name {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn upsert_dict(
+    machine: &mut Machine<'_>,
+    pairs: &mut Pairs,
+    bytes: &mut usize,
+    key: Arc<str>,
+    value: Value,
+) -> Result<()> {
+    machine.steps.charge(pairs.len().saturating_mul(STEP))?;
+    for (k, slot) in pairs.iter_mut() {
+        if Arc::ptr_eq(k, &key) {
+            *slot = value;
+            return Ok(());
+        }
+        machine.steps.charge(k.len().min(key.len()) / 16)?;
+        if *k == key {
+            *slot = value;
+            return Ok(());
+        }
+    }
+    if pairs.len() >= MAX_COLLECTION {
+        return fail("a mapping is too long");
+    }
+    *bytes = bytes
+        .saturating_add(key.len())
+        .saturating_add(std::mem::size_of::<(Arc<str>, Value)>());
+    machine.check_live_budget(*bytes)?;
+    pairs.push((key, value));
+    Ok(())
+}
+
 /// `value.name`: a method, or what an object holds under the name.
-pub(super) fn attribute(value: &Value, name: &Arc<str>) -> Value {
+pub(super) fn attribute(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    name: &Arc<str>,
+) -> Result<Value> {
     if builtins::has_method(value, name) {
-        return Value::Callable(Callable::Method(Arc::new(value.clone()), name.clone()));
+        return Ok(Value::Callable(Callable::Method(
+            Arc::new(value.clone()),
+            name.clone(),
+        )));
     }
     match value {
         Value::Namespace(ns) => {
             let attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let found = attributes.iter().find(|(k, _)| k == name);
-            found.map(|(_, v)| v.clone()).unwrap_or_default()
+            Ok(lookup_dict(&attributes, name, &mut machine.steps)?
+                .cloned()
+                .unwrap_or_default())
         }
-        other => other.get(name).cloned().unwrap_or_default(),
+        Value::Dict(pairs) => Ok(lookup_dict(pairs, name, &mut machine.steps)?
+            .cloned()
+            .unwrap_or_default()),
+        _ => Ok(Value::Undefined),
     }
 }
 
 /// `value[key]`
-fn item(value: &Value, key: &Value) -> Value {
+fn item(machine: &mut Machine<'_>, value: &Value, key: &Value) -> Result<Value> {
     if let Value::Str(name) = key {
-        return match value.get(name) {
-            Some(found) => found.clone(),
-            // As the reference does: an attribute when there is no such key.
-            None => attribute(value, name),
-        };
+        if let Value::Dict(pairs) = value {
+            if let Some(found) = lookup_dict(pairs, name, &mut machine.steps)? {
+                return Ok(found.clone());
+            }
+            // As the reference does: a method when there is no such key.
+            if builtins::has_method(value, name) {
+                return Ok(Value::Callable(Callable::Method(
+                    Arc::new(value.clone()),
+                    name.clone(),
+                )));
+            }
+            return Ok(Value::Undefined);
+        }
+        return attribute(machine, value, name);
     }
     let Some(index) = key.integer() else {
-        return Value::Undefined;
+        return Ok(Value::Undefined);
     };
     let place = |len: usize| {
         let len = i64::try_from(len).unwrap_or(i64::MAX);
         usize::try_from(if index < 0 { index + len } else { index }).ok()
     };
-    match value {
+    Ok(match value {
         Value::List(items) | Value::Tuple(items) => {
             let at = place(items.len());
             at.and_then(|i| items.get(i)).cloned().unwrap_or_default()
         }
         Value::Str(s) => {
-            let at = place(s.chars().count());
-            at.and_then(|i| s.chars().nth(i))
-                .map(|c| Value::str(c.to_string()))
-                .unwrap_or_default()
+            let found = if index >= 0 {
+                let i = usize::try_from(index).unwrap_or(usize::MAX);
+                machine.steps.charge(i.min(s.len()).saturating_mul(4))?;
+                s.chars().nth(i)
+            } else if let Some(Ok(back)) = index.checked_neg().map(usize::try_from) {
+                machine.steps.charge(back.min(s.len()).saturating_mul(4))?;
+                s.chars().rev().nth(back - 1)
+            } else {
+                None
+            };
+            found.map(|c| Value::str(c.to_string())).unwrap_or_default()
         }
         _ => Value::Undefined,
-    }
+    })
 }
 
 /// `value[start:stop:step]` of a list or a string, by Python's rules.
-fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> {
+fn slice(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    [start, stop, step]: [Option<i64>; 3],
+) -> Result<Value> {
+    machine.enter_op(&[value], None)?;
+    let out = slice_inner(machine, value, [start, stop, step])?;
+    machine.leave_op(&out)?;
+    if matches!(value, Value::List(_) | Value::Tuple(_))
+        && (out.as_list().is_some_and(<[Value]>::is_empty)
+            || machine.clean_height_of(value) == Some(1))
+    {
+        machine.set_clean_height(&out, 1);
+    }
+    Ok(out)
+}
+
+fn slice_inner(
+    machine: &mut Machine<'_>,
+    value: &Value,
+    [start, stop, step]: [Option<i64>; 3],
+) -> Result<Value> {
     let step = step.unwrap_or(1);
     if step == 0 {
         return fail("the step of a slice cannot be zero");
@@ -694,7 +1205,10 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
     };
     match value {
         Value::List(items) | Value::Tuple(items) => {
-            let picked = picks(items.len())
+            let indices = picks(items.len());
+            machine
+                .check_live_budget(indices.len().saturating_mul(std::mem::size_of::<Value>()))?;
+            let picked = indices
                 .into_iter()
                 .filter_map(|i| items.get(i).cloned())
                 .collect();
@@ -709,6 +1223,7 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
             {
                 return fail("a text is too long to slice");
             }
+            machine.check_live_budget(s.len().saturating_mul(4))?;
             let chars: Vec<char> = s.chars().collect();
             let text: String = picks(chars.len())
                 .into_iter()
@@ -721,44 +1236,84 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Result<Value> 
 }
 
 /// `left op right` by Python's rules.
-pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
+pub(super) fn binary(
+    machine: &mut Machine<'_>,
+    op: Binary,
+    left: &Value,
+    right: &Value,
+) -> Result<Value> {
+    machine.enter_op(&[left, right], None)?;
+    let out = binary_inner(machine, op, left, right)?;
+    machine.leave_op(&out)?;
+    if matches!(
+        (op, left, right),
+        (Binary::Add, Value::List(_), Value::List(_))
+            | (Binary::Add, Value::Tuple(_), Value::Tuple(_))
+    ) {
+        if let (Some(ha), Some(hb)) = (
+            machine.clean_height_of(left),
+            machine.clean_height_of(right),
+        ) {
+            machine.set_clean_height(&out, ha.max(hb));
+        } else {
+            machine.record_nesting(&out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn binary_inner(
+    machine: &mut Machine<'_>,
+    op: Binary,
+    left: &Value,
+    right: &Value,
+) -> Result<Value> {
     if op == Binary::Concat {
-        let a = left.display();
-        let b = right.display();
-        if a.len().saturating_add(b.len()) > MAX_OUTPUT {
+        let a = machine.display_value(left)?;
+        let b = machine.display_value(right)?;
+        let total = a.len().saturating_add(b.len());
+        if total > MAX_OUTPUT {
             return fail("a text is too long");
         }
-        return Ok(Value::str(a + &b));
+        machine.check_live_budget(total)?;
+        return Ok(Value::str(format!("{a}{b}")));
     }
     match (op, left, right) {
         (Binary::Add, Value::Str(a), Value::Str(b)) => {
-            if a.len().saturating_add(b.len()) > MAX_OUTPUT {
+            let total = a.len().saturating_add(b.len());
+            if total > MAX_OUTPUT {
                 return fail("a text is too long");
             }
+            machine.check_live_budget(total)?;
             return Ok(Value::str(format!("{a}{b}")));
         }
-        (Binary::Add, Value::List(a), Value::List(b)) => {
-            if a.len().saturating_add(b.len()) > MAX_COLLECTION {
-                return fail("a list is too long");
+        (Binary::Add, Value::List(a), Value::List(b))
+        | (Binary::Add, Value::Tuple(a), Value::Tuple(b)) => {
+            let is_tuple = matches!(left, Value::Tuple(_));
+            let total = a.len().saturating_add(b.len());
+            if total > MAX_COLLECTION {
+                return fail(if is_tuple {
+                    "a tuple is too long"
+                } else {
+                    "a list is too long"
+                });
             }
-            let built = Value::list(a.iter().chain(&**b).cloned().collect());
-            built.check_nesting(None)?;
-            return Ok(built);
-        }
-        (Binary::Add, Value::Tuple(a), Value::Tuple(b)) => {
-            if a.len().saturating_add(b.len()) > MAX_COLLECTION {
-                return fail("a tuple is too long");
-            }
-            let built = Value::tuple(a.iter().chain(&**b).cloned().collect());
-            built.check_nesting(None)?;
-            return Ok(built);
+            machine.check_live_budget(total.saturating_mul(std::mem::size_of::<Value>()))?;
+            let items = a.iter().chain(&**b).cloned().collect();
+            return Ok(if is_tuple {
+                Value::tuple(items)
+            } else {
+                Value::list(items)
+            });
         }
         (Binary::Mul, Value::Str(s), n) | (Binary::Mul, n, Value::Str(s)) => {
             if let Some(n) = n.integer() {
                 let n = usize::try_from(n).unwrap_or(0);
-                if s.len().saturating_mul(n) > MAX_OUTPUT {
+                let total = s.len().saturating_mul(n);
+                if total > MAX_OUTPUT {
                     return fail("a text is repeated too often");
                 }
+                machine.check_live_budget(total)?;
                 return Ok(Value::str(s.repeat(n)));
             }
         }
@@ -820,20 +1375,27 @@ pub(super) fn binary(op: Binary, left: &Value, right: &Value) -> Result<Value> {
 }
 
 /// The order of two values that have one.
-pub(super) fn order(left: &Value, right: &Value) -> Result<Ordering> {
-    order_at(left, right, 0)
+pub(super) fn order(left: &Value, right: &Value, steps: &mut Steps) -> Result<Ordering> {
+    order_at(left, right, 0, steps)
 }
 
-fn order_at(left: &Value, right: &Value, depth: usize) -> Result<Ordering> {
+fn order_at(left: &Value, right: &Value, depth: usize, steps: &mut Steps) -> Result<Ordering> {
+    steps.charge(STEP)?;
     if depth > MAX_VALUE_DEPTH {
         return fail("a value nests too deeply");
     }
     let found = match (left, right) {
-        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return Ok(Ordering::Equal);
+            }
+            steps.charge(a.len().min(b.len()) / 16)?;
+            Some(a.cmp(b))
+        }
         (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
             for (a, b) in a.iter().zip(&**b) {
-                if !a.equals_checked(b)? {
-                    return order_at(a, b, depth + 1);
+                if !a.equals_checked(b, steps)? {
+                    return order_at(a, b, depth + 1, steps);
                 }
             }
             Some(a.len().cmp(&b.len()))
@@ -856,21 +1418,27 @@ fn order_at(left: &Value, right: &Value, depth: usize) -> Result<Ordering> {
     }
 }
 
-pub(super) fn compare(op: Compare, left: &Value, right: &Value) -> Result<bool> {
+pub(super) fn compare(
+    machine: &mut Machine<'_>,
+    op: Compare,
+    left: &Value,
+    right: &Value,
+) -> Result<bool> {
+    machine.enter_op(&[left, right], None)?;
     Ok(match op {
-        Compare::Eq => left.equals_checked(right)?,
-        Compare::Ne => !left.equals_checked(right)?,
-        Compare::Lt => order(left, right)?.is_lt(),
-        Compare::Le => order(left, right)?.is_le(),
-        Compare::Gt => order(left, right)?.is_gt(),
-        Compare::Ge => order(left, right)?.is_ge(),
-        Compare::In => contains(right, left)?,
-        Compare::NotIn => !contains(right, left)?,
+        Compare::Eq => left.equals_checked(right, &mut machine.steps)?,
+        Compare::Ne => !left.equals_checked(right, &mut machine.steps)?,
+        Compare::Lt => order(left, right, &mut machine.steps)?.is_lt(),
+        Compare::Le => order(left, right, &mut machine.steps)?.is_le(),
+        Compare::Gt => order(left, right, &mut machine.steps)?.is_gt(),
+        Compare::Ge => order(left, right, &mut machine.steps)?.is_ge(),
+        Compare::In => contains(right, left, &mut machine.steps)?,
+        Compare::NotIn => !contains(right, left, &mut machine.steps)?,
     })
 }
 
 /// Whether `value in container`.
-fn contains(container: &Value, value: &Value) -> Result<bool> {
+fn contains(container: &Value, value: &Value, steps: &mut Steps) -> Result<bool> {
     match container {
         Value::Undefined => Ok(false),
         Value::Str(text) => match value {
@@ -879,15 +1447,16 @@ fn contains(container: &Value, value: &Value) -> Result<bool> {
         },
         Value::List(items) | Value::Tuple(items) => {
             for item in items.iter() {
-                if item.equals_checked(value)? {
+                if item.equals_checked(value, steps)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        Value::Dict(_) => Ok(value
-            .as_str()
-            .is_some_and(|key| container.get(key).is_some())),
+        Value::Dict(pairs) => match value.as_str() {
+            Some(key) => Ok(lookup_dict(pairs, key, steps)?.is_some()),
+            None => Ok(false),
+        },
         other => fail(format!("nothing can be in {}", other.kind())),
     }
 }

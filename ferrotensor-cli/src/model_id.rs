@@ -156,14 +156,14 @@ impl ModelSource {
                 })?;
                 let config = text("tokenizer_config.json")?;
                 let model_config = text("config.json")?;
-                let jinja = match text("chat_template.jinja") {
-                    Ok(t) => t,
+                let (jinja, jinja_failed) = match text("chat_template.jinja") {
+                    Ok(t) => (t, false),
                     Err(e) => {
                         eprintln!(
                             "warning: cannot read chat_template.jinja of {}: {e}",
                             origin.display()
                         );
-                        None
+                        (None, true)
                     }
                 };
                 if config.is_none() {
@@ -172,7 +172,7 @@ impl ModelSource {
                         origin.display()
                     );
                 }
-                Tokenizer::from_json_text_with_config_and_templates(
+                let tok = Tokenizer::from_json_text_with_config_and_templates(
                     origin,
                     tokenizer,
                     config,
@@ -186,6 +186,11 @@ impl ModelSource {
                         "cannot load the tokenizer of {}: {e}",
                         origin.display()
                     ))
+                })?;
+                Ok(if jinja_failed {
+                    tok.without_released_chat_template()
+                } else {
+                    tok
                 })
             }
         }
@@ -379,6 +384,159 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&cache)?;
+        Ok(())
+    }
+
+    fn write_minimal_pack(
+        path: &Path,
+        gguf_chat_template: Option<&str>,
+        blobs: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let build_header = |tail_offset: u64, tail_size: u64| {
+            let kv_count = 5u64 + u64::from(gguf_chat_template.is_some());
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&kv_count.to_le_bytes());
+            push_str(&mut b, "ferrotensor.format");
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut b, "ferropack");
+            push_str(&mut b, "ferrotensor.version");
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            push_str(&mut b, "ferrotensor.min_reader");
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            push_str(&mut b, "ferrotensor.tail.offset");
+            b.extend_from_slice(&10u32.to_le_bytes());
+            b.extend_from_slice(&tail_offset.to_le_bytes());
+            push_str(&mut b, "ferrotensor.tail.size");
+            b.extend_from_slice(&10u32.to_le_bytes());
+            b.extend_from_slice(&tail_size.to_le_bytes());
+            if let Some(tpl) = gguf_chat_template {
+                push_str(&mut b, "tokenizer.chat_template");
+                b.extend_from_slice(&8u32.to_le_bytes());
+                push_str(&mut b, tpl);
+            }
+            let aligned = b.len().next_multiple_of(32);
+            b.resize(aligned, 0);
+            b
+        };
+        let tail_offset = build_header(0, 0).len() as u64;
+        let mut index_bytes = Vec::new();
+        for _ in 0..4 {
+            let mut cursor = tail_offset + 48 + index_bytes.len() as u64;
+            let entries: Vec<serde_json::Value> = blobs
+                .iter()
+                .map(|(name, data)| {
+                    let off = cursor;
+                    cursor += data.len() as u64;
+                    serde_json::json!({
+                        "name": name,
+                        "role": "blob",
+                        "store": "tail",
+                        "offset": off,
+                        "bytes": data.len(),
+                        "layout": "raw",
+                        "dtype": "u8",
+                        "shape": [data.len()],
+                        "required": false
+                    })
+                })
+                .collect();
+            let next = serde_json::to_vec(&serde_json::json!({ "entries": entries }))?;
+            if next.len() == index_bytes.len() {
+                index_bytes = next;
+                break;
+            }
+            index_bytes = next;
+        }
+        let payload_len: usize = blobs.iter().map(|(_, d)| d.len()).sum();
+        let tail_size = (48 + index_bytes.len() + payload_len) as u64;
+        let mut out = build_header(tail_offset, tail_size);
+        out.extend_from_slice(b"FTPK");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&48u64.to_le_bytes());
+        out.extend_from_slice(&(index_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&tail_offset.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&index_bytes);
+        for (_, data) in blobs {
+            out.extend_from_slice(data);
+        }
+        std::fs::write(path, out)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pack_with_invalid_utf8_chat_template_jinja_falls_back_to_builtin_template() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-model-id-pack-jinja-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+
+        let mut tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        tok_json["model"]["vocab"]["<|im_start|>"] = serde_json::json!(259);
+        tok_json["model"]["vocab"]["<|im_end|>"] = serde_json::json!(260);
+        let tok_text = tok_json.to_string();
+        let cfg_text = serde_json::json!({
+            "bos_token": "<|im_start|>",
+            "eos_token": "<|im_end|>",
+            "chat_template": "COMPETING_CONFIG:{{ messages[0].content }}"
+        })
+        .to_string();
+
+        // 1. Invalid UTF-8 chat_template.jinja must fall back to built-in ChatML,
+        //    never silently switching to tokenizer_config.json or GGUF metadata.
+        let bad_pack = dir.join("bad_jinja.ft.gguf");
+        write_minimal_pack(
+            &bad_pack,
+            Some("COMPETING_GGUF:{{ messages[0].content }}"),
+            &[
+                ("tokenizer.json", tok_text.as_bytes()),
+                ("tokenizer_config.json", cfg_text.as_bytes()),
+                ("chat_template.jinja", &[0xff_u8, 0xfe_u8]),
+            ],
+        )?;
+        let tok = open_model(&bad_pack)?.tokenizer()?;
+        assert!(!tok.has_released_chat_template());
+        let bad_rendered = tok.decode(&tok.encode_chat(None, "hello")?)?;
+        assert_eq!(
+            bad_rendered,
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // 2. Valid UTF-8 chat_template.jinja wins over competing config and GGUF templates.
+        let good_pack = dir.join("good_jinja.ft.gguf");
+        write_minimal_pack(
+            &good_pack,
+            Some("COMPETING_GGUF:{{ messages[0].content }}"),
+            &[
+                ("tokenizer.json", tok_text.as_bytes()),
+                ("tokenizer_config.json", cfg_text.as_bytes()),
+                (
+                    "chat_template.jinja",
+                    b"PACK_JINJA:{{ messages[0].content }}",
+                ),
+            ],
+        )?;
+        let good_tok = open_model(&good_pack)?.tokenizer()?;
+        assert!(good_tok.has_released_chat_template());
+        let good_rendered = good_tok.decode(&good_tok.encode_chat(None, "hello")?)?;
+        assert_eq!(good_rendered, "PACK_JINJA:hello");
+
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }
