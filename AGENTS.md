@@ -60,8 +60,19 @@ ferrotensor pretrain --data corpus.txt --out outputs/tiny-mixed --precision f16-
 ```
 
 To run the GGUF file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`,
-then `ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
-template from the file (checked with Ollama 0.40.17).
+then `ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama takes the chat
+template from the file (checked with Ollama 0.40.26).
+
+`export-gguf` writes `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` and
+`qwen3`; `pack` writes the same without `gpt2` and `phi3`.
+A model with a sliding attention window (`mistral`, `phi3`, and `qwen2` with
+`use_sliding_window`) gives a file that handles fewer tokens than the model: the
+file ends at the window, for example 2047 tokens where Phi-3-mini-4k handles 4096,
+because llama.cpp and Ollama do not apply the window and would answer differently
+beyond it. Both programs cap the context at the file's length, also when `-c` or
+`num_ctx` asks for more. `llama-server --override-kv` lifts the cap, and beyond the
+window the answers are then not the model's. `scripts/check_gguf.py` compares a
+file with Ferrotensor by token ids in both programs.
 
 A `.ft.gguf` file from `pack` can stand in for the model directory in `--model` of
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `serve`, `classify-train`,
@@ -187,7 +198,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn); with `--fast` also `fast`, as for `generate` |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `f16_overflows`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
-| `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
+| `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); `context_length` (the tokens the file handles: the model's, or its sliding attention window when that is shorter); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` and `context_length` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
 | `pretrain` | every `train` key, then, when a memory budget is known, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib` (the plan's estimate of the peak, to compare with `measured_peak_mib`) and `fits`; then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included, or, when a core kernel does not compile, only one entry `compile <entry point>` per such kernel), `status` (`"ok"`, `"software_adapter"` when the selected adapter has device type `Cpu`, with `--allow-software` too, `"check_failed"`, `"no_adapter_selected"` or `"no_adapter"`), `hidden_adapters` (the adapters that wgpu found and left out: `name`, `backend`, `device_type`, `reason`), `warnings` (one string for each path in a driver-file variable of the Vulkan loader that does not exist), `hints` (under WSL, when the selected adapter has device type `Cpu` or none was selected, one string naming the two routes to the GPU through Direct3D 12; empty otherwise), and `error` only on failure |
@@ -284,21 +295,23 @@ refusing a tokenizer without a supported chat template or a message longer than 
 model's context; and `merge`
 refusing its input (a non-empty `--out`, a quantized base, an adapter that
 does not match the base); `export-gguf` refusing its input (an `--out` that
-exists, a `model_type` other than `llama`, `qwen2` or `qwen3`, a config `family_spec`
-refuses, `rope_type` `llama3` on a `qwen2` or `qwen3` model (the builder runs it,
-llama.cpp reads the factors for `llama` only), a sliding window (Qwen2
-with `use_sliding_window`: the builder runs it, the file has no window), a
-`sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act`
-other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
-run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
+exists, a `model_type` other than `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` or
+`qwen3` (`lfm2` because llama.cpp's needs per-head query and key norms), a config `family_spec`
+refuses, `rope_type` `llama3` on a model other than `llama` and `mistral` (the builder runs it,
+llama.cpp reads the factors for `llama` only), a
+`sliding_attention` entry in the `layer_types` of a `qwen3` config, an activation
+other than the one llama.cpp runs (SiLU, and `gelu_new` in its three names for `gpt2`;
+`pack` refuses it too), a bias other than those of `gpt2` and the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
 is neither byte-level BPE with the GPT-2, SmolLM, Qwen2 or Llama 3 pre-tokenizer nor SentencePiece in
-TinyLlama's form, a `model.ignore_merges` that llama.cpp reads otherwise, an adapter that
+the form of TinyLlama or Mistral v0.3, a `model.ignore_merges` that llama.cpp reads otherwise,
+an added token with `lstrip` or `single_word`, or with `rstrip` where the set is not that of Phi-3, an adapter that
 does not match the base; with `--adapter-only`, which writes the adapter
 alone, a scaled RoPE, a sliding window, an activation, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
-of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
-1); and `pretrain` refusing a `--params` outside 1m to 2b or given with
+of an `lm_head` tied to them, one of a projection that `phi3` or `gpt2` keeps in a
+fused weight, and alpha 0, which llama.cpp reads as scale
+1); `pack` refusing what `export-gguf` refuses and `gpt2` and `phi3`; and `pretrain` refusing a `--params` outside 1m to 2b or given with
 `--layers`, `--hidden`, `--heads` or `--mlp-hidden`, or one that no shape reaches
 within 5 percent at the `--vocab-size` (the embedding table alone, or with
 `--no-tie-embeddings` the two tables, can be above it; `error` names the nearest

@@ -1,0 +1,7 @@
+{
+  "tokenizer_class": "PreTrainedTokenizerFast",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|eot_id|>",
+  "clean_up_tokenization_spaces": true,
+  "chat_template": "{{ bos_token }}{% for m in messages %}[{{ m['role'] }}] {{ m['content'] }}\n{% endfor %}"
+}

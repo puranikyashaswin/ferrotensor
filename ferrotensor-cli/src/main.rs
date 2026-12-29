@@ -308,7 +308,7 @@ enum Command {
     ExportAdapter(ExportAdapterArgs),
     /// Write a model directory with a LoRA adapter folded into the weights.
     Merge(merge::MergeArgs),
-    /// Write a Llama-style model as one GGUF file for llama.cpp and Ollama.
+    /// Write a model as one GGUF file for llama.cpp and Ollama.
     ExportGguf(export_gguf::ExportGgufArgs),
     /// Write a Llama-style model as one FerroPack file: a GGUF file for
     /// llama.cpp and Ollama with a Ferrotensor tail after its data. A Qwen4

@@ -84,7 +84,7 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 3 | `ferrotensor finetune --model DIR --data train.jsonl --out outputs/run` | Runs LoRA fine-tuning with the settings `plan` chose and writes `lora_adapters.safetensors` |
 | 4 | `ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors` | Talks to the result, one message per line (ChatML, Llama 3 and Mistral v0.3 models) |
 | 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | Folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
-| 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
+| 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes a GPT-2, Llama, Mistral, Phi-3, Qwen2 or Qwen3 model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. In both programs the files of nine models, from GPT-2 to Phi-3-mini, gave Ferrotensor's token ids: 64 greedy ids on each of 20 prompts ([what is compared, and what is refused](ferrotensor-cli/README.md#llamacpp-and-ollama-export-gguf)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
 | 8 | `ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors` | Serves the model over the OpenAI chat completions API on `127.0.0.1:8080` (`--host` and `--port` change it), so an editor, an agent or `curl` can use it; the server has no authentication ([details](ferrotensor-cli/README.md#serve-a-model-over-http-serve)) |
 
@@ -96,8 +96,8 @@ ollama create NAME -f Modelfile
 ollama run NAME
 ```
 
-Ollama picks the chat template from the file (it logged `using autodetected
-template chatml` with Ollama 0.40.17).
+Ollama takes the chat template from the file. To run the file in llama.cpp:
+`llama-server -m model.gguf`.
 
 `eval`, `generate` and `train` (every setting chosen by hand) are in the same
 CLI. For scripts and coding agents, `--json` and shared exit codes are listed

@@ -3986,6 +3986,68 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
     );
 }
 
+/// A window below the model's positions shortens the file and is told; one at
+/// or above them, or none, does neither.
+#[test]
+fn export_gguf_says_that_a_sliding_window_shortens_the_file() {
+    let model = packable_model("export-window");
+    let path = model.path().join("config.json");
+    let mut config = read_json(&path);
+    config["model_type"] = "mistral".into();
+    let positions = config["max_position_embeddings"]
+        .as_u64()
+        .expect("positions");
+    for (window, handled) in [
+        (serde_json::json!(positions - 1), positions - 1),
+        (serde_json::json!(positions), positions),
+        (serde_json::Value::Null, positions),
+    ] {
+        config["sliding_window"] = window;
+        std::fs::write(&path, config.to_string()).expect("write config");
+        let out = model
+            .path()
+            .join(format!("window-{}.gguf", config["sliding_window"]));
+        let args = [
+            "export-gguf",
+            "--model",
+            s(model.path()),
+            "--out",
+            s(&out),
+            "--json",
+        ];
+        let run = ferrotensor(&args);
+        assert_success(&run);
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("JSON");
+        assert_eq!(report["context_length"], handled);
+        let note = format!("handles {handled} tokens where the model handles {positions}");
+        let stderr = text(&run.stderr);
+        assert_eq!(
+            stderr.contains(&note),
+            handled < positions,
+            "stderr: {stderr}"
+        );
+    }
+}
+
+/// Every kind that loads here and that llama.cpp cannot run is refused by name.
+#[test]
+fn export_gguf_refuses_lfm2_by_name_with_2() {
+    let model = packable_model("export-lfm2");
+    let path = model.path().join("config.json");
+    let mut config = read_json(&path);
+    config["model_type"] = "lfm2".into();
+    std::fs::write(&path, config.to_string()).expect("write config");
+    let out = model.path().join("lfm2.gguf");
+    let run = ferrotensor(&["export-gguf", "--model", s(model.path()), "--out", s(&out)]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("has model_type lfm2: llama.cpp's lfm2 norms each query and key head"),
+        "stderr: {stderr}"
+    );
+    assert!(!out.exists());
+}
+
 #[test]
 fn export_gguf_warns_when_base_has_no_chat_template() {
     let model = packable_model("export-no-template");

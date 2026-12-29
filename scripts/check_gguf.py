@@ -10,10 +10,7 @@ ids. Ferrotensor's ids come from the example `greedy_ids`, which this script
 runs with cargo, or from a file that example wrote earlier (`--reference`), on
 a machine with a graphics card for instance. The conversations among the prompts
 go through the chat template in the file as well, and the date that some
-templates print is set back to the day of Ferrotensor's rendering. Ollama puts a
-template of its own in place of one that differs from it in under 100
-characters, whatever the file says; where that changes a conversation, this is
-noted and is no mismatch.
+templates print is set back to the day of Ferrotensor's rendering.
 
 At the first id that differs, both programs' log-probabilities after the same
 ids are compared (a log-probability is the logit less one number for the whole
@@ -21,7 +18,11 @@ step, so order and gaps are those of the logits). The step is a near tie when
 the two ids lie no further apart than twice the largest difference between the
 programs, and that difference is at most 1e-2, the f16 tolerance of
 `ferrotensor-trainer/tests/family_parity.rs`. A near tie is reported and the
-comparison goes on from Ferrotensor's id; anything else is a mismatch.
+comparison goes on from Ferrotensor's id; anything else is a mismatch. So is a
+largest difference above 0.2 where all ids agree: the right files of nine models
+stay below 0.12, and a norm epsilon that is off by a factor of ten gives 0.36
+and more, or changes an id. One wrong file stays below it: SmolLM2-135M with an
+epsilon of 1e-6 for 1e-5 gives 0.08 and passes.
 
 Exit code 0: everything matches; 1: a mismatch; 2: a program could not run.
 Needs Python 3.9 and nothing beside it.
@@ -45,6 +46,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOLERANCE = 1e-2
+LARGEST = 0.2
 CANDIDATES = 20
 # How chat templates write the date.
 DATES = ("%d %b %Y", "%d %B %Y", "%B %d, %Y", "%Y-%m-%d")
@@ -238,6 +240,8 @@ def check(name, prompts, references, program, extra):
                 got = program.tokenize(prompt["raw"])
                 expect_ids(reference["prompt_ids"], got, "the prompt")
             text, ties, difference = compare_reply(reference, program)
+            if difference > LARGEST:
+                raise Mismatch(f"all ids agree, but the largest difference is {difference:.2e}")
             notes = extra(prompt, reference, text)
         except Mismatch as fault:
             print(f"{name}: prompt {number}: MISMATCH: {fault}", flush=True)
@@ -319,15 +323,12 @@ def run_ollama(path, gguf, context, folder, prompts, references):
         program = LlamaServer(int(ports[-1]))
 
         def own_interface(prompt, reference, text):
-            ids, notes = reference["prompt_ids"], []
+            ids = reference["prompt_ids"]
             if "chat" in prompt:
                 body = {"model": "check", "messages": messages_of(prompt), "options": options}
                 body |= {"stream": False, "_debug_render_only": True, "keep_alive": -1}
                 shown = post(url + "/api/chat", body)["_debug_info"]["rendered_template"]
-                try:
-                    expect_ids(ids, rendered_ids(program, shown, reference), "/api/chat's prompt")
-                except Mismatch as fault:
-                    notes.append(fault)
+                expect_ids(ids, rendered_ids(program, shown, reference), "/api/chat's prompt")
             answer = generate(program.without_bos(reference["text"], ids), len(reference["ids"]))
             count = answer.get("prompt_eval_count")
             if count != len(ids):
@@ -341,8 +342,8 @@ def run_ollama(path, gguf, context, folder, prompts, references):
                     raise Mismatch(f"/api/generate gave {answer['response']!r}, not {text[0]!r}")
                 step, (pick, ours), (other, theirs) = parted
                 where = f"text {step} of /api/generate: {other!r}, its runner {pick!r}"
-                notes.append("near tie at " + near_tie(where, ours, theirs, pick, other)[0])
-            return notes
+                return ["near tie at " + near_tie(where, ours, theirs, pick, other)[0]]
+            return []
 
         return check("ollama", prompts, references, program, own_interface)
 

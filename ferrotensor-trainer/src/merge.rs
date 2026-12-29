@@ -278,9 +278,22 @@ pub(crate) struct LowRank<'a> {
     scale: f32,
     /// Element type of the base weight, kept in the output.
     float: Float,
+    /// Outputs of the base weight before the first one the adapter changes: a
+    /// fused weight holds several projections.
+    first: usize,
+    /// Whether the adapter changes all outputs of the base weight.
+    whole: bool,
+    /// Whether the base weight is stored `[in, out]`, as GPT-2's are.
+    conv1d: bool,
 }
 
 impl LowRank<'_> {
+    /// Whether the adapter belongs to the whole base weight and not to one
+    /// projection of a fused one.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.whole
+    }
+
     /// The unscaled factors `lora_A` (`[rank, in]`) and `lora_B`
     /// (`[out, rank]`, row `o` from row `source_row(o)` of the adapter's) in
     /// the layout of a PEFT adapter, which llama.cpp reads.
@@ -303,8 +316,23 @@ impl LowRank<'_> {
         )
     }
 
-    /// Adds row `o` of `scale * (A B)^T` to `row` (`[in]`).
-    pub(crate) fn add_to_row(&self, o: usize, row: &mut [f32]) {
+    /// Adds to `row`, row `index` of the base weight as it is stored, what
+    /// `scale * (A B)^T` has there.
+    pub(crate) fn add_to_row(&self, index: usize, row: &mut [f32]) {
+        if self.conv1d {
+            let outputs = &mut row[self.first..self.first + self.out_dim];
+            let a_rows = self.a_t.chunks_exact(self.in_dim);
+            for (a_row, b_row) in a_rows.zip(self.b.chunks_exact(self.out_dim)) {
+                let coeff = self.scale * a_row[index];
+                for (w, b) in outputs.iter_mut().zip(b_row) {
+                    *w += coeff * b;
+                }
+            }
+            return;
+        }
+        let Some(o) = index.checked_sub(self.first).filter(|o| *o < self.out_dim) else {
+            return;
+        };
         for (r, a_row) in self.a_t.chunks_exact(self.in_dim).enumerate() {
             let coeff = self.scale * self.b[r * self.out_dim + o];
             for (w, a) in row.iter_mut().zip(a_row) {
@@ -312,25 +340,134 @@ impl LowRank<'_> {
             }
         }
     }
+}
 
-    /// Writes the base weight `bytes` (`[out, in]`) with the adapter added,
-    /// one row at a time, computed in f32 and stored in the base's type.
-    fn write_merged(&self, bytes: &[u8], out: &mut impl Write) -> std::io::Result<()> {
-        let mut row = vec![0.0; self.in_dim];
-        let mut encoded = Vec::with_capacity(self.in_dim * self.float.width());
-        for (o, base_row) in bytes
-            .chunks_exact(self.in_dim * self.float.width())
-            .enumerate()
-        {
-            self.float.decode(base_row, &mut row);
-            self.add_to_row(o, &mut row);
-            encoded.clear();
-            self.float.encode(&row, &mut encoded);
-            out.write_all(&encoded)?;
+/// Writes the base weight `bytes` of rows of `cols` values with `adapters`
+/// added, one row at a time, computed in f32 and stored in the base's type.
+fn write_merged(
+    adapters: &[LowRank<'_>],
+    float: Float,
+    cols: usize,
+    bytes: &[u8],
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    let mut row = vec![0.0; cols];
+    let mut encoded = Vec::with_capacity(cols * float.width());
+    for (index, base_row) in bytes.chunks_exact(cols * float.width()).enumerate() {
+        float.decode(base_row, &mut row);
+        for adapter in adapters {
+            adapter.add_to_row(index, &mut row);
         }
-        Ok(())
+        encoded.clear();
+        float.encode(&row, &mut encoded);
+        out.write_all(&encoded)?;
+    }
+    Ok(())
+}
+
+/// Where the weight of an adapted module is in the checkpoint.
+struct Target {
+    /// The tensor that holds it.
+    tensor: String,
+    /// Which part of the tensor it is.
+    part: Part,
+}
+
+/// A projection of a fused weight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The tensor is the module's own weight.
+    Whole,
+    /// Query, key or value (0, 1, 2) of `[query, key, value]`, where key and
+    /// value are of one size.
+    Qkv(usize),
+    /// Gate or up (0, 1) of `[gate, up]`.
+    GateUp(usize),
+}
+
+impl Part {
+    /// The first of the `total` outputs of the tensor that a part of `size`
+    /// outputs covers, or `None` when the sizes do not fit.
+    fn first(self, size: usize, total: usize) -> Option<usize> {
+        match self {
+            Self::Whole => (size == total).then_some(0),
+            Self::Qkv(0) => (size < total && (total - size).is_multiple_of(2)).then_some(0),
+            Self::Qkv(1) => total.checked_sub(2 * size).filter(|query| *query > 0),
+            Self::Qkv(_) => total.checked_sub(size).filter(|before| *before > size),
+            Self::GateUp(index) => (2 * size == total).then_some(index * size),
+        }
     }
 }
+
+/// The checkpoint tensors that can hold the weight of the adapted `module`,
+/// the first that exists being the one: under its own name, the name earlier
+/// releases gave it, inside a fused weight as Phi-3 stores it, or under
+/// GPT-2's names, which the model does not keep.
+fn target_candidates(module: &str) -> Vec<Target> {
+    let whole = |tensor: String| Target {
+        tensor,
+        part: Part::Whole,
+    };
+    let mut found = vec![whole(format!("{module}.weight"))];
+    found.extend(llama_name_from_legacy(module).map(|m| whole(format!("{m}.weight"))));
+    let Some((parent, name)) = module.rsplit_once('.') else {
+        return found;
+    };
+    let (fused, part) = match name {
+        "q_proj" => ("qkv_proj", Part::Qkv(0)),
+        "k_proj" => ("qkv_proj", Part::Qkv(1)),
+        "v_proj" => ("qkv_proj", Part::Qkv(2)),
+        "gate_proj" => ("gate_up_proj", Part::GateUp(0)),
+        "up_proj" => ("gate_up_proj", Part::GateUp(1)),
+        _ => ("", Part::Whole),
+    };
+    if !fused.is_empty() {
+        found.push(Target {
+            tensor: format!("{parent}.{fused}.weight"),
+            part,
+        });
+    }
+    let gpt2 = module
+        .strip_prefix("model.layers.")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(layer, module)| {
+            let (name, part) = match module {
+                "self_attn.q_proj" => ("attn.c_attn", Part::Qkv(0)),
+                "self_attn.k_proj" => ("attn.c_attn", Part::Qkv(1)),
+                "self_attn.v_proj" => ("attn.c_attn", Part::Qkv(2)),
+                "self_attn.c_proj" => ("attn.c_proj", Part::Whole),
+                "mlp.c_fc" => ("mlp.c_fc", Part::Whole),
+                "mlp.c_proj" => ("mlp.c_proj", Part::Whole),
+                _ => return None,
+            };
+            Some((format!("h.{layer}.{name}.weight"), part))
+        });
+    if let Some((tensor, part)) = gpt2 {
+        for prefix in ["transformer.", ""] {
+            found.push(Target {
+                tensor: format!("{prefix}{tensor}"),
+                part,
+            });
+        }
+    }
+    found
+}
+
+/// Whether `tensor` is a projection of GPT-2, which stores them `[in, out]`.
+pub(crate) fn is_conv1d(tensor: &str) -> bool {
+    let name = tensor.strip_prefix("transformer.").unwrap_or(tensor);
+    name.starts_with("h.")
+        && [".c_attn.weight", ".c_proj.weight", ".c_fc.weight"]
+            .iter()
+            .any(|end| name.ends_with(end))
+}
+
+/// The names of the token embeddings, which a tied `lm_head` reads.
+const EMBEDDINGS: [&str; 3] = [
+    "model.embed_tokens.weight",
+    "transformer.wte.weight",
+    "wte.weight",
+];
 
 /// A tensor of the output file and where its bytes come from.
 struct Entry<'a> {
@@ -339,15 +476,16 @@ struct Entry<'a> {
     source: String,
     dtype: Dtype,
     shape: Vec<usize>,
-    low_rank: Option<LowRank<'a>>,
+    low_ranks: Vec<LowRank<'a>>,
 }
 
 /// The adapters of `adapter` keyed by the output tensor they change, each
-/// with the tensor of `weights` it is added to.
+/// with the tensor of `weights` they are added to. A fused weight takes one
+/// for each of its projections.
 pub(crate) fn adapters_by_target<'a>(
     adapter: &'a LoraCheckpoint,
     weights: &WeightsContext,
-) -> Result<HashMap<String, (String, LowRank<'a>)>> {
+) -> Result<HashMap<String, (String, Vec<LowRank<'a>>)>> {
     let meta = adapter.metadata.as_ref().ok_or(
         "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
     )?;
@@ -364,7 +502,7 @@ pub(crate) fn adapters_by_target<'a>(
 
     let mut names: Vec<&String> = adapter.tensors.keys().collect();
     names.sort();
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, (String, Vec<LowRank<'a>>)> = HashMap::new();
     for name in names {
         if name.ends_with(".lora_B.weight") {
             let a_name = name.replace(".lora_B.weight", ".lora_A.weight");
@@ -401,35 +539,46 @@ pub(crate) fn adapters_by_target<'a>(
             .into());
         }
 
-        // Adapters saved before Llama blocks used Hugging Face names carry
-        // the old names; a tied lm_head reads the embeddings.
-        let target = [Some(module.to_string()), llama_name_from_legacy(module)]
-            .into_iter()
-            .flatten()
-            .map(|m| format!("{m}.weight"))
-            .find_map(|t| {
-                weights
-                    .get_tensor_info(&t)
-                    .map(|m| m.map(|_| t))
-                    .transpose()
-            })
-            .transpose()?
-            .unwrap_or_else(|| format!("{module}.weight"));
-        let source = if target == "lm_head.weight" && weights.get_tensor_info(&target)?.is_none() {
-            "model.embed_tokens.weight".to_string()
-        } else {
-            target.clone()
-        };
+        let mut found = None;
+        for candidate in target_candidates(module) {
+            if weights.get_tensor_info(&candidate.tensor)?.is_some() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        let Target {
+            tensor: target,
+            part,
+        } = found.unwrap_or_else(|| Target {
+            tensor: format!("{module}.weight"),
+            part: Part::Whole,
+        });
+        // A tied lm_head reads the embeddings.
+        let mut source = target.clone();
+        if target == "lm_head.weight" && weights.get_tensor_info(&target)?.is_none() {
+            for name in EMBEDDINGS {
+                if weights.get_tensor_info(name)?.is_some() {
+                    source = name.to_string();
+                    break;
+                }
+            }
+        }
         let base = weights
             .get_tensor_info(&source)?
             .ok_or_else(|| format!("{name}: the base model has no tensor {target}"))?;
-        if base.shape != [out_dim, in_dim] {
+        let conv1d = is_conv1d(&source);
+        let first = match *base.shape.as_slice() {
+            [inputs, outputs] if conv1d && inputs == in_dim => part.first(out_dim, outputs),
+            [outputs, inputs] if !conv1d && inputs == in_dim => part.first(out_dim, outputs),
+            _ => None,
+        };
+        let Some(first) = first else {
             return Err(format!(
                 "{name}: the adapter changes a [{out_dim}, {in_dim}] weight, but {source} is {:?}",
                 base.shape
             )
             .into());
-        }
+        };
         let float = Float::of(base.dtype).ok_or_else(|| {
             format!(
                 "{source} is {:?}; only F32, F16 and BF16 weights can take an adapter",
@@ -443,13 +592,22 @@ pub(crate) fn adapters_by_target<'a>(
             out_dim,
             scale,
             float,
+            first,
+            whole: part == Part::Whole,
+            conv1d,
         };
-        if out.insert(target.clone(), (source, low_rank)).is_some() {
+        let (_, others) = out
+            .entry(target.clone())
+            .or_insert_with(|| (source, Vec::new()));
+        if low_rank.whole && !others.is_empty()
+            || others.iter().any(|o| o.whole || o.first == low_rank.first)
+        {
             return Err(format!(
                 "the adapter has two adapters for {target} (under its old and its new name)"
             )
             .into());
         }
+        others.push(low_rank);
     }
     if out.is_empty() {
         return Err("the adapter has no LoRA tensors".into());
@@ -584,8 +742,11 @@ fn write_weights(
         let mut written = Ok(());
         weights
             .read_bytes(&e.source, |bytes, _| {
-                written = match &e.low_rank {
-                    Some(low_rank) => low_rank.write_merged(bytes, &mut *out),
+                written = match e.low_ranks.first() {
+                    Some(LowRank { float, .. }) => {
+                        let cols = e.shape.last().copied().unwrap_or(1);
+                        write_merged(&e.low_ranks, *float, cols, bytes, &mut *out)
+                    }
                     None => out.write_all(bytes),
                 };
             })
@@ -676,19 +837,22 @@ pub fn merge_adapter(
             source: name.to_string(),
             dtype: meta.dtype,
             shape: meta.shape,
-            low_rank: adapters.remove(name).map(|(_, low_rank)| low_rank),
+            low_ranks: adapters
+                .remove(name)
+                .map(|(_, low_ranks)| low_ranks)
+                .unwrap_or_default(),
         });
     }
     // What is left is an lm_head tied to the embeddings.
     let untie = !adapters.is_empty();
-    for (name, (source, low_rank)) in adapters {
+    for (name, (source, low_ranks)) in adapters {
         let meta = weights.get_tensor_metadata(&source)?;
         entries.push(Entry {
             name,
             source,
             dtype: meta.dtype,
             shape: meta.shape,
-            low_rank: Some(low_rank),
+            low_ranks,
         });
     }
     // Widest dtype first, as the safetensors crate orders tensors, so every
@@ -760,7 +924,7 @@ pub fn merge_adapter(
         }
     }
 
-    let merged = entries.iter().filter(|e| e.low_rank.is_some()).count();
+    let merged = entries.iter().filter(|e| !e.low_ranks.is_empty()).count();
     Ok(MergeReport {
         weights: path,
         merged,
@@ -791,7 +955,7 @@ mod tests {
             source: "a".to_string(),
             dtype: Dtype::U8,
             shape: vec![4],
-            low_rank: None,
+            low_ranks: Vec::new(),
         }];
         (weights, path, entries)
     }
@@ -858,11 +1022,14 @@ mod tests {
             out_dim: 2,
             scale: 0.5,
             float,
+            first: 0,
+            whole: true,
+            conv1d: false,
         };
         let mut base = Vec::new();
         float.encode(&w, &mut base);
         let mut out = Vec::new();
-        low_rank.write_merged(&base, &mut out).unwrap();
+        write_merged(&[low_rank], float, 3, &base, &mut out).unwrap();
         assert_eq!(out.len(), base.len(), "the dtype is kept");
         let mut values = vec![0.0; 6];
         float.decode(&out, &mut values);
@@ -875,6 +1042,76 @@ mod tests {
         assert_eq!(merged(Float::F32), expected);
         assert_eq!(merged(Float::F16), expected);
         assert_eq!(merged(Float::Bf16), expected);
+    }
+
+    /// An adapter of rank 1 and scale 1: `B[o] * A[i]` at output `o`, input `i`.
+    fn rank1<'a>(a: &[f32], b: &'a [f32], first: usize, conv1d: bool) -> LowRank<'a> {
+        LowRank {
+            a_t: a.to_vec(),
+            b,
+            in_dim: a.len(),
+            out_dim: b.len(),
+            scale: 1.0,
+            float: Float::F32,
+            first,
+            whole: false,
+            conv1d,
+        }
+    }
+
+    fn merged_f32(base: &[f32], cols: usize, adapters: &[LowRank<'_>]) -> Vec<f32> {
+        let mut bytes = Vec::new();
+        Float::F32.encode(base, &mut bytes);
+        let mut out = Vec::new();
+        write_merged(adapters, Float::F32, cols, &bytes, &mut out).unwrap();
+        let mut values = vec![0.0; base.len()];
+        Float::F32.decode(&out, &mut values);
+        values
+    }
+
+    #[test]
+    fn adapters_change_their_own_rows_of_a_fused_weight() {
+        // `[query, key, value]` with 2, 1 and 1 outputs of 2 inputs.
+        let (q, v) = ([1.0, 2.0], [5.0]);
+        let adapters = [
+            rank1(&[1.0, 10.0], &q, 0, false),
+            rank1(&[2.0, 3.0], &v, 3, false),
+        ];
+        assert_eq!(
+            merged_f32(&[0.5; 8], 2, &adapters),
+            [1.5, 10.5, 2.5, 20.5, 0.5, 0.5, 10.5, 15.5]
+        );
+    }
+
+    #[test]
+    fn adapters_change_their_own_columns_of_a_conv1d_weight() {
+        // The same weight and adapters stored `[in, out]`, as GPT-2 does.
+        let (q, v) = ([1.0, 2.0], [5.0]);
+        let adapters = [
+            rank1(&[1.0, 10.0], &q, 0, true),
+            rank1(&[2.0, 3.0], &v, 3, true),
+        ];
+        assert_eq!(
+            merged_f32(&[0.5; 8], 4, &adapters),
+            [1.5, 2.5, 0.5, 10.5, 10.5, 20.5, 0.5, 15.5]
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_fused_weight_starts_behind_the_parts_before_it() {
+        // 6 query outputs, 2 key and 2 value.
+        assert_eq!(Part::Qkv(0).first(6, 10), Some(0));
+        assert_eq!(Part::Qkv(1).first(2, 10), Some(6));
+        assert_eq!(Part::Qkv(2).first(2, 10), Some(8));
+        assert_eq!(Part::GateUp(0).first(4, 8), Some(0));
+        assert_eq!(Part::GateUp(1).first(4, 8), Some(4));
+        assert_eq!(Part::Whole.first(10, 10), Some(0));
+        // Sizes that do not fit.
+        assert_eq!(Part::Qkv(0).first(7, 10), None);
+        assert_eq!(Part::Qkv(1).first(5, 10), None);
+        assert_eq!(Part::Qkv(2).first(5, 10), None);
+        assert_eq!(Part::GateUp(1).first(3, 8), None);
+        assert_eq!(Part::Whole.first(9, 10), None);
     }
 
     #[test]
@@ -896,9 +1133,12 @@ mod tests {
                 out_dim: 1,
                 scale: 1.0,
                 float: Float::F16,
+                first: 0,
+                whole: true,
+                conv1d: false,
             };
             let mut out = Vec::new();
-            low_rank.write_merged(&base, &mut out).unwrap();
+            write_merged(&[low_rank], Float::F16, 1, &base, &mut out).unwrap();
             let mut value = [0.0];
             Float::F16.decode(&out, &mut value);
             assert_eq!(value[0], expected, "delta {delta}");

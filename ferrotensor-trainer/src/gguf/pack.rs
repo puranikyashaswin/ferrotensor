@@ -12,8 +12,8 @@
 //! returns its index.
 
 use super::{
-    gguf_header, prepare_export, write_tensor, write_zeros, GgufPrecision, GgufTensor, MetaValue,
-    PreparedExport, Result,
+    gguf_header, prepare_export, write_tensor, write_zeros, Arch, GgufPrecision, GgufTensor,
+    MetaValue, PreparedExport, Result,
 };
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{adapters_by_target, check_output_parent, write_through_temp_file};
@@ -205,7 +205,7 @@ fn check_f16_range(
     }
 }
 
-/// Write the Llama, Qwen2 or Qwen3 model in `model_dir` to the new FerroPack file
+/// Write the Llama, Mistral, Qwen2 or Qwen3 model in `model_dir` to the new FerroPack file
 /// `out`, named `name`: the GGUF part [`export_gguf`](super::export_gguf)
 /// writes, 16 KiB aligned, then the tail. With `adapter`, its tensors go in
 /// the tail unmerged, so llama.cpp runs the base model.
@@ -228,10 +228,22 @@ pub fn pack(
     }
     check_output_parent(out)?;
     let PreparedExport {
+        arch,
         weights,
         tensors,
         mut metadata,
+        ..
     } = prepare_export(model_dir, name, None, GgufPrecision::F16, PACK_ALIGNMENT)?;
+    // The reader checks a pack against the tensor names of a Llama-style model.
+    if matches!(arch, Arch::Gpt2 | Arch::Phi3) {
+        return Err(format!(
+            "{} has model_type {}; pack writes llama, mistral, qwen2 and qwen3 models only (and \
+             qwen4_moe); export-gguf writes this one",
+            model_dir.join("config.json").display(),
+            arch.name()
+        )
+        .into());
+    }
     if let Some(adapter) = adapter {
         if adapter
             .metadata
@@ -1226,7 +1238,8 @@ mod tests {
             stored: crate::merge::Float::F32,
             target: crate::merge::Float::F16,
             rope_heads: None,
-            low_rank: None,
+            transposed: false,
+            low_ranks: Vec::new(),
         };
         let mut got = Vec::new();
         write_own(&tensor, &raw, &mut got).unwrap();

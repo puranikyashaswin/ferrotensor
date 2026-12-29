@@ -993,17 +993,21 @@ base's f16. `chat` gave the same three greedy replies from both
 
 ## llama.cpp and Ollama: `export-gguf`
 
-`export-gguf` writes a Llama-style model directory, such as a `merge`
-output, as one GGUF version 3 file:
+`export-gguf` writes a model directory, such as a `merge` output, as one GGUF
+version 3 file. It takes `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2`
+and `qwen3`:
 
 ```bash
 cargo run -p ferrotensor-cli --release -- export-gguf \
   --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.gguf
 ```
 
-To run the file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`, then
-`ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
-template from the file (checked with Ollama 0.40.17).
+To run the file in llama.cpp, give it to `llama-server -m FILE.gguf` or
+`llama-cli -m FILE.gguf`. To run it in Ollama, write a `Modelfile` that holds
+`FROM ./model.gguf`, then `ollama create NAME -f Modelfile` and `ollama run NAME`.
+Both take the chat template from the file. A comment in front of it keeps Ollama
+from running a similar template of its own, which for SmolLM2 has no default
+system message; the comment prints nothing.
 
 2-D weights are stored in f16 and 1-D tensors and norms in f32, as
 llama.cpp's converter does; `--f32` stores every tensor in f32. The tensor
@@ -1012,7 +1016,7 @@ metadata keys follow llama.cpp's `convert_hf_to_gguf.py`. `--lora` adds an
 adapter while writing, with the same maths as `merge` (the sum is rounded
 once, to the file's type, not first to the base's). The export runs on the host and streams
 one row at a time, like `merge`. `--json` prints
-`{"out_file", "tensors", "merged"}`.
+`{"out_file", "tensors", "merged", "context_length"}`.
 
 `--adapter-only` (with `--lora`) writes the adapter alone, as llama.cpp's
 `convert_lora_to_gguf.py` writes one, to apply over the model's own GGUF
@@ -1032,42 +1036,64 @@ of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
 window in `config.json` does not stop it, and it carries no activation, so an
-activation other than SiLU does not either. A PiSSA adapter (trained on
+activation that llama.cpp would not run does not either. An adapter of one
+projection of a fused weight (the query, key, value, gate and up projections of
+`phi3`, and query, key and value of `gpt2`), a PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
 merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
-`model_type` `llama`, `qwen2` and `qwen3` are written, each as the llama.cpp
-architecture of that name. A `qwen2` file also holds the query, key and value
-biases (`blk.N.attn_q.bias` and so on). A `qwen3` file also holds the per-head
-query and key norms (`blk.N.attn_q_norm.weight` and
-`blk.N.attn_k_norm.weight`) and no biases. Both keep the query and key rows in
-the Hugging Face order, which is the order llama.cpp rotates for `qwen2`. No
-`qwen3` file of this export has been run in llama.cpp yet: the tests read it
-back with their own parser.
+Each `model_type` is written as the llama.cpp architecture of that name, and
+`mistral` as `llama`, which is what llama.cpp calls it:
 
-A `llama` model with `rope_type` `llama3` (Llama 3.1 and later) gets the tensor
-`rope_freqs.weight`, the divisor of each rotary frequency, which llama.cpp
-computes with in place of the scaling's settings; a `qwen2` or `qwen3` model with
-that scaling is refused, because llama.cpp reads the tensor for `llama` only.
+- `llama` and `mistral`: the query and key rows are reordered for llama.cpp's
+  rotary layout. With `rope_type` `llama3` (Llama 3.1 and later) the file gets the
+  tensor `rope_freqs.weight`, the divisor of each rotary frequency.
+- `qwen2`: also the query, key and value biases (`blk.N.attn_q.bias` and so on).
+- `qwen3`: also the per-head query and key norms (`blk.N.attn_q_norm.weight` and
+  `blk.N.attn_k_norm.weight`).
+- `phi3`: the fused projections stay fused (`blk.N.attn_qkv.weight`, and
+  `blk.N.ffn_up.weight` with the gate in its first half).
+- `gpt2`: the fused `c_attn` stays fused, each projection is transposed, and all
+  biases and the learned positions are written.
 
-The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of
-SmolLM, of Qwen2 or of Llama 3 (llama.cpp `gpt-2`, `smollm`, `qwen2` and
-`llama-bpe`), or SentencePiece
-in the form of TinyLlama's `tokenizer.json`: BPE with byte fallback, no
-pre-tokenizer, and a normalizer that puts `▁` in front of the text and turns
-each space into `▁` (llama.cpp `llama`). `tokenizer.json` keeps no
-SentencePiece scores, so the export gives each token minus one more than the
-rank of the first merge that makes it; llama.cpp then merges in the order of
-the merge list, as `tokenizers` does. A Metaspace pre-tokenizer is refused: it
-leaves out the leading `▁` where llama.cpp puts one, before text that starts
-with a space and, with `prepend_scheme` `first`, after a special token. An
-existing `--out`, any other
-`model_type`, a `model.ignore_merges` other than llama.cpp's own (true for
-Llama 3, false for the others), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
-or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
-with exit code 2. The file is written to the GGUF v3 specification.
+A model with a sliding attention window (`mistral`, `phi3`, and `qwen2` with
+`use_sliding_window`) gives a file that handles fewer tokens than the model: the
+file ends at the window, for example 2047 tokens where Phi-3-mini-4k handles 4096,
+because llama.cpp and Ollama do not apply the window and would answer differently
+beyond it. Both programs cap the context at the file's length, also when `-c` or
+`num_ctx` asks for more. `llama-server --override-kv` lifts the cap, and beyond the
+window the answers are then not the model's. The command prints both numbers,
+and `--json` has the file's length as `context_length`.
+
+The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of SmolLM,
+of Qwen2 or of Llama 3 (llama.cpp `gpt-2`, `smollm`, `qwen2` and `llama-bpe`), or
+SentencePiece as BPE with byte fallback (llama.cpp `llama`) in one of two forms:
+TinyLlama's, with no pre-tokenizer and a normalizer that puts `▁` in front of the
+text and turns each space into `▁`, or Mistral v0.3's, with a Metaspace
+pre-tokenizer of `prepend_scheme` `first`. `tokenizer.json` keeps no SentencePiece
+scores, so the export gives each token minus one more than the rank of the first
+merge that makes it; llama.cpp then merges in the order of the merge list, as
+`tokenizers` does. Tokens that swallow the space behind them (`rstrip`) must be
+those of Phi-3. llama.cpp knows them by the name of the model alone, so the
+export puts `Phi-3` in front of a name that does not say it.
+
+llama.cpp does not apply the NFC normalizer of the Qwen tokenizers: text with
+decomposed accents (`e` and U+0301 for `é`) gives other tokens there than in
+Ferrotensor.
+
+Refused with exit code 2, with no file left behind: an existing `--out`; any other
+`model_type` (`lfm2` too: llama.cpp's `lfm2` needs per-head query and key norms,
+which the LFM2 models that load here do not have); an activation other than the
+one llama.cpp runs (SiLU, and for `gpt2` the tanh form of GELU); `rope_type`
+`llama3` on a model other than `llama` and `mistral`, for which alone llama.cpp
+reads the tensor; a `sliding_attention` entry in the `layer_types` of a `qwen3`
+config; a bias other than those above; a Metaspace pre-tokenizer of another
+`prepend_scheme`, which leaves out a leading `▁` where llama.cpp puts one; a
+`model.ignore_merges` other than llama.cpp's own (true for Llama 3, false for the
+others); an added token with `lstrip` or `single_word`; a quantized base; and
+tensors without a llama.cpp name.
 
 `scripts/check_gguf.py` compares a file with Ferrotensor token by token, in
 llama.cpp, in Ollama or in both:
@@ -1082,12 +1108,13 @@ model's own chat template) it compares the ids of the prompt and then 64 greedy
 ids. Where an id differs it compares the log-probabilities of both programs: a
 step whose two candidates lie within twice the difference of the programs, itself
 at most 1e-2, is a near tie, which is reported and passes. Everything else is a
-mismatch and exit code 1. Ferrotensor's ids come from the example `greedy_ids`,
+mismatch and exit code 1, and so is a difference above 0.2 where all ids agree. Ferrotensor's ids come from the example `greedy_ids`,
 which decodes as `generate` does and needs a graphics card for a real model;
 `--reference FILE` takes ids that it wrote on another machine.
 
-What it cannot see: a setting that is slightly wrong and moves no greedy id. A
-SmolLM2 file with a norm epsilon of 1e-6 in place of 1e-5 passes it.
+What it cannot see: a setting that is slightly wrong, moves no greedy id and
+little else. A SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
+passes it, with a largest difference of 0.08 (0.03 for the right file).
 
 ## One file for every runtime: `pack`
 
@@ -1118,9 +1145,9 @@ index points into the GGUF part. A tied head has no tensor of its own; an
 untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
-merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
-`export-gguf` refuses and the other inputs `export-gguf` refuses (such as a
-`hidden_act` other than SiLU) exit with code 2. `--json` prints
+merged file. A PiSSA adapter, an existing `--out`, a `gpt2` or `phi3` model, a
+tokenizer that `export-gguf` refuses and the other inputs `export-gguf` refuses
+(such as a `hidden_act` other than SiLU) exit with code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
 ### Qwen4 mixture-of-experts models

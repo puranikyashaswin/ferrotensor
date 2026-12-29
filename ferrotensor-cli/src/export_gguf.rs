@@ -9,8 +9,8 @@ use std::path::PathBuf;
 /// Options for `ferrotensor export-gguf`.
 #[derive(Args, Debug)]
 pub struct ExportGgufArgs {
-    /// Llama-style model directory (for example a `merge` output) or cached
-    /// Hugging Face model id.
+    /// Model directory (for example a `merge` output) or cached Hugging Face
+    /// model id, of `model_type` gpt2, llama, mistral, phi3, qwen2 or qwen3.
     #[arg(long, value_name = "DIR_OR_ID")]
     model: PathBuf,
     /// Output GGUF file; must not exist.
@@ -90,6 +90,14 @@ pub fn run(args: ExportGgufArgs, json: bool) -> Result<()> {
             args.out.display()
         );
     }
+    let positions = config.max_position_embeddings.unwrap_or(0);
+    if !args.adapter_only && report.context_length < positions {
+        eprintln!(
+            "note: {} handles {length} tokens where the model handles {positions}: the model has a sliding attention window of {length} tokens, which llama.cpp and Ollama do not apply, and beyond it they would answer differently",
+            args.out.display(),
+            length = report.context_length
+        );
+    }
     if json && args.adapter_only {
         print_json(&serde_json::json!({
             "out_file": args.out,
@@ -101,6 +109,7 @@ pub fn run(args: ExportGgufArgs, json: bool) -> Result<()> {
             "out_file": args.out,
             "tensors": report.tensors,
             "merged": report.merged,
+            "context_length": report.context_length,
         }))
     } else if args.adapter_only {
         println!(

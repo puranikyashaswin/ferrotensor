@@ -1,4 +1,4 @@
-//! Writing a Llama, Qwen2 or Qwen3 model as a GGUF file for llama.cpp and Ollama.
+//! Writing a model as a GGUF file for llama.cpp and Ollama.
 //!
 //! [`export_gguf`] writes GGUF version 3 (ggml `docs/gguf.md`) with the
 //! metadata keys, tensor names and conventions of llama.cpp's
@@ -8,17 +8,20 @@
 //! head) to llama.cpp's (adjacent pairs). llama.cpp rotates `qwen2` and
 //! `qwen3` in the Hugging Face layout, so those rows stay as they are;
 //! `qwen2` writes query, key and value biases next to the weights, and
-//! `qwen3` writes per-head query and key norms. No `qwen3` file of this export
-//! has been run in llama.cpp yet. Like [`merge`](crate::merge)
-//! the export streams: one row of one tensor is in memory at a time, plus the
-//! adapter and the tokenizer.
+//! `qwen3` writes per-head query and key norms. A Mistral model is a `llama`
+//! model to llama.cpp. `phi3` keeps its fused projections, and `gpt2` keeps
+//! its fused query, key and value but stores each projection transposed.
+//! `scripts/check_gguf.py` compares a file with Ferrotensor in both programs.
+//! Like [`merge`](crate::merge) the export streams: one row of one tensor is in
+//! memory at a time (one whole tensor for `gpt2`), plus the adapter and the
+//! tokenizer.
 //!
 //! [`export_gguf_adapter`] writes a LoRA adapter alone, as llama.cpp's
 //! `convert_lora_to_gguf.py` does, for `llama.cpp --lora` over the model's GGUF.
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::merge::{
-    adapters_by_target, check_output_parent, write_through_temp_file, Float, LowRank,
+    adapters_by_target, check_output_parent, is_conv1d, write_through_temp_file, Float, LowRank,
 };
 use ferrotensor_graph::family::{family_spec, validate_model_type, Act};
 use ferrotensor_graph::rope::Llama3Scaling;
@@ -28,6 +31,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod converter_tests;
 mod pack;
 mod qwen4;
 pub use pack::{
@@ -63,21 +69,43 @@ pub enum GgufPrecision {
 /// The llama.cpp architecture a checkpoint is written as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arch {
-    /// `model_type` `llama`: no biases, query and key rows reordered.
+    /// `model_type` `llama` or `mistral`: no biases, query and key rows
+    /// reordered.
     Llama,
     /// `model_type` `qwen2`: query, key and value biases, rows as stored.
     Qwen2,
     /// `model_type` `qwen3`: per-head query and key norms, no biases, rows as stored.
     Qwen3,
+    /// `model_type` `phi3`: one tensor for query, key and value and one for
+    /// gate and up, no biases, rows as stored.
+    Phi3,
+    /// `model_type` `gpt2`: LayerNorm, learned positions, biases everywhere,
+    /// one tensor for query, key and value.
+    Gpt2,
 }
 
 impl Arch {
-    fn of(model_type: Option<&str>) -> Option<Self> {
-        match model_type {
-            Some("llama") => Some(Self::Llama),
-            Some("qwen2") => Some(Self::Qwen2),
-            Some("qwen3") => Some(Self::Qwen3),
-            _ => None,
+    /// The architecture of the model that `config`, read from `path`, describes.
+    fn of(config: &Lfm2Config, path: &Path) -> Result<Self> {
+        match config.model_type.as_deref() {
+            Some("llama" | "mistral") => Ok(Self::Llama),
+            Some("qwen2") => Ok(Self::Qwen2),
+            Some("qwen3") => Ok(Self::Qwen3),
+            Some("phi3") => Ok(Self::Phi3),
+            Some("gpt2") => Ok(Self::Gpt2),
+            Some(raw) if raw.eq_ignore_ascii_case("lfm2") => Err(format!(
+                "{} has model_type {raw}: llama.cpp's lfm2 norms each query and key head, and the \
+                 LFM2 models that load here have no such norms, so it cannot run them",
+                path.display()
+            )
+            .into()),
+            other => Err(format!(
+                "{} has model_type {}; export-gguf writes gpt2, llama, mistral, phi3, qwen2 and \
+                 qwen3 models only",
+                path.display(),
+                other.unwrap_or("(none)")
+            )
+            .into()),
         }
     }
 
@@ -87,6 +115,8 @@ impl Arch {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
+            Self::Phi3 => "phi3",
+            Self::Gpt2 => "gpt2",
         }
     }
 }
@@ -101,6 +131,11 @@ pub struct GgufReport {
     pub merged: usize,
     /// Whether the GGUF metadata carries `tokenizer.chat_template`.
     pub has_chat_template: bool,
+    /// The context length in the file. It is below the model's when the model
+    /// has a sliding attention window, which llama.cpp does not apply to any
+    /// architecture written here: up to the window both attend to every token.
+    /// 0 for an adapter, which has none.
+    pub context_length: usize,
 }
 
 /// A metadata value, of the GGUF types this writer uses.
@@ -188,7 +223,10 @@ struct GgufTensor<'a> {
     target: Float,
     /// Head count of a query or key projection, whose rows are reordered.
     rope_heads: Option<usize>,
-    low_rank: Option<LowRank<'a>>,
+    /// Whether the checkpoint stores the tensor transposed, `[in, out]`;
+    /// `shape` is `[out, in]` all the same.
+    transposed: bool,
+    low_ranks: Vec<LowRank<'a>>,
 }
 
 impl GgufTensor<'_> {
@@ -201,50 +239,76 @@ impl GgufTensor<'_> {
     }
 }
 
-/// llama.cpp's name for the Hugging Face tensor `hf_name` of an `arch`
-/// model. Query, key and value biases belong to `qwen2` only, and per-head
-/// query/key norms belong to `qwen3` only.
+/// llama.cpp's name for the Hugging Face tensor `hf_name` of an `arch` model.
 fn gguf_tensor_name(hf_name: &str, arch: Arch) -> Option<String> {
-    let fixed = match hf_name {
-        "model.embed_tokens.weight" => Some("token_embd.weight"),
-        "model.norm.weight" => Some("output_norm.weight"),
-        "lm_head.weight" => Some("output.weight"),
+    let (hf_name, layers) = match arch {
+        Arch::Gpt2 => (
+            hf_name.strip_prefix("transformer.").unwrap_or(hf_name),
+            "h.",
+        ),
+        _ => (hf_name, "model.layers."),
+    };
+    let fixed = match (arch, hf_name) {
+        (_, "lm_head.weight") => Some("output.weight"),
+        (Arch::Gpt2, "wte.weight") => Some("token_embd.weight"),
+        (Arch::Gpt2, "wpe.weight") => Some("position_embd.weight"),
+        (Arch::Gpt2, "ln_f.weight") => Some("output_norm.weight"),
+        (Arch::Gpt2, "ln_f.bias") => Some("output_norm.bias"),
+        (Arch::Gpt2, _) => None,
+        (_, "model.embed_tokens.weight") => Some("token_embd.weight"),
+        (_, "model.norm.weight") => Some("output_norm.weight"),
         _ => None,
     };
     if let Some(name) = fixed {
         return Some(name.to_string());
     }
-    let (block, module) = hf_name.strip_prefix("model.layers.")?.split_once('.')?;
+    let (block, module) = hf_name.strip_prefix(layers)?.split_once('.')?;
     if block.is_empty() || !block.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let short = match module {
-        "input_layernorm.weight" => "attn_norm.weight",
-        "self_attn.q_proj.weight" => "attn_q.weight",
-        "self_attn.k_proj.weight" => "attn_k.weight",
-        "self_attn.v_proj.weight" => "attn_v.weight",
-        "self_attn.o_proj.weight" => "attn_output.weight",
-        "post_attention_layernorm.weight" => "ffn_norm.weight",
-        "mlp.gate_proj.weight" => "ffn_gate.weight",
-        "mlp.up_proj.weight" => "ffn_up.weight",
-        "mlp.down_proj.weight" => "ffn_down.weight",
-        "self_attn.q_proj.bias" if arch == Arch::Qwen2 => "attn_q.bias",
-        "self_attn.k_proj.bias" if arch == Arch::Qwen2 => "attn_k.bias",
-        "self_attn.v_proj.bias" if arch == Arch::Qwen2 => "attn_v.bias",
-        "self_attn.q_norm.weight" if arch == Arch::Qwen3 => "attn_q_norm.weight",
-        "self_attn.k_norm.weight" if arch == Arch::Qwen3 => "attn_k_norm.weight",
+    let short = match (arch, module) {
+        (Arch::Gpt2, "ln_1.weight") => "attn_norm.weight",
+        (Arch::Gpt2, "ln_1.bias") => "attn_norm.bias",
+        (Arch::Gpt2, "attn.c_attn.weight") => "attn_qkv.weight",
+        (Arch::Gpt2, "attn.c_attn.bias") => "attn_qkv.bias",
+        (Arch::Gpt2, "attn.c_proj.weight") => "attn_output.weight",
+        (Arch::Gpt2, "attn.c_proj.bias") => "attn_output.bias",
+        (Arch::Gpt2, "ln_2.weight") => "ffn_norm.weight",
+        (Arch::Gpt2, "ln_2.bias") => "ffn_norm.bias",
+        (Arch::Gpt2, "mlp.c_fc.weight") => "ffn_up.weight",
+        (Arch::Gpt2, "mlp.c_fc.bias") => "ffn_up.bias",
+        (Arch::Gpt2, "mlp.c_proj.weight") => "ffn_down.weight",
+        (Arch::Gpt2, "mlp.c_proj.bias") => "ffn_down.bias",
+        (Arch::Gpt2, _) => return None,
+        (Arch::Phi3, "self_attn.qkv_proj.weight") => "attn_qkv.weight",
+        (Arch::Phi3, "mlp.gate_up_proj.weight") => "ffn_up.weight",
+        (_, "input_layernorm.weight") => "attn_norm.weight",
+        (_, "self_attn.o_proj.weight") => "attn_output.weight",
+        (_, "post_attention_layernorm.weight") => "ffn_norm.weight",
+        (_, "mlp.down_proj.weight") => "ffn_down.weight",
+        (Arch::Phi3, _) => return None,
+        (_, "self_attn.q_proj.weight") => "attn_q.weight",
+        (_, "self_attn.k_proj.weight") => "attn_k.weight",
+        (_, "self_attn.v_proj.weight") => "attn_v.weight",
+        (_, "mlp.gate_proj.weight") => "ffn_gate.weight",
+        (_, "mlp.up_proj.weight") => "ffn_up.weight",
+        (Arch::Qwen2, "self_attn.q_proj.bias") => "attn_q.bias",
+        (Arch::Qwen2, "self_attn.k_proj.bias") => "attn_k.bias",
+        (Arch::Qwen2, "self_attn.v_proj.bias") => "attn_v.bias",
+        (Arch::Qwen3, "self_attn.q_norm.weight") => "attn_q_norm.weight",
+        (Arch::Qwen3, "self_attn.k_norm.weight") => "attn_k_norm.weight",
         _ => return None,
     };
     Some(format!("blk.{block}.{short}"))
 }
 
 /// The output tensor for the Hugging Face tensor `hf_name`, read from
-/// `source` with `low_rank` added.
+/// `source` with `low_ranks` added.
 fn describe_tensor<'a>(
     weights: &WeightsContext,
     hf_name: &str,
     source: String,
-    low_rank: Option<LowRank<'a>>,
+    low_ranks: Vec<LowRank<'a>>,
     config: &Lfm2Config,
     arch: Arch,
     precision: GgufPrecision,
@@ -253,12 +317,12 @@ fn describe_tensor<'a>(
         if hf_name.ends_with(".bias") {
             format!(
                 "tensor {hf_name} is a bias; the only biases export-gguf writes are the query, \
-                 key and value biases of model_type qwen2"
+                 key and value biases of model_type qwen2 and those of gpt2"
             )
         } else {
             format!(
-                "tensor {hf_name} has no llama.cpp name; export-gguf writes Llama, Qwen2 and \
-                 Qwen3 weights only"
+                "tensor {hf_name} has no llama.cpp name in a {} model",
+                arch.name()
             )
         }
     })?;
@@ -269,10 +333,17 @@ fn describe_tensor<'a>(
             meta.dtype
         )
     })?;
-    // As llama.cpp's converter: 1-D tensors and norms stay f32.
+    let transposed = arch == Arch::Gpt2 && is_conv1d(&source);
+    let mut shape = meta.shape;
+    if transposed {
+        shape.reverse();
+    }
+    // As llama.cpp's converter: 1-D tensors, norms and learned positions stay
+    // f32.
     let target = if precision == GgufPrecision::F32
-        || meta.shape.len() < 2
+        || shape.len() < 2
         || name.ends_with("_norm.weight")
+        || name == "position_embd.weight"
     {
         Float::F32
     } else {
@@ -291,11 +362,10 @@ fn describe_tensor<'a>(
         None
     };
     if let Some(heads) = rope_heads {
-        let rows = meta.shape.first().copied().unwrap_or(0);
-        if meta.shape.len() != 2 || rows % (2 * heads) != 0 {
+        let rows = shape.first().copied().unwrap_or(0);
+        if shape.len() != 2 || rows % (2 * heads) != 0 {
             return Err(format!(
-                "{hf_name} has shape {:?}; its rows must split into {heads} heads of even size",
-                meta.shape
+                "{hf_name} has shape {shape:?}; its rows must split into {heads} heads of even size"
             )
             .into());
         }
@@ -304,11 +374,12 @@ fn describe_tensor<'a>(
         name,
         source,
         values: None,
-        shape: meta.shape,
+        shape,
         stored,
         target,
         rope_heads,
-        low_rank,
+        transposed,
+        low_ranks,
     })
 }
 
@@ -373,28 +444,94 @@ fn pre_tokenizer_name(pre: &Json) -> Option<&'static str> {
     }
 }
 
-/// Whether a BPE `tokenizer.json` is a SentencePiece tokenizer in the one
-/// form llama.cpp's `llama` tokenizer reproduces, TinyLlama's: byte
-/// fallback, no `ignore_merges`, no pre-tokenizer, and a normalizer that puts
-/// `▁` in front of every piece of text between special tokens and turns each
-/// space into `▁`. A Metaspace pre-tokenizer does not count: it leaves out
-/// the leading `▁` when the text starts with a space, and with
-/// `prepend_scheme` `first` also after a special token, where llama.cpp
-/// puts it in.
+/// Whether a BPE `tokenizer.json` is a SentencePiece tokenizer in one of the
+/// two forms llama.cpp's `llama` tokenizer reproduces, both with byte fallback
+/// and no `ignore_merges`. TinyLlama's has no pre-tokenizer and a normalizer
+/// that puts `▁` in front of every piece of text between special tokens and
+/// turns each space into `▁`. Mistral v0.3's has no normalizer and a Metaspace
+/// pre-tokenizer of `prepend_scheme` `first`, which puts `▁` only in front of
+/// a prompt that starts with neither a space nor a special token
+/// ([`prepends_first_only`]). The scheme `always` does not count: it leaves
+/// out the leading `▁` when the text starts with a space, where llama.cpp puts
+/// it in.
 fn is_sentencepiece(tokenizer: &Json) -> bool {
     let model = &tokenizer["model"];
     let normalizer = &tokenizer["normalizer"];
     let steps = normalizer["normalizers"].as_array().map(Vec::as_slice);
-    model["byte_fallback"] == true
-        && model["ignore_merges"] != true
-        && tokenizer["pre_tokenizer"].is_null()
+    let every_piece = tokenizer["pre_tokenizer"].is_null()
         && normalizer["type"] == "Sequence"
         && matches!(steps, Some([prepend, replace])
             if prepend["type"] == "Prepend"
                 && prepend["prepend"] == "\u{2581}"
                 && replace["type"] == "Replace"
                 && replace["pattern"]["String"] == " "
-                && replace["content"] == "\u{2581}")
+                && replace["content"] == "\u{2581}");
+    model["byte_fallback"] == true
+        && model["ignore_merges"] != true
+        && (every_piece || prepends_first_only(tokenizer))
+}
+
+/// Whether `tokenizer.json` has the Metaspace pre-tokenizer of Mistral v0.3.
+fn prepends_first_only(tokenizer: &Json) -> bool {
+    let pre = &tokenizer["pre_tokenizer"];
+    tokenizer["normalizer"].is_null()
+        && pre["type"] == "Metaspace"
+        && pre["replacement"] == "\u{2581}"
+        && pre["prepend_scheme"] == "first"
+        && pre["split"] == false
+}
+
+/// The `general.name` of a file whose model is called `name`. llama.cpp reads
+/// from it which special tokens swallow the white space behind them: in a name
+/// with `phi-3` or `phi3` all but `<unk>`, `<s>` and `<|endoftext|>`, in any
+/// other none. The name is changed where it would say otherwise than the
+/// `rstrip` of the added tokens.
+fn name_for_llama_cpp(name: &str, tokenizer: &Json) -> Result<String> {
+    let kept = ["<unk>", "<s>", "<|endoftext|>"];
+    let added = || tokenizer["added_tokens"].as_array().into_iter().flatten();
+    let lower = name.to_ascii_lowercase();
+    let says_phi3 = lower.contains("phi-3") || lower.contains("phi3");
+    if let Some(token) =
+        added().find(|token| token["lstrip"] == true || token["single_word"] == true)
+    {
+        return Err(format!(
+            "tokenizer.json has the added token {} with lstrip or single_word, which llama.cpp \
+             does not apply",
+            token["content"]
+        )
+        .into());
+    }
+    if added().all(|token| token["rstrip"] != true) {
+        if !says_phi3 {
+            return Ok(name.to_string());
+        }
+        // The space keeps the name readable and out of llama.cpp's search.
+        let mut spaced = name.to_string();
+        for end in ["-3", "3"] {
+            while let Some(at) = spaced.to_ascii_lowercase().find(&format!("phi{end}")) {
+                spaced.insert(at + "phi".len(), ' ');
+            }
+        }
+        return Ok(spaced);
+    }
+    let as_phi3 = added().all(|token| {
+        let keeps = kept.iter().any(|kept| token["content"] == *kept);
+        (token["rstrip"] == true) != keeps
+    });
+    // llama.cpp looks these up when the name says Phi-3.
+    let has = |wanted: &str| added().any(|token| token["content"] == wanted);
+    if !as_phi3 || !has("</s>") || !kept.iter().all(|kept| has(kept)) {
+        return Err(
+            "tokenizer.json has added tokens with rstrip that are not those of Phi-3; llama.cpp \
+             knows no other set of tokens that swallow the white space behind them"
+                .into(),
+        );
+    }
+    Ok(if says_phi3 {
+        name.to_string()
+    } else {
+        format!("Phi-3 {name}")
+    })
 }
 
 /// Whether `token` is a byte token of a SentencePiece vocabulary, `<0x41>`.
@@ -464,15 +601,30 @@ fn normalizes_nfc(normalizer: &Json) -> bool {
                 .is_some_and(|steps| steps.iter().any(normalizes_nfc)))
 }
 
+/// Goes in front of every chat template in a file. Ollama compares the template
+/// with those it knows and, when fewer than 100 characters differ, runs its own
+/// version of the nearest one, which has no default system message for
+/// instance. With this many characters more, no template is near one of
+/// Ollama's. Jinja drops the comment and, as chat templates are rendered
+/// (`trim_blocks`), the line end behind it, so what the template prints stays
+/// the same.
+const TEMPLATE_COMMENT: &str = concat!(
+    "{# This is the chat template of the model, as Ferrotensor exported it. Ollama puts a template ",
+    "of its own in place of one that differs from it in fewer than 100 characters, which can drop a ",
+    "default system message; this comment is long enough to keep the template of the model. #}\n",
+);
+
 /// The `tokenizer.*` metadata of the byte-level BPE or SentencePiece
 /// tokenizer in `model_dir`, padded with unused tokens to the `n_vocab`
-/// embedding rows.
+/// embedding rows, and the `general.name` that goes with it for the model
+/// `name`.
 fn tokenizer_metadata(
     model_dir: &Path,
+    name: &str,
     config: &Lfm2Config,
     n_vocab: usize,
     adapter: Option<&LoraCheckpoint>,
-) -> Result<Vec<(String, MetaValue)>> {
+) -> Result<(Vec<(String, MetaValue)>, String)> {
     let tokenizer = read_json(&model_dir.join("tokenizer.json"))?;
     let config_path = model_dir.join("tokenizer_config.json");
     let tokenizer_config = if config_path.is_file() {
@@ -481,7 +633,8 @@ fn tokenizer_metadata(
         Json::Null
     };
     let model = &tokenizer["model"];
-    if model["type"] != "BPE" {
+    // Files as old as GPT-2's name no type; only BPE has merges.
+    if model["type"] != "BPE" && !(model["type"].is_null() && model["merges"].is_array()) {
         return Err(format!(
             "tokenizer.json has a {} model; export-gguf writes only BPE tokenizers, byte-level \
              or SentencePiece BPE with byte fallback such as TinyLlama's",
@@ -495,8 +648,9 @@ fn tokenizer_metadata(
         return Err(format!(
             "tokenizer.json has the pre-tokenizer {} and the normalizer {}; export-gguf knows the \
              byte-level ones of GPT-2, SmolLM, Qwen2 and Llama 3 (llama.cpp `gpt-2`, `smollm`, \
-             `qwen2` and `llama-bpe`) and SentencePiece with byte fallback, no pre-tokenizer and a normalizer that puts \
-             \u{2581} in front and turns spaces into \u{2581}, as TinyLlama's (llama.cpp `llama`)",
+             `qwen2` and `llama-bpe`) and SentencePiece with byte fallback (llama.cpp `llama`) in \
+             the forms of TinyLlama, a normalizer that puts \u{2581} in front and turns spaces into \
+             \u{2581}, and of Mistral v0.3, a Metaspace step with prepend_scheme \"first\"",
             tokenizer["pre_tokenizer"], tokenizer["normalizer"]
         )
         .into());
@@ -626,6 +780,11 @@ fn tokenizer_metadata(
     ));
     if !sentencepiece {
         metadata.push(("tokenizer.ggml.merges".to_string(), MetaValue::Strs(merges)));
+    } else if prepends_first_only(&tokenizer) {
+        metadata.push((
+            "tokenizer.ggml.metaspace.prepend_scheme".to_string(),
+            MetaValue::Str("first".to_string()),
+        ));
     }
     metadata.extend(special_ids);
     // Without the key llama.cpp puts a BOS before a `llama-bpe` prompt and
@@ -644,6 +803,15 @@ fn tokenizer_metadata(
         if let Some(add) = add {
             metadata.push((format!("tokenizer.ggml.{key}"), MetaValue::Bool(add)));
         }
+    }
+    // For these two llama.cpp takes the space before punctuation out of the
+    // text it prints unless the file says otherwise.
+    let cleans = matches!(pre, Some("llama-bpe" | "gpt-2"));
+    if cleans && tokenizer_config["clean_up_tokenization_spaces"] == false {
+        metadata.push((
+            "tokenizer.ggml.clean_spaces".to_string(),
+            MetaValue::Bool(false),
+        ));
     }
     // Written as convert_hf_to_gguf.py writes it. llama.cpp reads the key only
     // for UGM tokenizers today, so it does not normalize a BPE `qwen2` prompt.
@@ -702,10 +870,10 @@ fn tokenizer_metadata(
     if let Some(template) = template {
         metadata.push((
             "tokenizer.chat_template".to_string(),
-            MetaValue::Str(template),
+            MetaValue::Str(TEMPLATE_COMMENT.to_string() + &template),
         ));
     }
-    Ok(metadata)
+    Ok((metadata, name_for_llama_cpp(name, &tokenizer)?))
 }
 
 pub(crate) fn extract_chat_template_str(value: &serde_json::Value) -> Option<String> {
@@ -843,6 +1011,9 @@ fn write_rows(
 ) -> std::io::Result<()> {
     let cols = tensor.cols();
     let rows = tensor.shape.iter().product::<usize>() / cols;
+    if tensor.transposed {
+        return write_transposed(tensor, bytes, out, alignment);
+    }
     let row_bytes = cols * tensor.stored.width();
     let mut row = vec![0.0; cols];
     let mut encoded = Vec::with_capacity(cols * tensor.target.width());
@@ -855,7 +1026,7 @@ fn write_rows(
         tensor
             .stored
             .decode(&bytes[start..start + row_bytes], &mut row);
-        if let Some(low_rank) = &tensor.low_rank {
+        for low_rank in &tensor.low_ranks {
             low_rank.add_to_row(source_row, &mut row);
         }
         encoded.clear();
@@ -866,12 +1037,40 @@ fn write_rows(
     write_zeros(out, len.next_multiple_of(alignment) - len)
 }
 
-/// The tensors and metadata of a Llama, Qwen2 or Qwen3 export, before any byte
-/// is written.
+/// [`write_rows`] for a tensor the checkpoint stores `[in, out]`, which goes
+/// through memory whole: a row of the file is a column of the source.
+fn write_transposed(
+    tensor: &GgufTensor<'_>,
+    bytes: &[u8],
+    out: &mut impl Write,
+    alignment: usize,
+) -> std::io::Result<()> {
+    let (outputs, inputs) = (tensor.shape[0], tensor.cols());
+    let mut values = vec![0.0; inputs * outputs];
+    tensor.stored.decode(bytes, &mut values);
+    for (input, row) in values.chunks_exact_mut(outputs).enumerate() {
+        for low_rank in &tensor.low_ranks {
+            low_rank.add_to_row(input, row);
+        }
+    }
+    let mut encoded = Vec::with_capacity(inputs * tensor.target.width());
+    for output in 0..outputs {
+        let column: Vec<f32> = (0..inputs).map(|i| values[i * outputs + output]).collect();
+        encoded.clear();
+        tensor.target.encode(&column, &mut encoded);
+        out.write_all(&encoded)?;
+    }
+    let len = tensor.byte_len();
+    write_zeros(out, len.next_multiple_of(alignment) - len)
+}
+
+/// The tensors and metadata of an export, before any byte is written.
 struct PreparedExport<'a> {
+    arch: Arch,
     weights: WeightsContext,
     tensors: Vec<GgufTensor<'a>>,
     metadata: Vec<(String, MetaValue)>,
+    context_length: usize,
 }
 
 /// Reads the model in `model_dir` and decides what an export writes: checks
@@ -890,31 +1089,22 @@ fn prepare_export<'a>(
     if let Some(raw) = config.model_type.as_deref() {
         validate_model_type(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
     }
-    let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
-        format!(
-            "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",
-            config_path.display(),
-            config.model_type.as_deref().unwrap_or("(none)")
-        )
-    })?;
+    let arch = Arch::of(&config, &config_path)?;
     let spec = family_spec(&config).map_err(|e| format!("{}: {e}", config_path.display()))?;
-    // `family_spec` accepts the GELU and ReLU gates that the forward pass
-    // runs, but llama.cpp always runs a Llama or Qwen2 MLP with SiLU, so such
-    // a file would load and give wrong logits.
-    if spec.act != Act::Silu {
+    // `family_spec` accepts every activation that the forward pass runs, but
+    // the file names none: llama.cpp runs a GPT-2 MLP with the tanh form of
+    // GELU and the others with SiLU, so another one would load and give wrong
+    // logits.
+    let (act, act_name) = match arch {
+        Arch::Gpt2 => (Act::GeluTanh, "gelu_new"),
+        _ => (Act::Silu, "silu"),
+    };
+    if spec.act != act {
         return Err(format!(
-            "{}: hidden_act \"{}\" is not supported: the GGUF export writes SiLU MLPs only",
+            "{}: the activation \"{}\" is not supported: llama.cpp runs a {} MLP with {act_name}",
             config_path.display(),
-            config.hidden_act.as_deref().unwrap_or("silu")
-        )
-        .into());
-    }
-    // The file carries no attention window, so a llama.cpp run would attend
-    // to the whole sequence and give wrong logits past the window.
-    if spec.has_window() {
-        return Err(format!(
-            "{}: sliding-window attention is not supported: the GGUF export writes full attention",
-            config_path.display()
+            config.hidden_act.as_deref().unwrap_or(act_name),
+            arch.name()
         )
         .into());
     }
@@ -949,11 +1139,27 @@ fn prepare_export<'a>(
         )
         .into());
     }
-    let context_length = config
+    // llama.cpp attends to the whole sequence in every architecture written
+    // here. Up to the window that is what the model does too, so the file
+    // ends there.
+    let positions = config
         .max_position_embeddings
         .ok_or_else(|| format!("{} has no max_position_embeddings", config_path.display()))?;
+    let context_length = (0..config.num_hidden_layers)
+        .filter_map(|layer| spec.window(layer))
+        .fold(positions, |length, window| length.min(window as usize));
     let heads = config.num_attention_heads;
     let head_dim = config.head_dim.unwrap_or(config.hidden_size / heads);
+
+    if arch == Arch::Phi3 && heads * head_dim != config.hidden_size {
+        return Err(format!(
+            "{}: {heads} heads of {head_dim} values are not the hidden size {}, as llama.cpp's \
+             phi3 needs them to be",
+            config_path.display(),
+            config.hidden_size
+        )
+        .into());
+    }
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -997,44 +1203,52 @@ fn prepare_export<'a>(
             stored: Float::F32,
             target: Float::F32,
             rope_heads: None,
-            low_rank: None,
+            transposed: false,
+            low_ranks: Vec::new(),
         });
     }
     for hf_name in hf_names {
-        // llama.cpp computes the rotary frequencies itself.
-        if hf_name.ends_with(".rotary_emb.inv_freq") {
+        // llama.cpp computes the rotary frequencies and the causal mask itself.
+        let mask = [".attn.bias", ".attn.masked_bias"];
+        if hf_name.ends_with(".rotary_emb.inv_freq")
+            || (arch == Arch::Gpt2 && mask.iter().any(|end| hf_name.ends_with(end)))
+        {
             continue;
         }
-        let low_rank = adapters.remove(hf_name).map(|(_, low_rank)| low_rank);
+        let low_ranks = adapters
+            .remove(hf_name)
+            .map(|(_, low_ranks)| low_ranks)
+            .unwrap_or_default();
         tensors.push(describe_tensor(
             &weights,
             hf_name,
             hf_name.to_string(),
-            low_rank,
+            low_ranks,
             &config,
             arch,
             precision,
         )?);
     }
     // What is left is an lm_head tied to the embeddings.
-    for (target, (source, low_rank)) in adapters {
+    for (target, (source, low_ranks)) in adapters {
         tensors.push(describe_tensor(
-            &weights,
-            &target,
-            source,
-            Some(low_rank),
-            &config,
-            arch,
-            precision,
+            &weights, &target, source, low_ranks, &config, arch, precision,
         )?);
     }
 
-    let n_vocab = weights
-        .get_tensor_metadata("model.embed_tokens.weight")?
-        .shape
-        .first()
-        .copied()
-        .unwrap_or(0);
+    let rows_of = |name: &str| {
+        let tensor = tensors.iter().find(|tensor| tensor.name == name);
+        tensor.and_then(|tensor| tensor.shape.first().copied())
+    };
+    let n_vocab = rows_of("token_embd.weight").ok_or("the checkpoint has no token embeddings")?;
+    if rows_of("position_embd.weight").is_some_and(|rows| rows != positions) {
+        return Err(format!(
+            "{} gives {positions} positions, which is not the size of the checkpoint's wpe.weight",
+            config_path.display()
+        )
+        .into());
+    }
+    let (tokenizer, name) = tokenizer_metadata(model_dir, name, &config, n_vocab, adapter)?;
     let u32_of = |key: &str, value: usize| (key.to_string(), MetaValue::U32(value as u32));
     // The model's keys carry the architecture name as their prefix.
     let key = |suffix: &str| format!("{}.{suffix}", arch.name());
@@ -1043,7 +1257,7 @@ fn prepare_export<'a>(
             "general.architecture".to_string(),
             MetaValue::Str(arch.name().to_string()),
         ),
-        ("general.name".to_string(), MetaValue::Str(name.to_string())),
+        ("general.name".to_string(), MetaValue::Str(name)),
         u32_of("general.alignment", alignment),
         u32_of(
             "general.file_type",
@@ -1054,38 +1268,50 @@ fn prepare_export<'a>(
         u32_of(&key("block_count"), config.num_hidden_layers),
         u32_of(&key("feed_forward_length"), config.intermediate_size),
         u32_of(&key("attention.head_count"), heads),
-        u32_of(
-            &key("attention.head_count_kv"),
-            config.num_key_value_heads.unwrap_or(heads),
-        ),
-        u32_of(&key("attention.key_length"), head_dim),
-        u32_of(&key("attention.value_length"), head_dim),
-        (
-            key("attention.layer_norm_rms_epsilon"),
-            MetaValue::F32(config.norm_eps),
-        ),
-        (
-            key("rope.freq_base"),
-            MetaValue::F32(spec.rope_theta as f32),
-        ),
-        u32_of(&key("rope.dimension_count"), head_dim),
-        u32_of(&key("vocab_size"), n_vocab),
     ];
-    metadata.extend(tokenizer_metadata(model_dir, &config, n_vocab, adapter)?);
+    if arch == Arch::Gpt2 {
+        metadata.push((
+            key("attention.layer_norm_epsilon"),
+            MetaValue::F32(config.norm_eps),
+        ));
+    } else {
+        metadata.extend([
+            u32_of(
+                &key("attention.head_count_kv"),
+                config.num_key_value_heads.unwrap_or(heads),
+            ),
+            u32_of(&key("attention.key_length"), head_dim),
+            u32_of(&key("attention.value_length"), head_dim),
+            (
+                key("attention.layer_norm_rms_epsilon"),
+                MetaValue::F32(config.norm_eps),
+            ),
+            (
+                key("rope.freq_base"),
+                MetaValue::F32(spec.rope_theta as f32),
+            ),
+            u32_of(&key("rope.dimension_count"), head_dim),
+            u32_of(&key("vocab_size"), n_vocab),
+        ]);
+    }
+    metadata.extend(tokenizer);
     Ok(PreparedExport {
+        arch,
         weights,
         tensors,
         metadata,
+        context_length,
     })
 }
 
-/// Write the Llama, Qwen2 or Qwen3 model in `model_dir`, with `adapter` added
-/// to its weights when given, to the new GGUF file `out`, named `name`.
+/// Write the model in `model_dir`, with `adapter` added to its weights when
+/// given, to the new GGUF file `out`, named `name`.
 ///
 /// # Errors
 ///
 /// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama`, `qwen2` or `qwen3` or has no `max_position_embeddings`, when
+/// `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` or `qwen3` or has no
+/// `max_position_embeddings`, when llama.cpp cannot run its settings, when
 /// the base is quantized (`quantization` in `config.json`, `.scales` tensors
 /// or a tensor that is not F32, F16 or BF16), when a tensor is not one the
 /// export writes for that architecture (a projection bias in a `llama`
@@ -1108,6 +1334,8 @@ pub fn export_gguf(
         weights,
         tensors,
         metadata,
+        context_length,
+        ..
     } = prepare_export(model_dir, name, adapter, precision, ALIGNMENT)?;
     let has_chat_template = metadata.iter().any(|(k, _)| k == "tokenizer.chat_template");
     let header = gguf_header(&metadata, &tensors, ALIGNMENT);
@@ -1121,23 +1349,32 @@ pub fn export_gguf(
     })?;
     Ok(GgufReport {
         tensors: tensors.len(),
-        merged: tensors.iter().filter(|t| t.low_rank.is_some()).count(),
+        merged: tensors.iter().filter(|t| !t.low_ranks.is_empty()).count(),
         has_chat_template,
+        context_length,
     })
 }
 
-/// Write the LoRA `adapter` of the Llama, Qwen2 or Qwen3 model in `model_dir`
-/// on its own to the new GGUF file `out` named `name`, in the layout of
+/// The refusal of an adapter that llama.cpp could only apply to a whole weight.
+fn part_of_fused(target: &str) -> Box<dyn std::error::Error> {
+    format!(
+        "the adapter adapts projections that {target} holds together, and llama.cpp applies an \
+         adapter to a whole weight; export it merged (without --adapter-only)"
+    )
+    .into()
+}
+
+/// Write the LoRA `adapter` of the model in `model_dir` on its own to the new GGUF file `out` named `name`, in the layout of
 /// llama.cpp's `convert_lora_to_gguf.py`, so that `llama.cpp --lora` adds to
 /// the model's GGUF what [`export_gguf`] with the adapter adds.
 ///
 /// # Errors
 ///
 /// Fails, before writing, when `out` exists, when `config.json` is not
-/// `model_type` `llama`, `qwen2` or `qwen3`, when the adapter has no LoRA metadata,
-/// holds trained base weights, does not match the base, has alpha 0 or is a
-/// PiSSA adapter, and when it adapts the embeddings or an `lm_head` tied to
-/// them. I/O errors while writing are returned as they occur, as
+/// `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` or `qwen3`, when the
+/// adapter has no LoRA metadata, holds trained base weights, does not match the
+/// base, has alpha 0 or is a PiSSA adapter, and when it adapts the embeddings,
+/// an `lm_head` tied to them or one projection of a fused weight. I/O errors while writing are returned as they occur, as
 /// `std::io::Error`.
 pub fn export_gguf_adapter(
     model_dir: &Path,
@@ -1154,13 +1391,7 @@ pub fn export_gguf_adapter(
     if let Some(raw) = config.model_type.as_deref() {
         validate_model_type(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
     }
-    let arch = Arch::of(config.model_type.as_deref()).ok_or_else(|| {
-        format!(
-            "{} has model_type {}; export-gguf writes llama, qwen2 and qwen3 models only",
-            config_path.display(),
-            config.model_type.as_deref().unwrap_or("(none)")
-        )
-    })?;
+    let arch = Arch::of(&config, &config_path)?;
     // No check of the config's family, as `export_gguf` makes: the adapter
     // holds no positions, and a base GGUF from llama.cpp's converter carries
     // a scaled RoPE or a sliding window that `export_gguf` cannot write.
@@ -1185,13 +1416,13 @@ pub fn export_gguf_adapter(
     }
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
-    let mut adapted: Vec<(String, (String, LowRank<'_>))> =
+    let mut adapted: Vec<(String, (String, Vec<LowRank<'_>>))> =
         adapters_by_target(adapter, &weights)?.into_iter().collect();
     adapted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let heads = config.num_attention_heads;
     let mut tensors = Vec::with_capacity(2 * adapted.len());
-    for (target, (source, low_rank)) in &adapted {
+    for (target, (source, low_ranks)) in &adapted {
         if target != source {
             return Err(format!(
                 "the adapter adapts {target}, which this model ties to {source}; llama.cpp has \
@@ -1208,6 +1439,12 @@ pub fn export_gguf_adapter(
                      attention and MLP projections and of an untied lm_head"
                 )
             })?;
+        let [low_rank] = low_ranks.as_slice() else {
+            return Err(part_of_fused(target));
+        };
+        if !low_rank.is_whole() {
+            return Err(part_of_fused(target));
+        }
         let (rank, in_dim, out_dim) = low_rank.dims();
         // llama.cpp's converter reorders the rows of a llama query or key
         // projection within each head (for the key, each key/value head), and
@@ -1245,7 +1482,8 @@ pub fn export_gguf_adapter(
                 stored: Float::F32,
                 target: Float::F32,
                 rope_heads: None,
-                low_rank: None,
+                transposed: false,
+                low_ranks: Vec::new(),
             });
         }
     }
@@ -1286,6 +1524,7 @@ pub fn export_gguf_adapter(
         tensors: tensors.len(),
         merged: adapted.len(),
         has_chat_template: false,
+        context_length: 0,
     })
 }
 
@@ -1296,6 +1535,11 @@ mod tests {
     use crate::checkpoint::LoraMetadata;
     use crate::merge::temp_files_of;
     use std::path::PathBuf;
+
+    /// The value of `tokenizer.chat_template` for a model with `template`.
+    fn exported_template(template: &str) -> MetaValue {
+        MetaValue::Str(TEMPLATE_COMMENT.to_string() + template)
+    }
 
     /// Reads GGUF bytes back: metadata, tensor infos (name, dims, ggml type,
     /// offset) and where the tensor data starts.
@@ -1472,7 +1716,7 @@ mod tests {
             ),
             (
                 "tokenizer.chat_template".into(),
-                MetaValue::Str("{{ messages }}".into()),
+                exported_template("{{ messages }}"),
             ),
         ]
     }
@@ -1697,6 +1941,7 @@ mod tests {
                 tensors: 12,
                 merged: 0,
                 has_chat_template: true,
+                context_length: 64,
             }
         );
         assert_eq!(check_export(&out, true, 0.0), expected_metadata(1));
@@ -1747,6 +1992,7 @@ mod tests {
                 tensors: 12,
                 merged: 1,
                 has_chat_template: true,
+                context_length: 64,
             }
         );
         check_export(&out, true, 0.25);
@@ -1827,6 +2073,7 @@ mod tests {
                 tensors: 2 * weights.len(),
                 merged: weights.len(),
                 has_chat_template: false,
+                context_length: 0,
             }
         );
         let read = |path: &Path| {
@@ -2058,10 +2305,12 @@ mod tests {
         write_tiny_tokenizer(&dir);
         let config: Lfm2Config = serde_json::from_value(tiny_config()).unwrap();
         assert_eq!(
-            tokenizer_metadata(&dir, &config, 8, None).unwrap(),
+            tokenizer_metadata(&dir, "tiny", &config, 8, None)
+                .unwrap()
+                .0,
             tiny_tokenizer_metadata()
         );
-        let err = tokenizer_metadata(&dir, &config, 6, None)
+        let err = tokenizer_metadata(&dir, "tiny", &config, 6, None)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2120,6 +2369,84 @@ mod tests {
         assert_eq!(pre_tokenizer_name(&splits_twice), None);
     }
 
+    /// Ollama 0.40.26 takes its own template when fewer than 100 characters
+    /// differ (`template.Named`). None of the 37 it knows is nearer than 220 to
+    /// one of them with this comment in front.
+    #[test]
+    fn the_comment_on_a_template_is_long_and_prints_nothing() {
+        assert!(TEMPLATE_COMMENT.chars().count() > 200);
+        let block = "{% for m in messages %}<{{ m['role'] }}>{{ m['content'] }}{% endfor %}";
+        let rendered = |template: &str| {
+            Tokenizer::from_json_text_with_templates(
+                Path::new("tokenizer.json"),
+                &ferrotensor_loader::tokenizer::byte_level_tokenizer_json().to_string(),
+                None,
+                Some(template),
+                None,
+                None,
+            )
+            .unwrap()
+            .render_released_messages(&[("system", "S"), ("user", " hi \n")])
+            .unwrap()
+            .unwrap()
+        };
+        for template in [
+            block.to_string(),
+            format!("\n{block}"),
+            format!("   {block}"),
+            format!("  x{block}\n"),
+            format!("{{# a #}}\n{block}\n   "),
+            format!("{{%- set a = 1 %}}\n  {block}"),
+        ] {
+            let with_comment = rendered(&(TEMPLATE_COMMENT.to_string() + &template));
+            assert_eq!(with_comment, rendered(&template), "{template:?}");
+            assert!(with_comment.contains("<user> hi \n"), "{with_comment:?}");
+        }
+    }
+
+    /// llama.cpp lets special tokens swallow the white space behind them when
+    /// the name of the model says Phi-3, and only then.
+    #[test]
+    fn the_name_says_phi_3_when_the_tokenizer_strips_as_phi_3_does() {
+        let tokenizer = |strips: &[&str], keeps: &[&str]| {
+            let all = strips
+                .iter()
+                .map(|t| (t, true))
+                .chain(keeps.iter().map(|t| (t, false)));
+            let added: Vec<Json> = all
+                .map(|(t, rstrip)| serde_json::json!({ "content": t, "rstrip": rstrip }))
+                .collect();
+            serde_json::json!({ "added_tokens": added })
+        };
+        let keeps = ["<unk>", "<s>", "<|endoftext|>"];
+        let phi3 = tokenizer(&["</s>", "<|user|>", "<|end|>"], &keeps);
+        let name = |name: &str, tokenizer: &Json| name_for_llama_cpp(name, tokenizer).unwrap();
+        assert_eq!(name("merged", &phi3), "Phi-3 merged");
+        assert_eq!(name("my-phi3-tune", &phi3), "my-phi3-tune");
+        let plain = tokenizer(&[], &["<s>", "</s>"]);
+        assert_eq!(name("merged", &plain), "merged");
+        assert_eq!(name("Phi-3-like", &plain), "Phi -3-like");
+        assert_eq!(name("tinyphi3-PHI-3", &plain), "tinyphi 3-PHI -3");
+
+        // `</s>` keeps its space here, or one more token strips.
+        for other in [
+            tokenizer(&["<|user|>"], &["</s>", "<unk>", "<s>", "<|endoftext|>"]),
+            tokenizer(&["</s>", "<|endoftext|>"], &["<unk>", "<s>"]),
+            tokenizer(&["<|user|>"], &keeps),
+        ] {
+            let err = name_for_llama_cpp("m", &other).unwrap_err().to_string();
+            assert!(err.contains("rstrip that are not those of Phi-3"), "{err}");
+        }
+        let lstrip = serde_json::json!({ "added_tokens": [
+            { "content": "<mask>", "lstrip": true }
+        ] });
+        let err = name_for_llama_cpp("m", &lstrip).unwrap_err().to_string();
+        assert!(
+            err.contains("\"<mask>\" with lstrip or single_word"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn finds_nfc_alone_or_in_a_sequence_of_normalizers() {
         assert!(normalizes_nfc(&serde_json::json!({ "type": "NFC" })));
@@ -2167,7 +2494,8 @@ mod tests {
         });
         assert!(
             err.ends_with(
-                "has model_type lfm2; export-gguf writes llama, qwen2 and qwen3 models only"
+                "has model_type lfm2: llama.cpp's lfm2 norms each query and key head, and the LFM2 \
+                 models that load here have no such norms, so it cannot run them"
             ),
             "{err}"
         );
@@ -2317,6 +2645,188 @@ mod tests {
                 }
             }
             assert_eq!(parsed.metadata, expected);
+
+            // A tokenizer that keeps the space before punctuation says so.
+            let path = dir.join("tokenizer_config.json");
+            let mut config = read_json(&path).unwrap();
+            for (cleans, written) in [(true, None), (false, Some(MetaValue::Bool(false)))] {
+                config["clean_up_tokenization_spaces"] = cleans.into();
+                write_json(&path, &config);
+                std::fs::remove_file(&out).unwrap();
+                export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+                let metadata = parse(&std::fs::read(&out).unwrap()).metadata;
+                let mut found = metadata.into_iter();
+                let found = found.find(|(key, _)| key == "tokenizer.ggml.clean_spaces");
+                assert_eq!(found.map(|(_, value)| value), written);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The fixture of `kind` in a folder of its own with `change` made to its
+    /// config.
+    fn changed_fixture(tag: &str, kind: &str, change: impl FnOnce(&mut Json)) -> PathBuf {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/gguf")
+            .join(kind);
+        let dir = temp_dir(&format!("{tag}_{kind}"));
+        for file in std::fs::read_dir(fixture).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+        }
+        let path = dir.join("config.json");
+        let mut config = read_json(&path).unwrap();
+        change(&mut config);
+        write_json(&path, &config);
+        dir
+    }
+
+    /// The refusal of the fixture of `kind` with `change` made to its config.
+    fn fixture_refusal(kind: &str, change: impl FnOnce(&mut Json)) -> String {
+        let dir = changed_fixture("refused", kind, change);
+        let out = dir.join("refused.gguf");
+        let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
+        assert!(!err.is::<std::io::Error>(), "{err}");
+        assert!(!out.exists());
+        assert!(temp_files_of(&out).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+        err.to_string()
+    }
+
+    #[test]
+    fn a_phi3_window_is_the_context_length_of_the_file() {
+        for (window, expected) in [(Json::from(100), 100), (128.into(), 128), (Json::Null, 128)] {
+            let dir = changed_fixture("window", "phi3", |config| config["sliding_window"] = window);
+            let out = dir.join("phi3.gguf");
+            let report = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+            assert_eq!(report.context_length, expected);
+            let parsed = parse(&std::fs::read(&out).unwrap());
+            let written = (
+                "phi3.context_length".to_string(),
+                MetaValue::U32(expected as u32),
+            );
+            assert!(parsed.metadata.contains(&written));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn refuses_what_llama_cpp_computes_otherwise_for_gpt2_and_phi3() {
+        for act in ["gelu", "relu", "silu"] {
+            let err = fixture_refusal("gpt2", |config| config["activation_function"] = act.into());
+            let expected = format!(
+                "the activation \"{act}\" is not supported: llama.cpp runs a gpt2 MLP with gelu_new"
+            );
+            assert!(err.ends_with(&expected), "{err}");
+        }
+        let err = fixture_refusal("gpt2", |config| config["n_positions"] = 100.into());
+        assert!(
+            err.ends_with(
+                "gives 100 positions, which is not the size of the checkpoint's wpe.weight"
+            ),
+            "{err}"
+        );
+        let err = fixture_refusal("phi3", |config| config["hidden_act"] = "gelu".into());
+        assert!(
+            err.ends_with("llama.cpp runs a phi3 MLP with silu"),
+            "{err}"
+        );
+        let err = fixture_refusal("phi3", |config| config["head_dim"] = 6.into());
+        assert!(
+            err.ends_with(
+                "2 heads of 6 values are not the hidden size 8, as llama.cpp's phi3 needs them to be"
+            ),
+            "{err}"
+        );
+        let err = fixture_refusal("phi3", |config| {
+            config["rope_scaling"] = llama3_scaling(8.0, 64);
+        });
+        assert!(
+            err.contains("scaled RoPE (rope_type \"llama3\") is not supported for model_type phi3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pack_and_an_adapter_alone_refuse_gpt2_and_phi3_by_name() {
+        for kind in ["gpt2", "phi3"] {
+            let dir = changed_fixture("alone", kind, |_| {});
+            let out = dir.join("model.ft.gguf");
+            let err = pack(&dir, "tiny", None, &out).unwrap_err().to_string();
+            let expected = format!(
+                "has model_type {kind}; pack writes llama, mistral, qwen2 and qwen3 models only \
+                 (and qwen4_moe); export-gguf writes this one"
+            );
+            assert!(err.ends_with(&expected), "{err}");
+            assert!(!out.exists());
+            let adapter = rank2_adapter(&[("model.layers.0.self_attn.q_proj", 8, 8)]);
+            let err = export_gguf_adapter(&dir, "tiny", &adapter, &out)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.ends_with(
+                    "holds together, and llama.cpp applies an adapter to a whole weight; export \
+                     it merged (without --adapter-only)"
+                ),
+                "{err}"
+            );
+            assert!(!out.exists());
+            // A projection with a tensor of its own can go alone.
+            let (module, inputs) = match kind {
+                "gpt2" => ("model.layers.0.mlp.c_proj", 32),
+                _ => ("model.layers.0.mlp.down_proj", 12),
+            };
+            let adapter = rank2_adapter(&[(module, inputs, 8)]);
+            export_gguf_adapter(&dir, "tiny", &adapter, &out).unwrap();
+            let names: Vec<String> = parse(&std::fs::read(&out).unwrap())
+                .tensors
+                .into_iter()
+                .map(|t| t.0)
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "blk.0.ffn_down.weight.lora_a",
+                    "blk.0.ffn_down.weight.lora_b"
+                ]
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The merged export of a kind that fuses its projections is the export of
+    /// the merged model.
+    #[test]
+    fn adapters_of_fused_projections_are_added_while_writing() {
+        for (kind, modules) in [
+            (
+                "phi3",
+                [
+                    ("model.layers.0.self_attn.q_proj", 8, 8),
+                    ("model.layers.0.self_attn.v_proj", 8, 4),
+                    ("model.layers.1.mlp.up_proj", 8, 12),
+                ],
+            ),
+            (
+                "gpt2",
+                [
+                    ("model.layers.0.self_attn.k_proj", 8, 8),
+                    ("model.layers.0.self_attn.c_proj", 8, 8),
+                    ("model.layers.1.mlp.c_fc", 8, 32),
+                ],
+            ),
+        ] {
+            let dir = changed_fixture("fused", kind, |_| {});
+            let adapter = rank2_adapter(&modules);
+            let merged = dir.join("merged");
+            crate::merge::merge_adapter(&dir, &adapter, &merged).unwrap();
+            let (at_once, after) = (dir.join("a.gguf"), dir.join("b.gguf"));
+            let report =
+                export_gguf(&dir, "tiny", Some(&adapter), &at_once, GgufPrecision::F32).unwrap();
+            // Query and value of one layer share a tensor in phi3.
+            assert_eq!(report.merged, if kind == "phi3" { 2 } else { 3 });
+            export_gguf(&merged, "tiny", None, &after, GgufPrecision::F32).unwrap();
+            assert!(std::fs::read(&at_once).unwrap() == std::fs::read(&after).unwrap());
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -2385,7 +2895,7 @@ mod tests {
         assert_eq!(
             err,
             "tensor model.layers.0.self_attn.q_proj.bias is a bias; the only biases export-gguf \
-             writes are the query, key and value biases of model_type qwen2"
+             writes are the query, key and value biases of model_type qwen2 and those of gpt2"
         );
     }
 
@@ -2399,7 +2909,7 @@ mod tests {
                 write_json(&dir.join("config.json"), &config);
             });
             let expected = format!(
-                "config.json: hidden_act \"{act}\" is not supported: the GGUF export writes SiLU MLPs only"
+                "config.json: the activation \"{act}\" is not supported: llama.cpp runs a llama MLP with silu"
             );
             assert!(err.ends_with(&expected), "{err}");
         }
@@ -2432,24 +2942,52 @@ mod tests {
         );
     }
 
+    /// The context length in the export of the tiny model with `change` made to
+    /// its config, once in the report and once in the file.
+    fn exported_context(tag: &str, arch: &str, change: impl FnOnce(&mut Json)) -> usize {
+        let dir = write_tiny_model(tag);
+        let mut config = tiny_config();
+        change(&mut config);
+        write_json(&dir.join("config.json"), &config);
+        let out = dir.join("window.gguf");
+        let report = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap();
+        let parsed = parse(&std::fs::read(&out).unwrap());
+        let written = MetaValue::U32(report.context_length as u32);
+        assert!(parsed
+            .metadata
+            .contains(&(format!("{arch}.context_length"), written)));
+        std::fs::remove_dir_all(dir).unwrap();
+        report.context_length
+    }
+
+    /// llama.cpp attends to the whole sequence, so the file ends where the
+    /// window begins to hide a token. The tiny model has 64 positions.
     #[test]
-    fn refuses_a_sliding_window() {
-        // Qwen2 with `use_sliding_window` runs here (its layers from
-        // `max_window_layers` on use the window), but the file has no window.
-        let err = refusal("window", |dir| {
-            let mut config = tiny_config();
-            config["model_type"] = "qwen2".into();
-            config["use_sliding_window"] = true.into();
-            config["sliding_window"] = 4.into();
-            config["max_window_layers"] = 0.into();
-            write_json(&dir.join("config.json"), &config);
-        });
-        assert!(
-            err.ends_with(
-                "config.json: sliding-window attention is not supported: the GGUF export writes full attention"
-            ),
-            "{err}"
-        );
+    fn a_sliding_window_is_the_context_length_of_the_file() {
+        let mistral = |window: Json| {
+            exported_context("window-mistral", "llama", |config| {
+                config["model_type"] = "mistral".into();
+                config["sliding_window"] = window;
+            })
+        };
+        assert_eq!(mistral(16.into()), 16);
+        assert_eq!(mistral(63.into()), 63);
+        for no_cut in [Json::Null, 64.into(), 4096.into()] {
+            assert_eq!(mistral(no_cut), 64);
+        }
+        // Qwen2 uses its window only when told to, on the layers from
+        // `max_window_layers` on.
+        let qwen2 = |used: bool, from: usize| {
+            exported_context("window-qwen2", "qwen2", |config| {
+                config["model_type"] = "qwen2".into();
+                config["use_sliding_window"] = used.into();
+                config["sliding_window"] = 16.into();
+                config["max_window_layers"] = from.into();
+            })
+        };
+        assert_eq!(qwen2(true, 0), 16);
+        assert_eq!(qwen2(true, 1), 64);
+        assert_eq!(qwen2(false, 0), 64);
     }
 
     /// The tiny model as a Qwen2 checkpoint: query, key and value biases,
@@ -2572,6 +3110,7 @@ mod tests {
                 tensors: 14,
                 merged: 0,
                 has_chat_template: true,
+                context_length: 64,
             }
         );
         // No row moves: llama.cpp rotates qwen2 in the Hugging Face layout.
@@ -2643,7 +3182,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "tensor model.layers.0.self_attn.o_proj.bias is a bias; the only biases export-gguf \
-             writes are the query, key and value biases of model_type qwen2"
+             writes are the query, key and value biases of model_type qwen2 and those of gpt2"
         );
         assert!(!out.exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -2755,6 +3294,7 @@ mod tests {
                 tensors: 13,
                 merged: 0,
                 has_chat_template: true,
+                context_length: 64,
             }
         );
         let metadata = check_tensors(&out, true, qwen3_tensors(), &gguf_names, |_| None, 0.0);
@@ -2818,6 +3358,7 @@ mod tests {
                 tensors: 2,
                 merged: 1,
                 has_chat_template: false,
+                context_length: 0,
             }
         );
         let adapter_bytes = std::fs::read(&adapter_out).unwrap();
@@ -2885,7 +3426,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "tensor model.layers.0.self_attn.q_proj.bias is a bias; the only biases export-gguf \
-             writes are the query, key and value biases of model_type qwen2"
+             writes are the query, key and value biases of model_type qwen2 and those of gpt2"
         );
         std::fs::remove_dir_all(dir).unwrap();
 
@@ -2902,8 +3443,8 @@ mod tests {
         let err = export_gguf(&dir, "tiny", None, &out, GgufPrecision::F16).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "tensor model.layers.0.self_attn.q_norm.weight has no llama.cpp name; export-gguf \
-             writes Llama, Qwen2 and Qwen3 weights only"
+            "tensor model.layers.0.self_attn.q_norm.weight has no llama.cpp name in a \
+             llama model"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2990,7 +3531,7 @@ mod tests {
             ("tokenizer.ggml.unknown_token_id".into(), MetaValue::U32(0)),
             (
                 "tokenizer.chat_template".into(),
-                MetaValue::Str("{{ messages }}".into()),
+                exported_template("{{ messages }}"),
             ),
         ]
     }
@@ -3005,7 +3546,9 @@ mod tests {
         );
         let config: Lfm2Config = serde_json::from_value(tiny_config()).unwrap();
         assert_eq!(
-            tokenizer_metadata(&dir, &config, 9, None).unwrap(),
+            tokenizer_metadata(&dir, "tiny", &config, 9, None)
+                .unwrap()
+                .0,
             sentencepiece_metadata(9)
         );
 
@@ -3044,8 +3587,9 @@ mod tests {
         };
         let tail = "export-gguf knows the byte-level ones of GPT-2, SmolLM, Qwen2 and Llama 3 \
                     (llama.cpp `gpt-2`, `smollm`, `qwen2` and `llama-bpe`) and SentencePiece with \
-                    byte fallback, no pre-tokenizer and a normalizer that puts \u{2581} in front \
-                    and turns spaces into \u{2581}, as TinyLlama's (llama.cpp `llama`)";
+                    byte fallback (llama.cpp `llama`) in the forms of TinyLlama, a normalizer that \
+                    puts \u{2581} in front and turns spaces into \u{2581}, and of Mistral v0.3, a \
+                    Metaspace step with prepend_scheme \"first\"";
         // A Metaspace pre-tokenizer leaves out the `▁` that llama.cpp puts
         // in front of " Hello".
         let err = refused("metaspace", |tokenizer| {
@@ -3132,7 +3676,7 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.chat_template"),
             Some(&(
                 "tokenizer.chat_template".to_string(),
-                MetaValue::Str(ferrotensor_loader::ChatTemplate::ChatMl.jinja().to_string())
+                exported_template(ferrotensor_loader::ChatTemplate::ChatMl.jinja())
             ))
         );
         let no_tpl_adapter = crate::checkpoint::LoraCheckpoint {
@@ -3183,7 +3727,7 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.chat_template"),
             Some(&(
                 "tokenizer.chat_template".to_string(),
-                MetaValue::Str(existing_str.to_string())
+                exported_template(existing_str)
             ))
         );
         std::fs::remove_dir_all(&existing).unwrap();
@@ -3220,7 +3764,7 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.chat_template"),
             Some(&(
                 "tokenizer.chat_template".to_string(),
-                MetaValue::Str(default_entry.to_string())
+                exported_template(default_entry)
             ))
         );
         std::fs::remove_dir_all(&list_base).unwrap();
@@ -3270,7 +3814,7 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.chat_template"),
             Some(&(
                 "tokenizer.chat_template".to_string(),
-                MetaValue::Str(jinja_tpl.to_string())
+                exported_template(jinja_tpl)
             ))
         );
         std::fs::remove_dir_all(&prec).unwrap();
@@ -3405,11 +3949,7 @@ mod tests {
                 .find(|(k, _)| k == "tokenizer.chat_template"),
             Some(&(
                 "tokenizer.chat_template".to_string(),
-                MetaValue::Str(
-                    ferrotensor_loader::ChatTemplate::ChatMl
-                        .jinja_with_bos(true)
-                        .to_string(),
-                ),
+                exported_template(ferrotensor_loader::ChatTemplate::ChatMl.jinja_with_bos(true),),
             ))
         );
         assert_eq!(

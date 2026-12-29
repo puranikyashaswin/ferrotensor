@@ -129,6 +129,25 @@ fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
     assert_pack_matches_directory(dir.path(), 11);
 }
 
+/// The GGUF part ends at the window, which only llama.cpp needs: Ferrotensor
+/// reads the window and the positions from `config.json` in the tail.
+#[test]
+fn a_mistral_pack_keeps_the_sliding_window_of_its_directory() {
+    if !enabled() {
+        return;
+    }
+    let dir = TempDir::new("pack-load-mistral");
+    write_packable(dir.path());
+    let path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("parse config");
+    config["model_type"] = "mistral".into();
+    // Below the 9 tokens of the comparison, so it hides some.
+    config["sliding_window"] = 4.into();
+    std::fs::write(&path, config.to_string()).expect("write config");
+    assert_pack_matches_directory(dir.path(), 9);
+}
+
 /// Packs the model in `dir`, which has `per_layer` tensors in each layer, and
 /// compares the model built from the pack with the one built from `dir`.
 fn assert_pack_matches_directory(dir: &std::path::Path, per_layer: usize) {
