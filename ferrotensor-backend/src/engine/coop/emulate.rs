@@ -168,7 +168,7 @@ impl Coop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::engine) mod tests {
     use super::*;
     use crate::engine::{ComputeEngine, CoopConfig, CoopTile, Epilogue};
     use crate::q4::{self, Q4Group};
@@ -190,14 +190,14 @@ mod tests {
     /// How an f32 becomes an f16 in a shader. WGSL lets the device take either
     /// neighbour.
     #[derive(Clone, Copy, Debug)]
-    enum Rounding {
+    pub(in crate::engine) enum Rounding {
         NearestEven,
         TowardZero,
         /// The conversion is compiled away.
         Unchanged,
     }
 
-    fn half(v: f32, rounding: Rounding) -> f64 {
+    pub(in crate::engine) fn half(v: f32, rounding: Rounding) -> f64 {
         let near = half::f16::from_f32(v);
         f64::from(match rounding {
             // One step back when the nearest is farther from zero.
@@ -211,7 +211,7 @@ mod tests {
 
     /// The rounding of `ctx`, converted as the kernels stage their operands:
     /// `f16()` of a scalar and of a vec4, stored in workgroup memory.
-    fn rounding_of(ctx: &WgpuContext) -> Rounding {
+    pub(in crate::engine) fn rounding_of(ctx: &WgpuContext) -> Rounding {
         // The step of f16 above 1. Halfway cases go down to even and up to even.
         const U: f32 = 1.0 / 1024.0;
         let x = [0.25, 0.5, 0.75, 1.5].map(|s| 1.0 + s * U);

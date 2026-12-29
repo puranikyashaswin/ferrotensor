@@ -854,10 +854,6 @@ mod tests {
             .collect()
     }
 
-    fn f16_f64(v: f32) -> f64 {
-        f64::from(half::f16::from_f32(v).to_f32())
-    }
-
     /// Decodes a packed Q4 section `[rows, cols]` (codes + per-group f16 (scale, min))
     /// to f32 weights matching `moe_experts.wgsl` / `moe_experts_coop.wgsl`.
     fn decode_q4_section(words: &[u32], rows: usize, cols: usize, group: usize) -> Vec<f32> {
@@ -917,17 +913,20 @@ mod tests {
         }
     }
 
-    /// Reference expert output in f64 on either f16-rounded inputs/weights/acts (`round_f16 = true`,
-    /// matching cooperative-matrix staging) or exact f32 inputs/weights (`round_f16 = false`).
-    fn expert_ref_f64(
+    /// Reference expert output in f64 on either f16-rounded inputs/weights/acts (`rounding = Some(_)`,
+    /// matching cooperative-matrix staging) or exact f32 inputs/weights (`rounding = None`).
+    fn expert_ref_f64_with_rounding(
         ex: &Q4ExpertData,
         x: &[f32],
         hidden: usize,
         inter: usize,
         swiglu_limit: f32,
-        round_f16: bool,
+        rounding: Option<crate::engine::coop::emulate::tests::Rounding>,
     ) -> Vec<f64> {
-        let cvt = |v: f32| if round_f16 { f16_f64(v) } else { f64::from(v) };
+        let cvt = |v: f32| match rounding {
+            Some(r) => crate::engine::coop::emulate::tests::half(v, r),
+            None => f64::from(v),
+        };
         let xv: Vec<f64> = x.iter().map(|&v| cvt(v)).collect();
         let mut act = vec![0.0f64; inter];
         for i in 0..inter {
@@ -946,10 +945,9 @@ mod tests {
                 let silu = g / (1.0 + (-g.clamp(-40.0, 40.0)).exp());
                 silu * u
             };
-            act[i] = if round_f16 {
-                f16_f64(act_f64 as f32)
-            } else {
-                act_f64
+            act[i] = match rounding {
+                Some(r) => crate::engine::coop::emulate::tests::half(act_f64 as f32, r),
+                None => act_f64,
             };
         }
         let mut out = vec![0.0f64; hidden];
@@ -963,12 +961,29 @@ mod tests {
         out
     }
 
-    fn routed_ref_f64(
+    fn expert_ref_f64(
+        ex: &Q4ExpertData,
+        x: &[f32],
+        hidden: usize,
+        inter: usize,
+        swiglu_limit: f32,
+        round_f16: bool,
+    ) -> Vec<f64> {
+        let rounding =
+            round_f16.then_some(crate::engine::coop::emulate::tests::Rounding::NearestEven);
+        expert_ref_f64_with_rounding(ex, x, hidden, inter, swiglu_limit, rounding)
+    }
+
+    fn routed_ref_f64_with_rounding(
         pool: &[Q4ExpertData],
         x: &[f32],
         logits: &[f32],
         (rows, hidden, inter, experts, top_k): (usize, usize, usize, usize, usize),
-        (norm_topk, swiglu_limit, round_f16): (bool, f32, bool),
+        (norm_topk, swiglu_limit, rounding): (
+            bool,
+            f32,
+            Option<crate::engine::coop::emulate::tests::Rounding>,
+        ),
     ) -> Vec<f64> {
         let mut out = vec![0.0f64; rows * hidden];
         for r in 0..rows {
@@ -976,13 +991,13 @@ mod tests {
                 .expect("route");
             let xr = &x[r * hidden..(r + 1) * hidden];
             for (&e, &w) in route.experts.iter().zip(&route.weights) {
-                let y = expert_ref_f64(
+                let y = expert_ref_f64_with_rounding(
                     &pool[e as usize],
                     xr,
                     hidden,
                     inter,
                     swiglu_limit,
-                    round_f16,
+                    rounding,
                 );
                 for c in 0..hidden {
                     out[r * hidden + c] += f64::from(w) * y[c];
@@ -990,6 +1005,18 @@ mod tests {
             }
         }
         out
+    }
+
+    fn routed_ref_f64(
+        pool: &[Q4ExpertData],
+        x: &[f32],
+        logits: &[f32],
+        dims: (usize, usize, usize, usize, usize),
+        (norm_topk, swiglu_limit, round_f16): (bool, f32, bool),
+    ) -> Vec<f64> {
+        let rounding =
+            round_f16.then_some(crate::engine::coop::emulate::tests::Rounding::NearestEven);
+        routed_ref_f64_with_rounding(pool, x, logits, dims, (norm_topk, swiglu_limit, rounding))
     }
 
     fn rel_err_f64(got: &[f32], want: &[f64]) -> f64 {
@@ -1131,6 +1158,7 @@ mod tests {
         let got_act = pollster::block_on(act.to_vec(ctx)).expect("read act");
         let got_part = pollster::block_on(part.to_vec(ctx)).expect("read part");
 
+        let rounding = crate::engine::coop::emulate::tests::rounding_of(ctx);
         let mut active_tiles = Vec::new();
         for t in 0..tiles {
             let slot = tab[3 * t];
@@ -1150,9 +1178,14 @@ mod tests {
                     let mut g = 0.0f64;
                     let mut u = 0.0f64;
                     for k in 0..h {
-                        let xh = f16_f64(xr[k]);
-                        g += xh * f16_f64(ex.gate[i * h + k]);
-                        u += xh * f16_f64(ex.up[i * h + k]);
+                        let xh = crate::engine::coop::emulate::tests::half(xr[k], rounding);
+                        g += xh
+                            * crate::engine::coop::emulate::tests::half(
+                                ex.gate[i * h + k],
+                                rounding,
+                            );
+                        u += xh
+                            * crate::engine::coop::emulate::tests::half(ex.up[i * h + k], rounding);
                     }
                     let silu = g / (1.0 + (-g.clamp(-40.0, 40.0)).exp());
                     want_act[r * inter + i] = silu * u;
@@ -1171,7 +1204,11 @@ mod tests {
                 for o in 0..h {
                     let mut sum = 0.0f64;
                     for i in 0..inter {
-                        sum += f16_f64(ar[i]) * f16_f64(ex.down[o * inter + i]);
+                        sum += crate::engine::coop::emulate::tests::half(ar[i], rounding)
+                            * crate::engine::coop::emulate::tests::half(
+                                ex.down[o * inter + i],
+                                rounding,
+                            );
                     }
                     want_part[r * h + o] = sum;
                 }
@@ -2107,13 +2144,14 @@ mod tests {
             got[hidden..2 * hidden].iter().any(|v| v.is_nan()),
             "overflowing row 1 in shared expert tile must be poisoned with NaN"
         );
-        // Check row 0 against exact f16-rounded f64 reference.
-        let want_row0 = routed_ref_f64(
+        // Check row 0 against exact f16-rounded f64 reference using the adapter's rounding.
+        let rounding = crate::engine::coop::emulate::tests::rounding_of(&ctx);
+        let want_row0 = routed_ref_f64_with_rounding(
             &pool,
             &x[..hidden],
             &logits[..experts],
             (1, hidden, inter, experts, top_k),
-            (true, 0.0, true),
+            (true, 0.0, Some(rounding)),
         );
         let rel0 = rel_err_f64(&got[..hidden], &want_row0);
         assert!(
