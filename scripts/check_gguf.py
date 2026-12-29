@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Checks that a GGUF file from `ferrotensor export-gguf` gives in llama.cpp and
+in Ollama the token ids that Ferrotensor gives on the model it came from.
+
+    scripts/check_gguf.py MODEL_DIR FILE.gguf [--prompts FILE] \\
+        [--llama-server PATH] [--ollama PATH] [--reference FILE]
+
+For every prompt it compares the ids of the prompt, then the next 64 greedy
+ids. Ferrotensor's ids come from the example `greedy_ids`, which this script
+runs with cargo, or from a file that example wrote earlier (`--reference`), on
+a machine with a graphics card for instance. The conversations among the prompts
+go through the chat template in the file as well, and the date that some
+templates print is set back to the day of Ferrotensor's rendering. Ollama puts a
+template of its own in place of one that differs from it in under 100
+characters, whatever the file says; where that changes a conversation, this is
+noted and is no mismatch.
+
+At the first id that differs, both programs' log-probabilities after the same
+ids are compared (a log-probability is the logit less one number for the whole
+step, so order and gaps are those of the logits). The step is a near tie when
+the two ids lie no further apart than twice the largest difference between the
+programs, and that difference is at most 1e-2, the f16 tolerance of
+`ferrotensor-trainer/tests/family_parity.rs`. A near tie is reported and the
+comparison goes on from Ferrotensor's id; anything else is a mismatch.
+
+Exit code 0: everything matches; 1: a mismatch; 2: a program could not run.
+Needs Python 3.9 and nothing beside it.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOLERANCE = 1e-2
+CANDIDATES = 20
+# How chat templates write the date.
+DATES = ("%d %b %Y", "%d %B %Y", "%B %d, %Y", "%Y-%m-%d")
+# Nothing but the largest logit decides: llama.cpp's and Ollama's penalties
+# would change it.
+GREEDY = {"temperature": 0, "repeat_penalty": 1, "presence_penalty": 0, "frequency_penalty": 0}
+
+
+class CannotRun(Exception):
+    """A program or a file this check needs does not work."""
+
+
+class Mismatch(Exception):
+    """The two programs do not give the same ids."""
+
+
+def post(url, body):
+    data = json.dumps(body).encode()
+    request = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=3600) as answer:
+            return json.load(answer)
+    except urllib.error.HTTPError as error:
+        raise CannotRun(f"{url}: {error.code} {error.read().decode(errors='replace')}") from error
+    except OSError as error:
+        raise CannotRun(f"{url}: {error}") from error
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@contextmanager
+def server(command, log, health, env=None):
+    """Runs `command` until the block ends, from the moment `health` answers."""
+    with open(log, "wb") as out:
+        try:
+            process = subprocess.Popen(command, stdout=out, stderr=out, env=env)
+        except OSError as error:
+            raise CannotRun(f"cannot start {command[0]}: {error}") from error
+    try:
+        while True:
+            if process.poll() is not None:
+                tail = "\n".join(Path(log).read_text(errors="replace").splitlines()[-15:])
+                raise CannotRun(f"{command[0]} ended with code {process.returncode}:\n{tail}")
+            try:
+                urllib.request.urlopen(health, timeout=5).close()
+                break
+            except OSError:
+                time.sleep(0.2)
+        yield
+    finally:
+        process.terminate()
+        process.wait()
+
+
+class LlamaServer:
+    """The HTTP interface of llama.cpp's `llama-server`."""
+
+    def __init__(self, port):
+        self.url = f"http://127.0.0.1:{port}"
+
+    def tokenize(self, text):
+        body = {"content": text, "add_special": True, "parse_special": True}
+        return post(self.url + "/tokenize", body)["tokens"]
+
+    def without_bos(self, text, ids):
+        """`text`, whose ids are `ids`, less a BOS that the program would add
+        once more."""
+        if self.tokenize(text) != ids[:1] + ids:
+            return text
+        return text.removeprefix(post(self.url + "/detokenize", {"tokens": ids[:1]})["content"])
+
+    def complete(self, ids, count, **extra):
+        """Up to `count` greedy ids after `ids`, and for each the
+        log-probabilities of the best candidates; then the text, and the same
+        steps as text, as Ollama's own interface gives them."""
+        body = {
+            **GREEDY,
+            "prompt": ids,
+            "n_predict": count,
+            "n_probs": CANDIDATES,
+            "return_tokens": True,
+            "cache_prompt": False,
+            **extra,
+        }
+        answer = post(self.url + "/completion", body)
+        listed = [
+            (step["id"], {c["id"]: c["logprob"] for c in step["top_logprobs"]})
+            for step in answer.get("completion_probabilities", [])
+        ]
+        # The server lists no step whose text ends inside a character. When one
+        # id makes both the start and the end of a character, it lists the end,
+        # so match from the last step back.
+        steps = []
+        for token in reversed(answer["tokens"]):
+            found = listed and listed[-1][0] == token
+            steps.append(listed.pop()[1] if found else None)
+        shown = as_text(answer.get("completion_probabilities", []))
+        return answer["tokens"], steps[::-1], (answer["content"], shown)
+
+    def candidates(self, ids):
+        """The log-probabilities of the best candidates after `ids`."""
+        # They are read before sampling, so forcing a token of plain text
+        # makes the server list the step whatever the best token is.
+        plain = post(self.url + "/tokenize", {"content": "a", "add_special": False})["tokens"][0]
+        return self.complete(ids, 1, logit_bias=[[plain, 1000.0]])[1][0]
+
+
+def rendered_ids(program, text, reference):
+    """The ids of `text`, which a chat template has just printed, with the day
+    of the reference in place of today, by the local clock as by UTC."""
+    then = datetime.fromtimestamp(reference["time"], timezone.utc)
+    for today in {date.today(), datetime.now(timezone.utc).date()}:
+        for form in DATES:
+            text = text.replace(today.strftime(form), then.strftime(form))
+    return program.tokenize(text)
+
+
+def expect_ids(expected, got, what):
+    """Raises a Mismatch that names the first of the ids `got` that differs."""
+    if got == expected:
+        return
+    at = next((i for i, (a, b) in enumerate(zip(expected, got)) if a != b), None)
+    at = min(len(expected), len(got)) if at is None else at
+    raise Mismatch(
+        f"{what} has {len(expected)} ids in Ferrotensor and {len(got)} here; from id "
+        f"{at + 1} on {expected[at:at + 5]} and {got[at:at + 5]}"
+    )
+
+
+def as_text(steps):
+    """The token of each of the listed `steps` with its candidates, all as text."""
+    return [
+        (step["token"], {c["token"]: c["logprob"] for c in step["top_logprobs"]}) for step in steps
+    ]
+
+
+def near_tie(where, ours, theirs, pick, other):
+    """The report of a step where one program picks `pick` by its candidates
+    `ours` and the other `other` by `theirs`, with the largest difference; a
+    Mismatch when it is no near tie."""
+    if other not in ours or pick not in theirs:
+        raise Mismatch(f"{where}, which is not among the other's {CANDIDATES} best")
+    difference = max(abs(ours[i] - theirs[i]) for i in ours.keys() & theirs.keys())
+    gap = max(ours[pick] - ours[other], theirs[other] - theirs[pick])
+    where += f", gap {gap:.2e}, largest difference {difference:.2e}"
+    if gap > 2 * difference or difference > TOLERANCE:
+        raise Mismatch(where)
+    return where, difference
+
+
+def compare_reply(reference, program):
+    """Compares the reply of `program` with `reference`; returns its first run
+    as text, the near ties and the largest difference seen."""
+    prompt, ids = reference["prompt_ids"], reference["ids"]
+    done, ties, largest, text = 0, [], 0.0, None
+    while done < len(ids):
+        got, steps, shown = program.complete(prompt + ids[:done], len(ids) - done)
+        text = shown if text is None else text
+        if not got:
+            raise Mismatch(f"no token after {done} of {len(ids)}")
+        for token, candidates in zip(got, steps):
+            ours = dict(reference["top"][done])
+            if token == ids[done]:
+                if candidates:
+                    shared = ours.keys() & candidates.keys()
+                    largest = max([largest] + [abs(ours[i] - candidates[i]) for i in shared])
+                done += 1
+                continue
+            theirs = candidates or program.candidates(prompt + ids[:done])
+            where = f"token {done + 1}: Ferrotensor {ids[done]}, here {token}"
+            where, difference = near_tie(where, ours, theirs, ids[done], token)
+            ties.append(where)
+            largest = max(largest, difference)
+            done += 1
+            break
+    return text, ties, largest
+
+
+def check(name, prompts, references, program, extra):
+    """Runs every prompt in `program` and prints a line for each; `extra` is
+    called with what only this program can compare and returns its notes.
+    Returns whether all prompts match."""
+    matched, all_ties, largest = 0, 0, 0.0
+    for number, (prompt, reference) in enumerate(zip(prompts, references), 1):
+        try:
+            if "raw" in prompt:
+                got = program.tokenize(prompt["raw"])
+                expect_ids(reference["prompt_ids"], got, "the prompt")
+            text, ties, difference = compare_reply(reference, program)
+            notes = extra(prompt, reference, text)
+        except Mismatch as fault:
+            print(f"{name}: prompt {number}: MISMATCH: {fault}", flush=True)
+            continue
+        matched += 1
+        all_ties += len(ties)
+        largest = max(largest, difference)
+        print(
+            f"{name}: prompt {number}: {len(reference['prompt_ids'])} prompt ids and "
+            f"{len(reference['ids'])} greedy ids match, largest difference {difference:.2e}",
+            flush=True,
+        )
+        for tie in ties:
+            print(f"{name}: prompt {number}: near tie at {tie}", flush=True)
+        for note in notes:
+            print(f"{name}: prompt {number}: note: {note}", flush=True)
+    print(
+        f"{name}: {matched} of {len(prompts)} prompts match, {all_ties} near ties, "
+        f"largest difference of a log-probability {largest:.2e}",
+        flush=True,
+    )
+    return matched == len(prompts)
+
+
+def messages_of(prompt):
+    system = [{"role": "system", "content": prompt["system"]}] if "system" in prompt else []
+    turns = enumerate(prompt["chat"])
+    return system + [{"role": ("user", "assistant")[i % 2], "content": t} for i, t in turns]
+
+
+def run_llama_server(path, gguf, context, folder, prompts, references):
+    port = free_port()
+    command = [path, "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port)]
+    command += ["-c", str(context), "-np", "1"]
+    program = LlamaServer(port)
+
+    def chat_template(prompt, reference, _):
+        if "chat" in prompt:
+            body = {"messages": messages_of(prompt)}
+            text = post(program.url + "/apply-template", body)["prompt"]
+            got = rendered_ids(program, text, reference)
+            expect_ids(reference["prompt_ids"], got, "the rendered conversation")
+        return []
+
+    with server(command, folder / "llama-server.log", program.url + "/health"):
+        return check("llama.cpp", prompts, references, program, chat_template)
+
+
+def run_ollama(path, gguf, context, folder, prompts, references):
+    port, log = free_port(), folder / "ollama.log"
+    url = f"http://127.0.0.1:{port}"
+    env = {
+        **os.environ,
+        "OLLAMA_HOST": f"127.0.0.1:{port}",
+        "OLLAMA_MODELS": str(folder / "ollama"),
+        "OLLAMA_NUM_PARALLEL": "1",
+    }
+    (folder / "Modelfile").write_text(f"FROM {gguf}\n")
+    with server([path, "serve"], log, url + "/api/version", env):
+        create = [path, "create", "check", "-f", str(folder / "Modelfile")]
+        made = subprocess.run(create, env=env, capture_output=True, text=True)
+        if made.returncode != 0:
+            raise CannotRun(f"ollama create: {made.stderr[-2000:]}")
+        options = {**GREEDY, "num_ctx": context, "top_p": 1, "min_p": 0, "seed": 0}
+
+        def generate(text, count):
+            body = {"model": "check", "prompt": text, "raw": True, "stream": False}
+            body["options"] = {**options, "num_predict": count}
+            body |= {"logprobs": True, "top_logprobs": CANDIDATES, "keep_alive": -1}
+            return post(url + "/api/generate", body)
+
+        generate("a", 1)
+        # Ollama's own interface gives text and no ids. The ids come from the
+        # llama-server it has started for the model, with the flags it gave it.
+        ports = re.findall(r"--port[ =]+(\d+)", log.read_text(errors="replace"))
+        if not ports:
+            raise CannotRun("ollama's log names no port of its runner")
+
+        program = LlamaServer(int(ports[-1]))
+
+        def own_interface(prompt, reference, text):
+            ids, notes = reference["prompt_ids"], []
+            if "chat" in prompt:
+                body = {"model": "check", "messages": messages_of(prompt), "options": options}
+                body |= {"stream": False, "_debug_render_only": True, "keep_alive": -1}
+                shown = post(url + "/api/chat", body)["_debug_info"]["rendered_template"]
+                try:
+                    expect_ids(ids, rendered_ids(program, shown, reference), "/api/chat's prompt")
+                except Mismatch as fault:
+                    notes.append(fault)
+            answer = generate(program.without_bos(reference["text"], ids), len(reference["ids"]))
+            count = answer.get("prompt_eval_count")
+            if count != len(ids):
+                raise Mismatch(f"/api/generate read {count} prompt ids, not {len(ids)}")
+            # It leaves out a character whose last bytes are still to come. Two
+            # runs of one program can part at a near tie as well.
+            if answer["response"] != text[0].rstrip("\ufffd"):
+                pairs = enumerate(zip(text[1], as_text(answer["logprobs"])), 1)
+                parted = next(((n, a, b) for n, (a, b) in pairs if a[0] != b[0]), None)
+                if parted is None:
+                    raise Mismatch(f"/api/generate gave {answer['response']!r}, not {text[0]!r}")
+                step, (pick, ours), (other, theirs) = parted
+                where = f"text {step} of /api/generate: {other!r}, its runner {pick!r}"
+                notes.append("near tie at " + near_tie(where, ours, theirs, pick, other)[0])
+            return notes
+
+        return check("ollama", prompts, references, program, own_interface)
+
+
+def make_reference(model, prompts, tokens, out):
+    command = ["cargo", "run", "--release", "--quiet", "-p", "ferrotensor-trainer"]
+    command += ["--example", "greedy_ids", "--", str(model), str(prompts), str(out), str(tokens)]
+    try:
+        code = subprocess.run(command, cwd=HERE.parent).returncode
+    except OSError as error:
+        raise CannotRun(f"cannot start cargo: {error}") from error
+    if code != 0:
+        raise CannotRun(f"the example greedy_ids ended with code {code}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("model", type=Path, help="the model directory the file came from")
+    parser.add_argument("gguf", type=Path)
+    parser.add_argument("--prompts", type=Path, default=HERE / "gguf_prompts.jsonl")
+    parser.add_argument("--reference", type=Path, help="ids greedy_ids wrote for these prompts")
+    parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument("--llama-server", metavar="PATH", help="llama.cpp's llama-server")
+    parser.add_argument("--ollama", metavar="PATH", help="the ollama program")
+    args = parser.parse_args()
+    if not (args.llama_server or args.ollama):
+        parser.error("name --llama-server, --ollama or both")
+    folder = Path(tempfile.mkdtemp(prefix="check_gguf."))
+    try:
+        reference = args.reference
+        if reference is None:
+            reference = folder / "reference.jsonl"
+            make_reference(args.model.resolve(), args.prompts.resolve(), args.tokens, reference)
+        prompts = [json.loads(line) for line in args.prompts.read_text("utf-8").splitlines()]
+        references = [json.loads(line) for line in reference.read_text("utf-8").splitlines()]
+        if len(prompts) != len(references):
+            raise CannotRun(f"{reference} holds {len(references)} replies to {len(prompts)} prompts")
+        longest = max(len(r["prompt_ids"]) + len(r["ids"]) for r in references)
+        run = (args.gguf.resolve(), longest + 1, folder, prompts, references)
+        matches = []
+        if args.llama_server:
+            matches.append(run_llama_server(args.llama_server, *run))
+        if args.ollama:
+            matches.append(run_ollama(args.ollama, *run))
+    except (CannotRun, OSError, ValueError, KeyError) as error:
+        print(f"check_gguf: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return 0 if all(matches) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

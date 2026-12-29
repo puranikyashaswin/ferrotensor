@@ -1,0 +1,20 @@
+{"raw": "The capital of France is"}
+{"raw": "Hello"}
+{"raw": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n    if n < 2:\n        return n\n"}
+{"raw": "#include <stdio.h>\n\nint main(int argc, char **argv) {\n\tfor (int i = 0; i < argc; ++i) {\n\t\tprintf(\"%d: %s\\n\", i, argv[i]);\n\t}\n"}
+{"raw": "1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144,"}
+{"raw": "On 2026-12-29 at 07:45 the meter read 0012345.678 kWh, 1,000,000 times 3.14159 is 3141590, 0x1F is 31 and 12345678901234567890 is"}
+{"raw": "Élodie a mangé une crêpe à Besançon, où l'été était très chaud. Größe, Straße und Übermut: das heißt"}
+{"raw": "北京是中国的首都，人口超过两千万。上海是"}
+{"raw": "القاهرة هي عاصمة مصر، وهي أكبر مدينة في"}
+{"raw": "दिल्ली भारत की राजधानी है। मुंबई"}
+{"raw": "Москва — столица России, а Αθήνα είναι η πρωτεύουσα της"}
+{"raw": "東京は日本の首都です。서울은 대한민국의"}
+{"raw": "Emoji: 🚀🚀 👩‍👩‍👧‍👦 🏳️‍🌈 🇫🇷 👍🏽 ❤️ mean"}
+{"raw": "   three spaces first,  two   in a row,\ttabs\t\there,\n\n\n  blank lines \n and one at the end "}
+{"raw": "\nI'M SURE THEY'LL SAY WE'VE DON'T... \"quoted\" (it's fine) -- 50% off!!! e.g. well-known co-operation/and_so_on;"}
+{"raw": "The lighthouse on the north point was built in 1868, after three ships had been lost on the same reef in a single winter. The island had no harbour, so every block of granite came across the sound on flat barges and was dragged up the slope by oxen. The work took four summers. In the first, the men cut a shelf into the rock and pinned it with iron bars as thick as a wrist; in the second, a storm took the whole of the scaffolding and two of the barges, and nothing was built at all. The keeper's house was finished before the tower, because the engineer in charge did not trust the weather and wanted a stove within reach of the men.\n\nThe first keeper, a former ship's carpenter called Edvard Holm, kept a log for thirty-one years. Most of it is about the weather, the oil and the glass. He wrote down the direction of the wind four times a day, the height of the oil in the tank every evening, and the number of panes he had cleaned. Now and then something else slips in: a whale that lay for two days in the bay, a visit from the priest, the price of flour, the birth of a daughter. On the last page he notes that the new lamp burns brighter than the old one, that it needs less attention, and that he does not like it.\n\nIn 1931 the light was changed from oil to electricity, with a diesel generator in a shed behind the house. The generator was loud enough to be heard on the mainland when the wind was right, and the keepers of those years complained of it more than of the winters. A cable was laid in 1957. It broke twice, both times where it crossed the reef, and each time the old generator was started again within the hour. The last keeper left in 1984. Since then a relay in a grey box does what four people used to do, and a technician comes twice a year to change the batteries and look at the lens.\n\nThe lens itself is the one thing that has never been replaced. It weighs almost two tonnes, it floats in a bath of mercury, and it can be turned with one finger. It was ground in Paris, packed in straw in forty-two crates, and put together on the island by a man who had never seen the sea before. When the coast service wanted to put a plastic lens in its place, the people of the island collected signatures, wrote to the newspapers and finally hid the keys of the tower. The service gave in. The lens turns to this day, once every twelve seconds, and on clear nights its beam can be seen from the mountains forty kilometres inland.\n\nQuestion: Name three things that went wrong on the island, in the order in which they happened.\nAnswer:"}
+{"chat": ["What is the capital of Norway?"]}
+{"system": "You answer in one short sentence.", "chat": ["Why is the sky blue?"]}
+{"chat": ["Write a haiku about rain.", "Soft rain on the roof\nthe gutter hums a low tune\nthe cat stays inside", "Now translate it into German, please. 🙂"]}
+{"chat": ["  What does this print?\n\n```python\nprint([x**2 for x in range(5) if x % 2])\n```\n"]}

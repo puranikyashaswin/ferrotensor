@@ -1068,14 +1068,26 @@ existing `--out`, any other
 Llama 3, false for the others), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
 or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
-On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
-`llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
-completion of "The capital of France is" (" Paris.") matched
-`ferrotensor generate`. That compares two tokens of one prompt. `scripts/check_gguf.sh` runs this
-comparison; the numbers are in
-[benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
-For Qwen2.5-0.5B-Instruct the script matched 16 tokens on each of three prompts, with
-llama.cpp at `244640b` (CPU build) and `generate` on an NVIDIA H100 NVL.
+
+`scripts/check_gguf.py` compares a file with Ferrotensor token by token, in
+llama.cpp, in Ollama or in both:
+
+```bash
+scripts/check_gguf.py MODEL_DIR FILE.gguf --llama-server PATH/TO/llama-server --ollama ollama
+```
+
+For each of the 20 prompts of `scripts/gguf_prompts.jsonl` (short and long text,
+code, numbers, eight scripts, emoji, white space, and conversations in the
+model's own chat template) it compares the ids of the prompt and then 64 greedy
+ids. Where an id differs it compares the log-probabilities of both programs: a
+step whose two candidates lie within twice the difference of the programs, itself
+at most 1e-2, is a near tie, which is reported and passes. Everything else is a
+mismatch and exit code 1. Ferrotensor's ids come from the example `greedy_ids`,
+which decodes as `generate` does and needs a graphics card for a real model;
+`--reference FILE` takes ids that it wrote on another machine.
+
+What it cannot see: a setting that is slightly wrong and moves no greedy id. A
+SmolLM2 file with a norm epsilon of 1e-6 in place of 1e-5 passes it.
 
 ## One file for every runtime: `pack`
 
