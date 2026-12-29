@@ -762,6 +762,7 @@ fn check_coop_overflows(
     engine: &ComputeEngine,
     dispatches_before: &[u64],
     what: &str,
+    action: &str,
 ) -> Result<bool, String> {
     let mut overflowed = false;
     for (h_idx, &before_dispatches) in dispatches_before.iter().enumerate() {
@@ -774,7 +775,7 @@ fn check_coop_overflows(
             if after > before {
                 log::warn!(
                     "f16 overflow in cooperative-matrix kernel during {what} ({} event(s)); \
-                     disabling cooperative-matrix kernels and repeating on the f32 kernels",
+                     disabling cooperative-matrix kernels and {action}",
                     after - before
                 );
                 eng.disable_coop();
@@ -1293,6 +1294,7 @@ impl Conversations {
                 engine,
                 &dispatches_before,
                 "paged step",
+                "repeating on the f32 kernels",
             )?;
             if overflowed {
                 no_grad(|| model.forward_step(engine, &ids, step, &outputs))
@@ -1484,6 +1486,7 @@ impl Conversations {
                 engine,
                 &dispatches_before,
                 "draft pass",
+                "discarding the draft pass",
             );
             for &i in &included {
                 self.book.discard_uncommitted(blocks[i].0);
@@ -1597,6 +1600,7 @@ impl Conversations {
             engine,
             &dispatches_before,
             "draft pass",
+            "discarding the draft pass",
         );
         // Release temporary draft pages unconditionally so borrowed free pages return
         // to the pool immediately for sibling conversations and never get pinned by `keep`.

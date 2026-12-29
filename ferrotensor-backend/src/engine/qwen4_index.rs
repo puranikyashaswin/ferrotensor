@@ -237,7 +237,7 @@ impl ComputeEngine {
         shape: Qwen4IndexShape,
         args: &Qwen4IndexArgs<'_>,
     ) -> Result<Option<usize>, String> {
-        let page_groups = check_args(shape, args)?;
+        let page_groups = check_args(ctx, shape, args)?;
         if THREADS.max(SELECT_THREADS) > self.small_m_max_threads
             || SELECT_BYTES > self.small_m_max_bytes
         {
@@ -336,7 +336,11 @@ impl ComputeEngine {
 }
 
 /// Checks the shape and every tensor of a call, returning groups per page (`0` when contiguous).
-fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, String> {
+fn check_args(
+    ctx: &WgpuContext,
+    shape: Qwen4IndexShape,
+    a: &Qwen4IndexArgs<'_>,
+) -> Result<usize, String> {
     let Qwen4IndexShape {
         heads,
         head_dim: d,
@@ -381,6 +385,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
                 tensor.shape
             ));
         }
+        ctx.check_storage_buffer(tensor.buffer(), name)?;
     }
     if a.selected.dtype != DType::FP32 || len(a.selected) < shape.selected_tokens() {
         return Err(format!(
@@ -391,6 +396,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
             a.selected.shape
         ));
     }
+    ctx.check_storage_buffer(a.selected.buffer(), "selected")?;
     let seen = a
         .pos
         .checked_add(1)
@@ -409,6 +415,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
                     tensor.shape
                 ));
             }
+            ctx.check_storage_buffer(tensor.buffer(), name)?;
         }
         if a.pos / group >= capacity_groups {
             return Err(format!(
@@ -456,6 +463,9 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
             a.scores.dtype, a.scores.shape
         ));
     }
+    ctx.check_storage_buffer(a.keys.buffer(), "keys")?;
+    ctx.check_storage_buffer(a.scores.buffer(), "scores")?;
+    ctx.check_storage_buffer(table.device().buffer(), "pages")?;
     Ok(page_groups)
 }
 
@@ -519,5 +529,18 @@ mod tests {
                 assert_eq!(table[row * 4 + 2 + i], want(p, i).sin() as f32);
             }
         }
+    }
+
+    #[test]
+    fn storage_binding_limit_rejects_oversized_indexer_buffers() {
+        assert!(crate::WgpuContext::check_storage_binding_limit(
+            (128 << 20) + 4,
+            128 << 20,
+            "keys"
+        )
+        .is_err());
+        assert!(
+            crate::WgpuContext::check_storage_binding_limit(128 << 20, 128 << 20, "keys").is_ok()
+        );
     }
 }

@@ -795,7 +795,7 @@ fn chunked_prefill_and_advance_roll_back_recurrent_states_on_f16_overflow() {
             assert_eq!(
                 got_model.resident_experts(l),
                 ref_model.resident_experts(l),
-                "layer {l}: resident experts after replay + follow must match LRU order"
+                "layer {l}: resident expert set after replay + follow must match"
             );
         }
     }

@@ -36,6 +36,26 @@
 
 const QI_THREADS: u32 = 128u;
 const QI_SEL_THREADS: u32 = 256u;
+const QI_INF_BITS: u32 = 0x7f800000u;
+const QI_NAN_BITS: u32 = 0x7fc00000u;
+
+fn qi_is_nan(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > QI_INF_BITS;
+}
+
+fn qi_relu(x: f32) -> f32 {
+    return select(max(x, 0.0), bitcast<f32>(QI_NAN_BITS), qi_is_nan(x));
+}
+
+// Keep non-negative finite scores and +inf as-is, map -0.0 and negatives to +0.0,
+// and preserve NaN as canonical positive qNaN (0x7fc00000) so bit 31 stays 0 and
+// the 31-bit binary search keeps NaN groups visible instead of dropping them.
+fn qi_order_score(s: f32) -> f32 {
+    if (qi_is_nan(s)) {
+        return bitcast<f32>(QI_NAN_BITS);
+    }
+    return select(0.0, s, s > 0.0);
+}
 
 struct QiParams {
     // Indexer query heads and values per head (head_dim a multiple of 4,
@@ -260,11 +280,9 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
             }
             var total = 0.0;
             for (var h = 0u; h < p.heads; h++) {
-                total += max(dots[h], 0.0);
+                total += qi_relu(dots[h]);
             }
-            let s = total * p.scale;
-            // A NaN or a negative zero would break the order of the bits.
-            qi_scores[g] = select(0.0, s, s > 0.0);
+            qi_scores[g] = qi_order_score(total * p.scale);
         }
     } else {
         for (var g = lo; g < hi; g++) {
@@ -275,11 +293,9 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
                 for (var c = 0u; c < d4; c++) {
                     dots += dot(qi_qs[h * d4 + c], qi_kc[row * d4 + c]);
                 }
-                total += max(dots, 0.0);
+                total += qi_relu(dots);
             }
-            let s = total * p.scale;
-            // A NaN or a negative zero would break the order of the bits.
-            qi_scores[g] = select(0.0, s, s > 0.0);
+            qi_scores[g] = qi_order_score(total * p.scale);
         }
     }
 

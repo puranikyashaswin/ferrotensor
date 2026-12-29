@@ -16,11 +16,12 @@ use ferrotensor_graph::paged::{
     CacheLimits, Conversations, Drafter, PagedModel, Part, Refused, Sequence, Wanted,
 };
 use ferrotensor_graph::qwen4::{
-    reject_nan_logits, DirSource, MtpChainOptions, PackSource, Qwen4Error, Qwen4Model,
-    Qwen4Options, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source,
+    reject_nan_logits, DirSource, MtpChainOptions, NgramConfig, NgramHasher, NgramRows, PackSource,
+    Qwen4Error, Qwen4Model, Qwen4Options, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source,
+    SourceRows,
 };
 use ferrotensor_loader::q8side::Q8Rows;
-use ferrotensor_loader::qwen4_config::Qwen4Config;
+use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -173,9 +174,663 @@ fn max_rel_seq_f32(got: &[Vec<f32>], want: &[Vec<f32>]) -> f64 {
     worst
 }
 
-/// Checks `got` (paged FP16-KV) and `develop` (`Qwen4Model` FP16-KV) side by side against
-/// an exact reference `exact_ref`, requiring `paged_vs_ref <= 2 * develop_vs_ref` (with a
-/// 5e-6 floor when `develop_vs_ref` is near zero) and matching argmax on every position.
+/// Independent pure-CPU IEEE-754 `f64` reference forward pass for Qwen4 checkpoints
+/// (both `DirSource` and `PackSource`), covering PLE n-gram layers, hyper-connections,
+/// Gated DeltaNet, full / QSA-indexed attention, MoE + shared expert, and `lm_head`.
+fn qwen4_cpu_f64_logits(
+    config: &Qwen4Config,
+    source: Arc<dyn Qwen4Source>,
+    positions: usize,
+    tokens: &[u32],
+) -> Vec<Vec<f64>> {
+    fn matvec(w: &[f32], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+        let mut out = vec![0.0f64; rows];
+        for r in 0..rows {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut sum = 0.0f64;
+            for c in 0..cols {
+                sum += f64::from(row[c]) * x[c];
+            }
+            out[r] = sum;
+        }
+        out
+    }
+    fn rms_norm_1p(x: &[f64], w: &[f32], eps: f64) -> Vec<f64> {
+        let mean = x.iter().map(|&v| v * v).sum::<f64>() / x.len() as f64;
+        let inv = 1.0 / (mean + eps).sqrt();
+        x.iter()
+            .zip(w)
+            .map(|(&v, &wi)| v * inv * (1.0 + f64::from(wi)))
+            .collect()
+    }
+    fn group_rms_norm_1p(
+        x: &[f64],
+        w: &[f32],
+        hidden: usize,
+        streams: usize,
+        eps: f64,
+    ) -> Vec<f64> {
+        let mut out = Vec::with_capacity(hidden * streams);
+        for g in 0..streams {
+            let sl = g * hidden..(g + 1) * hidden;
+            out.extend(rms_norm_1p(&x[sl.clone()], &w[sl], eps));
+        }
+        out
+    }
+    fn silu(x: f64) -> f64 {
+        x / (1.0 + (-x).exp())
+    }
+    fn sigmoid(x: f64) -> f64 {
+        1.0 / (1.0 + (-x).exp())
+    }
+    fn softplus(x: f64) -> f64 {
+        x.max(0.0) + (-x.abs()).exp().ln_1p()
+    }
+    fn apply_rope(v: &mut [f64], rot_dim: usize, pos: usize, theta: f64) {
+        let half = rot_dim / 2;
+        for i in 0..half {
+            let angle = (pos as f64) * theta.powf(-2.0 * (i as f64) / (rot_dim as f64));
+            let (s, c) = angle.sin_cos();
+            let a = v[i];
+            let b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    }
+
+    struct HcWeights {
+        norm: Vec<f32>,
+        down: Vec<f32>,
+        up: Vec<f32>,
+        inject: Option<Vec<f32>>,
+    }
+    impl HcWeights {
+        fn load(source: &dyn Qwen4Source, name: &str, has_inject: bool) -> Self {
+            Self {
+                norm: source.tensor(&format!("{name}.hc_norm.weight")).unwrap(),
+                down: source
+                    .tensor(&format!("{name}.input_mix_weight_down.weight"))
+                    .unwrap(),
+                up: source
+                    .tensor(&format!("{name}.input_mix_weight_up.weight"))
+                    .unwrap(),
+                inject: has_inject.then(|| {
+                    source
+                        .tensor(&format!("{name}.block_inject_weight.weight"))
+                        .unwrap()
+                }),
+            }
+        }
+        fn mix(
+            &self,
+            x: &[f64],
+            hidden: usize,
+            streams: usize,
+            lowrank: usize,
+            eps: f64,
+        ) -> (Vec<f64>, Option<Vec<f64>>) {
+            let total = hidden * streams;
+            let inv_s = 1.0 / streams as f64;
+            let n = group_rms_norm_1p(x, &self.norm, hidden, streams, eps);
+            let low: Vec<f64> = matvec(&self.down, &n, lowrank, total)
+                .into_iter()
+                .map(|v| silu(v * inv_s))
+                .collect();
+            let up: Vec<f64> = matvec(&self.up, &low, total, lowrank)
+                .into_iter()
+                .map(sigmoid)
+                .collect();
+            let mut block_in = vec![0.0f64; hidden];
+            for c in 0..hidden {
+                let mut sum = 0.0f64;
+                for g in 0..streams {
+                    sum += up[g * hidden + c] * n[g * hidden + c];
+                }
+                block_in[c] = sum * inv_s;
+            }
+            let coef = self.inject.as_ref().map(|inj| {
+                matvec(inj, &n, streams, total)
+                    .into_iter()
+                    .map(|v| sigmoid(v * inv_s))
+                    .collect()
+            });
+            (block_in, coef)
+        }
+    }
+
+    struct PleState {
+        hasher: NgramHasher,
+        table: SourceRows,
+        row_dim: usize,
+        embed_dim: usize,
+        taps: usize,
+        dilation: usize,
+        key_proj: Vec<f32>,
+        value_proj: Vec<f32>,
+        norm_key: Vec<f32>,
+        norm_query: Vec<f32>,
+        norm_conv: Vec<f32>,
+        conv1d: Vec<f32>,
+        hist: Vec<Vec<f64>>,
+    }
+
+    struct DeltaState {
+        in_qkv: Vec<f32>,
+        in_z: Vec<f32>,
+        in_b: Vec<f32>,
+        in_a: Vec<f32>,
+        conv1d: Vec<f32>,
+        a_log: Vec<f32>,
+        dt_bias: Vec<f32>,
+        norm: Vec<f32>,
+        out_proj: Vec<f32>,
+        conv_hist: Vec<Vec<f64>>,
+        rec: Vec<Vec<Vec<f64>>>,
+    }
+
+    struct IndexerState {
+        proj: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        krows: Vec<Vec<f64>>,
+        keys: Vec<Vec<f64>>,
+    }
+
+    struct AttnState {
+        q_proj: Vec<f32>,
+        k_proj: Vec<f32>,
+        v_proj: Vec<f32>,
+        o_proj: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        k_cache: Vec<Vec<Vec<f64>>>,
+        v_cache: Vec<Vec<Vec<f64>>>,
+        indexer: Option<IndexerState>,
+    }
+
+    enum MixerState {
+        Linear(Box<DeltaState>),
+        Attention(Box<AttnState>),
+    }
+
+    struct MoeWeights {
+        router: Vec<f32>,
+        experts: Vec<(Vec<f32>, Vec<f32>)>,
+        sh_gate_w: Vec<f32>,
+        sh_gate: Vec<f32>,
+        sh_up: Vec<f32>,
+        sh_down: Vec<f32>,
+    }
+
+    struct LayerState {
+        ple: Option<PleState>,
+        attn_hc: HcWeights,
+        mlp_hc: HcWeights,
+        mixer: MixerState,
+        moe: MoeWeights,
+    }
+
+    let hidden = config.hidden;
+    let streams = config.hc_streams;
+    let total = hidden * streams;
+    let eps = f64::from(config.eps);
+    let mut layers = Vec::with_capacity(config.layers);
+    for l in 0..config.layers {
+        let p = format!("model.layers.{l}");
+        let ple = if config.has_ple(l) {
+            let nc = NgramConfig::from_model(config, l);
+            let hasher = NgramHasher::new(&nc).unwrap();
+            let table = SourceRows::new(
+                source.clone(),
+                &format!("{p}.ple.ple_embedding.ngram_embedding"),
+                config.ngram_shards,
+            )
+            .unwrap();
+            let span = (nc.conv_taps - 1) * nc.ngram_size;
+            Some(PleState {
+                hasher,
+                table,
+                row_dim: nc.row_dim(),
+                embed_dim: nc.embed_dim,
+                taps: nc.conv_taps,
+                dilation: nc.ngram_size,
+                key_proj: source.tensor(&format!("{p}.ple.key_proj.weight")).unwrap(),
+                value_proj: source
+                    .tensor(&format!("{p}.ple.value_proj.weight"))
+                    .unwrap(),
+                norm_key: source.tensor(&format!("{p}.ple.norm_key.weight")).unwrap(),
+                norm_query: source
+                    .tensor(&format!("{p}.ple.norm_query.weight"))
+                    .unwrap(),
+                norm_conv: source.tensor(&format!("{p}.ple.norm_conv.weight")).unwrap(),
+                conv1d: source.tensor(&format!("{p}.ple.conv1d.weight")).unwrap(),
+                hist: vec![vec![0.0f64; total]; span + 1],
+            })
+        } else {
+            None
+        };
+        let mixer = match config.layer_kinds[l] {
+            Qwen4LayerKind::Linear => {
+                let lp = format!("{p}.linear_attn");
+                let channels = 2 * config.linear_key_heads * config.linear_key_dim
+                    + config.linear_value_heads * config.linear_value_dim;
+                MixerState::Linear(Box::new(DeltaState {
+                    in_qkv: source.tensor(&format!("{lp}.in_proj_qkv.weight")).unwrap(),
+                    in_z: source.tensor(&format!("{lp}.in_proj_z.weight")).unwrap(),
+                    in_b: source.tensor(&format!("{lp}.in_proj_b.weight")).unwrap(),
+                    in_a: source.tensor(&format!("{lp}.in_proj_a.weight")).unwrap(),
+                    conv1d: source.tensor(&format!("{lp}.conv1d.weight")).unwrap(),
+                    a_log: source.tensor(&format!("{lp}.A_log")).unwrap(),
+                    dt_bias: source.tensor(&format!("{lp}.dt_bias")).unwrap(),
+                    norm: source.tensor(&format!("{lp}.norm.weight")).unwrap(),
+                    out_proj: source.tensor(&format!("{lp}.out_proj.weight")).unwrap(),
+                    conv_hist: vec![vec![0.0f64; channels]; config.linear_conv_taps],
+                    rec: vec![
+                        vec![vec![0.0f64; config.linear_key_dim]; config.linear_value_dim];
+                        config.linear_value_heads
+                    ],
+                }))
+            }
+            Qwen4LayerKind::Attention => {
+                let ap = format!("{p}.self_attn");
+                let indexer = (positions > config.dense_tokens()).then(|| {
+                    let ix = config.indexer;
+                    IndexerState {
+                        proj: source
+                            .tensor(&format!("{ap}.indexer.index_qk_proj.weight"))
+                            .unwrap(),
+                        q_norm: source
+                            .tensor(&format!("{ap}.indexer.q_layernorm.weight"))
+                            .unwrap(),
+                        k_norm: source
+                            .tensor(&format!("{ap}.indexer.k_layernorm.weight"))
+                            .unwrap(),
+                        krows: vec![vec![0.0f64; ix.head_dim]; ix.group],
+                        keys: Vec::new(),
+                    }
+                });
+                MixerState::Attention(Box::new(AttnState {
+                    q_proj: source.tensor(&format!("{ap}.q_proj.weight")).unwrap(),
+                    k_proj: source.tensor(&format!("{ap}.k_proj.weight")).unwrap(),
+                    v_proj: source.tensor(&format!("{ap}.v_proj.weight")).unwrap(),
+                    o_proj: source.tensor(&format!("{ap}.o_proj.weight")).unwrap(),
+                    q_norm: source.tensor(&format!("{ap}.q_norm.weight")).unwrap(),
+                    k_norm: source.tensor(&format!("{ap}.k_norm.weight")).unwrap(),
+                    k_cache: vec![Vec::new(); config.kv_heads],
+                    v_cache: vec![Vec::new(); config.kv_heads],
+                    indexer,
+                }))
+            }
+        };
+        let experts = (0..config.experts)
+            .map(|e| source.expert(l, e).unwrap())
+            .collect();
+        let moe = MoeWeights {
+            router: source.tensor(&format!("{p}.mlp.gate.weight")).unwrap(),
+            experts,
+            sh_gate_w: source
+                .tensor(&format!("{p}.mlp.shared_expert_gate.weight"))
+                .unwrap(),
+            sh_gate: source
+                .tensor(&format!("{p}.mlp.shared_expert.gate_proj.weight"))
+                .unwrap(),
+            sh_up: source
+                .tensor(&format!("{p}.mlp.shared_expert.up_proj.weight"))
+                .unwrap(),
+            sh_down: source
+                .tensor(&format!("{p}.mlp.shared_expert.down_proj.weight"))
+                .unwrap(),
+        };
+        layers.push(LayerState {
+            ple,
+            attn_hc: HcWeights::load(source.as_ref(), &format!("{p}.attn_hyper_connection"), true),
+            mlp_hc: HcWeights::load(source.as_ref(), &format!("{p}.mlp_hyper_connection"), true),
+            mixer,
+            moe,
+        });
+    }
+    let final_hc = HcWeights::load(source.as_ref(), "model.hyper_connection_mixer", false);
+    let head_name = if source.shape("lm_head.weight").is_some() {
+        "lm_head.weight"
+    } else {
+        "model.embed_tokens.weight"
+    };
+    let lm_head = source.rows(head_name, 0, config.vocab).unwrap();
+
+    let mut out_logits = Vec::with_capacity(tokens.len());
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let emb_row = source
+            .rows("model.embed_tokens.weight", tok as usize, 1)
+            .unwrap();
+        let mut x = Vec::with_capacity(total);
+        for _ in 0..streams {
+            x.extend(emb_row.iter().map(|&v| f64::from(v)));
+        }
+        for layer in &mut layers {
+            if let Some(ple) = &mut layer.ple {
+                let ids = ple.hasher.next_ids(tok);
+                let mut emb = vec![0.0f64; ple.embed_dim];
+                let mut buf = vec![0.0f32; ple.row_dim];
+                for (&id, chunk) in ids.iter().zip(emb.chunks_exact_mut(ple.row_dim)) {
+                    ple.table.read_row(id, &mut buf).unwrap();
+                    for (dst, &src) in chunk.iter_mut().zip(&buf) {
+                        *dst = f64::from(src);
+                    }
+                }
+                let key = matvec(&ple.key_proj, &emb, total, ple.embed_dim);
+                let key_norm = group_rms_norm_1p(&key, &ple.norm_key, hidden, streams, eps);
+                let val = matvec(&ple.value_proj, &emb, hidden, ple.embed_dim);
+                let q_norm = group_rms_norm_1p(&x, &ple.norm_query, hidden, streams, eps);
+                let mut gated = vec![0.0f64; total];
+                let inv_sqrt_h = 1.0 / (hidden as f64).sqrt();
+                for g in 0..streams {
+                    let mut dot = 0.0f64;
+                    for c in 0..hidden {
+                        dot += key_norm[g * hidden + c] * q_norm[g * hidden + c];
+                    }
+                    let raw = dot * inv_sqrt_h;
+                    let sign = if raw > 0.0 {
+                        1.0
+                    } else if raw < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let gate = sigmoid(raw.abs().max(1e-6).sqrt() * sign);
+                    for c in 0..hidden {
+                        gated[g * hidden + c] = val[c] * gate;
+                    }
+                }
+                let gated_norm = group_rms_norm_1p(&gated, &ple.norm_conv, hidden, streams, eps);
+                ple.hist.remove(0);
+                ple.hist.push(gated_norm);
+                let mut conv = vec![0.0f64; total];
+                for c in 0..total {
+                    let mut sum = 0.0f64;
+                    for k in 0..ple.taps {
+                        sum +=
+                            f64::from(ple.conv1d[c * ple.taps + k]) * ple.hist[k * ple.dilation][c];
+                    }
+                    conv[c] = silu(sum);
+                }
+                for i in 0..total {
+                    x[i] += gated[i] + conv[i];
+                }
+            }
+
+            let (attn_in, attn_coef) =
+                layer
+                    .attn_hc
+                    .mix(&x, hidden, streams, config.hc_lowrank, eps);
+            let attn_block = match &mut layer.mixer {
+                MixerState::Linear(gdn) => {
+                    let kh = config.linear_key_heads;
+                    let vh = config.linear_value_heads;
+                    let kd = config.linear_key_dim;
+                    let vd = config.linear_value_dim;
+                    let channels = 2 * kh * kd + vh * vd;
+                    let qkv_raw = matvec(&gdn.in_qkv, &attn_in, channels, hidden);
+                    let z = matvec(&gdn.in_z, &attn_in, vh * vd, hidden);
+                    let b_raw = matvec(&gdn.in_b, &attn_in, vh, hidden);
+                    let a_raw = matvec(&gdn.in_a, &attn_in, vh, hidden);
+                    gdn.conv_hist.remove(0);
+                    gdn.conv_hist.push(qkv_raw);
+                    let taps = config.linear_conv_taps;
+                    let mut qkv = vec![0.0f64; channels];
+                    for c in 0..channels {
+                        let mut sum = 0.0f64;
+                        for k in 0..taps {
+                            sum += f64::from(gdn.conv1d[c * taps + k]) * gdn.conv_hist[k][c];
+                        }
+                        qkv[c] = silu(sum);
+                    }
+                    let mut q_unit = vec![vec![0.0f64; kd]; kh];
+                    let mut k_unit = vec![vec![0.0f64; kd]; kh];
+                    for h in 0..kh {
+                        let qs = &qkv[h * kd..(h + 1) * kd];
+                        let ks = &qkv[(kh + h) * kd..(kh + h + 1) * kd];
+                        let q_inv = 1.0 / (qs.iter().map(|&v| v * v).sum::<f64>() + 1e-6).sqrt();
+                        let k_inv = 1.0 / (ks.iter().map(|&v| v * v).sum::<f64>() + 1e-6).sqrt();
+                        for d in 0..kd {
+                            q_unit[h][d] = qs[d] * q_inv;
+                            k_unit[h][d] = ks[d] * k_inv;
+                        }
+                    }
+                    let v_base = 2 * kh * kd;
+                    let q_scale = 1.0 / (kd as f64).sqrt();
+                    let mut gated = vec![0.0f64; vh * vd];
+                    for h in 0..vh {
+                        let k_idx = h / (vh / kh);
+                        let decay = (-f64::from(gdn.a_log[h]).exp()
+                            * softplus(a_raw[h] + f64::from(gdn.dt_bias[h])))
+                        .exp();
+                        let beta = sigmoid(b_raw[h]);
+                        let mut core = vec![0.0f64; vd];
+                        for j in 0..vd {
+                            let s_row = &mut gdn.rec[h][j];
+                            let mut seen = 0.0f64;
+                            for d in 0..kd {
+                                seen += s_row[d] * k_unit[k_idx][d];
+                            }
+                            let change = beta * (qkv[v_base + h * vd + j] - decay * seen);
+                            let mut out_j = 0.0f64;
+                            for d in 0..kd {
+                                s_row[d] = s_row[d] * decay + k_unit[k_idx][d] * change;
+                                out_j += s_row[d] * q_unit[k_idx][d];
+                            }
+                            core[j] = out_j * q_scale;
+                        }
+                        let mean = core.iter().map(|&v| v * v).sum::<f64>() / vd as f64;
+                        let inv = 1.0 / (mean + eps).sqrt();
+                        for j in 0..vd {
+                            gated[h * vd + j] =
+                                core[j] * inv * f64::from(gdn.norm[j]) * sigmoid(z[h * vd + j]);
+                        }
+                    }
+                    matvec(&gdn.out_proj, &gated, hidden, vh * vd)
+                }
+                MixerState::Attention(attn) => {
+                    let heads = config.heads;
+                    let kv_heads = config.kv_heads;
+                    let d = config.head_dim;
+                    let qg = matvec(&attn.q_proj, &attn_in, heads * 2 * d, hidden);
+                    let k_raw = matvec(&attn.k_proj, &attn_in, kv_heads * d, hidden);
+                    let v_raw = matvec(&attn.v_proj, &attn_in, kv_heads * d, hidden);
+                    let mut qs = Vec::with_capacity(heads);
+                    let mut gates = Vec::with_capacity(heads);
+                    for h in 0..heads {
+                        let base = h * 2 * d;
+                        let mut q_h = rms_norm_1p(&qg[base..base + d], &attn.q_norm, eps);
+                        apply_rope(&mut q_h, config.rot_dim, pos, config.rope_theta);
+                        qs.push(q_h);
+                        gates.push(qg[base + d..base + 2 * d].to_vec());
+                    }
+                    for kh in 0..kv_heads {
+                        let base = kh * d;
+                        let mut k_h = rms_norm_1p(&k_raw[base..base + d], &attn.k_norm, eps);
+                        apply_rope(&mut k_h, config.rot_dim, pos, config.rope_theta);
+                        attn.k_cache[kh].push(k_h);
+                        attn.v_cache[kh].push(v_raw[base..base + d].to_vec());
+                    }
+                    let visible: Vec<usize> = if let Some(ix_state) = &mut attn.indexer {
+                        let ix = config.indexer;
+                        let ix_qk = matvec(
+                            &ix_state.proj,
+                            &attn_in,
+                            (ix.heads + 1) * ix.head_dim,
+                            hidden,
+                        );
+                        let phase = pos % ix.group;
+                        ix_state.krows[phase] =
+                            ix_qk[ix.heads * ix.head_dim..(ix.heads + 1) * ix.head_dim].to_vec();
+                        if phase + 1 == ix.group {
+                            let mut mean_k = vec![0.0f64; ix.head_dim];
+                            for krow in ix_state.krows.iter().take(ix.group) {
+                                for c in 0..ix.head_dim {
+                                    mean_k[c] += krow[c];
+                                }
+                            }
+                            for v in &mut mean_k {
+                                *v /= ix.group as f64;
+                            }
+                            let mut gk = rms_norm_1p(&mean_k, &ix_state.k_norm, eps);
+                            apply_rope(&mut gk, config.rot_dim, pos - phase, config.rope_theta);
+                            ix_state.keys.push(gk);
+                        }
+                        let groups = (pos + 1) / ix.group;
+                        let take = ix.budget / ix.group;
+                        if groups > take {
+                            let mut iqs = Vec::with_capacity(ix.heads);
+                            for h in 0..ix.heads {
+                                let mut iq = rms_norm_1p(
+                                    &ix_qk[h * ix.head_dim..(h + 1) * ix.head_dim],
+                                    &ix_state.q_norm,
+                                    eps,
+                                );
+                                apply_rope(&mut iq, config.rot_dim, pos, config.rope_theta);
+                                iqs.push(iq);
+                            }
+                            let ix_scale = 1.0 / (ix.head_dim as f64).sqrt();
+                            let mut scored: Vec<(usize, f64)> = (0..groups)
+                                .map(|g| {
+                                    let mut tot = 0.0f64;
+                                    for iq in &iqs {
+                                        let dot: f64 = iq
+                                            .iter()
+                                            .zip(&ix_state.keys[g])
+                                            .map(|(a, b)| a * b)
+                                            .sum();
+                                        tot += dot.max(0.0);
+                                    }
+                                    (g, tot * ix_scale)
+                                })
+                                .collect();
+                            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                            let mut chosen: Vec<usize> =
+                                scored[..take].iter().map(|&(g, _)| g).collect();
+                            chosen.sort_unstable();
+                            let mut keep =
+                                Vec::with_capacity(take * ix.group + (pos + 1) % ix.group);
+                            for g in chosen {
+                                for j in 0..ix.group {
+                                    keep.push(g * ix.group + j);
+                                }
+                            }
+                            for p_idx in groups * ix.group..=pos {
+                                keep.push(p_idx);
+                            }
+                            keep
+                        } else {
+                            (0..=pos).collect()
+                        }
+                    } else {
+                        (0..=pos).collect()
+                    };
+                    let scale = 1.0 / (d as f64).sqrt();
+                    let group_size = heads / kv_heads;
+                    let mut attended = vec![0.0f64; heads * d];
+                    for h in 0..heads {
+                        let kh = h / group_size;
+                        let scores: Vec<f64> = visible
+                            .iter()
+                            .map(|&p_idx| {
+                                qs[h]
+                                    .iter()
+                                    .zip(&attn.k_cache[kh][p_idx])
+                                    .map(|(a, b)| a * b)
+                                    .sum::<f64>()
+                                    * scale
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - top).exp()).collect();
+                        let denom: f64 = exps.iter().sum();
+                        for (w, &p_idx) in exps.iter().zip(&visible) {
+                            let wt = w / denom;
+                            for c in 0..d {
+                                attended[h * d + c] += wt * attn.v_cache[kh][p_idx][c];
+                            }
+                        }
+                        for c in 0..d {
+                            attended[h * d + c] *= sigmoid(gates[h][c]);
+                        }
+                    }
+                    matvec(&attn.o_proj, &attended, hidden, heads * d)
+                }
+            };
+            let coef = attn_coef.unwrap();
+            for g in 0..streams {
+                for c in 0..hidden {
+                    x[g * hidden + c] += 2.0 * coef[g] * attn_block[c];
+                }
+            }
+
+            let (mlp_in, mlp_coef) = layer
+                .mlp_hc
+                .mix(&x, hidden, streams, config.hc_lowrank, eps);
+            let r_logits = matvec(&layer.moe.router, &mlp_in, config.experts, hidden);
+            let mut order: Vec<usize> = (0..config.experts).collect();
+            order.sort_by(|&a, &b| r_logits[b].total_cmp(&r_logits[a]).then_with(|| a.cmp(&b)));
+            let top_idx = &order[..config.top_k];
+            let r_top = r_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let denom: f64 = if config.norm_topk_prob {
+                top_idx.iter().map(|&e| (r_logits[e] - r_top).exp()).sum()
+            } else {
+                r_logits.iter().map(|&v| (v - r_top).exp()).sum()
+            };
+            let mut moe_out = vec![0.0f64; hidden];
+            for &e in top_idx {
+                let wt = (r_logits[e] - r_top).exp() / denom;
+                let (gu, down) = &layer.moe.experts[e];
+                let inter = config.moe_inter;
+                let g_v = matvec(&gu[..inter * hidden], &mlp_in, inter, hidden);
+                let u_v = matvec(&gu[inter * hidden..], &mlp_in, inter, hidden);
+                let act: Vec<f64> = g_v
+                    .iter()
+                    .zip(&u_v)
+                    .map(|(&gv, &uv)| silu(gv) * uv)
+                    .collect();
+                let part = matvec(down, &act, hidden, inter);
+                for c in 0..hidden {
+                    moe_out[c] += wt * part[c];
+                }
+            }
+            let sh_inter = config.shared_inter;
+            let sh_g = matvec(&layer.moe.sh_gate, &mlp_in, sh_inter, hidden);
+            let sh_u = matvec(&layer.moe.sh_up, &mlp_in, sh_inter, hidden);
+            let sh_act: Vec<f64> = sh_g
+                .iter()
+                .zip(&sh_u)
+                .map(|(&gv, &uv)| silu(gv) * uv)
+                .collect();
+            let sh_out = matvec(&layer.moe.sh_down, &sh_act, hidden, sh_inter);
+            let sh_dot: f64 = layer
+                .moe
+                .sh_gate_w
+                .iter()
+                .zip(&mlp_in)
+                .map(|(&w, &v)| f64::from(w) * v)
+                .sum();
+            let sh_scale = sigmoid(sh_dot);
+            for c in 0..hidden {
+                moe_out[c] += sh_scale * sh_out[c];
+            }
+            let mcoef = mlp_coef.unwrap();
+            for g in 0..streams {
+                for c in 0..hidden {
+                    x[g * hidden + c] += 2.0 * mcoef[g] * moe_out[c];
+                }
+            }
+        }
+        let (final_in, _) = final_hc.mix(&x, hidden, streams, config.hc_lowrank, eps);
+        out_logits.push(matvec(&lm_head, &final_in, config.vocab, hidden));
+    }
+    out_logits
+}
+
+/// Checks `paged` and `develop` (`Qwen4Model`) side by side against an independent
+/// IEEE-754 `f64` reference `exact_ref`, enforcing strict `ours_vs_f64 <= 2 * ordinary_vs_f64`
+/// (zero arbitrary floor) and matching argmax on every position.
 fn check_fp16_kv_against_exact_ref(
     label: &str,
     develop: &[Vec<f32>],
@@ -187,13 +842,13 @@ fn check_fp16_kv_against_exact_ref(
     let dev_rel = max_rel_seq_f64(develop, exact_ref);
     let paged_rel = max_rel_seq_f64(paged, exact_ref);
     let pair_rel = max_rel_seq_f32(paged, develop);
-    let limit = (2.0 * dev_rel).max(5e-6);
+    let limit = 2.0 * dev_rel;
     eprintln!(
-        "{label}: develop_vs_ref={dev_rel:.3e} paged_vs_ref={paged_rel:.3e} paged_vs_develop={pair_rel:.3e} (limit=2*develop={limit:.3e})"
+        "{label}: ordinary_vs_f64={dev_rel:.3e} ours_vs_f64={paged_rel:.3e} ours_vs_ordinary={pair_rel:.3e} (limit=2*ordinary={limit:.3e})"
     );
     assert!(
         dev_rel.is_finite() && paged_rel.is_finite() && paged_rel <= limit,
-        "{label}: paged_vs_ref={paged_rel:e} > 2*develop_vs_ref ({limit:e}) [develop_vs_ref={dev_rel:e}, paged_vs_develop={pair_rel:e}]"
+        "{label}: ours_vs_f64={paged_rel:e} > 2*ordinary_vs_f64 ({limit:e}) [ordinary_vs_f64={dev_rel:e}, ours_vs_ordinary={pair_rel:e}]"
     );
     for (t, (g, d)) in paged.iter().zip(develop).enumerate() {
         assert_eq!(argmax(g), argmax(d), "{label} pos={t}: argmax mismatch");
@@ -262,18 +917,20 @@ fn check_follow(
     cache: &mut Conversations,
     seq: &mut Sequence,
     follow: &[u32],
-    want: &[Vec<f32>],
+    (develop, exact_f64): (&[Vec<f32>], &[Vec<f64>]),
     label: &str,
 ) {
-    for (k, &tok) in follow.iter().enumerate() {
-        let got = step_and_advance(engine, model, cache, seq, std::slice::from_ref(&tok));
-        let rel = max_rel_diff(&got, &want[k]);
-        assert!(
-            rel.is_finite() && rel <= 2e-5,
-            "{label} follow={k}: rel_diff={rel:e}"
-        );
-        assert_eq!(argmax(&got), argmax(&want[k]), "{label} follow={k}: argmax");
+    let mut got = Vec::with_capacity(follow.len());
+    for &tok in follow {
+        got.push(step_and_advance(
+            engine,
+            model,
+            cache,
+            seq,
+            std::slice::from_ref(&tok),
+        ));
     }
+    check_fp16_kv_against_exact_ref(label, develop, &got, exact_f64);
 }
 
 fn check_logits_parity(label: &str, got: &[Vec<f32>], want: &[Vec<f32>], tol: f64) {
@@ -338,6 +995,7 @@ fn check_single_parity(
     let engine = ComputeEngine::new(&ctx);
     let positions = 256;
     let develop = ref_logits(&ctx, &engine, config, source.clone(), positions, tokens);
+    let exact_ref = qwen4_cpu_f64_logits(config, source.clone(), positions, tokens);
     let paged = Qwen4PagedModel::load(
         ctx.clone(),
         &engine,
@@ -370,10 +1028,6 @@ fn check_single_parity(
             2e-6,
         );
     }
-    let exact_ref: Vec<Vec<f64>> = f32_base
-        .iter()
-        .map(|row| row.iter().map(|&v| f64::from(v)).collect())
-        .collect();
 
     let limits = CacheLimits {
         bytes: 128 << 20,
@@ -444,9 +1098,29 @@ fn check_transformers_ref_all_modes(label: &str, dir: &Path) {
         dtype: DType::FP32,
         max_states: Some(8),
     };
-    let mut worst_f32 = 0.0f64;
+    let mut f64_runs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(runs);
     for run in 0..runs {
         let want_py = read_npy(&dir.join(format!("logits_{run}.npy")));
+        let tok_seq: Vec<u32> = (0..seq)
+            .map(|t| tokens_npy.data[run * seq + t] as u32)
+            .collect();
+        let cpu_f64 = qwen4_cpu_f64_logits(&config, source.clone(), positions, &tok_seq);
+        // Cross-check the independent CPU f64 reference against PyTorch transformers f32 logits.
+        let mut f64_vs_py = 0.0f64;
+        for (t, row) in cpu_f64.iter().enumerate() {
+            let py_row = &want_py.data[t * config.vocab..(t + 1) * config.vocab];
+            let py_f32: Vec<f32> = py_row.iter().map(|&v| v as f32).collect();
+            f64_vs_py = f64_vs_py.max(max_rel_diff_f64_ref(&py_f32, row));
+        }
+        assert!(
+            f64_vs_py.is_finite() && f64_vs_py <= 5e-6,
+            "{label} run={run}: CPU f64 ref vs transformers f32 diverged: {f64_vs_py:e}"
+        );
+        f64_runs.push(cpu_f64);
+    }
+
+    let mut worst_f32 = 0.0f64;
+    for (run, exact_ref) in f64_runs.iter().enumerate() {
         let tok_seq: Vec<u32> = (0..seq)
             .map(|t| tokens_npy.data[run * seq + t] as u32)
             .collect();
@@ -454,18 +1128,17 @@ fn check_transformers_ref_all_modes(label: &str, dir: &Path) {
             let mut cache = Conversations::new(&paged_f32, &engine, limits_f32).expect("cache");
             let (got, _) = paged_logits_seq(&engine, &paged_f32, &mut cache, &tok_seq, chunk, None);
             for (t, g) in got.iter().enumerate() {
-                let w = &want_py.data[t * config.vocab..(t + 1) * config.vocab];
-                let rel = max_rel_diff_f64_ref(g, w);
+                let rel = max_rel_diff_f64_ref(g, &exact_ref[t]);
                 assert!(
                     rel.is_finite() && rel <= 5e-6,
-                    "{label} FP32-KV run={run} chunk={chunk} pos={t} vs transformers: rel={rel:e} > 5e-6"
+                    "{label} FP32-KV run={run} chunk={chunk} pos={t} vs f64 ref: rel={rel:e} > 5e-6"
                 );
                 worst_f32 = worst_f32.max(rel);
             }
         }
     }
     eprintln!(
-        "{label}: FP32-weights FP32-KV vs transformers ref: worst_rel={worst_f32:.3e} <= 5e-6"
+        "{label}: FP32-weights FP32-KV vs independent f64 ref: worst_rel={worst_f32:.3e} <= 5e-6"
     );
 
     // 2. FP16 KV cache (both f16_weights=false and default f16_weights=true):
@@ -496,13 +1169,9 @@ fn check_transformers_ref_all_modes(label: &str, dir: &Path) {
         let mut dev_worst = 0.0f64;
         let mut paged_worst = 0.0f64;
         let mut pair_worst = 0.0f64;
-        for run in 0..runs {
-            let want_py = read_npy(&dir.join(format!("logits_{run}.npy")));
+        for (run, exact_ref) in f64_runs.iter().enumerate() {
             let tok_seq: Vec<u32> = (0..seq)
                 .map(|t| tokens_npy.data[run * seq + t] as u32)
-                .collect();
-            let exact_ref: Vec<Vec<f64>> = (0..seq)
-                .map(|t| want_py.data[t * config.vocab..(t + 1) * config.vocab].to_vec())
                 .collect();
             // Run develop's own Qwen4Model (1-row step AND chunk=5 prefill_chunked for f16).
             let mut dev_step_model = Qwen4Model::build(
@@ -522,10 +1191,10 @@ fn check_transformers_ref_all_modes(label: &str, dir: &Path) {
             for &tok in &tok_seq {
                 dev_step.push(dev_step_model.step(&ctx, &engine, tok).expect("dev step"));
             }
-            dev_worst = dev_worst.max(max_rel_seq_f64(&dev_step, &exact_ref));
+            dev_worst = dev_worst.max(max_rel_seq_f64(&dev_step, exact_ref));
 
             // Also run develop's multi-row prefill_chunked (chunk=seq and chunk=5) so
-            // develop_vs_ref captures multi-row cooperative rounding on the final row too.
+            // ordinary_vs_f64 captures multi-row cooperative rounding on the final row too.
             for dev_chunk in [seq, 5] {
                 let mut dev_chunk_model = Qwen4Model::build(
                     &ctx,
@@ -551,20 +1220,27 @@ fn check_transformers_ref_all_modes(label: &str, dir: &Path) {
                     Conversations::new(paged_model, &engine, limits_f16).expect("cache");
                 let (got, _) =
                     paged_logits_seq(&engine, paged_model, &mut cache, &tok_seq, chunk, None);
-                paged_worst = paged_worst.max(max_rel_seq_f64(&got, &exact_ref));
+                paged_worst = paged_worst.max(max_rel_seq_f64(&got, exact_ref));
                 pair_worst = pair_worst.max(max_rel_seq_f32(&got, &dev_step));
+                for (t, (g, d)) in got.iter().zip(&dev_step).enumerate() {
+                    assert_eq!(
+                        argmax(g),
+                        argmax(d),
+                        "{label} f16_weights={f16_weights} FP16-KV run={run} chunk={chunk} pos={t}: argmax mismatch"
+                    );
+                }
             }
         }
-        let limit = (2.0 * dev_worst).max(5e-6);
+        let limit = 2.0 * dev_worst;
         eprintln!(
-            "{label} (f16_weights={f16_weights}, FP16-KV) vs transformers ref: \
-             develop_vs_ref={dev_worst:.3e} paged_vs_ref={paged_worst:.3e} \
-             paged_vs_develop={pair_worst:.3e} (limit=2*develop={limit:.3e})"
+            "{label} (f16_weights={f16_weights}, FP16-KV) vs independent f64 ref: \
+             ordinary_vs_f64={dev_worst:.3e} ours_vs_f64={paged_worst:.3e} \
+             ours_vs_ordinary={pair_worst:.3e} (limit=2*ordinary={limit:.3e})"
         );
         assert!(
             dev_worst.is_finite() && paged_worst.is_finite() && paged_worst <= limit,
-            "{label} f16_weights={f16_weights} FP16-KV: paged_vs_ref={paged_worst:e} > 2*develop_vs_ref ({limit:e}) \
-             [develop_vs_ref={dev_worst:e}, paged_vs_develop={pair_worst:e}]"
+            "{label} f16_weights={f16_weights} FP16-KV: ours_vs_f64={paged_worst:e} > 2*ordinary_vs_f64 ({limit:e}) \
+             [ordinary_vs_f64={dev_worst:e}, ours_vs_ordinary={pair_worst:e}]"
         );
     }
 }
@@ -637,38 +1313,8 @@ fn default_f16_weights_parity_vs_qwen4_model() {
             Arc::new(PackSource::open(&pack).expect("tiny pack")) as Arc<dyn Qwen4Source>,
         ),
     ] {
-        // Exact unquantized FP32-weights + FP32-KV reference for this source.
-        let exact_model = Qwen4PagedModel::load(
-            ctx.clone(),
-            &engine,
-            config.clone(),
-            source.clone(),
-            Qwen4PagedOptions {
-                f16_weights: false,
-                positions,
-                draft: false,
-                ..Qwen4PagedOptions::default()
-            },
-        )
-        .expect("load exact ref");
-        let mut exact_cache = Conversations::new(
-            &exact_model,
-            &engine,
-            CacheLimits {
-                bytes: 128 << 20,
-                context: positions,
-                chunk: 64,
-                dtype: DType::FP32,
-                max_states: Some(8),
-            },
-        )
-        .expect("exact cache");
-        let (exact_f32, _) =
-            paged_logits_seq(&engine, &exact_model, &mut exact_cache, &tokens, 1, None);
-        let exact_ref: Vec<Vec<f64>> = exact_f32
-            .iter()
-            .map(|r| r.iter().map(|&v| f64::from(v)).collect())
-            .collect();
+        // Independent pure-CPU IEEE-754 f64 reference for this source.
+        let exact_ref = qwen4_cpu_f64_logits(&config, source.clone(), positions, &tokens);
 
         // develop's f16_weights + FP16-KV path (1-row step AND chunk=5 prefill_chunked).
         let mut ref_model = Qwen4Model::build(
@@ -729,13 +1375,13 @@ fn default_f16_weights_parity_vs_qwen4_model() {
         let (got, _) = paged_logits_seq(&engine, &paged, &mut cache, &tokens, 5, None);
         let paged_rel = max_rel_seq_f64(&got, &exact_ref);
         let pair_rel = max_rel_seq_f32(&got, &dev_step);
-        let limit = (2.0 * dev_rel).max(5e-6);
+        let limit = 2.0 * dev_rel;
         eprintln!(
-            "{label}: develop_vs_ref={dev_rel:.3e} paged_vs_ref={paged_rel:.3e} paged_vs_develop={pair_rel:.3e} (limit=2*develop={limit:.3e})"
+            "{label}: ordinary_vs_f64={dev_rel:.3e} ours_vs_f64={paged_rel:.3e} ours_vs_ordinary={pair_rel:.3e} (limit=2*ordinary={limit:.3e})"
         );
         assert!(
             dev_rel.is_finite() && paged_rel.is_finite() && paged_rel <= limit,
-            "{label}: paged_vs_ref={paged_rel:e} > 2*develop_vs_ref ({limit:e})"
+            "{label}: ours_vs_f64={paged_rel:e} > 2*ordinary_vs_f64 ({limit:e})"
         );
         for (t, (g, d)) in got.iter().zip(&dev_step).enumerate() {
             assert_eq!(argmax(g), argmax(d), "{label} pos={t}: argmax mismatch");
@@ -1143,6 +1789,7 @@ fn drafter_partial_acceptance_all_counts_and_empty_guard() {
             positions,
             &seq_tokens,
         );
+        let f64_seq = qwen4_cpu_f64_logits(&config, source.clone(), positions, &seq_tokens);
         let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
         let mut seq = cache.begin(&engine, &[0], 64).expect("begin").sequence;
         step_and_advance(&engine, &model, &mut cache, &mut seq, &prefix);
@@ -1170,17 +1817,28 @@ fn drafter_partial_acceptance_all_counts_and_empty_guard() {
             &mut cache,
             &mut seq,
             &follow,
-            &ref_seq[prefix.len() + accepted..],
+            (
+                &ref_seq[prefix.len() + accepted..],
+                &f64_seq[prefix.len() + accepted..],
+            ),
             &format!("start={} accepted={accepted}", prefix.len()),
         );
         cache.finish(seq);
     }
 
-    // Verify start_pos == 0 partial acceptance against a single-seq baseline too.
+    // Verify start_pos == 0 partial acceptance against develop and CPU f64 reference too.
     for accepted in 1..=block {
         let solo_tokens = [&verify_block[..accepted], &follow[..]].concat();
+        let dev_solo = ref_logits(
+            &ctx,
+            &engine,
+            &config,
+            source.clone(),
+            positions,
+            &solo_tokens,
+        );
+        let f64_solo = qwen4_cpu_f64_logits(&config, source.clone(), positions, &solo_tokens);
         let mut cache = Conversations::new(&model, &engine, limits).expect("cache");
-        let (want, _) = paged_logits_seq(&engine, &model, &mut cache, &solo_tokens, 1, None);
         let mut seq = cache.begin(&engine, &[0], 64).expect("begin").sequence;
         let _ = run_one(
             &engine,
@@ -1200,7 +1858,7 @@ fn drafter_partial_acceptance_all_counts_and_empty_guard() {
             &mut cache,
             &mut seq,
             &follow,
-            &want[accepted..],
+            (&dev_solo[accepted..], &f64_solo[accepted..]),
             &format!("fresh accepted={accepted}"),
         );
         cache.finish(seq);
@@ -1224,6 +1882,7 @@ fn qsa_sparse_indexer_and_partial_rollback_match_qwen4_model() {
     let positions = 64;
     let tokens: Vec<u32> = (0..22).map(|i| (i * 17 + 3) % 256).collect();
     let develop = ref_logits(&ctx, &engine, &config, source.clone(), positions, &tokens);
+    let exact_ref = qwen4_cpu_f64_logits(&config, source.clone(), positions, &tokens);
     let model = Qwen4PagedModel::load(
         ctx.clone(),
         &engine,
@@ -1238,19 +1897,6 @@ fn qsa_sparse_indexer_and_partial_rollback_match_qwen4_model() {
         },
     )
     .expect("load qsa paged");
-    let limits_f32 = CacheLimits {
-        bytes: 128 << 20,
-        context: positions,
-        chunk: 64,
-        dtype: DType::FP32,
-        max_states: Some(16),
-    };
-    let mut cache_f32 = Conversations::new(&model, &engine, limits_f32).expect("cache f32");
-    let (exact_f32, _) = paged_logits_seq(&engine, &model, &mut cache_f32, &tokens, 1, None);
-    let exact_ref: Vec<Vec<f64>> = exact_f32
-        .iter()
-        .map(|r| r.iter().map(|&v| f64::from(v)).collect())
-        .collect();
     let limits = CacheLimits {
         bytes: 128 << 20,
         context: positions,
@@ -1523,13 +2169,15 @@ fn paged_verify_embed_and_bounds_regressions() {
     let follow_b = [41u32, 42, 43];
     let acc_a = 2usize;
     let acc_b = 3usize;
+    let seq_a_tokens = [&prefix_a[..], &verify_a[..acc_a], &follow_a[..]].concat();
+    let seq_b_tokens = [&prefix_b[..], &verify_b[..acc_b], &follow_b[..]].concat();
     let ref_a = ref_logits(
         &ctx,
         &engine,
         &config,
         source.clone(),
         positions,
-        &[&prefix_a[..], &verify_a[..acc_a], &follow_a[..]].concat(),
+        &seq_a_tokens,
     );
     let ref_b = ref_logits(
         &ctx,
@@ -1537,8 +2185,10 @@ fn paged_verify_embed_and_bounds_regressions() {
         &config,
         source.clone(),
         positions,
-        &[&prefix_b[..], &verify_b[..acc_b], &follow_b[..]].concat(),
+        &seq_b_tokens,
     );
+    let f64_a = qwen4_cpu_f64_logits(&config, source.clone(), positions, &seq_a_tokens);
+    let f64_b = qwen4_cpu_f64_logits(&config, source.clone(), positions, &seq_b_tokens);
     let mut cache_a = Conversations::new(&model_mtp, &engine, limits).expect("cache a");
     let mut cache_b = Conversations::new(&model_mtp, &engine, limits).expect("cache b");
     let mut seq_a = cache_a.begin(&engine, &[0], 64).expect("seq a").sequence;
@@ -1574,7 +2224,10 @@ fn paged_verify_embed_and_bounds_regressions() {
         &mut cache_a,
         &mut seq_a,
         &follow_a,
-        &ref_a[prefix_a.len() + acc_a..],
+        (
+            &ref_a[prefix_a.len() + acc_a..],
+            &f64_a[prefix_a.len() + acc_a..],
+        ),
         "cache a",
     );
     check_follow(
@@ -1583,7 +2236,10 @@ fn paged_verify_embed_and_bounds_regressions() {
         &mut cache_b,
         &mut seq_b,
         &follow_b,
-        &ref_b[prefix_b.len() + acc_b..],
+        (
+            &ref_b[prefix_b.len() + acc_b..],
+            &f64_b[prefix_b.len() + acc_b..],
+        ),
         "cache b",
     );
 
@@ -1735,8 +2391,9 @@ fn long_prompt_past_dense_limit_refuses_without_indexer_and_selects_with_indexer
     cache_short.finish(sibling);
 
     // Load with positions = 24 (> dense_tokens): sparse selection activates past token 11
-    // and matches exact FP32-KV and develop's Qwen4Model sparse logits.
+    // and matches independent CPU f64 reference within 2 * ordinary_vs_f64.
     let develop = ref_logits(&ctx, &engine, &config, source.clone(), 24, &prompt);
+    let exact_ref = qwen4_cpu_f64_logits(&config, source.clone(), 24, &prompt);
     let sparse_model = Qwen4PagedModel::load(
         ctx.clone(),
         &engine,
@@ -1750,24 +2407,6 @@ fn long_prompt_past_dense_limit_refuses_without_indexer_and_selects_with_indexer
         },
     )
     .expect("load positions=24");
-    let mut cache_exact = Conversations::new(
-        &sparse_model,
-        &engine,
-        CacheLimits {
-            bytes: 64 << 20,
-            context: 24,
-            chunk: 24,
-            dtype: DType::FP32,
-            max_states: Some(8),
-        },
-    )
-    .expect("cache exact");
-    let (exact_f32, _) =
-        paged_logits_seq(&engine, &sparse_model, &mut cache_exact, &prompt, 1, None);
-    let exact_ref: Vec<Vec<f64>> = exact_f32
-        .iter()
-        .map(|r| r.iter().map(|&v| f64::from(v)).collect())
-        .collect();
     let mut cache_long = Conversations::new(
         &sparse_model,
         &engine,
@@ -2112,6 +2751,21 @@ fn build_mini_qwen4_fixture(opts: MiniFixtureOpts) -> (Qwen4Config, Arc<dyn Qwen
             b.add(format!("{p}.self_attn.o_proj.weight"), vec![H, HD], 0.05);
             b.add_c(format!("{p}.self_attn.q_norm.weight"), vec![HD], 0.5);
             b.add_c(format!("{p}.self_attn.k_norm.weight"), vec![HD], 0.5);
+            b.add(
+                format!("{p}.self_attn.indexer.index_qk_proj.weight"),
+                vec![2 * 64, H],
+                0.05,
+            );
+            b.add_c(
+                format!("{p}.self_attn.indexer.q_layernorm.weight"),
+                vec![64],
+                0.5,
+            );
+            b.add_c(
+                format!("{p}.self_attn.indexer.k_layernorm.weight"),
+                vec![64],
+                0.5,
+            );
         }
         b.add(format!("{p}.mlp.gate.weight"), vec![E, H], 0.05);
         b.add(
@@ -2779,4 +3433,130 @@ fn paged_model_draft_overflow_returns_empty_and_recovers() {
 
     cache_coop.finish(sa);
     cache_coop.finish(sb);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn cpu_f64_reference_matches_ordinary_and_paged_on_synthetic_checkpoint() {
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = ComputeEngine::new(&ctx);
+    let (config, raw_source) = build_mini_qwen4_fixture(MiniFixtureOpts {
+        attn1_hc_norm: 0.5,
+        mixer_hc_norm: 0.5,
+        mtp_mixer_hc_norm: 0.5,
+        q8_tensor: None,
+        with_mtp: false,
+    });
+    // Round synthetic weights to bf16 (matching real Qwen4 checkpoints and
+    // gen_qwen4_fixture.py) so f16 router and expert slots hold exact weight bits.
+    struct Bf16Source(Arc<dyn Qwen4Source>);
+    fn to_bf16(v: &mut [f32]) {
+        for x in v {
+            let b = x.to_bits();
+            let round = b.wrapping_add(0x7fff + ((b >> 16) & 1));
+            *x = f32::from_bits(round & 0xffff_0000);
+        }
+    }
+    impl Qwen4Source for Bf16Source {
+        fn shape(&self, name: &str) -> Option<Vec<usize>> {
+            self.0.shape(name)
+        }
+        fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+            let mut v = self.0.tensor(name)?;
+            to_bf16(&mut v);
+            Ok(v)
+        }
+        fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+            let mut v = self.0.rows(name, first, count)?;
+            to_bf16(&mut v);
+            Ok(v)
+        }
+        fn expert(&self, l: usize, e: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+            let (mut gu, mut down) = self.0.expert(l, e)?;
+            to_bf16(&mut gu);
+            to_bf16(&mut down);
+            Ok((gu, down))
+        }
+    }
+    let source: Arc<dyn Qwen4Source> = Arc::new(Bf16Source(raw_source));
+    // Crosses dense_tokens = 11 so both dense and QSA sparse selection execute.
+    let positions = 32;
+    let tokens: Vec<u32> = (0..18).map(|i| (i * 5 + 3) % 64).collect();
+    let f64_ref = qwen4_cpu_f64_logits(&config, source.clone(), positions, &tokens);
+
+    for f16_weights in [false, true] {
+        let mut dev_model = Qwen4Model::build(
+            &ctx,
+            config.clone(),
+            source.clone(),
+            Qwen4Options {
+                f16_weights,
+                positions,
+                expert_slots: 0,
+                q4_experts: true,
+                ..Qwen4Options::default()
+            },
+        )
+        .expect("build develop model");
+        let mut dev_logits = Vec::with_capacity(tokens.len());
+        for &tok in &tokens {
+            dev_logits.push(dev_model.step(&ctx, &engine, tok).expect("dev step"));
+        }
+
+        let paged = Qwen4PagedModel::load(
+            ctx.clone(),
+            &engine,
+            config.clone(),
+            source.clone(),
+            Qwen4PagedOptions {
+                f16_weights,
+                positions,
+                draft: false,
+                ..Qwen4PagedOptions::default()
+            },
+        )
+        .expect("load paged model");
+
+        if !f16_weights {
+            let mut cache_f32 = Conversations::new(
+                &paged,
+                &engine,
+                CacheLimits {
+                    bytes: 64 << 20,
+                    context: positions,
+                    chunk: 64,
+                    dtype: DType::FP32,
+                    max_states: Some(8),
+                },
+            )
+            .expect("cache f32");
+            let (got_f32, _) = paged_logits_seq(&engine, &paged, &mut cache_f32, &tokens, 5, None);
+            let rel_f32 = max_rel_seq_f64(&got_f32, &f64_ref);
+            eprintln!("synthetic FP32-weights FP32-KV vs CPU f64 ref: rel={rel_f32:.3e}");
+            assert!(
+                rel_f32.is_finite() && rel_f32 <= 5e-6,
+                "CPU f64 ref diverged from FP32 paged model: {rel_f32:e}"
+            );
+        }
+
+        let mut cache_f16 = Conversations::new(
+            &paged,
+            &engine,
+            CacheLimits {
+                bytes: 64 << 20,
+                context: positions,
+                chunk: 64,
+                dtype: DType::FP16,
+                max_states: Some(8),
+            },
+        )
+        .expect("cache f16");
+        let (got_f16, _) = paged_logits_seq(&engine, &paged, &mut cache_f16, &tokens, 5, None);
+        check_fp16_kv_against_exact_ref(
+            &format!("synthetic f16_weights={f16_weights} FP16-KV"),
+            &dev_logits,
+            &got_f16,
+            &f64_ref,
+        );
+    }
 }

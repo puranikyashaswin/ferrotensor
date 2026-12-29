@@ -769,3 +769,75 @@ fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
         )
         .is_err());
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn qwen4_index_select_propagates_nan_and_pos_inf() {
+    let (_lock, g) = gpu();
+    let shape = Qwen4IndexShape {
+        heads: 2,
+        head_dim: 4,
+        rot_dim: 2,
+        group: 2,
+        budget_groups: 2,
+    };
+    let q_w = [0.0f32; 4];
+    let k_w = [0.0f32; 4];
+
+    // Case 1: group 1 receives a NaN key while groups 0, 2, 3 are finite.
+    // qwen4_index_select must keep NaN in scores[1] and include group 1 in selected
+    // instead of turning NaN into 0.0 and dropping it.
+    let idx_nan = Indexer::new(g, shape, 8, &q_w, &k_w);
+    let q_pos = [1.0f32; 8];
+    let k_finite = [1.0f32, 1.0, 1.0, 1.0];
+    let k_nan = [f32::NAN, 1.0, 1.0, 1.0];
+    for pos in 0..8usize {
+        let k = if pos == 2 || pos == 3 {
+            k_nan
+        } else {
+            k_finite
+        };
+        let qk: Vec<f32> = q_pos.into_iter().chain(k).collect();
+        let res = idx_nan.step(g, &qk, &IDENTITY_ROPE, pos, 1e-6);
+        if pos == 7 {
+            let count = res.unwrap();
+            let scores = idx_nan.read(g, &idx_nan.scores);
+            assert!(
+                scores[1].is_nan(),
+                "group 1 NaN key must produce NaN score, got {}",
+                scores[1]
+            );
+            assert!(scores[0].is_finite() && scores[2].is_finite() && scores[3].is_finite());
+            let kept = idx_nan.kept(g, count);
+            assert!(
+                kept.contains(&2) && kept.contains(&3),
+                "NaN group 1 (positions 2,3) must stay visible in selected: {kept:?}"
+            );
+        }
+    }
+
+    // Case 2: group 2 receives a +inf key -> score is +inf (or NaN from inf/inf RMSNorm)
+    // and stays visible in selected. Also test directly injecting +inf into keys[2].
+    let idx_inf = Indexer::new(g, shape, 8, &q_w, &k_w);
+    let qk_fin: Vec<f32> = q_pos.into_iter().chain(k_finite).collect();
+    for pos in 0..7usize {
+        let _ = idx_inf.step(g, &qk_fin, &IDENTITY_ROPE, pos, 1e-6);
+    }
+    let mut keys_data = idx_inf.read(g, &idx_inf.keys);
+    keys_data[2 * 4] = f32::INFINITY;
+    idx_inf
+        .keys
+        .write_data(&g.ctx, bytemuck::cast_slice(&keys_data));
+    let count = idx_inf.step(g, &qk_fin, &IDENTITY_ROPE, 7, 1e-6).unwrap();
+    let scores = idx_inf.read(g, &idx_inf.scores);
+    assert!(
+        scores[2].is_infinite() && scores[2].is_sign_positive(),
+        "group 2 +inf key must produce +inf score, got {}",
+        scores[2]
+    );
+    let kept = idx_inf.kept(g, count);
+    assert!(
+        kept.contains(&4) && kept.contains(&5),
+        "+inf group 2 (positions 4,5) must be selected: {kept:?}"
+    );
+}

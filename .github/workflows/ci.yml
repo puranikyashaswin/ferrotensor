@@ -276,12 +276,15 @@ jobs:
             single_sequence_parity_vs_qwen4_model \
             single_sequence_parity_asym_fixture \
             default_f16_weights_parity_vs_qwen4_model \
+            cpu_f64_reference_matches_ordinary_and_paged_on_synthetic_checkpoint \
             zero_host_readbacks_in_moe_and_nan_logit_rejection \
             paged_model_two_conversation_overflow_retries_cleanly \
             paged_model_head_only_overflow_retries_cleanly
           cargo test --release -p ferrotensor-graph --test qwen4_gpu_routing \
             -- --ignored --test-threads=1 \
-            --skip resident_mtp_head_routes_on_gpu_without_router_readbacks
+            resident_gpu_routing_matches_host_and_reference_on_tiny_checkpoint_and_pack \
+            resident_gpu_routing_handles_asymmetric_shared_inter_and_unnormalised_topk \
+            oversized_expert_count_falls_back_cleanly_to_host_routing
       - name: Qwen4 generate
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
