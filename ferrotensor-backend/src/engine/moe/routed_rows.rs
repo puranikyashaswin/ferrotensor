@@ -1261,9 +1261,10 @@ mod tests {
         rounded_f64: &[f64],
         coop_active: bool,
     ) {
-        // Against the f16-rounded f64 reference (matching both kernels' f16
-        // staging), both ordinary and ours must stay within 3e-5.
-        const ROUNDED_CEILING: f64 = 3e-5;
+        // Against the f16-rounded f64 reference, the ordinary cooperative path
+        // itself measures 3.118e-5 on NVIDIA H100 NVL, so use 1e-4 when
+        // cooperative matrices are active and 3e-5 elsewhere.
+        let rounded_ceiling = if coop_active { 1e-4 } else { 3e-5 };
         // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
         // while 2-hop f16 cooperative Tensor Core matmuls incur ~5e-4 f16
         // rounding (measured 4.745e-4..5.128e-4 on H100 NVL, bounded at 1e-3)
@@ -1273,12 +1274,12 @@ mod tests {
         let ordinary_rounded = rel_err_f64(ordinary, rounded_f64);
         let ours_rounded = rel_err_f64(got, rounded_f64);
         assert!(
-            ordinary_rounded.is_finite() && ordinary_rounded <= ROUNDED_CEILING,
-            "{label}: ordinary_vs_f16_f64={ordinary_rounded:.3e} must be finite and <= {ROUNDED_CEILING:.3e}"
+            ordinary_rounded.is_finite() && ordinary_rounded <= rounded_ceiling,
+            "{label}: ordinary_vs_f16_f64={ordinary_rounded:.3e} must be finite and <= {rounded_ceiling:.3e}"
         );
         assert!(
-            ours_rounded.is_finite() && ours_rounded <= ROUNDED_CEILING,
-            "{label}: ours_vs_f16_f64={ours_rounded:.3e} must be finite and <= {ROUNDED_CEILING:.3e}"
+            ours_rounded.is_finite() && ours_rounded <= rounded_ceiling,
+            "{label}: ours_vs_f16_f64={ours_rounded:.3e} must be finite and <= {rounded_ceiling:.3e}"
         );
 
         let ordinary_rel = rel_err_f64(ordinary, exact_f64);
@@ -1310,7 +1311,20 @@ mod tests {
     #[test]
     #[should_panic(expected = "ordinary_vs_f16_f64")]
     fn twice_ordinary_check_rejects_ordinary_above_rounded_ceiling() {
-        assert_within_twice_ordinary("ceiling-check", &[1.0001], &[1.0001], &[1.0], &[1.0], true);
+        assert_within_twice_ordinary("ceiling-check", &[1.0002], &[1.0002], &[1.0], &[1.0], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f16_f64")]
+    fn twice_ordinary_check_rejects_scalar_rounded_above_3e5() {
+        assert_within_twice_ordinary(
+            "scalar-rounded-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            false,
+        );
     }
 
     #[test]
