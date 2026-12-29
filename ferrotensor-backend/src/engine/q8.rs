@@ -267,7 +267,7 @@ impl ComputeEngine {
         if m == 1 && !transposed_b && self.matvec_q8_routed(ctx, (k, n), tensors, ep) {
             return None;
         }
-        if !transposed_b && self.matvec_multirow_q8_routed(ctx, (m, k, n), tensors, ep) {
+        if !transposed_b && self.matvec_multirow_routed(ctx, (m, k, n), tensors, ep) {
             return None;
         }
         if let Some(tile) = self.small_m_q8_tile(transposed_b, (m, k, n)) {

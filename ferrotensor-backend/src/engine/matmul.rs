@@ -133,8 +133,9 @@ pub enum MatmulPath {
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
     /// for 2 to 15 rows only when `FERROTENSOR_MULTIROW=on` was set at engine
-    /// creation (it is off by default), see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
-    /// is the kernel it replaces.
+    /// creation (it is off by default), and then before the cooperative-matrix
+    /// kernel, see [`ComputeEngine::matmul`]; where that kernel does not run,
+    /// [`Previous`](Self::Previous) is the kernel it replaces.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
         /// 64, or `None` for the router's choice. `None` for an 8-bit
@@ -602,9 +603,12 @@ impl ComputeEngine {
     }
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
-    /// that suits the shape and `b`'s storage, trying in order: the
-    /// cooperative-matrix kernel for f16 weights when it is turned on, the
-    /// skinny kernel for f32 products with at most 64 columns, the decode
+    /// that suits the shape and `b`'s storage, trying in order: the multi-row
+    /// matvec for 2 to 15 rows against a plainly stored f32, f16 or 8-bit
+    /// weight when `FERROTENSOR_MULTIROW` is `on` (off by default; see
+    /// `multirow::takes`), the cooperative-matrix kernel for f16 weights when
+    /// it is turned on, the skinny kernel for f32 products with at most 64
+    /// columns, the decode
     /// `[N, K]` decode matvec for one row against a transposed f32 or f16
     /// weight ([`decode_matvec_nk::routes`]), the decode matvec for one row
     /// against a plainly stored weight that
@@ -614,9 +618,7 @@ impl ComputeEngine {
     /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
     /// [`decode_matvec::auto_split`]), the lane kernel for 2 to 4 rows against
     /// a 4-bit weight inside a [`q4_lane_rows`](Self::q4_lane_rows) on an Apple
-    /// GPU (see q4_lanes.rs), the multi-row matvec for 2 to 15 rows
-    /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
-    /// default; see `multirow::routes`), the small-M kernel when
+    /// GPU (see q4_lanes.rs), the small-M kernel when
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
     /// device does not skip that kernel (Metal), else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
@@ -643,18 +645,22 @@ impl ComputeEngine {
                 && ep == Epilogue::STORE
                 && self.q4_rows_routes(ctx, b, (m, k))
         };
-        if let Some(transposed_b) =
-            coop_layout.filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
-        {
-            if self.matmul_coop(
-                ctx,
-                (transposed_b, LoaderKind::Plain),
-                (m, k, n),
-                [a, b, out],
-                ep,
-            ) {
-                return None;
-            }
+        let multirow = || self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep);
+        let coop = || {
+            coop_layout
+                .filter(|_| self.coop_routes(b.dtype, (m, k, n)) && !keep_q4_rows())
+                .is_some_and(|transposed_b| {
+                    self.matmul_coop(
+                        ctx,
+                        (transposed_b, LoaderKind::Plain),
+                        (m, k, n),
+                        [a, b, out],
+                        ep,
+                    )
+                })
+        };
+        if head_kernel(layout, multirow, coop).is_some() {
+            return None;
         }
         if b.dtype == DType::Q8 {
             assert!(
@@ -703,11 +709,6 @@ impl ComputeEngine {
             && self.q4_rows_routes(ctx, b, (m, k))
         {
             self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
-            return None;
-        }
-        if matches!(layout, Layout::Plain)
-            && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
-        {
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {
@@ -910,6 +911,33 @@ impl ComputeEngine {
     }
 }
 
+/// The kernel at the head of the router that recorded a product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Head {
+    MultiRow,
+    Coop,
+}
+
+/// Records a product with a multi-row kernel, else with the cooperative-matrix
+/// kernel; each closure returns whether its kernel recorded it, and `None`
+/// leaves the product to the later kernels.
+// Multi-row goes first so that `FERROTENSOR_MULTIROW=on` also holds where the
+// cooperative-matrix kernel takes the shape. A device that refuses its shader
+// still gets that kernel and not a slower one. It reads only a `[K, N]` weight.
+fn head_kernel(
+    layout: Layout,
+    multirow: impl FnOnce() -> bool,
+    coop: impl FnOnce() -> bool,
+) -> Option<Head> {
+    if matches!(layout, Layout::Plain) && multirow() {
+        Some(Head::MultiRow)
+    } else if coop() {
+        Some(Head::Coop)
+    } else {
+        None
+    }
+}
+
 /// The kernel timing label of a matmul: its layout and a size class, since
 /// decode rows (`m <= 4`), LoRA-rank shapes and large products run
 /// differently.
@@ -932,7 +960,113 @@ fn matmul_label(kernel: &LazyKernel, layout: Layout, m: u32, k: u32, n: u32) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{small_m_shape_routes, thin_params, thin_route, thin_side, DType, Layout, Thin};
+    use super::{
+        head_kernel, small_m_shape_routes, thin_params, thin_route, thin_side, DType, Head, Layout,
+        Thin,
+    };
+    use crate::engine::coop::weight_routes;
+    use crate::engine::multirow::{takes, MultirowMode};
+
+    /// The kernel the head of the router picks on a device with cooperative
+    /// matrices and the workgroup limits of an NVIDIA GPU.
+    fn head(
+        mode: MultirowMode,
+        quant: bool,
+        layout: Layout,
+        dtype: DType,
+        dims: (u32, u32, u32),
+    ) -> Option<Head> {
+        head_kernel(
+            layout,
+            || takes(mode, (1024, 32_768), dtype, dims),
+            || weight_routes(quant, dtype, dims),
+        )
+    }
+
+    #[test]
+    fn multirow_goes_before_the_cooperative_matrix_kernel_only_when_on() {
+        use Head::{Coop, MultiRow};
+        let (on, off) = (MultirowMode::On, MultirowMode::Off);
+        // (rows, dtype, FERROTENSOR_COOP_QUANT, kernel when off, when on).
+        // `None` is a product that neither kernel takes.
+        let cases = [
+            (1, DType::FP16, false, None, None),
+            (2, DType::FP16, false, Some(Coop), Some(MultiRow)),
+            (8, DType::FP16, false, Some(Coop), Some(MultiRow)),
+            (15, DType::FP16, false, Some(Coop), Some(MultiRow)),
+            (16, DType::FP16, false, Some(Coop), Some(Coop)),
+            (1, DType::FP32, false, None, None),
+            (2, DType::FP32, false, None, Some(MultiRow)),
+            (8, DType::FP32, false, None, Some(MultiRow)),
+            (15, DType::FP32, false, None, Some(MultiRow)),
+            (16, DType::FP32, false, None, None),
+            (1, DType::Q8, false, None, None),
+            (2, DType::Q8, false, None, Some(MultiRow)),
+            (8, DType::Q8, false, None, Some(MultiRow)),
+            (15, DType::Q8, false, None, Some(MultiRow)),
+            (16, DType::Q8, false, None, None),
+            (1, DType::Q8, true, None, None),
+            (2, DType::Q8, true, Some(Coop), Some(MultiRow)),
+            (8, DType::Q8, true, Some(Coop), Some(MultiRow)),
+            (15, DType::Q8, true, Some(Coop), Some(MultiRow)),
+            (16, DType::Q8, true, Some(Coop), Some(Coop)),
+            (8, DType::Q4, false, None, None),
+            (8, DType::Q4, true, Some(Coop), Some(Coop)),
+        ];
+        for (m, dtype, quant, when_off, when_on) in cases {
+            let what = format!("m {m} {dtype:?} quant {quant}");
+            let dims = (m, 2048, 2048);
+            assert_eq!(
+                head(off, quant, Layout::Plain, dtype, dims),
+                when_off,
+                "off: {what}"
+            );
+            assert_eq!(
+                head(on, quant, Layout::Plain, dtype, dims),
+                when_on,
+                "on: {what}"
+            );
+            // A transposed weight is never the multi-row kernel's.
+            assert_eq!(
+                head(on, quant, Layout::TransposedB, dtype, dims),
+                when_off,
+                "on, transposed: {what}"
+            );
+        }
+        // A shape the multi-row kernel does not take stays where it was.
+        assert_eq!(
+            head(on, false, Layout::Plain, DType::FP16, (8, 2048, 64)),
+            Some(Coop)
+        );
+    }
+
+    #[test]
+    fn a_product_the_multirow_kernel_does_not_record_goes_to_the_cooperative_one() {
+        // The device refused the shader: the kernel returns `false`.
+        assert_eq!(
+            head_kernel(Layout::Plain, || false, || true),
+            Some(Head::Coop)
+        );
+        assert_eq!(head_kernel(Layout::Plain, || false, || false), None);
+        // A recorded product is not recorded a second time.
+        let mut coop_asked = false;
+        let head = head_kernel(
+            Layout::Plain,
+            || true,
+            || {
+                coop_asked = true;
+                true
+            },
+        );
+        assert_eq!(head, Some(Head::MultiRow));
+        assert!(!coop_asked);
+        // A device whose workgroups are too small for the kernel keeps the old route.
+        for dtype in [DType::FP16, DType::Q8] {
+            let dims = (8, 2048, 2048);
+            assert!(!takes(MultirowMode::On, (64, 32_768), dtype, dims));
+            assert!(!takes(MultirowMode::On, (1024, 4096), dtype, dims));
+        }
+    }
 
     /// The thin kernel's indexing on the host: `out(r, c) = sum t(r, k) w(k, c)`
     /// through the params' strides and layout mode.

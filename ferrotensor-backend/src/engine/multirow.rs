@@ -28,8 +28,10 @@ pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
 /// Whether `Auto` takes the multi-row kernels when the variable is unset.
 // Off until a GPU run times them: an unmeasured kernel is not the automatic
 // choice (the split decode matvec was automatic before it was timed, and was
-// slower). `FERROTENSOR_MULTIROW=on` sends 2 to 15 rows to them, where the
-// thin kernel (f16 and f32) and the 64x64 tile kernel (8-bit) run today.
+// slower). `FERROTENSOR_MULTIROW=on` sends 2 to 15 rows to them, where today
+// the cooperative-matrix kernel runs (f16, and 8-bit with
+// `FERROTENSOR_COOP_QUANT=1`) and, without it, the thin kernel (f16 and f32)
+// and the 64x64 tile kernel (8-bit).
 const AUTO_MULTIROW: bool = false;
 
 /// Whether `Auto` runs the multi-row kernels, fixed when the engine is built.
@@ -297,7 +299,7 @@ impl ComputeEngine {
     /// Whether this device has the threads and workgroup memory the f32 and
     /// f16 multi-row kernel needs.
     pub(super) fn multirow_fits(&self) -> bool {
-        THREADS <= self.small_m_max_threads && WORKGROUP_BYTES <= self.small_m_max_bytes
+        fits((self.small_m_max_threads, self.small_m_max_bytes))
     }
 
     /// The kernel for `tile`, `half_w` and `mr` rows, compiled on first use,
@@ -379,10 +381,10 @@ impl ComputeEngine {
         true
     }
 
-    /// Records a product of 2 to 15 rows with the multi-row kernel when the
-    /// engine's [`MultirowMode`] is `On` and [`routes`] takes the shape, and
-    /// returns whether it did; `false` records nothing and the caller runs
-    /// the previous kernels.
+    /// Records a product of a plainly stored f32, f16 or 8-bit weight with a
+    /// multi-row kernel when [`takes`] says so for this engine, and returns
+    /// whether it did; `false` records nothing and the caller runs the other
+    /// kernels.
     pub(super) fn matvec_multirow_routed(
         &self,
         ctx: &WgpuContext,
@@ -390,13 +392,15 @@ impl ComputeEngine {
         tensors: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> bool {
-        if self.multirow_mode != MultirowMode::On
-            || !self.multirow_fits()
-            || !routes(tensors[1].dtype, dims)
-        {
+        let dtype = tensors[1].dtype;
+        let limits = (self.small_m_max_threads, self.small_m_max_bytes);
+        if !takes(self.multirow_mode, limits, dtype, dims) {
             return false;
         }
-        let Some(tile) = auto_tile(tensors[1].dtype, dims.2) else {
+        if dtype == DType::Q8 {
+            return self.matvec_multirow_q8(ctx, dims, tensors, ep);
+        }
+        let Some(tile) = auto_tile(dtype, dims.2) else {
             return false;
         };
         self.matvec_multirow(ctx, dims, tensors, tile, ep)
@@ -466,6 +470,34 @@ const fn q8_workgroup_bytes(mr: u32) -> u32 {
 // vec4, as in the 8-bit decode matvec.
 pub(super) fn routes_q8(m: u32, k: u32) -> bool {
     (2..SMALL_M_MIN_ROWS).contains(&m) && k.is_multiple_of(4)
+}
+
+/// Whether `(max_threads, max_bytes)` of a workgroup hold the f32 and f16
+/// kernel.
+fn fits((max_threads, max_bytes): (u32, u32)) -> bool {
+    THREADS <= max_threads && WORKGROUP_BYTES <= max_bytes
+}
+
+/// Whether `(max_threads, max_bytes)` of a workgroup hold the 8-bit kernel of
+/// `mr` rows.
+fn q8_fits(mr: u32, (max_threads, max_bytes): (u32, u32)) -> bool {
+    Q8_THREADS <= max_threads && q8_workgroup_bytes(mr) <= max_bytes
+}
+
+/// Whether the router gives a product of a plainly stored `dtype` weight to a
+/// multi-row kernel, in `mode` and with the workgroup limits `(threads, bytes)`
+/// of the device.
+pub(super) fn takes(
+    mode: MultirowMode,
+    limits: (u32, u32),
+    dtype: DType,
+    (m, k, n): (u32, u32, u32),
+) -> bool {
+    mode == MultirowMode::On
+        && match dtype {
+            DType::Q8 => routes_q8(m, k) && q8_fits(bucket(m), limits),
+            DType::FP32 | DType::FP16 | DType::Q4 => routes(dtype, (m, k, n)) && fits(limits),
+        }
 }
 
 /// The declarations of the accumulators of `mr` rows of the 8-bit kernel.
@@ -554,7 +586,7 @@ impl ComputeEngine {
     /// Whether this device has the threads and workgroup memory the 8-bit
     /// kernel of `mr` rows needs.
     pub(super) fn multirow_q8_fits(&self, mr: u32) -> bool {
-        Q8_THREADS <= self.small_m_max_threads && q8_workgroup_bytes(mr) <= self.small_m_max_bytes
+        q8_fits(mr, (self.small_m_max_threads, self.small_m_max_bytes))
     }
 
     /// The 8-bit kernel for `mr` rows, compiled on first use, or `None` when
@@ -571,7 +603,7 @@ impl ComputeEngine {
                 Ok(kernel) => Some(Arc::new(kernel)),
                 Err(e) => {
                     log::warn!(
-                        "the 8-bit multi-row matvec for {mr} rows is off, the tile kernel runs: {e}"
+                        "the 8-bit multi-row matvec for {mr} rows is off, the previous kernel runs: {e}"
                     );
                     None
                 }
@@ -617,27 +649,6 @@ impl ComputeEngine {
             grid(n.div_ceil(Q8_COLS)),
         );
         true
-    }
-
-    /// Records a product of 2 to 15 rows against an 8-bit weight when the
-    /// engine's [`MultirowMode`] is `On` and [`routes_q8`] takes the shape,
-    /// and returns whether it did; `false` records nothing and the caller
-    /// runs the tile kernel.
-    pub(super) fn matvec_multirow_q8_routed(
-        &self,
-        ctx: &WgpuContext,
-        dims: (u32, u32, u32),
-        tensors: [&UnifiedTensor; 3],
-        ep: Epilogue,
-    ) -> bool {
-        let (m, k, _) = dims;
-        if self.multirow_mode != MultirowMode::On
-            || !routes_q8(m, k)
-            || !self.multirow_q8_fits(bucket(m))
-        {
-            return false;
-        }
-        self.matvec_multirow_q8(ctx, dims, tensors, ep)
     }
 
     /// Whether a forced multi-row product of an 8-bit `b` can run, or why not.

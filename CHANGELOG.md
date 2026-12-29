@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-hub`: `FerrotensorHub::find_snapshot` finds the cached snapshot of a branch, a tag or a commit.
 
 ### Changed
+- `ferrotensor-backend`: with `FERROTENSOR_MULTIROW=on` (still off by default), the multi-row matvec takes 2 to 15 rows against an f32, f16 or 8-bit weight before the cooperative-matrix kernel does, so the two can be timed on one card.
 - `ferrotensor finetune` writes a merged model by default, which takes as much disk as the base; before, it wrote the adapter only, as `--no-merge` does now. A data file that does not load ends it with exit code 2 before the plan.
 - `ferrotensor-trainer`: `TrainingState` gains two public fields (`hold_out` and `hold_out_digest`) so `--resume` checks that `--hold-out` matches the saved split; code that builds a `TrainingState` field by field needs an update.
 - A model whose `lm_head.weight` is larger than what the GPU binds as one storage buffer is refused with exit code 2 by `finetune`, `train`, `eval`, `generate`, `chat`, `serve` and `plan`, with both sizes. Before, wgpu panicked at the first step (exit code 101), as with Qwen2.5-0.5B on Mesa's software Vulkan driver, which binds 128 MiB.

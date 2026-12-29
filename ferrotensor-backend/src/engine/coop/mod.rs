@@ -107,7 +107,7 @@ fn coop_quant_from_env(value: Option<&str>) -> bool {
 /// Whether the router takes a product to the kernel on a device that runs it:
 /// the shape suits it, and a 4-bit or 8-bit weight also needs `quant`, the
 /// [`COOP_QUANT_ENV`] switch.
-fn weight_routes(quant: bool, dtype: DType, dims: (u32, u32, u32)) -> bool {
+pub(super) fn weight_routes(quant: bool, dtype: DType, dims: (u32, u32, u32)) -> bool {
     shape_routes(dtype, dims) && (quant || !matches!(dtype, DType::Q4 | DType::Q8))
 }
 
@@ -773,7 +773,8 @@ impl ComputeEngine {
     }
 
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
-    /// against a `dtype` weight to the cooperative-matrix kernel.
+    /// against a `dtype` weight to the cooperative-matrix kernel, unless a
+    /// multi-row kernel has taken it first.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
         self.coop_matmul_active()
             && weight_routes(
