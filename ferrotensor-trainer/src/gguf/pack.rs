@@ -330,6 +330,7 @@ pub fn pack(
     for file in [
         "tokenizer.json",
         "tokenizer_config.json",
+        "chat_template.jinja",
         "config.json",
         "generation_config.json",
     ] {
