@@ -124,6 +124,10 @@ Other AMD GPUs, Intel GPUs and DX12 on a real GPU have not been tested. They
 are reachable through the same Vulkan and DX12 backends, so Ferrotensor may run
 on them, but nobody has checked. [Reports are welcome](docs/testing-on-your-gpu.md).
 
+To check a clean Linux or macOS machine from the build to a GGUF file, run
+`scripts/verify_clean_env.sh` in a checkout. It works in a new temporary folder,
+installs nothing and ends with a table of its steps (`--help` lists the options).
+
 ## Highlights
 
 Every GPU number here is from one NVIDIA A10G (24 GB) through Vulkan. The
