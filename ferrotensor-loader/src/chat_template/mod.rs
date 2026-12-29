@@ -111,6 +111,7 @@ impl ChatTemplate {
     ) -> Result<(Option<String>, Value), LoaderError> {
         let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
         let source = jinja_file
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| primary_source_from_config(&config));
         Ok((source, config))
@@ -118,9 +119,9 @@ impl ChatTemplate {
 
     /// Extracts the primary chat template text from optional
     /// `chat_template.jinja` and `tokenizer_config.json` contents using the
-    /// loader's exact precedence: `chat_template.jinja` (even if blank), else
-    /// the `"chat_template"` string or `"default"` list entry of
-    /// `tokenizer_config.json`.
+    /// loader's exact precedence: non-blank `chat_template.jinja` (a blank file
+    /// counts as no file), else the `"chat_template"` string or `"default"`
+    /// list entry of `tokenizer_config.json`.
     ///
     /// # Errors
     /// A [`LoaderError`] for invalid JSON in `tokenizer_config`.
@@ -132,9 +133,9 @@ impl ChatTemplate {
     }
 
     /// Reads a model's chat template from optional text sources:
-    /// `chat_template.jinja`, else `tokenizer_config.json`, else a fallback
-    /// template string (such as GGUF `tokenizer.chat_template`), returning both
-    /// the compiled template and its primary source text.
+    /// non-blank `chat_template.jinja`, else `tokenizer_config.json`, else a
+    /// fallback template string (such as GGUF `tokenizer.chat_template`),
+    /// returning both the compiled template and its primary source text.
     ///
     /// # Errors
     /// A [`LoaderError`] for invalid JSON or a template that cannot be parsed.
@@ -148,7 +149,7 @@ impl ChatTemplate {
             return Ok(None);
         };
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
-        if jinja_file.is_none() {
+        if jinja_file.is_none_or(|s| s.trim().is_empty()) {
             if let Some(tool_source) = named_template(&config, "tool_use") {
                 match parse::parse(&tool_source) {
                     Ok(stmts) => template.with_tools = Some(Arc::new(stmts)),

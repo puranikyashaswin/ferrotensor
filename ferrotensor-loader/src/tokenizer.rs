@@ -1114,11 +1114,11 @@ impl Tokenizer {
         gen_header: &str,
         role_header: &str,
     ) -> Result<(usize, usize), String> {
-        if turn_end <= turn_start || turn_end > full_raw.len() {
+        if turn_end < turn_start || turn_end > full_raw.len() {
             return Err("chat template assistant turn span is out of bounds".to_string());
         }
         if let Some((gs, ge)) = gen_span {
-            if gs < turn_start || ge <= gs || ge > turn_end {
+            if gs < turn_start || ge < gs || ge > turn_end {
                 return Err("chat template generation span is out of bounds".to_string());
             }
             let hdr = if gs > turn_start {
@@ -1217,7 +1217,10 @@ impl Tokenizer {
                     reply_start = reply_start.max(turn_start + gen_header.len());
                 }
                 let end_bound = raw_end.min(trimmed_full.len());
-                if end_bound <= reply_start || reply_start > trimmed_full.len() {
+                if end_bound < reply_start
+                    || reply_start > trimmed_full.len()
+                    || (end_bound == reply_start && !text.trim().is_empty())
+                {
                     return Err("chat template produced an empty assistant reply".to_string());
                 }
                 let slice =
@@ -1307,12 +1310,13 @@ impl Tokenizer {
                 reply_slice = &reconstructed_reply;
                 in_place_start = None;
             }
-            let whole_preserved = reply_slice.contains(text)
+            let wanted_text = text.trim();
+            let whole_preserved = reply_slice.contains(wanted_text)
                 || ["<think>\r\n", "<think>\n", "<think>"].iter().any(|tag| {
                     p_true.ends_with(tag)
                         && text
                             .strip_prefix(tag)
-                            .is_some_and(|rest| reply_slice.contains(rest))
+                            .is_some_and(|rest| reply_slice.contains(rest.trim()))
                 });
             let think_count_ok = !text.contains("</think>")
                 || reply_slice.matches("</think>").count() == text.matches("</think>").count();
@@ -1321,7 +1325,7 @@ impl Tokenizer {
                     "chat template altered or dropped part of the assistant response".to_string(),
                 );
             }
-            if reply_slice.is_empty() {
+            if reply_slice.is_empty() && !wanted_text.is_empty() {
                 return Err("chat template produced an empty assistant reply".to_string());
             }
             let (owned_full, reply_offset);

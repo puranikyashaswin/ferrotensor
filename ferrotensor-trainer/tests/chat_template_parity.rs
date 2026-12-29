@@ -326,27 +326,28 @@ fn messages_length_prefix_template_preserves_chat_prompt_and_refuses_untrackable
 
 #[test]
 fn assistant_trim_context_dependence_errors_and_newline_stop_are_honored() {
-    // Template applying trim to assistant content falls back run-wide to legacy encoding
-    // so leading/trailing whitespace (" yo ") is kept whole rather than silently dropped.
+    // Template applying trim to assistant content keeps the model's own format
+    // because leading and trailing whitespace trimmed by a template is not lost text.
     let tok_trim = make_tokenizer_with_template(
         "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>{{ m['content'] }}{% else %}<|assistant|>{{ m['content'] | trim }}<|end|>{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}",
         &["<|user|>", "<|assistant|>", "<|end|>"],
     );
     let trim_path = std::env::temp_dir().join(format!("ft-trim-{}.jsonl", std::process::id()));
     std::fs::write(&trim_path, "{\"prompt\":\"hi\",\"response\":\" yo \"}\n").unwrap();
-    let (ds_trim, shipped_trim, _) = ferrotensor_trainer::data::TextDataset::from_sft_file(
+    let (ds_trim, shipped_trim, warn_trim) = ferrotensor_trainer::data::TextDataset::from_sft_file(
         &trim_path, false, &tok_trim, true, true, 128,
     )
     .unwrap();
     let _ = std::fs::remove_file(&trim_path);
-    assert!(!shipped_trim);
+    assert!(shipped_trim && warn_trim.is_none());
     let trim_reply: Vec<u32> = ds_trim.examples()[0]
         .target_ids
         .iter()
         .zip(&ds_trim.examples()[0].loss_mask)
         .filter_map(|(&t, &m)| (m != 0).then_some(t))
         .collect();
-    assert_eq!(trim_reply, tok_trim.encode_reply(" yo ").unwrap());
+    assert_eq!(tok_trim.decode(&trim_reply).unwrap(), "yo");
+    assert_eq!(trim_reply.last(), Some(&261));
 
     // Template requiring >= 2 messages works when [system, user] is passed.
     let tok_two = make_tokenizer_with_template(
@@ -1100,4 +1101,58 @@ fn b3_gpt2_regex_double_newline_prompt_matches_chat_and_dpo_sides() {
         &pair.rejected.input_ids[..chat_prompt.len()],
         chat_prompt.as_slice()
     );
+}
+
+#[test]
+fn trailing_whitespace_and_spaces_only_keep_model_template_format() {
+    use ferrotensor_trainer::data::TextDataset;
+
+    // 10-row dataset covering leading whitespace, trailing line end, trailing spaces, and spaces alone.
+    let llama = load_published_tokenizer("unsloth_Llama-3.2-3B-Instruct", false);
+    let rows = [
+        ("What is 2+2?", "4"),
+        ("Capital of France?", "Paris.\n"),
+        ("Color of the sky?", "Blue.   "),
+        ("Leading space?", " \nLeading space and newline."),
+        ("Spaces only?", "   "),
+        ("Empty?", ""),
+        ("Greeting?", "Hello there."),
+        ("Multi-line?", "Line one.\n\nLine two.\n"),
+        ("Numbers?", "1, 2, 3"),
+        ("Done?", "Yes."),
+    ];
+    let body: String = rows
+        .iter()
+        .map(|(p, r)| format!("{}\n", serde_json::json!({"prompt": p, "response": r})))
+        .collect();
+    let path = std::env::temp_dir().join(format!("ft-trailing-ws-{}.jsonl", std::process::id()));
+    std::fs::write(&path, body).unwrap();
+    let (ds, used_shipped, warn) =
+        TextDataset::from_sft_file(&path, false, &llama, true, true, 1024).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        used_shipped,
+        "trailing whitespace must keep the model's own format"
+    );
+    assert!(warn.is_none(), "expected no warning, got {warn:?}");
+    assert_eq!(ds.len(), 10);
+
+    // Spaces-only and newline-only answers give no error across all 28 published templates
+    // and on a minimal trimming template with neither a generation prompt nor a stop token.
+    for entry in load_published_entries() {
+        let tok = tokenizer_for_published(&entry, false);
+        for ans in ["   ", "\n", "\r\n\t "] {
+            let (p, r) = render_sft_row(&tok, "hi", ans, None)
+                .unwrap_or_else(|e| panic!("{}: spaces-only {ans:?} failed: {e}", entry.name));
+            assert!(!p.is_empty() && !r.is_empty(), "{}: {ans:?}", entry.name);
+        }
+    }
+    let minimal_trim = make_tokenizer_with_template(
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] | trim }}{% endfor %}",
+        &["<|user|>", "<|assistant|>", "<|end|>"],
+    );
+    for ans in ["   ", "\n"] {
+        let (p, r) = render_sft_row(&minimal_trim, "hi", ans, None).unwrap();
+        assert!(!p.is_empty() && !r.is_empty());
+    }
 }

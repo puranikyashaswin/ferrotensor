@@ -3069,20 +3069,22 @@ mod tests {
         std::fs::remove_dir_all(&prec).unwrap();
 
         // 2. List without `default` and object `{"default": ...}` are both ignored by loader
-        // AND by GGUF export, whereas blank `default` and blank `chat_template.jinja` are kept
-        // by BOTH loader and GGUF export.
-        for (tag, cfg_val, jinja_file, expect_has) in [
+        // AND by GGUF export, blank `default` is kept by both, and blank `chat_template.jinja`
+        // counts as no file in both loader and GGUF export.
+        for (tag, cfg_val, jinja_file, expect_has, expect_tpl) in [
             (
                 "chat-tpl-no-default",
                 serde_json::json!([{ "name": "tool_use", "template": "{{ tools }}" }]),
                 None,
                 false,
+                None,
             ),
             (
                 "chat-tpl-object-rejected",
                 serde_json::json!({ "default": "{{ messages[0]['content'] }}" }),
                 None,
                 false,
+                None,
             ),
             (
                 "chat-tpl-blank-default",
@@ -3092,12 +3094,21 @@ mod tests {
                 ]),
                 None,
                 true,
+                Some("   "),
             ),
             (
-                "chat-tpl-blank-jinja",
-                serde_json::json!("CONFIG_LOSES"),
-                Some(""),
+                "chat-tpl-blank-jinja-fallback",
+                serde_json::json!("CONFIG_WINS"),
+                Some("   \n"),
                 true,
+                Some("CONFIG_WINS"),
+            ),
+            (
+                "chat-tpl-blank-jinja-only",
+                serde_json::Value::Null,
+                Some("   \n"),
+                false,
+                None,
             ),
         ] {
             let dir = write_tiny_model(tag);
@@ -3126,17 +3137,18 @@ mod tests {
                 report.has_chat_template, expect_has,
                 "{tag}: GGUF export must match ferrotensor-loader"
             );
-            if let Some(j) = jinja_file {
-                let meta = parse(&std::fs::read(&out).unwrap()).metadata;
-                assert_eq!(
-                    meta.iter().find(|(k, _)| k == "tokenizer.chat_template"),
-                    Some(&(
+            let meta = parse(&std::fs::read(&out).unwrap()).metadata;
+            let got = meta.iter().find(|(k, _)| k == "tokenizer.chat_template");
+            assert_eq!(
+                got,
+                expect_tpl
+                    .map(|s| (
                         "tokenizer.chat_template".to_string(),
-                        MetaValue::Str(j.to_string())
-                    )),
-                    "{tag}: blank chat_template.jinja must win over tokenizer_config.json"
-                );
-            }
+                        MetaValue::Str(s.to_string())
+                    ))
+                    .as_ref(),
+                "{tag}: exported tokenizer.chat_template mismatch"
+            );
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
