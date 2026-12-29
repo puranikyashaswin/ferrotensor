@@ -6,7 +6,31 @@ use ferrotensor_hub::{FerrotensorHub, HubError};
 use ferrotensor_loader::pack::PackFile;
 use ferrotensor_loader::{Lfm2Config, ModelLoader, Tokenizer, WeightsContext};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+
+/// What [`pin`] fixed for this process: a model id, its snapshot, and whether
+/// `--revision` chose it.
+static PINNED: OnceLock<(String, PathBuf, bool)> = OnceLock::new();
+
+/// Makes `id` mean `snapshot` for the rest of the process. `finetune` resolves
+/// a model several times, and all of them have to mean the commit it chose
+/// (`--revision`), also when another process moves `refs/main` meanwhile.
+pub(crate) fn pin(id: &str, snapshot: &Path, from_revision: bool) {
+    PINNED.get_or_init(|| (id.to_string(), snapshot.to_path_buf(), from_revision));
+}
+
+/// The model path to print in follow-up commands: the pinned snapshot when
+/// `finetune --revision` chose one, otherwise `arg` as given.
+pub(crate) fn hint_model(arg: &Path) -> &Path {
+    arg.to_str()
+        .and_then(|id| {
+            PINNED
+                .get()
+                .filter(|(pinned, _, from_revision)| *from_revision && pinned == id)
+                .map(|(_, snapshot, _)| snapshot.as_path())
+        })
+        .unwrap_or(arg)
+}
 
 /// The directory `--model arg` names. An existing directory wins; otherwise
 /// an id such as `HuggingFaceTB/SmolLM2-135M` resolves to its cached
@@ -83,6 +107,22 @@ impl ModelSource {
             Self::Dir(dir) => dir.join("config.json"),
             Self::Pack(pack) => pack.path().to_path_buf(),
         }
+    }
+
+    /// Refuses a pre-quantized checkpoint (GPTQ, AWQ, bitsandbytes, etc.)
+    /// before weights are downloaded or loaded.
+    ///
+    /// # Errors
+    ///
+    /// Exit code 2 when `config` carries a non-null quantization config.
+    pub(crate) fn check_not_pre_quantized(&self, config: &Lfm2Config) -> Result<()> {
+        if let Some(desc) = config.pre_quantized_description() {
+            return Err(unmet(format!(
+                "{}: this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)",
+                self.config_label().display()
+            )));
+        }
+        Ok(())
     }
 
     /// The model's config, checked. A pack's config comes from its tail, and
@@ -255,6 +295,9 @@ fn finish_snapshot(id: &str, snapshot: PathBuf) -> Result<PathBuf> {
 }
 
 fn resolve_cached_id(id: &str, hub: &FerrotensorHub, require_cached: bool) -> Result<PathBuf> {
+    if let Some((_, snapshot, _)) = PINNED.get().filter(|(pinned, _, _)| pinned == id) {
+        return finish_snapshot(id, snapshot.clone());
+    }
     match hub.find_latest_snapshot(id) {
         Ok(snapshot) => finish_snapshot(id, snapshot),
         Err(HubError::ModelNotFound(_)) if require_cached => Err(unmet(format!(
@@ -276,14 +319,14 @@ fn resolve_cached_optional(id: &str, hub: &FerrotensorHub) -> Result<Option<Path
 
 /// Whether `part` is made of the characters Hugging Face allows in one segment
 /// of a repository name.
-fn is_id_segment(part: &str) -> bool {
+pub(crate) fn is_id_segment(part: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     !part.is_empty() && part.chars().all(allowed)
 }
 
 /// Whether `arg` is `org/name`, each part made of the characters Hugging Face
 /// allows in a repository name.
-fn is_model_id(arg: &str) -> bool {
+pub(crate) fn is_model_id(arg: &str) -> bool {
     !arg.starts_with('.')
         && arg
             .split_once('/')

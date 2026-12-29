@@ -187,15 +187,123 @@ mod tests {
             .collect()
     }
 
-    fn half(v: f32) -> f64 {
-        f64::from(half::f16::from_f32(v).to_f32())
+    /// How an f32 becomes an f16 in a shader. WGSL lets the device take either
+    /// neighbour.
+    #[derive(Clone, Copy, Debug)]
+    enum Rounding {
+        NearestEven,
+        TowardZero,
+        /// The conversion is compiled away.
+        Unchanged,
+    }
+
+    fn half(v: f32, rounding: Rounding) -> f64 {
+        let near = half::f16::from_f32(v);
+        f64::from(match rounding {
+            // One step back when the nearest is farther from zero.
+            Rounding::TowardZero if near.to_f32().abs() > v.abs() => {
+                half::f16::from_bits(near.to_bits() - 1).to_f32()
+            }
+            Rounding::NearestEven | Rounding::TowardZero => near.to_f32(),
+            Rounding::Unchanged => v,
+        })
+    }
+
+    /// The rounding of `ctx`, converted as the kernels stage their operands:
+    /// `f16()` of a scalar and of a vec4, stored in workgroup memory.
+    fn rounding_of(ctx: &WgpuContext) -> Rounding {
+        // The step of f16 above 1. Halfway cases go down to even and up to even.
+        const U: f32 = 1.0 / 1024.0;
+        let x = [0.25, 0.5, 0.75, 1.5].map(|s| 1.0 + s * U);
+        let x: Vec<f32> = x.into_iter().chain(x.map(|v| -v)).collect();
+        let src = "enable f16;
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>, 2>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32, 16>;
+var<workgroup> s: array<f16, 16>;
+
+@compute @workgroup_size(1)
+fn main() {
+  for (var i = 0u; i < 2u; i++) {
+    let h = vec4<f16>(x[i]);
+    s[i * 4u] = h.x;
+    s[i * 4u + 1u] = h.y;
+    s[i * 4u + 2u] = h.z;
+    s[i * 4u + 3u] = h.w;
+    for (var j = 0u; j < 4u; j++) { s[8u + i * 4u + j] = f16(x[i][j]); }
+  }
+  workgroupBarrier();
+  for (var i = 0u; i < 16u; i++) { y[i] = f32(s[i]); }
+}
+";
+        let module = ctx
+            .shader_checks()
+            .module(&ctx.device, "f16_rounding", src.to_string());
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("f16_rounding"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let input = UnifiedTensor::new(ctx, &x, &[x.len()]);
+        let out = UnifiedTensor::zeros(ctx, &[2 * x.len()]);
+        let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out.buffer().as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let got = pollster::block_on(out.to_vec(ctx)).expect("a readback");
+        let is = |r: &Rounding| {
+            let want = x.iter().chain(&x).map(|&v| half(v, *r));
+            got.iter().map(|&g| f64::from(g)).eq(want)
+        };
+        let rounding = [
+            Rounding::NearestEven,
+            Rounding::TowardZero,
+            Rounding::Unchanged,
+        ]
+        .into_iter()
+        .find(is)
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: unknown rounding to f16, {x:?} became {got:?}",
+                ctx.adapter_info()
+            )
+        });
+        eprintln!("f32 to f16 on {}: {rounding:?}", ctx.adapter_info());
+        rounding
     }
 
     /// The product of `a[m, k]` and `w[k, n]`, both rounded to f16, in f64: what
     /// the kernel computes up to the rounding of its f32 sums.
-    fn reference(a: &[f32], w: &[f32], (m, k, n): (usize, usize, usize)) -> Vec<f64> {
-        let a: Vec<f64> = a.iter().map(|&v| half(v)).collect();
-        let w: Vec<f64> = w.iter().map(|&v| half(v)).collect();
+    fn reference(
+        a: &[f32],
+        w: &[f32],
+        (m, k, n): (usize, usize, usize),
+        rounding: Rounding,
+    ) -> Vec<f64> {
+        let a: Vec<f64> = a.iter().map(|&v| half(v, rounding)).collect();
+        let w: Vec<f64> = w.iter().map(|&v| half(v, rounding)).collect();
         let mut out = vec![0.0; m * n];
         for (row, out) in a.chunks(k).zip(out.chunks_mut(n)) {
             for (x, w) in row.iter().zip(w.chunks(n)) {
@@ -260,7 +368,8 @@ mod tests {
     }
 
     /// What the f32 sums may add to the f16-rounded product. A second rounding
-    /// of a weight or of an input, or one towards zero, moves it by over 1e-4.
+    /// of a weight or of an input, or one other than the adapter's, moves it by
+    /// over 1e-4.
     const TOLERANCE: f64 = 1e-5;
 
     /// Runs `a @ w` on every tile that fits, with K whole and split, and returns
@@ -307,6 +416,7 @@ mod tests {
         let Some((ctx, engine)) = engine() else {
             return;
         };
+        let rounding = rounding_of(&ctx);
         // Rows, K and N off every tile, K off every step, and a K split that
         // leaves a short last slice.
         let (m, n) = (37, 150);
@@ -316,7 +426,7 @@ mod tests {
             let a = values(m * k, 1);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
             let (w_t, w) = weight(&ctx, (k, n), size, 2);
-            let want = reference(&a, &w, (m, k, n));
+            let want = reference(&a, &w, (m, k, n), rounding);
             let (ran, err) = every_tile((&ctx, &engine), false, [&a_t, &w_t], &want);
             (configs, worst) = (configs + ran, worst.max(err));
         }
@@ -329,7 +439,7 @@ mod tests {
         for (i, v) in w.iter().enumerate() {
             turned[(i % k) * n + i / k] = *v;
         }
-        let want = reference(&a, &turned, (m, k, n));
+        let want = reference(&a, &turned, (m, k, n), rounding);
         let (ran, err) = every_tile((&ctx, &engine), true, [&a_t, &w_t], &want);
         (configs, worst) = (configs + ran, worst.max(err));
         assert!(configs > 80, "only {configs} configurations fit");
@@ -344,13 +454,14 @@ mod tests {
         let Some((ctx, engine)) = engine() else {
             return;
         };
+        let rounding = rounding_of(&ctx);
         let (k, n) = (256, 256);
         let (w_t, w) = weight(&ctx, (k, n), 256, 5);
         for m in [2, 16, 17, 33, 300] {
             let a = values(m * k, 6 + m as u64);
             let old = values(m * n, 7);
             let a_t = UnifiedTensor::new(&ctx, &a, &[m, k]);
-            let product = reference(&a, &w, (m, k, n));
+            let product = reference(&a, &w, (m, k, n), rounding);
             for ep in [
                 Epilogue::STORE,
                 Epilogue {
@@ -422,6 +533,27 @@ mod tests {
         for same in ["workgroupBarrier()", "q4_f32s(", "b_scales[", "sb0[o"] {
             assert!(count(&src, same) > 0, "expected {same} in source");
             assert_eq!(count(&out, same), count(&src, same), "{same}");
+        }
+    }
+
+    #[test]
+    fn each_rounding_gives_its_neighbour_in_f16() {
+        const U: f32 = 1.0 / 1024.0;
+        // The value, to nearest even and toward zero.
+        for (v, even, cut) in [
+            (1.0, 1.0, 1.0),
+            (1.0 + 0.5 * U, 1.0, 1.0),
+            (1.0 + 0.75 * U, 1.0 + U, 1.0),
+            (1.0 + 1.5 * U, 1.0 + 2.0 * U, 1.0 + U),
+            (65519.0, 65504.0, 65504.0),
+            (65520.0, f32::INFINITY, 65504.0),
+        ] {
+            for sign in [1.0f32, -1.0] {
+                let got = |r| half(sign * v, r);
+                assert_eq!(got(Rounding::NearestEven), f64::from(sign * even), "{v}");
+                assert_eq!(got(Rounding::TowardZero), f64::from(sign * cut), "{v}");
+                assert_eq!(got(Rounding::Unchanged), f64::from(sign * v), "{v}");
+            }
         }
     }
 
