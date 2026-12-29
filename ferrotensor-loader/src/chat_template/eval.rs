@@ -178,7 +178,12 @@ impl<'a> Machine<'a> {
                         let mut attributes = ns.0.lock().unwrap_or_else(PoisonError::into_inner);
                         assign(&mut attributes, attribute, value);
                     }
-                    if has_ns {
+                    // Held by its variable, the list of this render and `ns`
+                    // alone, it lies inside no other value, and the check of
+                    // `value` above covers all that is below it.
+                    if has_ns && Arc::strong_count(&ns.0) > 3 {
+                        self.steps = self.steps.saturating_add(self.namespaces.len());
+                        self.tick()?;
                         Value::check_namespaces(&self.namespaces)?;
                     }
                     Ok(())

@@ -385,3 +385,21 @@ fn broken_tool_use_entry_keeps_valid_default_template() {
         "ok:hi"
     );
 }
+
+#[test]
+fn many_namespaces_stay_cheap_and_shared_ones_are_still_checked() {
+    let many = "{% set o = namespace(v=0) %}{% for _ in range(20000) %}{% set o.v = namespace(x=1) %}{% endfor %}ok";
+    let start = std::time::Instant::now();
+    assert_eq!(render_template(many).expect("render"), "ok");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+    // With a second name on `o` the walk has to run, and counts as steps.
+    let shared = "{% set o = namespace(v=0) %}{% set p = o %}{% for _ in range(20000) %}{% set o.v = namespace(x=1) %}{% endfor %}ok";
+    let err = render_template(shared).expect_err("the walks must count as steps");
+    assert!(err.to_string().contains("too many steps"), "{err}");
+
+    // A namespace inside another one, reached by a second name.
+    let cycle = "{% set a = namespace(v=0) %}{% set b = namespace(v=a) %}{% set a.v = [b] %}ok";
+    let err = render_template(cycle).expect_err("a cycle through a second namespace");
+    assert!(err.to_string().contains("nests too deeply"), "{err}");
+}
