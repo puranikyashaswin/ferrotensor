@@ -239,7 +239,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain`, `data` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
@@ -401,6 +401,68 @@ over the whole file, with the loss in place of `perplexity`.
 DPO needs `--train-modules lora` and one process (`--world-size 1`).
 `finetune --task dpo` exits with 2, because the planner does not count the
 reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
+
+## Clean and split raw data: `data`
+
+`data` turns raw files into a training file and a held-out file that
+`finetune`, `train` and `pretrain` read with no edit, and counts every row it
+reads.
+
+```bash
+ferrotensor data raw1.jsonl raw2.json more/ --out data/ --eval-fraction 0.05 --seed 0
+ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.jsonl
+```
+
+- Input: `.jsonl` (one object a line) and `.json` (one array) with
+  `prompt`/`response`[/`system`], `instruction`[/`input`]/`output` (the
+  prompt is the instruction, then a blank line and the input when there is
+  one), `messages` (one user and one assistant turn, an optional system turn
+  first), or `text`; `.txt` with one document a line. A folder stands for
+  every such file in it and its subfolders, in path order; other files there
+  are listed in the report as `skipped_files`. A byte order mark at the start
+  of a file is skipped. CSV is not read yet: a `.csv` file given by name
+  exits with 2.
+- Rows with a prompt and a response are written as `train.jsonl` and
+  `eval.jsonl`, `{"prompt", "response"[, "system"]}` a line. Documents are
+  written as `train.txt` and `eval.txt`, each followed by a line feed (a
+  document keeps its own line breaks). One run takes one kind: files that
+  begin with different kinds exit with 2, and a row of the other kind inside
+  a file is invalid (`other_kind`).
+- A row stops at the first step that drops it: invalid, too short or too long
+  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate.
+  Near duplicates and a language filter are not there yet:
+  `near_duplicates` and `dropped_language` are 0.
+- An invalid row is counted, skipped and named, and the run goes on: raw
+  data often holds a few broken lines, and stopping at the first would leave
+  a folder of raw text unusable. The reasons are `not_utf8`, `not_json`,
+  `not_an_object`, `unknown_shape`, `missing_field`, `not_text` (a field that
+  is not a string), `empty` (a blank prompt, response or document),
+  `bad_conversation`, `long_conversation` (more than one exchange; `finetune`
+  reads one), `other_kind` and `broken_text` (U+FFFD, the mark of a wrong
+  decoding, or a control character other than tab, line feed and carriage
+  return). A blank line is not a row; `blank_lines` counts them.
+- Exact duplicates: two rows are the same when DataTrove 0.11.0's
+  `simplify_text` gives the same text for them (lower case, every number
+  `0`, punctuation to spaces, whitespace collapsed, accents removed) and
+  that text has the same XXH64 hash, as in DataTrove's exact deduplication
+  with that text. For a row the text is the prompt and the response on two
+  lines; the system prompt is left out, since many rows share one. The
+  first row of a cluster is kept. Rows that differ only in their numbers
+  are duplicates by this rule.
+- The split is seeded: the same input, settings and seed give the same bytes
+  in every file, with any `--threads` (default: all cores). The held-out
+  share is `--eval-fraction` of the kept rows, rounded. A row's side comes
+  from the seed and its normalised text, not from its place, so it keeps its
+  side when other rows come or go. Kept rows are written in input order.
+- `dropped.jsonl` holds one line per row that was not written: `file`,
+  `line` (or `item` in a `.json` array), `reason`, and for a duplicate
+  `duplicate_of`, the row it repeats. `report.json` holds the report
+  (`--json` prints it with `seconds` and `threads`). Nothing is written when
+  an output file exists already, and nothing is left behind on an error:
+  files are written under temporary names and renamed at the end.
+- Only a few numbers per row stay in memory, not its text; the kept rows are
+  read again from the files when they are written. A `.json` array is read
+  whole.
 
 ## Fine-tune in one command: `finetune`
 

@@ -41,6 +41,7 @@ and nothing is downloaded. On Ubuntu, get `hf` with `sudo apt-get install -y pip
 ## The one-command path
 
 ```bash
+ferrotensor data raw.jsonl raw.json --out data --json      # clean, deduplicated, split: data/train.jsonl and data/eval.jsonl
 ferrotensor plan --model DIR --json                       # what fits this GPU
 ferrotensor finetune --model DIR --data train.jsonl --json # train with that plan
 ferrotensor eval --model DIR --data val.jsonl --lora outputs/run/lora_adapters.safetensors --json
@@ -190,6 +191,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
 | `pretrain` | every `train` key, then, when a memory budget is known, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib` (the plan's estimate of the peak, to compare with `measured_peak_mib`) and `fits`; then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
+| `data` | `rows_read`, `invalid`, `exact_duplicates`, `near_duplicates` (0: not looked for yet), `dropped_language` (0: no language filter yet), `dropped_length`, `written_train`, `written_eval` (the seven after `rows_read` add up to it), `kind` (`"rows"` or `"documents"`), `invalid_reasons` (a count per reason: `not_utf8`, `not_json`, `not_an_object`, `unknown_shape`, `missing_field`, `not_text`, `empty`, `bad_conversation`, `long_conversation`, `other_kind`, `broken_text`), `first_invalid` (the first 20: `file`, `line` or `item`, `reason`), `too_short`, `too_long`, `exact_clusters`, `blank_lines`, `files` (`path`, `rows`), `skipped_files` (`path`, `reason`), `settings` (`eval_fraction`, `seed`, `min_chars`, `max_chars`), `out` (`train`, `eval`, `dropped`, `report`), `seconds`, `threads`; `report.json` holds the same without the last two |
 | `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included, or, when a core kernel does not compile, only one entry `compile <entry point>` per such kernel), `status` (`"ok"`, `"software_adapter"` when the selected adapter has device type `Cpu`, with `--allow-software` too, `"check_failed"`, `"no_adapter_selected"` or `"no_adapter"`), `hidden_adapters` (the adapters that wgpu found and left out: `name`, `backend`, `device_type`, `reason`), `warnings` (one string for each path in a driver-file variable of the Vulkan loader that does not exist), `hints` (under WSL, when the selected adapter has device type `Cpu` or none was selected, one string naming the two routes to the GPU through Direct3D 12; empty otherwise), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
@@ -257,7 +259,12 @@ two sequences per pair or the reference pass yet; use `train`), with
 a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
 a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
-a dataset with no usable examples or with a line that does not parse (`error` names the line); no GPU adapter;
+a dataset with no usable examples or with a line that does not parse (`error` names the line); `data`
+refusing its request (an input that does not exist, a file given by name that is not `.jsonl`, `.json`
+or `.txt` (CSV is not read yet), a `.json` file that is not one array, files that begin with
+different kinds (rows and documents), an output file in `--out` that exists already, an
+`--eval-fraction` outside 0 to below 1, `--min-chars` above `--max-chars`, `--threads 0`, or no
+row left to write; invalid rows themselves are counted and skipped); no GPU adapter;
 `info --check` when the adapter it would use is a software rasteriser (device
 type `Cpu`: llvmpipe, lavapipe, WARP) and `--allow-software` is not given, or
 when no adapter could be selected;
