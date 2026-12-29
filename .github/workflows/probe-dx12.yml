@@ -1,0 +1,43 @@
+name: Probe the zeroed DX12 waits (temporary)
+
+on:
+  push:
+    branches: [probe/dx12-zeroed-wait]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.dtype }} ${{ matrix.copy }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        dtype: [f16, f32]
+        copy: [1, 2, 3, 4, 5]
+    env:
+      WGPU_BACKEND: dx12
+      FERROTENSOR_RUN_GPU_TESTS: "1"
+      FERROTENSOR_GPU_TIMEOUT_SECS: "3600"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Processor
+        run: powershell -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors"
+      - name: DXC from the Windows SDK
+        run: |
+          dll=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/dxcompiler.dll | sort -V | tail -n 1)
+          dir=$(dirname "$dll")
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+          echo "WGPU_DX12_COMPILER=dxc" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+      - name: Zeroed epilogue test
+        run: |
+          cargo test --release -p ferrotensor-backend --test gpu_kernels -- \
+            --ignored --test-threads=1 --nocapture matmul_epilogue_matches_cpu_on_every_path_${{ matrix.dtype }}

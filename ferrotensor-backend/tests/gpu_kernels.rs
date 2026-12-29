@@ -4764,8 +4764,15 @@ fn check_matmul_epilogue_on_every_path(f16_weights: bool) {
                     .unwrap();
             };
             let product = zeros(&[m, n]);
+            let start_time = std::time::Instant::now();
             run(Epilogue::STORE, &product);
+            let recorded = start_time.elapsed();
             let product = read(&product);
+            eprintln!(
+                "PROBE {name} {dtype} transposed_b {transposed_b} first: record {:.1} s, wait {:.1} s",
+                recorded.as_secs_f64(),
+                (start_time.elapsed() - recorded).as_secs_f64()
+            );
             for ep in epilogues {
                 let label = format!("{name} {dtype} transposed_b {transposed_b} {ep:?}");
                 // An out of NaN shows that beta = 0 never reads it.
@@ -4775,8 +4782,15 @@ fn check_matmul_epilogue_on_every_path(f16_weights: bool) {
                     init.clone()
                 };
                 let out = upload(&start, &[m, n]);
+                let start_time = std::time::Instant::now();
                 run(ep, &out);
+                let recorded = start_time.elapsed();
                 let got = read(&out);
+                eprintln!(
+                    "PROBE {label}: record {:.1} s, wait {:.1} s",
+                    recorded.as_secs_f64(),
+                    (start_time.elapsed() - recorded).as_secs_f64()
+                );
                 let want = cpu_epilogue(&a, &b_stored, &init, (m, k, n), transposed_b, ep);
                 assert_close(&label, &got, &want, 1e-4, 1e-4);
                 // The product is rounded before the epilogue, so scaling
