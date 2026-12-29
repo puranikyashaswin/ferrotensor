@@ -12,10 +12,11 @@
 //                        0 .. top_k (the layout moe_gate_up reads; moe_down
 //                        reads the first half)
 //   rr_wt   [top_k]      the weights of the picked experts, f32 bits, 0 for
-//                        one without a slot
+//                        one without a slot, or NaN (0x7fc00000) when the
+//                        logits have no order
 //   rr_log  [2 * top_k]  the picks as the router made them: expert and weight
-//                        (f32 bits, the softmax over the top_k) in pairs, the
-//                        best first
+//                        (f32 bits, the softmax over the top_k, or NaN when
+//                        the logits have no order) in pairs, the best first
 //
 // The host routing (moe_route) and multi-row router (moe_sort_rows) rank the
 // raw f32 logits (treating -0.0 and +0.0 as equal) with ties broken by lowest
@@ -32,10 +33,12 @@
 // Nothing runs in place of an expert without a slot: the expert kernels skip
 // its entry, and the others keep their weights. A NaN or +inf logit has no
 // order, and with every logit at -inf there is nothing to pick: the log then
-// names the expert RR_NONE, which the host reports as an error.
+// names the expert RR_NONE (which the host reports as an error) and both
+// rr_wt and the logged weight are written as NaN (0x7fc00000).
 
 const RR_NONE: u32 = 0xffffffffu;
 const RR_INF: u32 = 0x7f800000u;
+const RR_NAN: u32 = 0x7fc00000u;
 // The most experts a token runs.
 const RR_MAX_K: u32 = 16u;
 
@@ -285,12 +288,14 @@ fn moe_route_resident(@builtin(local_invocation_index) lid: u32) {
         let weight = rr_weight(rr_pick_exp[lid], sum);
 
         let ordered = atomicLoad(&rr_unordered) == 0u && atomicLoad(&rr_finite) == 1u;
+        let nan_bits = RR_NAN | (p.pad0 & 1u);
+        let out_weight = select(nan_bits, weight, ordered);
         rr_log[p.log_off + 2u * lid] = select(RR_NONE, 256u - atomicLoad(&rr_who[lid]), ordered);
-        rr_log[p.log_off + 2u * lid + 1u] = weight;
+        rr_log[p.log_off + 2u * lid + 1u] = out_weight;
 
         let slot_of_pick = rr_pick_slot[lid];
         rr_ids[lid] = slot_of_pick;
         rr_ids[p.top_k + lid] = lid;
-        rr_wt[lid] = select(0u, weight, slot_of_pick != RR_NONE);
+        rr_wt[lid] = select(nan_bits, select(0u, weight, slot_of_pick != RR_NONE), ordered);
     }
 }

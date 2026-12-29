@@ -2186,6 +2186,9 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
         let over_rows = (max_bind as usize / (64 * 4)) + 16;
         let big_x = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
         let big_out = UnifiedTensor::empty(&g.ctx, &[over_rows, 64]);
+        let small_x = UnifiedTensor::zeros(&g.ctx, &[1, 64]);
+        let small_out = UnifiedTensor::zeros(&g.ctx, &[1, 64]);
+        let one_w = UnifiedTensor::new(&g.ctx, &[1.0], &[1]);
         assert!(g
             .engine
             .moe_block_routed_rows(&g.ctx, &valid_block, &big_x, &big_out)
@@ -2205,6 +2208,38 @@ fn moe_block_routed_rows_matches_host_routing_without_readbacks() {
                 &big_out,
             )
             .is_err());
+        let batch = batch_of(&[vec![0]], &[vec![1.0]], &[vec![(0, 0)]]);
+        let bufs = buffers_of(g, &s4, &batch);
+        assert!(g
+            .engine
+            .moe_experts_rows(&g.ctx, &s4, &big_x, &batch, &bufs, 0)
+            .is_err());
+        assert!(g
+            .engine
+            .moe_combine_rows(&g.ctx, &s4, &batch, &bufs, &big_out, false)
+            .is_err());
+        assert!(g
+            .engine
+            .moe_experts(&g.ctx, &s4, &big_x, 0, &[0], &one_w, &small_out, false)
+            .is_err());
+        assert!(g
+            .engine
+            .moe_experts(&g.ctx, &s4, &small_x, 0, &[0], &one_w, &big_out, false)
+            .is_err());
+        assert!(g
+            .engine
+            .moe_shared_expert(&g.ctx, &s1, &sg, &big_x, 0, &small_out)
+            .is_err());
+        assert!(g
+            .engine
+            .moe_shared_expert(&g.ctx, &s1, &sg, &small_x, 0, &big_out)
+            .is_err());
+        assert!(g.engine.moe_router_logits(&g.ctx, &router, &big_x).is_err());
+    } else {
+        eprintln!(
+            "skipped: storage binding limit test requires max_buffer_size ({}) > max_storage_buffer_binding_size ({max_bind}) <= 256 MiB",
+            limits.max_buffer_size
+        );
     }
 }
 

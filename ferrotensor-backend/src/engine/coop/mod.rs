@@ -785,6 +785,15 @@ impl ComputeEngine {
         self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
     }
 
+    /// Whether the first-use self-check refused quantized/MoE cooperative
+    /// routing on this engine.
+    #[must_use]
+    pub(crate) fn coop_quant_refused(&self) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|c| c.quant_refused.load(Relaxed))
+    }
+
     /// Whether the first-use self-check refused the cooperative-matrix kernels
     /// on this engine (never true when `FERROTENSOR_EXPERIMENTAL=1` forces them).
     #[must_use]

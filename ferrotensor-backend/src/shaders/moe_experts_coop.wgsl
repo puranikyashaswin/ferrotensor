@@ -77,14 +77,13 @@ fn mc_silu(g: f32) -> f32 {
 
 fn mc_swiglu(g: f32, u: f32) -> f32 {
     let lim = mo_params.swiglu_limit;
-    if (lim > 0.0) {
-        let g_nan = (bitcast<u32>(g) & 0x7fffffffu) > MC_INF_BITS;
-        let u_nan = (bitcast<u32>(u) & 0x7fffffffu) > MC_INF_BITS;
-        let gc = select(min(g, lim), bitcast<f32>(MC_NAN_BITS), g_nan);
-        let uc = select(clamp(u, -lim, lim), bitcast<f32>(MC_NAN_BITS), u_nan);
-        return mc_silu(gc) * uc;
-    }
-    return mc_silu(g) * u;
+    let gc = select(g, min(g, lim), lim > 0.0);
+    let uc = select(u, clamp(u, -lim, lim), lim > 0.0);
+    let val = mc_silu(gc) * uc;
+    let is_nan = ((bitcast<u32>(g) & 0x7fffffffu) > MC_INF_BITS)
+        || ((bitcast<u32>(u) & 0x7fffffffu) > MC_INF_BITS);
+    let nan_bits = MC_NAN_BITS | (mo_params._pad0 & 1u);
+    return bitcast<f32>(select(bitcast<u32>(val), nan_bits, is_nan));
 }
 
 // Explicit zeroing of the 16x16 zero template (64 vec4<f32>) and overflow flag (nozeroinit safe).
@@ -220,7 +219,7 @@ fn moe_gate_up_q4_coop_rows(
     if (ov_mask != 0u) {
         if (li == 0u) { atomicAdd(&mo_ov[0], 1u); }
         if (li < n && (ov_mask & (1u << li)) != 0u && col0 < p.inter) {
-            mo_act_w[(start + li) * p.inter + col0] = bitcast<f32>(MC_NAN_BITS);
+            mo_act_w[(start + li) * p.inter + col0] = bitcast<f32>(MC_NAN_BITS | (p._pad0 & 1u));
         }
     }
 }
@@ -310,7 +309,7 @@ fn moe_down_q4_coop_rows(
     if (ov_mask != 0u) {
         if (li == 0u) { atomicAdd(&mo_ov[0], 1u); }
         if (li < n && (ov_mask & (1u << li)) != 0u && col0 < p.hidden) {
-            mo_part[(start + li) * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS);
+            mo_part[(start + li) * p.hidden + col0] = bitcast<f32>(MC_NAN_BITS | (p._pad0 & 1u));
         }
     }
 }

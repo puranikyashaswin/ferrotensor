@@ -1253,17 +1253,89 @@ mod tests {
         out
     }
 
-    fn assert_within_twice_ordinary(label: &str, got: &[f32], ordinary: &[f32], exact_f64: &[f64]) {
+    fn assert_within_twice_ordinary(
+        label: &str,
+        got: &[f32],
+        ordinary: &[f32],
+        exact_f64: &[f64],
+        rounded_f64: &[f64],
+        coop_active: bool,
+    ) {
+        // Against the f16-rounded f64 reference (matching both kernels' f16
+        // staging), both ordinary and ours must stay within 3e-5.
+        const ROUNDED_CEILING: f64 = 3e-5;
+        // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
+        // while 2-hop f16 cooperative Tensor Core matmuls incur ~5e-4 f16
+        // rounding (measured 4.745e-4..5.128e-4 on H100 NVL, bounded at 1e-3)
+        // so a NaN or broken ordinary run cannot inflate the 2x bound.
+        let ordinary_ceiling = if coop_active { 1e-3 } else { 3e-5 };
+
+        let ordinary_rounded = rel_err_f64(ordinary, rounded_f64);
+        let ours_rounded = rel_err_f64(got, rounded_f64);
+        assert!(
+            ordinary_rounded.is_finite() && ordinary_rounded <= ROUNDED_CEILING,
+            "{label}: ordinary_vs_f16_f64={ordinary_rounded:.3e} must be finite and <= {ROUNDED_CEILING:.3e}"
+        );
+        assert!(
+            ours_rounded.is_finite() && ours_rounded <= ROUNDED_CEILING,
+            "{label}: ours_vs_f16_f64={ours_rounded:.3e} must be finite and <= {ROUNDED_CEILING:.3e}"
+        );
+
         let ordinary_rel = rel_err_f64(ordinary, exact_f64);
         let ours_rel = rel_err_f64(got, exact_f64);
-        let limit = (2.0 * ordinary_rel).max(1e-6);
+        assert!(
+            ordinary_rel.is_finite() && ordinary_rel <= ordinary_ceiling,
+            "{label}: ordinary_vs_f64={ordinary_rel:.3e} must be finite and <= {ordinary_ceiling:.3e}"
+        );
+        assert!(
+            ours_rel.is_finite(),
+            "{label}: ours_vs_f64={ours_rel:.3e} must be finite"
+        );
+        let limit = 2.0 * ordinary_rel;
         eprintln!(
-            "{label}: ordinary_vs_f64={ordinary_rel:.3e}, ours_vs_f64={ours_rel:.3e}, limit={limit:.3e}"
+            "{label}: ordinary_vs_f64={ordinary_rel:.3e} (f16_f64={ordinary_rounded:.3e}), ours_vs_f64={ours_rel:.3e} (f16_f64={ours_rounded:.3e}), limit={limit:.3e}"
         );
         assert!(
             ours_rel <= limit,
             "{label}: ours_vs_f64={ours_rel:.3e} > limit={limit:.3e} (2 * ordinary_vs_f64={ordinary_rel:.3e})"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f16_f64")]
+    fn twice_ordinary_check_rejects_nan_ordinary_and_got() {
+        assert_within_twice_ordinary("nan-check", &[f32::NAN], &[f32::NAN], &[1.0], &[1.0], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f16_f64")]
+    fn twice_ordinary_check_rejects_ordinary_above_rounded_ceiling() {
+        assert_within_twice_ordinary("ceiling-check", &[1.0001], &[1.0001], &[1.0], &[1.0], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f64")]
+    fn twice_ordinary_check_rejects_ordinary_above_exact_ceiling() {
+        assert_within_twice_ordinary("exact-ceiling", &[1.002], &[1.002], &[1.0], &[1.002], true);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f64")]
+    fn twice_ordinary_check_rejects_scalar_ordinary_above_3e5() {
+        assert_within_twice_ordinary(
+            "scalar-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            &[1.00005],
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "limit=0.000e0")]
+    fn twice_ordinary_check_has_no_floor_when_ordinary_is_exact() {
+        assert_within_twice_ordinary("no-floor", &[1.0 + 5e-7], &[1.0], &[1.0], &[1.0], false);
     }
 
     #[test]
@@ -1328,6 +1400,7 @@ mod tests {
         // Chained end-to-end check against the exact unrounded f64 reference, bounded by
         // twice develop's ordinary whole-pass cooperative f16-weight matmul path on the
         // same inputs (each individual tile above is bounded at <= 1e-5).
+        let coop_active = coop_engine.coop_matmul_active();
         for norm_topk in [true, false] {
             let out = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
             coop_engine
@@ -1340,6 +1413,13 @@ mod tests {
                 &logits_data,
                 (rows, hidden, inter, experts, 1),
                 (norm_topk, 0.0, false),
+            );
+            let rounded_want = routed_ref_f64(
+                &pool,
+                &x_data,
+                &logits_data,
+                (rows, hidden, inter, experts, 1),
+                (norm_topk, 0.0, true),
             );
             let ordinary_got = ordinary_coop_ffn_f32(
                 &ctx,
@@ -1355,6 +1435,8 @@ mod tests {
                 &got,
                 &ordinary_got,
                 &exact_want,
+                &rounded_want,
+                coop_active,
             );
         }
 
@@ -1387,6 +1469,13 @@ mod tests {
             (all_rows, hidden, inter, experts, 1),
             (true, 0.0, false),
         );
+        let rounded_all = routed_ref_f64(
+            &pool,
+            &x_all,
+            &one_logits,
+            (all_rows, hidden, inter, experts, 1),
+            (true, 0.0, true),
+        );
         let ordinary_all = ordinary_coop_ffn_f32(
             &ctx,
             &coop_engine,
@@ -1396,7 +1485,14 @@ mod tests {
             (all_rows, hidden, inter, experts, 1),
             (true, 0.0),
         );
-        assert_within_twice_ordinary("all-on-one", &got_all, &ordinary_all, &exact_all);
+        assert_within_twice_ordinary(
+            "all-on-one",
+            &got_all,
+            &ordinary_all,
+            &exact_all,
+            &rounded_all,
+            coop_active,
+        );
 
         // Case 3: top_k = 2 + shared_rows_part (moe_block_routed_rows) + non-64 inter=16 swiglu_limit.
         let shared_ex = pack_q4_expert(hidden, inter, group, 999);
@@ -1436,6 +1532,13 @@ mod tests {
             (rows, hidden, inter, experts, 2),
             (true, 0.0, false),
         );
+        let mut rounded_blk = routed_ref_f64(
+            &pool,
+            &x_data,
+            &r_logits,
+            (rows, hidden, inter, experts, 2),
+            (true, 0.0, true),
+        );
         let mut ordinary_blk = ordinary_coop_ffn_f32(
             &ctx,
             &coop_engine,
@@ -1462,12 +1565,21 @@ mod tests {
                 .sum();
             let g = 1.0 / (1.0 + (-dot.clamp(-40.0, 40.0)).exp());
             let sy = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, false);
+            let sy_rounded = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, true);
             for c in 0..hidden {
                 exact_blk[r * hidden + c] += g * sy[c];
+                rounded_blk[r * hidden + c] += g * sy_rounded[c];
                 ordinary_blk[r * hidden + c] += (g as f32) * ordinary_shared[r * hidden + c];
             }
         }
-        assert_within_twice_ordinary("moe_block", &got_blk, &ordinary_blk, &exact_blk);
+        assert_within_twice_ordinary(
+            "moe_block",
+            &got_blk,
+            &ordinary_blk,
+            &exact_blk,
+            &rounded_blk,
+            coop_active,
+        );
 
         let (h2, i2, e2, k2, r2) = (64, 16, 4, 2, 20);
         let g2 = crate::q4::Q4Group::new(16).expect("g16");
@@ -1528,6 +1640,7 @@ mod tests {
             .expect("coop clamp");
         let gc2 = pollster::block_on(oc2.to_vec(&ctx)).expect("read c2");
         let exact2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, false));
+        let rounded2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, true));
         let unclamped2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 0.0, false));
         let clamp_delta = exact2
             .iter()
@@ -1546,7 +1659,14 @@ mod tests {
             (r2, h2, i2, e2, k2),
             (true, 7.0),
         );
-        assert_within_twice_ordinary("swiglu_limit", &gc2, &ordinary2, &exact2);
+        assert_within_twice_ordinary(
+            "swiglu_limit",
+            &gc2,
+            &ordinary2,
+            &exact2,
+            &rounded2,
+            coop_active,
+        );
         let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
         assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");
     }
@@ -1871,5 +1991,35 @@ mod tests {
             rel0.is_finite() && rel0 <= 3e-5,
             "healthy row 0 accuracy degraded by sibling overflow: rel err {rel0:e}"
         );
+
+        // Also confirm NaN and +inf inputs with swiglu_limit active are caught
+        // by mc_bad4 before mc_clamp4 and poison row 1 while row 0 stays finite.
+        let clamped_slots = slots.with_swiglu_limit(7.0).expect("swiglu_limit");
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut x_bad = det_values(rows * hidden, 820, 0.5);
+            x_bad[hidden + 9] = bad;
+            let xt_bad = UnifiedTensor::new(&ctx, &x_bad, &[rows, hidden]);
+            let out_bad = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
+            let ov_before =
+                pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov_before");
+            coop_engine
+                .moe_routed_rows(&ctx, &clamped_slots, picks, (&lt, &xt_bad), &out_bad)
+                .expect("coop bad input");
+            let ov_after =
+                pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov_after");
+            assert!(
+                ov_after > ov_before,
+                "expected overflow increment on {bad:?}: {ov_before} -> {ov_after}"
+            );
+            let got_bad = pollster::block_on(out_bad.to_vec(&ctx)).expect("read out_bad");
+            assert!(
+                got_bad[..hidden].iter().all(|v| v.is_finite()),
+                "row 0 must stay finite when sibling row 1 has {bad:?}"
+            );
+            assert!(
+                got_bad[hidden..2 * hidden].iter().any(|v| v.is_nan()),
+                "row 1 must be poisoned with NaN on {bad:?} (mc_clamp4 must not hide it)"
+            );
+        }
     }
 }

@@ -517,14 +517,20 @@ overflow) and reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
-splits K, and the attention forward pass, on tiny shapes. The verdict is
-stored in `coop-check.txt` next to the autotune cache file (optional
-quantized and MoE cooperative checks run lazily on first quantized use and
-store their separate verdict in `coop-quant-check.txt`). A failure turns the
-kernels off with one warning on stderr, and later runs on that driver skip them
-without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
-`off`, `forced`, or `refused by self-check`), and `info --check` runs the
-checks for kernels that are switched on and reports each one.
+splits K, and (when cooperative flash attention is on) the attention forward
+pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+autotune cache file. Optional quantized and MoE cooperative checks store their
+separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
+they run at startup during the first-use check, while with the variable unset
+they run lazily on first quantized cooperative use; a failure there turns off
+only quantized/MoE cooperative routing while leaving core f16 kernels on. A
+core failure turns the kernels off with one warning on stderr, and later runs
+on that driver skip them without a recheck. `ferrotensor info --json` reports
+`coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
+`info --check` runs the checks for kernels that are switched on (omitting
+flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
+running quantized/MoE checks if the first-use check refused them) and reports
+each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
 too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
@@ -598,8 +604,10 @@ warning.
   `FERROTENSOR_FAMILY_FIXTURES` (CI sets it) and skip with a message when it
   is unset.
   The Qwen4 tests read one family of variables and skip with a message when
-  the one they need is unset (unless `FERROTENSOR_REQUIRE_FIXTURES=1`, which
-  CI sets in `gpu-qwen4` and `gpu-qwen4-fast` so missing fixtures fail):
+  the one they need is unset (in `ferrotensor-backend/tests/gpu_qwen4_moe.rs`,
+  `FERROTENSOR_REQUIRE_FIXTURES=1` turns a missing fixture into a failure,
+  which CI sets in `gpu-qwen4` and `gpu-qwen4-fast`; the other Qwen4 test
+  suites still skip when their variable is unset):
   `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
   random checkpoint with its transformers reference: `config.json`,
   `model.safetensors` and one `.npy` file per array),

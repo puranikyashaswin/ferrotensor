@@ -578,37 +578,88 @@ fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_li
         .embedding_gather_table(&ctx, &f32_3d, &ok_ids, &two_rows_out)
         .is_err());
 
-    // MAX_KEY > 252 (exceeding 16,384 B workgroup memory) and overflowing dims.channels() return Err.
+    // MAX_KEY boundary: key_dim = 252 (16,192 B <= 16,384 B) succeeds, while
+    // key_dim = 256 (16,448 B > 16,384 B) is rejected even when every tensor
+    // has the exact shape for that geometry (so the test fails without the cap).
+    let ok_max_key = DeltaDims {
+        key_heads: 1,
+        value_heads: 1,
+        key_dim: 252,
+        value_dim: 4,
+    };
+    let ok_ch = ok_max_key.channels();
+    let x_ok_key = UnifiedTensor::zeros(&ctx, &[1, ok_ch]);
+    let w_ok_key = UnifiedTensor::zeros(&ctx, &[taps, ok_ch]);
+    let state_ok_key = UnifiedTensor::zeros(&ctx, &[1, taps - 1, ok_ch]);
+    let out_ok_key = UnifiedTensor::zeros(&ctx, &[1, ok_ch]);
+    assert!(engine
+        .delta_conv(
+            &ctx,
+            &rows1,
+            (ok_max_key, taps),
+            (&x_ok_key, &w_ok_key),
+            &state_ok_key,
+            &out_ok_key,
+        )
+        .is_ok());
+
     let too_wide_key = DeltaDims {
         key_heads: 1,
         value_heads: 1,
         key_dim: 256,
         value_dim: 4,
     };
+    let wide_ch = too_wide_key.channels();
+    let x_wide = UnifiedTensor::zeros(&ctx, &[1, wide_ch]);
+    let w_wide = UnifiedTensor::zeros(&ctx, &[taps, wide_ch]);
+    let state_wide = UnifiedTensor::zeros(&ctx, &[1, taps - 1, wide_ch]);
+    let out_wide = UnifiedTensor::zeros(&ctx, &[1, wide_ch]);
     assert!(engine
         .delta_conv(
             &ctx,
             &rows1,
             (too_wide_key, taps),
-            (&x_conv, &w_conv),
-            &out_conv,
-            &out_conv,
+            (&x_wide, &w_wide),
+            &state_wide,
+            &out_wide,
         )
         .is_err());
+
+    // Choose head counts whose unchecked wrapping channel count
+    // `2 * key_heads * key_dim + value_heads * value_dim` wraps mod 2^BITS to
+    // exactly 16 (with value_heads = 2 * key_heads so DeltaShape::of accepts it),
+    // and pass valid 16-channel tensors so only checked_channels catches it.
+    let half_hi = (1usize << (usize::BITS - 4)) + 1;
     let overflow_dims = DeltaDims {
-        key_heads: usize::MAX / 2,
-        value_heads: usize::MAX / 2,
+        key_heads: half_hi,
+        value_heads: 2 * half_hi,
         key_dim: 4,
         value_dim: 4,
     };
+    assert_eq!(
+        overflow_dims
+            .key_heads
+            .wrapping_mul(overflow_dims.key_dim)
+            .wrapping_mul(2)
+            .wrapping_add(
+                overflow_dims
+                    .value_heads
+                    .wrapping_mul(overflow_dims.value_dim)
+            ),
+        16
+    );
+    let x_16 = UnifiedTensor::zeros(&ctx, &[1, 16]);
+    let w_16 = UnifiedTensor::zeros(&ctx, &[taps, 16]);
+    let state_16 = UnifiedTensor::zeros(&ctx, &[1, taps - 1, 16]);
+    let out_16 = UnifiedTensor::zeros(&ctx, &[1, 16]);
     assert!(engine
         .delta_conv(
             &ctx,
             &rows1,
             (overflow_dims, taps),
-            (&x_conv, &w_conv),
-            &out_conv,
-            &out_conv,
+            (&x_16, &w_16),
+            &state_16,
+            &out_16,
         )
         .is_err());
 
@@ -643,6 +694,11 @@ fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_li
         assert!(engine
             .embedding_gather_table(&ctx, &over_table, &ok_ids, &two_rows_out)
             .is_err());
+    } else {
+        eprintln!(
+            "skipped: storage binding limit test requires max_buffer_size ({}) > max_storage_buffer_binding_size ({max_bind}) <= 256 MiB",
+            limits.max_buffer_size
+        );
     }
 }
 

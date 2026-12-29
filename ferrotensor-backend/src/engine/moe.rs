@@ -316,6 +316,12 @@ impl ComputeEngine {
         if calls == 0 {
             return Ok(());
         }
+        ctx.check_storage_buffer(x.buffer(), "moe gate_up input x")?;
+        ctx.check_storage_buffer(ids.buffer(), "moe gate_up ids")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe gate_up expert slots")?;
+        ctx.check_storage_buffer(shared.weights.buffer(), "moe gate_up shared slots")?;
+        ctx.check_storage_buffer(shared_gate.buffer(), "moe gate_up shared_gate")?;
+        ctx.check_storage_buffer(act.buffer(), "moe gate_up activations")?;
         let params = with_shared_params(ctx, slots, token, picks, experts)?;
         let calls = u32::try_from(calls).map_err(|_| format!("{calls} experts in one call"))?;
         self.run(
@@ -357,6 +363,12 @@ impl ComputeEngine {
         weights: &UnifiedTensor,
         out: &UnifiedTensor,
     ) -> Result<(), String> {
+        ctx.check_storage_buffer(act.buffer(), "moe down activations")?;
+        ctx.check_storage_buffer(ids.buffer(), "moe down ids")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe down expert slots")?;
+        ctx.check_storage_buffer(shared.weights.buffer(), "moe down shared slots")?;
+        ctx.check_storage_buffer(weights.buffer(), "moe down weights")?;
+        ctx.check_storage_buffer(out.buffer(), "moe down output")?;
         let params = with_shared_params(ctx, slots, token, 0, experts)?;
         self.run(
             ctx,
@@ -1242,19 +1254,20 @@ impl RowBuffers {
         if rows == 0 || entries == 0 {
             return Err("row buffers need rows and entries above 0".to_string());
         }
-        let limits = ctx.device.limits();
-        let limit = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            .min(u64::from(u32::MAX));
         let table_words = RowBatch::max_table_words(rows, entries);
-        let widest = (entries * slots.hidden.max(slots.inter)).max(table_words) as u64 * 4;
-        if widest > limit {
-            return Err(format!(
-                "{entries} entries of {} values take {widest} bytes, above the {limit} of one storage binding",
+        let values = entries
+            .checked_mul(slots.hidden.max(slots.inter))
+            .ok_or_else(|| "row buffer size overflows".to_string())?;
+        let widest = (values.max(table_words) as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "row buffer byte size overflows".to_string())?;
+        ctx.check_storage_binding_bytes(
+            widest,
+            &format!(
+                "{entries} entries of {} values",
                 slots.hidden.max(slots.inter)
-            ));
-        }
+            ),
+        )?;
         Ok(Self {
             table: UnifiedTensor::empty_unpooled(ctx, &[table_words], DType::FP32),
             weights: UnifiedTensor::empty_unpooled(ctx, &[entries], DType::FP32),
@@ -1466,9 +1479,20 @@ impl ComputeEngine {
         accumulate: bool,
     ) -> Result<(), String> {
         check_experts(slots, x, token, slot_ids, weights, out)?;
-        let _slots = slots.record_read(ctx, slot_ids.to_vec())?;
+        ctx.check_storage_buffer(x.buffer(), "moe_experts input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_experts output")?;
+        ctx.check_storage_buffer(weights.buffer(), "moe_experts weights")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe_experts expert slots")?;
         let k = slot_ids.len();
-        let act = UnifiedTensor::empty(ctx, &[k * slots.inter]);
+        let act_elems = k
+            .checked_mul(slots.inter)
+            .ok_or_else(|| "moe_experts activation size overflows".to_string())?;
+        let act_bytes = (act_elems as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "moe_experts activation bytes overflow".to_string())?;
+        ctx.check_storage_binding_bytes(act_bytes, "moe_experts activations")?;
+        let _slots = slots.record_read(ctx, slot_ids.to_vec())?;
+        let act = UnifiedTensor::empty(ctx, &[act_elems]);
         let rows: Vec<u32> = (0u32..).take(k).collect();
         self.gate_up(ctx, slots, x, token, slot_ids, &rows, &act)?;
         self.down(ctx, slots, token, slot_ids, &act, weights, out, accumulate)
@@ -1526,6 +1550,10 @@ impl ComputeEngine {
         experts: usize,
         act: &UnifiedTensor,
     ) -> Result<(), String> {
+        ctx.check_storage_buffer(x.buffer(), "moe gate_up input x")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe gate_up expert slots")?;
+        ctx.check_storage_buffer(ids.buffer(), "moe gate_up ids")?;
+        ctx.check_storage_buffer(act.buffer(), "moe gate_up activations")?;
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let params = expert_params(ctx, slots, experts, token, false)?;
@@ -1603,6 +1631,11 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         accumulate: bool,
     ) -> Result<(), String> {
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe down expert slots")?;
+        ctx.check_storage_buffer(ids.buffer(), "moe down ids")?;
+        ctx.check_storage_buffer(act.buffer(), "moe down activations")?;
+        ctx.check_storage_buffer(weights.buffer(), "moe down weights")?;
+        ctx.check_storage_buffer(out.buffer(), "moe down output")?;
         let kernels = self.moe_kernels_checked(ctx)?;
         let params = expert_params(ctx, slots, experts, token, accumulate)?;
         let rows = u32::try_from(slots.hidden.div_ceil(ROWS))
@@ -1757,6 +1790,11 @@ impl ComputeEngine {
         wave: usize,
     ) -> Result<(), String> {
         check_experts_rows(slots, x, batch, buffers, wave)?;
+        ctx.check_storage_buffer(x.buffer(), "moe_experts_rows input x")?;
+        ctx.check_storage_buffer(slots.weights.buffer(), "moe_experts_rows expert slots")?;
+        ctx.check_storage_buffer(buffers.act.buffer(), "moe_experts_rows activations")?;
+        ctx.check_storage_buffer(buffers.table.buffer(), "moe_experts_rows table")?;
+        ctx.check_storage_buffer(buffers.part.buffer(), "moe_experts_rows part")?;
         let tiles = batch.wave_tiles(wave);
         let kernels = self.moe_rows_kernels(ctx)?;
         if tiles.is_empty() {
@@ -1865,6 +1903,10 @@ impl ComputeEngine {
         if buffers.hidden != h || buffers.filled.load(Ordering::Relaxed) != batch.id() {
             return Err("the buffers are for other experts or hold another batch".to_string());
         }
+        ctx.check_storage_buffer(out.buffer(), "moe_combine_rows output")?;
+        ctx.check_storage_buffer(buffers.weights.buffer(), "moe_combine_rows weights")?;
+        ctx.check_storage_buffer(buffers.table.buffer(), "moe_combine_rows table")?;
+        ctx.check_storage_buffer(buffers.part.buffer(), "moe_combine_rows part")?;
         let kernels = self.moe_rows_kernels(ctx)?;
         let params = rows_params(ctx, slots, batch.row_off_at(), 0, accumulate)?;
         let rows = u32::try_from(batch.rows()).map_err(|_| "too many rows".to_string())?;
@@ -1936,6 +1978,10 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         let h = shared.hidden;
         check_shared_gate(shared, shared_gate)?;
+        ctx.check_storage_buffer(x.buffer(), "moe_shared_expert input x")?;
+        ctx.check_storage_buffer(out.buffer(), "moe_shared_expert output")?;
+        ctx.check_storage_buffer(shared_gate.buffer(), "moe_shared_expert shared_gate")?;
+        ctx.check_storage_buffer(shared.weights.buffer(), "moe_shared_expert shared slots")?;
         let kernels = self.moe_kernels_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let gate = UnifiedTensor::empty(ctx, &[1]);
@@ -1982,8 +2028,18 @@ impl ComputeEngine {
         if x.dtype != DType::FP32 || h == 0 || total % h != 0 {
             return Err(format!("x must be f32 [n, {h}], not {:?}", x.shape));
         }
-        let x2 = x.reshaped(&[total / h, h]);
-        let logits = UnifiedTensor::empty(ctx, &[total / h, experts]);
+        let n_rows = total / h;
+        let logit_elems = n_rows
+            .checked_mul(experts)
+            .ok_or_else(|| "moe_router_logits size overflows".to_string())?;
+        let logit_bytes = (logit_elems as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "moe_router_logits byte size overflows".to_string())?;
+        ctx.check_storage_buffer(x.buffer(), "moe_router_logits input x")?;
+        ctx.check_storage_buffer(router.buffer(), "moe_router_logits router")?;
+        ctx.check_storage_binding_bytes(logit_bytes, "moe_router_logits output")?;
+        let x2 = x.reshaped(&[n_rows, h]);
+        let logits = UnifiedTensor::empty(ctx, &[n_rows, experts]);
         match router.dtype {
             DType::FP16 => self.matmul_bt_f16b(ctx, &x2, router, &logits),
             DType::FP32 => self.matmul_bt(ctx, &x2, router, &logits),
