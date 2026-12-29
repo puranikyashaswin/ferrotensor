@@ -7,6 +7,7 @@
 //! keep a few numbers per row, not its text, so memory follows the number of rows; the text is
 //! read again from the files when the kept rows are written.
 
+mod csv;
 mod english;
 #[rustfmt::skip]
 mod english_tables;
@@ -41,8 +42,9 @@ pub struct PrepareArgs {
     /// Raw files or folders. `.jsonl` (one object a line) and `.json` (one array) rows with
     /// `prompt` and `response` (and `system`), `instruction` and `output` (and `input`),
     /// `messages` (one user and one assistant turn, an optional system turn first) or `text`;
-    /// `.txt` with one document a line. A folder stands for every such file in it and its
-    /// subfolders, in path order.
+    /// `.csv` (RFC 4180, UTF-8) with `prompt`, `response` (and `system`) or `instruction`,
+    /// `output` (and `input`) columns; `.txt` with one document a line. A folder stands for every
+    /// such file in it and its subfolders, in path order.
     #[arg(required = true, value_name = "FILE_OR_DIR")]
     inputs: Vec<PathBuf>,
     /// Folder for train.jsonl and eval.jsonl (train.txt and eval.txt for documents),
@@ -204,6 +206,20 @@ fn visit_rows(
                 });
             }
             0
+        }
+        Chunk::Csv {
+            columns,
+            blank_lines,
+            records,
+        } => {
+            for (number, fields) in records {
+                let mut fields = Some(fields);
+                visit(number, &mut || match fields.take() {
+                    Some(fields) => columns.parse_row(fields, kind),
+                    None => Err(Invalid::WrongColumns),
+                });
+            }
+            blank_lines
         }
     }
 }

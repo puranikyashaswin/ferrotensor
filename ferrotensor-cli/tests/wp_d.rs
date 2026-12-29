@@ -335,10 +335,9 @@ fn clusters(out: &Path, reason: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The clusters that DataTrove 0.11.0 made of a fixture (`scripts/data_vs_datatrove.py run`).
-/// `documents.jsonl` holds documents of allenai/c4 (en, train shard 00000, revision
-/// 1588ec454efa1a09f29cd18ddd04fe05fc8653a2, ODC-BY 1.0) that form seven near-duplicate
-/// clusters there and 30 that form none, with a byte order mark, an exact duplicate in other
-/// case and spacing, a broken line and a blank one; `rows.jsonl` holds written rows.
+/// `documents.jsonl` holds synthetic documents that form seven near-duplicate clusters there and
+/// twenty-five that form none, with a byte order mark, an exact duplicate in other case, accents,
+/// punctuation and spacing, a broken line and a blank one; `rows.jsonl` holds written rows.
 fn datatrove_clusters(name: &str, reason: &str) -> Vec<(String, Vec<String>)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/wp_d")
@@ -479,14 +478,23 @@ fn refuses_before_reading_and_leaves_no_file() {
     std::fs::write(&docs, "a document\n").expect("write docs");
     let csv = dir.path().join("rows.csv");
     std::fs::write(&csv, "prompt,response\np,r\n").expect("write csv");
+    let bad_csv = dir.path().join("bad_header.csv");
+    std::fs::write(&bad_csv, "question,answer\np,r\n").expect("write bad csv");
+    let empty_csv = dir.path().join("empty.csv");
+    std::fs::write(&empty_csv, "").expect("write empty csv");
+    let tsv = dir.path().join("rows.tsv");
+    std::fs::write(&tsv, "prompt\tresponse\np\tr\n").expect("write tsv");
     let out = dir.path().join("out");
     let busy = dir.path().join("busy");
     std::fs::create_dir(&busy).expect("mkdir busy");
     std::fs::write(busy.join("train.jsonl"), "keep me\n").expect("write busy");
     let missing = dir.path().join("missing.jsonl");
-    let cases: [(&[&str], &str); 6] = [
+    let cases: [(&[&str], &str); 9] = [
         (&[s(&rows), s(&docs)], "one run takes one kind"),
-        (&[s(&csv)], "CSV is not read yet"),
+        (&[s(&csv), s(&docs)], "one run takes one kind"),
+        (&[s(&tsv)], "not .jsonl, .json, .csv or .txt"),
+        (&[s(&bad_csv)], "the columns are `question`, `answer`"),
+        (&[s(&empty_csv)], "the file is empty"),
         (&[s(&missing)], "does not exist"),
         (&[s(&rows), "--eval-fraction", "1"], "--eval-fraction"),
         (
@@ -530,6 +538,181 @@ fn refuses_before_reading_and_leaves_no_file() {
     assert!(text(&run.stdout).contains("no row is left to write"));
     let made: Vec<_> = std::fs::read_dir(&out).map_or_else(|_| Vec::new(), |d| d.collect());
     assert!(made.is_empty(), "{made:?}");
+}
+
+#[test]
+fn csv_rows_are_cleaned_deduplicated_and_split() {
+    let dir = common::TempDir::new("wp-d-csv");
+    common::write_tiny_tokenizer(dir.path());
+    let prompt_csv = dir.path().join("a.csv");
+    // BOM, CRLF, quoted comma, doubled quotes, embedded newline, empty system cell, blank line,
+    // exact duplicate, wrong column counts, empty response, broken text.
+    let csv_a = "\u{feff}prompt,response,system\r\n\
+                 \"Name a colour, please.\",\"He said \"\"blue\"\".\",\r\n\
+                 \"Name  a colour, please.\",\"He said \"\"blue\"\".\",Ignored system\r\n\
+                 \"Two\nlines\",\"Answer\r\nhere\",Be brief\r\n\
+                 \r\n\
+                 only_one_field\r\n\
+                 too,many,fields,here\r\n\
+                 Missing response,\" \",\r\n\
+                 Broken,caf\u{fffd},\r\n";
+    std::fs::write(&prompt_csv, csv_a).expect("write a.csv");
+
+    let instr_csv = dir.path().join("b.csv");
+    let csv_b = "instruction,input,output\n\
+                 Add the numbers.,two and three,Five.\n\
+                 Capital of France?,,Paris.\n\
+                 ,no instruction,Ignored.\n";
+    std::fs::write(&instr_csv, csv_b).expect("write b.csv");
+
+    // A JSONL row that duplicates the first CSV row (whitespace only).
+    let extra_jsonl = dir.path().join("c.jsonl");
+    std::fs::write(
+        &extra_jsonl,
+        format!(
+            "{}\n{}\n",
+            row("Name a colour, please.", "He said \"blue\". "),
+            row("What is two and two?", "Four.")
+        ),
+    )
+    .expect("write c.jsonl");
+
+    let out = dir.path().join("out");
+    let report = data(
+        &[&prompt_csv, &instr_csv, &extra_jsonl],
+        &out,
+        &["--eval-fraction", "0"],
+    );
+    assert_sum(&report);
+    let count = |k: &str| report[k].as_u64().expect("a count");
+    assert_eq!(count("rows_read"), 12, "{report}");
+    assert_eq!(count("invalid"), 5, "{report}");
+    assert_eq!(count("exact_duplicates"), 2, "{report}");
+    assert_eq!(count("written_train"), 5, "{report}");
+    assert_eq!(count("written_eval"), 0, "{report}");
+    assert_eq!(count("blank_lines"), 1, "{report}");
+    assert_eq!(report["invalid_reasons"]["wrong_columns"], 2, "{report}");
+    assert_eq!(report["invalid_reasons"]["empty"], 2, "{report}");
+    assert_eq!(report["invalid_reasons"]["broken_text"], 1, "{report}");
+
+    // Line numbers in a.csv account for the 3-line quoted record on lines 4-6 and blank line 7.
+    let named: Vec<(String, u64, &str)> = report["first_invalid"]
+        .as_array()
+        .expect("first_invalid")
+        .iter()
+        .map(|b| {
+            let file = Path::new(b["file"].as_str().expect("file"))
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned();
+            (
+                file,
+                b["line"].as_u64().expect("line"),
+                b["reason"].as_str().expect("reason"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("a.csv".to_string(), 8, "wrong_columns"),
+            ("a.csv".to_string(), 9, "wrong_columns"),
+            ("a.csv".to_string(), 10, "empty"),
+            ("a.csv".to_string(), 11, "broken_text"),
+            ("b.csv".to_string(), 4, "empty"),
+        ]
+    );
+
+    let train = lines(&out.join("train.jsonl"));
+    assert_eq!(
+        train,
+        [
+            serde_json::json!({"prompt": "Name a colour, please.", "response": "He said \"blue\"."}),
+            serde_json::json!({"prompt": "Two\nlines", "response": "Answer\r\nhere", "system": "Be brief"}),
+            serde_json::json!({"prompt": "Add the numbers.\n\ntwo and three", "response": "Five."}),
+            serde_json::json!({"prompt": "Capital of France?", "response": "Paris."}),
+            serde_json::json!({"prompt": "What is two and two?", "response": "Four."}),
+        ]
+    );
+
+    let dropped = lines(&out.join("dropped.jsonl"));
+    let dups: Vec<(String, u64, u64)> = dropped
+        .iter()
+        .filter(|d| d["reason"] == "exact_duplicate")
+        .map(|d| {
+            let file = Path::new(d["file"].as_str().expect("file"))
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned();
+            (
+                file,
+                d["line"].as_u64().expect("line"),
+                d["duplicate_of"]["line"].as_u64().expect("dup line"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        dups,
+        [("a.csv".to_string(), 3, 2), ("c.jsonl".to_string(), 1, 2),]
+    );
+
+    let tokenizer = ferrotensor_loader::Tokenizer::from_file(dir.path().join("tokenizer.json"))
+        .expect("tokenizer");
+    let loaded = ferrotensor_trainer::TextDataset::from_jsonl_sft(
+        out.join("train.jsonl"),
+        &tokenizer,
+        true,
+        64,
+    )
+    .expect("train.jsonl from CSV");
+    assert_eq!(loaded.len(), 5);
+}
+
+#[test]
+fn csv_syntax_errors_exit_with_code_2_and_leave_no_file() {
+    let dir = common::TempDir::new("wp-d-csv-bad");
+    let out = dir.path().join("out");
+    let cases: [(&str, &[u8], &str); 4] = [
+        (
+            "unclosed.csv",
+            b"prompt,response\na,b\nc,\"d\ne\n",
+            "line 3: a double quote opens",
+        ),
+        (
+            "after_quote.csv",
+            b"prompt,response\n\"a\nb\"c,d\n",
+            "line 3: text after the double quote",
+        ),
+        (
+            "bare_quote.csv",
+            b"prompt,response\na,b\nit is 5\" long,d\n",
+            "line 3: a double quote inside",
+        ),
+        (
+            "latin1.csv",
+            b"prompt,response\na,b\nc,caf\xe9\n",
+            "line 3: not UTF-8 text",
+        ),
+    ];
+    for (name, bytes, message) in cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write bad csv");
+        let run = ferrotensor(&["data", s(&path), "--out", s(&out), "--json"]);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{name}: stdout={} stderr={}",
+            text(&run.stdout),
+            text(&run.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_str(&text(&run.stdout)).expect("error json");
+        let error = json["error"].as_str().expect("error");
+        assert!(error.contains(message), "{name}: {error}");
+        let made: Vec<_> = std::fs::read_dir(&out).map_or_else(|_| Vec::new(), |d| d.collect());
+        assert!(made.is_empty(), "{name} left {made:?}");
+    }
 }
 
 /// Rows in the words of the tiny test tokenizer. DataTrove's normalisation turns every number

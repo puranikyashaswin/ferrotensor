@@ -1,6 +1,7 @@
 //! The raw files of `ferrotensor data`: which files a path stands for, what kind of rows they
 //! hold, and each row in its training form or the reason it cannot be used.
 
+use super::csv::{Columns, CsvReader};
 use crate::{unmet, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,6 +30,8 @@ pub(crate) enum Format {
     Jsonl,
     /// One JSON array of objects.
     JsonArray,
+    /// An RFC 4180 CSV file with a supervised-row header.
+    Csv,
     /// One document a line.
     Text,
 }
@@ -54,11 +57,12 @@ pub(crate) enum Invalid {
     LongConversation,
     OtherKind,
     BrokenText,
+    WrongColumns,
 }
 
 impl Invalid {
     /// Every reason, in the order the report lists them.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::NotUtf8,
         Self::NotJson,
         Self::NotAnObject,
@@ -70,6 +74,7 @@ impl Invalid {
         Self::LongConversation,
         Self::OtherKind,
         Self::BrokenText,
+        Self::WrongColumns,
     ];
 
     /// The reason's name in the report and in `dropped.jsonl`.
@@ -86,6 +91,7 @@ impl Invalid {
             Self::LongConversation => "long_conversation",
             Self::OtherKind => "other_kind",
             Self::BrokenText => "broken_text",
+            Self::WrongColumns => "wrong_columns",
         }
     }
 }
@@ -177,10 +183,9 @@ fn format_of(path: &Path) -> std::result::Result<Format, String> {
     match ext.as_deref() {
         Some("jsonl") => Ok(Format::Jsonl),
         Some("json") => Ok(Format::JsonArray),
+        Some("csv") => Ok(Format::Csv),
         Some("txt") => Ok(Format::Text),
-        // The CSV reader of the one-command path comes in its own change; it hooks in here.
-        Some("csv") => Err("CSV is not read yet; convert it to JSONL".to_string()),
-        _ => Err("not .jsonl, .json or .txt".to_string()),
+        _ => Err("not .jsonl, .json, .csv or .txt".to_string()),
     }
 }
 
@@ -381,7 +386,7 @@ fn is_broken(text: &str) -> bool {
         .any(|c| c == '\u{FFFD}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
 }
 
-fn checked(record: Record, kind: Kind) -> std::result::Result<Record, Invalid> {
+pub(crate) fn checked(record: Record, kind: Kind) -> std::result::Result<Record, Invalid> {
     if record.kind() != kind {
         return Err(Invalid::OtherKind);
     }
@@ -461,6 +466,12 @@ pub(crate) enum Chunk {
     Lines { first_line: u64, data: Vec<u8> },
     /// Elements of a `.json` array; `first_item` is the number of the first.
     Items { first_item: u64, items: Vec<Value> },
+    /// Records of a `.csv` file, each with its starting 1-based line number.
+    Csv {
+        columns: Columns,
+        blank_lines: usize,
+        records: Vec<(u64, Vec<String>)>,
+    },
 }
 
 fn open(path: &Path) -> Result<BufReader<File>> {
@@ -504,6 +515,33 @@ pub(crate) fn chunks(file: &InputFile, mut send: impl FnMut(Chunk) -> Result<()>
         }
         return Ok(());
     }
+    if file.format == Format::Csv {
+        let (columns, mut blank_lines, mut reader) = CsvReader::open(&file.path)?;
+        loop {
+            let mut records = Vec::new();
+            let mut bytes = 0;
+            while records.len() < CHUNK_LINES && bytes < CHUNK_BYTES {
+                let Some((line, fields)) = reader.next_record(&mut blank_lines)? else {
+                    break;
+                };
+                bytes += fields.iter().map(String::len).sum::<usize>() + fields.len();
+                records.push((line, fields));
+            }
+            if records.is_empty() && blank_lines == 0 {
+                return Ok(());
+            }
+            let blanks = std::mem::take(&mut blank_lines);
+            let done = records.is_empty();
+            send(Chunk::Csv {
+                columns,
+                blank_lines: blanks,
+                records,
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
     let mut reader = open(&file.path)?;
     let mut first_line = 1;
     loop {
@@ -531,6 +569,10 @@ pub(crate) fn chunks(file: &InputFile, mut send: impl FnMut(Chunk) -> Result<()>
 pub(crate) fn first_kind(file: &InputFile) -> Result<Option<Kind>> {
     match file.format {
         Format::Text => Ok(Some(Kind::Documents)),
+        Format::Csv => {
+            let _ = CsvReader::open(&file.path)?;
+            Ok(Some(Kind::Rows))
+        }
         Format::JsonArray => Ok(read_array(&file.path)?.into_iter().find_map(|item| {
             serde_json::from_value::<RawRow>(item)
                 .ok()
