@@ -3330,6 +3330,49 @@ async fn train_with_options(
             return Err(unmet(format!("{}: {why}", path.display())));
         }
     }
+    let adapter_text = adapter_path.to_string_lossy();
+    let ends_with_dot_dir =
+        adapter_text == "." || adapter_text.ends_with("/.") || adapter_text.ends_with("\\.");
+    if adapter_path.as_os_str().is_empty()
+        || adapter_text.ends_with(std::path::is_separator)
+        || ends_with_dot_dir
+        || adapter_path.file_name().is_none()
+        || adapter_path.is_dir()
+    {
+        return Err(unmet(format!(
+            "cannot write {}: path must name a file, not a directory",
+            adapter_path.display()
+        )));
+    }
+    let adapter_parent = adapter_path.parent().filter(|d| !d.as_os_str().is_empty());
+    let check_creatable = |dir: &Path| -> Result<()> {
+        if dir.as_os_str().is_empty() {
+            return Err(unmet("cannot create output directory: path is empty"));
+        }
+        if let Some(anc) = dir
+            .ancestors()
+            .find(|p| !p.as_os_str().is_empty() && p.exists())
+        {
+            if !anc.is_dir() {
+                return Err(unmet(format!(
+                    "cannot create {}: {} is not a directory",
+                    dir.display(),
+                    anc.display()
+                )));
+            }
+        }
+        Ok(())
+    };
+    if let Some(dir) = adapter_parent {
+        check_creatable(dir)?;
+    }
+    check_creatable(&args.out)?;
+    if let Some(dir) = adapter_parent {
+        fs::create_dir_all(dir)
+            .map_err(|e| unmet(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    fs::create_dir_all(&args.out)
+        .map_err(|e| unmet(format!("cannot create {}: {e}", args.out.display())))?;
     let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
     let meta = LoraMetadata {
         rank: args.lora_rank,
@@ -3344,9 +3387,6 @@ async fn train_with_options(
     let mut pissa_init = None;
     let mut fresh_residual = None;
     if let Some(residual) = &residual_path {
-        if let Some(dir) = residual.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        }
         if let Some(saved) = &resumed_pissa_base {
             copy_residual(saved, residual)?;
         } else {
@@ -3426,8 +3466,6 @@ async fn train_with_options(
     let (model, named_params, train_params) =
         prepare_train_params(model, &args.train_modules, lora_on)?;
 
-    fs::create_dir_all(&args.out)
-        .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
     if let Some(m) = memory.as_mut() {
         m.after_load()?;
     }
