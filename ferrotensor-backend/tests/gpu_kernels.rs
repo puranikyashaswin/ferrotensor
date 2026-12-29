@@ -599,6 +599,100 @@ fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn few_row_q4_group256_matches_f64_reference() {
+    let (_lock, g) = gpu();
+    let group = Q4Group::new(256).unwrap();
+    let mut worst = 0f64;
+    for (seed, &(k, n)) in [(256, 3), (512, 37), (1024, 512), (2048, 256)]
+        .iter()
+        .enumerate()
+    {
+        let w: Vec<f32> = rand_vec(k * n, 2400 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let words = q4::quantize(&w, k, n, group).unwrap();
+        let w_dq = q4::dequantize(&words, k, n, group);
+        let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+        for m in [2usize, 3, 4, 5, 8, 9, 12, 16] {
+            let x = rand_vec(m * k, 2500 + (seed * 31 + m) as u64);
+            let xt = upload(&x, &[m, k]);
+            let y = zeros(&[m, n]);
+            g.engine
+                .matvec_q4_rows_into(&g.ctx, (m as u32, k as u32, n as u32), [&xt, &w_q, &y])
+                .unwrap();
+            let got = read(&y);
+            let tol = 1e-4;
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k)
+                        .map(|i| f64::from(x[r * k + i]) * f64::from(w_dq[i * n + c]))
+                        .sum();
+                    let gv = got[r * n + c];
+                    assert!(
+                        gv.is_finite(),
+                        "g256 {m}x{k}x{n} row {r} col {c}: non-finite {gv}"
+                    );
+                    let err = (f64::from(gv) - want).abs();
+                    worst = worst.max(err);
+                    assert!(
+                        err <= tol + tol * want.abs(),
+                        "g256 {m}x{k}x{n} row {r} col {c}: got {gv}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("few-row q4 group-256 vs f64 reference: max |diff| {worst:.3e}");
+
+    // Direct matvec_q4_fast_with refuses invalid configs (blocks=0, rows=0, rows=64 without subgroups).
+    let w = rand_vec(256 * 64, 2600);
+    let words = q4::quantize(&w, 256, 64, group).unwrap();
+    let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [256, 64], group).unwrap();
+    let x = upload(&rand_vec(256, 2601), &[1, 256]);
+    let y = zeros(&[1, 64]);
+    let base = ferrotensor_backend::Q4FastConfig {
+        rows: 4,
+        simdgroups: 1,
+        blocks: 1,
+        subgroup: false,
+        group: 256,
+    };
+    assert!(g
+        .engine
+        .matvec_q4_fast_with(
+            &g.ctx,
+            ferrotensor_backend::Q4FastConfig { blocks: 0, ..base },
+            (256, 64),
+            [&x, &w_q, &y]
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .matvec_q4_fast_with(
+            &g.ctx,
+            ferrotensor_backend::Q4FastConfig { rows: 0, ..base },
+            (256, 64),
+            [&x, &w_q, &y]
+        )
+        .is_err());
+    assert!(g
+        .engine
+        .matvec_q4_fast_with(
+            &g.ctx,
+            ferrotensor_backend::Q4FastConfig {
+                rows: 64,
+                subgroup: false,
+                ..base
+            },
+            (256, 64),
+            [&x, &w_q, &y]
+        )
+        .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn q4_upload_rejects_non_finite_weights() {
     let (_lock, g) = gpu();
     let live = g.ctx.memory().live_bytes();
@@ -7456,16 +7550,18 @@ fn exp_gate_matches_f64_reference() {
 fn decode_split_propagates_nan_in_keys() {
     let (_lock, g) = gpu();
     let d = 64usize;
+    let scale = 1.0 / (d as f64).sqrt();
+    // Cover both the 1-chunk path (sk=40, chunk=64) and multi-chunk path (sk=160, chunk=32).
     for &(h, hkv) in &[(4usize, 4usize), (9, 3), (32, 2), (16, 1)] {
-        for &sk in &[40usize, 160] {
+        let group = h / hkv;
+        let bad_kv = hkv / 2;
+        for &(sk, chunk) in &[(40usize, 64u32), (160, 32)] {
             let q = rand_vec(h * d, (h * 31 + sk) as u64);
             let mut k = rand_vec(sk * hkv * d, (h * 37 + sk) as u64);
             let v = rand_vec(sk * hkv * d, (h * 41 + sk) as u64);
-            // Put NaN in a visible key position for every KV head.
+            // Put NaN in a visible key position for ONE KV head only.
             let bad_pos = sk / 2;
-            for kv in 0..hkv {
-                k[(bad_pos * hkv + kv) * d] = f32::NAN;
-            }
+            k[(bad_pos * hkv + bad_kv) * d] = f32::NAN;
             let tq = upload(&q, &[1, 1, h, d]);
             let opts = AttentionOptions {
                 causal: true,
@@ -7473,6 +7569,13 @@ fn decode_split_propagates_nan_in_keys() {
                 ..AttentionOptions::default()
             };
             for half in [false, true] {
+                let quant = |x: f32| -> f64 {
+                    if half {
+                        f64::from(half::f16::from_f32(x).to_f32())
+                    } else {
+                        f64::from(x)
+                    }
+                };
                 let (tk, tv) = if half {
                     (
                         UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &[1, sk, hkv, d]),
@@ -7488,16 +7591,93 @@ fn decode_split_propagates_nan_in_keys() {
                         &g.ctx,
                         [&tq, &tk, &tv, &out],
                         &opts,
-                        (32, u32::MAX, 1),
+                        (chunk, u32::MAX, 1),
                     )
                     .unwrap();
-                assert!(ran, "decode_split refused {h}/{hkv} sk={sk} f16={half}");
-                let got = read(&out);
                 assert!(
-                    got.iter().any(|x| !x.is_finite()),
-                    "decode_split hid NaN key for {h}/{hkv} sk={sk} f16={half}"
+                    ran,
+                    "decode_split refused {h}/{hkv} sk={sk} chunk={chunk} f16={half}"
                 );
+                let got = read(&out);
+                for qh in 0..h {
+                    let kv = qh / group;
+                    let head_got = &got[qh * d..(qh + 1) * d];
+                    if kv == bad_kv {
+                        assert!(
+                            head_got.iter().all(|x| x.is_nan()),
+                            "decode_split hid NaN key on affected head {qh} ({h}/{hkv} sk={sk} chunk={chunk} f16={half})"
+                        );
+                    } else {
+                        let mut scores = Vec::with_capacity(sk);
+                        let mut max_s = f64::NEG_INFINITY;
+                        for pos in 0..sk {
+                            let mut dot = 0.0f64;
+                            for i in 0..d {
+                                dot +=
+                                    f64::from(q[qh * d + i]) * quant(k[(pos * hkv + kv) * d + i]);
+                            }
+                            let s = dot * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut sum_w = 0.0f64;
+                        let mut acc = vec![0.0f64; d];
+                        for (pos, &s) in scores.iter().enumerate() {
+                            let w = (s - max_s).exp();
+                            sum_w += w;
+                            for (i, a) in acc.iter_mut().enumerate() {
+                                *a += w * quant(v[(pos * hkv + kv) * d + i]);
+                            }
+                        }
+                        for (i, &gv) in head_got.iter().enumerate() {
+                            let want = acc[i] / sum_w;
+                            assert!(
+                                gv.is_finite(),
+                                "clean head {qh} dim {i} became non-finite ({h}/{hkv} sk={sk} chunk={chunk} f16={half})"
+                            );
+                            let err = (f64::from(gv) - want).abs();
+                            assert!(
+                                err <= 1e-4 + 1e-4 * want.abs(),
+                                "clean head {qh} dim {i} mismatch: got {gv}, want {want} ({h}/{hkv} sk={sk} chunk={chunk} f16={half})"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
+
+    // Forced pass exceeding 65,535 workgroups and overflowing `heads * share` return Ok(false).
+    let q_wide = zeros(&[70_000, 1, 1, 4]);
+    let k_wide = zeros(&[70_000, 1, 1, 4]);
+    let v_wide = zeros(&[70_000, 1, 1, 4]);
+    let out_wide = zeros(&[70_000, 1, 1, 4]);
+    let ran_wide = g
+        .engine
+        .flash_attention_decode_split(
+            &g.ctx,
+            [&q_wide, &k_wide, &v_wide, &out_wide],
+            &AttentionOptions::default(),
+            (128, u32::MAX, 1),
+        )
+        .unwrap();
+    assert!(
+        !ran_wide,
+        "forced pass > 65,535 workgroups must return Ok(false)"
+    );
+
+    let q_ov = zeros(&[1, 1, 2, 4]);
+    let k_ov = zeros(&[1, 4, 1, 4]);
+    let v_ov = zeros(&[1, 4, 1, 4]);
+    let out_ov = zeros(&[1, 1, 2, 4]);
+    let ran_ov = g
+        .engine
+        .flash_attention_decode_split(
+            &g.ctx,
+            [&q_ov, &k_ov, &v_ov, &out_ov],
+            &AttentionOptions::default(),
+            (128, 128, u32::MAX),
+        )
+        .unwrap();
+    assert!(!ran_ov, "overflowing heads * share must return Ok(false)");
 }

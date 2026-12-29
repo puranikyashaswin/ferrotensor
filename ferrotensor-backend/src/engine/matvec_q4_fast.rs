@@ -522,6 +522,40 @@ impl ComputeEngine {
         Ok(())
     }
 
+    fn check_q4_fast_config(
+        c: Q4FastConfig,
+        subgroups_supported: bool,
+        caller: &str,
+    ) -> Result<(), String> {
+        if c.rows == 0 {
+            return Err(format!("{caller}: rows must be at least 1"));
+        }
+        if c.simdgroups == 0 {
+            return Err(format!("{caller}: simdgroups must be at least 1"));
+        }
+        if c.blocks == 0 {
+            return Err(format!("{caller}: blocks must be at least 1"));
+        }
+        if c.rows.checked_mul(c.simdgroups).is_none() {
+            return Err(format!(
+                "{caller}: rows ({}) * simdgroups ({}) overflows u32",
+                c.rows, c.simdgroups
+            ));
+        }
+        if c.subgroup && !subgroups_supported {
+            return Err(format!(
+                "{caller}: subgroup reduction requested on a device without 32-lane subgroups"
+            ));
+        }
+        if !c.subgroup && c.rows > LANES {
+            return Err(format!(
+                "{caller}: without subgroups, rows ({}) must be at most {LANES}",
+                c.rows
+            ));
+        }
+        Ok(())
+    }
+
     fn check_q4_weight(b: &UnifiedTensor, group: u32, k: u32, caller: &str) -> Result<(), String> {
         Self::check_q4_weight_spec(b.dtype, b.q4_group().map(|g| g.size()), group, k, caller)
     }
@@ -562,7 +596,9 @@ impl ComputeEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if `b` is not a Q4 weight with group size `c.group`.
+    /// Returns an error if `c` is invalid for this device (e.g. `rows == 0`,
+    /// `simdgroups == 0`, `blocks == 0`, or `rows > 32` without subgroups) or
+    /// if `b` is not a Q4 weight with group size `c.group` dividing `k`.
     #[doc(hidden)]
     pub fn matvec_q4_fast_with(
         &self,
@@ -571,6 +607,7 @@ impl ComputeEngine {
         dims: (u32, u32),
         tensors: [&UnifiedTensor; 3],
     ) -> Result<(), String> {
+        Self::check_q4_fast_config(c, self.q4_fast_subgroups(ctx), "matvec_q4_fast_with")?;
         Self::check_q4_weight(tensors[1], c.group, dims.0, "matvec_q4_fast_with")?;
         self.matvec_q4_fast_unchecked(ctx, c, dims, tensors);
         Ok(())
@@ -651,6 +688,34 @@ impl ComputeEngine {
             row0 += take;
         }
     }
+
+    /// Records `out[M, N] = a[M, K] @ b[K, N]` through the few-row 4-bit kernel
+    /// regardless of router heuristics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `m == 0` or `b` is not a Q4 weight with a valid group
+    /// size (`>= 32`) dividing `k`.
+    #[doc(hidden)]
+    pub fn matvec_q4_rows_into(
+        &self,
+        ctx: &WgpuContext,
+        (m, k, n): (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Err("matvec_q4_rows_into: m must be at least 1".to_string());
+        }
+        let group = tensors[1]
+            .q4_group()
+            .map(|g| g.size() as u32)
+            .ok_or_else(|| "matvec_q4_rows_into: expected Q4 weight".to_string())?;
+        Self::check_q4_weight(tensors[1], group, k, "matvec_q4_rows_into")?;
+        let config = self.q4_fast_config(ctx, n, group);
+        Self::check_q4_fast_config(config, self.q4_fast_subgroups(ctx), "matvec_q4_rows_into")?;
+        self.matvec_q4_rows(ctx, (m, k, n), tensors);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -729,6 +794,65 @@ mod tests {
         assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 64, 260, "t").is_err());
         assert!(ComputeEngine::check_q4_weight_spec(q4, Some(64), 128, 256, "t").is_err());
         assert!(ComputeEngine::check_q4_weight_spec(DType::FP16, None, 64, 256, "t").is_err());
+
+        // Config validation refuses blocks=0, rows=0, simdgroups=0, and rows>32 without subgroups.
+        let valid = Q4FastConfig {
+            rows: 4,
+            simdgroups: 2,
+            blocks: 1,
+            subgroup: false,
+            group: 256,
+        };
+        assert!(ComputeEngine::check_q4_fast_config(valid, false, "t").is_ok());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig { blocks: 0, ..valid },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(
+            ComputeEngine::check_q4_fast_config(Q4FastConfig { rows: 0, ..valid }, true, "t")
+                .is_err()
+        );
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                simdgroups: 0,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: false,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            false,
+            "t"
+        )
+        .is_err());
+        assert!(ComputeEngine::check_q4_fast_config(
+            Q4FastConfig {
+                rows: 64,
+                subgroup: true,
+                ..valid
+            },
+            true,
+            "t"
+        )
+        .is_ok());
     }
 
     #[test]
