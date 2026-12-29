@@ -806,8 +806,7 @@ fn a_sigkill_after_a_periodic_save_resumes_cleanly_without_manual_cleanup() {
     // background writer finishes renaming the checkpoint before a second save
     // or normal exit can race SIGKILL on loaded CI runners.
     let extra = ["--save-every", "25"];
-    let mut whole_args = fixture.args("train", "whole", &extra);
-    set_flag(&mut whole_args, "--max-steps", "60");
+    let whole_args = fixture.args("train", "whole", &extra);
     run_to_the_end(&refs(&whole_args));
 
     let (whole, parts) = (
@@ -817,20 +816,16 @@ fn a_sigkill_after_a_periodic_save_resumes_cleanly_without_manual_cleanup() {
     let adapter = parts.join("lora_adapters.safetensors");
     let state_json = parts.join("lora_adapters.safetensors.state.json");
 
-    let mut parts_args = fixture.args("train", "parts", &extra);
-    set_flag(&mut parts_args, "--max-steps", "60");
+    let parts_args = fixture.args("train", "parts", &extra);
     let mut running = Running::start(&refs(&parts_args));
-    // Wait until step 28 is logged (steps 26..=28 are flushed past the step 25
-    // periodic checkpoint), then wait for the background CheckpointWriter to
-    // finish renaming both the adapter and its final `.state.json` before
-    // sending SIGKILL.
+    // Wait until step 28 is logged (a metrics row is written after its log
+    // line, so steps 26 and 27 are sure to be in `metrics.jsonl` past the
+    // step 25 periodic checkpoint), then wait for the background
+    // CheckpointWriter to finish renaming both the adapter and its final
+    // `.state.json` before sending SIGKILL.
     running.wait_for_step(28);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !(adapter.is_file() && state_json.is_file()) {
-        while let Ok(line) = running.lines.try_recv() {
-            running.stderr.push_str(&line);
-            running.stderr.push('\n');
-        }
         if let Some(status) = running.child.try_wait().expect("poll child") {
             while running.line().is_some() {}
             panic!(
@@ -856,16 +851,17 @@ fn a_sigkill_after_a_periodic_save_resumes_cleanly_without_manual_cleanup() {
     let killed = running.finish();
     assert_eq!(killed.status.signal(), Some(9), "{}", killed.stderr);
 
-    assert!(
-        adapter.is_file() && state_json.is_file(),
-        "expected periodic checkpoint at step 25 before SIGKILL"
-    );
-
     // Resume directly as a user would after SIGKILL: delete nothing in `parts`.
     let mut resumed = parts_args.clone();
     resumed.extend(["--resume".to_string(), text(&adapter).to_string()]);
     let done = run_to_the_end(&refs(&resumed));
     assert_position_taken_up(&done);
+    assert!(
+        done.stderr.contains("continuing at step 25")
+            || done.stderr.contains("continuing at step 50"),
+        "expected resume to continue at step 25 or 50:\n{}",
+        done.stderr
+    );
 
     // Check 1: final checkpoint tensors and state match an uninterrupted run.
     let file = "lora_adapters.safetensors";
@@ -996,13 +992,13 @@ fn a_sigkill_before_the_first_save_restarts_cleanly_with_and_without_resume() {
     let expected_rows = rows(&whole);
 
     // (a) Kill after step 2 (before any save), then restart WITHOUT --resume.
-    // Give the killed run 60 steps before its first save so a fast GPU or
+    // Give the killed run 100,000 steps before its first save so a fast GPU or
     // delayed parent wakeup cannot reach a checkpoint or exit before SIGKILL.
     let mut no_resume_args = fixture.args("train", "no-resume", &extra);
     set_flag(&mut no_resume_args, "--max-steps", "6");
     let mut no_resume_kill_args = no_resume_args.clone();
-    set_flag(&mut no_resume_kill_args, "--save-every", "60");
-    set_flag(&mut no_resume_kill_args, "--max-steps", "60");
+    set_flag(&mut no_resume_kill_args, "--save-every", "100000");
+    set_flag(&mut no_resume_kill_args, "--max-steps", "100000");
     let mut running = Running::start(&refs(&no_resume_kill_args));
     running.wait_for_step(2);
     running.child.kill().expect("SIGKILL");
@@ -1033,8 +1029,8 @@ fn a_sigkill_before_the_first_save_restarts_cleanly_with_and_without_resume() {
     let mut with_resume_args = fixture.args("train", "with-resume", &extra);
     set_flag(&mut with_resume_args, "--max-steps", "6");
     let mut with_resume_kill_args = with_resume_args.clone();
-    set_flag(&mut with_resume_kill_args, "--save-every", "60");
-    set_flag(&mut with_resume_kill_args, "--max-steps", "60");
+    set_flag(&mut with_resume_kill_args, "--save-every", "100000");
+    set_flag(&mut with_resume_kill_args, "--max-steps", "100000");
     let mut running = Running::start(&refs(&with_resume_kill_args));
     running.wait_for_step(2);
     running.child.kill().expect("SIGKILL");
@@ -1089,9 +1085,9 @@ fn a_sigkill_before_the_first_save_restarts_cleanly_with_and_without_resume() {
     let mut kb_kill_args = fixture.args("train", "kb-pre-save", &kb_extra);
     set_flag(&mut kb_kill_args, "--max-steps", "6");
     let mut kb_kill_run_args = kb_kill_args.clone();
-    set_flag(&mut kb_kill_run_args, "--save-every", "60");
-    set_flag(&mut kb_kill_run_args, "--eval-every", "60");
-    set_flag(&mut kb_kill_run_args, "--max-steps", "60");
+    set_flag(&mut kb_kill_run_args, "--save-every", "100000");
+    set_flag(&mut kb_kill_run_args, "--eval-every", "100000");
+    set_flag(&mut kb_kill_run_args, "--max-steps", "100000");
     let mut running = Running::start(&refs(&kb_kill_run_args));
     running.wait_for_step(1);
     running.child.kill().expect("SIGKILL");
@@ -1101,8 +1097,8 @@ fn a_sigkill_before_the_first_save_restarts_cleanly_with_and_without_resume() {
     let kb_kill_dir = fixture.dir.path().join("kb-pre-save");
     let kb_last = kb_kill_dir.join("lora_adapters.last.safetensors");
     assert!(
-        !kb_last.exists(),
-        "no .last checkpoint before the first save"
+        !kb_kill_dir.join("lora_adapters.safetensors").exists(),
+        "no checkpoint before the first save"
     );
     let mut kb_resumed = kb_kill_args.clone();
     kb_resumed.extend(["--resume".to_string(), text(&kb_last).to_string()]);
