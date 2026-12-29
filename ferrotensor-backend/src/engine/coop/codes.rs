@@ -205,6 +205,11 @@ pub(in crate::engine) fn rows_source(group: u32, prepared: Prepared) -> String {
     for (name, line) in rows_lines(prepared) {
         text = text.replace(name, line);
     }
+    // Only the two kernels on matrices read the values of the other threads.
+    if matches!(prepared, Prepared::InPlace) {
+        let kept: Vec<&str> = text.lines().filter(|l| !l.contains("rw_part")).collect();
+        text = kept.join("\n");
+    }
     let mut out = String::new();
     // The lines between `%FOR` and `%END` once for each row, or for each four of them.
     let mut lines = text.lines();

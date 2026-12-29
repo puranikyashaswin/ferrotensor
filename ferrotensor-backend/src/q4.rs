@@ -233,11 +233,12 @@ pub fn pack_fractional(
             }
         }
         let min = half::f16::from_f32(of * sf);
-        if !min.is_finite() {
+        let max = (of + 15.0) * sf;
+        if !min.is_finite() || !half::f16::from_f32(max).is_finite() {
             return Err(Q4Error::OutOfF16Range {
                 group: i,
                 min: of * sf,
-                max: (of + 15.0) * sf,
+                max,
             });
         }
         words.push(u32::from(s.to_bits()) | (u32::from(min.to_bits()) << 16));
