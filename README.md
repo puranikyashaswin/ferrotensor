@@ -426,9 +426,13 @@ and a chat template for SFT) and can run short pretraining on `.txt` or packed
 `.bin` token files:
 
 ```bash
+# raw rows (prompt/response, instruction/input/output, messages or text) to a
+# training file and a held-out file, with invalid rows and duplicates left out
+cargo run -p ferrotensor-cli --release -- data ./raw/rows.json --out ./data
+
 cargo run -p ferrotensor-cli --release -- finetune \
   --model ./models/SmolLM2-135M \
-  --data ./data/train.jsonl \
+  --data ./data/train.jsonl --eval-data ./data/eval.jsonl --eval-every 10 \
   --out ./outputs/run1
 
 # then talk to the result, one message per line

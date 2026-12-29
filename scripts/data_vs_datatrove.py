@@ -6,6 +6,8 @@ normalises them with the same setting: for rows of a prompt and a response only 
 step of `simplify_text`, for documents `TextNormConfig(norm_numbers=False)`.
 
     python -I scripts/data_vs_datatrove.py run BIN WORK FILE...  # both tools on FILE..., then every difference
+    python -I scripts/data_vs_datatrove.py time BIN WORK RUNS TASKS FILE...  # wall time and peak memory, in turns
+    python -I scripts/data_vs_datatrove.py measure COMMAND...   # wall time and peak memory of one command
     python -I scripts/data_vs_datatrove.py words FILE OUT.jsonl   # spaCy's words of each row, for the Rust test
     python -I scripts/data_vs_datatrove.py words-fuzz N SEED OUT.jsonl   # the same for N random hard strings
 
@@ -270,6 +272,108 @@ def run(binary, work, *paths):
     sys.exit(1 if differ else 0)
 
 
+class Peak:
+    """The most memory (resident set) that a process and its children held at once."""
+
+    def __init__(self, pid):
+        import threading
+
+        self.pid, self.peak, self.done = pid, 0, False
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def tree_kib(self):
+        children = collections.defaultdict(list)
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                try:
+                    stat = open(f"/proc/{entry}/stat").read()
+                    children[int(stat.rsplit(")", 1)[1].split()[1])].append(int(entry))
+                except OSError:
+                    pass
+        total, todo = 0, [self.pid]
+        while todo:
+            pid = todo.pop()
+            todo.extend(children.get(pid, []))
+            try:
+                for line in open(f"/proc/{pid}/status"):
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1])
+            except OSError:
+                pass
+        return total
+
+    def watch(self):
+        import time
+
+        while not self.done:
+            self.peak = max(self.peak, self.tree_kib())
+            time.sleep(0.05)
+
+    def stop(self):
+        self.done = True
+        self.thread.join()
+        return self.peak
+
+
+def measured(command):
+    """Wall seconds and peak MiB of `command`."""
+    import time
+
+    start = time.perf_counter()
+    child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    peak = Peak(child.pid)
+    if child.wait() != 0:
+        raise SystemExit(f"failed: {command}")
+    return time.perf_counter() - start, peak.stop() / 1024
+
+
+def datatrove_pipeline(work, inputs, tasks, cfg):
+    """DataTrove's exact and MinHash deduplication of the `.jsonl` files in `inputs`, written out."""
+    from datatrove.executor import LocalPipelineExecutor
+    from datatrove.pipeline.dedup import (
+        ExactDedupConfig, ExactDedupFilter, ExactDedupSignature, ExactFindDedups,
+        MinhashConfig, MinhashDedupBuckets, MinhashDedupCluster, MinhashDedupFilter, MinhashDedupSignature,
+    )
+    from datatrove.pipeline.filters import LambdaFilter
+    from datatrove.pipeline.readers import JsonlReader
+    from datatrove.pipeline.writers import JsonlWriter
+
+    d = lambda *p: os.path.join(work, *p)
+    run = lambda stage, steps, n: LocalPipelineExecutor(pipeline=steps, tasks=n, workers=min(n, tasks), logging_dir=d("logs", stage)).run()
+    # The rows that `ferrotensor data` takes in: broken text out, in every stage that reads them.
+    usable = lambda: LambdaFilter(lambda doc: not broken(doc.text))
+    exact = ExactDedupConfig(content_getter=lambda doc: simplify_text(doc.text, cfg))
+    minhash = MinhashConfig(norm_config=cfg)
+    per_bucket = max(1, tasks // minhash.num_buckets)
+    run("exact1", [JsonlReader(inputs), usable(), ExactDedupSignature(d("exact_sigs"), config=exact)], tasks)
+    run("exact2", [ExactFindDedups(d("exact_sigs"), d("exact_dups"), config=exact)], 1)
+    run("exact3", [JsonlReader(inputs), usable(), ExactDedupFilter(d("exact_dups"), config=exact), JsonlWriter(d("exact_out"), compression=None)], tasks)
+    run("minhash1", [JsonlReader(d("exact_out")), MinhashDedupSignature(d("sigs"), config=minhash, language="eng")], tasks)
+    run("minhash2", [MinhashDedupBuckets(d("sigs"), d("buckets"), config=minhash)], minhash.num_buckets * per_bucket)
+    run("minhash3", [MinhashDedupCluster(d("buckets"), d("remove"), config=minhash)], 1)
+    run("minhash4", [JsonlReader(d("exact_out")), MinhashDedupFilter(d("remove")), JsonlWriter(d("final"), compression=None)], tasks)
+
+
+def timing(binary, work, runs, tasks, *paths):
+    """Both tools in turns on the same files, DataTrove with TASKS tasks; one JSON line a run."""
+    import platform
+
+    cores = len(os.sched_getaffinity(0))
+    model = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.processor())
+    inputs = os.path.dirname(os.path.abspath(paths[0]))
+    assert all(os.path.dirname(os.path.abspath(p)) == inputs for p in paths), "the files must share one folder"
+    for i in range(int(runs)):
+        for tool in ("datatrove", "ferrotensor"):
+            out = os.path.join(work, f"{tool}-{i}")
+            if tool == "datatrove":
+                command = [sys.executable, "-I", os.path.abspath(__file__), "datatrove-pipeline", out, inputs, tasks]
+            else:
+                command = [binary, "data", *paths, "--out", out, "--json"]
+            seconds, mib = measured(command)
+            print(json.dumps({"tool": tool, "run": i, "seconds": round(seconds, 2), "peak_mib": round(mib), "tasks": int(tasks), "cores": cores, "cpu": model, "files": len(paths)}), flush=True)
+
+
 def words(path, out):
     tokenizer = load_word_tokenizer("eng")
     with open(out, "w", encoding="utf-8") as f:
@@ -303,6 +407,14 @@ def main():
     command, *args = sys.argv[1:]
     if command == "run":
         run(*args)
+    elif command == "time":
+        timing(*args)
+    elif command == "measure":
+        seconds, mib = measured(args)
+        print(json.dumps({"command": args, "seconds": round(seconds, 2), "peak_mib": round(mib)}), flush=True)
+    elif command == "datatrove-pipeline":
+        work, inputs, tasks = args
+        datatrove_pipeline(work, inputs, int(tasks), DOCUMENTS)
     elif command == "words":
         words(*args)
     elif command == "words-fuzz":
@@ -311,4 +423,5 @@ def main():
         sys.exit(__doc__)
 
 
-main()
+if __name__ == "__main__":
+    main()
