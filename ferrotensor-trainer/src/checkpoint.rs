@@ -693,6 +693,14 @@ pub struct TrainingState {
     /// before the field existed reads as `f32`.
     #[serde(default = "default_precision")]
     pub precision: String,
+    /// Number of rows held out from `--data` via `--hold-out`; absent when none
+    /// were held out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_out: Option<usize>,
+    /// Digest of the held-out rows from `--hold-out`, so a resume can check
+    /// that the same rows are held out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_out_digest: Option<u64>,
 }
 
 /// Which frozen base weights a run stored at 4 bits, so it can be repeated.
@@ -741,6 +749,8 @@ impl TrainingState {
             q4_weights: None,
             lora_plus_ratio: 1.0,
             precision: default_precision(),
+            hold_out: None,
+            hold_out_digest: None,
         }
     }
 
@@ -1186,6 +1196,18 @@ mod tests {
         let old: TrainingState =
             serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
         assert_eq!(old.q4_weights, None);
+        assert_eq!(old.hold_out, None);
+        assert_eq!(old.hold_out_digest, None);
+
+        let mut held = state.clone();
+        held.hold_out = Some(200);
+        held.hold_out_digest = Some(0x1234_5678_9abc_def0);
+        let held_json = serde_json::to_value(&held).unwrap();
+        assert_eq!(held_json["hold_out"], 200);
+        assert_eq!(held_json["hold_out_digest"], 0x1234_5678_9abc_def0u64);
+        let held_back: TrainingState = serde_json::from_value(held_json).unwrap();
+        assert_eq!(held_back.hold_out, Some(200));
+        assert_eq!(held_back.hold_out_digest, Some(0x1234_5678_9abc_def0));
     }
 
     #[test]
