@@ -1339,7 +1339,7 @@ mod tests {
         ) -> f64 {
             // In the 2-hop FFN, re-quantizing SwiGLU activations from f32 vs f64 to f16
             // can cross an f16 boundary on 1 element (~3.1e-5: 3.118e-5 measured on H100 NVL,
-            // 3.068e-5 on DX12 WARP TowardZero), whereas NearestEven software Vulkan stays <= 1.681e-5.
+            // 3.069e-5 on DX12 WARP TowardZero), whereas NearestEven software Vulkan stays <= 1.681e-5.
             match (self, rounding) {
                 (Self::HardwareCoop, _)
                 | (Self::EmulatedCoop, crate::engine::coop::emulate::tests::Rounding::TowardZero) => {
@@ -1363,12 +1363,12 @@ mod tests {
 
         fn exact_ceiling_for(self, rounding: crate::engine::coop::emulate::tests::Rounding) -> f64 {
             // Truncation toward zero incurs up to 1 ULP per f16 conversion instead of
-            // 0.5 ULP, measuring 1.70e-3..2.12e-3 across 2 matmul hops against unrounded f64.
+            // 0.5 ULP, measuring 1.25e-3..1.88e-3 on DX12 WARP across 2 matmul hops against unrounded f64.
             match (self, rounding) {
                 (
                     Self::HardwareCoop | Self::EmulatedCoop,
                     crate::engine::coop::emulate::tests::Rounding::TowardZero,
-                ) => 3.2e-3,
+                ) => 2.8e-3,
                 _ => self.exact_ceiling(),
             }
         }
