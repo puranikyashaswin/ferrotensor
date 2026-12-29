@@ -64,6 +64,7 @@ pub async fn run(args: ChatArgs) -> Result<()> {
         return Err(unmet("--fast is for qwen4_moe models only"));
     }
     let base = load_base(&args.model, KernelTiming::Off).await?;
+    base.engine.enable_inference_coop_quant();
     let tokenizer = &base.tokenizer;
     if !tokenizer.has_any_chat_template() {
         return Err(unmet(

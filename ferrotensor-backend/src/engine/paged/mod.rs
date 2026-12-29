@@ -8,12 +8,14 @@
 //! its sequence stands and where its pages are. One such table serves every layer
 //! with the same attention window.
 
+mod blocks;
 mod shaders;
 
 pub use shaders::PAGE;
 
 use super::{grid, groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel, RopeFreqs};
 use crate::{DType, UnifiedTensor, WgpuContext};
+use blocks::BlockShape;
 use shaders::{rows_source, selected_source, Variant};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -100,8 +102,21 @@ pub struct PagedRows {
     /// The rows and then the pages they see (see paged_attention.wgsl).
     table: UnifiedTensor,
     passes: Vec<Pass>,
+    /// The rows and pages as the host made them.
+    host: (Vec<[u32; 4]>, Vec<[u32; 4]>),
     /// Per-sequence spans as passed to [`Self::new`].
     spans: Vec<PagedRowSpan>,
+    /// The table with the pages sorted for the two kernels, by the rows that a workgroup
+    /// of paged_blocks.wgsl takes.
+    sorted: Mutex<HashMap<u32, Arc<Sorted>>>,
+}
+
+/// The table of a step for the kernel of paged_attention.wgsl and that of
+/// paged_blocks.wgsl.
+struct Sorted {
+    table: UnifiedTensor,
+    /// Of each pass, the first entry and how many there are for the one and the other.
+    passes: Vec<[(u32, u32); 2]>,
 }
 
 /// The table of a step before it goes to the device.
@@ -277,8 +292,38 @@ impl PagedRows {
             places: UnifiedTensor::from_u32(ctx, &table.places, &[rows, 2]),
             table: UnifiedTensor::from_u32(ctx, &words, &[entries, 4]),
             passes,
+            host: (table.rows, table.items),
             spans: host_spans,
+            sorted: Mutex::default(),
         })
+    }
+
+    /// The table with the pages sorted for workgroups of `most` rows.
+    fn sorted(&self, ctx: &WgpuContext, most: u32) -> Arc<Sorted> {
+        let mut cache = self.sorted.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = cache.entry(most).or_insert_with(|| {
+            let (rows, items) = &self.host;
+            let mut words: Vec<[u32; 4]> = rows.clone();
+            let mut passes = Vec::with_capacity(self.passes.len());
+            for pass in &self.passes {
+                // The entries of a pass are counted from the first row of the table.
+                let first = pass.items.0 as usize - rows.len();
+                let of = &items[first..first + pass.items.1 as usize];
+                let (single, blocks) = blocks::sort(of, most);
+                let mut add = |entries: &[[u32; 4]]| {
+                    let first = words.len() as u32;
+                    words.extend_from_slice(entries);
+                    (first, entries.len() as u32)
+                };
+                passes.push([add(&single), add(&blocks)]);
+            }
+            let flat: Vec<u32> = words.iter().flatten().copied().collect();
+            Arc::new(Sorted {
+                table: UnifiedTensor::from_u32(ctx, &flat, &[words.len(), 4]),
+                passes,
+            })
+        });
+        Arc::clone(made)
     }
 
     /// The rows of the step.
@@ -357,10 +402,19 @@ type Built<T> = Option<Arc<T>>;
 #[derive(Default)]
 pub(super) struct PagedKernels {
     attention: Mutex<HashMap<Variant, Built<AttentionKernels>>>,
+    /// For rows that share their pages, on cooperative matrices.
+    blocks: Mutex<HashMap<BlockShape, Built<Kernel>>>,
     /// For a cache in f32 and in f16.
     rows: [OnceLock<Built<RowKernels>>; 2],
     /// For selected-key attention over an f32 or f16 paged cache.
     selected: [OnceLock<Built<SelectedKernels>>; 2],
+}
+
+fn paged_blocks_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
 }
 
 impl ComputeEngine {
@@ -394,6 +448,51 @@ impl ComputeEngine {
                     .map(Arc::new)
             })
             .clone()
+    }
+
+    /// The kernel for rows that share their pages, and the rows it takes at once: on a
+    /// device whose cooperative matrices the products run on, for a cache in f16.
+    /// Opt-in via `FERROTENSOR_PAGED_BLOCKS=1|on|true` while hardware shape validation
+    /// is completed.
+    fn paged_block_kernel(
+        &self,
+        ctx: &WgpuContext,
+        shape: (usize, usize, usize),
+        half: bool,
+    ) -> Option<(Arc<Kernel>, u32)> {
+        if !paged_blocks_enabled(std::env::var("FERROTENSOR_PAGED_BLOCKS").ok().as_deref()) {
+            return None;
+        }
+        self.paged_block_kernel_for_shape(ctx, shape, half)
+    }
+
+    fn paged_block_kernel_for_shape(
+        &self,
+        ctx: &WgpuContext,
+        (heads, kv_heads, head_dim): (usize, usize, usize),
+        half: bool,
+    ) -> Option<(Arc<Kernel>, u32)> {
+        let shape = BlockShape::of(heads / kv_heads.max(1), head_dim)?;
+        let routed = self.coop_matmul_active() && self.coop_sixteen();
+        if !half || !routed || shape.workgroup_bytes() > self.small_m_max_bytes {
+            return None;
+        }
+        let mut cache = self
+            .paged
+            .blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let built = cache.entry(shape).or_insert_with(|| {
+            let src = self.coop_text(shape.source());
+            ctx.catch_errors(|| ctx.shader_checks().module(&ctx.device, "paged_blocks", src))
+                .and_then(|module| {
+                    ctx.catch_errors(|| Kernel::new(ctx, &module, "paged_attention_blocks"))
+                })
+                .map_err(|e| log::warn!("this device attends row by row: {e}"))
+                .ok()
+                .map(Arc::new)
+        });
+        built.clone().map(|kernel| (kernel, shape.rows()))
     }
 
     fn paged_row_kernels(&self, ctx: &WgpuContext, half: bool) -> Result<&RowKernels, String> {
@@ -515,6 +614,37 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         most: Option<u32>,
     ) -> Result<(), String> {
+        self.paged_attention_impl(ctx, rows, q, (k, v, kv_heads), out, most, false)
+    }
+
+    /// Like [`paged_attention`](Self::paged_attention), forcing the cooperative block
+    /// kernel when the device and shape support it, for shader tests.
+    ///
+    /// # Errors
+    /// As [`paged_attention`](Self::paged_attention).
+    #[doc(hidden)]
+    pub fn paged_attention_with_blocks(
+        &self,
+        ctx: &WgpuContext,
+        rows: &PagedRows,
+        q: &UnifiedTensor,
+        (k, v, kv_heads): (&UnifiedTensor, &UnifiedTensor, usize),
+        out: &UnifiedTensor,
+    ) -> Result<(), String> {
+        self.paged_attention_impl(ctx, rows, q, (k, v, kv_heads), out, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_impl(
+        &self,
+        ctx: &WgpuContext,
+        rows: &PagedRows,
+        q: &UnifiedTensor,
+        (k, v, kv_heads): (&UnifiedTensor, &UnifiedTensor, usize),
+        out: &UnifiedTensor,
+        most: Option<u32>,
+        force_blocks: bool,
+    ) -> Result<(), String> {
         let (heads, head_dim) = (rows.heads, rows.head_dim);
         rows.holds("the queries", q, heads * head_dim)?;
         rows.holds("the attention's output", out, heads * head_dim)?;
@@ -526,41 +656,63 @@ impl ComputeEngine {
             .paged_attention_kernels(ctx, variant)
             .ok_or_else(refused)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        for pass in &rows.passes {
-            let params = uniform(
-                ctx,
-                bytemuck::cast_slice(&[
-                    to_u32(heads)?,
-                    to_u32(kv_heads)?,
-                    parts,
-                    scale.to_bits(),
-                    pass.rows.0,
-                    pass.items.0,
-                    0,
-                    0,
-                ]),
-            );
+        let blocks = match most {
+            None if force_blocks => self.paged_block_kernel_for_shape(ctx, shape, half),
+            None => self.paged_block_kernel(ctx, shape, half),
+            Some(_) => None,
+        };
+        let blocks = blocks.map(|(kernel, most)| (kernel, rows.sorted(ctx, most)));
+        for (number, pass) in rows.passes.iter().enumerate() {
+            let params = |first: u32| -> Result<_, String> {
+                Ok(uniform(
+                    ctx,
+                    bytemuck::cast_slice(&[
+                        to_u32(heads)?,
+                        to_u32(kv_heads)?,
+                        parts,
+                        scale.to_bits(),
+                        pass.rows.0,
+                        first,
+                        0,
+                        0,
+                    ]),
+                ))
+            };
             let slots = pass.slots as usize * heads;
             let part = UnifiedTensor::empty(ctx, &[slots, head_dim]);
             let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
             let ml = UnifiedTensor::empty(ctx, &[slots, 2]);
-            if pass.items.1 > 0 {
+            let split = |kernel: &Kernel, table: &UnifiedTensor, items: (u32, u32), parts: u32| {
+                if items.1 == 0 {
+                    return Ok(());
+                }
                 let split_x = u32::try_from(kv_heads)
                     .ok()
                     .and_then(|h| h.checked_mul(parts))
                     .ok_or_else(|| format!("kv_heads {kv_heads} * parts {parts} overflows u32"))?;
-                check_workgroups(split_x, pass.items.1, 1, max_wg)?;
+                check_workgroups(split_x, items.1, 1, max_wg)?;
+                let params = params(items.0)?;
                 let entries: [(u32, &dyn Arg); 7] = [
                     (0, q.buffer()),
                     (1, k.buffer()),
                     (2, v.buffer()),
-                    (3, rows.table.buffer()),
+                    (3, table.buffer()),
                     (4, part.buffer()),
                     (5, ml.buffer()),
                     (6, &params),
                 ];
-                self.run(ctx, &kernels.split, &entries, (split_x, pass.items.1, 1));
+                self.run(ctx, kernel, &entries, (split_x, items.1, 1));
+                Ok::<(), String>(())
+            };
+            match &blocks {
+                Some((kernel, sorted)) => {
+                    let [single, shared] = sorted.passes[number];
+                    split(&kernels.split, &sorted.table, single, parts)?;
+                    split(kernel, &sorted.table, shared, 1)?;
+                }
+                None => split(&kernels.split, &rows.table, pass.items, parts)?,
             }
+            let params = params(pass.items.0)?;
             let reduce: [(u32, &dyn Arg); 5] = [
                 (3, rows.table.buffer()),
                 (4, part.buffer()),
@@ -1085,5 +1237,143 @@ mod tests {
         // 65536 workgroups exceeds a 65535 per-dimension limit.
         assert!(check_workgroups(65_536, 1, 1, 65_535).is_err());
         assert!(check_workgroups(2, 8_192, 1, 65_535).is_ok());
+    }
+
+    #[test]
+    fn paged_blocks_flag_is_opt_in() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("yes"),
+        ] {
+            assert!(
+                !super::paged_blocks_enabled(off),
+                "expected off for {off:?}"
+            );
+        }
+        for on in [
+            Some("1"),
+            Some(" 1 "),
+            Some("on"),
+            Some("ON"),
+            Some("true"),
+            Some(" True "),
+        ] {
+            assert!(super::paged_blocks_enabled(on), "expected on for {on:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rows_that_share_pages_match_on_coop_sixteen_or_emulated() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let Some(engine) = crate::ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            return;
+        };
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        for (heads, kv_heads, head_dim, window) in [
+            (32usize, 32usize, 64usize, None),
+            (32, 8, 64, None),
+            (32, 2, 128, None),
+            (32, 8, 128, Some(16)),
+        ] {
+            if !super::paged_blocks_enabled(
+                std::env::var("FERROTENSOR_PAGED_BLOCKS").ok().as_deref(),
+            ) {
+                assert!(
+                    engine
+                        .paged_block_kernel(&ctx, (heads, kv_heads, head_dim), true)
+                        .is_none(),
+                    "paged_block_kernel must stay opt-in unless FERROTENSOR_PAGED_BLOCKS enables it"
+                );
+            }
+            assert!(
+                engine
+                    .paged_block_kernel_for_shape(&ctx, (heads, kv_heads, head_dim), true)
+                    .is_some(),
+                "paged_block_kernel_for_shape must be active for ({heads}, {kv_heads}, {head_dim})"
+            );
+            let kv_shape = [4, kv_heads, PAGE, head_dim];
+            // Pre-populate every slot (0..128) with non-zero values to simulate reused pages.
+            let k = crate::UnifiedTensor::from_f32_as_f16(
+                &ctx,
+                &values(kv_shape.iter().product(), 41),
+                &kv_shape,
+            );
+            let v = crate::UnifiedTensor::from_f32_as_f16(
+                &ctx,
+                &values(kv_shape.iter().product(), 42),
+                &kv_shape,
+            );
+            let block_span = [PagedSpan {
+                block: true,
+                ..span(24, 13, 0, &[1])
+            }];
+            let spans_list: &[&[PagedSpan<'_>]] = &[
+                &[span(0, 16, 0, &[0])],
+                &[span(0, 37, 0, &[0])],
+                &[span(24, 13, 0, &[1])],
+                &[span(0, 140, 0, &[0, 1])],
+                &block_span,
+                &[
+                    span(0, 39, 0, &[0]),
+                    span(24, 13, 0, &[1]),
+                    span(25, 16, 0, &[2]),
+                ],
+            ];
+            for spans in spans_list {
+                let rows = super::PagedRows::new(&ctx, spans, window, (heads, head_dim))
+                    .expect("paged rows");
+                let q_shape = [rows.len(), heads * head_dim];
+                let q =
+                    crate::UnifiedTensor::new(&ctx, &values(q_shape[0] * q_shape[1], 43), &q_shape);
+                let run = |most: Option<u32>| {
+                    let out = crate::UnifiedTensor::zeros(&ctx, &q_shape);
+                    engine
+                        .paged_attention_impl(
+                            &ctx,
+                            &rows,
+                            &q,
+                            (&k, &v, kv_heads),
+                            &out,
+                            most,
+                            most.is_none(),
+                        )
+                        .expect("paged attention");
+                    pollster::block_on(out.to_vec_widened(&ctx)).expect("readback")
+                };
+                let (got, want) = (run(None), run(Some(16)));
+                assert!(
+                    got.iter().all(|x| x.is_finite()) && want.iter().all(|x| x.is_finite()),
+                    "non-finite output for ({heads}, {kv_heads}, {head_dim}) rows {}",
+                    rows.len()
+                );
+                let peak = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+                    / peak;
+                assert!(
+                    err < 2e-3,
+                    "shape ({heads}, {kv_heads}, {head_dim}) rows {}: rel err {err:.3e}",
+                    rows.len()
+                );
+            }
+        }
     }
 }

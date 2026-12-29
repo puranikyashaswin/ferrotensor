@@ -586,6 +586,75 @@ mod tests {
         }
     }
 
+    /// Rows that share their pages, a part of a prompt and a block that sees itself
+    /// whole, beside rows that share none, get what the kernel for single rows gives.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn rows_that_share_pages_attend_as_they_would_one_by_one() {
+        use crate::{DType, PagedRows, PagedSpan, PAGE};
+        let Some((ctx, engine)) = engine() else {
+            return;
+        };
+        for (heads, kv_heads, head_dim, window) in [
+            (32, 2, 128, None),
+            (32, 8, 128, Some(300)),
+            (4, 4, 64, Some(140)),
+        ] {
+            let pages = 9;
+            let shape = [pages, kv_heads, PAGE, head_dim];
+            let cache = |seed| {
+                let v = values(shape.iter().product(), seed);
+                UnifiedTensor::from_f32_as_f16(&ctx, &v, &shape)
+            };
+            let (k, v) = (cache(31), cache(32));
+            let span = |position, rows, first_page, pages, block| PagedSpan {
+                position,
+                rows,
+                first_page,
+                pages,
+                block,
+            };
+            let spans = [
+                span(250, 13, 0, &[5, 2, 7][..], false),
+                span(40, 1, 0, &[1], false),
+                span(380, 16, 0, &[3, 0, 8, 1], true),
+                span(127, 2, 0, &[4, 6], false),
+            ];
+            let rows = PagedRows::new(&ctx, &spans, window, (heads, head_dim)).expect("rows");
+            let shape = [rows.len(), heads * head_dim];
+            let q = values(shape[0] * shape[1], 33);
+            let q = UnifiedTensor::new(&ctx, &q, &shape);
+            let run = |most: Option<u32>| {
+                let out = UnifiedTensor::zeros(&ctx, &shape);
+                match most {
+                    None => engine.paged_attention_with_blocks(
+                        &ctx,
+                        &rows,
+                        &q,
+                        (&k, &v, kv_heads),
+                        &out,
+                    ),
+                    Some(_) => engine.paged_attention_in_parts(
+                        &ctx,
+                        &rows,
+                        &q,
+                        (&k, &v, kv_heads),
+                        &out,
+                        most,
+                    ),
+                }
+                .expect("the kernels run");
+                pollster::block_on(out.to_vec(&ctx)).expect("a readback")
+            };
+            let one_by_one: Vec<f64> = run(Some(16)).iter().map(|v| f64::from(*v)).collect();
+            let err = error(&run(None), &one_by_one);
+            eprintln!("{heads} heads on {kv_heads} of {head_dim}: within {err:.2e}");
+            // The queries and the weights are rounded to f16.
+            assert!(err < 2e-3, "{err}");
+            assert_eq!(k.dtype, DType::FP16);
+        }
+    }
+
     #[test]
     fn a_kernel_loses_its_cooperative_matrices_and_nothing_else() {
         use super::super::{coop_key, source, LoaderKind, WeightKind};

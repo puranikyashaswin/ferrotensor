@@ -2,6 +2,7 @@
 //!
 //! Loads and uses the tokenizer.json from the model directory.
 
+use ferrotensor_backend::{TopAsk, TopRow};
 use serde::Deserialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -573,6 +574,14 @@ impl Tokenizer {
     #[must_use]
     pub fn has_released_chat_template(&self) -> bool {
         self.released_template.is_some()
+    }
+
+    /// Returns the parsed released Jinja chat template and its raw source, if present.
+    #[must_use]
+    pub fn released_chat_template(&self) -> Option<(&crate::chat_template::ChatTemplate, &str)> {
+        self.released_template
+            .as_ref()
+            .map(|(t, s)| (t, s.as_str()))
     }
 
     /// Whether the tokenizer has either a released Jinja chat template or
@@ -1234,6 +1243,7 @@ fn config_eos_token_ids_from(text: &str) -> Vec<u32> {
 ///
 /// `temperature <= 0` means greedy decoding. `top_k == 0` and
 /// `top_p >= 1` disable the respective filters.
+#[derive(Clone)]
 pub struct Sampler {
     /// Softmax temperature.
     pub temperature: f32,
@@ -1242,6 +1252,8 @@ pub struct Sampler {
     /// Keep the smallest set of tokens whose probability reaches `top_p`.
     pub top_p: f32,
     rng: rand::rngs::StdRng,
+    /// A number that was drawn for the current token and is not used yet.
+    drawn: Option<f32>,
 }
 
 impl Default for Sampler {
@@ -1263,7 +1275,96 @@ impl Sampler {
             top_k,
             top_p,
             rng,
+            drawn: None,
         }
+    }
+
+    /// The next number in `0..1`, or the one drawn before for the same token.
+    fn draw(&mut self) -> f32 {
+        use rand::Rng;
+        let drawn = self.drawn.take();
+        drawn.unwrap_or_else(|| self.rng.gen::<f32>())
+    }
+
+    /// What this sampler needs of a row for [`sample_top`](Self::sample_top), or
+    /// `None` when it needs the whole row.
+    pub fn ask(&self) -> Option<TopAsk> {
+        let values = match (self.is_greedy(), self.top_k) {
+            (true, _) => 1,
+            // Enough for most rows, and a row where it is not is read whole.
+            (false, 0) => 100,
+            (false, k) => k,
+        };
+        (values <= 256).then_some(TopAsk {
+            values,
+            temperature: self.temperature,
+        })
+    }
+
+    /// [`sample`](Self::sample) from the largest values of a row of `size` logits,
+    /// found with [`ask`](Self::ask): the token `sample` gives for the whole row, or
+    /// `None` when these values do not decide it (or contain non-finite logits).
+    /// When returning `None` after drawing a random number, that draw is cached so
+    /// the immediate fallback call to [`sample`](Self::sample) draws for the same token.
+    pub fn sample_top(&mut self, row: &TopRow, size: usize) -> Option<u32> {
+        let entries = &row.entries;
+        let &(best, max) = entries.first()?;
+        if entries.iter().any(|(_, x)| !x.is_finite()) {
+            return None;
+        }
+        if self.is_greedy() {
+            return Some(best);
+        }
+        let all = entries.len() >= size;
+        let keep = if self.top_k > 0 {
+            self.top_k
+        } else {
+            usize::MAX
+        };
+        if self.top_k > entries.len() && !all {
+            return None;
+        }
+        let mut probs: Vec<f32> = entries
+            .iter()
+            .take(keep)
+            .map(|(_, x)| ((x - max) / self.temperature).exp())
+            .collect();
+        let whole = all || self.top_k > 0;
+        let total = if whole { probs.iter().sum() } else { row.total };
+        if !total.is_finite() || total <= 0.0 {
+            return None;
+        }
+        probs.iter_mut().for_each(|p| *p /= total);
+        let mut mass = 1.0;
+        if self.top_p < 1.0 {
+            let mut cumsum = 0.0;
+            let reached = probs.iter().position(|p| {
+                cumsum += p;
+                cumsum >= self.top_p
+            });
+            match reached {
+                Some(last) => probs.truncate(last + 1),
+                None if whole => {}
+                None => return None,
+            }
+            mass = probs.iter().sum();
+        } else if whole {
+            mass = probs.iter().sum();
+        }
+        let r = self.draw();
+        let mut left = r * mass;
+        for (&(id, _), &p) in entries.iter().zip(&probs) {
+            if left < p {
+                return Some(id);
+            }
+            left -= p;
+        }
+        if whole || self.top_p < 1.0 {
+            return Some(entries[probs.len() - 1].0);
+        }
+        // The token is one of those that are not here.
+        self.drawn = Some(r);
+        None
     }
 
     /// Whether [`sample`](Self::sample) returns the [`argmax`] of the logits.
@@ -1273,7 +1374,6 @@ impl Sampler {
 
     /// Pick a token id from one row of logits.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        use rand::Rng;
         if logits.is_empty() {
             return 0;
         }
@@ -1281,7 +1381,7 @@ impl Sampler {
         if self.is_greedy() || logits.iter().all(|v| v.is_nan()) {
             return argmax(logits);
         }
-        let u = self.rng.gen::<f32>();
+        let u = self.draw();
         self.token_at(logits, u)
     }
 
@@ -1412,6 +1512,71 @@ pub fn argmax(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The largest values of `logits` as the GPU finds them.
+    fn top(logits: &[f32], values: usize, temperature: f32) -> TopRow {
+        let mut entries: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).collect();
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+        let max = entries[0].1;
+        let total = logits.iter().map(|x| ((x - max) / temperature).exp()).sum();
+        entries.truncate(values);
+        TopRow { entries, total }
+    }
+
+    #[test]
+    fn a_token_from_the_largest_values_is_the_one_from_the_whole_row() {
+        // The settings, and whether a hundred values always decide the token.
+        for (temperature, top_k, top_p, decides) in [
+            (0.0, 0, 1.0, true),
+            (1.0, 64, 0.95, true),
+            (0.7, 5, 1.0, true),
+            (1.0, 1, 0.5, true),
+            (0.5, 0, 0.9, true),
+            (1.0, 0, 1.0, false),
+            (2.0, 0, 0.95, false),
+        ] {
+            let mut whole = Sampler::new(temperature, top_k, top_p, Some(7));
+            let mut few = Sampler::new(temperature, top_k, top_p, Some(7));
+            let ask = few.ask();
+            assert!(ask.is_some(), "a hundred values will do");
+            let (values, least) = ask.map_or((0, 0.0), |a| (a.values, a.temperature.max(1e-3)));
+            let mut fell_back = 0;
+            for round in 0..400_u32 {
+                let logits: Vec<f32> = (0..3000_u32)
+                    .map(|i| {
+                        let x = (i * 7919 + round * 104_729) % 10_007;
+                        (x as f32 / 10_007.0).powi(8) * 9.0
+                    })
+                    .collect();
+                let row = top(&logits, values, least);
+                let got = few.sample_top(&row, logits.len()).unwrap_or_else(|| {
+                    fell_back += 1;
+                    few.sample(&logits)
+                });
+                assert_eq!(got, whole.sample(&logits), "{temperature} {top_k} {top_p}");
+            }
+            assert_eq!(fell_back == 0, decides, "{fell_back} of 400 read whole");
+        }
+        assert!(Sampler::new(1.0, 1000, 1.0, None).ask().is_none());
+        // Fewer tokens than top_k asks for.
+        let mut s = Sampler::new(1.0, 50, 1.0, Some(1));
+        let row = top(&[0.0, 5.0, 1.0], 50, 1.0);
+        assert!(s.sample_top(&row, 3).is_some());
+        // Non-finite logits fall back to full-row sampling without returning a stale entry.
+        let mut s = Sampler::new(1.0, 50, 1.0, Some(1));
+        for bad in [
+            TopRow {
+                entries: vec![(0, f32::NAN), (1, f32::NAN)],
+                total: f32::NAN,
+            },
+            TopRow {
+                entries: vec![(0, f32::INFINITY), (1, 0.0)],
+                total: f32::INFINITY,
+            },
+        ] {
+            assert_eq!(s.sample_top(&bad, 2), None);
+        }
+    }
 
     #[test]
     fn greedy_picks_argmax() {
