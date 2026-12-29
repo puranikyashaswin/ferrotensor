@@ -470,7 +470,11 @@ impl Conversations {
         prompt: &[u32],
         total: usize,
     ) -> Result<Begin, Refused> {
-        let need = self.book.need(total.max(prompt.len()));
+        let total = total.max(prompt.len());
+        let need = self.book.need(total);
+        if total > self.limits.context {
+            return Err(Refused::TooLong(need));
+        }
         let want = self.grown(&need);
         if want != self.book.pages() {
             self.cache.grow(engine, &want);
@@ -539,6 +543,9 @@ impl Conversations {
         engine: &ComputeEngine,
         parts: &mut [Part<'_>],
     ) -> Result<Option<Tensor>, String> {
+        for part in parts.iter() {
+            self.book.goes_on(part.sequence, part.ids.len())?;
+        }
         for part in parts.iter_mut() {
             self.book.extend(part.sequence, part.ids.len());
         }

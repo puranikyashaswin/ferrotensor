@@ -159,6 +159,8 @@ pub struct Sequence {
     seen: [usize; 2],
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
+    /// The most positions it was begun for.
+    total: usize,
     /// The tokens of its prompt.
     prompt: usize,
     /// The number of this turn, and of the one before it in the conversation.
@@ -411,6 +413,7 @@ impl PageBook {
             states: None,
             seen: [0; 2],
             reserved: need,
+            total: total.max(prompt.len()),
             prompt: prompt.len(),
             turn: self.clock,
             before: None,
@@ -542,6 +545,31 @@ impl PageBook {
                 places.push(Some(self.take(g)));
             }
         }
+    }
+
+    /// Whether `sequence` can take `rows` more tokens in one step with the pages that
+    /// [`begin`](Self::begin) reserved for it.
+    ///
+    /// # Errors
+    /// A sentence when it cannot.
+    pub fn goes_on(&self, sequence: &Sequence, rows: usize) -> Result<(), String> {
+        if sequence.places.len() != self.groups.len() {
+            return Err("a sequence was not begun in this cache".into());
+        }
+        let total = sequence.len() + rows;
+        if total > sequence.total {
+            return Err(format!(
+                "a sequence begun for {} positions cannot go on to {total}",
+                sequence.total
+            ));
+        }
+        if rows > self.chunk && self.groups.iter().any(|g| g.window.is_some()) {
+            return Err(format!(
+                "a part of {rows} tokens is more than the {} of a step",
+                self.chunk
+            ));
+        }
+        Ok(())
     }
 
     /// Releases every page of `sequence` past its committed length (`sequence.len()`),

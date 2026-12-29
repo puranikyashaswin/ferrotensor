@@ -143,7 +143,7 @@ impl TopRow {
         rows.iter()
             .map(|row| {
                 let found = row[0].to_bits() as usize;
-                if found > ENTRIES {
+                if found == 0 || found > ENTRIES {
                     return None;
                 }
                 let (pairs, _) = row[2..2 + 2 * found].as_chunks::<2>();
