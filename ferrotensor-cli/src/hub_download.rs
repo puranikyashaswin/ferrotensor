@@ -217,9 +217,9 @@ impl HubModel {
             if e.kind() == std::io::ErrorKind::NotFound {
                 unmet(format!(
                     "model {id} is not in the Hugging Face cache {cache}, and the program `hf` that \
-                     downloads it is not installed; install it with `pipx install \
-                     \"huggingface_hub[cli]\"` and run this command again, or fetch the model \
-                     yourself with `hf download {id}`",
+                     downloads it was not found on the search path; install it with `pipx install \
+                     \"huggingface_hub[cli]\"`, let `pipx ensurepath` add its folder to the search \
+                     path, and run this command again in a new terminal",
                     id = self.id,
                     cache = self.cache_dir().display()
                 ))
@@ -232,8 +232,7 @@ impl HubModel {
             .stderr
             .take()
             .map(|pipe| std::thread::spawn(move || read_tail(pipe)));
-        let blobs = self.hub.get_model_path(&self.id).with_file_name("blobs");
-        let before = bytes_in(&blobs);
+        let before = self.bytes_stored();
         let mut said = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait()? {
@@ -242,7 +241,7 @@ impl HubModel {
             std::thread::sleep(Duration::from_millis(50));
             if said.elapsed() >= PROGRESS_EVERY {
                 said = Instant::now();
-                let done = bytes_in(&blobs).saturating_sub(before);
+                let done = self.bytes_stored().saturating_sub(before);
                 eprintln!("{}", progress_line(done, expected));
             }
         };
@@ -254,6 +253,16 @@ impl HubModel {
             return Ok(());
         }
         Err(self.failure(status, revision, &output))
+    }
+
+    /// The bytes in the folders where `hf` keeps the content of files, whole
+    /// or not: `blobs` of the model, and since 2.8 for large files also the
+    /// `blobs/<xx>` that all models share.
+    fn bytes_stored(&self) -> u64 {
+        let own = self.hub.get_model_path(&self.id).with_file_name("blobs");
+        let shared = std::fs::read_dir(self.cache_dir().join("blobs"));
+        let folders = shared.into_iter().flatten().flatten().map(|dir| dir.path());
+        folders.chain([own]).map(|dir| bytes_in(&dir)).sum()
     }
 
     /// The error for a run of `hf` that ended with `status` and printed

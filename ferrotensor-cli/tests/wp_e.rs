@@ -240,6 +240,51 @@ fn a_hub_id_is_downloaded_once_and_only_files_that_are_read() {
     assert_eq!(hub.calls(), calls, "the second run called hf");
 }
 
+/// What the user reads before anything else has to be right for this command,
+/// which downloads where the others do not.
+#[test]
+fn the_help_says_that_a_model_id_is_downloaded() {
+    let hub = Hub::new("wp-e-help");
+    let help = |command: &str| {
+        let out = run(&mut hub.command(&[command, "--help"]));
+        assert_eq!(out.status.code(), Some(0));
+        let words = text(&out.stdout);
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let finetune = help("finetune");
+    for phrase in [
+        "downloaded when the local cache does not have it",
+        "--revision <REVISION>",
+        "--no-merge",
+    ] {
+        assert!(finetune.contains(phrase), "{phrase:?} in {finetune}");
+    }
+    assert!(
+        !finetune.contains("already in the local cache"),
+        "{finetune}"
+    );
+    assert!(help("train").contains("already in the local cache"));
+}
+
+/// Without `hf` nothing is downloaded, and the message has the commands that
+/// help.
+#[test]
+fn without_hf_the_command_says_how_to_get_it() {
+    let hub = Hub::new("wp-e-no-hf");
+    let out = run(hub.finetune(&["--json"]).env("PATH", hub.path("cache")));
+    let json: Value = serde_json::from_slice(&out.stdout).expect("one object");
+    let error = json["error"].as_str().expect("an error");
+    assert_eq!(out.status.code(), Some(2), "{error}");
+    for part in [
+        "org/tiny",
+        "`pipx install \"huggingface_hub[cli]\"`",
+        "`pipx ensurepath`",
+    ] {
+        assert!(error.contains(part), "{part} in {error}");
+    }
+    assert!(names(&hub.path("cache")).is_empty());
+}
+
 /// The command a user types, from an empty cache to the merged model.
 #[test]
 #[ignore = "needs a GPU"]

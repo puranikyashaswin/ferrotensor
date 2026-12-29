@@ -22,7 +22,13 @@ use serde_json::Value;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-/// Options for `ferrotensor finetune`: those of `train` plus the budget.
+/// What `--model` takes here, where it is more than in the other commands.
+pub(crate) const MODEL_HELP: &str = "Hugging Face model id (org/name), downloaded when the local cache \
+     does not have it; or a model directory (config.json, tokenizer.json, *.safetensors), or a file \
+     written by `pack`";
+
+/// Options for `ferrotensor finetune`: those of `train` plus the revision of
+/// the model, the merge and the budget.
 #[derive(Args, Debug)]
 pub struct FinetuneArgs {
     #[command(flatten)]

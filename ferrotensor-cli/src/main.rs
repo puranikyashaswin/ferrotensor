@@ -272,9 +272,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// `train` with the batch size, sequence length, gradient accumulation
-    /// and block checkpointing that `plan` picks for this machine, except
-    /// those given on the command line.
+    /// From a model id and a data file to a fine-tuned model, in one command.
+    ///
+    /// Downloads the model with the `hf` program when the Hugging Face cache
+    /// does not have it, checks model and data, trains a LoRA adapter with the
+    /// batch size, sequence length, gradient accumulation and block
+    /// checkpointing that `plan` picks for this machine (except those given on
+    /// the command line), merges the adapter into OUT/merged and writes a model
+    /// card there as README.md. A second run downloads nothing.
+    #[command(mut_arg("model", |model| model.help(finetune::MODEL_HELP).long_help(None)))]
     Finetune(Box<finetune::FinetuneArgs>),
     /// LoRA fine-tuning (SFT with response-only loss) or LM pretraining.
     Train(Box<TrainArgs>),
