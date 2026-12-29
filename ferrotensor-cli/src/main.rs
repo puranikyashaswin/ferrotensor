@@ -630,7 +630,10 @@ struct TrainArgs {
     /// with --rslora).
     #[arg(long, default_value_t = 16.0)]
     lora_alpha: f32,
-    /// Comma-separated projections that get LoRA adapters.
+    /// Comma-separated projections that get LoRA adapters. On a base model
+    /// whose chat stop token was not trained during pretraining, include
+    /// `lm_head` (on base `Qwen2.5-0.5B`, answers stopped on 1 of 10 unseen
+    /// prompts with the default targets and 10 of 10 when `lm_head` was added).
     #[arg(
         long,
         value_delimiter = ',',

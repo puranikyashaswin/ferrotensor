@@ -4,7 +4,11 @@
 
 Assistant reply borders are taken directly from `transformers`:
 - `return_assistant_tokens_mask=True` where the template marks `{% generation %}`
-- two-turn `apply_chat_template` token-id diff otherwise.
+- `apply_chat_template(..., tokenize=False)` followed by `encode(..., add_special_tokens=True)`
+  for `tinyllama_zephyr_sp` (whose template omits `{{ bos_token }}`, so `transformers`
+  `apply_chat_template(tokenize=True)` drops the leading `<s>` while `encode(...,
+  add_special_tokens=True)`, `llama.cpp`, and SentencePiece keep it)
+- two-turn `apply_chat_template(..., tokenize=True)` token-id diff otherwise.
 
 Usage:
   uv run --with jinja2 --with 'transformers<5' --with 'tokenizers<1' \

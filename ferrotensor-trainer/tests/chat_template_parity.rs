@@ -1018,17 +1018,35 @@ fn shipped_template_slug_stop_markers_and_chatml_bos() {
 }
 
 #[test]
-fn b2_template_without_generation_prompt_refuses_instead_of_training_assistant_header() {
+fn c4_template_without_generation_prompt_strips_header_and_trains() {
     let tok = make_tokenizer_with_template(
         "{% for m in messages %}<|im_start|>{{m.role}}\n{{m.content}}<|im_end|>\n{% endfor %}",
         &["<|im_start|>", "<|im_end|>"],
     );
-    let err = render_sft_row(&tok, "hi", "yo", None).expect_err(
-        "template without generation prompt must refuse instead of training assistant header as reply",
+    let (p, r) = render_sft_row(&tok, "hi", "yo", None)
+        .expect("template without generation prompt must cut assistant header and train whole");
+    assert_eq!(p, tok.encode_chat(None, "hi").unwrap());
+    let decoded = tok.decode(&r).unwrap();
+    assert_eq!(
+        decoded, "yo",
+        "reply must not train the assistant header: got {decoded:?}"
     );
-    assert!(
-        err.contains("generation prompt") || err.contains("assistant header"),
-        "error must explain missing generation prompt / assistant header, got: {err}"
+    let im_start = tok.encode_continuation("<|im_start|>").unwrap()[0];
+    let im_end = tok.encode_continuation("<|im_end|>").unwrap()[0];
+    assert!(!r.contains(&im_start), "reply leaked <|im_start|>: {r:?}");
+    assert_eq!(r.last(), Some(&im_end));
+
+    // Also works when an explicit {% generation %} block marks the reply after the header.
+    let gen_tok = make_tokenizer_with_template(
+        "{% for m in messages %}<|im_start|>{{m.role}}\n{% if m.role == 'assistant' %}{% generation %}{{m.content}}<|im_end|>{% endgeneration %}{% else %}{{m.content}}<|im_end|>{% endif %}\n{% endfor %}",
+        &["<|im_start|>", "<|im_end|>"],
+    );
+    let (gp, gr) = render_sft_row(&gen_tok, "hi", "yo", None).unwrap();
+    assert_eq!(gp, gen_tok.encode_chat(None, "hi").unwrap());
+    assert_eq!(gen_tok.decode(&gr).unwrap(), "yo");
+    assert_eq!(
+        gr.last(),
+        Some(&gen_tok.encode_continuation("<|im_end|>").unwrap()[0])
     );
 
     // Real Mistral v0.3 has no generation prompt and writes only a space before assistant text.
@@ -1062,21 +1080,216 @@ fn b1_response_loss_and_unmatched_closing_think_tag_are_refused() {
         .expect_err("Qwen3.8 must refuse response with closing </think> without opening <think>");
     assert!(err_close_only.contains("</think>"), "{err_close_only}");
 
-    // Closing `</think>` without opening `<think>` is also refused on Qwen3 and DeepSeek-R1-Distill,
-    // while kept verbatim on a non-thinking template such as SmolLM2.
-    let err_q3_close = render_sft_row(&qwen3, "2+2?", "A\n</think>\n\n4", None)
-        .expect_err("Qwen3 must refuse closing </think> without opening <think>");
-    assert!(err_q3_close.contains("</think>"), "{err_q3_close}");
-
-    let ds = load_published_tokenizer("deepseek-ai_DeepSeek-R1-Distill-Qwen-7B", false);
-    let err_ds_close = render_sft_row(&ds, "2+2?", "A\n</think>\n\n4", None)
-        .expect_err("DeepSeek-R1-Distill must refuse closing </think> without opening <think>");
-    assert!(err_ds_close.contains("</think>"), "{err_ds_close}");
-
     let smol = load_published_tokenizer("HuggingFaceTB_SmolLM2-135M-Instruct", false);
     let (_, smol_r) = render_sft_row(&smol, "2+2?", "A\n</think>\n\n4", None)
         .expect("non-thinking template keeps closing </think> verbatim");
     assert_eq!(smol.decode(&smol_r).unwrap(), "A\n</think>\n\n4");
+}
+
+#[test]
+fn c2_c3_deepseek_r1_qwen3_and_all_28_templates_match_develop_row_counts() {
+    // Simulate `develop`'s row acceptance (`encode_chat` + `encode_continuation` + stop token).
+    let develop_accepts_sft = |tok: &Tokenizer, prompt: &str, response: &str, sys: Option<&str>| {
+        tok.encode_chat(sys, prompt).is_ok() && tok.encode_continuation(response).is_ok()
+    };
+
+    // 1. DeepSeek-R1-Distill-Qwen and Qwen3 train closing-tag-only rows
+    //    (normal R1-Distill completion format) and rows containing a second `</think>`, whole,
+    //    matching the baseline 6/6 row count on both families.
+    for (name, stop_marker) in [
+        (
+            "deepseek-ai_DeepSeek-R1-Distill-Qwen-7B",
+            "<｜end▁of▁sentence｜>",
+        ),
+        ("Qwen_Qwen3-8B", "<|im_end|>"),
+    ] {
+        let tok = load_published_tokenizer(name, true);
+        let stop_id = tok.encode_continuation(stop_marker).unwrap()[0];
+        let sft_rows = [
+            ("hi", "yo", None),
+            ("hi", "yo", Some("Be brief.")),
+            (
+                "2+2?",
+                "<think>\ncheck step\n</think>\n\nFINAL_ANS_99",
+                None,
+            ),
+            ("2+2?", "A\n</think>\n\n4", None),
+            ("2+2?", "<think>\nA\n</think>\n\n4 and </think>", None),
+        ];
+        let mut dev_count = 0usize;
+        let mut now_count = 0usize;
+        for (prompt, response, sys) in sft_rows {
+            if develop_accepts_sft(&tok, prompt, response, sys) {
+                dev_count += 1;
+            }
+            let (p, r) = render_sft_row(&tok, prompt, response, sys).unwrap_or_else(|e| {
+                panic!("{name}: failed on response {response:?}: {e}");
+            });
+            now_count += 1;
+            assert_eq!(p, tok.encode_chat(sys, prompt).unwrap(), "{name}");
+            assert_eq!(r.last(), Some(&stop_id), "{name}: {response:?}");
+            let decoded = tok.decode(&r).unwrap();
+            let close_think_id = tok.encode_continuation("</think>").unwrap()[0];
+            let close_count = r.iter().filter(|&&id| id == close_think_id).count();
+            if response == "A\n</think>\n\n4" {
+                assert!(
+                    decoded.contains('A') && decoded.contains('4') && close_count == 1,
+                    "{name}: closing-only row lost text or </think> token: decoded={decoded:?}, close_count={close_count}"
+                );
+            } else if response == "<think>\nA\n</think>\n\n4 and </think>" {
+                assert!(
+                    decoded.contains('A') && decoded.contains("4 and ") && close_count == 2,
+                    "{name}: second-</think> row lost text or </think> tokens: decoded={decoded:?}, close_count={close_count}"
+                );
+            }
+        }
+        // Plus DPO pair (6th row).
+        if develop_accepts_sft(&tok, "hi", "yo", Some("Be brief."))
+            && develop_accepts_sft(&tok, "hi", " no", Some("Be brief."))
+        {
+            dev_count += 1;
+        }
+        assert!(
+            build_preference_pair(&tok, "hi", "yo", " no", Some("Be brief."), true, 1024)
+                .unwrap()
+                .is_some()
+        );
+        now_count += 1;
+        assert_eq!(
+            (dev_count, now_count),
+            (6, 6),
+            "{name}: develop vs now row count must match"
+        );
+    }
+
+    // DeepSeek-R1-Distill also trains closing-tag-only + second `</think>` whole.
+    let ds = load_published_tokenizer("deepseek-ai_DeepSeek-R1-Distill-Qwen-7B", true);
+    let (_, ds_both) = render_sft_row(&ds, "2+2?", "A\n</think>\n\n4 and </think>", None)
+        .expect("R1-Distill trains closing-only + second </think>");
+    let ds_close_id = ds.encode_continuation("</think>").unwrap()[0];
+    let ds_both_decoded = ds.decode(&ds_both).unwrap();
+    assert!(
+        ds_both_decoded.contains('A')
+            && ds_both_decoded.contains("4 and ")
+            && ds_both.iter().filter(|&&id| id == ds_close_id).count() == 2,
+        "R1-Distill closing-only + second </think>: decoded={ds_both_decoded:?}"
+    );
+
+    // 2. Across all 28 published templates: compare develop vs now row counts side by side.
+    let entries = load_published_entries();
+    assert_eq!(entries.len(), 28);
+    let mut total_ord_dev = 0usize;
+    let mut total_ord_now = 0usize;
+    for entry in &entries {
+        let tok = tokenizer_for_published(entry, true);
+        let ord_rows = [("hi", "yo", None), ("hi", "yo", Some("Be brief."))];
+        let mut ord_dev = 0usize;
+        let mut ord_now = 0usize;
+        for (prompt, response, sys) in ord_rows {
+            if develop_accepts_sft(&tok, prompt, response, sys) {
+                ord_dev += 1;
+            }
+            if render_sft_row(&tok, prompt, response, sys).is_ok() {
+                ord_now += 1;
+            }
+        }
+        if develop_accepts_sft(&tok, "hi", "yo", Some("Be brief."))
+            && develop_accepts_sft(&tok, "hi", " no", Some("Be brief."))
+        {
+            ord_dev += 1;
+        }
+        if build_preference_pair(&tok, "hi", "yo", " no", Some("Be brief."), true, 1024)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            ord_now += 1;
+        }
+        assert_eq!(
+            ord_now, ord_dev,
+            "{}: ordinary row count develop={ord_dev} vs now={ord_now}",
+            entry.name
+        );
+        total_ord_dev += ord_dev;
+        total_ord_now += ord_now;
+
+        let think_rows = [
+            "<think>\ncheck step\n</think>\n\nFINAL_ANS_99",
+            "A\n</think>\n\n4",
+            "<think>\nA\n</think>\n\n4 and </think>",
+        ];
+        let think_dev = think_rows
+            .iter()
+            .filter(|r| develop_accepts_sft(&tok, "2+2?", r, None))
+            .count();
+        let think_now = think_rows
+            .iter()
+            .filter(|r| render_sft_row(&tok, "2+2?", r, None).is_ok())
+            .count();
+        let expected_think_now = match entry.name.as_str() {
+            // Default `chat` prompt closes `</think>`, so thinking rows are refused.
+            "Qwen_Qwen3.5-0.8B" | "deepseek-ai_DeepSeek-V3.1" => 0,
+            // Closing-only `A\n</think>\n\n4` would double `</think>` on Qwen3.8.
+            "Qwen_Qwen3.8-27B" => 2,
+            _ => 3,
+        };
+        assert_eq!(think_dev, 3, "{}", entry.name);
+        assert_eq!(
+            think_now, expected_think_now,
+            "{}: thinking rows develop={think_dev} vs now={think_now}",
+            entry.name
+        );
+    }
+    assert_eq!((total_ord_dev, total_ord_now), (84, 84));
+}
+
+#[test]
+fn d_every_content_drop_refusal_branch_is_reached() {
+    // 1. Template reading `reasoning_content` that drops `reasoning_content`.
+    let drops_rc = make_tokenizer_with_template(
+        "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>assistant\n{% if m.reasoning_content is string %}{% endif %}{{ m.content }}<|im_end|>\n{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+    );
+    let err = render_sft_row(
+        &drops_rc,
+        "2+2?",
+        "<think>\nsecret step\n</think>\n\n4",
+        None,
+    )
+    .expect_err("template dropping reasoning_content must be refused");
+    assert!(err.contains("dropped"), "{err}");
+
+    // 2. Template reading `reasoning_content` that drops `content` when reasoning is present.
+    let drops_ans = make_tokenizer_with_template(
+        "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>assistant\n{% if m.reasoning_content is string %}<think>\n{{ m.reasoning_content }}\n</think>{% else %}{{ m.content }}{% endif %}<|im_end|>\n{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+    );
+    let err = render_sft_row(
+        &drops_ans,
+        "2+2?",
+        "<think>\nstep\n</think>\n\nFINAL_4",
+        None,
+    )
+    .expect_err("template dropping answer content must be refused");
+    assert!(err.contains("dropped"), "{err}");
+
+    // 3. Non-reasoning_content template (without `<think>` in prompt) that strips `</think>`.
+    let strips_close = make_tokenizer_with_template(
+        "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>assistant\n{{ m.content.replace('</think>', '') }}<|im_end|>\n{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        &["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+    );
+    let err = render_sft_row(&strips_close, "2+2?", "<think>\nstep\n</think>\n\n4", None)
+        .expect_err("non-rc template stripping </think> must be refused");
+    assert!(err.contains("dropped"), "{err}");
+
+    // 4. Template that drops plain assistant response content.
+    let drops_plain = make_tokenizer_with_template(
+        "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>assistant\nCONSTANT<|im_end|>\n{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        &["<|im_start|>", "<|im_end|>"],
+    );
+    let err = render_sft_row(&drops_plain, "hi", "real answer", None)
+        .expect_err("template dropping plain assistant response must be refused");
+    assert!(err.contains("dropped"), "{err}");
 }
 
 #[test]

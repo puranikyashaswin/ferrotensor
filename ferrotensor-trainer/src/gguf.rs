@@ -628,13 +628,15 @@ fn tokenizer_metadata(
     } else {
         None
     };
-    // Uses the loader's lookup (`chat_template.jinja`, else `tokenizer_config.json`).
-    let base_template = ferrotensor_loader::chat_template::ChatTemplate::primary_source_from_texts(
-        jinja_text.as_deref(),
-        tokenizer_config_text.as_deref(),
-    )
-    .map_err(|e| format!("{}: {e}", config_path.display()))?;
-    let base_has_template = base_template.is_some();
+    // Uses the loader's lookup (`chat_template.jinja`, else `tokenizer_config.json`),
+    // falling back to `chat_template.json` when no trained template is recorded.
+    let loader_template =
+        ferrotensor_loader::chat_template::ChatTemplate::primary_source_from_texts(
+            jinja_text.as_deref(),
+            tokenizer_config_text.as_deref(),
+        )
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    let base_has_template = loader_template.is_some();
     let bos_info = if base_has_template {
         None
     } else {
@@ -656,7 +658,22 @@ fn tokenizer_metadata(
             }
         }
     }
-    let template = training_template.map(str::to_string).or(base_template);
+    let mut template = training_template.map(str::to_string).or(loader_template);
+    if template.is_none() {
+        let template_json = model_dir.join("chat_template.json");
+        if template_json.is_file() {
+            let text = std::fs::read_to_string(&template_json)
+                .map_err(|e| format!("cannot read {}: {e}", template_json.display()))?;
+            template = ferrotensor_loader::chat_template::ChatTemplate::primary_source_from_texts(
+                None,
+                Some(&text),
+            )
+            .ok()
+            .flatten()
+            .or_else(|| serde_json::from_str::<String>(&text).ok())
+            .filter(|s| !s.trim().is_empty());
+        }
+    }
     if let Some(template) = template {
         metadata.push((
             "tokenizer.chat_template".to_string(),

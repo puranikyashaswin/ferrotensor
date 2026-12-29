@@ -120,10 +120,7 @@ impl ChatTemplate {
         if let Some(text) = jinja_file {
             return Ok(Some(text.to_owned()));
         }
-        let config: Value = match tokenizer_config {
-            Some(text) => serde_json::from_str(text)?,
-            None => Value::None,
-        };
+        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
         Ok(primary_source_from_config(&config))
     }
 
@@ -139,17 +136,12 @@ impl ChatTemplate {
         tokenizer_config: Option<&str>,
         fallback_template: Option<&str>,
     ) -> Result<Option<(Self, String)>, LoaderError> {
-        let config: Value = match tokenizer_config {
-            Some(text) => serde_json::from_str(text)?,
-            None => Value::None,
-        };
-        let whole = jinja_file
-            .map(str::to_owned)
-            .or_else(|| primary_source_from_config(&config))
-            .or_else(|| fallback_template.map(str::to_owned));
-        let Some(source) = whole else {
+        let Some(source) = Self::primary_source_from_texts(jinja_file, tokenizer_config)?
+            .or_else(|| fallback_template.map(str::to_owned))
+        else {
             return Ok(None);
         };
+        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
         if jinja_file.is_none() {
             if let Some(tool_source) = named_template(&config, "tool_use") {

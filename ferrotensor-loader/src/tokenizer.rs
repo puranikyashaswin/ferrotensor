@@ -762,9 +762,6 @@ impl Tokenizer {
     fn split_think_block(text: &str) -> Option<(&str, &str)> {
         let after_open = text.trim_start().strip_prefix("<think>")?;
         let (reasoning, after_close) = after_open.split_once("</think>")?;
-        if after_close.contains("</think>") {
-            return None;
-        }
         Some((
             reasoning.trim_matches(['\r', '\n']),
             after_close.trim_start_matches(['\r', '\n']),
@@ -1193,7 +1190,9 @@ impl Tokenizer {
     }
 
     /// Encodes one exchange (`prompt_messages` followed by assistant reply `text`)
-    /// into `(prompt_ids, reply_ids)` in one tokenization pass.
+    /// into `(prompt_ids, reply_ids)`, taking `prompt_ids` from
+    /// [`encode_released_prompt`](Self::encode_released_prompt) so training matches
+    /// `chat` and aligning `reply_ids` to the rendered assistant span.
     ///
     /// # Errors
     /// If the template fails, the assistant turn cannot be extracted, or encoding fails.
@@ -1207,9 +1206,7 @@ impl Tokenizer {
                 self.released_generation_header(prompt_messages)?;
             let p_true = format!("{prefix_common}{gen_header}");
             let think_parts = Self::split_think_block(text);
-            if gen_header.contains("</think>")
-                && (think_parts.is_some() || text.contains("</think>"))
-            {
+            if gen_header.contains("</think>") && text.contains("</think>") {
                 return Err(
                     "chat template closes </think> in the generation prompt and cannot train a response containing <think> reasoning"
                         .to_string(),
@@ -1218,7 +1215,10 @@ impl Tokenizer {
             let k = prompt_messages.len();
             let (full_raw, spans) = self.render_exchange_turn_with_spans(prompt_messages, text)?;
             let trimmed_full = self.strip_released_turn_trailing_sep(&full_raw);
-            let (mut reply_slice, in_place_start, turn_raw) = if let Some((turn_start, turn_end)) =
+            let (mut reply_slice, mut in_place_start, turn_raw) = if let Some((
+                turn_start,
+                turn_end,
+            )) =
                 spans.turns.get(k).copied().flatten()
             {
                 if gen_header.is_empty()
@@ -1239,15 +1239,6 @@ impl Tokenizer {
                     &gen_header,
                     &role_header,
                 )?;
-                if gen_header.is_empty()
-                    && reply_start > turn_start
-                    && !full_raw[turn_start..reply_start].trim().is_empty()
-                {
-                    return Err(format!(
-                        "chat template writes assistant header {:?} without a generation prompt; cannot align prompt and reply",
-                        &full_raw[turn_start..reply_start]
-                    ));
-                }
                 // When the prompt already includes `gen_header` (e.g. `<think>\n` before a
                 // `{% generation %}` block), start the reply after `gen_header`.
                 if !gen_header.is_empty() && full_raw[turn_start..turn_end].starts_with(&gen_header)
@@ -1310,10 +1301,10 @@ impl Tokenizer {
                             .map(|(c, _)| c.len_utf8())
                             .sum();
                         if !turn_raw[..common].trim().is_empty() {
-                            return Err(format!(
-                                "chat template writes assistant header {:?} without a generation prompt; cannot align prompt and reply",
-                                &turn_raw[..common]
-                            ));
+                            if let Some(rest) = reply_slice.strip_prefix(&turn_raw[..common]) {
+                                reply_slice = rest;
+                                in_place_start = None;
+                            }
                         }
                     }
                 }
@@ -1323,63 +1314,47 @@ impl Tokenizer {
                     .is_ok_and(|(alt_full, _)| alt_full != full_raw)
             };
             let reconstructed_reply;
-            let mut in_place_start = in_place_start;
             let reads_rc = Self::template_reads_reasoning_content(source);
-            if let Some((reasoning, answer)) = think_parts {
-                if !reads_rc && p_true.contains("<think>") && !reply_slice.contains("</think>") {
-                    let stop_suffix = self
-                        .released_stop_strings
-                        .iter()
-                        .find(|st| reply_slice.ends_with(st.as_str()))
-                        .map_or("", String::as_str);
-                    let trimmed_text = text.trim_start();
-                    let body = if p_true.ends_with("<think>\n") || p_true.ends_with("<think>\r\n") {
-                        trimmed_text
-                            .strip_prefix("<think>\r\n")
-                            .or_else(|| trimmed_text.strip_prefix("<think>\n"))
-                            .or_else(|| trimmed_text.strip_prefix("<think>"))
-                            .unwrap_or(text)
-                    } else if p_true.ends_with("<think>") {
-                        trimmed_text.strip_prefix("<think>").unwrap_or(text)
-                    } else {
-                        text
-                    };
-                    reconstructed_reply = format!("{body}{stop_suffix}");
-                    reply_slice = &reconstructed_reply;
-                    in_place_start = None;
-                } else if !reads_rc {
-                    if (!reasoning.trim().is_empty() && !reply_slice.contains(reasoning.trim()))
-                        || (!answer.trim().is_empty() && !reply_slice.contains(answer.trim()))
-                        || !reply_slice.contains("</think>")
-                    {
-                        return Err(
-                            "chat template dropped part of assistant response containing </think>"
-                                .to_string(),
-                        );
-                    }
+            if !reads_rc
+                && p_true.contains("<think>")
+                && text.contains("</think>")
+                && !reply_slice.contains("</think>")
+            {
+                let stop_suffix = self
+                    .released_stop_strings
+                    .iter()
+                    .find(|st| reply_slice.ends_with(st.as_str()))
+                    .map_or("", String::as_str);
+                let trimmed_text = text.trim_start();
+                let body = if p_true.ends_with("<think>\n") || p_true.ends_with("<think>\r\n") {
+                    trimmed_text
+                        .strip_prefix("<think>\r\n")
+                        .or_else(|| trimmed_text.strip_prefix("<think>\n"))
+                        .or_else(|| trimmed_text.strip_prefix("<think>"))
+                        .unwrap_or(text)
+                } else if p_true.ends_with("<think>") {
+                    trimmed_text.strip_prefix("<think>").unwrap_or(text)
                 } else {
-                    if !reasoning.trim().is_empty()
-                        && !reply_slice.contains(reasoning.trim())
-                        && !probe_differs(answer)
-                    {
-                        return Err(
-                            "chat template dropped reasoning content from assistant response"
-                                .to_string(),
-                        );
-                    }
-                    if !answer.trim().is_empty()
-                        && !reply_slice.contains(answer.trim())
-                        && !probe_differs(&format!("<think>\n{reasoning}\n</think>\n"))
-                    {
-                        return Err(
-                            "chat template dropped answer text from assistant response".to_string()
-                        );
-                    }
+                    text
+                };
+                reconstructed_reply = format!("{body}{stop_suffix}");
+                reply_slice = &reconstructed_reply;
+                in_place_start = None;
+            } else if let Some((reasoning, answer)) = think_parts {
+                let lost_reasoning = !reasoning.trim().is_empty()
+                    && !reply_slice.contains(reasoning.trim())
+                    && !probe_differs(answer);
+                let lost_answer = !answer.trim().is_empty()
+                    && !reply_slice.contains(answer.trim())
+                    && !probe_differs(&format!("<think>\n{reasoning}\n</think>\n"));
+                if lost_reasoning || lost_answer || (!reads_rc && !reply_slice.contains("</think>"))
+                {
+                    return Err("chat template dropped part of assistant response".to_string());
                 }
-            } else if text.contains("</think>") {
-                if !reply_slice.contains(text.trim())
+            } else if let Some((before_close, after_close)) = text.split_once("</think>") {
+                if (!before_close.trim().is_empty() && !reply_slice.contains(before_close.trim()))
+                    || (!after_close.trim().is_empty() && !reply_slice.contains(after_close.trim()))
                     || reply_slice.matches("</think>").count() != text.matches("</think>").count()
-                    || reply_slice.matches("<think>").count() != text.matches("<think>").count()
                 {
                     return Err(
                         "chat template altered or dropped part of assistant response containing </think>"
@@ -1388,9 +1363,9 @@ impl Tokenizer {
                 }
             } else if !text.trim().is_empty()
                 && !reply_slice.contains(text.trim())
-                && (!source.contains("replace(") || !probe_differs(""))
+                && !probe_differs("")
             {
-                return Err("chat template dropped or altered assistant response text".to_string());
+                return Err("chat template dropped assistant response text".to_string());
             }
             if reply_slice.is_empty() {
                 return Err("chat template produced an empty assistant reply".to_string());

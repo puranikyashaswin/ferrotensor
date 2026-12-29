@@ -607,8 +607,8 @@ fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_preserves_all_base_tem
 }
 
 #[test]
-fn b4_export_gguf_ignores_chat_template_json_like_loader() {
-    let base_dir = TempDir::new("b4-gguf-chat-template-json");
+fn c1_b1_chat_template_json_preserved_across_export_pack_and_merge() {
+    let base_dir = TempDir::new("c1-b1-chat-template-json");
     write_tiny_llama(base_dir.path());
     let mut cfg: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(base_dir.path().join("config.json")).unwrap(),
@@ -652,37 +652,69 @@ fn b4_export_gguf_ignores_chat_template_json_like_loader() {
     assert!(!loader_tok.has_released_chat_template());
     assert_eq!(loader_tok.training_chat_template_slug(), "chatml");
 
-    // Without an adapter, export-gguf must NOT export chat_template.json.
+    // 1. Without a trained template, export-gguf preserves chat_template.json as develop did.
     let out_base = base_dir.path().join("base.gguf");
     let base_report = ferrotensor_trainer::gguf::export_gguf(
         base_dir.path(),
-        "b4-base",
+        "c1-base",
         None,
         &out_base,
         ferrotensor_trainer::gguf::GgufPrecision::F16,
     )
     .unwrap();
     assert!(
-        !base_report.has_chat_template,
-        "base with only chat_template.json must not export a template that the loader never reads"
+        base_report.has_chat_template,
+        "export-gguf must preserve chat_template.json when no trained template is recorded"
     );
-    let base_bytes = std::fs::read(&out_base).unwrap();
+    let base_text = String::from_utf8_lossy(&std::fs::read(&out_base).unwrap()).into_owned();
     assert!(
-        !String::from_utf8_lossy(&base_bytes).contains("ONLY_JSON_TEMPLATE"),
-        "GGUF must not carry chat_template.json text"
+        base_text.contains("ONLY_JSON_TEMPLATE"),
+        "base GGUF must carry chat_template.json text"
     );
 
-    // With a ChatML-trained adapter, export-gguf must export the trained ChatML template, not chat_template.json.
+    // 2. pack preserves chat_template.json in its GGUF header as develop did.
+    let out_pack = base_dir.path().join("base.ft.gguf");
+    ferrotensor_trainer::gguf::pack(base_dir.path(), "c1-pack", None, &out_pack).unwrap();
+    let pack_text = String::from_utf8_lossy(&std::fs::read(&out_pack).unwrap()).into_owned();
+    assert!(
+        pack_text.contains("ONLY_JSON_TEMPLATE"),
+        "pack GGUF header must carry chat_template.json text"
+    );
+
+    // 3. merge followed by export-gguf keeps the template instead of writing a template-less GGUF.
     let mut ckpt = adapter(&[(
         "model.layers.0.self_attn.q_proj".to_string(),
         HIDDEN,
         HIDDEN,
     )]);
     ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+    let merged_dir = TempDir::new("c1-b1-merged");
+    merge_adapter(base_dir.path(), &ckpt, merged_dir.path()).unwrap();
+    let out_merged_gguf = base_dir.path().join("merged.gguf");
+    let merged_report = ferrotensor_trainer::gguf::export_gguf(
+        merged_dir.path(),
+        "c1-merged",
+        None,
+        &out_merged_gguf,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(
+        merged_report.has_chat_template,
+        "merge followed by export-gguf must keep a chat template"
+    );
+    let merged_text =
+        String::from_utf8_lossy(&std::fs::read(&out_merged_gguf).unwrap()).into_owned();
+    assert!(
+        merged_text.contains("ONLY_JSON_TEMPLATE"),
+        "merge + export-gguf must carry preserved chat_template.json text"
+    );
+
+    // 4. export-gguf --lora with a ChatML-trained adapter exports the trained ChatML template.
     let out_lora = base_dir.path().join("lora.gguf");
     let lora_report = ferrotensor_trainer::gguf::export_gguf(
         base_dir.path(),
-        "b4-lora",
+        "c1-lora",
         Some(&ckpt),
         &out_lora,
         ferrotensor_trainer::gguf::GgufPrecision::F16,
@@ -692,7 +724,7 @@ fn b4_export_gguf_ignores_chat_template_json_like_loader() {
     let lora_text = String::from_utf8_lossy(&std::fs::read(&out_lora).unwrap()).into_owned();
     assert!(
         !lora_text.contains("ONLY_JSON_TEMPLATE"),
-        "GGUF with trained adapter must not carry unused chat_template.json text"
+        "GGUF with trained adapter must write the trained template instead of unused chat_template.json"
     );
     assert!(
         lora_text.contains("<|im_start|>assistant"),
