@@ -4,10 +4,11 @@
 //! is silently wrong.
 
 use super::eval::{
-    binary, compare, fail, order, Given, Machine, Result, MAX_COLLECTION, MAX_OUTPUT,
+    binary, compare, copied_text, fail, letters_text, order, rewritten_text, step, take, Given,
+    Machine, Result, MADE_STEPS, MAX_COLLECTION, MAX_OUTPUT,
 };
 use super::parse::{Binary, Compare};
-use super::value::{JsonStyle, Pairs, Value};
+use super::value::{put_pairs, JsonStyle, Pairs, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -60,33 +61,42 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
     match name {
         "raise_exception" => {
             let [message] = args.bind(name, ["message"])?;
-            fail(message.unwrap_or_default().display())
+            let message = message.unwrap_or_default();
+            fail(message.display_within(&mut machine.walk_steps)?)
         }
         "strftime_now" => {
             let [format] = args.bind(name, ["format"])?;
             let format = text(format.unwrap_or_default(), name)?;
+            rewritten_text(&mut machine.walk_steps, format.len())?;
             Ok(Value::str(strftime(&format, machine.now())?))
         }
         "namespace" | "dict" => {
             let mut pairs = Pairs::new();
+            // How many come from one mapping, which holds each key once.
+            let mut once = 0;
             for value in args.positional {
                 match &value {
-                    Value::Dict(given) => pairs.extend(given.iter().cloned()),
+                    Value::Dict(given) => {
+                        take(&mut machine.walk_steps, given.len() * 2)?;
+                        if pairs.is_empty() {
+                            once = given.len();
+                        }
+                        pairs.extend(given.iter().cloned());
+                    }
                     other => return fail(format!("{name} takes a mapping, not {}", other.kind())),
                 }
             }
-            for (key, value) in args.named {
-                match pairs.iter_mut().find(|(k, _)| *k == key) {
-                    Some(slot) => slot.1 = value,
-                    None => pairs.push((key, value)),
-                }
-            }
+            put_pairs(&mut pairs, args.named);
             let built = if name == "dict" {
-                Value::dict(pairs)
+                let rest = pairs.split_off(once);
+                // Each of these is looked up.
+                take(&mut machine.walk_steps, rest.len() * MADE_STEPS)?;
+                put_pairs(&mut pairs, rest);
+                Value::Dict(Arc::new(pairs))
             } else {
                 machine.new_namespace(pairs)
             };
-            built.check_nesting(None)?;
+            built.check_nesting(None, &mut machine.walk_steps)?;
             Ok(built)
         }
         "range" => {
@@ -105,6 +115,7 @@ pub(super) fn call(machine: &mut Machine<'_>, name: &str, args: Given) -> Result
                 if count(out.len()).integer() >= Some(MAX_RANGE) {
                     return fail("the range is too long");
                 }
+                take(&mut machine.walk_steps, 1)?;
                 out.push(Value::Int(at));
                 at = at.saturating_add(step);
             }
@@ -268,26 +279,32 @@ pub(super) fn has_method(value: &Value, name: &str) -> bool {
     }
 }
 
-pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
+pub(super) fn method(value: &Value, name: &str, args: Given, steps: &mut usize) -> Result<Value> {
     match value {
-        Value::Str(s) => string_method(s, name, args),
+        Value::Str(s) => string_method(s, name, args, steps),
         Value::Dict(pairs) => match name {
             "items" => {
                 let [] = args.bind(name, [])?;
-                items(pairs)
+                items(pairs, steps)
             }
-            "keys" => Ok(Value::list(value.items()?)),
-            "values" => Ok(Value::list(pairs.iter().map(|(_, v)| v.clone()).collect())),
+            "keys" => Ok(Value::List(value.items(steps)?)),
+            "values" => {
+                take(steps, pairs.len())?;
+                Ok(Value::list(pairs.iter().map(|(_, v)| v.clone()).collect()))
+            }
             "get" => {
                 let [key, default] = args.bind(name, ["key", "default"])?;
                 let key = key.unwrap_or_default();
-                let found = key.as_str().and_then(|key| value.get(key)).cloned();
+                let found = match key.as_str() {
+                    Some(key) => value.get_within(key, steps)?.cloned(),
+                    None => None,
+                };
                 Ok(found.or(default).unwrap_or(Value::None))
             }
             // `loop.cycle(a, b)`
             _ => {
                 let round = value
-                    .get("index0")
+                    .get_within("index0", steps)?
                     .and_then(Value::integer)
                     .and_then(|i| usize::try_from(i).ok());
                 match round {
@@ -304,46 +321,65 @@ pub(super) fn method(value: &Value, name: &str, args: Given) -> Result<Value> {
             if name == "count" {
                 let mut found = 0_usize;
                 for v in list.iter() {
-                    if v.equals_checked(&wanted)? {
+                    if v.equals_checked(&wanted, steps)? {
                         found += 1;
                     }
                 }
                 return Ok(count(found));
             }
             for (i, v) in list.iter().enumerate() {
-                if v.equals_checked(&wanted)? {
+                if v.equals_checked(&wanted, steps)? {
                     return Ok(count(i));
                 }
             }
-            fail(format!("{} is not in the list", wanted.display()))
+            let wanted = wanted.display_within(steps)?;
+            fail(format!("{wanted} is not in the list"))
         }
         other => fail(format!("{} has no method {name}", other.kind())),
     }
 }
 
-fn items(pairs: &[(Arc<str>, Value)]) -> Result<Value> {
+fn items(pairs: &[(Arc<str>, Value)], steps: &mut usize) -> Result<Value> {
+    // A tuple with a key and a value for each pair.
+    take(steps, pairs.len() * 2 * MADE_STEPS)?;
     let built = Value::list(
         pairs
             .iter()
             .map(|(k, v)| Value::tuple(vec![Value::Str(k.clone()), v.clone()]))
             .collect(),
     );
-    built.check_nesting(None)?;
+    built.check_nesting(None, steps)?;
     Ok(built)
 }
 
 /// `text` without the characters `chars` (whitespace by default) at the chosen ends.
-fn strip(s: &str, chars: Option<Value>, (start, end): (bool, bool)) -> Result<Value> {
+fn strip(
+    s: &str,
+    chars: Option<Value>,
+    (start, end): (bool, bool),
+    steps: &mut usize,
+) -> Result<Value> {
     let set: Option<Vec<char>> = match chars {
         None | Some(Value::None) => None,
-        Some(chars) => Some(text(chars, "strip")?.chars().collect()),
+        Some(chars) => {
+            let chars = text(chars, "strip")?;
+            rewritten_text(steps, chars.len())?;
+            let mut set: Vec<char> = chars.chars().collect();
+            set.sort_unstable();
+            set.dedup();
+            Some(set)
+        }
     };
     let drop = |c: char| match &set {
-        Some(set) => set.contains(&c),
+        Some(set) => set.binary_search(&c).is_ok(),
         None => is_space(c),
     };
+    let whole = s.len();
     let s = if start { s.trim_start_matches(drop) } else { s };
-    Ok(Value::str(if end { s.trim_end_matches(drop) } else { s }))
+    let s = if end { s.trim_end_matches(drop) } else { s };
+    rewritten_text(steps, whole - s.len())?;
+    copied_text(steps, s.len())?;
+    Ok(Value::str(s))
 }
 
 /// What Python's `str.isspace` takes for whitespace: Unicode's, and the four
@@ -418,7 +454,8 @@ fn split(s: &str, separator: Option<Value>, most: i64, last: bool) -> Result<Vec
     Ok(pieces.into_iter().map(Value::str).collect())
 }
 
-fn replace(s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
+fn replace(s: &str, old: &str, new: &str, most: i64, steps: &mut usize) -> Result<Value> {
+    rewritten_text(steps, s.len().saturating_add(old.len()))?;
     let limit = usize::try_from(most).ok();
     if new.len() > old.len() {
         let hits = if old.is_empty() {
@@ -434,13 +471,15 @@ fn replace(s: &str, old: &str, new: &str, most: i64) -> Result<Value> {
             return fail("a text is too long");
         }
     }
-    Ok(match limit {
-        Some(most) => Value::str(s.replacen(old, new, most)),
-        None => Value::str(s.replace(old, new)),
-    })
+    let out = match limit {
+        Some(most) => s.replacen(old, new, most),
+        None => s.replace(old, new),
+    };
+    copied_text(steps, out.len())?;
+    Ok(Value::str(out))
 }
 
-fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str) -> Result<Value> {
+fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str, steps: &mut usize) -> Result<Value> {
     let sep_bytes = sep.len().saturating_mul(parts.len().saturating_sub(1));
     let total = parts.iter().fold(sep_bytes, |acc, part| {
         acc.saturating_add(part.as_ref().len())
@@ -448,6 +487,7 @@ fn join_bounded<S: AsRef<str>>(parts: &[S], sep: &str) -> Result<Value> {
     if total > MAX_OUTPUT {
         return fail("a text is too long");
     }
+    copied_text(steps, total)?;
     let mut out = String::with_capacity(total);
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
@@ -486,19 +526,40 @@ fn title(s: &str, starts: impl Fn(char) -> bool) -> String {
     out
 }
 
-fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
+fn string_method(s: &str, name: &str, args: Given, steps: &mut usize) -> Result<Value> {
+    // A search also reads what it looks for.
+    let first = args.positional.first();
+    let first = first.or_else(|| args.named.first().map(|(_, value)| value));
+    let sought = first.and_then(Value::as_str).map_or(0, str::len);
+    // These read the whole text, whatever they give.
+    match name {
+        "split" | "rsplit" | "partition" | "rpartition" | "find" | "rfind" | "index" | "count" => {
+            rewritten_text(steps, s.len().saturating_add(sought))?;
+        }
+        "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" => {
+            rewritten_text(steps, s.len())?;
+        }
+        "upper" | "lower" => letters_text(steps, s)?,
+        // These pass over the text more than once.
+        "splitlines" | "capitalize" => take(steps, s.len() >> 2)?,
+        // A title is made one character at a time.
+        "title" => take(steps, s.len())?,
+        _ => {}
+    }
     // The place of a character, for a byte index of `find`.
     let place = |at: Option<usize>| at.map(|i| count(s[..i].chars().count()));
     let all = |test: fn(char) -> bool| Value::Bool(!s.is_empty() && s.chars().all(test));
     match name {
         "strip" | "lstrip" | "rstrip" => {
             let [chars] = args.bind(name, ["chars"])?;
-            strip(s, chars, (name != "rstrip", name != "lstrip"))
+            strip(s, chars, (name != "rstrip", name != "lstrip"), steps)
         }
         "split" | "rsplit" => {
             let [separator, most] = args.bind(name, ["sep", "maxsplit"])?;
             let most = whole(most, -1, name)?;
-            Ok(Value::list(split(s, separator, most, name == "rsplit")?))
+            let pieces = split(s, separator, most, name == "rsplit")?;
+            take(steps, pieces.len() * MADE_STEPS)?;
+            Ok(Value::list(pieces))
         }
         "splitlines" => {
             let [] = args.bind(name, [])?;
@@ -533,6 +594,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
                     i += 1;
                 }
             }
+            take(steps, (breaks + 1) * MADE_STEPS)?;
             let normal = s.replace("\r\n", "\n").replace('\r', "\n");
             let lines = normal.strip_suffix('\n').unwrap_or(&normal);
             Ok(Value::list(lines.split('\n').map(Value::str).collect()))
@@ -557,11 +619,13 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
             let [wanted] = args.bind(name, ["prefix"])?;
             let wanted_val = wanted.unwrap_or_default();
             let wanted = match &wanted_val {
-                Value::Tuple(several) => several.to_vec(),
-                _ => vec![wanted_val],
+                Value::Tuple(several) => &several[..],
+                one => std::slice::from_ref(one),
             };
             for one in wanted {
-                let one = text(one, name)?;
+                take(steps, 2)?;
+                let one = text(one.clone(), name)?;
+                copied_text(steps, one.len().min(s.len()))?;
                 let found = if name == "startswith" {
                     s.starts_with(&*one)
                 } else {
@@ -581,13 +645,15 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
             } else {
                 s.strip_suffix(&*part)
             };
-            Ok(Value::str(left.unwrap_or(s)))
+            let left = left.unwrap_or(s);
+            copied_text(steps, left.len())?;
+            Ok(Value::str(left))
         }
         "replace" => {
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let old = text(old.unwrap_or_default(), name)?;
             let new = text(new.unwrap_or_default(), name)?;
-            replace(s, &old, &new, whole(most, -1, name)?)
+            replace(s, &old, &new, whole(most, -1, name)?, steps)
         }
         "upper" => Ok(Value::str(s.to_uppercase())),
         "lower" => Ok(Value::str(s.to_lowercase())),
@@ -610,16 +676,20 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
         "count" => {
             let [part] = args.bind(name, ["sub"])?;
             let part = text(part.unwrap_or_default(), name)?;
-            Ok(count(s.matches(&*part).count()))
+            let found = s.matches(&*part).count();
+            // Each place found costs more than reading past it.
+            take(steps, found >> 4)?;
+            Ok(count(found))
         }
         "join" => {
             let [list] = args.bind(name, ["iterable"])?;
-            let parts = list.unwrap_or_default().items()?;
+            let parts = list.unwrap_or_default().items(steps)?;
+            take(steps, parts.len() * 2)?;
             let parts = parts
-                .into_iter()
-                .map(|part| text(part, name))
+                .iter()
+                .map(|part| text(part.clone(), name))
                 .collect::<Result<Vec<_>>>()?;
-            join_bounded(&parts, s)
+            join_bounded(&parts, s, steps)
         }
         "isdigit" => Ok(all(char::is_numeric)),
         "isalpha" => Ok(all(char::is_alphabetic)),
@@ -639,7 +709,7 @@ fn string_method(s: &str, name: &str, args: Given) -> Result<Value> {
 // Tests
 
 /// Whether `value is name(args)`.
-pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
+pub(super) fn test(name: &str, value: &Value, args: &[Value], steps: &mut usize) -> Result<bool> {
     let argument = || match args.first() {
         Some(arg) => Ok(arg),
         None => fail(format!("the test {name} needs an argument")),
@@ -669,20 +739,36 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
             (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-            (a, b) => a.equals_checked(b)?,
+            (a, b) => a.equals_checked(b, steps)?,
         },
-        "eq" | "equalto" => value.equals_checked(argument()?)?,
-        "ne" => !value.equals_checked(argument()?)?,
-        "lt" | "lessthan" => compare(Compare::Lt, value, argument()?)?,
-        "le" => compare(Compare::Le, value, argument()?)?,
-        "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?)?,
-        "ge" => compare(Compare::Ge, value, argument()?)?,
-        "in" => compare(Compare::In, value, argument()?)?,
+        "eq" | "equalto" => value.equals_checked(argument()?, steps)?,
+        "ne" => !value.equals_checked(argument()?, steps)?,
+        "lt" | "lessthan" => compare(Compare::Lt, value, argument()?, steps)?,
+        "le" => compare(Compare::Le, value, argument()?, steps)?,
+        "gt" | "greaterthan" => compare(Compare::Gt, value, argument()?, steps)?,
+        "ge" => compare(Compare::Ge, value, argument()?, steps)?,
+        "in" => compare(Compare::In, value, argument()?, steps)?,
         "odd" => divided(2, 1)?,
         "even" => divided(2, 0)?,
         "divisibleby" => divided(whole(args.first().cloned(), 0, name)?, 0)?,
-        "lower" => value.display().to_lowercase() == value.display(),
-        "upper" => value.display().to_uppercase() == value.display(),
+        "lower" | "upper" => {
+            let text = value.display_within(steps)?;
+            let lower = name == "lower";
+            if text.is_ascii() {
+                // Told from the letters, without a text of the other case.
+                copied_text(steps, text.len())?;
+                !text.bytes().any(|b| match lower {
+                    true => b.is_ascii_uppercase(),
+                    false => b.is_ascii_lowercase(),
+                })
+            } else if lower {
+                letters_text(steps, &text)?;
+                text.to_lowercase() == text
+            } else {
+                letters_text(steps, &text)?;
+                text.to_uppercase() == text
+            }
+        }
         other => return fail(format!("the test {other} is not supported")),
     })
 }
@@ -691,37 +777,65 @@ pub(super) fn test(name: &str, value: &Value, args: &[Value]) -> Result<bool> {
 // Filters
 
 /// The attribute `path` of `value`, as `a.b.0` names it.
-fn by_path(value: &Value, path: &Value) -> Value {
+fn by_path(value: &Value, path: &Value, steps: &mut usize) -> Result<Value> {
+    // A list or a mapping names nothing, and may be too large to print.
+    if matches!(path, Value::List(_) | Value::Tuple(_) | Value::Dict(_)) {
+        return Ok(Value::Undefined);
+    }
+    let path = match path {
+        Value::Str(path) => path.clone(),
+        other => other.display().into(),
+    };
+    // A long path is read again for each item.
+    rewritten_text(steps, path.len())?;
     let mut at = value.clone();
-    for part in path.display().split('.') {
+    for part in path.split('.') {
+        // Nothing is inside an undefined value, however long the path goes on.
+        if matches!(at, Value::Undefined) {
+            break;
+        }
         at = match (&at, part.parse::<usize>()) {
             (Value::List(items) | Value::Tuple(items), Ok(i)) => {
                 items.get(i).cloned().unwrap_or_default()
             }
-            _ => at.get(part).cloned().unwrap_or_default(),
+            _ => at.get_within(part, steps)?.cloned().unwrap_or_default(),
         };
     }
-    at
+    Ok(at)
 }
 
 /// What `sort`, `unique` and `dictsort` compare: a string without its case,
 /// unless `cased`.
-fn key(value: &Value, attribute: Option<&Value>, cased: bool) -> Value {
+fn key(value: &Value, attribute: Option<&Value>, cased: bool, steps: &mut usize) -> Result<Value> {
     let value = match attribute {
-        Some(path) if !matches!(path, Value::None) => by_path(value, path),
+        Some(path) if !matches!(path, Value::None) => by_path(value, path, steps)?,
         _ => value.clone(),
     };
-    match &value {
-        Value::Str(s) if !cased => Value::str(s.to_lowercase()),
+    // A text of small ASCII letters is its own lower case, and is shared.
+    let small = |b: u8| b.is_ascii() && !b.is_ascii_uppercase();
+    Ok(match &value {
+        Value::Str(s) if !cased && !s.bytes().all(small) => {
+            take(steps, MADE_STEPS)?;
+            letters_text(steps, s)?;
+            Value::str(s.to_lowercase())
+        }
         _ => value,
-    }
+    })
 }
 
 /// `items` in the order of their keys, by a stable fallible merge sort.
-fn sorted(items: Vec<Value>, by: impl Fn(&Value) -> Value, reverse: bool) -> Result<Value> {
-    let mut keyed: Vec<(Value, Value)> = items.into_iter().map(|v| (by(&v), v)).collect();
+fn sorted(
+    items: &[Value],
+    by: impl Fn(&Value, &mut usize) -> Result<Value>,
+    reverse: bool,
+    steps: &mut usize,
+) -> Result<Value> {
+    let mut keyed = Vec::with_capacity(items.len());
+    for item in items {
+        keyed.push((by(item, steps)?, item.clone()));
+    }
     let mut scratch = Vec::with_capacity(keyed.len());
-    merge_sort_fallible(&mut keyed, &mut scratch, reverse)?;
+    merge_sort_fallible(&mut keyed, &mut scratch, reverse, steps)?;
     Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()))
 }
 
@@ -729,21 +843,24 @@ fn merge_sort_fallible(
     items: &mut [(Value, Value)],
     scratch: &mut Vec<(Value, Value)>,
     reverse: bool,
+    steps: &mut usize,
 ) -> Result<()> {
     let len = items.len();
     if len <= 1 {
         return Ok(());
     }
     let mid = len / 2;
-    merge_sort_fallible(&mut items[..mid], scratch, reverse)?;
-    merge_sort_fallible(&mut items[mid..], scratch, reverse)?;
+    merge_sort_fallible(&mut items[..mid], scratch, reverse, steps)?;
+    merge_sort_fallible(&mut items[mid..], scratch, reverse, steps)?;
+    // Every level of the sort moves all of them, out and back.
+    take(steps, len * 2)?;
     scratch.clear();
     let (mut i, mut j) = (0, mid);
     while i < mid && j < len {
         let cmp = if reverse {
-            order(&items[j].0, &items[i].0)?
+            order(&items[j].0, &items[i].0, steps)?
         } else {
-            order(&items[i].0, &items[j].0)?
+            order(&items[i].0, &items[j].0, steps)?
         };
         if cmp != Ordering::Greater {
             scratch.push(items[i].clone());
@@ -810,7 +927,13 @@ fn json_style(args: Given) -> Result<JsonStyle> {
 
 /// The items of `value` that a test keeps, or drops when `reject`. The test is
 /// that of the first argument after the `attribute`, or whether the item is true.
-fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Result<Value> {
+fn select(
+    value: &Value,
+    mut args: Given,
+    attribute: bool,
+    reject: bool,
+    steps: &mut usize,
+) -> Result<Value> {
     let path = match (attribute, args.positional.is_empty()) {
         (true, true) => return fail("selectattr needs an attribute"),
         (true, false) => Some(args.positional.remove(0)),
@@ -822,16 +945,21 @@ fn select(value: &Value, mut args: Given, attribute: bool, reject: bool) -> Resu
         Some(text(args.positional.remove(0), "select")?)
     };
     let mut out = Vec::new();
-    for item in value.items()? {
+    for item in value.items(steps)?.iter() {
         let subject = path
             .as_ref()
-            .map_or_else(|| item.clone(), |path| by_path(&item, path));
+            .map_or_else(|| Ok(item.clone()), |path| by_path(item, path, steps))?;
+        let before = *steps;
         let kept = match &name {
-            Some(name) => test(operator_test(name), &subject, &args.positional)?,
+            Some(name) => test(operator_test(name), &subject, &args.positional, steps)?,
             None => subject.truthy(),
         };
+        // Each item takes a step, unless its test took some.
+        if *steps == before {
+            step(steps)?;
+        }
         if kept != reject {
-            out.push(item);
+            out.push(item.clone());
         }
     }
     Ok(Value::list(out))
@@ -858,8 +986,10 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
     let mut out = Vec::new();
     if let Some(path) = named(&mut args, "attribute") {
         let default = named(&mut args, "default");
-        for item in value.items()? {
-            let found = by_path(&item, &path);
+        let items = value.items(&mut machine.walk_steps)?;
+        take(&mut machine.walk_steps, items.len())?;
+        for item in items.iter() {
+            let found = by_path(item, &path, &mut machine.walk_steps)?;
             out.push(match (&found, &default) {
                 (Value::Undefined, Some(default)) => default.clone(),
                 _ => found,
@@ -871,32 +1001,39 @@ fn map(machine: &mut Machine<'_>, value: &Value, mut args: Given) -> Result<Valu
         return fail("map needs a filter or an attribute");
     }
     let name = text(args.positional.remove(0), "map")?;
-    for item in value.items()? {
+    for item in value.items(&mut machine.walk_steps)?.iter() {
         machine.tick()?;
         let given = Given {
             positional: args.positional.clone(),
             named: args.named.clone(),
         };
-        out.push(filter(machine, &name, item, given)?);
+        out.push(filter(machine, &name, item.clone(), given)?);
     }
     Ok(Value::list(out))
 }
 
 /// The largest item, or the smallest.
-fn extreme(value: &Value, args: Given, want: Ordering, what: &str) -> Result<Value> {
+fn extreme(
+    value: &Value,
+    args: Given,
+    want: Ordering,
+    what: &str,
+    steps: &mut usize,
+) -> Result<Value> {
     let [cased, attribute] = args.bind(what, ["case_sensitive", "attribute"])?;
     let cased = is_true(cased);
     let mut best: Option<Value> = None;
-    for item in value.items()? {
+    for item in value.items(steps)?.iter() {
         let better = match &best {
             None => true,
             Some(best) => {
-                let by = |v: &Value| key(v, attribute.as_ref(), cased);
-                order(&by(&item), &by(best))? == want
+                let mut by = |v: &Value| key(v, attribute.as_ref(), cased, steps);
+                let (item, best) = (by(item)?, by(best)?);
+                order(&item, &best, steps)? == want
             }
         };
         if better {
-            best = Some(item);
+            best = Some(item.clone());
         }
     }
     Ok(best.unwrap_or_default())
@@ -939,29 +1076,52 @@ pub(super) fn filter(
 
 fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given) -> Result<Value> {
     // A filter that reads a string takes the text of any other value.
-    let shown = |value: &Value| -> Arc<str> {
-        match value {
+    let shown = |value: &Value, steps: &mut usize| -> Result<Arc<str>> {
+        Ok(match value {
             Value::Str(s) => s.clone(),
-            other => other.display().into(),
-        }
+            other => other.display_within(steps)?.into(),
+        })
+    };
+    // A change of case and the like goes letter by letter, far slower than a copy.
+    let read = |value: &Value, steps: &mut usize| -> Result<Arc<str>> {
+        let s = shown(value, steps)?;
+        letters_text(steps, &s)?;
+        Ok(s)
     };
     match name {
-        "tojson" => Ok(Value::str(value.to_json(&json_style(args)?)?)),
+        "tojson" => Ok(Value::str(
+            value.to_json_within(&json_style(args)?, &mut machine.walk_steps)?,
+        )),
         "trim" => {
             let [chars] = args.bind(name, ["chars"])?;
-            strip(&shown(&value), chars, (true, true))
+            strip(
+                &shown(&value, &mut machine.walk_steps)?,
+                chars,
+                (true, true),
+                &mut machine.walk_steps,
+            )
         }
-        "string" => Ok(Value::Str(shown(&value))),
-        "upper" => Ok(Value::str(shown(&value).to_uppercase())),
-        "lower" => Ok(Value::str(shown(&value).to_lowercase())),
-        "capitalize" => Ok(Value::str(capitalize(&shown(&value)))),
+        "string" => Ok(Value::Str(shown(&value, &mut machine.walk_steps)?)),
+        "upper" => Ok(Value::str(
+            read(&value, &mut machine.walk_steps)?.to_uppercase(),
+        )),
+        "lower" => Ok(Value::str(
+            read(&value, &mut machine.walk_steps)?.to_lowercase(),
+        )),
+        "capitalize" => {
+            let text = shown(&value, &mut machine.walk_steps)?;
+            take(&mut machine.walk_steps, text.len() >> 2)?;
+            Ok(Value::str(capitalize(&text)))
+        }
         "title" => {
+            let text = shown(&value, &mut machine.walk_steps)?;
+            take(&mut machine.walk_steps, text.len())?;
             let starts = |c: char| is_space(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-            Ok(Value::str(title(&shown(&value), starts)))
+            Ok(Value::str(title(&text, starts)))
         }
         "safe" => Ok(value),
         "escape" | "e" => {
-            let s = shown(&value);
+            let s = read(&value, &mut machine.walk_steps)?;
             let mut total = 0usize;
             for c in s.chars() {
                 let add = match c {
@@ -975,6 +1135,7 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                     return fail("a text is too long");
                 }
             }
+            take(&mut machine.walk_steps, total / 4)?;
             let mut out = String::with_capacity(total);
             for c in s.chars() {
                 match c {
@@ -992,7 +1153,13 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             let [old, new, most] = args.bind(name, ["old", "new", "count"])?;
             let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
             let most = whole(most, -1, name)?;
-            replace(&shown(&value), &shown(&old), &shown(&new), most)
+            replace(
+                &shown(&value, &mut machine.walk_steps)?,
+                &shown(&old, &mut machine.walk_steps)?,
+                &shown(&new, &mut machine.walk_steps)?,
+                most,
+                &mut machine.walk_steps,
+            )
         }
         "indent" => {
             let [width, first, blank] = args.bind(name, ["width", "first", "blank"])?;
@@ -1004,8 +1171,12 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                         .min(256),
                 ),
             };
+            copied_text(&mut machine.walk_steps, pad.len())?;
             let (first, blank) = (is_true(first), is_true(blank));
-            let text = shown(&value);
+            let text = read(&value, &mut machine.walk_steps)?;
+            // Each line is a text of its own.
+            let lines = text.split('\n').count();
+            take(&mut machine.walk_steps, lines * MADE_STEPS)?;
             let mut total = text.len();
             let mut lines = Vec::new();
             for (i, line) in text.split('\n').enumerate() {
@@ -1024,16 +1195,24 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                     lines.push(line.to_string());
                 }
             }
+            copied_text(&mut machine.walk_steps, total)?;
             Ok(Value::str(lines.join("\n")))
         }
         "length" | "count" => match &value {
             Value::Undefined => Ok(Value::Int(0)),
-            Value::Str(s) => Ok(count(s.chars().count())),
+            Value::Str(s) => {
+                copied_text(&mut machine.walk_steps, s.len())?;
+                Ok(count(s.chars().count()))
+            }
             Value::List(items) | Value::Tuple(items) => Ok(count(items.len())),
             Value::Dict(pairs) => Ok(count(pairs.len())),
             other => fail(format!("{} has no length", other.kind())),
         },
-        "wordcount" => Ok(count(shown(&value).split_whitespace().count())),
+        "wordcount" => Ok(count(
+            read(&value, &mut machine.walk_steps)?
+                .split_whitespace()
+                .count(),
+        )),
         "default" | "d" => {
             let [default, falsy] = args.bind(name, ["default_value", "boolean"])?;
             let missing = matches!(value, Value::Undefined) || (is_true(falsy) && !value.truthy());
@@ -1043,21 +1222,46 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 value
             })
         }
-        "first" => Ok(value.items()?.into_iter().next().unwrap_or_default()),
-        "last" => Ok(value.items()?.pop().unwrap_or_default()),
-        "list" => Ok(Value::list(value.items()?)),
+        "first" | "last" => Ok(match &value {
+            // One character of a text needs none of the others.
+            Value::Str(s) => {
+                let mut chars = s.chars();
+                let found = if name == "first" {
+                    chars.next()
+                } else {
+                    chars.next_back()
+                };
+                found.map_or_else(Value::default, |c| Value::str(c.to_string()))
+            }
+            other => {
+                let items = other.items(&mut machine.walk_steps)?;
+                let found = if name == "first" {
+                    items.first()
+                } else {
+                    items.last()
+                };
+                found.cloned().unwrap_or_default()
+            }
+        }),
+        "list" => Ok(Value::List(value.items(&mut machine.walk_steps)?)),
         "reverse" => {
-            let mut items = value.items()?;
-            items.reverse();
+            let items = value.items(&mut machine.walk_steps)?;
+            take(&mut machine.walk_steps, items.len())?;
+            let items = items.iter().rev();
             Ok(match value {
-                Value::Str(_) => Value::str(items.iter().map(Value::display).collect::<String>()),
-                _ => Value::list(items),
+                Value::Str(_) => Value::str(items.map(Value::display).collect::<String>()),
+                _ => Value::list(items.cloned().collect()),
             })
         }
         "join" => {
             let [separator, attribute] = args.bind(name, ["d", "attribute"])?;
-            let separator = separator.map(|s| s.display()).unwrap_or_default();
-            let items = value.items()?;
+            let separator = separator
+                .map(|s| s.display_within(&mut machine.walk_steps))
+                .transpose()?
+                .unwrap_or_default();
+            let items = value.items(&mut machine.walk_steps)?;
+            // An item that is no text makes one of its own.
+            take(&mut machine.walk_steps, items.len() * MADE_STEPS)?;
             let mut total = separator
                 .len()
                 .saturating_mul(items.len().saturating_sub(1));
@@ -1065,14 +1269,16 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 return fail("a text is too long");
             }
             let mut parts: Vec<JoinPiece<'_>> = Vec::with_capacity(items.len());
-            for item in &items {
+            for item in items.iter() {
                 let piece = match (&attribute, item) {
                     (None, Value::Str(s)) => JoinPiece::Borrowed(s),
-                    (Some(path), _) => match by_path(item, path) {
+                    (Some(path), _) => match by_path(item, path, &mut machine.walk_steps)? {
                         Value::Str(ref s) => JoinPiece::Shared(s.clone()),
-                        other => JoinPiece::Owned(other.display()),
+                        other => JoinPiece::Owned(other.display_within(&mut machine.walk_steps)?),
                     },
-                    (None, other) => JoinPiece::Owned(other.display()),
+                    (None, other) => {
+                        JoinPiece::Owned(other.display_within(&mut machine.walk_steps)?)
+                    }
                 };
                 total = total.saturating_add(piece.as_ref().len());
                 if total > MAX_OUTPUT {
@@ -1080,11 +1286,11 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
                 }
                 parts.push(piece);
             }
-            join_bounded(&parts, &separator)
+            join_bounded(&parts, &separator, &mut machine.walk_steps)
         }
         "items" => match &value {
             Value::Undefined => Ok(Value::list(Vec::new())),
-            Value::Dict(pairs) => items(pairs),
+            Value::Dict(pairs) => items(pairs, &mut machine.walk_steps),
             other => fail(format!("items takes a mapping, not {}", other.kind())),
         },
         "dictsort" => {
@@ -1094,56 +1300,68 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
             };
             let at = i64::from(by.is_some_and(|by| by.as_str() == Some("value")));
             let cased = is_true(cased);
-            let all = items(pairs)?.items()?;
+            let all = items(pairs, &mut machine.walk_steps)?.items(&mut machine.walk_steps)?;
             let part = Value::Int(at);
-            sorted(all, |pair| key(pair, Some(&part), cased), is_true(reverse))
+            let by = |pair: &Value, steps: &mut usize| key(pair, Some(&part), cased, steps);
+            sorted(&all, by, is_true(reverse), &mut machine.walk_steps)
         }
         "sort" => {
             let names = ["reverse", "case_sensitive", "attribute"];
             let [reverse, cased, attribute] = args.bind(name, names)?;
             let cased = is_true(cased);
             sorted(
-                value.items()?,
-                |item| key(item, attribute.as_ref(), cased),
+                &value.items(&mut machine.walk_steps)?,
+                |item, steps| key(item, attribute.as_ref(), cased, steps),
                 is_true(reverse),
+                &mut machine.walk_steps,
             )
         }
         "unique" => {
             let [cased, attribute] = args.bind(name, ["case_sensitive", "attribute"])?;
             let cased = is_true(cased);
             let (mut seen, mut out): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
-            for item in value.items()? {
-                let k = key(&item, attribute.as_ref(), cased);
+            for item in value.items(&mut machine.walk_steps)?.iter() {
+                let k = key(item, attribute.as_ref(), cased, &mut machine.walk_steps)?;
                 let mut duplicate = false;
                 for s in &seen {
-                    if s.equals_checked(&k)? {
+                    if s.equals_checked(&k, &mut machine.walk_steps)? {
                         duplicate = true;
                         break;
                     }
                 }
                 if !duplicate {
                     seen.push(k);
-                    out.push(item);
+                    out.push(item.clone());
                 }
             }
             Ok(Value::list(out))
         }
         "map" => map(machine, &value, args),
-        "select" => select(&value, args, false, false),
-        "reject" => select(&value, args, false, true),
-        "selectattr" => select(&value, args, true, false),
-        "rejectattr" => select(&value, args, true, true),
-        "max" => extreme(&value, args, Ordering::Greater, name),
-        "min" => extreme(&value, args, Ordering::Less, name),
+        "select" => select(&value, args, false, false, &mut machine.walk_steps),
+        "reject" => select(&value, args, false, true, &mut machine.walk_steps),
+        "selectattr" => select(&value, args, true, false, &mut machine.walk_steps),
+        "rejectattr" => select(&value, args, true, true, &mut machine.walk_steps),
+        "max" => extreme(
+            &value,
+            args,
+            Ordering::Greater,
+            name,
+            &mut machine.walk_steps,
+        ),
+        "min" => extreme(&value, args, Ordering::Less, name, &mut machine.walk_steps),
         "sum" => {
             let [attribute, start] = args.bind(name, ["attribute", "start"])?;
             let mut total = start.unwrap_or(Value::Int(0));
-            for item in value.items()? {
+            let items = value.items(&mut machine.walk_steps)?;
+            take(&mut machine.walk_steps, items.len())?;
+            for item in items.iter() {
                 let item = match &attribute {
-                    Some(path) if !matches!(path, Value::None) => by_path(&item, path),
-                    _ => item,
+                    Some(path) if !matches!(path, Value::None) => {
+                        by_path(item, path, &mut machine.walk_steps)?
+                    }
+                    _ => item.clone(),
                 };
-                total = binary(Binary::Add, &total, &item)?;
+                total = binary(Binary::Add, &total, &item, &mut machine.walk_steps)?;
             }
             Ok(total)
         }
@@ -1156,6 +1374,9 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         },
         "int" => {
             let [default] = args.bind(name, ["default"])?;
+            if let Value::Str(s) = &value {
+                rewritten_text(&mut machine.walk_steps, s.len())?;
+            }
             let whole = value.integer().or_else(|| match &value {
                 Value::Str(s) => s.trim().parse().ok(),
                 _ => None,
@@ -1172,6 +1393,9 @@ fn filter_inner(machine: &mut Machine<'_>, name: &str, value: Value, args: Given
         }
         "float" => {
             let [default] = args.bind(name, ["default"])?;
+            if let Value::Str(s) = &value {
+                rewritten_text(&mut machine.walk_steps, s.len())?;
+            }
             Ok(match number_of(&value) {
                 Some(x) => Value::Float(x),
                 None => default.unwrap_or(Value::Float(0.0)),

@@ -386,6 +386,17 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
 }
 
 #[test]
+fn the_choices_task_is_refused_before_anything_is_downloaded() {
+    let hub = Hub::new("finetune-choices");
+    let error = refused(&hub, &mut hub.finetune(&["--json", "--task", "choices"]));
+    assert!(
+        error.contains("--task choices scores answers and is for eval only"),
+        "{error}"
+    );
+    assert!(hub.calls().is_empty(), "hf was called: {:?}", hub.calls());
+}
+
+#[test]
 fn inputs_inside_merged_and_foreign_files_are_refused() {
     let hub = Hub::new("finetune-merged-guards");
     let merged = hub.path("run/merged");

@@ -42,6 +42,21 @@ a chain of 100 element-wise ops, one AdamW step of a 784-256-10 MLP, and a
 lets two builds be compared bit for bit. Results are in
 [RESULTS.md](RESULTS.md#ferrotensor-tensor-api-cpu-and-gpu-devices).
 
+## Many agents at once
+
+```bash
+ferrotensor serve --model <DIR_OR_ID>
+python3 benchmarks/agent_swarm.py --url http://127.0.0.1:8080 --agents 1,8,10,32,50
+```
+
+`agent_swarm.py` starts that many agents together against any server with
+`/v1/chat/completions`, so Ferrotensor, llama.cpp and vLLM get the same work.
+The agents share a system prompt, and each takes ten turns with tool results.
+It prints tokens/s of the slowest, median and fastest agent, the time to the
+first text and every failed request. The texts are made up, so it measures load
+and speed and does not show whether a model solves a task. It needs Python 3.9
+or newer and no packages.
+
 ## How it measures
 
 Each case first runs 3 warm-up calls. It then dispatches the kernel in batches
