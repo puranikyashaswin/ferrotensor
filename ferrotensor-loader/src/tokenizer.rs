@@ -1327,8 +1327,7 @@ impl Sampler {
         self.drawn.take().unwrap_or_else(|| self.rng.gen::<f32>())
     }
 
-    /// What this sampler needs of a row for [`sample_top`](Self::sample_top), or
-    /// `None` when it needs the whole row.
+    /// What this sampler needs for [`sample_top`](Self::sample_top).
     pub fn ask(&self) -> Option<TopAsk> {
         let values = match (self.is_greedy(), self.top_k) {
             (true, _) => 1,
@@ -1344,61 +1343,45 @@ impl Sampler {
     /// Samples from the largest logits of a row of `size` values, returning `None`
     /// when these entries do not decide the draw (caching any RNG draw for fallback).
     pub fn sample_top(&mut self, row: &TopRow, size: usize) -> Option<u32> {
-        let entries = &row.entries;
-        let &(best, max) = entries.first()?;
-        if entries.iter().any(|(_, x)| !x.is_finite()) {
+        let (e, &(best, max)) = (&row.entries, row.entries.first()?);
+        let all = e.len() >= size;
+        if e.iter().any(|(_, x)| !x.is_finite()) || (!all && self.top_k > e.len()) {
             return None;
         }
         if self.is_greedy() {
             return Some(best);
         }
-        let all = entries.len() >= size;
-        if self.top_k > entries.len() && !all {
-            return None;
-        }
-        let keep = if self.top_k > 0 {
-            self.top_k
-        } else {
-            usize::MAX
-        };
-        let mut probs: Vec<f32> = entries
-            .iter()
-            .take(keep)
-            .map(|(_, x)| ((x - max) / self.temperature).exp())
-            .collect();
+        let keep = if self.top_k > 0 { self.top_k } else { e.len() };
+        let exp = |&(_, x): &(u32, f32)| ((x - max) / self.temperature).exp();
+        let mut p: Vec<_> = e.iter().take(keep).map(exp).collect();
         let whole = all || self.top_k > 0;
-        let total = if whole { probs.iter().sum() } else { row.total };
-        if !total.is_finite() || total <= 0.0 {
+        let tot = if whole { p.iter().sum() } else { row.total };
+        if !tot.is_finite() || tot <= 0.0 {
             return None;
         }
-        probs.iter_mut().for_each(|p| *p /= total);
+        p.iter_mut().for_each(|v| *v /= tot);
         if self.top_p < 1.0 {
             let mut sum = 0.0;
-            let cut = probs.iter().position(|p| {
-                sum += p;
+            let cut = p.iter().position(|v| {
+                sum += v;
                 sum >= self.top_p
             });
-            match cut {
-                Some(last) => probs.truncate(last + 1),
-                None if whole => {}
-                None => return None,
+            if let Some(i) = cut {
+                p.truncate(i + 1);
+            } else if !whole {
+                return None;
             }
         }
-        let mass = if whole || self.top_p < 1.0 {
-            probs.iter().sum()
-        } else {
-            1.0
-        };
-        let r = self.draw();
-        let mut left = r * mass;
-        for (&(id, _), &p) in entries.iter().zip(&probs) {
-            if left < p {
+        let (capped, r) = (whole || self.top_p < 1.0, self.draw());
+        let mut left = r * if capped { p.iter().sum() } else { 1.0 };
+        for (&(id, _), &prob) in e.iter().zip(&p) {
+            if left < prob {
                 return Some(id);
             }
-            left -= p;
+            left -= prob;
         }
-        if whole || self.top_p < 1.0 {
-            return Some(entries[probs.len() - 1].0);
+        if capped {
+            return Some(e[p.len() - 1].0);
         }
         self.drawn = Some(r);
         None
@@ -3655,31 +3638,20 @@ mod tests {
 
     #[test]
     fn sample_top_matches_whole_row_sampling() {
-        let logits = [-1.0_f32, 2.5, 4.0, 3.2, 0.5, 1.0];
-        let mut order: Vec<(u32, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as u32, v))
-            .collect();
-        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (t, k, p, take) in [(0.0_f32, 0, 1.0_f32, 1), (0.8, 3, 0.9, 3), (1.0, 0, 1.0, 2)] {
-            let total = logits
-                .iter()
-                .map(|&x| ((x - order[0].1) / t.max(1e-6)).exp())
-                .sum();
+        let l = [-1.0_f32, 2.5, 4.0, 3.2, 0.5, 1.0];
+        let mut o: Vec<_> = (0..6u32).map(|i| (i, l[i as usize])).collect();
+        o.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (t, k, p, n) in [(0.0_f32, 0, 1.0, 1), (0.8, 3, 0.9, 3), (1.0, 0, 1.0, 2)] {
+            let tot = l.iter().map(|&x| ((x - o[0].1) / t.max(1e-6)).exp()).sum();
             let row = TopRow {
-                entries: order[..take].to_vec(),
-                total,
+                entries: o[..n].to_vec(),
+                total: tot,
             };
-            let (mut a, mut b) = (
-                Sampler::new(t, k, p, Some(7)),
-                Sampler::new(t, k, p, Some(7)),
-            );
+            let mut a = Sampler::new(t, k, p, Some(7));
+            let mut b = Sampler::new(t, k, p, Some(7));
             for _ in 0..8 {
-                let got = a
-                    .sample_top(&row, logits.len())
-                    .unwrap_or_else(|| a.sample(&logits));
-                assert_eq!(got, b.sample(&logits));
+                let got = a.sample_top(&row, 6).unwrap_or_else(|| a.sample(&l));
+                assert_eq!(got, b.sample(&l));
             }
         }
     }

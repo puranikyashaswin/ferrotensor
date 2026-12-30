@@ -47,7 +47,7 @@ pub struct LayerShape {
 
 impl LayerShape {
     /// Bytes of keys and values for one page of this layer.
-    fn kv_page_bytes(&self, dtype: DType) -> u64 {
+    pub fn kv_page_bytes(&self, dtype: DType) -> u64 {
         2 * (PAGE * self.kv_heads * self.head_dim * dtype.size_bytes()) as u64
     }
 
@@ -177,6 +177,8 @@ struct PagedCache {
     pools: Vec<Vec<KVCacheLayer>>,
     /// Optional auxiliary per-page `f32` tensor for each pool, by column.
     aux_pools: Vec<Vec<Option<UnifiedTensor>>>,
+    #[cfg(test)]
+    fail_next_grow: bool,
 }
 
 impl PagedCache {
@@ -188,6 +190,8 @@ impl PagedCache {
             dtype,
             pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             aux_pools: layout.pools.iter().map(|_| Vec::new()).collect(),
+            #[cfg(test)]
+            fail_next_grow: false,
             layout,
         }
     }
@@ -215,7 +219,11 @@ impl PagedCache {
 
     /// Gives every pool `pages` pages where that is more than it has, leaving
     /// existing buffers untouched if a device allocation fails.
-    fn try_grow(&mut self, engine: &ComputeEngine, pages: &[usize]) -> Result<(), String> {
+    fn grow(&mut self, engine: &ComputeEngine, pages: &[usize]) -> Result<(), String> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_grow) {
+            return Err("simulated device out of memory".into());
+        }
         let ctx = &self.ctx;
         for (((pool, aux_pool), (shape, columns)), &pages) in self
             .pools
@@ -249,7 +257,7 @@ impl PagedCache {
                 if pool.get(column).is_some_and(|l| l.key.shape[0] >= pages) {
                     continue;
                 }
-                let (new, new_aux) = match ctx.catch_errors(|| {
+                let make_pair = || {
                     (
                         KVCacheLayer {
                             key: make(),
@@ -257,37 +265,30 @@ impl PagedCache {
                         },
                         make_aux(),
                     )
-                }) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        if was_empty {
-                            pool.clear();
-                            aux_pool.clear();
-                        }
-                        return Err(err);
-                    }
                 };
+                let (new, new_aux) = ctx.catch_errors(make_pair).inspect_err(|_| {
+                    if was_empty {
+                        pool.clear();
+                        aux_pool.clear();
+                    }
+                })?;
                 let Some(old) = pool.get_mut(column) else {
                     pool.push(new);
                     aux_pool.push(new_aux);
                     continue;
                 };
-                ctx.catch_errors(|| {
-                    engine.copy_tensor(ctx, &old.key, &new.key, 0);
-                    engine.copy_tensor(ctx, &old.value, &new.value, 0);
-                    if let Some(old_aux_slot) = aux_pool.get(column) {
-                        if let (Some(old_aux), Some(next_aux)) = (old_aux_slot.as_ref(), &new_aux) {
-                            engine.copy_tensor(ctx, old_aux, next_aux, 0);
-                        }
-                    }
-                    // The memory of the old tensors comes back before the next ones are made, so
-                    // that the cache never takes twice its size.
-                    ctx.synchronize();
-                })?;
+                engine.copy_tensor(ctx, &old.key, &new.key, 0);
+                engine.copy_tensor(ctx, &old.value, &new.value, 0);
                 *old = new;
                 if let Some(old_aux_slot) = aux_pool.get_mut(column) {
+                    if let (Some(old_aux), Some(next_aux)) = (old_aux_slot.as_ref(), &new_aux) {
+                        engine.copy_tensor(ctx, old_aux, next_aux, 0);
+                    }
                     *old_aux_slot = new_aux;
                 }
+                // The memory of the old tensors comes back before the next ones are made, so
+                // that the cache never takes twice its size.
+                ctx.synchronize();
             }
         }
         Ok(())
@@ -579,13 +580,10 @@ impl Conversations {
         }
         let want = self.grown(&need);
         if want != self.book.pages() {
-            if let Err(err) = self.cache.try_grow(engine, &want) {
-                log::warn!(
-                    "paged cache growth to {want:?} pages failed ({err}); clamping cap to {:?}",
-                    self.book.pages()
-                );
+            if let Err(err) = self.cache.grow(engine, &want) {
+                log::warn!("paged cache growth to {want:?} failed ({err}); clamping cap");
                 self.clamp_caps();
-                return Err(if need.iter().zip(&self.caps).any(|(&n, &cap)| n > cap) {
+                return Err(if need.iter().zip(&self.caps).any(|(&n, &c)| n > c) {
                     Refused::TooLong(need)
                 } else {
                     Refused::Later
@@ -594,11 +592,11 @@ impl Conversations {
             self.book.grow(&want);
         }
         let begin = self.book.begin(prompt, total)?;
-        if let Err(err) = self
+        let cp = self
             .cache
             .ctx
-            .catch_errors(|| self.cache.copy(engine, &begin.copies))
-        {
+            .catch_errors(|| self.cache.copy(engine, &begin.copies));
+        if let Err(err) = cp {
             log::warn!("paged cache page copy failed ({err}); clamping cap");
             self.book.finish(begin.sequence);
             self.clamp_caps();
@@ -837,7 +835,7 @@ impl Conversations {
 
     /// Keeps the pages of `sequence` as a shared prefix for other conversations.
     pub fn keep_branch(&mut self, sequence: &Sequence) {
-        let _ = self.book.keep_branch(sequence);
+        self.book.keep_branch(sequence);
     }
 
     /// Ends `sequence`.
@@ -1172,5 +1170,17 @@ mod tests {
         );
         assert!(big_cache.advance(&mut big_seq, &prompt).is_err());
         big_cache.finish(big_seq);
+
+        // Failed growth clamps caps to allocated pages and returns Later until pages free.
+        let mut lim = *big_cache.limits();
+        lim.context = PAGE * 4;
+        let mut gc = Conversations::new(&model, &engine, lim).expect("cache");
+        let s1 = gc.begin(&engine, &prompt, PAGE).expect("b1").sequence;
+        gc.cache.fail_next_grow = true;
+        let r = gc.begin(&engine, &[5, 6, 7, 8], PAGE);
+        assert!(matches!(r, Err(super::Refused::Later)) && gc.caps == [1]);
+        gc.finish(s1);
+        let s2 = gc.begin(&engine, &[5, 6, 7, 8], PAGE).expect("b2").sequence;
+        gc.finish(s2);
     }
 }

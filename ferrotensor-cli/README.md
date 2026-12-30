@@ -1941,23 +1941,20 @@ API. A field that is left out takes the value of the flag of the same name
 is ignored, since one model is loaded. `n` above 1, tools, images and log
 probabilities are not supported.
 
-The prompt is the chat template of `chat`, and KV pages are kept across
-requests so shared prefixes and earlier turns run only the new tokens.
-Attention-only models answer multiple requests concurrently over a paged KV
-cache (up to 256 wait in the queue and up to 512 connections may stay open,
-using the contiguous single-conversation fast path when only one request is
-active). `--cache-gb GB` overrides the paged KV cache budget, which is
-otherwise sized from free GPU memory; it is not supported for `qwen4_moe`
-models. Models that cannot use paged caches (such as convolution-block or
-`qwen4_moe` models) fall back to answering one request at a time, with up to
-16 waiting and 64 open connections, and print one line at startup saying so. A
-stop string ends the decoding as soon as it appears, and the text before it is
-the reply. A client that goes away ends the decoding: a streamed reply notices
-it at the next write (a write that stalls for 5 seconds counts as gone), a
-reply that is not streamed checks the connection every 16 tokens, and a
-request whose client left while it waited in the queue is skipped. A client
-that closes only its sending side after the request counts as gone too, so
-keep the connection open until the answer arrives (`curl` does).
+The prompt is the chat template of `chat`, and the KV cache is kept across
+requests, so shared prefixes and earlier turns run only the new tokens.
+Attention-only models serve multiple requests concurrently over a paged KV cache
+(up to 256 queued, 512 open connections; single active requests use the
+contiguous fast path; `--cache-gb GB` sets the paged budget and is rejected on
+`qwen4_moe`); other models fall back to one request at a time (16 queued, 64
+open connections) and log why at startup. A stop string ends the decoding as
+soon as it appears, and the text before it is the reply. A client that goes
+away ends the decoding: a streamed reply notices it at the next write (a write
+that stalls for 5 seconds counts as gone), a reply that is not streamed checks
+the connection every 16 tokens, and a request whose client left while it waited
+in the queue is skipped. A client that closes only its sending side after the
+request counts as gone too, so keep the connection open until the answer arrives
+(`curl` does).
 
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.

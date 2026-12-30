@@ -2,12 +2,9 @@
 //! API.
 //!
 //! Connection threads parse requests and hand them to the model thread.
-//! Attention-only models batch concurrent conversations over the paged KV
-//! cache (sharing common prefixes and earlier turns, and using the contiguous
-//! single-conversation path when only one request is active); other models
-//! fall back to answering one request at a time. `/health` and `/v1/models`
-//! are answered by the connection threads, so they respond while the model
-//! generates.
+//! Attention-only models batch concurrent conversations over the paged KV cache
+//! (using the single-conversation path when alone); other models answer one at
+//! a time. `/health` and `/v1/models` respond while the model generates.
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
@@ -247,19 +244,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     defaults.template = serve_template;
     let name = model_name(&args.model.model);
     eprintln!("chat template: {template_label}");
-    let Some((listener, defaults, reason)) = many::try_run(
-        &args,
-        &base,
-        &model,
-        chat_template,
-        name.clone(),
-        defaults,
-        listener,
-    )?
-    else {
+    let args_pack = (&args, &base, &model, chat_template, name.clone());
+    let Some((listener, defaults, reason)) = many::try_run(args_pack, defaults, listener)? else {
         return Ok(());
     };
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults)?;
+    let (shared, Some(jobs), acceptor) = start_listener(listener, name, defaults, None)? else {
+        return Err("one-at-a-time listener missing job queue".into());
+    };
     eprintln!("serving one request at a time: {reason}");
     eprintln!("listening on http://{addr}");
     let mut engine = Engine {
@@ -281,43 +272,27 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Starts the thread that accepts connections and dispatches chat requests to `desk`.
-fn start_listener_many(
-    listener: TcpListener,
-    name: String,
-    defaults: Defaults,
-    desk: many::Desk,
-) -> Result<JoinHandle<()>> {
-    let addr = listener.local_addr()?;
-    let (queue, _unused) = sync_channel(0);
-    let shared = Arc::new(Shared {
-        name,
-        created: unix_now(),
-        queue,
-        active: AtomicUsize::new(0),
-        guard: Guard::new(addr),
-    });
-    let defaults = Arc::new(defaults);
-    let desk = Arc::new(desk);
-    thread::Builder::new()
-        .name("serve-accept".into())
-        .spawn(move || accept_loop_with(listener, shared, defaults, Some(desk)))
-        .map_err(|e| format!("cannot start the listener thread: {e}").into())
-}
+type Listener = (Arc<Shared>, Option<Receiver<Job>>, JoinHandle<()>);
 
-/// Starts the thread that accepts connections; the jobs of the chat requests
-/// come out of the returned queue.
+/// Starts the listener thread (`None`: 16 wait / 64 conns; `Some`: `desk` / 512 conns).
 fn start_listener(
     listener: TcpListener,
     name: String,
     defaults: Defaults,
-) -> Result<(Arc<Shared>, Receiver<Job>, JoinHandle<()>)> {
+    desk: Option<many::Desk>,
+) -> Result<Listener> {
     let addr = listener.local_addr()?;
-    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
+    let (sink, jobs) = match desk {
+        Some(desk) => (ChatSink::Many(Arc::new(desk)), None),
+        None => {
+            let (q, j) = sync_channel(QUEUE_DEPTH);
+            (ChatSink::One(q), Some(j))
+        }
+    };
     let shared = Arc::new(Shared {
         name,
         created: unix_now(),
-        queue,
+        sink,
         active: AtomicUsize::new(0),
         guard: Guard::new(addr),
     });
@@ -609,7 +584,7 @@ fn finish_stream(
 // The request body
 
 /// A chat completions request, checked and reduced to what the model needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct ChatRequest {
     /// The conversation in the ChatML template, ending with the open
     /// assistant turn.
@@ -1128,11 +1103,16 @@ struct Job {
     stream: TcpStream,
 }
 
+enum ChatSink {
+    One(SyncSender<Job>),
+    Many(Arc<many::Desk>),
+}
+
 /// What the connection threads share.
 struct Shared {
     name: String,
     created: u64,
-    queue: SyncSender<Job>,
+    sink: ChatSink,
     active: AtomicUsize,
     guard: Guard,
 }
@@ -1148,15 +1128,10 @@ impl Drop for Slot {
 
 /// Accepts connections for good, one thread each.
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, defaults: Arc<Defaults>) {
-    accept_loop_with(listener, shared, defaults, None);
-}
-
-fn accept_loop_with(
-    listener: TcpListener,
-    shared: Arc<Shared>,
-    defaults: Arc<Defaults>,
-    desk: Option<Arc<many::Desk>>,
-) {
+    let max_connections = match shared.sink {
+        ChatSink::Many(_) => many::MANY_MAX_CONNECTIONS,
+        ChatSink::One(_) => MAX_CONNECTIONS,
+    };
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(stream) => stream,
@@ -1166,27 +1141,18 @@ fn accept_loop_with(
                 continue;
             }
         };
-        let max_connections = if desk.is_some() {
-            many::MANY_MAX_CONNECTIONS
-        } else {
-            MAX_CONNECTIONS
-        };
         let over = shared.active.fetch_add(1, Ordering::SeqCst) >= max_connections;
         let slot = Slot(Arc::clone(&shared));
         if over {
             reject_busy(stream, "too many open connections; try again");
             continue;
         }
-        let (shared, defaults, desk) = (
-            Arc::clone(&shared),
-            Arc::clone(&defaults),
-            desk.as_ref().map(Arc::clone),
-        );
+        let (shared, defaults) = (Arc::clone(&shared), Arc::clone(&defaults));
         let spawned = thread::Builder::new()
             .name("serve-connection".into())
             .spawn(move || {
                 let _slot = slot;
-                if let Err(e) = serve_connection(stream, &shared, &defaults, desk.as_deref()) {
+                if let Err(e) = serve_connection(stream, &shared, &defaults) {
                     log::debug!("connection ended with an error: {e}");
                 }
             });
@@ -1210,12 +1176,7 @@ fn reject_busy(mut stream: TcpStream, message: &str) {
 }
 
 /// Reads one request from `stream` and answers it.
-fn serve_connection(
-    mut stream: TcpStream,
-    shared: &Shared,
-    defaults: &Defaults,
-    desk: Option<&many::Desk>,
-) -> io::Result<()> {
+fn serve_connection(mut stream: TcpStream, shared: &Shared, defaults: &Defaults) -> io::Result<()> {
     if let Err(e) = stream.set_nodelay(true) {
         log::debug!("cannot disable Nagle on connection: {e}");
     }
@@ -1224,7 +1185,7 @@ fn serve_connection(
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(Deadline::new(read_half, Instant::now() + REQUEST_DEADLINE));
     match http::read_request(&mut reader, &mut stream, &LIMITS) {
-        Ok(request) => route(request, stream, shared, defaults, desk),
+        Ok(request) => route(request, stream, shared, defaults),
         Err(error) => reject_request(stream, &error),
     }
 }
@@ -1256,7 +1217,6 @@ fn route(
     mut stream: TcpStream,
     shared: &Shared,
     defaults: &Defaults,
-    desk: Option<&many::Desk>,
 ) -> io::Result<()> {
     if let Err(error) = shared.guard.check(&request) {
         return send_api_error(&mut stream, &error);
@@ -1277,7 +1237,7 @@ fn route(
                 &ApiError::new(415, "the Content-Type must be application/json"),
             )
         }
-        ("POST", "/v1/chat/completions") => chat(&request.body, stream, shared, defaults, desk),
+        ("POST", "/v1/chat/completions") => chat(&request.body, stream, shared, defaults),
         (_, "/health" | "/v1/models") => method_not_allowed(&mut stream, &request, "GET"),
         (_, "/v1/chat/completions") => method_not_allowed(&mut stream, &request, "POST"),
         _ => send_api_error(
@@ -1307,16 +1267,16 @@ fn chat(
     mut stream: TcpStream,
     shared: &Shared,
     defaults: &Defaults,
-    desk: Option<&many::Desk>,
 ) -> io::Result<()> {
     let request = match ChatRequest::parse(body, defaults) {
         Ok(request) => request,
         Err(error) => return send_api_error(&mut stream, &error),
     };
-    if let Some(desk) = desk {
-        return desk.answer(&request, stream);
-    }
-    match shared.queue.try_send(Job { request, stream }) {
+    let queue = match &shared.sink {
+        ChatSink::Many(desk) => return desk.answer(&request, stream),
+        ChatSink::One(queue) => queue,
+    };
+    match queue.try_send(Job { request, stream }) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(mut job)) => send_api_error(
             &mut job.stream,
@@ -1384,11 +1344,8 @@ impl<'a> ReplyTransport<'a> {
         ids: ReplyIds,
     ) -> io::Result<Self> {
         let mut t = Self::open_deferred(stream, request, ids);
-        if t.ensure_stream_started() {
-            return Err(t.write_error.take().unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "failed to start SSE stream")
-            }));
-        }
+        t.ensure_stream_started();
+        t.take_write_error()?;
         Ok(t)
     }
 
@@ -1410,14 +1367,11 @@ impl<'a> ReplyTransport<'a> {
             return self.write_error.is_some();
         }
         let role = json!({"role": "assistant", "content": ""});
-        if let Err(e) = http::write_event_stream_head(self.stream)
-            .and_then(|()| write_event(self.stream, &chunk_json(&self.ids, &role, None)))
-        {
-            self.write_error = Some(e);
-            return true;
-        }
-        self.stream_started = true;
-        false
+        let r = http::write_event_stream_head(self.stream)
+            .and_then(|()| write_event(self.stream, &chunk_json(&self.ids, &role, None)));
+        self.stream_started = r.is_ok();
+        self.write_error = r.err();
+        self.write_error.is_some()
     }
 
     fn send_event(&mut self, event: &Value) -> bool {
@@ -1486,11 +1440,8 @@ impl<'a> ReplyTransport<'a> {
             || ((!self.request.stream || !self.stream_started) && client_left(self.stream))
     }
 
-    fn take_write_error(mut self) -> io::Result<()> {
-        match self.write_error.take() {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+    fn take_write_error(&mut self) -> io::Result<()> {
+        self.write_error.take().map_or(Ok(()), Err)
     }
 
     /// Writes an SSE comment while prefill runs once streaming headers are sent;
@@ -1510,9 +1461,7 @@ impl<'a> ReplyTransport<'a> {
     /// Delivers `error` as a real HTTP status when headers have not been written yet,
     /// or as an SSE error event once streaming has started.
     fn fail_with(mut self, error: &ApiError) -> io::Result<()> {
-        if let Some(io_error) = self.write_error.take() {
-            return Err(io_error);
-        }
+        self.take_write_error()?;
         if self.request.stream && self.stream_started {
             write_event(self.stream, &error_json(error))?;
             return write_done(self.stream);
@@ -1556,9 +1505,8 @@ impl<'a> ReplyTransport<'a> {
             "tool_calls"
         };
         if self.request.stream {
-            if self.ensure_stream_started() {
-                return self.take_write_error();
-            }
+            self.ensure_stream_started();
+            self.take_write_error()?;
             let usage = self
                 .request
                 .include_usage
@@ -1794,7 +1742,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::mpsc::Receiver;
 
-    fn defaults() -> Defaults {
+    pub(super) fn defaults() -> Defaults {
         Defaults {
             max_tokens: 128,
             max_tokens_cap: 2048,
@@ -2639,7 +2587,7 @@ mod tests {
         let shared = Arc::new(Shared {
             name: "tiny".into(),
             created: 5,
-            queue,
+            sink: ChatSink::One(queue),
             active: AtomicUsize::new(0),
             guard: Guard::new(addr),
         });

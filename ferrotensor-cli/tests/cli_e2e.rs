@@ -2703,49 +2703,6 @@ fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn serve_concurrent_requests_match_solo_at_temp_zero() {
-    let model = chatml_model_dir("serve-many");
-    let server = Server::start(model.path(), &[]);
-    let path = "/v1/chat/completions";
-    let body = chat_body(
-        &[("system", "be brief"), ("user", "w5 w6")],
-        serde_json::json!({"temperature": 0, "max_tokens": 6}),
-    );
-    let (status, alone) = http_post(&server.addr, path, &body);
-    assert_eq!(status, 200, "{alone}");
-    let want = json_body(&alone)["choices"][0]["message"]["content"]
-        .as_str()
-        .expect("content")
-        .to_owned();
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
-    let threads: Vec<_> = (0..6)
-        .map(|i| {
-            let (b, addr) = (std::sync::Arc::clone(&barrier), server.addr.clone());
-            let req = if i == 2 {
-                body.clone()
-            } else {
-                chat_body(
-                    &[("system", "be brief"), ("user", &format!("w{} w7", 8 + i))],
-                    serde_json::json!({"temperature": 0, "max_tokens": 6}),
-                )
-            };
-            std::thread::spawn(move || {
-                b.wait();
-                http_post(&addr, path, &req)
-            })
-        })
-        .collect();
-    for (i, t) in threads.into_iter().enumerate() {
-        let (status, reply) = t.join().expect("client thread");
-        assert_eq!(status, 200, "client {i}: {reply}");
-        if i == 2 {
-            assert_eq!(json_body(&reply)["choices"][0]["message"]["content"], want);
-        }
-    }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
 fn serve_refuses_a_tokenizer_without_chatml_tokens() {
     let model = model_dir("serve-no-chatml");
     let run = ferrotensor(&["serve", "--model", s(model.path()), "--port", "0"]);

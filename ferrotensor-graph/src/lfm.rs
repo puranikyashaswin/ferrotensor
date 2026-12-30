@@ -566,6 +566,19 @@ pub struct Lfm2Model {
 }
 
 impl Lfm2Model {
+    /// Bytes that the first paged step will copy out of fused QKV decode groups
+    /// and keep on the GPU (zero when decode fusion is off or already restored).
+    #[must_use]
+    pub fn paged_split_copy_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.op {
+                Lfm2LayerOp::Attention(a) => a.fused.decode.pending_restore_bytes(),
+                Lfm2LayerOp::Conv(_) => None,
+            })
+            .sum()
+    }
+
     /// Assemble a model from its parts. Parameters get LFM2 names until
     /// [`with_architecture`](Self::with_architecture) says otherwise, and
     /// `embed_tokens` is frozen until

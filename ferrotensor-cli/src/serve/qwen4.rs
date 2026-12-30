@@ -245,7 +245,8 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let addr = listener.local_addr()?;
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults)?;
+    let (shared, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
+    let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
     eprintln!("listening on http://{addr}");
     let mut backend = Backend {
         ctx,
