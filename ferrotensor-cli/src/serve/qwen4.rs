@@ -20,6 +20,9 @@ use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
+use ferrotensor_loader::chat_template::{
+    CallSyntax, ReplyPiece, ReplyReader, ToolForm, Value, CALL_CLOSE, CALL_OPEN,
+};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
@@ -28,9 +31,15 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use template::{Json, Piece, ReplyParser, CALL_CLOSE, CALL_OPEN};
+use template::Json;
 
-pub(super) use template::Schemas;
+pub(super) use ferrotensor_loader::chat_template::OfferedTools as Schemas;
+
+/// How the model writes a tool call.
+const CALL_FORM: ToolForm = ToolForm {
+    syntax: CallSyntax::TaggedFunction,
+    one_call: false,
+};
 
 /// Prompt tokens run between two looks at the machine, at the connection and
 /// at the clock when `--prefill-chunk` is 1. The same count as
@@ -51,6 +60,12 @@ struct Body {
     tools: Option<Vec<Json>>,
     #[serde(default)]
     tool_choice: Option<Json>,
+}
+
+/// The tools of a request body as the reader of the reply takes them.
+#[derive(Deserialize)]
+struct Offered {
+    tools: Value,
 }
 
 /// The prompt of a request in the Qwen4 template, and the types its tools
@@ -82,7 +97,12 @@ pub(super) fn prompt(body: &[u8]) -> ApiResult<(String, Schemas)> {
         }
     };
     let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
-    Ok((text, Schemas::from_tools(&tools)))
+    if tools.is_empty() {
+        return Ok((text, Schemas::default()));
+    }
+    let offered: Offered = serde_json::from_slice(body)
+        .map_err(|e| ApiError::invalid(format!("the tools are not valid: {e}")))?;
+    Ok((text, Schemas::new(&offered.tools)))
 }
 
 /// What a file of the prompt cache belongs to: the model files and the flags
@@ -316,10 +336,10 @@ struct Generated {
     client_gone: bool,
 }
 
-/// Adapts Qwen4's tool-call reply parser onto the shared OpenAI reply transport.
+/// Adapts the reader of tool calls onto the shared OpenAI reply transport.
 struct Output<'a> {
     transport: ReplyTransport<'a>,
-    parser: ReplyParser,
+    parser: ReplyReader,
 }
 
 impl<'a> Output<'a> {
@@ -330,7 +350,11 @@ impl<'a> Output<'a> {
     ) -> io::Result<Self> {
         Ok(Self {
             transport: ReplyTransport::open(stream, request, ids)?,
-            parser: ReplyParser::new(request.schemas.clone().unwrap_or_default()),
+            parser: ReplyReader::new(
+                CALL_FORM,
+                request.schemas.clone().unwrap_or_default(),
+                &request.prompt,
+            ),
         })
     }
 
@@ -344,13 +368,13 @@ impl<'a> Output<'a> {
         self.deliver(pieces);
     }
 
-    fn deliver(&mut self, pieces: Vec<Piece>) {
+    fn deliver(&mut self, pieces: Vec<ReplyPiece>) {
         for piece in pieces {
             match piece {
-                Piece::Text(text) => {
+                ReplyPiece::Text(text) => {
                     self.transport.push_text(&text);
                 }
-                Piece::Call(call) => {
+                ReplyPiece::Call(call) => {
                     self.transport.push_tool_call(call.name, call.arguments);
                 }
             }
