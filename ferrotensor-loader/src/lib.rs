@@ -292,6 +292,27 @@ pub struct Lfm2Config {
 }
 
 impl Lfm2Config {
+    /// Adds the end tokens that the text of a `generation_config.json` names
+    /// and that [`eos_token_ids`](Self::eos_token_ids) does not hold yet.
+    ///
+    /// # Errors
+    ///
+    /// If the text is not JSON or its `eos_token_id` is no id or list of ids.
+    pub fn add_end_tokens(&mut self, generation_config: &[u8]) -> Result<(), serde_json::Error> {
+        #[derive(Deserialize)]
+        struct EndTokens {
+            #[serde(default, deserialize_with = "one_or_more_ids")]
+            eos_token_id: Vec<u32>,
+        }
+        let more: EndTokens = serde_json::from_slice(generation_config)?;
+        for id in more.eos_token_id {
+            if !self.eos_token_ids.contains(&id) {
+                self.eos_token_ids.push(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Short description of a pre-quantized checkpoint's quantization settings
     /// from `quantization` or `quantization_config`, or `None` for an
     /// unquantized checkpoint.
@@ -1643,6 +1664,44 @@ mod tests {
         let cfg =
             ModelLoader::config_from_bytes(Path::new("config.json"), plain.as_bytes()).unwrap();
         assert_eq!(cfg.pre_quantized_description(), None);
+    }
+
+    #[test]
+    fn the_end_tokens_of_a_generation_config_are_added_once() {
+        let config = |ids: &str| {
+            let text = format!(
+                r#"{{"model_type": "llama", "hidden_size": 8, "intermediate_size": 16,
+                "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32, "eos_token_id": {ids}}}"#
+            );
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap()
+        };
+        // The two files of Llama-3.2-1B-Instruct, with ids that fit.
+        for (own, more, want) in [
+            (
+                "9",
+                r#"{"eos_token_id": [1, 8, 9], "top_p": 0.9}"#,
+                vec![9, 1, 8],
+            ),
+            ("null", r#"{"eos_token_id": 7}"#, vec![7]),
+            ("9", r#"{"eos_token_id": null}"#, vec![9]),
+            ("9", "{}", vec![9]),
+        ] {
+            let mut config = config(own);
+            config.add_end_tokens(more.as_bytes()).unwrap();
+            assert_eq!(config.eos_token_ids, want, "{own} and {more}");
+        }
+        for broken in [
+            "",
+            r#"{"eos_token_id": "</s>"}"#,
+            r#"{"eos_token_id": [-1]}"#,
+        ] {
+            let mut config = config("9");
+            assert!(
+                config.add_end_tokens(broken.as_bytes()).is_err(),
+                "{broken}"
+            );
+            assert_eq!(config.eos_token_ids, [9], "{broken}");
+        }
     }
 
     #[test]

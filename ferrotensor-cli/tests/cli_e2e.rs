@@ -860,6 +860,40 @@ fn greedy_tokens_do_not_depend_on_where_generation_stops() {
     }
 }
 
+/// A reply ends at a token that only `generation_config.json` names, for a
+/// model directory and for its pack, and a broken file is a warning.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_reply_ends_at_the_end_tokens_of_the_generation_config() {
+    let model = packable_model("generation-config");
+    let reply = |model: &Path, prompt: &str| {
+        let json = greedy_generate(model, prompt, "8", &["--raw", "--f32-kv-cache"]);
+        json["text"].as_str().expect("text").to_owned()
+    };
+    // A model of random weights often writes one letter only. One letter is one
+    // token.
+    let prompts = ["xyz", "abc", "Q7", "hello", "M", "k9k", "Zoo", "tuv"];
+    let (prompt, free, last) = prompts
+        .into_iter()
+        .find_map(|prompt| {
+            let free = reply(model.path(), prompt);
+            let last = free.chars().find(|c| !free.starts_with(*c))?;
+            Some((prompt, free, last))
+        })
+        .expect("a reply of two letters");
+    let tokenizer = read_json(&model.path().join("tokenizer.json"));
+    let end = &tokenizer["model"]["vocab"][last.to_string()];
+    assert!(end.is_u64(), "{free:?}");
+    let before = &free[..free.find(last).expect("a place")];
+    let file = model.path().join("generation_config.json");
+    std::fs::write(&file, format!(r#"{{"eos_token_id": [{end}]}}"#)).expect("write");
+    assert_eq!(reply(model.path(), prompt), before);
+    assert_eq!(reply(&pack_of(&model).0, prompt), before);
+
+    std::fs::write(&file, "{").expect("write");
+    assert_eq!(reply(model.path(), prompt), free);
+}
+
 /// The default cache decodes the same way twice, and `--f32-kv-cache` keeps
 /// the cache on and decodes tokens. The JSON does not show the cache type
 /// (the unit test of the CLI checks that it is f16), and the words of the two
