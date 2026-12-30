@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wgpu::util::DeviceExt;
 use wgpu::{
     Adapter, BindGroup, BufferUsages, CommandEncoder, ComputePipeline, Device, Instance, Queue,
 };
@@ -712,13 +711,27 @@ impl WgpuContext {
         let pins = self.pool.pins().get();
         pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
             .unwrap_or_else(|| {
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(label),
-                        contents,
-                        usage: TENSOR_USAGE,
-                    })
+                let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
+                self.upload_buffer(label, contents, size)
             })
+    }
+
+    /// A storage buffer of `size` bytes that starts with `contents`. wgpu's own
+    /// `create_buffer_init` panics when the device refuses the buffer; here the error is left
+    /// to the error scope around the call, and the buffer is invalid.
+    fn upload_buffer(&self, label: &str, contents: &[u8], size: u64) -> wgpu::Buffer {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
+            mapped.slice(..contents.len()).copy_from_slice(contents);
+            drop(mapped);
+            buffer.unmap();
+        }
+        buffer
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
@@ -1424,6 +1437,15 @@ mod tests {
         assert_eq!(memory_refused(Some(invalid()), Some(refused())), Err(true));
         assert_eq!(memory_refused(Some(invalid()), None), Err(false));
         assert_eq!(memory_refused(None, None), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_upload_that_is_refused_is_an_error_and_no_panic() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let too_large = ctx.device.limits().max_buffer_size + 4096;
+        let refused = ctx.catch_errors(|| ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large));
+        assert!(refused.is_err());
     }
 
     #[test]

@@ -882,6 +882,8 @@ impl Attention {
         paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
     ) -> Result<Tensor, String> {
         let ctx = &x.ctx;
+        // Made here, where a refusal has a way out; the lines below find them made.
+        self.fused.decode.try_restored(ctx)?;
         let restored = self
             .unfused_qkv(ctx)
             .or_else(|| self.decode_unfused_qkv(ctx));

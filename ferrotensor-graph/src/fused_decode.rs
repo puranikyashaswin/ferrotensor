@@ -68,6 +68,9 @@ pub(crate) struct DecodeSlot {
     /// Whether the rotated keys and the values of a decode step go straight
     /// into the KV cache from the split kernel. Set with the group.
     kv_fold: Cell<bool>,
+    /// The device refuses memory for the first copy that is made.
+    #[cfg(test)]
+    pub(crate) refuse_copy: Cell<bool>,
 }
 
 impl DecodeSlot {
@@ -117,16 +120,45 @@ impl DecodeSlot {
         reason = "the unfused forward pass has no error path, and the layer cannot run without these weights"
     )]
     fn restored(&self, ctx: &Arc<WgpuContext>) -> Option<Vec<Tensor>> {
-        let group = self.get()?;
+        match self.try_restored(ctx) {
+            Ok(weights) => weights,
+            Err(e) => panic!("copying the projections out of the fused decode group: {e}"),
+        }
+    }
+
+    /// As [`restored`](Self::restored), for a pass that can fail. Copies that the device
+    /// refuses are not kept, so that the next pass makes them anew.
+    pub(crate) fn try_restored(
+        &self,
+        ctx: &Arc<WgpuContext>,
+    ) -> Result<Option<Vec<Tensor>>, String> {
+        let Some(group) = self.get() else {
+            return Ok(None);
+        };
         let mut cached = self.restored.borrow_mut();
         if cached.is_none() {
-            match group.restore(ctx) {
-                Ok(w) => *cached = Some(w),
-                Err(e) => panic!("copying the projections out of the fused decode group: {e}"),
-            }
+            let copies = || {
+                #[cfg(test)]
+                if self.refuse_copy.take() {
+                    return group.restore(ctx).map(|copies| refuse_first(ctx, copies));
+                }
+                group.restore(ctx)
+            };
+            *cached = Some(ctx.catch_errors(copies)??);
         }
-        cached.clone()
+        Ok(cached.clone())
     }
+}
+
+/// `copies` with a buffer in the first one that the device did not give.
+#[cfg(test)]
+fn refuse_first(ctx: &Arc<WgpuContext>, mut copies: Vec<Tensor>) -> Vec<Tensor> {
+    let (shape, dtype) = (copies[0].data.shape.clone(), copies[0].data.dtype);
+    let too_large = ctx.device.limits().max_buffer_size as usize / 2 + 1024;
+    let mut refused = UnifiedTensor::empty_unpooled(ctx, &[too_large], dtype);
+    refused.shape = shape;
+    copies[0] = Tensor::frozen(ctx.clone(), refused);
+    copies
 }
 
 /// The columns of `parts` side by side: each part is `rows` rows of the given
