@@ -5,7 +5,7 @@ use super::{
     JobSocket, ReplyTransport, ServeArgs, CLIENT_CHECK_TOKENS, MIN_CACHE_POSITIONS,
 };
 use crate::plan::{self, BudgetArgs, BudgetSource};
-use crate::{reply_text::ReplyChars, DecodeCache, Loaded, Prompt, Result};
+use crate::{generate_with, reply_text::ReplyChars, DecodeCache, Loaded, Prompt, Result};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{
     adapters::list_adapters, ComputeEngine, DType, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
@@ -42,6 +42,7 @@ struct MemPlan {
     pool: u64,
     reserve: u64,
     solo_pos: usize,
+    solo_pos_without_pages: usize,
 }
 
 impl MemPlan {
@@ -109,13 +110,14 @@ fn plan_memory(
         pool,
         reserve,
         solo_pos,
+        solo_pos_without_pages: (pages + solo).checked_div(kv_tok).unwrap_or(0) as usize,
     }
 }
 
 /// Bytes per token `DecodeCache::new` allocates, counting layers without f16 loads in f32.
 fn solo_tok(sh: &[LayerShape], f16: bool, mut ok: impl FnMut(&LayerShape) -> bool) -> u64 {
-    let dt = |ready| [DType::FP32, DType::FP16][usize::from(f16 && ready)];
-    let f = |s: &LayerShape| s.kv_page_bytes(dt(ok(s))) / PAGE as u64;
+    let dt = |half| if half { DType::FP16 } else { DType::FP32 };
+    let f = |s: &LayerShape| s.kv_page_bytes(dt(f16 && ok(s))) / PAGE as u64;
     sh.iter().map(f).sum()
 }
 
@@ -166,7 +168,7 @@ pub(super) fn try_run(
     base: &Loaded,
     model: &Lfm2Model,
     template: Option<ChatTemplate>,
-    name: String,
+    name: &str,
     defaults: Defaults,
     listener: TcpListener,
 ) -> Result<Option<(TcpListener, Defaults, String)>> {
@@ -208,13 +210,13 @@ pub(super) fn try_run(
         Some(t) => Prompt::for_template(&base.tokenizer, cfg, t, Vec::new()).stop,
         None => Prompt::for_model_chat(&base.tokenizer, cfg, Vec::new()).stop,
     };
-    let solo = SoloState::new(kv_dt, plan.solo_pos, ctx);
+    let solo = SoloState::new(kv_dt, plan.solo_pos, plan.solo_pos_without_pages, ctx);
     let (tok, to) = (&base.tokenizer, Duration::from_secs(args.request_timeout));
     let vocab = model.vocab_size().unwrap_or(cfg.vocab_size);
-    let (desk, asks) = Desk::new(tok, template, ctx, vocab, MANY_QUEUE_DEPTH, &name);
+    let (desk, asks) = Desk::new(tok, template, ctx, vocab, MANY_QUEUE_DEPTH, name);
     let floor = Floor::new(base, model, cache, solo, stop, to, mr, mo);
     let addr = listener.local_addr()?;
-    let (_, _, acc) = start_listener(listener, name, defaults, Some(desk))?;
+    let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
     eprintln!("{}", plan.line(free, assumed));
     plan.notes(want, paged_ctx, ctx, assumed)
         .iter()
@@ -441,16 +443,18 @@ struct SoloState {
     dtype: KvCacheDtype,
     cache: Option<DecodeCache>,
     planned_positions: usize,
+    positions_without_pages: usize,
     max_context: usize,
     oversized: bool,
 }
 
 impl SoloState {
-    fn new(dtype: KvCacheDtype, planned_positions: usize, max_context: usize) -> Self {
+    fn new(dtype: KvCacheDtype, planned: usize, most: usize, max_context: usize) -> Self {
         Self {
             dtype,
             cache: None,
-            planned_positions,
+            planned_positions: planned,
+            positions_without_pages: most,
             max_context,
             oversized: false,
         }
@@ -465,7 +469,7 @@ struct TestCounters {
     paged_bytes: AtomicUsize,
     inject_fault: AtomicUsize,
     solo_released_bytes: AtomicUsize,
-    solo_cache_kept: AtomicUsize,
+    solo_capacity: AtomicUsize,
     solo_cached_tokens: AtomicUsize,
     prefix_reused: AtomicUsize,
     handoffs: AtomicUsize,
@@ -618,8 +622,11 @@ impl<'a> Floor<'a> {
             return Ok(None);
         }
         let (solo_only, need) = (asked.solo_only, asked.ids.len().saturating_add(rem));
-        let over = solo_only && need > self.solo.planned_positions;
-        let cap = [self.solo.planned_positions, usize::MAX][usize::from(over)];
+        // Past the plan the cache takes what this turn needs and does not double.
+        let most = self.solo.positions_without_pages.max(need);
+        let planned = self.solo.planned_positions;
+        let over = solo_only && need > planned;
+        let cap = if over { most } else { planned };
         let max_cap = self.solo.max_context.min(cap);
         if !solo_only && need > max_cap {
             return Ok(Some(asked));
@@ -681,9 +688,9 @@ impl<'a> Floor<'a> {
                 !handoff
             };
             let ch = (!solo_only).then_some(PROMPT_CHUNK);
-            let (sam, kv) = (&mut asked.sampler, solo.cache.as_mut());
+            let (sampler, kv) = (&mut asked.sampler, solo.cache.as_mut());
             let h: crate::StepHook<'_> = Some(&mut hook);
-            let fut = crate::generate_with(base, model, &prompt, rem, sam, kv, 0, ch, |_| {}, h);
+            let fut = generate_with(base, model, &prompt, rem, sampler, kv, 0, ch, |_| {}, h);
             Ok(pollster::block_on(fut)?.cached_tokens)
         });
         let msg = match out {
@@ -691,8 +698,8 @@ impl<'a> Floor<'a> {
                 #[cfg(test)]
                 self.mark(|c| {
                     c.solo_cached_tokens.store(cached, Relaxed);
-                    c.solo_cache_kept
-                        .store(usize::from(self.solo.cache.is_some()), Relaxed);
+                    let capacity = self.solo.cache.as_ref().map_or(0, |kv| kv.capacity);
+                    c.solo_capacity.store(capacity, Relaxed);
                 });
                 let _ = cached;
                 if !asked.cancel.load(Relaxed) {
@@ -874,8 +881,8 @@ impl<'a> Floor<'a> {
                 Some(last) => (vec![last], Wanted::Last),
                 None => {
                     let at = r.sequence.len();
-                    let w =
-                        [Wanted::None, Wanted::Last][usize::from(at + share == r.asked.ids.len())];
+                    let last = at + share == r.asked.ids.len();
+                    let w = if last { Wanted::Last } else { Wanted::None };
                     (r.asked.ids[at..at + share].to_vec(), w)
                 }
             };
@@ -1066,11 +1073,11 @@ mod tests {
             let cache = Conversations::new(&model, &base.engine, lim).unwrap();
             let ctx = cache.limits().context.max(usize::from(solo > 0) * 512);
             let (mr, mo) = step_row_limits(&model, &sh, &base.ctx);
-            let ss = SoloState::new(KvCacheDtype::F32, solo, ctx);
-            let to_d = Duration::from_millis(to);
+            let solo_state = SoloState::new(KvCacheDtype::F32, solo, solo + pg * PAGE, ctx);
+            let timeout = Duration::from_millis(to);
             let vocab = model.vocab_size().unwrap_or(base.config.vocab_size);
             let (desk, rx) = Desk::new(&base.tokenizer, None, ctx, vocab, depth, "t");
-            let mut floor = Floor::new(&base, &model, cache, ss, vec![], to_d, mr, mo);
+            let mut floor = Floor::new(&base, &model, cache, solo_state, vec![], timeout, mr, mo);
             let (counters, (l, addr)) = (Arc::new(TestCounters::default()), bind());
             counters.delay_ms.store(ms as usize, Relaxed);
             floor.test = Some(Arc::clone(&counters));
@@ -1087,7 +1094,8 @@ mod tests {
     }
 
     fn post(addr: SocketAddr, msg: &str, n: usize, stream: bool) -> TcpStream {
-        let o = ["", r#","stream_options":{"include_usage":true}"#][usize::from(stream)];
+        let usage = r#","stream_options":{"include_usage":true}"#;
+        let o = if stream { usage } else { "" };
         let b = format!(
             r#"{{"messages":[{{"role":"user","content":"{msg}"}}],"max_tokens":{n},"temperature":0,"stream":{stream}{o}}}"#
         );
@@ -1161,6 +1169,7 @@ mod tests {
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
             let p = pm(f, 3260 * m, None, sh != 0, false);
             assert!(p.total() <= f && p.pages > 0 && p.pool > 0 && p.reserve > 0);
+            assert!((p.solo_pos_without_pages as u64) * (192 << 10) <= p.pages + p.solo);
             assert!(f != 75 * g || (p.solo_pos == 8192 && p.pages > 60 * g));
         }
         let pa = pm(4096 * m, 3264 * m, None, false, true);
@@ -1171,7 +1180,12 @@ mod tests {
         assert_eq!((z.pages, z.solo, z.pool, z.reserve), (0, 0, 0, 0));
         let pw = pm(8 * g, 3260 * m, Some(1024 * m), false, false);
         assert!(pw.pages == 1024 * m && pw.total() <= 8 * g);
-        assert!(pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"]))).is_err());
+    }
+
+    #[test]
+    fn a_cache_of_no_size_is_refused() {
+        let refused = pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"])));
+        assert!(refused.unwrap_err().to_string().contains("--cache-gb"));
     }
 
     #[test]
@@ -1378,6 +1392,7 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn solo_error_clears_pool() {
         let solo = start_srv("sfail", 1, 16, 128, 60_000, 0);
+        assert!(exchange(solo.addr, "first", 2).0 == 200 && solo.ctx.pool.pooled_bytes() > 0);
         solo.counters.inject_fault.store(2, Relaxed);
         let st = exchange(solo.addr, "sfail", 2).0;
         assert_eq!((st, solo.ctx.pool.pooled_bytes()), (500, 0));
@@ -1385,7 +1400,8 @@ mod tests {
     }
 
     fn run_long_solo(tag: &str, solo: usize, keep_pages: bool) -> TestServer {
-        let s = start_srv(tag, 1, 16, solo, 60_000, 0);
+        // Slow steps, so that the two requests of a pair overlap.
+        let s = start_srv(tag, 1, 16, solo, 60_000, 50);
         let c = &s.counters;
         let r = fan_out(s.addr, vec!["p1".into(), "p2".into()], 2);
         assert!(r.iter().all(|(st, _)| *st == 200) && c.paged_bytes.load(Relaxed) > 0);
@@ -1395,7 +1411,6 @@ mod tests {
         let (st, sb) = exchange(s.addr, &long, 4);
         assert!(st == 200 && json(&sb)["usage"]["prompt_tokens"].as_u64().unwrap() > PAGE as u64);
         assert_eq!(c.solo_released_bytes.load(Relaxed) > 0, keep_pages);
-        assert_eq!(c.solo_cache_kept.load(Relaxed), 1);
         assert_eq!(exchange(s.addr, &format!("{long} more"), 4).0, 200);
         assert!(c.solo_cached_tokens.load(Relaxed) >= PAGE);
         s
@@ -1408,6 +1423,13 @@ mod tests {
         s.counters.paged_bytes.store(0, Relaxed);
         let r = fan_out(s.addr, vec!["p3".into(), "p4".into()], 2);
         assert!(r.iter().all(|(c, _)| *c == 200) && s.counters.paged_bytes.load(Relaxed) > 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_cache_of_a_long_chat_stays_within_the_plan() {
+        let s = run_long_solo("oplan", 128, false);
+        assert_eq!(s.counters.solo_capacity.load(Relaxed), 128 + PAGE);
     }
 
     #[test]
@@ -1435,7 +1457,7 @@ mod tests {
     fn open_cache_budget_sizing() {
         let (base, model) = tiny_model("mem");
         let a = serve_args(&["--cache-gb", "0.000001"]);
-        let p = try_run(&a, &base, &model, None, "t".into(), defaults(), bind().0).unwrap();
+        let p = try_run(&a, &base, &model, None, "t", defaults(), bind().0).unwrap();
         assert!(p.is_some() && base.ctx.pool.max_pooled_bytes() == 128 * MIB);
         let (w, f16) = (base.ctx.memory().live_bytes(), KvCacheDtype::F16);
         let oc = |f, dt| open_cache(&base, &model, f, w, None, 512, dt, false, true);

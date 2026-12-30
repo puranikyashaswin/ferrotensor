@@ -241,10 +241,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     fuse_for_decode(&base, &mut model)?;
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = serve_template;
-    let (name, tpl) = (model_name(&args.model.model), chat_template);
+    let (name, template) = (model_name(&args.model.model), chat_template);
     eprintln!("chat template: {template_label}");
-    let fb = many::try_run(&args, &base, &model, tpl, name.clone(), defaults, listener)?;
-    let Some((listener, defaults, reason)) = fb else {
+    let fallback = many::try_run(&args, &base, &model, template, &name, defaults, listener)?;
+    let Some((listener, defaults, reason)) = fallback else {
         return Ok(());
     };
     let (shared, Some(jobs), acceptor) = start_listener(listener, name, defaults, None)? else {
@@ -1173,14 +1173,23 @@ fn reject_busy(mut stream: TcpStream, message: &str) {
         log::debug!("cannot send the busy reply: {e}");
         return;
     }
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_nonblocking(true);
-    while matches!(stream.read(&mut [0_u8; 4096]), Ok(1..)) {}
+    let closed = stream.shutdown(Shutdown::Write);
+    let ready = closed.and_then(|()| stream.set_nonblocking(true));
+    if let Err(e) = ready.and_then(|()| drain(&mut stream)) {
+        log::debug!("nothing more to read from a refused client: {e}");
+    }
+}
+
+/// Drops at most `DRAIN_BYTES`: the thread that accepts connections must not wait for more.
+fn drain(stream: &mut impl Read) -> io::Result<u64> {
+    io::copy(&mut stream.take(DRAIN_BYTES as u64), &mut io::sink())
 }
 
 /// Reads one request from `stream` and answers it.
 fn serve_connection(mut stream: TcpStream, shared: &Shared, defaults: &Defaults) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    if let Err(e) = stream.set_nodelay(true) {
+        log::debug!("cannot disable Nagle on connection: {e}");
+    }
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let read_half = stream.try_clone()?;
@@ -1846,6 +1855,12 @@ mod tests {
     }
 
     // --- request mapping ---------------------------------------------------
+
+    #[test]
+    fn a_refused_client_that_keeps_sending_is_read_no_further() {
+        let mut endless = io::repeat(b'x').take(1 << 24);
+        assert_eq!(drain(&mut endless).unwrap(), DRAIN_BYTES as u64);
+    }
 
     #[test]
     fn a_plain_request_takes_the_defaults() {
