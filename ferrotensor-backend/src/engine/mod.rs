@@ -58,7 +58,9 @@ mod training;
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
-pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use coop::{
+    AutotuneReport, CoopConfig, CoopTile, SharedInput, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS,
+};
 pub use delta_rows::{StateRows, StateSpan};
 pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;

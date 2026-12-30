@@ -58,6 +58,7 @@ mod loader;
 mod mainloop;
 mod plan;
 pub(crate) mod selfcheck;
+mod shared;
 mod tiles;
 
 pub(crate) use autotune::autotune_requested;
@@ -73,6 +74,7 @@ use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
 use plan::{grid_fits, plan, plan_codes, plan_fused, plan_metal, plan_q4, split_k};
+pub use shared::SharedInput;
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -247,6 +249,8 @@ pub(super) struct Coop {
     /// The passes that prepare the rows of `a` for the kernels that multiply codes, by
     /// the group size of the weight and what they round to.
     rows: Mutex<HashMap<(u32, Rows), Arc<Kernel>>>,
+    /// The inputs whose prepared rows are kept (see `shared`).
+    shared: Mutex<shared::Inputs>,
     /// Whether the device multiplies matrices of bytes (see `bytes.rs`).
     bytes: bool,
     /// The reduction passes of split fused products, by epilogue.
@@ -503,6 +507,7 @@ impl Coop {
         Self {
             kernels: Mutex::new(HashMap::new()),
             rows: Mutex::new(HashMap::new()),
+            shared: Mutex::default(),
             fused_reduce: Mutex::new(HashMap::new()),
             overflows: UnifiedTensor::zeros(ctx, &[1]),
             frag,
@@ -1392,8 +1397,12 @@ impl ComputeEngine {
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
-        let prepared = matches!(key.weight, WeightKind::Q4Codes { .. })
-            .then(|| self.coop_rows(ctx, coop, a, (m, k), (tile, q4_group, rows)));
+        let prepared = matches!(key.weight, WeightKind::Q4Codes { .. }).then(|| {
+            let form = shared::Form::new((m, k), tile, q4_group, rows);
+            coop.prepared_rows(a, form, || {
+                self.coop_rows(ctx, coop, a, (m, k), (tile, q4_group, rows))
+            })
+        });
         let product = |out: &UnifiedTensor, split: u32| {
             let (rows, count) = match &prepared {
                 Some((rows, sums)) => (rows, sums),

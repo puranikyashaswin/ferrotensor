@@ -486,6 +486,57 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn products_that_share_an_input_prepare_it_once_and_give_the_same_bits() {
+        let Some((ctx, engine)) = engine() else {
+            return;
+        };
+        let k = 256;
+        // Two widths in groups of 256, the same with rows in 8 bits, and groups of 64:
+        // three forms of the input for four products.
+        let (first, _) = weight(&ctx, (k, 256), 256, 31);
+        let (second, _) = weight(&ctx, (k, 128), 256, 32);
+        let in_8_bits = first.clone().with_inputs_in_8_bits();
+        let (small_groups, _) = weight(&ctx, (k, 128), 64, 33);
+        let weights = [&first, &second, &in_8_bits, &small_groups];
+        let bits = |out: &UnifiedTensor| -> Vec<u32> {
+            let out = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
+            out.into_iter().map(f32::to_bits).collect()
+        };
+        for m in [2, 8, 17] {
+            let input = |seed| UnifiedTensor::new(&ctx, &values(m * k, seed), &[m, k]);
+            let (a, other) = (input(34), input(35));
+            let run = |a: &UnifiedTensor| {
+                let before = ctx.gpu_counters().dispatches;
+                let outs = weights.map(|w| {
+                    let out = UnifiedTensor::zeros(&ctx, &[m, w.shape[1]]);
+                    engine.matmul_q4b(&ctx, a, w, &out);
+                    out
+                });
+                (
+                    outs.map(|out| bits(&out)),
+                    ctx.gpu_counters().dispatches - before,
+                )
+            };
+            let (alone, all) = run(&a);
+            let shared = engine.share_input(&a).expect("cooperative matrices");
+            let (together, fewer) = run(&a);
+            assert_eq!(alone, together, "{m} rows");
+            assert_eq!(all - fewer, 1, "{m} rows");
+            // A second pass finds all three forms, another input none of them.
+            let (again, fewest) = run(&a);
+            assert_eq!(alone, again, "{m} rows");
+            assert_eq!(all - fewest, 4, "{m} rows");
+            let (of_other, dispatches) = run(&other);
+            assert_eq!(dispatches, all, "{m} rows");
+            assert_ne!(alone, of_other, "{m} rows");
+            // Nothing is kept once the guard is gone.
+            drop(shared);
+            assert_eq!(run(&a), (alone, all), "{m} rows");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn the_router_gives_the_rounded_product_at_any_number_of_rows() {
         let Some((ctx, engine)) = engine() else {
             return;

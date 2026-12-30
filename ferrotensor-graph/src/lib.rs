@@ -717,9 +717,11 @@ impl Attention {
             Some([q, k, v]) => [q, k, v],
             None => [&self.q_proj, &self.k_proj, &self.v_proj],
         };
+        let shared = engine.share_input(&x.data);
         let q = q_proj.forward(engine, x);
         let k = k_proj.forward(engine, x);
         let v = v_proj.forward(engine, x);
+        drop(shared);
 
         // Before RoPE, as in Hugging Face Qwen3; every path below (training,
         // batched, KV-cache decoding) starts from these q and k.
@@ -797,9 +799,11 @@ impl Attention {
             Some([q, k, v]) => [q, k, v],
             None => [&self.q_proj, &self.k_proj, &self.v_proj],
         };
+        let shared = engine.share_input(&x.data);
         let q = q_proj.forward(engine, x);
         let k = k_proj.forward(engine, x);
         let v = v_proj.forward(engine, x);
+        drop(shared);
         let q = per_head_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
         let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
@@ -875,6 +879,7 @@ impl Attention {
             Some([q, k, v]) => [q, k, v],
             None => [&self.q_proj, &self.k_proj, &self.v_proj],
         };
+        let shared = engine.share_input(&x.data);
         let q = per_head_norm(
             self.q_norm.as_ref(),
             engine,
@@ -888,6 +893,7 @@ impl Attention {
             self.head_dim,
         );
         let v = v_proj.forward(engine, x);
+        drop(shared);
         let turned = |t: Tensor| {
             if !self.rope {
                 return t;
@@ -1143,8 +1149,10 @@ impl MLP {
             Some([gate, up]) => [gate, up],
             None => [gate_proj, &self.up_proj],
         };
+        let shared = engine.share_input(&input.data);
         let up = up_proj.forward(engine, input);
         let gate = gate_proj.forward(engine, input);
+        drop(shared);
         let fused = if self.act == Act::Silu {
             // silu_gate_fused(a, b) = silu(a) * b; SwiGLU applies SiLU to the gate.
             Tensor::silu_gate_fused(&gate, &up, engine)
