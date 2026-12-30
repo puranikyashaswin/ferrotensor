@@ -722,6 +722,8 @@ fn checked_rows(m: usize) -> Vec<usize> {
 
 fn q4_blocks_main(o: &Options) {
     let Rig { ctx, engine } = rig(KernelTiming::Off);
+    // The router as `serve` has it.
+    engine.enable_inference_coop_quant();
     eprintln!("adapter: {}", ctx.adapter_info());
     let size = o
         .group
