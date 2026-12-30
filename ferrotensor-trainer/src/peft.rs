@@ -866,6 +866,9 @@ mod tests {
         let e = err(&checkpoint(false), Architecture::Lfm2);
         assert!(e.contains("Llama-style"), "{e}");
 
+        let opt_err = err(&checkpoint(false), Architecture::Opt);
+        assert!(opt_err.contains("Opt"), "{opt_err}");
+
         let mut conv = checkpoint(false);
         conv.tensors.insert(
             "model.layers.0.conv.in_proj.lora_A.weight".into(),

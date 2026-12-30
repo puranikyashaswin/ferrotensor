@@ -29,6 +29,10 @@
 //!   code that matches adapter names to checkpoint tensors (`merge`) does
 //!   not find a weight with the wrong layout. The `attn.bias` and
 //!   `attn.masked_bias` buffers of old checkpoints are never read.
+//! * **OPT** (`model_type` `opt`, see [`family_spec`]): LayerNorm with a bias,
+//!   learned position embeddings with fixed offset 2 (`max_position_embeddings + 2`
+//!   rows), no RoPE, separate `self_attn.{q,k,v,out}_proj` and plain
+//!   `{fc1,fc2}` projections with optional biases, and optional `model.` prefix.
 //!
 //! Base weights are frozen ([`Tensor::frozen`]) unless
 //! [`Lfm2ModelBuilder::with_trainable_base`] is set, so LoRA training skips
@@ -75,7 +79,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
         "attn" | "attention" => &["self_attn"],
-        "mlp" => &[".mlp.", ".feed_forward."],
+        "mlp" => &[".mlp.", ".feed_forward.", ".fc1.", ".fc2."],
         "head" => &["lm_head"],
         other => return name.contains(other),
     };
@@ -859,20 +863,26 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
     fn build_mlp(&self, spec: &FamilySpec, prefix: &str, seed: u64) -> Result<MLP> {
         let [gate, up, down] = spec.names.mlp_proj;
-        let (gate_proj, up_proj) = if self.has(&format!("{prefix}.{gate}.weight"))? {
+        let (gate_proj, up_proj) = if !spec.gated_mlp {
             (
-                self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?,
+                None,
+                self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            )
+        } else if self.has(&format!("{prefix}.{gate}.weight"))? {
+            (
+                Some(self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?),
                 self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
             )
         } else if self.has(&format!("{prefix}.gate_up_proj.weight"))? {
-            self.build_fused_gate_up(prefix, [gate, up], seed)?
+            let (gate_proj, up_proj) = self.build_fused_gate_up(prefix, [gate, up], seed)?;
+            (Some(gate_proj), up_proj)
         } else {
             return Err(BuildError::Other(format!(
                 "missing MLP projections: neither {prefix}.{gate}.weight nor {prefix}.gate_up_proj.weight found"
             )));
         };
         Ok(MLP {
-            gate_proj: Some(gate_proj),
+            gate_proj,
             up_proj,
             down_proj: self.build_linear(&format!("{prefix}.{down}"), down, seed)?,
             act: spec.act,
@@ -898,10 +908,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "num_attention_heads ({n_heads}) must be a positive multiple of num_key_value_heads ({num_kv_heads})"
             )));
         }
-        if head_dim > 128 || !head_dim.is_multiple_of(2) {
-            return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
-            )));
+        let rope = spec.positions == Positions::Rope;
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(if rope {
+                format!(
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                )
+            } else {
+                format!(
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                )
+            }));
         }
         if self.has(&format!("{prefix}.q_layernorm.weight"))? {
             return Err(BuildError::Other(
@@ -1124,10 +1141,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
-    /// The learned position table `{ckpt_prefix}wpe.weight`, `[positions, hidden]`,
-    /// as an f32 tensor.
-    fn load_positions(&self, ckpt_prefix: &str) -> Result<Tensor> {
-        let name = format!("{ckpt_prefix}wpe.weight");
+    /// The learned position table (`{ckpt_prefix}wpe.weight` for GPT-2,
+    /// `{ckpt_prefix}decoder.embed_positions.weight` for OPT),
+    /// `[max_positions + offset, hidden]`, as an f32 tensor.
+    fn load_positions(&self, spec: &FamilySpec, ckpt_prefix: &str) -> Result<Tensor> {
+        let offset = spec.position_offset();
+        let (name, limit_key) = match spec.architecture {
+            Architecture::Opt => (
+                format!("{ckpt_prefix}decoder.embed_positions.weight"),
+                "max_position_embeddings",
+            ),
+            _ => (format!("{ckpt_prefix}wpe.weight"), "n_positions"),
+        };
         let (data, shape) = self.read(&name)?;
         let hidden = self.config.hidden_size;
         let [positions, width] = shape[..] else {
@@ -1135,32 +1160,62 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "{name} must be 2-D, got {shape:?}"
             )));
         };
-        if width != hidden || positions == 0 {
-            return Err(BuildError::Other(format!(
-                "{name} has shape {shape:?}, expected [positions, {hidden}]"
-            )));
+        if width != hidden || positions <= offset {
+            return Err(BuildError::Other(if offset == 0 {
+                format!("{name} has shape {shape:?}, expected [positions, {hidden}]")
+            } else {
+                format!(
+                    "{name} has shape {shape:?}, expected [positions, {hidden}] with more than {offset} rows"
+                )
+            }));
         }
-        if let Some(n) = self.config.max_position_embeddings {
-            if n != positions {
-                return Err(BuildError::Other(format!(
-                    "{name} has {positions} positions but the config says n_positions is {n}"
-                )));
+        if let Some(n) = spec.position_limit(&self.config) {
+            let expected = n.saturating_add(offset);
+            if expected != positions {
+                return Err(BuildError::Other(if offset == 0 {
+                    format!(
+                        "{name} has {positions} positions but the config says {limit_key} is {n}"
+                    )
+                } else {
+                    format!(
+                        "{name} has {positions} rows but the config says {limit_key} is {n} (expected {expected} rows with offset {offset})"
+                    )
+                }));
             }
         }
         Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
     }
 
-    /// The checkpoint's prefix for the GPT-2 names: `transformer.` for a
-    /// `GPT2LMHeadModel` file, empty for a base `GPT2Model` file.
-    fn gpt2_prefix(&self) -> Result<&'static str> {
-        if self.has("transformer.wte.weight")? {
-            Ok("transformer.")
-        } else if self.has("wte.weight")? {
+    /// The checkpoint's prefix for GPT-2 (`transformer.` or empty) or OPT
+    /// (`model.` or empty).
+    fn family_prefix(&self, arch: Architecture) -> Result<&'static str> {
+        match arch {
+            Architecture::Gpt2 => self.optional_prefix(
+                "transformer.",
+                "wte.weight",
+                "no GPT-2 token embedding (transformer.wte.weight or wte.weight)",
+            ),
+            Architecture::Opt => self.optional_prefix(
+                "model.",
+                "decoder.embed_tokens.weight",
+                "no OPT token embedding (model.decoder.embed_tokens.weight or decoder.embed_tokens.weight)",
+            ),
+            Architecture::Llama | Architecture::Lfm2 => Ok(""),
+        }
+    }
+
+    fn optional_prefix(
+        &self,
+        prefix: &'static str,
+        tensor: &str,
+        missing_msg: &str,
+    ) -> Result<&'static str> {
+        if self.has(&format!("{prefix}{tensor}"))? {
+            Ok(prefix)
+        } else if self.has(tensor)? {
             Ok("")
         } else {
-            Err(BuildError::Other(
-                "no GPT-2 token embedding (transformer.wte.weight or wte.weight)".into(),
-            ))
+            Err(BuildError::Other(missing_msg.into()))
         }
     }
 
@@ -1177,9 +1232,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
-    fn build_layer(&self, spec: &FamilySpec, layer_idx: usize) -> Result<Lfm2Block> {
+    fn build_layer(
+        &self,
+        spec: &FamilySpec,
+        ckpt_prefix: &str,
+        layer_idx: usize,
+    ) -> Result<Lfm2Block> {
         let names = &spec.names;
-        let prefix = format!("{}.{layer_idx}", names.layers);
+        let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
         let seed = layer_idx as u64 + 1;
         let op = match spec.layer(layer_idx)? {
             LayerKind::Conv => Lfm2LayerOp::Conv(self.build_conv(&format!("{prefix}.conv"), seed)?),
@@ -1190,11 +1250,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 seed,
             )?),
         };
+        let mlp_prefix = if names.mlp.is_empty() {
+            prefix.clone()
+        } else {
+            format!("{prefix}.{}", names.mlp)
+        };
         Ok(Lfm2Block {
-            operator_norm: self.build_rms_norm(&format!("{prefix}.{}", names.operator_norm))?,
+            operator_norm: self
+                .build_norm(&format!("{prefix}.{}", names.operator_norm), spec.norm)?,
             op,
-            ffn_norm: self.build_rms_norm(&format!("{prefix}.{}", names.ffn_norm))?,
-            mlp: self.build_mlp(spec, &format!("{prefix}.{}", names.mlp), seed)?,
+            ffn_norm: self.build_norm(&format!("{prefix}.{}", names.ffn_norm), spec.norm)?,
+            mlp: self.build_mlp(spec, &mlp_prefix, seed)?,
             residual_scale: spec.residual_scale,
         })
     }
@@ -1236,20 +1302,20 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let n_layers = self.config.num_hidden_layers;
         log::info!("building {arch:?} model with {n_layers} layers");
 
-        let gpt2 = arch == Architecture::Gpt2;
-        let ckpt_prefix = if gpt2 { self.gpt2_prefix()? } else { "" };
-        let embed_name = if gpt2 {
-            format!("{ckpt_prefix}wte")
-        } else {
-            "model.embed_tokens".to_string()
+        let ckpt_prefix = self.family_prefix(arch)?;
+        let embed_name = match arch {
+            Architecture::Gpt2 => format!("{ckpt_prefix}wte"),
+            Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
+            Architecture::Llama | Architecture::Lfm2 => "model.embed_tokens".to_string(),
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            layers.push(if gpt2 {
-                self.build_gpt2_layer(&spec, ckpt_prefix, i)?
-            } else {
-                self.build_layer(&spec, i)?
+            layers.push(match arch {
+                Architecture::Gpt2 => self.build_gpt2_layer(&spec, ckpt_prefix, i)?,
+                Architecture::Llama | Architecture::Lfm2 | Architecture::Opt => {
+                    self.build_layer(&spec, ckpt_prefix, i)?
+                }
             });
         }
 
@@ -1304,7 +1370,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             .with_embedding_scale(spec.embedding_scale)
             .with_logits_scale(spec.logits_scale);
         if spec.positions == Positions::Learned {
-            model = model.with_learned_positions(self.load_positions(ckpt_prefix)?);
+            let offset = spec.position_offset();
+            model = model
+                .with_learned_positions_offset(self.load_positions(&spec, ckpt_prefix)?, offset);
         }
         if let Some(q4) = &self.q4 {
             if !model
@@ -1533,6 +1601,8 @@ mod tests {
             "w1",
             "w2",
             "w3",
+            "fc1",
+            "fc2",
         ];
         let mut seeds = std::collections::HashSet::new();
         let mut count = 0;
@@ -1575,6 +1645,18 @@ mod tests {
         assert!(module_matches(
             "layers",
             "model.layers.0.self_attn.q_proj.weight"
+        ));
+        assert!(module_matches("mlp", "model.layers.0.fc1.weight"));
+        assert!(module_matches("mlp", "model.layers.0.fc2.weight"));
+        assert!(module_matches("mlp", "model.decoder.layers.0.fc1.weight"));
+        assert!(module_matches("mlp", "model.decoder.layers.0.fc2.weight"));
+        assert!(module_matches(
+            "attn",
+            "model.decoder.layers.0.self_attn.out_proj.weight"
+        ));
+        assert!(module_matches(
+            "layers",
+            "model.decoder.layers.0.self_attn.out_proj.weight"
         ));
     }
 

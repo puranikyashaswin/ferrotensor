@@ -458,6 +458,12 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
     let table = pseudo_random(700 * HIDDEN, 5, 0.5);
     let table = UnifiedTensor::new(&gpu.ctx, &table, &[700, HIDDEN]);
     let gpt2 = gpt2.with_learned_positions(Tensor::frozen(gpu.ctx.clone(), table));
+    let mut opt = build();
+    attentions(&mut opt).for_each(|a| a.rope = false);
+    let table = pseudo_random(702 * HIDDEN, 6, 0.5);
+    let table = UnifiedTensor::new(&gpu.ctx, &table, &[702, HIDDEN]);
+    let opt = opt.with_learned_positions_offset(Tensor::frozen(gpu.ctx.clone(), table), 2);
+    assert_eq!(opt.max_positions(), Some(700));
     for (what, model) in [
         ("Llama", &llama),
         ("a window on every layer, as Mistral", &mistral),
@@ -465,6 +471,7 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         ("norms of the heads, as Qwen3", &qwen3),
         ("no RoPE in some layers, as SmolLM3", &smollm3),
         ("learned positions, as GPT-2", &gpt2),
+        ("learned positions from the third row on, as OPT", &opt),
     ] {
         let whole = |ids: &[u32]| read(&gpu, &model.forward_last_row(&gpu.engine, ids, 0, None));
         check(what, &gpu, model, &whole, VOCAB);

@@ -1888,6 +1888,94 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
             add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
         }
+        "opt" => {
+            let positions = 128;
+            let cfg = json!({
+                "model_type": "opt",
+                "hidden_size": common::HIDDEN,
+                "ffn_dim": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": positions,
+                "vocab_size": common::VOCAB,
+                "word_embed_proj_dim": common::HIDDEN,
+                "activation_function": "relu",
+                "do_layer_norm_before": true,
+                "enable_bias": true,
+                "layer_norm_elementwise_affine": true,
+                "_remove_final_layer_norm": false,
+                "layerdrop": 0.0,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.decoder.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            add(
+                "model.decoder.embed_positions.weight",
+                vec![positions + 2, common::HIDDEN],
+                0.05,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.decoder.layers.{l}");
+                add(
+                    &format!("{p}.self_attn_layer_norm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.self_attn_layer_norm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![common::HIDDEN, common::HIDDEN],
+                        0.2,
+                    );
+                    add(
+                        &format!("{p}.self_attn.{proj}.bias"),
+                        vec![common::HIDDEN],
+                        -1.0,
+                    );
+                }
+                add(
+                    &format!("{p}.final_layer_norm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.final_layer_norm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.fc1.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.fc1.bias"), vec![common::FFN], -1.0);
+                add(
+                    &format!("{p}.fc2.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.fc2.bias"), vec![common::HIDDEN], -1.0);
+            }
+            add(
+                "model.decoder.final_layer_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add(
+                "model.decoder.final_layer_norm.bias",
+                vec![common::HIDDEN],
+                -1.0,
+            );
+        }
         other => panic!("unexpected model family: {other}"),
     }
     write_tensors(dir, tensors);
@@ -1898,6 +1986,8 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
+/// A family that `plan` does not model (`opt`) is refused by `finetune` before
+/// it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
@@ -1908,6 +1998,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("lfm2", true),
         ("llama", true),
         ("mistral", true),
+        ("opt", false),
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
@@ -1915,6 +2006,8 @@ fn every_supported_family_trains_merges_and_reloads() {
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
+
+    let unplanned = ["opt"];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -1933,12 +2026,12 @@ fn every_supported_family_trains_merges_and_reloads() {
             .expect("write old card");
             std::fs::write(old_merged.join("model.safetensors"), b"keep").expect("write marker");
         }
-        let (json, stderr) = json_of(&mut hub.command(&[
-            "finetune",
+        let rows = hub.text("rows.jsonl");
+        let flags = [
             "--model",
             model_dir.to_str().expect("utf-8"),
             "--data",
-            &hub.text("rows.jsonl"),
+            &rows,
             "--out",
             &out_name,
             "--seq-len",
@@ -1949,10 +2042,22 @@ fn every_supported_family_trains_merges_and_reloads() {
             "3",
             "--lr",
             "1e-2",
-            "--memory-mib",
-            "100000",
             "--json",
-        ]));
+        ];
+        let mut finetune = hub.command(&["finetune", "--memory-mib", "100000"]);
+        finetune.args(flags);
+        let finetuned = if unplanned.contains(&family) {
+            let error = refused(&hub, &mut finetune);
+            assert!(
+                error.contains(&format!("do not support {family} models yet")),
+                "{family}: {error}"
+            );
+            assert_eq!(names(&hub.path(&out_name)), ["merged"], "{family}");
+            json_of(hub.command(&["train"]).args(flags));
+            None
+        } else {
+            Some(json_of(&mut finetune))
+        };
         let adapter_path = format!("{out_name}/lora_adapters.safetensors");
         assert!(hub.path(&adapter_path).is_file(), "{family}: no adapter");
 
@@ -1980,6 +2085,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         );
 
         if merges {
+            let (json, _) = finetuned.as_ref().expect("a merged model is finetuned");
             let merged_dir = format!("{out_name}/merged");
             assert_eq!(json["merged"], json!(merged_dir), "{family}: {json}");
             assert_eq!(json["not_merged"], Value::Null, "{family}: {json}");
@@ -2007,17 +2113,19 @@ fn every_supported_family_trains_merges_and_reloads() {
             ]));
             assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
         } else {
-            assert_eq!(json["merged"], Value::Null, "{family}: {json}");
-            assert!(
-                json["not_merged"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("cannot be merged")),
-                "{family}: {json}"
-            );
-            assert!(
-                stderr.contains("no merged model will be written"),
-                "{family}: {stderr}"
-            );
+            if let Some((json, stderr)) = &finetuned {
+                assert_eq!(json["merged"], Value::Null, "{family}: {json}");
+                assert!(
+                    json["not_merged"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("cannot be merged")),
+                    "{family}: {json}"
+                );
+                assert!(
+                    stderr.contains("no merged model will be written"),
+                    "{family}: {stderr}"
+                );
+            }
             assert_eq!(
                 std::fs::read(old_merged.join("model.safetensors")).expect("marker kept"),
                 b"keep",

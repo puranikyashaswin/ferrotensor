@@ -1589,6 +1589,13 @@ mod tests {
     }
 
     #[test]
+    fn opt_is_refused_by_gguf_arch_lookup() {
+        assert_eq!(Arch::of(Some("opt")), None);
+        assert_eq!(Arch::of(Some("gpt2")), None);
+        assert_eq!(Arch::of(Some("llama")), Some(Arch::Llama));
+    }
+
+    #[test]
     fn f16_export_has_every_key_tensor_and_byte() {
         let dir = write_tiny_model("f16");
         let out = dir.join("tiny.gguf");

@@ -9,9 +9,10 @@ and norm scales, is random and of order 0.1 to 1, so a dropped bias or a
 missing RoPE scaling moves the logits visibly. The config is written in the
 layout of the configs on the Hugging Face hub and read back by transformers,
 so both sides load the same file. A row has its own generator, so adding a row
-does not change the others. The gpt2 row has its own writer too: GPT-2 names,
-fused `c_attn` and Conv1D weights stored as [in, out] differ from the Llama
-layout of the other rows.
+does not change the others. The gpt2 and opt rows have their own writers too:
+GPT-2 names, fused `c_attn` and Conv1D weights stored as [in, out] differ from
+the Llama layout of the other rows, and OPT uses `model.decoder.*` names with
+a fixed `+2` offset on `embed_positions.weight`.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -31,14 +32,17 @@ Output, for each family NAME:
                                            names of the hub checkpoint, with no
                                            `transformer.` prefix, and the
                                            `attn.bias` and `attn.masked_bias`
-                                           buffers)
+                                           buffers; opt: the `model.decoder.*`
+                                           names of OPTForCausalLM)
     OUT_DIR/NAME/expected.safetensors      `logits` [1, seq, vocab] and
                                            `grad.<name>` [out, in] of the
                                            loss below for every decoder-block
                                            linear weight (gpt2: in the
                                            Ferrotensor names, with `c_attn`
                                            split into q, k and v and every
-                                           Conv1D weight transposed)
+                                           Conv1D weight transposed; opt: in
+                                           the Ferrotensor `model.layers.N.*`
+                                           names)
     OUT_DIR/NAME/cases.json                input ids, targets, loss, versions
 
 `--real` records transformers' float32 logits of a real checkpoint on 8
@@ -82,6 +86,14 @@ GPT2_POSITIONS = 128
 GPT2_EPS = 1e-5
 GPT2_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.c_proj",
                 "mlp.c_fc", "mlp.c_proj"]
+
+# OPT: learned positions with fixed offset 2, LayerNorm epsilon 1e-5 and a
+# plain ReLU MLP.
+OPT_POSITIONS = 128
+OPT_POSITION_OFFSET = 2
+OPT_EPS = 1e-5
+OPT_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj",
+               "fc1", "fc2"]
 
 LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
@@ -339,6 +351,38 @@ def check_gpt2(model, config):
     assert moved > 0.05, f"the position table does not change the logits ({moved})"
 
 
+def check_opt(model, config):
+    """OPT: learned positions with offset 2, ReLU, pre-LN and biases."""
+    decoder = model.model.decoder
+    block = decoder.layers[0]
+    assert config.activation_function == "relu"
+    assert config.do_layer_norm_before is True
+    assert isinstance(block.activation_fn, torch.nn.ReLU), type(block.activation_fn)
+    assert block.self_attn_layer_norm.eps == OPT_EPS
+    assert decoder.final_layer_norm.eps == OPT_EPS
+    assert block.self_attn_layer_norm.bias is not None
+    assert block.self_attn_layer_norm.bias.abs().max() > 0.1
+    assert block.self_attn.q_proj.bias is not None
+    assert block.self_attn.q_proj.bias.abs().max() > 0.1
+    assert block.self_attn.out_proj.bias is not None
+    assert block.fc1.bias is not None and block.fc2.bias is not None
+    assert block.fc1.weight.shape == (FFN, HIDDEN)
+    assert block.fc2.weight.shape == (HIDDEN, FFN)
+    assert decoder.embed_positions.weight.shape == (OPT_POSITIONS + OPT_POSITION_OFFSET, HIDDEN)
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        with_offset = model(input_ids=ids).logits
+        saved = decoder.embed_positions.weight.clone()
+        # Shift right by 2 so OPT's +2 lookup reads saved[p] (offset 0).
+        shifted = torch.zeros_like(saved)
+        shifted[OPT_POSITION_OFFSET:] = saved[:-OPT_POSITION_OFFSET]
+        decoder.embed_positions.weight.copy_(shifted)
+        without_offset = model(input_ids=ids).logits
+        decoder.embed_positions.weight.copy_(saved)
+    moved = (with_offset - without_offset).abs().max().item()
+    assert moved > 0.05, f"the OPT position offset does not change the logits ({moved})"
+
+
 @dataclass
 class Row:
     """One family: its transformers class, config and live-feature check."""
@@ -544,12 +588,49 @@ FAMILIES = {
         seed=3,
         kind="gpt2",
     ),
+    # OPT: pre-LN LayerNorm with bias, learned positions with fixed offset 2,
+    # no RoPE, biases on every projection, a plain ReLU MLP and a tied head.
+    # `pad_token_id` 1 is not in IDS, so padding_idx does not mask an input.
+    "opt": Row(
+        cls="OPTForCausalLM",
+        config={
+            "_remove_final_layer_norm": False,
+            "activation_function": "relu",
+            "architectures": ["OPTForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 2,
+            "do_layer_norm_before": True,
+            "dropout": 0.0,
+            "enable_bias": True,
+            "eos_token_id": 2,
+            "ffn_dim": FFN,
+            "hidden_size": HIDDEN,
+            "layer_norm_elementwise_affine": True,
+            "layerdrop": 0.0,
+            "max_position_embeddings": OPT_POSITIONS,
+            "model_type": "opt",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "pad_token_id": 1,
+            "tie_word_embeddings": True,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+            "word_embed_proj_dim": HIDDEN,
+        },
+        check=check_opt,
+        seed=8,
+        kind="opt",
+    ),
 }
 
 
 def write_family(name, row, out):
     if row.kind == "gpt2":
         write_gpt2(name, row, out)
+        return
+    if row.kind == "opt":
+        write_opt(name, row, out)
         return
     family_dir = out / name
     model_dir = family_dir / "model"
@@ -711,6 +792,70 @@ def write_gpt2(name, row, out):
     for layer in range(LAYERS):
         weights[f"h.{layer}.attn.bias"] = causal.clone()
         weights[f"h.{layer}.attn.masked_bias"] = torch.tensor(-1e4)
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_opt(name, row, out):
+    """The OPT fixture: same files as `write_family`, OPT layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and both embedding tables wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith("norm.weight"):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith(("embed_tokens.weight", "embed_positions.weight")):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.model.decoder.embed_tokens.weight.data_ptr()
+    assert tied == row.config["tie_word_embeddings"], f"{name}: tying is not as declared"
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # Checkpoint weights are under `model.decoder.layers.N.*`, while
+    # Ferrotensor names them `model.layers.N.*`.
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in OPT_LINEARS:
+            ckpt_name = f"model.decoder.layers.{layer}.{linear}.weight"
+            grad = model.get_parameter(ckpt_name).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {ckpt_name}"
+            expected[f"grad.model.layers.{layer}.{linear}.weight"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    if tied:
+        assert "lm_head.weight" not in weights, "tied lm_head is listed once, as embed_tokens"
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {
