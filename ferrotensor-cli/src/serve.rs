@@ -2728,7 +2728,7 @@ mod tests {
         let base = crate::tests::tiny_base_ctx(&dir, true, 512);
         std::fs::remove_dir_all(&dir).unwrap();
         let model = build_with_adapter(&base, None).unwrap();
-        let mut engine = Engine {
+        let server = || Engine {
             base: &base,
             model: &model,
             kv_dtype: KvCacheDtype::F32,
@@ -2739,18 +2739,21 @@ mod tests {
             timeout: Duration::from_secs(60),
             lost: None,
         };
-        let mut hello = |step, stream| {
+        let hello = |engine: &mut Engine<'_>, step, stream| {
             let body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9, "temperature": 0, "stream": stream});
             let request = parse(&body.to_string()).unwrap();
             ask(step, request, |job| pollster::block_on(engine.answer(job)))
         };
-        let good = hello(0, false);
+        let good = hello(&mut server(), 0, false);
         assert_eq!(good.0, 200);
-        // While the prompt is read, then in the middle of the reply.
-        assert_eq!((hello(1, false).0, hello(0, false)), (500, good.clone()));
-        let (_, streamed) = hello(4, true);
+        // While the prompt is read, into a cache with nothing in it yet.
+        let engine = &mut server();
+        assert_eq!(hello(engine, 1, false).0, 500);
+        assert_eq!(hello(engine, 0, false), good);
+        // In the middle of the reply.
+        let (_, streamed) = hello(engine, 4, true);
         assert!(streamed.contains("\"error\"") && streamed.matches("\"content\":").count() < 3);
-        assert_eq!(hello(0, false), good);
+        assert_eq!(hello(engine, 0, false), good);
     }
 
     const HELLO: &str =
