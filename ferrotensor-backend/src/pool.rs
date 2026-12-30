@@ -1466,7 +1466,10 @@ mod tests {
         let ctx = pollster::block_on(crate::WgpuContext::new());
         let training = ctx.pool.training();
         training.begin_micro_batch(&ctx.device, 8);
-        drop(crate::UnifiedTensor::empty(&ctx, &[8 << 20]));
+        let idle = crate::UnifiedTensor::empty(&ctx, &[8 << 20]);
+        crate::ComputeEngine::new(&ctx).gradient_scale(&ctx, &idle, 1.0);
+        drop(idle);
+        ctx.flush();
         assert!(ctx.pool.lock().training.is_some());
         // 32 MiB lie idle, so another 48 MiB pass the limit until they go.
         ctx.pool.oom_limit.store(64 << 20, Relaxed);
