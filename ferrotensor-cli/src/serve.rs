@@ -196,10 +196,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             return Err(unmet(format!("{name} must be at least 1")));
         }
     }
-    if let Some(gb) = args.cache_gb {
-        if !(gb.is_finite() && gb > 0.0 && gb < 1e6) {
-            return Err(unmet("--cache-gb must be a finite number above 0"));
-        }
+    let bad = |g: f64| !(g.is_finite() && g > 0.0 && g < 1e6);
+    if args.cache_gb.is_some_and(bad) {
+        return Err(unmet("--cache-gb must be a finite number above 0"));
     }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
@@ -242,18 +241,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     fuse_for_decode(&base, &mut model)?;
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = serve_template;
-    let name = model_name(&args.model.model);
+    let (name, tpl) = (model_name(&args.model.model), chat_template);
     eprintln!("chat template: {template_label}");
-    let fallback = many::try_run(
-        &args,
-        &base,
-        &model,
-        chat_template,
-        name.clone(),
-        defaults,
-        listener,
-    )?;
-    let Some((listener, defaults, reason)) = fallback else {
+    let fb = many::try_run(&args, &base, &model, tpl, name.clone(), defaults, listener)?;
+    let Some((listener, defaults, reason)) = fb else {
         return Ok(());
     };
     let (shared, Some(jobs), acceptor) = start_listener(listener, name, defaults, None)? else {
@@ -1180,14 +1171,16 @@ fn reject_busy(mut stream: TcpStream, message: &str) {
     }
     if let Err(e) = send_api_error(&mut stream, &ApiError::new(503, message)) {
         log::debug!("cannot send the busy reply: {e}");
+        return;
     }
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_nonblocking(true);
+    while matches!(stream.read(&mut [0_u8; 4096]), Ok(1..)) {}
 }
 
 /// Reads one request from `stream` and answers it.
 fn serve_connection(mut stream: TcpStream, shared: &Shared, defaults: &Defaults) -> io::Result<()> {
-    if let Err(e) = stream.set_nodelay(true) {
-        log::debug!("cannot disable Nagle on connection: {e}");
-    }
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let read_half = stream.try_clone()?;
@@ -1452,8 +1445,7 @@ impl<'a> ReplyTransport<'a> {
         self.write_error.take().map_or(Ok(()), Err)
     }
 
-    /// Writes an SSE comment while prefill runs once streaming headers are sent;
-    /// no-op before headers or for buffered replies.
+    /// Writes an SSE comment while prefill runs once streaming headers are sent.
     fn keep_alive(&mut self) {
         if self.request.stream && self.stream_started && self.write_error.is_none() {
             let sent = self
@@ -1466,8 +1458,7 @@ impl<'a> ReplyTransport<'a> {
         }
     }
 
-    /// Delivers `error` as a real HTTP status when headers have not been written yet,
-    /// or as an SSE error event once streaming has started.
+    /// Delivers `error` as an HTTP error before headers, or as an SSE error event after.
     fn fail_with(mut self, error: &ApiError) -> io::Result<()> {
         self.take_write_error()?;
         if self.request.stream && self.stream_started {

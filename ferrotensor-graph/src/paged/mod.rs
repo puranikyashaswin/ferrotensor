@@ -155,7 +155,7 @@ impl<'a> Step<'a> {
         let pool = self.cache.layout.groups[group].pool;
         Some(LayerStep {
             rows,
-            cache: &self.cache.pools[pool][column],
+            cache: self.cache.pools[pool].get(column)?,
             aux: self.cache.aux_pools[pool][column].as_ref(),
         })
     }
@@ -219,9 +219,30 @@ impl PagedCache {
         self.layout.pools.iter().map(of).collect()
     }
 
-    /// Gives every pool `pages` pages where that is more than it has, leaving
-    /// existing buffers untouched if a device allocation fails.
-    fn grow(&mut self, engine: &ComputeEngine, pages: &[usize]) -> Result<(), String> {
+    /// Gives every pool `pages` pages in one error scope, dropping all buffers with
+    /// `pages_lost = true` if a failure occurs after existing buffers started copying.
+    fn grow(&mut self, engine: &ComputeEngine, pages: &[usize]) -> Result<(), Refused> {
+        let was_empty: Vec<bool> = self.pools.iter().map(Vec::is_empty).collect();
+        let (mut pages_lost, ctx) = (false, Arc::clone(&self.ctx));
+        let err = match ctx.catch_errors(|| self.grow_pools(engine, pages, &mut pages_lost)) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) | Err(e) => e,
+        };
+        for (i, empty) in was_empty.into_iter().enumerate() {
+            if pages_lost || empty {
+                self.pools[i].clear();
+                self.aux_pools[i].clear();
+            }
+        }
+        Err(Refused::Failed { err, pages_lost })
+    }
+
+    fn grow_pools(
+        &mut self,
+        engine: &ComputeEngine,
+        pages: &[usize],
+        lost: &mut bool,
+    ) -> Result<(), String> {
         let ctx = &self.ctx;
         for (((pool, aux_pool), (shape, columns)), &pages) in self
             .pools
@@ -230,12 +251,10 @@ impl PagedCache {
             .zip(&self.layout.pools)
             .zip(pages)
         {
-            let min = pool.iter().map(|l| l.key.shape[0]).min().unwrap_or(0);
-            let has = if pool.len() == *columns { min } else { 0 };
+            let has = pool.first().map_or(0, |layer| layer.key.shape[0]);
             if pages <= has {
                 continue;
             }
-            let was_empty = pool.is_empty();
             let make = || {
                 // A new buffer reads as zeros. Value loads are guarded to the visible
                 // range `low..len`, and key loads stop at `len` (keys before a sliding
@@ -249,29 +268,17 @@ impl PagedCache {
                 })
             };
             for column in 0..*columns {
-                if pool.get(column).is_some_and(|l| l.key.shape[0] >= pages) {
-                    continue;
-                }
-                let pair = || {
-                    (
-                        KVCacheLayer {
-                            key: make(),
-                            value: make(),
-                        },
-                        make_aux(),
-                    )
+                let new = KVCacheLayer {
+                    key: make(),
+                    value: make(),
                 };
-                let (new, new_aux) = ctx.catch_errors(pair).inspect_err(|_| {
-                    if was_empty {
-                        pool.clear();
-                        aux_pool.clear();
-                    }
-                })?;
+                let new_aux = make_aux();
                 let Some(old) = pool.get_mut(column) else {
                     pool.push(new);
                     aux_pool.push(new_aux);
                     continue;
                 };
+                *lost = true;
                 engine.copy_tensor(ctx, &old.key, &new.key, 0);
                 engine.copy_tensor(ctx, &old.value, &new.value, 0);
                 *old = new;
@@ -283,7 +290,7 @@ impl PagedCache {
                 }
                 // The memory of the old tensors comes back before the next ones are made, so
                 // that the cache never takes twice its size.
-                ctx.synchronize();
+                ctx.try_synchronize().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -546,9 +553,13 @@ impl Conversations {
         (0..need.len()).map(grown).collect()
     }
 
-    /// Clamps the cache page caps to the pages already allocated.
+    /// Clamps caps to allocated pages for non-empty pools; 0-page pools keep their planned cap.
     pub fn clamp_caps(&mut self) {
-        self.caps = self.book.pages();
+        for (cap, has) in self.caps.iter_mut().zip(self.book.pages()) {
+            if has > 0 {
+                *cap = has;
+            }
+        }
     }
 
     /// Releases all GPU page buffers when no sequence is running; later calls reallocate lazily.
@@ -560,6 +571,13 @@ impl Conversations {
         self.cache.aux_pools.iter_mut().for_each(Vec::clear);
         self.cache.ctx.synchronize();
         true
+    }
+
+    fn fail_begin(&mut self, what: &str, err: String, pages_lost: bool) -> Refused {
+        log::warn!("{what} failed ({err}); clamping cap");
+        self.cache.ctx.pool.clear();
+        self.clamp_caps();
+        Refused::Failed { err, pages_lost }
     }
 
     /// Starts a sequence for `prompt` that may grow to `total` positions, clamping caps on failure.
@@ -588,11 +606,9 @@ impl Conversations {
         }
         let want = self.grown(&need);
         if want != self.book.pages() {
-            if let Err(err) = self.cache.grow(engine, &want) {
-                log::warn!("paged cache growth to {want:?} failed ({err}); clamping cap");
-                self.cache.ctx.pool.clear();
-                self.clamp_caps();
-                return Err(Refused::Failed(err));
+            if let Err(Refused::Failed { err, pages_lost }) = self.cache.grow(engine, &want) {
+                let what = format!("paged cache growth to {want:?}");
+                return Err(self.fail_begin(&what, err, pages_lost));
             }
             self.book.grow(&want);
         }
@@ -604,11 +620,8 @@ impl Conversations {
         if run_copy {
             let ctx = &self.cache.ctx;
             if let Err(err) = ctx.catch_errors(|| self.cache.copy(engine, &begin.copies)) {
-                log::warn!("paged cache page copy failed ({err}); clamping cap");
-                ctx.pool.clear();
                 self.book.finish(begin.sequence);
-                self.clamp_caps();
-                return Err(Refused::Failed(err));
+                return Err(self.fail_begin("paged cache page copy", err, false));
             }
         }
         Ok(begin)
@@ -1179,32 +1192,50 @@ mod tests {
         );
         assert!(big_cache.advance(&mut big_seq, &prompt).is_err());
         big_cache.finish(big_seq);
+    }
 
-        // Real wgpu grow/copy errors clear pool and clamp caps; release_pages drops GPU buffers.
-        let mut lim = *big_cache.limits();
-        lim.context = PAGE * 4;
-        let mut gc = Conversations::new(&model, &engine, lim).expect("cache");
-        let s1 = gc.begin(&engine, &prompt, PAGE).expect("b1").sequence;
-        let q = [5u32, 6, 7, 8];
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn failed_grow_or_copy_clamps_nonempty_caps() {
+        let fail = |r: Result<super::Begin, super::Refused>, want: bool| matches!(r, Err(super::Refused::Failed { pages_lost, .. }) if pages_lost == want);
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let eng = ComputeEngine::new(&ctx);
+        let m = SingleLayerPagedModel::new(ctx.clone(), 4, 2, 16, 256);
+        let (p, q) = ([1, 2, 3, 4], [5, 6, 7, 8]);
+        let lim = CacheLimits {
+            bytes: 4 << 20,
+            context: PAGE * 4,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let mut gc = Conversations::new(&m, &eng, lim).expect("cache");
         let over =
             (ctx.device.limits().max_buffer_size / (gc.cache.page_bytes()[0] / 2) + 2) as usize;
+        let fill = || drop(UnifiedTensor::empty(&ctx, &[64]));
         (gc.caps, gc.limits.context) = (vec![over], over * PAGE);
-        drop(UnifiedTensor::empty(&ctx, &[64]));
-        assert!(ctx.pool.pooled_bytes() > 0);
-        let r = gc.begin(&engine, &q, (over - 1) * PAGE);
-        assert!(matches!(r, Err(super::Refused::Failed(_))));
-        assert_eq!((gc.caps.as_slice(), ctx.pool.pooled_bytes()), (&[1][..], 0));
+        fill();
+        let r0 = gc.begin(&eng, &p, over * PAGE);
+        assert!(fail(r0, false) && gc.caps[0] == over && ctx.pool.pooled_bytes() == 0);
+        (gc.caps, gc.limits.context) = (vec![4], 4 * PAGE);
+        let s1 = gc.begin(&eng, &p, PAGE).expect("b1").sequence;
+        (gc.caps, gc.limits.context) = (vec![over], over * PAGE);
+        fill();
+        assert!(fail(gc.begin(&eng, &q, (over - 1) * PAGE), true) && gc.cache.pools[0].is_empty());
+        assert_eq!((gc.caps[0], ctx.pool.pooled_bytes()), (1, 0));
         gc.finish(s1);
-        drop(UnifiedTensor::empty(&ctx, &[64]));
+        assert!(gc.release_pages() && gc.book().pages() == [0]);
+        let ok = gc.begin(&eng, &p, PAGE).expect("b_ok").sequence;
+        gc.finish(ok);
+        fill();
         gc.cache.fail_copy.store(true, super::Relaxed);
-        let r2 = gc.begin(&engine, &q, PAGE);
-        assert!(matches!(r2, Err(super::Refused::Failed(_))) && ctx.pool.pooled_bytes() == 0);
-        let s2 = gc.begin(&engine, &q, PAGE).expect("b2").sequence;
+        assert!(fail(gc.begin(&eng, &q, PAGE), false) && ctx.pool.pooled_bytes() == 0);
+        let s2 = gc.begin(&eng, &q, PAGE).expect("b2").sequence;
         assert!(!gc.release_pages());
         gc.finish(s2);
         assert!(gc.bytes() > 0 && gc.release_pages() && gc.bytes() == 0);
-        let s3 = gc.begin(&engine, &prompt, PAGE).expect("b3").sequence;
-        assert_eq!((gc.book().pages(), gc.bytes() > 0), (vec![1], true));
+        let s3 = gc.begin(&eng, &p, PAGE).expect("b3").sequence;
+        assert!(gc.book().pages() == [1] && gc.bytes() > 0);
         gc.finish(s3);
     }
 }

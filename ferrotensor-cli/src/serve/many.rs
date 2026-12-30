@@ -7,11 +7,11 @@ use super::{
 use crate::plan::{self, BudgetArgs, BudgetSource};
 use crate::{reply_text::ReplyChars, DecodeCache, Loaded, Prompt, Result};
 use ferrotensor_autograd::Tensor;
-#[cfg(test)]
-use ferrotensor_backend::ReadbackError;
 use ferrotensor_backend::{
     adapters::list_adapters, ComputeEngine, DType, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
 };
+#[cfg(test)]
+use ferrotensor_graph::paged::Begin;
 use ferrotensor_graph::paged::{
     CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Wanted,
 };
@@ -57,6 +57,24 @@ impl MemPlan {
         let k = if assumed { "assumed" } else { "free at start" };
         format!("memory: weights {w:.0} MiB + split copies {c:.0} MiB + pages {p:.0} MiB + solo cache {s:.0} MiB + pool {po:.0} MiB + reserve {r:.0} MiB = {t:.0} MiB ({k} {f:.0} MiB)")
     }
+    fn notes(self, want: Option<u64>, pctx: usize, ctx: usize, assumed: bool) -> Vec<String> {
+        let gb = self.pages as f64 / 1e9;
+        let flag = if assumed { "--vram-mib" } else { "--cache-gb" };
+        let hint = if assumed { "; pass --vram-mib" } else { "" };
+        let mut out = Vec::new();
+        if let Some(w) = want.filter(|&w| self.pages < w) {
+            let a = w as f64 / 1e9;
+            out.push(format!(
+                "note:   --cache-gb {a:.2} was cut to {gb:.2} GB to fit the memory budget{hint}"
+            ));
+        }
+        let mut m = format!("cache:  up to {gb:.2} GB, batched conversations up to {pctx} tokens");
+        if pctx < ctx {
+            m += &format!(" (longer prompts up to {ctx} run alone; {flag} makes room for more)");
+        }
+        out.push(m);
+        out
+    }
 }
 
 /// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
@@ -96,16 +114,9 @@ fn plan_memory(
 
 /// Bytes per token `DecodeCache::new` allocates, counting layers without f16 loads in f32.
 fn solo_tok(sh: &[LayerShape], f16: bool, mut ok: impl FnMut(&LayerShape) -> bool) -> u64 {
-    let dt = |ready| {
-        if f16 && ready {
-            DType::FP16
-        } else {
-            DType::FP32
-        }
-    };
-    sh.iter()
-        .map(|s| s.kv_page_bytes(dt(ok(s))) / PAGE as u64)
-        .sum()
+    let dt = |ready| [DType::FP32, DType::FP16][usize::from(f16 && ready)];
+    let f = |s: &LayerShape| s.kv_page_bytes(dt(ok(s))) / PAGE as u64;
+    sh.iter().map(f).sum()
 }
 
 type Opened = (Conversations, MemPlan, usize, usize);
@@ -136,17 +147,14 @@ fn open_cache(
         max_states: None,
     };
     let (mb, hint) = (free / MIB, if assumed { "; pass --vram-mib" } else { "" });
-    let cache = Conversations::new(model, eng, lim).map_err(|r| match r {
-        r if assumed && r.contains("does not hold a page") => {
-            format!("{r} (assumed {mb} MiB{hint})")
-        }
-        r => r,
+    let cache = Conversations::new(model, eng, lim).map_err(|r| match assumed {
+        true if r.contains("does not hold a page") => format!("{r} (assumed {mb} MiB{hint})"),
+        _ => r,
     })?;
     let (got, need) = (cache.limits().context, ctx.min(MIN_CACHE_POSITIONS));
     if got < need {
-        return Err(format!(
-            "paged KV cache holds {got} positions (need {need}){hint}"
-        ));
+        let e = format!("paged KV cache holds {got} positions (need {need}){hint}");
+        return Err(e);
     }
     Ok((cache, plan, mr, mo))
 }
@@ -187,10 +195,10 @@ pub(super) fn try_run(
     let (cfg, kv_dt) = (&base.config, args.kv_cache.dtype());
     let ctx = cfg.max_position_embeddings.unwrap_or(args.max_context);
     let want = args.cache_gb.map(|g| (g * 1e9) as u64);
-    let opened = open_cache(
+    let r = open_cache(
         base, model, free, weights, want, ctx, kv_dt, shared, assumed,
     );
-    let (cache, plan, mr, mo) = match opened {
+    let (cache, plan, mr, mo) = match r {
         Ok(v) => v,
         Err(reason) => return Ok(Some((listener, defaults, reason))),
     };
@@ -200,32 +208,17 @@ pub(super) fn try_run(
         Some(t) => Prompt::for_template(&base.tokenizer, cfg, t, Vec::new()).stop,
         None => Prompt::for_model_chat(&base.tokenizer, cfg, Vec::new()).stop,
     };
-    let solo = SoloState {
-        dtype: kv_dt,
-        cache: None,
-        planned_positions: plan.solo_pos,
-        max_context: ctx,
-    };
-    let to = Duration::from_secs(args.request_timeout);
+    let solo = SoloState::new(kv_dt, plan.solo_pos, ctx);
+    let (tok, to) = (&base.tokenizer, Duration::from_secs(args.request_timeout));
     let vocab = model.vocab_size().unwrap_or(cfg.vocab_size);
-    let (desk, asks) = Desk::new(
-        &base.tokenizer,
-        template,
-        ctx,
-        vocab,
-        MANY_QUEUE_DEPTH,
-        &name,
-    );
-    let floor = Floor::new(base, model, cache, solo, stop, vocab, to, mr, mo);
+    let (desk, asks) = Desk::new(tok, template, ctx, vocab, MANY_QUEUE_DEPTH, &name);
+    let floor = Floor::new(base, model, cache, solo, stop, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name, defaults, Some(desk))?;
     eprintln!("{}", plan.line(free, assumed));
-    let mut note = String::new();
-    if paged_ctx < ctx {
-        note = format!(" (longer prompts up to {ctx} run alone; --cache-gb makes room for more)");
-    }
-    let gb = plan.pages as f64 / 1e9;
-    eprintln!("cache:  up to {gb:.2} GB, batched conversations up to {paged_ctx} tokens{note}");
+    plan.notes(want, paged_ctx, ctx, assumed)
+        .iter()
+        .for_each(|l| eprintln!("{l}"));
     eprintln!("listening on http://{addr}");
     floor.run(&asks)?;
     acc.join().map_err(|_| "the listener thread panicked")?;
@@ -346,9 +339,9 @@ impl Desk {
         }
         let v = self.vocab;
         if let Some((i, &id)) = ids.iter().enumerate().find(|(_, &x)| x as usize >= v) {
-            return Err(ApiError::invalid(format!(
-                "prompt token {id} at index {i} is outside the model vocabulary of {v}"
-            )));
+            let m =
+                format!("prompt token {id} at index {i} is outside the model vocabulary of {v}");
+            return Err(ApiError::invalid(m));
         }
         let (n_prompt, had) = (ids.len(), self.waiting.fetch_add(1, Relaxed));
         let place = Some(Place(Arc::clone(&self.waiting)));
@@ -449,24 +442,33 @@ struct SoloState {
     cache: Option<DecodeCache>,
     planned_positions: usize,
     max_context: usize,
+    oversized: bool,
+}
+
+impl SoloState {
+    fn new(dtype: KvCacheDtype, planned_positions: usize, max_context: usize) -> Self {
+        Self {
+            dtype,
+            cache: None,
+            planned_positions,
+            max_context,
+            oversized: false,
+        }
+    }
 }
 
 #[cfg(test)]
 #[derive(Default)]
 struct TestCounters {
+    delay_ms: AtomicUsize,
     reserved_pages: AtomicUsize,
     paged_bytes: AtomicUsize,
     inject_fault: AtomicUsize,
     solo_released_bytes: AtomicUsize,
     solo_cache_kept: AtomicUsize,
+    solo_cached_tokens: AtomicUsize,
     prefix_reused: AtomicUsize,
     handoffs: AtomicUsize,
-}
-
-#[cfg(test)]
-struct TestHooks {
-    delay: Duration,
-    counters: Arc<TestCounters>,
 }
 
 struct Running {
@@ -490,16 +492,7 @@ struct Floor<'a> {
     solo: SoloState,
     last_multi: Option<Instant>,
     #[cfg(test)]
-    test: Option<TestHooks>,
-}
-
-#[cfg(test)]
-fn inject_err(flag: bool) -> Result<()> {
-    let waited = Duration::ZERO;
-    if flag {
-        return Err(ReadbackError::Stalled { waited }.into());
-    }
-    Ok(())
+    test: Option<Arc<TestCounters>>,
 }
 
 impl<'a> Floor<'a> {
@@ -510,7 +503,6 @@ impl<'a> Floor<'a> {
         cache: Conversations,
         solo: SoloState,
         stop: Vec<u32>,
-        vocab: usize,
         timeout: Duration,
         max_rows: usize,
         max_output_rows: usize,
@@ -520,7 +512,7 @@ impl<'a> Floor<'a> {
             model,
             cache,
             stop,
-            vocab,
+            vocab: model.vocab_size().unwrap_or(base.config.vocab_size),
             max_batch: MAX_BATCH.min(max_output_rows),
             max_rows,
             timeout,
@@ -531,24 +523,42 @@ impl<'a> Floor<'a> {
         }
     }
 
+    fn drop_solo(&mut self) {
+        self.solo.cache = None;
+        if std::mem::take(&mut self.solo.oversized) {
+            self.base.ctx.synchronize();
+        }
+    }
+
     #[cfg(test)]
-    fn counters(&self) -> Option<&TestCounters> {
-        self.test.as_ref().map(|t| t.counters.as_ref())
+    fn mark<T>(&self, f: impl FnOnce(&TestCounters) -> T) {
+        if let Some(c) = self.test.as_deref() {
+            f(c);
+        }
+    }
+
+    #[cfg(test)]
+    fn delay_ms(&self) -> u64 {
+        self.test.as_deref().map_or(0, |c| c.delay_ms.load(Relaxed)) as u64
     }
 
     #[cfg(test)]
     fn take_fault(&self, code: usize) -> bool {
-        let Some(c) = self.counters() else {
-            return false;
-        };
-        c.inject_fault
-            .compare_exchange(code, 0, Relaxed, Relaxed)
-            .is_ok()
+        let c = |t: &TestCounters| t.inject_fault.compare_exchange(code, 0, Relaxed, Relaxed);
+        self.test.as_deref().is_some_and(|t| c(t).is_ok())
     }
 
     #[cfg(test)]
-    fn test_delay(&self) -> Option<Duration> {
-        self.test.as_ref().map(|t| t.delay).filter(|d| !d.is_zero())
+    fn begin_or_inject(&mut self, ids: &[u32], n: usize) -> std::result::Result<Begin, Refused> {
+        if self.take_fault(3) {
+            return Err(Refused::Later);
+        }
+        let pages_lost = self.take_fault(5);
+        if pages_lost || self.take_fault(4) {
+            let err = "admit".into();
+            return Err(Refused::Failed { err, pages_lost });
+        }
+        self.cache.begin(&self.base.engine, ids, n)
     }
 
     fn run(mut self, asks: &Receiver<Asked>) -> Result<()> {
@@ -562,14 +572,16 @@ impl<'a> Floor<'a> {
             }
             waiting.extend(asks.try_iter());
             waiting.retain(|a| !a.cancel.load(Relaxed));
+            let pctx = self.cache.limits().context;
+            if let Some(f) = waiting.front_mut() {
+                f.solo_only |= f.ids.len() + f.max_new.saturating_sub(f.emitted) > pctx;
+            }
             let idle = self.last_multi.is_none_or(|t| t.elapsed().as_secs() >= 1);
             let has_solo = self.solo.cache.is_some() || self.solo.planned_positions > 0;
-            let one = waiting.len() == 1 && idle && has_solo;
+            let front_solo = waiting.front().is_some_and(|a| a.solo_only);
             let solo_turn =
-                running.is_empty() && (waiting.front().is_some_and(|a| a.solo_only) || one);
-            if let Some(mut asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
-                let need = asked.ids.len() + asked.max_new.saturating_sub(asked.emitted);
-                asked.solo_only |= need > self.cache.limits().context;
+                running.is_empty() && ((waiting.len() == 1 && idle && has_solo) || front_solo);
+            if let Some(asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
                 if let Some(handoff) = self.run_solo(asked, asks, &mut waiting)? {
                     waiting.push_front(handoff);
                     self.last_multi = Some(Instant::now());
@@ -578,7 +590,9 @@ impl<'a> Floor<'a> {
             }
             if running.len() + waiting.len() > 1 {
                 self.last_multi = Some(Instant::now());
-                self.solo.cache = None;
+            }
+            if self.solo.oversized || running.len() + waiting.len() > 1 {
+                self.drop_solo();
             }
             self.admit(&mut waiting, &mut running)?;
             if running.is_empty() {
@@ -604,33 +618,37 @@ impl<'a> Floor<'a> {
             return Ok(None);
         }
         let (solo_only, need) = (asked.solo_only, asked.ids.len().saturating_add(rem));
-        let cap = if solo_only {
-            self.solo.max_context
-        } else {
-            self.solo.planned_positions
-        };
-        let max_cap = cap.min(self.solo.max_context);
+        let over = solo_only && need > self.solo.planned_positions;
+        let cap = [self.solo.planned_positions, usize::MAX][usize::from(over)];
+        let max_cap = self.solo.max_context.min(cap);
         if !solo_only && need > max_cap {
             return Ok(Some(asked));
         }
-        if solo_only {
-            self.solo.cache = None;
-            self.base.ctx.pool.clear();
-            self.cache.release_pages();
-            #[cfg(test)]
-            if let Some(c) = self.counters() {
-                c.solo_released_bytes
-                    .store(self.cache.bytes() as usize, Relaxed);
+        if over {
+            if self.cache.bytes() > 0 {
+                self.base.ctx.pool.clear();
+                self.cache.release_pages();
             }
+            self.solo.oversized = true;
+            if let Some(dc) = self.solo.cache.as_mut() {
+                dc.max_capacity = Some(max_cap);
+            }
+        }
+        #[cfg(test)]
+        if solo_only {
+            let b = self.cache.bytes() as usize;
+            self.mark(|c| c.solo_released_bytes.store(b, Relaxed));
         }
         let (mut ids_out, mut timed_out, mut handoff) = (Vec::new(), false, false);
         #[cfg(test)]
-        let (fail_solo, solo_delay) = (self.take_fault(2), self.test_delay());
+        let (fail_solo, solo_ms) = (self.take_fault(2), self.delay_ms());
         let (base, model, stop) = (self.base, self.model, &self.stop);
         let (timeout, solo) = (self.timeout, &mut self.solo);
-        let out = base.ctx.catch_errors(|| -> Result<()> {
+        let out = base.ctx.catch_errors(|| -> Result<usize> {
             #[cfg(test)]
-            inject_err(fail_solo)?;
+            if fail_solo {
+                return Err("injected solo fault".into());
+            }
             if solo.cache.is_none() {
                 let floor = usize::from(!solo_only) * MIN_CACHE_POSITIONS.min(max_cap);
                 let mut dc = DecodeCache::new(base, model, need.max(floor), solo.dtype)
@@ -638,21 +656,17 @@ impl<'a> Floor<'a> {
                 dc.max_capacity = Some(max_cap);
                 solo.cache = Some(dc);
             }
-            let dl = asked.begin(timeout);
-            let prompt = Prompt {
-                ids: asked.ids.clone(),
-                stop: stop.clone(),
-                stop_text: Vec::new(),
-                cancel: Some(Arc::clone(&asked.cancel)),
-            };
+            let (dl, mut prompt) = (asked.begin(timeout), Prompt::default());
+            (prompt.ids, prompt.stop) = (asked.ids.clone(), stop.clone());
+            prompt.cancel = Some(Arc::clone(&asked.cancel));
             let (events, cancel) = (&asked.events, &asked.cancel);
             let mut hook = |tok: Option<u32>| {
                 if let Some(id) = tok {
                     ids_out.push(id);
                     send_ev(events, cancel, Event::Token(id));
                     #[cfg(test)]
-                    if let Some(d) = solo_delay {
-                        std::thread::sleep(d);
+                    if solo_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(solo_ms));
                     }
                     timed_out = ids_out.len() < rem && dl.is_some_and(|at| Instant::now() >= at);
                     let stopped = cancel.load(Relaxed) || timed_out;
@@ -666,45 +680,30 @@ impl<'a> Floor<'a> {
                 }
                 !handoff
             };
-            let chunk = (!solo_only).then_some(PROMPT_CHUNK);
-            let (samp, c, ch) = (&mut asked.sampler, solo.cache.as_mut(), chunk);
-            let fut = crate::generate_with(
-                base,
-                model,
-                &prompt,
-                rem,
-                samp,
-                c,
-                0,
-                ch,
-                |_| {},
-                Some(&mut hook),
-            );
-            pollster::block_on(fut)?;
-            Ok(())
+            let ch = (!solo_only).then_some(PROMPT_CHUNK);
+            let (sam, kv) = (&mut asked.sampler, solo.cache.as_mut());
+            let h: crate::StepHook<'_> = Some(&mut hook);
+            let fut = crate::generate_with(base, model, &prompt, rem, sam, kv, 0, ch, |_| {}, h);
+            Ok(pollster::block_on(fut)?.cached_tokens)
         });
         let msg = match out {
-            Ok(Ok(())) if !handoff => {
-                if solo_only {
-                    self.solo.cache = None;
-                    self.base.ctx.synchronize();
-                    #[cfg(test)]
-                    if let Some(c) = self.counters() {
-                        c.solo_cache_kept
-                            .store(usize::from(self.solo.cache.is_some()), Relaxed);
-                    }
-                }
+            Ok(Ok(cached)) if !handoff => {
+                #[cfg(test)]
+                self.mark(|c| {
+                    c.solo_cached_tokens.store(cached, Relaxed);
+                    c.solo_cache_kept
+                        .store(usize::from(self.solo.cache.is_some()), Relaxed);
+                });
+                let _ = cached;
                 if !asked.cancel.load(Relaxed) {
                     asked.send(Event::End { timed_out });
                 }
                 return Ok(None);
             }
-            Ok(Ok(())) => {
-                self.solo.cache = None;
+            Ok(Ok(_)) => {
+                self.drop_solo();
                 #[cfg(test)]
-                if let Some(c) = self.counters() {
-                    c.handoffs.fetch_add(1, Relaxed);
-                }
+                self.mark(|c| c.handoffs.fetch_add(1, Relaxed));
                 asked.ids.extend_from_slice(&ids_out);
                 asked.emitted += ids_out.len();
                 return Ok(Some(asked));
@@ -713,25 +712,19 @@ impl<'a> Floor<'a> {
             Err(e) => e,
         };
         self.solo.cache = None;
+        self.solo.oversized = false;
         self.base.ctx.pool.clear();
-        let dead = !self.device_alive();
+        let dead = !device_alive(&self.base.ctx);
         asked.send(Event::Failed(ApiError::new(500, msg.clone())));
         if dead {
-            Err(msg.into())
-        } else {
-            Ok(None)
+            return Err(msg.into());
         }
-    }
-
-    fn device_alive(&self) -> bool {
-        let ctx = &self.base.ctx;
-        let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
-        matches!(ctx.catch_errors(p), Ok(Ok(_)))
+        Ok(None)
     }
 
     fn give_up(&mut self, w: &mut VecDeque<Asked>, r: &mut Vec<Running>, err: &str) -> Result<()> {
         self.base.ctx.pool.clear();
-        if !self.device_alive() {
+        if !device_alive(&self.base.ctx) {
             return Err(err.into());
         }
         let all = r.iter().all(|x| !x.in_step);
@@ -769,13 +762,13 @@ impl<'a> Floor<'a> {
             .front()
             .filter(|a| running.len() < self.max_batch && !a.solo_only)
         {
+            let max = front.ids.len().saturating_sub(1);
             for r in running.iter_mut() {
                 if r.last_token.is_some() || r.asked.cancel.load(Relaxed) {
                     continue;
                 }
-                let a = &r.asked.ids;
-                let eq = a.iter().zip(&front.ids).take_while(|(x, y)| x == y).count();
-                let lcp = eq.min(front.ids.len().saturating_sub(1));
+                let pairs = r.asked.ids.iter().zip(&front.ids);
+                let lcp = pairs.take_while(|(a, b)| a == b).count().min(max);
                 if lcp >= PAGE && r.sequence.len() < lcp {
                     r.keep_at = Some(r.keep_at.map_or(lcp, |o| o.min(lcp)));
                     return Ok(());
@@ -790,26 +783,13 @@ impl<'a> Floor<'a> {
             }
             let total = asked.ids.len() + asked.max_new.saturating_sub(asked.emitted);
             #[cfg(test)]
-            let res = if self.take_fault(3) {
-                Err(Refused::Later)
-            } else if self.take_fault(4) {
-                let ctx = &self.base.ctx;
-                let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
-                match ctx.catch_errors(|| drop(UnifiedTensor::empty(ctx, &[n]))) {
-                    Ok(()) => Err(Refused::Later),
-                    Err(e) => Err(Refused::Failed(e)),
-                }
-            } else {
-                self.cache.begin(&self.base.engine, &asked.ids, total)
-            };
+            let res = self.begin_or_inject(&asked.ids, total);
             #[cfg(not(test))]
             let res = self.cache.begin(&self.base.engine, &asked.ids, total);
             let why = match res {
                 Ok(b) => {
                     #[cfg(test)]
-                    if let Some(c) = self.counters() {
-                        c.prefix_reused.fetch_add(b.sequence.len(), Relaxed);
-                    }
+                    self.mark(|c| c.prefix_reused.fetch_add(b.sequence.len(), Relaxed));
                     asked.begin(self.timeout);
                     running.push(Running {
                         asked,
@@ -829,14 +809,19 @@ impl<'a> Floor<'a> {
                 Err(Refused::Later) => {
                     "the paged KV cache cannot admit this conversation right now; try again".into()
                 }
-                Err(Refused::Failed(err)) => {
-                    self.base.ctx.pool.clear();
-                    if !self.device_alive() {
+                Err(Refused::Failed { err, pages_lost }) => {
+                    if !device_alive(&self.base.ctx) {
                         return Err(err.into());
                     }
-                    log::warn!("paged cache admit failed ({err}); clamping cap");
-                    self.cache.clamp_caps();
                     let l = err.lines().next().unwrap_or(&err);
+                    if pages_lost {
+                        let m = format!("the model could not go on with this conversation: {l}");
+                        for mut r in running.drain(..) {
+                            r.asked.send(Event::Failed(ApiError::new(500, m.clone())));
+                            self.cache.finish(std::mem::take(&mut r.sequence));
+                        }
+                        self.cache.release_pages();
+                    }
                     format!("paged KV cache admission failed: {l}")
                 }
             };
@@ -862,11 +847,8 @@ impl<'a> Floor<'a> {
             } else {
                 let at = r.sequence.len();
                 let rem = r.asked.ids.len().saturating_sub(at);
-                let stop = [r.branch, r.keep_at]
-                    .into_iter()
-                    .flatten()
-                    .filter(|&s| at < s)
-                    .min();
+                let stop = [r.branch, r.keep_at].into_iter().flatten();
+                let stop = stop.filter(|&s| at < s).min();
                 (false, stop.map_or(rem, |s| rem.min(s - at)))
             }
         };
@@ -875,8 +857,8 @@ impl<'a> Floor<'a> {
 
     fn step(&mut self, running: &mut [Running]) -> Result<Vec<(usize, u32)>> {
         #[cfg(test)]
-        if let Some(d) = self.test_delay() {
-            std::thread::sleep(d);
+        if self.delay_ms() > 0 {
+            std::thread::sleep(Duration::from_millis(self.delay_ms()));
         }
         running.iter_mut().for_each(|r| r.in_step = false);
         let d_ask = TopAsk {
@@ -892,11 +874,8 @@ impl<'a> Floor<'a> {
                 Some(last) => (vec![last], Wanted::Last),
                 None => {
                     let at = r.sequence.len();
-                    let w = if at + share == r.asked.ids.len() {
-                        Wanted::Last
-                    } else {
-                        Wanted::None
-                    };
+                    let w =
+                        [Wanted::None, Wanted::Last][usize::from(at + share == r.asked.ids.len())];
                     (r.asked.ids[at..at + share].to_vec(), w)
                 }
             };
@@ -923,7 +902,9 @@ impl<'a> Floor<'a> {
         let logits = self.cache.run(self.model, eng, &mut parts)?;
         drop(parts);
         #[cfg(test)]
-        inject_err(self.take_fault(1))?;
+        if self.take_fault(1) {
+            return Err("injected step fault".into());
+        }
         let tops = match logits.as_ref() {
             Some(l) => {
                 let raw = eng.top_logits(ctx, &l.data, &asks, None)?;
@@ -993,12 +974,23 @@ impl<'a> Floor<'a> {
             true
         });
         #[cfg(test)]
-        if let Some(c) = self.counters() {
+        self.mark(|c| {
             c.reserved_pages
                 .store(self.cache.book().reserved().iter().sum(), Relaxed);
             c.paged_bytes.store(self.cache.bytes() as usize, Relaxed);
-        }
+        });
     }
+}
+
+fn probe_twice(mut probe: impl FnMut() -> bool) -> bool {
+    probe() || probe()
+}
+
+fn device_alive(ctx: &WgpuContext) -> bool {
+    probe_twice(|| {
+        let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
+        matches!(ctx.catch_errors(p), Ok(Ok(_)))
+    })
 }
 
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
@@ -1008,16 +1000,15 @@ fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
 
 /// Greedy waterfall prefill sharing in admission order; decoding rows take 1.
 fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
-    caps.iter()
-        .map(|&(decoding, cap)| {
-            if decoding {
-                return cap;
-            }
-            let take = cap.min(left);
-            left -= take;
-            take
-        })
-        .collect()
+    let take = |&(dec, cap): &(bool, usize)| {
+        if dec {
+            return cap;
+        }
+        let n = cap.min(left);
+        left -= n;
+        n
+    };
+    caps.iter().map(take).collect()
 }
 
 #[cfg(test)]
@@ -1032,7 +1023,6 @@ mod tests {
 
     struct TestServer {
         addr: SocketAddr,
-        context: usize,
         ctx: Arc<WgpuContext>,
         counters: Arc<TestCounters>,
     }
@@ -1055,19 +1045,17 @@ mod tests {
         (base, model)
     }
 
-    fn start_srv(
-        tag: &str,
-        pages: usize,
-        depth: usize,
-        solo_pos: usize,
-        to: u64,
-        delay: u64,
-    ) -> TestServer {
+    fn test_tok() -> Tokenizer {
+        let j = r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0,"<|im_start|>":1,"<|im_end|>":2,"\u2581a":3,"\u2581b":4,"\u2581c":5,"hi":10},"unk_token":"hi"},"pre_tokenizer":{"type":"WhitespaceSplit"},"decoder":{"type":"Metaspace","replacement":"\u2581","prepend_scheme":"always"},"added_tokens":[{"id":1,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":2,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]}"#;
+        Tokenizer::from_json_text(std::path::Path::new("t"), j, None).unwrap()
+    }
+
+    fn start_srv(tag: &str, pg: usize, depth: usize, solo: usize, to: u64, ms: u64) -> TestServer {
         let ((rtx, rrx), tag) = (mpsc::channel(), tag.to_owned());
         thread::spawn(move || {
             let (base, model) = tiny_model(&tag);
             let sh = model.layer_shapes().unwrap();
-            let bytes = sh.iter().map(|s| s.kv_page_bytes(DType::FP32)).sum::<u64>() * pages as u64;
+            let bytes = sh.iter().map(|s| s.kv_page_bytes(DType::FP32)).sum::<u64>() * pg as u64;
             let lim = CacheLimits {
                 bytes,
                 context: 512,
@@ -1076,30 +1064,19 @@ mod tests {
                 max_states: None,
             };
             let cache = Conversations::new(&model, &base.engine, lim).unwrap();
-            let mut ctx = cache.limits().context;
-            if solo_pos > 0 {
-                ctx = 512;
-            }
+            let ctx = cache.limits().context.max(usize::from(solo > 0) * 512);
             let (mr, mo) = step_row_limits(&model, &sh, &base.ctx);
-            let solo = SoloState {
-                dtype: KvCacheDtype::F32,
-                cache: None,
-                planned_positions: solo_pos,
-                max_context: ctx,
-            };
-            let to_dur = Duration::from_millis(to);
+            let ss = SoloState::new(KvCacheDtype::F32, solo, ctx);
+            let to_d = Duration::from_millis(to);
             let vocab = model.vocab_size().unwrap_or(base.config.vocab_size);
             let (desk, rx) = Desk::new(&base.tokenizer, None, ctx, vocab, depth, "t");
-            let mut floor = Floor::new(&base, &model, cache, solo, vec![], vocab, to_dur, mr, mo);
+            let mut floor = Floor::new(&base, &model, cache, ss, vec![], to_d, mr, mo);
             let (counters, (l, addr)) = (Arc::new(TestCounters::default()), bind());
-            floor.test = Some(TestHooks {
-                delay: Duration::from_millis(delay),
-                counters: Arc::clone(&counters),
-            });
+            counters.delay_ms.store(ms as usize, Relaxed);
+            floor.test = Some(Arc::clone(&counters));
             let _acc = start_listener(l, "t".into(), defaults(), Some(desk)).unwrap();
             rtx.send(TestServer {
                 addr,
-                context: ctx,
                 ctx: Arc::clone(&base.ctx),
                 counters,
             })
@@ -1110,8 +1087,9 @@ mod tests {
     }
 
     fn post(addr: SocketAddr, msg: &str, n: usize, stream: bool) -> TcpStream {
+        let o = ["", r#","stream_options":{"include_usage":true}"#][usize::from(stream)];
         let b = format!(
-            r#"{{"messages":[{{"role":"user","content":"{msg}"}}],"max_tokens":{n},"temperature":0,"stream":{stream}}}"#
+            r#"{{"messages":[{{"role":"user","content":"{msg}"}}],"max_tokens":{n},"temperature":0,"stream":{stream}{o}}}"#
         );
         let h = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len());
         let mut s = TcpStream::connect(addr).unwrap();
@@ -1120,21 +1098,22 @@ mod tests {
         s
     }
 
-    fn exchange(addr: SocketAddr, msg: &str, n: usize) -> (u16, String) {
+    fn try_exchange(addr: SocketAddr, msg: &str, n: usize) -> Option<(u16, String)> {
         let mut buf = Vec::new();
-        if let Err(e) = post(addr, msg, n, false).read_to_end(&mut buf) {
-            assert!(!buf.is_empty(), "{e}");
-        }
+        let _ = post(addr, msg, n, false).read_to_end(&mut buf);
         let t = String::from_utf8_lossy(&buf);
-        let (h, b) = t.split_once("\r\n\r\n").expect("HTTP head");
-        (h.split(' ').nth(1).unwrap().parse().unwrap(), b.to_owned())
+        let (h, b) = t.split_once("\r\n\r\n")?;
+        Some((h.split(' ').nth(1)?.parse().ok()?, b.to_owned()))
+    }
+
+    fn exchange(addr: SocketAddr, msg: &str, n: usize) -> (u16, String) {
+        try_exchange(addr, msg, n).expect("HTTP response")
     }
 
     fn content(b: &str) -> String {
-        let s = json(b)["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_owned);
-        s.unwrap()
+        let v = json(b);
+        let c = &v["choices"][0]["message"]["content"];
+        c.as_str().unwrap().into()
     }
 
     fn read_sse(rd: &mut BufReader<TcpStream>, mut on_chunk: impl FnMut(&str)) -> String {
@@ -1155,10 +1134,7 @@ mod tests {
         let bar = Arc::new(std::sync::Barrier::new(ps.len()));
         let go = |p: String| {
             let b = Arc::clone(&bar);
-            thread::spawn(move || {
-                b.wait();
-                exchange(addr, &p, n)
-            })
+            thread::spawn(move || (b.wait(), exchange(addr, &p, n)).1)
         };
         let ts: Vec<_> = ps.into_iter().map(go).collect();
         ts.into_iter().map(|t| t.join().unwrap()).collect()
@@ -1170,8 +1146,16 @@ mod tests {
         h
     }
 
+    fn wait_for(a: &AtomicUsize, pred: impl Fn(usize) -> bool) -> bool {
+        let t = Instant::now();
+        while !pred(a.load(SeqCst)) && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        pred(a.load(SeqCst))
+    }
+
     #[test]
-    fn memory_plan_waterfall_prefill_and_fallback_limits() {
+    fn memory_plan_fits_budget() {
         let (g, m) = (1u64 << 30, MIB);
         let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, 192 << 10, 8192, sh, a);
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
@@ -1188,49 +1172,75 @@ mod tests {
         let pw = pm(8 * g, 3260 * m, Some(1024 * m), false, false);
         assert!(pw.pages == 1024 * m && pw.total() <= 8 * g);
         assert!(pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"]))).is_err());
+    }
+
+    #[test]
+    fn startup_notes_reflect_budget_source() {
+        let g = 1_000_000_000u64;
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), 192 << 10, 4096, false, false);
+        let na = p.notes(Some(8 * g), 1024, 4096, true);
+        let np = p.notes(Some(8 * g), 1024, 4096, false);
+        assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
+        assert!(!na[1].contains("--cache-gb") && np.len() == 2 && !np[0].contains("--vram-mib"));
+        assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
+        assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
+        assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
+    }
+
+    #[test]
+    fn waterfall_prefill_shares_budget() {
         assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
         assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), BESIDE_REPLIES);
         assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
         let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
         assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
         assert_eq!(waterfall_shares(&caps[1..], PROMPT_CHUNK), [400, 300, 100]);
-        assert_eq!((QUEUE_DEPTH, MAX_CONNECTIONS), (16, 64));
-        let (l, addr) = bind();
-        let (shared, jobs, _acc) = start_listener(l, "one".into(), defaults(), None).unwrap();
-        let _jobs = jobs.expect("queue");
-        let wait_act = |want: usize| {
-            let (t, lim) = (Instant::now(), Duration::from_secs(3));
-            while shared.active.load(SeqCst) != want && t.elapsed() < lim {
-                thread::sleep(Duration::from_millis(5));
-            }
-        };
-        let idle: Vec<_> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
-        wait_act(64);
-        let (sc, bc) = exchange(addr, "over", 1);
-        assert!(sc == 503 && bc.contains("too many open connections"));
-        drop(idle);
-        wait_act(0);
-        let _q: Vec<_> = (0..16).map(|_| post(addr, "hi", 1, false)).collect();
-        thread::sleep(Duration::from_millis(80));
-        wait_act(0);
-        let (sq, bq) = exchange(addr, "over", 1);
-        assert!(sq == 503 && bq.contains("the server is busy"));
     }
 
     #[test]
-    fn write_reply_metaspace_started_event_and_vocab_400() {
-        let json_t = r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0,"<|im_start|>":1,"<|im_end|>":2,"\u2581a":3,"\u2581b":4,"\u2581c":5,"hi":10},"unk_token":"hi"},"pre_tokenizer":{"type":"WhitespaceSplit"},"decoder":{"type":"Metaspace","replacement":"\u2581","prepend_scheme":"always"},"added_tokens":[{"id":1,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":2,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]}"#;
-        let tok = Tokenizer::from_json_text(std::path::Path::new("t"), json_t, None).unwrap();
+    fn fallback_connection_limit_enforces_cap() {
+        assert_eq!(MAX_CONNECTIONS, 64);
         let (l, addr) = bind();
+        let (shared, _jobs, _acc) = start_listener(l, "one".into(), defaults(), None).unwrap();
+        let one = TcpStream::connect(addr).unwrap();
+        assert!(wait_for(&shared.active, |n| n == 1));
+        drop(one);
+        assert!(wait_for(&shared.active, |n| n == 0));
+        shared.active.store(MAX_CONNECTIONS, SeqCst);
+        let (sc, bc) = exchange(addr, "over", 1);
+        shared.active.store(0, SeqCst);
+        assert!(sc == 503 && bc.contains("too many open connections"));
+    }
+
+    #[test]
+    fn fallback_queue_limit_enforces_depth() {
+        assert_eq!(QUEUE_DEPTH, 16);
+        let (l, addr) = bind();
+        let (_, jobs, _acc) = start_listener(l, "one".into(), defaults(), None).unwrap();
+        let (jobs, (tx, rx)) = (jobs.unwrap(), mpsc::channel());
+        let go = |_| {
+            let tx = tx.clone();
+            thread::spawn(move || _ = try_exchange(addr, "hi", 1).map(|r| tx.send(r)))
+        };
+        let hs: Vec<_> = (0..=QUEUE_DEPTH).map(go).collect();
+        let (sq, bq) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(sq == 503 && bq.contains("the server is busy"));
+        (0..QUEUE_DEPTH).for_each(|_| drop(jobs.recv_timeout(Duration::from_secs(5)).unwrap()));
+        hs.into_iter().for_each(|h| h.join().unwrap());
+    }
+
+    #[test]
+    fn write_reply_streams_metaspace() {
+        let (tok, (l, addr)) = (test_tok(), bind());
         let (c, mut s) = (TcpStream::connect(addr).unwrap(), l.accept().unwrap().0);
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let ids: Vec<u32> = (0..72).map(|i| 3 + (i % 3) as u32).collect();
         let ((tx, rx), t1, n) = (mpsc::channel(), tok.clone(), ids.len());
-        let (mut r1, mut r2) = (ChatRequest::default(), ChatRequest::default());
-        (r1.max_tokens, r1.stream) = (n, true);
+        let mut req = ChatRequest::default();
+        (req.max_tokens, req.stream) = (n, true);
         let h = thread::spawn(move || {
             let id = IdGenerator::new("t".into()).next();
-            let tr = ReplyTransport::open_deferred(&mut s, &r1, id);
+            let tr = ReplyTransport::open_deferred(&mut s, &req, id);
             write_reply(tr, &t1, &rx, 2, n).unwrap();
         });
         tx.send(Event::Started).unwrap();
@@ -1239,148 +1249,198 @@ mod tests {
         ids.iter().for_each(|&i| tx.send(Event::Token(i)).unwrap());
         tx.send(Event::End { timed_out: false }).unwrap();
         let got = read_sse(&mut rd, |_| {});
-        h.join().unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK") && got == tok.decode(&ids).unwrap());
-        let (queue, qrx) = mpsc::sync_channel(1);
-        let desk = Desk {
-            queue,
-            depth: 1,
-            waiting: Arc::default(),
-            tokenizer: Arc::new(tok),
-            template: Some(ChatTemplate::ChatMl),
-            context: 64,
-            vocab: 6,
-            ids: IdGenerator::new("o".into()),
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn enqueue_rejects_out_of_vocab_prompt() {
+        let (desk, qrx) = Desk::new(&test_tok(), Some(ChatTemplate::ChatMl), 64, 6, 1, "o");
+        let req = ChatRequest {
+            prompt: "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".into(),
+            max_tokens: 4,
+            ..Default::default()
         };
-        let p = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".into();
-        (r2.prompt, r2.max_tokens) = (p, 4);
-        let err = desk.enqueue(&r2).expect_err("vocab 400");
+        let err = desk.enqueue(&req).expect_err("vocab 400");
         assert!(err.status == 400 && err.message.contains("outside the model vocabulary"));
         assert!(qrx.try_recv().is_err());
     }
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn client_disconnect_frees_pages_and_timeout_starts_at_admission() {
-        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
-            return;
-        }
-        let disc = start_srv("disc", 1, 16, 0, 60_000, 25);
-        let wait_res = |nz: bool| {
-            let t = Instant::now();
-            while (disc.counters.reserved_pages.load(Relaxed) > 0) != nz
-                && t.elapsed() < Duration::from_secs(10)
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            disc.counters.reserved_pages.load(Relaxed)
-        };
-        let mut rd = BufReader::new(post(disc.addr, "hello", 60, true));
-        assert!(wait_head(&mut rd).contains("\"role\":\"assistant\"") && wait_res(true) > 0);
+    fn client_disconnect_frees_reserved_pages() {
+        let disc = start_srv("disc", 1, 16, 0, 60_000, 150);
+        let mut rd = BufReader::new(post(disc.addr, "hello", 200, true));
+        assert!(wait_head(&mut rd).contains("\"role\":\"assistant\""));
+        assert!(wait_for(&disc.counters.reserved_pages, |n| n > 0));
         drop(rd);
-        assert_eq!(wait_res(false), 0);
-        let tmo = start_srv("tmo", 1, 16, 0, 240, 25);
+        assert!(wait_for(&disc.counters.reserved_pages, |n| n == 0));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn request_timeout_starts_at_admission() {
+        let tmo = start_srv("tmo", 1, 16, 0, 240, 60);
         assert_eq!(exchange(tmo.addr, "hi", 1).0, 200);
-        let t0 = Instant::now();
-        let mut a = BufReader::new(post(tmo.addr, "alpha", 60, true));
+        let (t0, taddr) = (Instant::now(), tmo.addr);
+        let mut a = BufReader::new(post(taddr, "alpha", 60, true));
         let ah = wait_head(&mut a);
-        let taddr = tmo.addr;
         let b = thread::spawn(move || exchange(taddr, "beta", 60));
         let mut ab = String::new();
         a.read_to_string(&mut ab).unwrap();
         let (sb, bb) = b.join().unwrap();
-        let jb = json(&bb);
+        let tok = |d: &str| json(d)["usage"]["completion_tokens"].as_u64();
+        let sse = |l: &str| tok(l.strip_prefix("data: ").filter(|&d| d != "[DONE]")?);
+        let (a_t, jb) = (ab.lines().filter_map(sse).next_back().unwrap(), json(&bb));
+        let fin = &jb["choices"][0]["finish_reason"];
         assert!(t0.elapsed() >= Duration::from_millis(480) && ah.contains("200 OK"));
-        assert!(ab.contains("\"finish_reason\":\"length\"") && ab.contains("\"content\":"));
-        assert!(sb == 200 && jb["choices"][0]["finish_reason"] == "length");
-        assert!(jb["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+        assert!(ab.contains("\"finish_reason\":\"length\"") && (1..60).contains(&a_t));
+        assert!(sb == 200 && fin == "length" && (1..60).contains(&tok(&bb).unwrap()));
     }
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn full_cache_128_waiters_shared_prefix_and_handoff() {
-        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
-            return;
-        }
+    fn full_cache_serves_130_waiters() {
         let q128 = start_srv("q128", 2, 256, 0, 60_000, 0);
-        let (s, b) = exchange(q128.addr, &"a".repeat(q128.context + 10), 4);
+        let (s, b) = exchange(q128.addr, &"a".repeat(2 * PAGE + 10), 4);
         assert!(s == 400 && b.contains("context_length_exceeded"));
         let res = fan_out(q128.addr, (0..130).map(|i| format!("q{i}")).collect(), 4);
         assert!(res.iter().all(|(s, _)| *s == 200));
-        let pref = start_srv("pref", 32, 32, 0, 60_000, 0);
-        let hand = start_srv("hand", 4, 16, 512, 60_000, 15);
-        let shared = "a".repeat(140);
-        let ps: Vec<_> = (0..8).map(|i| format!("{shared} {i}")).collect();
-        let out = fan_out(pref.addr, ps, 12);
-        let want = content(&exchange(hand.addr, &format!("{shared} 3"), 12).1);
-        let swapped = format!("{}{} 3", "z".repeat(PAGE), "a".repeat(140 - PAGE));
-        assert!(out.iter().all(|(s, _)| *s == 200) && content(&out[3].1) == want);
-        let reused = pref.counters.prefix_reused.load(Relaxed);
-        assert!(reused >= PAGE && content(&exchange(hand.addr, &swapped, 12).1) != want);
-        let solo_want = content(&exchange(hand.addr, "hello", 20).1);
-        let (haddr, mut second) = (hand.addr, None);
-        let got = read_sse(&mut BufReader::new(post(haddr, "hello", 20, true)), |c| {
-            if second.is_none() && !c.is_empty() {
-                second = Some(thread::spawn(move || exchange(haddr, "world", 6).0));
-            }
-        });
-        assert!(
-            got == solo_want
-                && second.unwrap().join().unwrap() == 200
-                && hand.counters.handoffs.load(Relaxed) > 0
-        );
     }
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn readback_recovery_admit_503_pool_clear_and_memory_budget_on_gpu() {
-        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
-            return;
-        }
-        let rec = start_srv("rec", 2, 16, 0, 60_000, 0);
-        let ex = |a, m| exchange(a, m, 2);
-        assert_eq!(ex(rec.addr, "warm").0, 200);
-        let cs = [(1, 500, "could"), (3, 503, "KV"), (4, 503, "admi")];
-        for (code, st, sub) in cs {
+    fn shared_prefix_reuses_kept_pages() {
+        let pref = start_srv("pref", 32, 32, 0, 60_000, 0);
+        let solo = start_srv("prefref", 4, 16, 512, 60_000, 0);
+        let shared = "a".repeat(140);
+        let ps = (0..8).map(|i| format!("{shared} {i}")).collect();
+        let out = fan_out(pref.addr, ps, 12);
+        let want = content(&exchange(solo.addr, &format!("{shared} 3"), 12).1);
+        let swapped = format!("{}{} 3", "z".repeat(PAGE), "a".repeat(140 - PAGE));
+        assert!(out.iter().all(|(s, _)| *s == 200) && content(&out[3].1) == want);
+        assert!(pref.counters.prefix_reused.load(Relaxed) >= PAGE);
+        assert_ne!(content(&exchange(solo.addr, &swapped, 12).1), want);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn solo_handoff_moves_to_paged_cache() {
+        let hand = start_srv("hand", 4, 16, 512, 60_000, 15);
+        let want = content(&exchange(hand.addr, "hello", 20).1);
+        let (addr, mut second) = (hand.addr, None);
+        let got = read_sse(&mut BufReader::new(post(addr, "hello", 20, true)), |c| {
+            if second.is_none() && !c.is_empty() {
+                second = Some(thread::spawn(move || exchange(addr, "world", 6).0));
+            }
+        });
+        assert!(got == want && second.unwrap().join().unwrap() == 200);
+        assert!(hand.counters.handoffs.load(Relaxed) > 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn step_error_recovers_after_500() {
+        let rec = start_srv("step500", 2, 16, 0, 60_000, 0);
+        assert_eq!(exchange(rec.addr, "warm", 2).0, 200);
+        rec.counters.inject_fault.store(1, Relaxed);
+        let (s, b) = exchange(rec.addr, "try", 2);
+        assert!(s == 500 && b.contains("could") && rec.ctx.pool.pooled_bytes() == 0);
+        assert_eq!(exchange(rec.addr, "ok", 2).0, 200);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn admit_refused_returns_503() {
+        let rec = start_srv("adm503", 2, 16, 0, 60_000, 0);
+        assert_eq!(exchange(rec.addr, "warm", 2).0, 200);
+        for (code, sub) in [(3, "KV"), (4, "admi")] {
             rec.counters.inject_fault.store(code, Relaxed);
-            let (s, b) = ex(rec.addr, "try");
-            assert!(s == st && b.contains(sub) && (code == 3 || rec.ctx.pool.pooled_bytes() == 0));
-            assert_eq!(ex(rec.addr, "ok").0, 200);
+            let (s, b) = exchange(rec.addr, "try", 2);
+            assert!(s == 503 && b.contains(sub) && exchange(rec.addr, "ok", 2).0 == 200);
         }
-        let solo = start_srv("solo", 1, 16, 128, 60_000, 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn admit_pages_lost_fails_running_requests() {
+        let s = start_srv("lost", 2, 16, 0, 60_000, 150);
+        let addr = s.addr;
+        let r1 = thread::spawn(move || exchange(addr, "long", 40));
+        assert!(wait_for(&s.counters.reserved_pages, |n| n > 0));
+        s.counters.inject_fault.store(5, Relaxed);
+        let ((s2, b2), (s1, b1)) = (exchange(addr, "second", 2), r1.join().unwrap());
+        assert!(s1 == 500 && b1.contains("could") && s2 == 503 && b2.contains("admi"));
+        assert_eq!(exchange(addr, "after", 2).0, 200);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn solo_error_clears_pool() {
+        let solo = start_srv("sfail", 1, 16, 128, 60_000, 0);
         solo.counters.inject_fault.store(2, Relaxed);
-        assert_eq!(
-            (ex(solo.addr, "sfail").0, solo.ctx.pool.pooled_bytes()),
-            (500, 0)
-        );
-        let batch = |a: &str, b: &str| {
-            let r = fan_out(solo.addr, vec![a.into(), b.into()], 2);
-            assert!(
-                r.iter().all(|(s, _)| *s == 200) && solo.counters.paged_bytes.load(Relaxed) > 0
-            );
-        };
-        batch("p1", "p2");
-        solo.counters.solo_released_bytes.store(usize::MAX, Relaxed);
-        solo.counters.solo_cache_kept.store(1, Relaxed);
-        let (st, sb) = exchange(solo.addr, &"x".repeat(140), 4);
+        let st = exchange(solo.addr, "sfail", 2).0;
+        assert_eq!((st, solo.ctx.pool.pooled_bytes()), (500, 0));
+        assert_eq!(exchange(solo.addr, "ok", 2).0, 200);
+    }
+
+    fn run_long_solo(tag: &str, solo: usize, keep_pages: bool) -> TestServer {
+        let s = start_srv(tag, 1, 16, solo, 60_000, 0);
+        let c = &s.counters;
+        let r = fan_out(s.addr, vec!["p1".into(), "p2".into()], 2);
+        assert!(r.iter().all(|(st, _)| *st == 200) && c.paged_bytes.load(Relaxed) > 0);
+        c.solo_released_bytes
+            .store(usize::from(!keep_pages), Relaxed);
+        let long = "x".repeat(140);
+        let (st, sb) = exchange(s.addr, &long, 4);
         assert!(st == 200 && json(&sb)["usage"]["prompt_tokens"].as_u64().unwrap() > PAGE as u64);
-        let rel = solo.counters.solo_released_bytes.load(Relaxed);
-        let kept = solo.counters.solo_cache_kept.load(Relaxed);
-        assert_eq!((rel, kept), (0, 0));
-        batch("p3", "p4");
+        assert_eq!(c.solo_released_bytes.load(Relaxed) > 0, keep_pages);
+        assert_eq!(c.solo_cache_kept.load(Relaxed), 1);
+        assert_eq!(exchange(s.addr, &format!("{long} more"), 4).0, 200);
+        assert!(c.solo_cached_tokens.load(Relaxed) >= PAGE);
+        s
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn oversized_solo_reuses_cache_across_turns() {
+        let s = run_long_solo("osolo", 128, false);
+        s.counters.paged_bytes.store(0, Relaxed);
+        let r = fan_out(s.addr, vec!["p3".into(), "p4".into()], 2);
+        assert!(r.iter().all(|(c, _)| *c == 200) && s.counters.paged_bytes.load(Relaxed) > 0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn planned_long_solo_keeps_paged_buffers() {
+        run_long_solo("psolo", 512, true);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn device_alive_absorbs_single_leftover_error() {
+        let (mut a, mut b, mut calls) = ([false, true].into_iter(), [false, false].into_iter(), 0);
+        assert!(probe_twice(|| a.next().unwrap()) && !probe_twice(|| b.next().unwrap()));
+        assert!(probe_twice(|| (calls += 1, true).1) && calls == 1);
+        let (base, _model) = tiny_model("alive");
+        let ctx = &base.ctx;
+        let src = UnifiedTensor::empty(ctx, &[4]);
+        let dst = UnifiedTensor::empty(ctx, &[1]);
+        base.engine.copy_tensor_slice(ctx, &src, 0, &dst, 0, 16);
+        assert!(device_alive(ctx));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn open_cache_budget_sizing() {
         let (base, model) = tiny_model("mem");
         let a = serve_args(&["--cache-gb", "0.000001"]);
-        assert!(
-            try_run(&a, &base, &model, None, "t".into(), defaults(), bind().0)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(base.ctx.pool.max_pooled_bytes(), 128 * MIB);
+        let p = try_run(&a, &base, &model, None, "t".into(), defaults(), bind().0).unwrap();
+        assert!(p.is_some() && base.ctx.pool.max_pooled_bytes() == 128 * MIB);
         let (w, f16) = (base.ctx.memory().live_bytes(), KvCacheDtype::F16);
         let oc = |f, dt| open_cache(&base, &model, f, w, None, 512, dt, false, true);
         assert!(oc(w, f16).err().unwrap().contains("--vram-mib"));
-        let (_, plan, _, _) = oc(4096 * MIB, f16).unwrap();
-        assert!(plan.total() <= 4096 * MIB);
+        assert!(oc(4096 * MIB, f16).unwrap().1.total() <= 4096 * MIB);
         let (ls, eng, g) = (model.layer_shapes().unwrap(), &base.engine, &base.ctx);
         let s = |f, r| solo_tok(&ls, f, |_| r);
         assert_eq!([s(true, false), s(false, true)], [2 * s(true, true); 2]);
