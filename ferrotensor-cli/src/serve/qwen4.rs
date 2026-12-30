@@ -778,22 +778,28 @@ mod tests {
         args.prompt_cache = Some(states.clone());
         let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
         let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).ok();
+        // The answer, and how many experts the first layer then holds.
         let mut hello = |step| {
             let body = br#"{"messages":[{"role":"system","content":"Be short."},{"role":"user","content":"hi"}],"max_tokens":9,"temperature":0}"#;
             let request = ChatRequest::parse(body, &defaults()).unwrap();
-            super::super::tests::ask(step, request, |job| {
+            let answer = super::super::tests::ask(step, request, |job| {
                 let served = backend.take().unwrap().serve_one(&args, &input, job);
                 backend = pollster::block_on(served).ok();
-            })
+            });
+            (
+                answer,
+                backend.as_ref().unwrap().model.resident_experts(0).len(),
+            )
         };
-        let good = hello(0);
-        assert!(good.0 == 200 && !good.1.is_empty());
+        let (good, experts) = hello(0);
+        assert!(good.0 == 200 && !good.1.is_empty() && experts > 0);
         std::fs::remove_dir_all(&states).unwrap();
         // In the piece of the prompt whose state is saved, then in the step after the first word,
         // which has one piece of the prompt in front of it.
-        assert_eq!((hello(1).0, files()), (500, 0));
-        assert_eq!((hello(0), files()), (good.clone(), 1));
-        assert_eq!((hello(2).0, hello(0)), (500, good));
+        let (refused, experts) = hello(1);
+        assert_eq!((refused.0, experts, files()), (500, 0, 0));
+        assert_eq!((hello(0).0, files()), (good.clone(), 1));
+        assert_eq!((hello(2).0 .0, hello(0).0), (500, good));
         std::fs::remove_dir_all(&states).unwrap();
     }
 
