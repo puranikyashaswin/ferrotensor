@@ -421,6 +421,23 @@ mod tests {
     }
 
     #[test]
+    fn a_call_at_the_end_of_an_open_thought_goes_out_with_the_thought_closed() {
+        let parts = ["<think>", "\n", CALL];
+        let (choice, _) = whole("", &parts, 4);
+        assert_eq!(choice["message"]["content"], "<think>\n</think>");
+        assert_eq!(choice["message"]["tool_calls"][0]["function"]["name"], "f");
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        let (stream, _) = sent(r#","stream":true"#, &parts, 4, Duration::MAX);
+        let place = |text: &str| stream.find(text).expect(text);
+        assert!(place("</think>") < place(r#""name":"f""#));
+        assert!(place(r#""name":"f""#) < place(r#""finish_reason":"tool_calls""#));
+        // A limit ended the reply, so the thought may have gone on.
+        let (choice, _) = whole("", &parts, 9);
+        assert_eq!(choice["message"]["content"], parts.concat());
+        assert_eq!(choice["finish_reason"], "length");
+    }
+
+    #[test]
     fn a_call_that_is_cut_off_is_text_with_the_reason_length() {
         let cut = r#"<tool_call>{"name": "f", "argu"#;
         let (choice, _) = whole("", &["a ", cut], 9);
