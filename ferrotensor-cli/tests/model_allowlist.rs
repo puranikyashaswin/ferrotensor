@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const SUPPORTED: &[&str] = &["gpt2", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3"];
+const SUPPORTED: &[&str] = &[
+    "bloom", "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3",
+    "qwen2", "qwen3", "smollm3",
+];
 
 fn ferrotensor(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrotensor"))

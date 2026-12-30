@@ -269,6 +269,8 @@ pub struct GroupedQueryAttention {
     /// Sliding-window size in tokens (see [`with_window`](Self::with_window));
     /// 0 attends to every earlier position.
     pub window: u32,
+    /// Attention score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
 }
 
 impl GroupedQueryAttention {
@@ -310,6 +312,7 @@ impl GroupedQueryAttention {
             dropout_prob,
             seed: 0,
             window: 0,
+            scale: None,
         }
     }
 
@@ -319,6 +322,13 @@ impl GroupedQueryAttention {
     #[must_use]
     pub fn with_window(mut self, window: u32) -> Self {
         self.window = window;
+        self
+    }
+
+    /// Sets the attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    #[must_use]
+    pub fn with_scale(mut self, scale: Option<f32>) -> Self {
+        self.scale = scale;
         self
     }
 
@@ -377,6 +387,7 @@ impl GroupedQueryAttention {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            scale: self.scale,
         };
         engine.flash_attention_v2_with(ctx, q, k, v, &output, &opts, mask);
 
@@ -418,6 +429,7 @@ impl GroupedQueryAttention {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            scale: self.scale,
             ..AttentionOptions::default()
         };
         engine.flash_attention_v2_rope_with_stats(ctx, q, k, v, &output, Some(&stats), &opts, rope);

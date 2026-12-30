@@ -932,3 +932,51 @@ fn resident_router_writes_nan_weights_on_unordered_logits() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn resident_block_refuses_x_aliasing_out() {
+    let (_lock, g) = gpu();
+    let ctx = &g.ctx;
+    let mut rng = Rng(901);
+    let (hidden, n, top_k) = (128, 8, 2);
+    let block = Block::random(g, &mut rng, hidden, 32, n, n, n, top_k, 0);
+    let mut table = ResidentTable::new(ctx, 1, n, n).unwrap();
+    table.write(ctx, &block.changes(0, &[0, 1, 2, 3])).unwrap();
+    let log = RouteLog::new(ctx, 1, top_k).unwrap();
+    let args = ResidentArgs {
+        table: &table,
+        log: &log,
+        layer: 0,
+        entry: 0,
+    };
+    let x = UnifiedTensor::new(ctx, &rng.vec(hidden, 1.0), &[1, hidden]);
+    let x_reshaped = x.reshaped(&[hidden]);
+    let good = block.args();
+
+    // Direct and reshaped aliases must fail before routing writes the log.
+    for out in [&x, &x_reshaped] {
+        let err = g
+            .engine
+            .moe_block_forward_resident(ctx, &good, &x, out, &args)
+            .unwrap_err();
+        assert!(err.contains("alias"), "unexpected error: {err}");
+    }
+    assert!(
+        log.read_with(ctx, 1, &[]).is_err(),
+        "failed aliased moe_block_forward_resident must not record routing into log"
+    );
+
+    // The split execution half must also refuse aliasing x and out.
+    let routed = g
+        .engine
+        .moe_block_route_resident(ctx, &good, &x, &args)
+        .unwrap();
+    for out in [&x, &x_reshaped] {
+        let err = g
+            .engine
+            .moe_block_run_routed(ctx, &good, &x, out, &args, &routed)
+            .unwrap_err();
+        assert!(err.contains("alias"), "unexpected error: {err}");
+    }
+}

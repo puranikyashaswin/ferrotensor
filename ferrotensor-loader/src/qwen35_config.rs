@@ -3,7 +3,7 @@
 //!
 //! The released `config.json` of Qwen3.5 nests the text model under `text_config`, beside
 //! the vision encoder's; a checkpoint of the text model alone has the same fields at the
-//! top. The fields every decoder has read as an [`Lfm2Config`](crate::Lfm2Config);
+//! top. The fields every decoder has read as an [`Lfm2Config`];
 //! [`Qwen35TextConfig`] holds the others.
 
 use crate::{Lfm2Config, LoaderError};
@@ -39,8 +39,6 @@ pub struct Qwen35TextConfig {
     pub rotary_dim: usize,
     /// The RoPE base frequency.
     pub rope_theta: f64,
-    /// Whether the attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`) carry biases.
-    pub attention_bias: bool,
 }
 
 /// The sizes of a Gated DeltaNet layer.
@@ -87,6 +85,7 @@ struct Released {
 struct Fields {
     #[serde(default)]
     layer_types: Vec<String>,
+    hidden_act: Option<String>,
     attn_output_gate: Option<bool>,
     attention_bias: Option<bool>,
     output_gate_type: Option<String>,
@@ -224,6 +223,12 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
     let mut decoder = Lfm2Config::deserialize(&text).map_err(unread)?;
     decoder.tie_word_embeddings = decoder.tie_word_embeddings.or(released.tie_word_embeddings);
     let decoder = crate::finish_config(path, decoder)?;
+    if let Some(act) = fields.hidden_act.as_deref().filter(|act| *act != "silu") {
+        return Err(bad(format!("hidden_act {act:?} is not supported")));
+    }
+    if fields.attention_bias == Some(true) {
+        return Err(bad("attention_bias is not supported".into()));
+    }
     if gated && fields.attn_output_gate == Some(false) {
         return Err(bad(
             "attention without an output gate is not supported".into()
@@ -283,7 +288,6 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
         experts,
         rotary_dim,
         rope_theta,
-        attention_bias: fields.attention_bias.unwrap_or(false),
     };
     Ok((decoder, model))
 }
@@ -398,6 +402,8 @@ mod tests {
                 "1 entries for 4 layers",
             ),
             (text(), "num_experts", json!(256), "num_experts_per_tok"),
+            (text(), "hidden_act", json!("gelu"), "gelu"),
+            (text(), "attention_bias", json!(true), "attention_bias"),
             (text(), "output_gate_type", json!("sigmoid"), "sigmoid"),
             (text(), "attn_output_gate", json!(false), "output gate"),
             (
@@ -501,10 +507,5 @@ mod tests {
         assert_eq!(read(&both).unwrap().1.experts.unwrap().count, 128);
         both["num_experts"] = json!(64);
         assert!(read(&both).unwrap_err().contains("disagree"));
-
-        let mut biased = text();
-        biased["attention_bias"] = json!(true);
-        assert!(read(&biased).unwrap().1.attention_bias);
-        assert!(!read(&text()).unwrap().1.attention_bias);
     }
 }

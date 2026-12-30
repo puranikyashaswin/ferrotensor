@@ -4,40 +4,34 @@
 //! writes what comes of it to another, so that it can run again. [`StateRows`] says which
 //! rows belong to which.
 
-use super::{immediate_params, uniform, ComputeEngine, DeltaDims, GateAct, Kernel};
+use super::{
+    check_workgroups, checked_product, holds, immediate_params, to_u32, uniform, ComputeEngine,
+    DeltaDims, GateAct, Kernel,
+};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub(super) fn checked_product(name: &str, shape: &[usize]) -> Result<usize, String> {
-    shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| format!("{name} size overflows"))
-}
-
-fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
-    let got = checked_product(name, &t.shape)?;
-    if t.dtype != DType::FP32 || got != want {
-        return Err(format!(
-            "{name} must be {want} f32 values, got {got} {:?}",
-            t.dtype
-        ));
+/// Refuses any buffer bound both writable and read-only (or writable twice)
+/// in the same compute pass, which WebGPU / wgpu rejects with a validation panic.
+fn check_no_alias(
+    op: &str,
+    reads: &[(&str, &UnifiedTensor)],
+    writes: &[(&str, &UnifiedTensor)],
+) -> Result<(), String> {
+    for (i, (w_name, w)) in writes.iter().enumerate() {
+        for (r_name, r) in reads {
+            if w.buffer() == r.buffer() {
+                return Err(format!("{op}: {w_name} cannot alias {r_name}"));
+            }
+        }
+        for (other_name, other) in &writes[i + 1..] {
+            if w.buffer() == other.buffer() {
+                return Err(format!("{op}: {w_name} cannot alias {other_name}"));
+            }
+        }
     }
     Ok(())
-}
-
-fn to_u32(n: usize) -> Result<u32, String> {
-    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
-}
-
-fn check_workgroups((x, y, z): (u32, u32, u32), max_wg: u32) -> Result<(u32, u32, u32), String> {
-    if x > max_wg || y > max_wg || z > max_wg {
-        return Err(format!(
-            "dispatch grid ({x}, {y}, {z}) exceeds device limit of {max_wg} workgroups per dimension"
-        ));
-    }
-    Ok((x, y, z))
 }
 
 /// The rows of one sequence in a step.
@@ -454,6 +448,11 @@ impl ComputeEngine {
         holds("the dilated convolution's weight", weight, weight_elems)?;
         holds("the dilated convolution's output", out, rows_elems)?;
         rows.reach("the dilated convolution's state", state, state_elems)?;
+        check_no_alias(
+            "ple_conv_rows",
+            &[("x", x), ("weight", weight)],
+            &[("state", state), ("out", out)],
+        )?;
         ctx.check_storage_buffer(x.buffer(), "the dilated convolution's input")?;
         ctx.check_storage_buffer(weight.buffer(), "the dilated convolution's weight")?;
         ctx.check_storage_buffer(state.buffer(), "the dilated convolution's state")?;
@@ -529,6 +528,11 @@ impl ComputeEngine {
         holds("the constants of the heads", heads, two_n)?;
         holds("the output", out, out_elems)?;
         rows.reach("the recurrent state", state, state_each)?;
+        check_no_alias(
+            "delta_rule",
+            &[("qkv", qkv), ("ba", ba), ("heads", heads)],
+            &[("state", state), ("out", out)],
+        )?;
         ctx.check_storage_buffer(qkv.buffer(), "the queries, keys and values")?;
         ctx.check_storage_buffer(ba.buffer(), "the gates")?;
         ctx.check_storage_buffer(heads.buffer(), "the constants of the heads")?;
@@ -584,6 +588,11 @@ impl ComputeEngine {
         holds("the norm's gate", z, all)?;
         holds("the norm's weight", weight, dims.value_dim)?;
         holds("the norm's output", out, all)?;
+        check_no_alias(
+            "delta_norm",
+            &[("x", x), ("z", z), ("weight", weight)],
+            &[("out", out)],
+        )?;
         ctx.check_storage_buffer(x.buffer(), "the norm's input")?;
         ctx.check_storage_buffer(z.buffer(), "the norm's gate")?;
         ctx.check_storage_buffer(weight.buffer(), "the norm's weight")?;

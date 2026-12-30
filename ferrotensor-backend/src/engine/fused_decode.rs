@@ -112,7 +112,7 @@ fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
-pub(super) fn to_u32(n: usize) -> Result<u32, String> {
+fn to_u32(n: usize) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
 }
 

@@ -78,15 +78,15 @@ pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::with_fused_adamw;
 pub use engine::{
     moe_route, moe_route_skipping, qwen4_index_rope, qwen4_rope_table, AdamParams,
-    AttentionOptions, AutotuneReport, ComputeEngine, CopyRange, DeltaCore, DeltaDims, DeltaList,
-    DraftConvArgs, Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore, FlatLayout,
-    FusedA, FusedOut, FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending, HyperWeights,
-    LateExpert, LateInputs, LayerNormError, LinearAttnError, LoraGrad, LoraMirror, LoraProj,
-    MoeBlock, MoeRouting, MuonKernels, MuonLimitError, MuseHeads, MuseRows, PagedHeads,
-    PagedRowSpan, PagedRows, PagedSpan, PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit,
-    Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs,
-    ResidentPicks, ResidentTable, ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock,
-    RowBatch, RowBuffers, RowEntry, RowPicks, StateRows, StateSpan, TableChange, TopAsk, TopRow,
+    AttentionOptions, AutotuneReport, ComputeEngine, CoopOverflowScope, CopyRange, DeltaCore,
+    DeltaDims, DeltaList, Epilogue, ExpGateError, ExpertEncoding, ExpertSlots, ExpertStore,
+    FlatLayout, FusedA, FusedOut, FusedSpec, GateAct, HyperKeep, HyperMixOut, HyperPending,
+    HyperWeights, LateExpert, LateInputs, LayerNormError, LinearAttnError, LoraGrad, LoraMirror,
+    LoraProj, MoeBlock, MoeRouting, MuonKernels, MuonLimitError, PagedHeads, PagedRowSpan,
+    PagedRows, PagedSpan, PendingRoutes, PlacedExperts, Q4LaneRows, QkvSplit, Qwen4AttnArgs,
+    Qwen4AttnPath, Qwen4AttnShape, Qwen4IndexArgs, Qwen4IndexShape, ResidentArgs, ResidentPicks,
+    ResidentTable, ResolveSlots, RopeFreqs, RopeTableError, RouteLog, RoutedBlock, RowBatch,
+    RowBuffers, RowEntry, RowPicks, StateRows, StateSpan, TableChange, TopAsk, TopRow,
     AUTOTUNE_ENV, COOP_MIN_ROWS, DELTA_CORE_ROWS, FLAT_MAX_ELEMS, HYPER_MIX_ROWS, LATE_ENTRIES_MAX,
     LATE_PLACES_MAX, LORA_GROUP_MAX, LORA_GROUP_MAX_RANK, MASKED_CE_SKIP, MAX_ROUTED_EXPERTS, PAGE,
     QWEN4_MAX_HEAD_DIM, RESIDENT_TOP_K_MAX, SUM_SQUARES_CHUNK,
@@ -96,6 +96,7 @@ pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
     SmallMTile, FLASH_COOP_ENV, FLASH_ROWS_ENV,
 };
+pub use engine::{DraftConvArgs, MuseRows};
 pub use engine::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use machine::{machine_state, MachineState, PowerMode, PowerSource, Thermal};
@@ -106,5 +107,6 @@ pub use shader_checks::{ShaderChecks, SHADER_CHECKS_ENV};
 pub use slot_memory::SlotMemory;
 pub use staging::MAX_UPLOADS_AHEAD;
 pub use tensor::{
-    DType, PendingReadback, PendingReadbacks, ReadbackError, StagingPool, UnifiedTensor,
+    DType, PendingReadback, PendingReadbacks, ReadbackError, StagingPool, StoredFloat,
+    UnifiedTensor,
 };

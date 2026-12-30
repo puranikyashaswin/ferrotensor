@@ -8,7 +8,7 @@ use ferrotensor_autograd::{adapters_enabled, AutogradNode, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, Epilogue, RopeFreqs, UnifiedTensor, WgpuContext};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod classifier;
 pub mod dropout;
@@ -571,6 +571,104 @@ impl RMSNorm {
     }
 }
 
+/// Default number of positions stored in an [`Alibi`] bias table at load
+/// time. Longer key sequences grow the shared table to the next power of two
+/// and keep it.
+pub const ALIBI_DEFAULT_POSITIONS: usize = 2048;
+
+/// ALiBi (Attention with Linear Biases) slopes and shared additive bias table
+/// of shape `[1, heads, 1, positions]`, where entry `(h, k)` is
+/// `slope[h] * k`.
+///
+/// Cloning shares the slopes and the stored table, so growth is seen by all
+/// clones.
+#[derive(Clone)]
+pub struct Alibi {
+    slopes: Arc<[f32]>,
+    table: Arc<Mutex<UnifiedTensor>>,
+}
+
+impl Alibi {
+    /// Builds slopes for `heads` attention heads and uploads a bias table for
+    /// `positions` key positions.
+    #[must_use]
+    pub fn new(ctx: &WgpuContext, heads: usize, positions: usize) -> Self {
+        let slopes = alibi_slopes(heads);
+        let data = alibi_table(&slopes, positions);
+        let table = UnifiedTensor::new(ctx, &data, &[1, heads, 1, positions]);
+        Self {
+            slopes: Arc::from(slopes),
+            table: Arc::new(Mutex::new(table)),
+        }
+    }
+
+    /// Per-head slopes, computed in f64 and rounded to f32.
+    #[must_use]
+    pub fn slopes(&self) -> &[f32] {
+        &self.slopes
+    }
+
+    /// A `[1, heads, 1, len]` additive bias table covering at least `keys` key
+    /// positions. When the stored table is shorter than `keys`, it is replaced
+    /// with one of length `keys.next_power_of_two()` and kept for later calls.
+    /// Returns a cheap clone of the stored table.
+    #[must_use]
+    pub fn table_for(&self, ctx: &WgpuContext, keys: usize) -> UnifiedTensor {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if table.shape[3] < keys {
+            let len = keys.next_power_of_two();
+            let data = alibi_table(&self.slopes, len);
+            *table = UnifiedTensor::new(ctx, &data, &[1, self.slopes.len(), 1, len]);
+        }
+        table.clone()
+    }
+}
+
+/// ALiBi slopes matching `transformers` (`build_alibi_tensor`): computed in
+/// `f64`, then cast to `f32`.
+#[must_use]
+pub fn alibi_slopes(heads: usize) -> Vec<f32> {
+    if heads == 0 {
+        return Vec::new();
+    }
+    let closest_pow2 = 1usize << (usize::BITS - 1 - heads.leading_zeros());
+    let base = 2f64.powf(-(2f64.powf(-((closest_pow2 as f64).log2() - 3.0))));
+    let mut slopes = Vec::with_capacity(heads);
+    for i in 1..=closest_pow2 {
+        slopes.push(base.powi(i as i32) as f32);
+    }
+    if closest_pow2 != heads {
+        let extra_base = 2f64.powf(-(2f64.powf(-(((2 * closest_pow2) as f64).log2() - 3.0))));
+        let remaining = (heads - closest_pow2).min(closest_pow2);
+        for i in 0..remaining {
+            slopes.push(extra_base.powi((2 * i + 1) as i32) as f32);
+        }
+    }
+    slopes
+}
+
+/// Row-major `[1, heads, 1, positions]` additive bias table with value
+/// `slopes[h] * k`.
+fn alibi_table(slopes: &[f32], positions: usize) -> Vec<f32> {
+    let mut data = Vec::with_capacity(slopes.len() * positions);
+    for &slope in slopes {
+        for k in 0..positions {
+            data.push(slope * k as f32);
+        }
+    }
+    data
+}
+
+#[expect(
+    clippy::panic,
+    reason = "the forward pass returns no Result, and adding or dropping a caller mask with ALiBi would give wrong logits"
+)]
+fn check_alibi_mask(alibi: Option<&Alibi>, mask: Option<&UnifiedTensor>) {
+    if alibi.is_some() && mask.is_some() {
+        panic!("cannot pass an attention mask together with ALiBi position biases");
+    }
+}
+
 /// Causal grouped-query self-attention with RoPE (Llama style), with the
 /// optional per-head query/key norms of Qwen3.
 #[derive(Clone)]
@@ -587,6 +685,8 @@ pub struct Attention {
     pub n_heads: usize,
     /// Dimension of each head (at most 128).
     pub head_dim: usize,
+    /// Leading dimensions of each head rotated by RoPE (`head_dim` for full RoPE).
+    pub rotary_dim: usize,
     /// Number of key/value heads; divides `n_heads`.
     pub num_kv_heads: usize,
     /// Attention dropout probability.
@@ -605,20 +705,19 @@ pub struct Attention {
     /// How many positions a token attends to, itself included (Mistral and
     /// Qwen2 sliding-window layers); `None` attends to the whole sequence.
     pub window: Option<u32>,
+    /// Attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    pub attention_scale: Option<f32>,
     /// Whether q and k are rotated by RoPE. `false` for a family with learned
     /// position embeddings (GPT-2): the fused path, which rotates inside its
     /// kernel, refuses such a layer.
     pub rope: bool,
+    /// ALiBi additive position biases (BLOOM). Passing a caller `mask`
+    /// together with `Some(alibi)` panics instead of combining or dropping
+    /// either bias.
+    pub alibi: Option<Alibi>,
     /// The fused q, k and v group of a training run, empty unless
     /// [`Lfm2Model::enable_fused_projections`] gave the layer one.
     pub fused: FusedSlot,
-    /// Gated attention (Muse Glimmer): the attention output is multiplied,
-    /// element by element, by `sigmoid(out_gate(x))` before the output
-    /// projection, `x` being the attention's input. `None` for every other
-    /// family. For inference: the gate's weights get no gradient, and the
-    /// fused, packed-row and residual-folding paths are not taken for a gated
-    /// layer.
-    pub out_gate: Option<Linear>,
 }
 
 /// Applies `norm` to each `head_dim`-wide head vector of `x`
@@ -697,7 +796,7 @@ impl Attention {
         mask: Option<&UnifiedTensor>,
         dropout_seed: Option<u64>,
     ) -> Tensor {
-        if cache.is_none() && mask.is_none() && self.out_gate.is_none() {
+        if cache.is_none() && mask.is_none() {
             if let Some(group) = self.fused_for(x) {
                 return self.forward_fused(engine, &group, x, pos, dropout_seed);
             }
@@ -706,7 +805,7 @@ impl Attention {
             // Decoding with frozen weights: one matvec for q, k and v, and the
             // split folded into the rotation.
             if let Some(attended) = self.decode_attention(engine, x, pos, (c, mask)) {
-                return self.project_out(engine, x, &attended);
+                return self.o_proj.forward(engine, &attended);
             }
         }
         // A layer whose weights moved into a fused group gets them back here.
@@ -727,10 +826,11 @@ impl Attention {
         let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, pos, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, pos, freqs, engine),
             )
         } else {
             (q, k)
@@ -742,26 +842,34 @@ impl Attention {
 
         let Some(c) = cache else {
             // Differentiable path (training and full-sequence evaluation).
+            check_alibi_mask(self.alibi.as_ref(), mask);
             let q_4d = Tensor::reshape(&q, &[batch, seq_len, self.n_heads, self.head_dim]);
             let k_4d = Tensor::reshape(&k, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
             let v_4d = Tensor::reshape(&v, &[batch, seq_len, self.num_kv_heads, self.head_dim]);
-            let mask = mask.map(|m| Tensor::frozen(x.ctx.clone(), m.clone()));
+            let mask = match (mask, &self.alibi) {
+                (Some(m), _) => Some(Tensor::frozen(x.ctx.clone(), m.clone())),
+                (None, Some(alibi)) => Some(Tensor::frozen(
+                    x.ctx.clone(),
+                    alibi.table_for(&x.ctx, seq_len),
+                )),
+                (None, None) => None,
+            };
             let (dropout_prob, seed) = match dropout_seed {
                 Some(seed) => (self.dropout_prob, seed),
                 None => (0.0, 0),
             };
-            let out = Tensor::flash_attention_windowed(
+            let out = Tensor::flash_attention_windowed_scaled(
                 &q_4d,
                 &k_4d,
                 &v_4d,
                 mask.as_ref(),
-                (true, self.window.unwrap_or(0)),
+                (true, self.window.unwrap_or(0), self.attention_scale),
                 dropout_prob,
                 seed,
                 engine,
             );
             let out = Tensor::reshape(&out, &[batch, seq_len, self.n_heads * self.head_dim]);
-            return self.project_out(engine, x, &out);
+            return self.o_proj.forward(engine, &out);
         };
 
         self.attend_cached(engine, x, [&*q.data, &*k.data, &*v.data], (pos, c, mask))
@@ -784,9 +892,6 @@ impl Attention {
         (batch, seq, rows): (usize, usize, &[u32]),
         dropout_seed: Option<u64>,
     ) -> Option<Tensor> {
-        if self.out_gate.is_some() {
-            return None;
-        }
         if let Some(group) = self.fused_for_rank(x, 2) {
             return self.forward_fused_rows(engine, &group, x, (batch, seq, rows), dropout_seed);
         }
@@ -810,10 +915,11 @@ impl Attention {
         };
         let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, 0, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, 0, freqs, engine),
             )
         } else {
             (q, k)
@@ -825,12 +931,16 @@ impl Attention {
             Some(seed) => (self.dropout_prob, seed),
             None => (0.0, 0),
         };
-        let out = Tensor::flash_attention_windowed(
+        let alibi_mask = self
+            .alibi
+            .as_ref()
+            .map(|alibi| Tensor::frozen(x.ctx.clone(), alibi.table_for(&x.ctx, seq)));
+        let out = Tensor::flash_attention_windowed_scaled(
             &q_4d,
             &k_4d,
             &v_4d,
-            None,
-            (true, self.window.unwrap_or(0)),
+            alibi_mask.as_ref(),
+            (true, self.window.unwrap_or(0), self.attention_scale),
             dropout_prob,
             seed,
             engine,
@@ -842,11 +952,34 @@ impl Attention {
 
     /// What the layer needs from a cache in pages.
     pub(crate) fn shape(&self) -> paged::LayerShape {
+        // Every field by name: a new one does not compile until `forward_paged` applies
+        // it or this refuses it.
+        let Self {
+            q_proj: _,
+            k_proj: _,
+            v_proj: _,
+            o_proj: _,
+            n_heads,
+            head_dim,
+            num_kv_heads,
+            dropout_prob: _,
+            rope_theta: _,
+            rope_inv_freq: _,
+            q_norm: _,
+            k_norm: _,
+            window,
+            // `Lfm2Model::layer_shapes` refuses a layer that sets one of these three.
+            attention_scale: _,
+            rotary_dim: _,
+            alibi: _,
+            rope: _,
+            fused: _,
+        } = self;
         paged::LayerShape {
-            heads: self.n_heads,
-            kv_heads: self.num_kv_heads,
-            head_dim: self.head_dim,
-            window: self.window,
+            heads: *n_heads,
+            kv_heads: *num_kv_heads,
+            head_dim: *head_dim,
+            window: *window,
             device: 0,
             draft: false,
             page_aux_f32: 0,
@@ -861,6 +994,18 @@ impl Attention {
     /// # Errors
     /// Returns an error if paged RoPE, store, or attention fails on the GPU backend.
     pub(crate) fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        step: paged::LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let attended = self.attend_paged(engine, x, step)?;
+        Ok(self.o_proj.forward(engine, &attended))
+    }
+
+    /// [`forward_paged`](Self::forward_paged) up to the output projection, for a layer
+    /// that gates what goes into it.
+    pub(crate) fn attend_paged(
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
@@ -905,7 +1050,7 @@ impl Attention {
             .paged_store(ctx, rows, (&k.data, &v.data), layer)
             .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
             .map_err(|e| format!("the attention over pages: {e}"))?;
-        Ok(self.project_out(engine, x, &Tensor::frozen(ctx.clone(), out)))
+        Ok(Tensor::frozen(ctx.clone(), out))
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
@@ -919,20 +1064,7 @@ impl Attention {
         (pos, c, mask): (usize, &KVCacheLayer, Option<&UnifiedTensor>),
     ) -> Tensor {
         let attended = self.attend_written(engine, x, [q, k, v], (pos, c, mask));
-        self.project_out(engine, x, &attended)
-    }
-
-    /// The output projection of `attended` (`[.., n_heads * head_dim]`),
-    /// multiplied first by `sigmoid(out_gate(x))` when the layer is gated.
-    fn project_out(&self, engine: &ComputeEngine, x: &Tensor, attended: &Tensor) -> Tensor {
-        let Some(gate) = &self.out_gate else {
-            return self.o_proj.forward(engine, attended);
-        };
-        let g = gate.forward(engine, x);
-        let s = UnifiedTensor::empty(&g.ctx, &g.data.shape);
-        engine.sigmoid(&g.ctx, &g.data, &s);
-        let gated = Tensor::mul(attended, &Tensor::frozen(g.ctx.clone(), s), engine);
-        self.o_proj.forward(engine, &gated)
+        self.o_proj.forward(engine, &attended)
     }
 
     /// [`attend_cached`](Self::attend_cached) up to the output projection: the
@@ -972,7 +1104,8 @@ impl Attention {
             true, // causal
             0.0,  // no dropout at inference
         )
-        .with_window(self.window.unwrap_or(0));
+        .with_window(self.window.unwrap_or(0))
+        .with_scale(self.attention_scale);
 
         let cache_shape = &c.key.shape;
         let kv_shape = [
@@ -986,7 +1119,13 @@ impl Attention {
 
         // Queries sit at positions pos..pos + seq_len; causal masking
         // hides the cache slots that have not been written yet.
-        let attn_out_4d = gqa.forward_at(&q_4d, &c_k_4d, &c_v_4d, mask, pos, &x.ctx, engine);
+        check_alibi_mask(self.alibi.as_ref(), mask);
+        let alibi_buf = self
+            .alibi
+            .as_ref()
+            .map(|alibi| alibi.table_for(&x.ctx, cache_shape[1]));
+        let attn_mask = mask.or(alibi_buf.as_ref());
+        let attn_out_4d = gqa.forward_at(&q_4d, &c_k_4d, &c_v_4d, attn_mask, pos, &x.ctx, engine);
         let attn_out = attn_out_4d.reshaped(&[batch, seq_len, self.n_heads * self.head_dim]);
         Tensor::frozen(x.ctx.clone(), attn_out)
     }
@@ -1036,11 +1175,7 @@ impl Attention {
     ) -> Tensor {
         if let (true, Some(c)) = (in_place, cache) {
             let one_token = matches!(normed.data.shape.as_slice(), [1, 1, _]);
-            if one_token
-                && self.out_gate.is_none()
-                && self.fused.decode.residual_fold()
-                && self.o_proj.can_accumulate()
-            {
+            if one_token && self.fused.decode.residual_fold() && self.o_proj.can_accumulate() {
                 if let Some(attended) = self.decode_attention(engine, normed, pos, (c, mask)) {
                     self.o_proj
                         .accumulate_decode(engine, &attended, &residual.data);
@@ -1182,6 +1317,26 @@ impl MLP {
         map.extend(self.up_proj.named_params(&format!("{}.{up}", prefix)));
         map.extend(self.down_proj.named_params(&format!("{}.{down}", prefix)));
         map
+    }
+
+    /// Widest per-row `f32` activation tensor bound in a single storage buffer
+    /// during [`forward`](Self::forward) or [`forward_residual`](Self::forward_residual).
+    pub(crate) fn widest_row(&self) -> usize {
+        let mut width = self
+            .up_proj
+            .out_features()
+            .max(self.down_proj.in_features())
+            .max(self.down_proj.out_features());
+        if let Some(gate) = &self.gate_proj {
+            width = width.max(gate.out_features());
+        }
+        if let Some(group) = self.fused.decode.get() {
+            width = width.max(group.widths.iter().sum());
+        }
+        if let Some(group) = self.fused.get() {
+            width = width.max(group.widths().iter().sum());
+        }
+        width
     }
 
     /// Only the LoRA adapter tensors (what LoRA fine-tuning updates).
@@ -1384,6 +1539,52 @@ pub fn create_padding_mask(
     }
 
     UnifiedTensor::new(ctx, &mask_data, &[batch_size, 1, 1, max_seq_len])
+}
+
+#[cfg(test)]
+mod alibi_tests {
+    use super::*;
+
+    #[test]
+    fn alibi_slopes_match_transformers() {
+        let s8 = alibi_slopes(8);
+        assert_eq!(s8.len(), 8);
+        for (i, &got) in s8.iter().enumerate() {
+            let want = 0.5f32.powi((i + 1) as i32);
+            assert_eq!(got, want, "head {i}");
+        }
+
+        let s16 = alibi_slopes(16);
+        assert_eq!(s16.len(), 16);
+        assert_eq!(s16[0], 2f64.powf(-0.5) as f32);
+
+        let s12 = alibi_slopes(12);
+        assert_eq!(s12.len(), 12);
+        assert_eq!(&s12[..8], &s8[..]);
+        for (i, exp) in [-0.5f64, -1.5, -2.5, -3.5].iter().enumerate() {
+            let want = 2f64.powf(*exp) as f32;
+            assert!(
+                (s12[8 + i] - want).abs() <= 1e-7,
+                "head {}: {}",
+                8 + i,
+                s12[8 + i]
+            );
+        }
+
+        assert!(alibi_slopes(0).is_empty());
+    }
+
+    #[test]
+    fn alibi_table_holds_slope_times_key_position() {
+        let slopes = alibi_slopes(4);
+        let table = alibi_table(&slopes, 3);
+        assert_eq!(table.len(), 12);
+        for (h, &slope) in slopes.iter().enumerate() {
+            for k in 0..3 {
+                assert_eq!(table[h * 3 + k], slope * k as f32);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

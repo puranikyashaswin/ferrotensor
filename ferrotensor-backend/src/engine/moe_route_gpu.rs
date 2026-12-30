@@ -11,13 +11,21 @@
 //! and changes the table.
 
 use super::moe::{MoeBlock, MoeRouting};
-use super::{immediate_params, uniform, ComputeEngine, Kernel};
+use super::{immediate_params, to_u32, uniform, ComputeEngine, Kernel};
 use crate::{DType, PendingReadback, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
 
+/// Shared 64-bit fixed-point exponential and division WGSL helpers used by both
+/// `moe_route_resident.wgsl` and `moe_sort_rows.wgsl`.
+pub(super) const ROUTE_FP64_COMMON: &str = include_str!("../shaders/moe_route_fp64.wgsl");
+
 /// The shader of this module.
 fn source() -> String {
-    include_str!("../shaders/moe_route_resident.wgsl").replace("\r\n", "\n")
+    format!(
+        "{ROUTE_FP64_COMMON}\n{}",
+        include_str!("../shaders/moe_route_resident.wgsl")
+    )
+    .replace("\r\n", "\n")
 }
 
 /// The most experts of a layer that the kernel ranks, one per thread.
@@ -385,7 +393,8 @@ pub struct ResidentPicks {
     /// the router wants, the best first, `u32::MAX` for one that no slot
     /// holds, then the numbers from 0 to `top_k - 1`.
     pub ids: UnifiedTensor,
-    /// f32 `[top_k]`: the weight of each, 0 for one without a slot.
+    /// f32 `[top_k]`: the weight of each, 0 for one without a slot, or NaN
+    /// when the router logits have no valid order (NaN, `+inf`, or all `-inf`).
     pub weights: UnifiedTensor,
 }
 
@@ -396,10 +405,6 @@ pub struct RoutedBlock {
     pub logits: UnifiedTensor,
     /// The experts that will run.
     pub picks: ResidentPicks,
-}
-
-fn to_u32(v: usize) -> Result<u32, String> {
-    u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"))
 }
 
 /// What the blocks with the routing on the GPU ask of the block and the table.
@@ -586,6 +591,9 @@ impl ComputeEngine {
         out: &UnifiedTensor,
         args: &ResidentArgs<'_>,
     ) -> Result<UnifiedTensor, String> {
+        if x.buffer() == out.buffer() {
+            return Err("moe_block_forward_resident output cannot alias input x".to_string());
+        }
         let routed = self.moe_block_route_resident(ctx, block, x, args)?;
         self.moe_block_run_routed(ctx, block, x, out, args, &routed)?;
         Ok(routed.logits)
@@ -637,6 +645,9 @@ impl ComputeEngine {
         let k = block.top_k;
         check_values("x", x, h)?;
         check_values("out", out, h)?;
+        if x.buffer() == out.buffer() {
+            return Err("moe_block_run_routed output cannot alias input x".to_string());
+        }
         ctx.check_storage_buffer(x.buffer(), "moe_block_run_routed input x")?;
         ctx.check_storage_buffer(out.buffer(), "moe_block_run_routed output")?;
         ctx.check_storage_buffer(

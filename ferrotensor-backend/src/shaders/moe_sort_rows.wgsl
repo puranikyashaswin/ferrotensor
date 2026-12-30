@@ -27,131 +27,10 @@ const MS_TILE: u32 = 4u;
 const MS_INF: u32 = 0x7f800000u;
 const MS_NAN: u32 = 0x7fc00000u;
 
-// --- 64-bit fixed-point exponential and division (vec2(low word, high word)) ---
-
-fn ms_mul32(a: u32, b: u32) -> vec2<u32> {
-    let a0 = a & 0xffffu;
-    let a1 = a >> 16u;
-    let b0 = b & 0xffffu;
-    let b1 = b >> 16u;
-    let p00 = a0 * b0;
-    let mid = a1 * b0 + (p00 >> 16u);
-    let mid2 = a0 * b1 + (mid & 0xffffu);
-    return vec2<u32>(
-        (mid2 << 16u) | (p00 & 0xffffu), a1 * b1 + (mid >> 16u) + (mid2 >> 16u));
-}
-
-fn ms_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    return vec2<u32>(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x));
-}
-
-fn ms_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let lo = a.x + b.x;
-    return vec2<u32>(lo, a.y + b.y + select(0u, 1u, lo < a.x));
-}
-
-fn ms_ge(a: vec2<u32>, b: vec2<u32>) -> bool {
-    return a.y > b.y || (a.y == b.y && a.x >= b.x);
-}
-
-fn ms_shl(a: vec2<u32>, s: u32) -> vec2<u32> {
-    if (s == 0u) { return a; }
-    return vec2<u32>(a.x << s, (a.y << s) | (a.x >> (32u - s)));
-}
-
-fn ms_shr(a: vec2<u32>, s: u32) -> vec2<u32> {
-    if (s == 0u) { return a; }
-    if (s >= 64u) { return vec2<u32>(0u, 0u); }
-    if (s >= 32u) { return vec2<u32>(a.y >> (s - 32u), 0u); }
-    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
-}
-
-// One step of Horner's rule for exp(-r): c - r * acc, with r in units of
-// 2^-64 and c and acc in units of 2^-63.
-fn ms_step(c_lo: u32, c_hi: u32, r: vec2<u32>, acc: vec2<u32>) -> vec2<u32> {
-    let a = ms_mul32(r.y, acc.x);
-    let b = ms_mul32(r.x, acc.y);
-    let carry = select(0u, 1u, a.x + b.x < a.x);
-    let cross = ms_add(vec2<u32>(a.y, 0u), vec2<u32>(b.y, 0u));
-    let product = ms_add(ms_mul32(r.y, acc.y), ms_add(cross, vec2<u32>(carry, 0u)));
-    return ms_sub(vec2<u32>(c_lo, c_hi), product);
-}
-
-// exp(-x) for the f32 x >= 0 with bits `key`, as vec3(m_lo, m_hi, n):
-// m * 2^-63 * 2^-n.
-fn ms_exp(key: u32) -> vec3<u32> {
-    if (key >= 0x42dc0000u) { return vec3<u32>(0u, 0u, 0u); }
-    let exponent = key >> 23u;
-    let mantissa = select((key & 0x7fffffu) | 0x800000u, 0u, exponent == 0u);
-    var x = vec2<u32>(0u, 0u);
-    if (exponent >= 118u) {
-        x.y = mantissa << (exponent - 118u);
-    } else if (exponent > 86u) {
-        let s = exponent - 86u;
-        x = vec2<u32>(mantissa << s, mantissa >> (32u - s));
-    } else {
-        x.x = mantissa >> min(86u - exponent, 31u);
-    }
-    let n = u32(max(bitcast<f32>(key) * 1.442695 - 0.01, 0.0));
-    let low = ms_add(ms_mul32(n, 0xd1cf79abu), vec2<u32>(ms_mul32(n, 0xc9e3b398u).y, 0u));
-    let nln2 = ms_add(low, vec2<u32>(0u, n * 0xb17217f7u));
-    let r = ms_sub(x, nln2);
-    var m = ms_step(0x0000654bu, 0u, r, vec2<u32>(0x000005a1u, 0u));
-    m = ms_step(0x0006b9fdu, 0u, r, m);
-    m = ms_step(0x006b9fd0u, 0u, r, m);
-    m = ms_step(0x064e5d2au, 0u, r, m);
-    m = ms_step(0x5849184fu, 0u, r, m);
-    m = ms_step(0x7bb63bfeu, 0x00000004u, r, m);
-    m = ms_step(0xcc8acfebu, 0x00000035u, r, m);
-    m = ms_step(0xc9f6ef14u, 0u + 0x0000024fu, r, m);
-    m = ms_step(0xe3a556c7u, 0x0000171du, r, m);
-    m = ms_step(0x00d00d01u, 0x0000d00du, r, m);
-    m = ms_step(0x06806807u, 0x00068068u, r, m);
-    m = ms_step(0x2d82d82eu, 0x002d82d8u, r, m);
-    m = ms_step(0x11111111u, 0x01111111u, r, m);
-    m = ms_step(0x55555555u, 0x05555555u, r, m);
-    m = ms_step(0x55555555u, 0x15555555u, r, m);
-    m = ms_step(0x00000000u, 0x40000000u, r, m);
-    m = ms_step(0x00000000u, 0x80000000u, r, m);
-    m = ms_step(0x00000000u, 0x80000000u, r, m);
-    return vec3<u32>(m, n);
-}
-
-// An exponential in units of 2^-54, so that summing up to MS_EXPERTS = 256
-// terms (up to 256 * 2^54 = 2^62) fits in 64 bits without overflow.
-fn ms_term(e: vec3<u32>) -> vec2<u32> {
-    return ms_shr(e.xy, 9u + e.z);
-}
-
-// The f32 bits of e / sum, rounded to nearest, with `sum` in units of 2^-54.
-fn ms_weight(e: vec3<u32>, sum: vec2<u32>) -> u32 {
-    if (e.y == 0u || sum.y == 0u) { return 0u; }
-    let up_e = countLeadingZeros(e.y);
-    let up_s = countLeadingZeros(sum.y);
-    let num = ms_shl(e.xy, up_e);
-    let den = ms_shl(sum, up_s);
-    var exponent = i32(up_s) - i32(up_e) - 9 - i32(e.z);
-    var rem = num;
-    if (ms_ge(num, den)) {
-        rem = ms_sub(num, den);
-    } else {
-        rem = ms_sub(ms_shl(num, 1u), den);
-        exponent -= 1;
-    }
-    if (exponent < -126) { return 0u; }
-    var bits = 0u;
-    for (var i = 0u; i < 23u; i++) {
-        let carry = (rem.y >> 31u) == 1u;
-        rem = ms_shl(rem, 1u);
-        bits <<= 1u;
-        if (carry || ms_ge(rem, den)) {
-            rem = ms_sub(rem, den);
-            bits |= 1u;
-        }
-    }
-    let half_up = (rem.y >> 31u) == 1u || ms_ge(ms_shl(rem, 1u), den);
-    return (u32(exponent + 127) << 23u) + bits + select(0u, 1u, half_up);
-}
+// 64-bit fixed-point exponential and division come from moe_route_fp64.wgsl
+// (shift = 9 -> units of 2^-54, so summing up to MS_EXPERTS = 256 terms fits
+// in 64 bits without overflow).
+const MS_FP64_SHIFT: u32 = 9u;
 
 // Monotone unsigned order over f32 bit patterns (above 0 for every valid f32).
 fn ms_ordered(bits: u32) -> u32 {
@@ -221,8 +100,8 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
         let mine = bitcast<f32>(logit_bits);
         my_key = select(bitcast<u32>(largest - mine) & 0x7fffffffu, 0u, mine == largest);
         if (!norm_topk) {
-            my_exp = ms_exp(my_key);
-            my_term = ms_term(my_exp);
+            my_exp = fp64_exp(my_key);
+            my_term = fp64_term(my_exp, MS_FP64_SHIFT);
         }
     }
     mp_rank[lid] = my_rank;
@@ -237,7 +116,7 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
         }
         if (rank < top_k) {
             if (norm_topk && !bad_row) {
-                mp_best_exp[rank] = ms_exp(my_key);
+                mp_best_exp[rank] = fp64_exp(my_key);
             } else {
                 mp_best_exp[rank] = my_exp;
             }
@@ -249,7 +128,7 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
     if (!norm_topk) {
         for (var s = 128u; s > 0u; s >>= 1u) {
             if (lid < s) {
-                mp_sum[lid] = ms_add(mp_sum[lid], mp_sum[lid + s]);
+                mp_sum[lid] = fp64_add(mp_sum[lid], mp_sum[lid + s]);
             }
             workgroupBarrier();
         }
@@ -263,10 +142,10 @@ fn ms_pick_core(lid: u32, row: u32) -> u32 {
         if (norm_topk) {
             denom = vec2<u32>(0u, 0u);
             for (var j = 0u; j < top_k; j++) {
-                denom = ms_add(denom, ms_term(mp_best_exp[j]));
+                denom = fp64_add(denom, fp64_term(mp_best_exp[j], MS_FP64_SHIFT));
             }
         }
-        return ms_weight(mp_best_exp[lid], denom);
+        return fp64_weight(mp_best_exp[lid], denom, MS_FP64_SHIFT);
     }
     return 0u;
 }

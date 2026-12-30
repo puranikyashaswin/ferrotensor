@@ -1,9 +1,8 @@
 //! The two-tap convolution around the sublayers of a draft head (see
 //! draft_conv.wgsl).
 
-use super::fused_decode::to_u32;
-use super::{groups64, immediate_params, uniform, Arg, ComputeEngine, Kernel};
-use crate::{DType, UnifiedTensor, WgpuContext};
+use super::{groups64, holds, immediate_params, to_u32, uniform, Arg, ComputeEngine, Kernel};
+use crate::{UnifiedTensor, WgpuContext};
 
 /// What [`ComputeEngine::draft_conv`] works on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +23,13 @@ pub(super) fn source() -> String {
 }
 
 impl ComputeEngine {
-    /// Compiles the draft-head convolution kernel on first call, returning
-    /// whether this device supports [`draft_conv`](Self::draft_conv).
-    pub fn draft_conv_ready(&self, ctx: &WgpuContext) -> bool {
-        self.draft_conv_kernel(ctx).is_ok()
+    /// Compiles [`draft_conv`](Self::draft_conv), so that a draft head is refused when it
+    /// loads and not in the middle of an answer.
+    ///
+    /// # Errors
+    /// When this device cannot build the kernel.
+    pub fn draft_conv_ready(&self, ctx: &WgpuContext) -> Result<(), String> {
+        self.draft_conv_kernel(ctx).map(|_| ())
     }
 
     fn draft_conv_kernel(&self, ctx: &WgpuContext) -> Result<&Kernel, String> {
@@ -41,7 +43,7 @@ impl ComputeEngine {
                     .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "draft_conv")))
             })
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(|e| format!("this device cannot build the convolution of a draft head: {e}"))
     }
 
     /// `out[r] = c0 * x[r] + c1 * x[r - 1]`, plus `residual[r]` when there is one, for
@@ -83,20 +85,14 @@ impl ComputeEngine {
         ];
         sizes.extend(residual.map(|r| ("the residual", r, rows * hidden)));
         for (name, t, want) in sizes {
-            let got: usize = t.shape.iter().product();
-            if t.dtype != DType::FP32 || got != want {
-                return Err(format!(
-                    "{name} must be {want} f32 values, got {got} {:?}",
-                    t.dtype
-                ));
-            }
+            holds(name, t, want)?;
             ctx.check_storage_buffer(t.buffer(), name)?;
         }
         if rows == 0 {
             return Ok(());
         }
-        let kernel = self.draft_conv_kernel(ctx)?;
         to_u32(values)?;
+        let kernel = self.draft_conv_kernel(ctx)?;
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[

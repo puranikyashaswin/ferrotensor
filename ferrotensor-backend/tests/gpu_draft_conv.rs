@@ -35,7 +35,7 @@ fn random(n: usize, seed: u64) -> Vec<f32> {
 fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
-    assert!(engine.draft_conv_ready(&ctx), "{}", ctx.adapter_info());
+    engine.draft_conv_ready(&ctx).unwrap();
     // Small cases (blocks of 4 with group 8/16, blocks of 1) and production width (6656, block 16).
     for (hidden, block, blocks, group) in [
         (48, 4, 3, 8),
@@ -125,7 +125,7 @@ fn a_row_takes_from_itself_and_from_the_one_before_it_in_its_block() {
 fn draft_conv_propagates_nan_and_infinities() {
     let ctx = pollster::block_on(WgpuContext::new());
     let engine = ComputeEngine::new(&ctx);
-    assert!(engine.draft_conv_ready(&ctx), "{}", ctx.adapter_info());
+    engine.draft_conv_ready(&ctx).unwrap();
     let args = DraftConvArgs {
         hidden: 16,
         block: 4,

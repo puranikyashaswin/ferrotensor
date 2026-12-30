@@ -3,16 +3,15 @@
 fixture for tests/gpu_qwen35.rs and tests/gpu_paged_model.rs of ferrotensor-graph.
 
 Usage: python3 qwen35_reference.py OUT_DIR [qwen3_5 | qwen3_5_moe | qwen3_moe]
-       python3 qwen35_reference.py OUT_DIR --checkpoint MODEL_DIR IDS
 
-The first form writes a small random model of that kind in the layout of the released checkpoints
-(for Qwen3.5 the text model under `text_config` and `model.language_model.`) with config.json,
-model.safetensors and expected.safetensors: `ids`, and the logits of every position in `logits`. The
-second runs a released Qwen3.5 without experts on the comma-separated token ids IDS and writes
-expected.safetensors only, with the logits of the last position. Both run in float64, apart from the
-steps that the library itself takes in float32 (norms, the delta rule, the softmax of a router).
+Writes a small random model of that kind in the layout of the released checkpoints (for Qwen3.5 the
+text model under `text_config` and `model.language_model.`): config.json, model.safetensors, and
+expected.safetensors with `ids` and the logits of every position in `logits`. It runs in float64, apart
+from the steps that the library itself takes in float32 (norms, the delta rule, the softmax of a
+router). `logits_q4` are the logits with the projections of the layers rounded to 4 bits as Ferrotensor
+rounds them, and `q4_f32_rel` is how far a float32 run of the library is from those.
 
-Needs torch, transformers 5.20 or later, and safetensors.
+Needs torch, transformers (run with 5.24.1) and safetensors.
 """
 import json
 import re
@@ -20,7 +19,7 @@ import sys
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
@@ -155,28 +154,7 @@ def tiny(out, kind):
     )
 
 
-def released(out, folder, ids):
-    released = json.loads((folder / "config.json").read_text())
-    text = released.get("text_config", released)
-    model = model_of("qwen3_5", text)
-    names = {}
-    for file in sorted(folder.glob("*.safetensors")):
-        for name, w in load_file(file).items():
-            if name.startswith("model.language_model.") or name == "lm_head.weight":
-                names[name.replace("model.language_model.", "model.", 1)] = w.double()
-    missing, unread = model.load_state_dict(names, strict=False)
-    assert not unread and set(missing) <= {"lm_head.weight"}, (missing, unread)
-    model.tie_weights()
-    logits = logits_of(model, ids)[-1:]
-    save_file({"ids": torch.tensor(ids), "logits": logits.contiguous().clone()}, out / "expected.safetensors")
-    best = torch.topk(logits[0], 5)
-    print("best", list(zip(best.indices.tolist(), [round(v, 3) for v in best.values.tolist()])))
-
-
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    if len(sys.argv) > 2 and sys.argv[2] == "--checkpoint":
-        released(out, Path(sys.argv[3]), [int(i) for i in sys.argv[4].split(",")])
-    else:
-        tiny(out, sys.argv[2] if len(sys.argv) > 2 else "qwen3_5")
+    tiny(out, sys.argv[2] if len(sys.argv) > 2 else "qwen3_5")

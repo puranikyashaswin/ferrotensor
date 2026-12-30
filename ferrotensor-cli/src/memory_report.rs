@@ -7,11 +7,20 @@ use ferrotensor_backend::{AllocatorView, MemorySnapshot, WgpuContext};
 use ferrotensor_trainer::memory::MemoryRecorder;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// File name of the JSON report in the run's output directory.
 pub const FILE_NAME: &str = "memory_report.json";
+
+/// Removes the report that an earlier run left in `out`, for a new run that
+/// writes none: `monitor` would show it as the memory of the new one.
+pub fn remove_old(out: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(out.join(FILE_NAME)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 /// Reports of one training run.
 pub struct MemoryReportRun {
@@ -222,11 +231,26 @@ fn allocator_table(label: &str, view: Option<&AllocatorView>, tracked: u64) -> S
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use ferrotensor_backend::{AllocatorBlock, AllocatorLabel};
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn an_old_report_is_removed_and_a_missing_one_is_no_error() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-old-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), "{}").unwrap();
+        std::fs::write(dir.join("metrics.jsonl"), "").unwrap();
+        remove_old(&dir).unwrap();
+        assert!(!dir.join(FILE_NAME).exists());
+        assert!(dir.join("metrics.jsonl").exists());
+        remove_old(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn view() -> AllocatorView {
         AllocatorView {

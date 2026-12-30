@@ -39,9 +39,9 @@ use std::time::Instant;
 
 mod autotune;
 pub(crate) mod autotune_cache;
-#[cfg(any(test, feature = "coop-emulate"))]
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
-mod emulate;
+pub(in crate::engine) mod emulate;
 mod epilogue;
 mod fused;
 mod loader;
@@ -103,9 +103,11 @@ pub const MIN_ROWS: u32 = 2;
 ///   `u = 2^-24`. This assumes that the f16 conversions round to nearest
 ///   (WGSL leaves the direction open) and that the hardware adds with at least
 ///   f32 precision.
-/// - A decoded weight or a value of `a` beyond 65504 (or NaN) is clamped, the
-///   first element of the overflowing row in its output tile is set to NaN, and
-///   it is counted in [`ComputeEngine::coop_f16_overflows`].
+/// - A value of `a` beyond 65504 (or NaN) is clamped, sets the first element
+///   of its overflowing row in the output tile to NaN, and is counted in
+///   [`ComputeEngine::coop_f16_overflows`]. A decoded weight beyond 65504 (or
+///   NaN) is clamped, sets the first element of every row in its output tile to
+///   NaN, and is counted in [`ComputeEngine::coop_f16_overflows`].
 const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
 
 /// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (caller chooses: off
@@ -227,6 +229,19 @@ pub(super) struct CoopKey {
     grouped: bool,
 }
 
+/// Captures a GPU-side snapshot of the engine's cooperative f16 overflow
+/// counter without waiting for the GPU, so
+/// [`ComputeEngine::finish_coop_overflow_scope`] reports only the overflows
+/// produced between begin and finish.
+pub struct CoopOverflowScope {
+    dispatches_before: u64,
+    snapshot: Option<UnifiedTensor>,
+}
+
+fn overflow_scope_delta(before: u32, after: u32) -> u64 {
+    u64::from(after.wrapping_sub(before))
+}
+
 /// The cooperative-matrix kernels of a device that has them.
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
@@ -281,7 +296,7 @@ pub(super) struct Coop {
     /// matmuls directly when `FERROTENSOR_AUTOTUNE` is off.
     seed_without_tuner: bool,
     /// Whether loops stand in for the cooperative matrices (see `emulate`).
-    #[cfg(any(test, feature = "coop-emulate"))]
+    #[cfg(test)]
     emulated: bool,
 }
 
@@ -505,7 +520,7 @@ impl Coop {
             tuner: tuner.map(Mutex::new),
             calibrated,
             seed_without_tuner,
-            #[cfg(any(test, feature = "coop-emulate"))]
+            #[cfg(test)]
             emulated: false,
         }
     }
@@ -677,7 +692,7 @@ impl Coop {
         if self.immediates {
             src = immediate_source(&src);
         }
-        #[cfg(any(test, feature = "coop-emulate"))]
+        #[cfg(test)]
         if self.emulated {
             src = emulate::emulated(&src);
         }
@@ -763,13 +778,20 @@ impl ComputeEngine {
         }
     }
 
+    /// Whether cooperative-matrix matmuls are running on real hardware
+    /// fragments rather than software emulation.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::engine) fn coop_hardware_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| !c.emulated)
+    }
+
     /// Creates an engine with real `16x16` cooperative matrices when the adapter
     /// provides them, or emulated `16x16` cooperative matrices on an `f16`
-    /// adapter without hardware support (for cross-crate overflow-rollback tests).
-    #[cfg(any(test, feature = "coop-emulate"))]
-    #[doc(hidden)]
+    /// adapter without hardware support (for unit tests).
+    #[cfg(test)]
     #[must_use]
-    pub fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
+    pub(super) fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
         let mut engine = Self::build(ctx);
         if engine.coop_sixteen() {
             return Some(engine);
@@ -848,12 +870,6 @@ impl ComputeEngine {
         self.coop.as_ref().map_or(0, |c| c.dispatches.load(Relaxed))
     }
 
-    pub(in crate::engine) fn record_coop_dispatch(&self) {
-        if let Some(coop) = self.coop.as_ref() {
-            coop.dispatches.fetch_add(1, Relaxed);
-        }
-    }
-
     /// Staging threads of the cooperative-matrix matmul that met an input
     /// value beyond the f16 range (or NaN) since the engine was created; 0
     /// without the kernel. Reading it waits for the GPU.
@@ -871,6 +887,58 @@ impl ComputeEngine {
                 .map_or(0, |v| u64::from(v.to_bits())),
             None => 0,
         })
+    }
+
+    /// Records a GPU-side snapshot of the cooperative f16 overflow counter
+    /// without waiting for the GPU, paired with
+    /// [`finish_coop_overflow_scope`](Self::finish_coop_overflow_scope).
+    #[must_use]
+    pub fn begin_coop_overflow_scope(&self, ctx: &WgpuContext) -> CoopOverflowScope {
+        let Some(coop) = self.coop.as_ref() else {
+            return CoopOverflowScope {
+                dispatches_before: 0,
+                snapshot: None,
+            };
+        };
+        let dispatches_before = coop.dispatches.load(Relaxed);
+        let snapshot = (dispatches_before > 0).then(|| {
+            let buf = UnifiedTensor::empty(ctx, &[2]);
+            self.copy_tensor_slice(ctx, &coop.overflows, 0, &buf, 0, 4);
+            buf
+        });
+        CoopOverflowScope {
+            dispatches_before,
+            snapshot,
+        }
+    }
+
+    /// Returns the number of cooperative f16 overflow events recorded between
+    /// [`begin_coop_overflow_scope`](Self::begin_coop_overflow_scope) and this
+    /// call. Does not wait for the GPU when no cooperative dispatch ran in the
+    /// scope; otherwise performs one readback.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadbackError`] when wgpu cannot map the counter for reading.
+    pub async fn finish_coop_overflow_scope(
+        &self,
+        ctx: &WgpuContext,
+        scope: CoopOverflowScope,
+    ) -> Result<u64, ReadbackError> {
+        let Some(coop) = self.coop.as_ref() else {
+            return Ok(0);
+        };
+        if coop.dispatches.load(Relaxed) == scope.dispatches_before {
+            return Ok(0);
+        }
+        let Some(snapshot) = scope.snapshot else {
+            return self.coop_f16_overflows(ctx).await;
+        };
+        self.copy_tensor_slice(ctx, &coop.overflows, 0, &snapshot, 4, 4);
+        let words = snapshot.to_vec(ctx).await?;
+        let before = words.first().map_or(0, |v| v.to_bits());
+        let after = words.get(1).map_or(0, |v| v.to_bits());
+        Ok(overflow_scope_delta(before, after))
     }
 
     /// The one-value counter behind [`coop_f16_overflows`](Self::coop_f16_overflows), a
@@ -891,7 +959,7 @@ impl ComputeEngine {
         if self.immediates {
             src = immediate_source(&src);
         }
-        #[cfg(any(test, feature = "coop-emulate"))]
+        #[cfg(test)]
         if self.coop.as_ref().is_some_and(|c| c.emulated) {
             src = emulate::emulated(&src);
         }
@@ -2501,5 +2569,13 @@ mod tests {
             static_cfg,
             "M=64 won by built-in auto_f16 must not borrow M=1024's tile"
         );
+    }
+
+    #[test]
+    fn overflow_scope_delta_ignores_prior_count_and_handles_wrap() {
+        assert_eq!(super::overflow_scope_delta(0, 0), 0);
+        assert_eq!(super::overflow_scope_delta(7, 7), 0);
+        assert_eq!(super::overflow_scope_delta(7, 10), 3);
+        assert_eq!(super::overflow_scope_delta(u32::MAX, 2), 3);
     }
 }

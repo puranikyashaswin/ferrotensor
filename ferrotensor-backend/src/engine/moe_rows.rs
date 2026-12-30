@@ -11,6 +11,7 @@
 //! batch is plain host data. `ComputeEngine::moe_experts_rows` and
 //! `ComputeEngine::moe_combine_rows` run it.
 
+use super::to_u32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -170,9 +171,9 @@ impl RowBatch {
 
     /// Words of the table of a batch of at most `rows` rows and `entries`
     /// entries, whatever their waves: the room [`RowBuffers`](super::RowBuffers)
-    /// needs to take any such batch.
-    pub(super) fn max_table_words(rows: usize, entries: usize) -> usize {
-        5 * entries + rows + 1
+    /// needs to take any such batch. Returns `None` on `usize` overflow.
+    pub(super) fn max_table_words(rows: usize, entries: usize) -> Option<usize> {
+        entries.checked_mul(5)?.checked_add(rows)?.checked_add(1)
     }
 
     /// A number that is different for every batch built in this process.
@@ -249,10 +250,6 @@ impl RowBatch {
     pub(super) fn row_off_at(&self) -> usize {
         self.row_off_at
     }
-}
-
-fn to_u32(v: usize) -> Result<u32, String> {
-    u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"))
 }
 
 #[cfg(test)]
@@ -340,6 +337,13 @@ mod tests {
         let a = RowBatch::from_entries(4, &w, &waves).unwrap_or_else(|e| panic!("{e}"));
         let b = RowBatch::from_entries(4, &w, &waves).unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(a.id(), b.id());
-        assert!(a.table().len() <= RowBatch::max_table_words(4, 12));
+        assert!(a.table().len() <= RowBatch::max_table_words(4, 12).unwrap_or(0));
+    }
+
+    #[test]
+    fn max_table_words_checks_overflow() {
+        assert_eq!(RowBatch::max_table_words(4, 12), Some(65));
+        assert_eq!(RowBatch::max_table_words(0, (usize::MAX / 5) + 1), None);
+        assert_eq!(RowBatch::max_table_words(usize::MAX, 1), None);
     }
 }

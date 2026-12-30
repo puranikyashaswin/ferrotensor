@@ -96,6 +96,12 @@ pub struct Lfm2Block {
     pub ffn_norm: RMSNorm,
     /// Feed-forward.
     pub mlp: MLP,
+    /// Multiplier applied to attention and MLP outputs before adding to the
+    /// residual stream (`1.0` skips the op).
+    pub residual_scale: f32,
+    /// When `true` (GPT-NeoX), compute `x + attn(ln1(x)) + mlp(ln2(x))` from
+    /// the same residual input instead of sequentially.
+    pub parallel_residual: bool,
 }
 
 /// Where the real rows of a batch padded on the right sit in its flattened
@@ -136,6 +142,15 @@ impl PackedRows {
             .iter()
             .map(|row| u32::try_from(self.rows.binary_search(row).ok()?).ok())
             .collect()
+    }
+}
+
+/// Scales `x` by `factor`, returning `x` untouched when `factor == 1.0`.
+fn maybe_scale(engine: &ComputeEngine, x: Tensor, factor: f32) -> Tensor {
+    if factor == 1.0 {
+        x
+    } else {
+        Tensor::scale(&x, factor, engine)
     }
 }
 
@@ -198,6 +213,8 @@ impl Lfm2Block {
         // one; a view of its buffer made earlier would still alias it, so the
         // callers of this method hand over a tensor made for this pass.
         let in_place = cache.is_some()
+            && self.residual_scale == 1.0
+            && !self.parallel_residual
             && !ferrotensor_autograd::grad_enabled()
             && !x.requires_grad
             && Arc::strong_count(&x.data) == 1
@@ -233,18 +250,56 @@ impl Lfm2Block {
         dropout_seed: Option<u64>,
         in_place: bool,
     ) -> Tensor {
+        if self.parallel_residual {
+            let n = self.operator_norm.forward(engine, x);
+            let attn_out = match &self.op {
+                Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
+                Lfm2LayerOp::Attention(attn) => {
+                    attn.forward_with_dropout(engine, &n, pos, cache, mask, dropout_seed)
+                }
+            };
+            let m = self.ffn_norm.forward(engine, x);
+            let mlp_out = self.mlp.forward(engine, &m);
+            let attn_out = maybe_scale(engine, attn_out, self.residual_scale);
+            let mlp_out = maybe_scale(engine, mlp_out, self.residual_scale);
+            return Tensor::add(&Tensor::add(&mlp_out, &attn_out, engine), x, engine);
+        }
         // Residual 1: x + Op(Norm(x))
         let n = self.operator_norm.forward(engine, x);
-        let h = match &self.op {
-            Lfm2LayerOp::Conv(conv) => Tensor::add(x, &conv.forward(engine, &n), engine),
+        if self.residual_scale == 1.0 {
+            let h = match &self.op {
+                Lfm2LayerOp::Conv(conv) => Tensor::add(x, &conv.forward(engine, &n), engine),
+                Lfm2LayerOp::Attention(attn) => attn.forward_residual(
+                    engine,
+                    (&n, x),
+                    (pos, cache, mask),
+                    dropout_seed,
+                    in_place,
+                ),
+            };
+
+            // Residual 2: h + MLP(Norm(h))
+            let m = self.ffn_norm.forward(engine, &h);
+            return self.mlp.forward_residual(engine, (&m, &h), in_place);
+        }
+        let delta = match &self.op {
+            Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
             Lfm2LayerOp::Attention(attn) => {
-                attn.forward_residual(engine, (&n, x), (pos, cache, mask), dropout_seed, in_place)
+                attn.forward_with_dropout(engine, &n, pos, cache, mask, dropout_seed)
             }
         };
-
-        // Residual 2: h + MLP(Norm(h))
+        let h = Tensor::add(
+            x,
+            &Tensor::scale(&delta, self.residual_scale, engine),
+            engine,
+        );
         let m = self.ffn_norm.forward(engine, &h);
-        self.mlp.forward_residual(engine, (&m, &h), in_place)
+        let mlp_out = self.mlp.forward(engine, &m);
+        Tensor::add(
+            &h,
+            &Tensor::scale(&mlp_out, self.residual_scale, engine),
+            engine,
+        )
     }
 
     /// The block of a pass without a cache, with its two residual adds
@@ -266,6 +321,12 @@ impl Lfm2Block {
         dropout_seed: Option<u64>,
         next: Option<&RMSNorm>,
     ) -> (Tensor, Option<Tensor>) {
+        if self.parallel_residual {
+            return (
+                self.forward_with_dropout(engine, x, pos, None, mask, dropout_seed),
+                None,
+            );
+        }
         let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
         let delta = match &self.op {
             Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
@@ -285,8 +346,15 @@ impl Lfm2Block {
         delta: &Tensor,
         next: Option<&RMSNorm>,
     ) -> (Tensor, Option<Tensor>) {
+        let scaled_delta;
+        let delta = if self.residual_scale == 1.0 {
+            delta
+        } else {
+            scaled_delta = Tensor::scale(delta, self.residual_scale, engine);
+            &scaled_delta
+        };
         let (h, m) = add_then_norm(engine, x, delta, &self.ffn_norm);
-        let mlp_out = self.mlp.forward(engine, &m);
+        let mlp_out = maybe_scale(engine, self.mlp.forward(engine, &m), self.residual_scale);
         match next {
             Some(next) if next.bias.is_none() => {
                 let (out, normed) =
@@ -329,6 +397,9 @@ impl Lfm2Block {
         packed: &PackedRows,
         dropout_seed: Option<u64>,
     ) -> Option<(Tensor, Option<Tensor>)> {
+        if self.parallel_residual {
+            return None;
+        }
         let Lfm2LayerOp::Attention(attn) = &self.op else {
             return None;
         };
@@ -388,7 +459,7 @@ impl Lfm2Block {
         );
         map.extend(
             self.mlp
-                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch)),
+                .named_params_as(&mlp_prefix(prefix, mlp), mlp_names(arch)),
         );
         map
     }
@@ -416,7 +487,7 @@ impl Lfm2Block {
         };
         map.extend(
             self.mlp
-                .named_params_as(&format!("{}.{mlp}", prefix), mlp_names(arch))
+                .named_params_as(&mlp_prefix(prefix, mlp), mlp_names(arch))
                 .into_iter()
                 .filter(|(name, _)| name.contains("lora_")),
         );
@@ -430,6 +501,14 @@ fn block_names(arch: Architecture) -> [&'static str; 3] {
     [names.operator_norm, names.ffn_norm, names.mlp]
 }
 
+fn mlp_prefix(prefix: &str, mlp: &str) -> String {
+    if mlp.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}.{mlp}")
+    }
+}
+
 /// The names the model gives the query, key, value and output projections of
 /// an attention layer of `arch`. Llama and LFM2 models have always used the
 /// Llama names here; GPT-2 names the output projection `c_proj`, and the
@@ -437,16 +516,23 @@ fn block_names(arch: Architecture) -> [&'static str; 3] {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
+        Architecture::Bloom | Architecture::GptNeoX => ["q_proj", "k_proj", "v_proj", "dense"],
+        Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
 }
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for GPT-2, whose gate name is empty and unused.
+/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX and OPT,
+/// whose gate name is empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
-        Architecture::Gpt2 => arch.names().mlp_proj,
+        Architecture::Bloom
+        | Architecture::Gpt2
+        | Architecture::GptNeo
+        | Architecture::GptNeoX
+        | Architecture::Opt => arch.names().mlp_proj,
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
 }
@@ -541,17 +627,24 @@ pub struct Lfm2Model {
     /// Hugging Face LFM2 use one; LFM2's `embedding_norm` is its final norm).
     pub embedding_norm: Option<RMSNorm>,
     /// Learned position embeddings `[positions, hidden]`, added to the token
-    /// embeddings (GPT-2); `None` for a model that rotates q and k with RoPE.
+    /// embeddings (GPT-2, OPT); `None` for a model that rotates q and k with RoPE.
     /// Frozen unless a call of
     /// [`with_trainable_base_weights`](Self::with_trainable_base_weights)
     /// selects it.
     pub embed_positions: Option<Tensor>,
+    /// Offset added to each position index before reading
+    /// [`embed_positions`](Self::embed_positions) (0 for GPT-2, 2 for OPT).
+    pub embed_positions_offset: usize,
     /// Blocks.
     pub layers: Vec<Lfm2Block>,
     /// Final norm.
     pub norm_f: RMSNorm,
     /// Projection to vocabulary logits.
     pub lm_head: Linear,
+    /// Multiplier applied to token embeddings (`1.0` skips the op).
+    pub embedding_scale: f32,
+    /// Multiplier applied to `lm_head` logits (`1.0` skips the op).
+    pub logits_scale: f32,
     /// Host copy of `embed_tokens` for the embedding lookup, which runs on
     /// the CPU: given by the model builder from the checkpoint (rounded to f16
     /// when the GPU table is f16), or else read back from the GPU once on
@@ -584,23 +677,51 @@ impl Lfm2Model {
             },
             embedding_norm,
             embed_positions: None,
+            embed_positions_offset: 0,
             layers,
             norm_f,
             lm_head,
+            embedding_scale: 1.0,
+            logits_scale: 1.0,
             embed_host: RefCell::new(None),
             architecture: Architecture::Lfm2,
             checkpoint_blocks: false,
         }
     }
 
+    /// Sets the multiplier applied to token embeddings (`1.0` skips the op).
+    pub fn with_embedding_scale(mut self, scale: f32) -> Self {
+        self.embedding_scale = scale;
+        self
+    }
+
+    /// Sets the multiplier applied to `lm_head` logits (`1.0` skips the op).
+    pub fn with_logits_scale(mut self, scale: f32) -> Self {
+        self.logits_scale = scale;
+        self
+    }
+
+    /// Applies any post-head logit scaling (`logits * logits_scale`), leaving
+    /// `logits` untouched when `logits_scale == 1.0`.
+    pub fn finish_logits(&self, engine: &ComputeEngine, logits: Tensor) -> Tensor {
+        maybe_scale(engine, logits, self.logits_scale)
+    }
+
     /// Adds learned position embeddings `table` (`[positions, hidden]`), which
     /// the model adds to the token embeddings at positions `start..start + seq`
     /// of each pass, as GPT-2 does. The table is frozen.
-    pub fn with_learned_positions(mut self, table: Tensor) -> Self {
+    pub fn with_learned_positions(self, table: Tensor) -> Self {
+        self.with_learned_positions_offset(table, 0)
+    }
+
+    /// Adds learned position embeddings `table` (`[usable + offset, hidden]`)
+    /// with row `p + offset` for position `p` (2 for OPT). The table is frozen.
+    pub fn with_learned_positions_offset(mut self, table: Tensor, offset: usize) -> Self {
         self.embed_positions = Some(Tensor {
             requires_grad: false,
             ..table
         });
+        self.embed_positions_offset = offset;
         self
     }
 
@@ -969,7 +1090,8 @@ impl Lfm2Model {
         let x = self.blocks_output(engine, input_ids, pos, cache, mask, dropout_seed);
         // Final norm and head.
         let x = self.norm_f.forward(engine, &x);
-        self.lm_head.forward(engine, &x)
+        let logits = self.lm_head.forward(engine, &x);
+        self.finish_logits(engine, logits)
     }
 
     /// [`forward_with_dropout`](Self::forward_with_dropout) at position 0
@@ -1006,9 +1128,12 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.blocks_output(engine, input_ids, pos, cache, None, None);
         match input_ids.len() {
-            0 | 1 => self
-                .lm_head
-                .forward(engine, &self.norm_f.forward(engine, &x)),
+            0 | 1 => {
+                let logits = self
+                    .lm_head
+                    .forward(engine, &self.norm_f.forward(engine, &x));
+                self.finish_logits(engine, logits)
+            }
             n => self.head_on_rows(engine, x, &[(n - 1) as u32]),
         }
     }
@@ -1126,13 +1251,15 @@ impl Lfm2Model {
         let gathered = UnifiedTensor::empty(&ctx, &[1, 1, hidden]);
         engine.embedding_gather_table(&ctx, &self.embed_tokens.data, token, &gathered)?;
         let mut x = Tensor::frozen(ctx, gathered);
+        x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(norm) = &self.embedding_norm {
             x = norm.forward(engine, &x);
         }
         let x = self.run_blocks(engine, x, pos, cache, None, None);
-        Ok(self
+        let logits = self
             .lm_head
-            .forward(engine, &self.norm_f.forward(engine, &x)))
+            .forward(engine, &self.norm_f.forward(engine, &x));
+        Ok(self.finish_logits(engine, logits))
     }
 
     /// Logits `[head_rows.len(), vocab]` of the positions `head_rows` of the
@@ -1143,11 +1270,13 @@ impl Lfm2Model {
     fn head_on_rows(&self, engine: &ComputeEngine, x: Tensor, head_rows: &[u32]) -> Tensor {
         if let Some(rows) = Tensor::gather_rows(&x, head_rows, engine) {
             let rows = self.norm_f.forward(engine, &rows);
-            return self.lm_head.forward(engine, &rows);
+            let logits = self.lm_head.forward(engine, &rows);
+            return self.finish_logits(engine, logits);
         }
         let logits = self
             .lm_head
             .forward(engine, &self.norm_f.forward(engine, &x));
+        let logits = self.finish_logits(engine, logits);
         Tensor::gather_rows(&logits, head_rows, engine).unwrap_or(logits)
     }
 
@@ -1245,7 +1374,8 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.batch_blocks_output(engine, rows, dropout_seed);
         let x = self.norm_f.forward(engine, &x);
-        self.lm_head.forward(engine, &x)
+        let logits = self.lm_head.forward(engine, &x);
+        self.finish_logits(engine, logits)
     }
 
     /// [`forward_batch_with_dropout`](Self::forward_batch_with_dropout) with
@@ -1313,6 +1443,7 @@ impl Lfm2Model {
         let seq = rows.first().map_or(0, |r| r.len());
         if !self.supports_batching()
             || !self.supports_head_input()
+            || self.layers.iter().any(|l| l.parallel_residual)
             || head_rows.is_empty()
             || rows.len() != lens.len()
             || rows.iter().any(|r| r.len() != seq)
@@ -1475,15 +1606,27 @@ impl Lfm2Model {
         at: &[&[u32]],
     ) -> Tensor {
         let mut x = self.lookup_embeddings(engine, ctx, rows);
+        x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(table) = &self.embed_positions {
             let positions = table.data.shape.first().copied().unwrap_or(0);
+            let offset = self.embed_positions_offset;
+            let usable = positions.saturating_sub(offset);
             let last = at.iter().flat_map(|row| row.iter()).max();
             assert!(
-                last.is_none_or(|&last| (last as usize) < positions),
-                "position {} runs past the {positions} learned position embeddings of the model",
+                last.is_none_or(|&last| (last as usize) < usable),
+                "position {} runs past the {usable} learned position embeddings of the model",
                 last.copied().unwrap_or(0)
             );
-            let learned = Tensor::embedding_gpu(table, at, engine);
+            let learned = if offset == 0 {
+                Tensor::embedding_gpu(table, at, engine)
+            } else {
+                let shifted: Vec<Vec<u32>> = at
+                    .iter()
+                    .map(|row| row.iter().map(|&p| p + offset as u32).collect())
+                    .collect();
+                let shifted: Vec<&[u32]> = shifted.iter().map(Vec::as_slice).collect();
+                Tensor::embedding_gpu(table, &shifted, engine)
+            };
             x = Tensor::add(&x, &learned, engine);
         }
         if let Some(norm) = &self.embedding_norm {
@@ -1805,12 +1948,63 @@ impl PagedModel for Lfm2Model {
     }
 
     fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
-        self.layers
+        // Every field by name: a new one does not compile until `forward_step` applies it
+        // or this refuses it.
+        let Self {
+            embed_tokens: _,
+            embedding_norm: _,
+            embed_positions: _,
+            embed_positions_offset: _,
+            layers,
+            norm_f: _,
+            lm_head: _,
+            embedding_scale,
+            logits_scale,
+            embed_host: _,
+            architecture: _,
+            checkpoint_blocks: _,
+        } = self;
+        // `forward_step` leaves out some multipliers of a Granite config, the
+        // attention scale of GPT-Neo, and the partial RoPE and parallel residual
+        // of GPT-NeoX, so a model with any of them is refused.
+        let refused = |name: &str| format!("the cache in pages does not support {name}");
+        if *embedding_scale != 1.0 {
+            return Err(refused("embedding_multiplier"));
+        }
+        if *logits_scale != 1.0 {
+            return Err(refused("logits_scaling"));
+        }
+        layers
             .iter()
-            .map(|l| match &l.op {
-                Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
-                Lfm2LayerOp::Conv(_) => {
-                    Err("the model has convolution blocks, which keep no cache".to_string())
+            .map(|block| {
+                let Lfm2Block {
+                    operator_norm: _,
+                    op,
+                    ffn_norm: _,
+                    mlp: _,
+                    residual_scale,
+                    parallel_residual,
+                } = block;
+                if *residual_scale != 1.0 {
+                    return Err(refused("residual_multiplier"));
+                }
+                if *parallel_residual {
+                    return Err(refused("use_parallel_residual"));
+                }
+                match op {
+                    Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => Err(refused(
+                        "an attention scale of its own (attention_multiplier, or GPT-Neo)",
+                    )),
+                    Lfm2LayerOp::Attention(attn) if attn.rotary_dim != attn.head_dim => {
+                        Err(refused("RoPE on a part of each head (rotary_pct)"))
+                    }
+                    Lfm2LayerOp::Attention(attn) if attn.alibi.is_some() => {
+                        Err(refused("ALiBi position biases"))
+                    }
+                    Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
+                    Lfm2LayerOp::Conv(_) => {
+                        Err("the model has convolution blocks, which keep no cache".to_string())
+                    }
                 }
             })
             .collect()
@@ -1820,10 +2014,40 @@ impl PagedModel for Lfm2Model {
         self.embed_positions
             .as_ref()
             .and_then(|t| t.data.shape.first().copied())
+            .map(|rows| rows.saturating_sub(self.embed_positions_offset))
     }
 
     fn vocab_size(&self) -> Option<usize> {
+        self.embed_tokens.data.shape.first().copied()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
         Some(self.lm_head.out_features())
+    }
+
+    fn widest_row(&self) -> Option<usize> {
+        let mut width = self
+            .embed_tokens
+            .data
+            .shape
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(self.lm_head.in_features());
+        for layer in &self.layers {
+            if let Lfm2LayerOp::Attention(attn) = &layer.op {
+                width = width
+                    .max(attn.n_heads * attn.head_dim)
+                    .max(attn.num_kv_heads * attn.head_dim)
+                    .max(attn.q_proj.out_features())
+                    .max(attn.k_proj.out_features())
+                    .max(attn.v_proj.out_features())
+                    .max(attn.o_proj.in_features())
+                    .max(attn.o_proj.out_features());
+            }
+            width = width.max(layer.mlp.widest_row());
+        }
+        Some(width)
     }
 
     fn forward_step(
@@ -1939,5 +2163,85 @@ mod tests {
         assert!(PackedRows::new(4, &[4, 4]).is_none(), "nothing is padded");
         assert!(PackedRows::new(4, &[0, 4]).is_none(), "an empty sequence");
         assert!(PackedRows::new(4, &[5, 1]).is_none(), "longer than its row");
+    }
+
+    #[test]
+    fn opt_names_and_mlp_prefix_omit_empty_module() {
+        use super::{attn_names, mlp_names, mlp_prefix};
+        use crate::family::OPT_NAMES;
+        assert_eq!(
+            block_names(Architecture::Opt),
+            [OPT_NAMES.operator_norm, OPT_NAMES.ffn_norm, OPT_NAMES.mlp]
+        );
+        assert_eq!(
+            attn_names(Architecture::Opt),
+            ["q_proj", "k_proj", "v_proj", "out_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::Opt), ["", "fc1", "fc2"]);
+        assert_eq!(mlp_prefix("model.layers.0", ""), "model.layers.0");
+        assert_eq!(mlp_prefix("model.layers.0", "mlp"), "model.layers.0.mlp");
+    }
+
+    #[test]
+    fn gpt_neo_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::GPT_NEO_NAMES;
+        assert_eq!(
+            block_names(Architecture::GptNeo),
+            [
+                GPT_NEO_NAMES.operator_norm,
+                GPT_NEO_NAMES.ffn_norm,
+                GPT_NEO_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::GptNeo),
+            ["q_proj", "k_proj", "v_proj", "out_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::GptNeo), ["", "c_fc", "c_proj"]);
+    }
+
+    #[test]
+    fn gpt_neox_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::GPT_NEOX_NAMES;
+        assert_eq!(
+            block_names(Architecture::GptNeoX),
+            [
+                GPT_NEOX_NAMES.operator_norm,
+                GPT_NEOX_NAMES.ffn_norm,
+                GPT_NEOX_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::GptNeoX),
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::GptNeoX),
+            ["", "dense_h_to_4h", "dense_4h_to_h"]
+        );
+    }
+
+    #[test]
+    fn bloom_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::BLOOM_NAMES;
+        assert_eq!(
+            block_names(Architecture::Bloom),
+            [
+                BLOOM_NAMES.operator_norm,
+                BLOOM_NAMES.ffn_norm,
+                BLOOM_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::Bloom),
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::Bloom),
+            ["", "dense_h_to_4h", "dense_4h_to_h"]
+        );
     }
 }

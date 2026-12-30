@@ -1149,3 +1149,185 @@ fn paged_attention_propagates_nan_score_and_paged_rope_checks_table_head_dim() {
         .unwrap_err();
     assert!(err.contains("paged_rope"), "unexpected error: {err}");
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_kernels_reject_wrong_kv_heads_shape() {
+    let (_lock, g) = gpu();
+    let (heads, kv_heads, head_dim) = (4usize, 2usize, 32usize);
+    // 4 pages x 2 kv_heads has enough elements to satisfy a product-only check for
+    // kv_heads=1 (1 page) or kv_heads=4 (2 pages), so only a shape check catches it.
+    let c = cache(&g.ctx, 4, (heads, kv_heads, head_dim), false);
+    let pages = [0u32];
+    let span = PagedSpan {
+        position: 4,
+        rows: 2,
+        first_page: 0,
+        pages: &pages,
+        block: false,
+    };
+    let rows = PagedRows::new(&g.ctx, &[span], None, (heads, head_dim)).unwrap();
+    let q = UnifiedTensor::zeros(&g.ctx, &[2, heads * head_dim]);
+    let out = UnifiedTensor::zeros(&g.ctx, &[2, heads * head_dim]);
+
+    // Matching kv_heads succeeds.
+    assert_eq!(
+        g.engine
+            .paged_attention(&g.ctx, &rows, &q, (&c.k, &c.v, kv_heads), &out),
+        Ok(())
+    );
+
+    // Wrong kv_heads (both smaller and larger) must error in all three kernels.
+    for bad_kv in [1usize, 4usize] {
+        assert!(
+            g.engine
+                .paged_attention(&g.ctx, &rows, &q, (&c.k, &c.v, bad_kv), &out)
+                .is_err(),
+            "paged_attention must reject kv_heads={bad_kv} against shape {:?}",
+            c.k.shape
+        );
+        let kv_in = UnifiedTensor::zeros(&g.ctx, &[2, bad_kv * head_dim]);
+        assert!(
+            g.engine
+                .paged_store(&g.ctx, &rows, (&kv_in, &kv_in), (&c.k, &c.v, bad_kv))
+                .is_err(),
+            "paged_store must reject kv_heads={bad_kv} against shape {:?}",
+            c.k.shape
+        );
+        let width = (heads + 2 * bad_kv) * head_dim;
+        let joined = UnifiedTensor::zeros(&g.ctx, &[2, width]);
+        let norms = UnifiedTensor::zeros(&g.ctx, &[2 * head_dim]);
+        let paged_heads = PagedHeads {
+            q_heads: heads,
+            kv_heads: bad_kv,
+            first: 0,
+            width,
+            norms: &norms,
+            eps: 1e-6,
+            theta: Some(10_000.0),
+        };
+        assert!(
+            g.engine
+                .paged_split_heads(&g.ctx, &rows, &joined, &paged_heads, Some(&q), (&c.k, &c.v))
+                .is_err(),
+            "paged_split_heads must reject kv_heads={bad_kv} against shape {:?}",
+            c.k.shape
+        );
+    }
+
+    // Flat 1-D cache tensor with identical element count must also be rejected.
+    let flat_n: usize = c.k.shape.iter().product();
+    let flat_k = UnifiedTensor::zeros(&g.ctx, &[flat_n]);
+    let flat_v = UnifiedTensor::zeros(&g.ctx, &[flat_n]);
+    assert!(g
+        .engine
+        .paged_attention(&g.ctx, &rows, &q, (&flat_k, &flat_v, kv_heads), &out)
+        .is_err());
+    let kv_ok = UnifiedTensor::zeros(&g.ctx, &[2, kv_heads * head_dim]);
+    assert!(g
+        .engine
+        .paged_store(
+            &g.ctx,
+            &rows,
+            (&kv_ok, &kv_ok),
+            (&flat_k, &flat_v, kv_heads)
+        )
+        .is_err());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_attention_block_span_attends_across_whole_block() {
+    let (_lock, g) = gpu();
+    let shape = (4usize, 2usize, 32usize);
+    let (heads, kv_heads, dim) = shape;
+    // Block of 4 rows crossing the page boundary at 128 (positions 126..130).
+    let position = 126usize;
+    let block_rows = 4usize;
+    let pages = [1u32, 0u32];
+    let q_host = values(block_rows * heads * dim, 41);
+    let q = UnifiedTensor::new(&g.ctx, &q_host, &[block_rows, heads, dim]);
+    for f16 in [false, true] {
+        let c = cache(&g.ctx, 2, shape, f16);
+        let s = Sequence {
+            position,
+            rows: block_rows,
+            pages: pages.to_vec(),
+        };
+        for window in [0usize, 10usize, 2usize] {
+            let span = PagedSpan {
+                position,
+                rows: block_rows,
+                first_page: 0,
+                pages: &pages,
+                block: true,
+            };
+            let table = PagedRows::new(
+                &g.ctx,
+                &[span],
+                (window > 0).then_some(window as u32),
+                (heads, dim),
+            )
+            .unwrap();
+            let out = UnifiedTensor::zeros(&g.ctx, &[block_rows, heads, dim]);
+            g.engine
+                .paged_attention(&g.ctx, &table, &q, (&c.k, &c.v, kv_heads), &out)
+                .unwrap();
+            let got = read(&g.ctx, &out);
+            let mut worst = 0f64;
+            let mut causal_diff = 0f64;
+            for r in 0..block_rows {
+                let own = position + r;
+                let begin = if window == 0 {
+                    0
+                } else {
+                    (own + 1).saturating_sub(window)
+                }
+                .min(position);
+                let end = position + block_rows;
+                for head in 0..heads {
+                    let qh = &q_host[(r * heads + head) * dim..][..dim];
+                    let kv = head / (heads / kv_heads);
+                    let spot = |p: usize| at(pages[p / PAGE], kv, p % PAGE, shape);
+                    let scores: Vec<f64> = (begin..end)
+                        .map(|p| {
+                            let k = &c.k_host[spot(p)..][..dim];
+                            let dot: f64 = qh
+                                .iter()
+                                .zip(k)
+                                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                                .sum();
+                            dot / (dim as f64).sqrt()
+                        })
+                        .collect();
+                    let top = scores.iter().copied().fold(f64::MIN, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|sc| (sc - top).exp()).collect();
+                    let total: f64 = weights.iter().sum();
+                    let mut want = vec![0.0; dim];
+                    for (p, w) in (begin..end).zip(&weights) {
+                        for (o, v) in want.iter_mut().zip(&c.v_host[spot(p)..][..dim]) {
+                            *o += w / total * f64::from(*v);
+                        }
+                    }
+                    let slice = &got[(r * heads + head) * dim..][..dim];
+                    let err = max_abs_diff_f64(slice, &want);
+                    assert!(err.is_finite());
+                    worst = worst.max(err);
+                    if r == 0 {
+                        let causal = reference(&c, &q_host, &s, (r, own), window, head, shape);
+                        causal_diff = causal_diff.max(max_abs_diff_f64(slice, &causal));
+                    }
+                }
+            }
+            let limit = if f16 { 1e-5 } else { 1e-6 };
+            assert!(
+                worst < limit,
+                "block: true (f16={f16}, window={window}) drifted by {worst:.2e}"
+            );
+            assert!(
+                causal_diff > 1e-3,
+                "block: true row 0 must attend to later rows in the block (diff={causal_diff:.2e})"
+            );
+        }
+    }
+}
