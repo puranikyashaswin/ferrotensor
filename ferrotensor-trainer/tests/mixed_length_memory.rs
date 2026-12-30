@@ -162,11 +162,12 @@ fn every_buffer_of_a_training_run_comes_back_to_the_pool() {
         }
         after_each_window.push(counts());
     }
+    // What stays is the state of the optimizer, the same after each window and
+    // in buffers of its own size.
     let (held, in_use) = after_each_window[0];
-    assert!(0 < in_use && in_use <= held, "{held} held, {in_use} in use");
-    // What stays is the state of the optimizer, the same after each window.
-    let asked: Vec<u64> = after_each_window.iter().map(|&(_, asked)| asked).collect();
-    assert_eq!(asked, [in_use; 4]);
+    assert!(in_use > 0);
+    assert_eq!(held, in_use);
+    assert_eq!(after_each_window, [(held, in_use); 4]);
     drop((trainer, params));
     assert_eq!(counts(), (0, 0));
 }

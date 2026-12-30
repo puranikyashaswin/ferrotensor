@@ -17,6 +17,7 @@
 //! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_backend::pool::PoolTraining;
 use ferrotensor_backend::{
     with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
@@ -174,18 +175,8 @@ pub struct Trainer {
     /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
     /// follows the accumulation window.
     fused_optim: Option<bool>,
-    _pool_training: PoolTraining,
-}
-
-/// Gives the buffer pool back its cap when the trainer goes, so that what
-/// runs next on the context does not keep the memory of the training. A field
-/// of its own, because a type with `Drop` cannot give away its model.
-struct PoolTraining(Arc<WgpuContext>);
-
-impl Drop for PoolTraining {
-    fn drop(&mut self) {
-        self.0.pool.end_training();
-    }
+    /// Dropped last, when the tensors of the other fields are back.
+    pool_training: PoolTraining,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -296,7 +287,7 @@ impl Trainer {
         engine: Arc<ComputeEngine>,
     ) -> Self {
         Self {
-            _pool_training: PoolTraining(ctx.clone()),
+            pool_training: ctx.pool.training(),
             model,
             optimizer,
             ctx,
@@ -534,8 +525,7 @@ impl Trainer {
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
 
-        self.ctx
-            .pool
+        self.pool_training
             .begin_micro_batch(&self.ctx.device, padded_len as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &mask, 1);
@@ -1018,6 +1008,7 @@ impl Trainer {
         {
             let ctx = Arc::clone(&self.ctx);
             let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            let _own_sizes = ctx.pool.own_sizes();
             if fused {
                 // The step releases them; these clones would keep them alive.
                 drop(grads);
@@ -1132,8 +1123,7 @@ impl Trainer {
             masks.resize(masks.len() + padded_len - len, 0);
         }
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
-        self.ctx
-            .pool
+        self.pool_training
             .begin_micro_batch(&self.ctx.device, (chunk.len() * padded_len) as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());

@@ -991,9 +991,8 @@ impl ComputeEngine {
             dkdv((grad_k.buffer(), grad_v.buffer()));
             return;
         }
-        // Per-query-head partials, [batch, seq_k, num_heads, head_dim], drawn
-        // from the buffer pool so GQA backward reuses the same buffers and
-        // caches bind groups across layers and steps.
+        // Per-query-head partials, [batch, seq_k, num_heads, head_dim], from
+        // the pool because every layer of every micro-batch needs them.
         let partial_shape = [
             b as usize,
             dims.seq_k as usize,
