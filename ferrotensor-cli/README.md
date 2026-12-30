@@ -463,6 +463,20 @@ ignored.
   `--head-memory-mib`. `--lora` scores with an adapter.
 - Each choice is one forward pass; choices are not batched.
 
+`scripts/choices.py` makes the requests of MMLU, HellaSwag and ARC (tasks
+`mmlu`, `hellaswag`, `arc_easy` and `arc_challenge` of the harness, no
+examples) from their data files and counts the right picks: `acc` takes the
+likeliest answer, `acc_norm` the likeliest per character. The harness reports
+only `acc` for MMLU. Parquet files need `pyarrow`:
+
+```bash
+python scripts/choices.py items --task arc_easy --data test.parquet --out items.jsonl
+ferrotensor eval --model DIR --task choices --data items.jsonl --json > answers.jsonl
+python scripts/choices.py score --items items.jsonl --answers answers.jsonl
+```
+
+`--limit` takes the first questions only, for MMLU the first of each subject.
+
 ## Written answers: `eval --task generate`
 
 Writes a greedy answer to each prompt by the rules of lm-evaluation-harness
