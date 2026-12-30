@@ -712,18 +712,24 @@ impl WgpuContext {
         pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
             .unwrap_or_else(|| {
                 let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
-                self.upload_buffer(label, contents, size)
+                self.upload_buffer(label, contents, size, TENSOR_USAGE)
             })
     }
 
-    /// A storage buffer of `size` bytes that starts with `contents`. wgpu's own
+    /// A buffer of `size` bytes that starts with `contents`. wgpu's own
     /// `create_buffer_init` panics when the device refuses the buffer; here the error is left
     /// to the error scope around the call, and the buffer is invalid.
-    fn upload_buffer(&self, label: &str, contents: &[u8], size: u64) -> wgpu::Buffer {
+    pub(crate) fn upload_buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        size: u64,
+        usage: BufferUsages,
+    ) -> wgpu::Buffer {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: TENSOR_USAGE,
+            usage,
             mapped_at_creation: true,
         });
         if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
@@ -1444,7 +1450,9 @@ mod tests {
     fn an_upload_that_is_refused_is_an_error_and_no_panic() {
         let ctx = pollster::block_on(WgpuContext::new());
         let too_large = ctx.device.limits().max_buffer_size + 4096;
-        let refused = ctx.catch_errors(|| ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large));
+        let refused = ctx.catch_errors(|| {
+            ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large, BufferUsages::UNIFORM)
+        });
         assert!(refused.is_err());
     }
 
