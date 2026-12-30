@@ -967,6 +967,17 @@ impl PageBook {
     pub fn forget(&mut self) {
         while self.drop_one() {}
     }
+
+    /// Drops all kept states and empties every pool when no sequence is running.
+    pub(super) fn clear_unused(&mut self) -> bool {
+        self.reclaim_dropped();
+        if self.pools.iter().any(|p| p.reserved > 0) {
+            return false;
+        }
+        self.kept.clear();
+        self.pools.iter_mut().for_each(|p| *p = Pool::default());
+        true
+    }
 }
 
 /// A [`PagedSpan`] whose pages stand in a list of the caller.

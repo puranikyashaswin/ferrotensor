@@ -2406,6 +2406,7 @@ fn new_tokens_within(limit: usize, prompt_len: usize, max_new: usize) -> Option<
 struct DecodeCache {
     kv: KVCache,
     capacity: usize,
+    max_capacity: Option<usize>,
     ids: Vec<u32>,
 }
 
@@ -2419,6 +2420,7 @@ impl DecodeCache {
             .map(|kv| Self {
                 kv,
                 capacity,
+                max_capacity: None,
                 ids: Vec::new(),
             })
     }
@@ -2434,7 +2436,8 @@ impl DecodeCache {
         self.ids.truncate(keep);
         if len > self.capacity {
             let doubled = 2 * self.capacity;
-            let limit = base.config.max_position_embeddings;
+            let max_pos = base.config.max_position_embeddings;
+            let limit = max_pos.into_iter().chain(self.max_capacity).min();
             let capacity = limit.map_or(doubled, |l| doubled.min(l)).max(len);
             let grow = |old: &UnifiedTensor| {
                 // The new tensor keeps the stored type; the copy is of bytes.
@@ -2474,6 +2477,7 @@ impl DecodeCache {
 }
 
 /// Prompt token ids and the token ids that end the reply to them.
+#[derive(Default)]
 struct Prompt {
     ids: Vec<u32>,
     stop: Vec<u32>,
@@ -2682,11 +2686,10 @@ async fn generate_tokens_with(
     if let (Some(chunk), Some(c)) = (prefill_chunk.filter(|&n| n > 0), cache.as_deref_mut()) {
         while prompt.ids.len().saturating_sub(c.ids.len()) > chunk {
             let from = c.ids.len();
-            let cb = if coop_may_run(base, chunk) {
-                coop_overflows_before(base).await?
-            } else {
-                None
-            };
+            let mut cb = None;
+            if coop_may_run(base, chunk) {
+                cb = coop_overflows_before(base).await?;
+            }
             loop {
                 drop(no_grad(|| {
                     c.feed(base, model, &prompt.ids[from..from + chunk])

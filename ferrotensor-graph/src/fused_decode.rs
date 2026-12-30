@@ -99,11 +99,7 @@ impl DecodeSlot {
             return None;
         }
         let g = self.get()?;
-        let bpe = if g.weight.data.dtype == DType::FP16 {
-            2
-        } else {
-            4
-        };
+        let bpe = g.weight.data.dtype.size_bytes() as u64;
         Some(g.weight.data.shape.iter().product::<usize>() as u64 * bpe)
     }
 

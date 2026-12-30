@@ -378,7 +378,7 @@ fn gpu_memory(
 }
 
 /// The memory of the selected adapter.
-pub(crate) fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
+fn selected_gpu_memory(flags: &Qwen4RunArgs) -> GpuMemory {
     let adapter = ferrotensor_backend::adapters::list_adapters()
         .into_iter()
         .find(|a| a.selected);

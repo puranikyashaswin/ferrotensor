@@ -807,11 +807,7 @@ pub(crate) fn parse_nvidia_smi_for(
     if all.is_empty() {
         return Err("nvidia-smi listed no GPU".into());
     }
-    let g = if all.len() == 1 || hits.is_empty() {
-        &all
-    } else {
-        &hits
-    };
+    let g = if hits.is_empty() { &all } else { &hits };
     let tot = g.iter().map(|c| c.1).min().unwrap_or(0);
     Ok((tot, (g.len() == 1).then_some(g[0].0)))
 }
