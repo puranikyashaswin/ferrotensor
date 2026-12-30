@@ -196,6 +196,10 @@ impl ComputeEngine {
         if entries.is_empty() {
             return Ok(());
         }
+        ctx.check_storage_buffer(inputs.x.buffer(), "moe_late_experts input x")?;
+        ctx.check_storage_buffer(inputs.coef.buffer(), "moe_late_experts coef")?;
+        ctx.check_storage_buffer(inputs.places.weights().buffer(), "moe_late_experts places")?;
+        ctx.check_storage_buffer(streams.buffer(), "moe_late_experts streams")?;
         let read = entries.iter().map(|&(_, place)| place).collect();
         let _places = inputs.places.record_read(ctx, read)?;
         match self.late_joint(ctx, inputs.places) {

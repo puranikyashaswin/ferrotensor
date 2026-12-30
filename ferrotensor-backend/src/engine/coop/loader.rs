@@ -1,6 +1,6 @@
 //! Staging `a` and `b` from global memory into workgroup memory.
 
-use super::{CoopKey, CoopTile};
+use super::{mark_row_ov, CoopKey, CoopTile};
 
 /// How the weight matrix `b` is stored in global memory before staging into
 /// workgroup `f16` tiles (`sb`).
@@ -315,7 +315,7 @@ fn load_a(key: CoopKey, sa: &str) -> String {
       let gk = k0 + q * 4u;
       var v = vec4<f32>(0.0);
       if (gr < m && gk < k) {{ v = {read}; }}
-      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ overflow = true; }}
+      if (any(!(abs(v) <= vec4<f32>(F16_MAX)))) {{ {mark} }}
       let h = vec4<f16>(clamp(v, vec4<f32>(-F16_MAX), vec4<f32>(F16_MAX)));
       let o = r * AP + q * 4u;
       {sa}[o] = h.x;
@@ -325,7 +325,8 @@ fn load_a(key: CoopKey, sa: &str) -> String {
     }}
 ",
             q = bk / 4,
-            read = read_a(key)
+            read = read_a(key),
+            mark = mark_row_ov(key.tile.bm, "r")
         )
     } else {
         let count = key.tile.bm * bk / nt;
@@ -348,11 +349,12 @@ fn load_a(key: CoopKey, sa: &str) -> String {
       let gk = k0 + q;
       var v = 0.0;
       if (gr < m && gk < k) {{ v = {read}; }}
-      if (!(abs(v) <= F16_MAX)) {{ overflow = true; }}
+      if (!(abs(v) <= F16_MAX)) {{ {mark} }}
       {sa}[r * AP + q] = f16(clamp(v, -F16_MAX, F16_MAX));
     }}
 ",
-            read = read_a(key)
+            read = read_a(key),
+            mark = mark_row_ov(key.tile.bm, "r")
         )
     }
 }

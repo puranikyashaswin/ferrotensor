@@ -18,6 +18,7 @@ mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
+mod delta_rows;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -37,6 +38,7 @@ mod moe_rows;
 mod multirow;
 mod muon;
 mod norm;
+mod paged;
 mod q4_lanes;
 mod q8;
 mod quant;
@@ -46,12 +48,17 @@ mod qwen4_step;
 mod skinny;
 mod small_m;
 mod sram_loop;
+mod top_logits;
 mod training;
 
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
 pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
-pub use coop::{AutotuneReport, CoopConfig, CoopTile, AUTOTUNE_ENV, MIN_ROWS as COOP_MIN_ROWS};
+pub use coop::{
+    AutotuneReport, CoopConfig, CoopOverflowScope, CoopTile, AUTOTUNE_ENV,
+    MIN_ROWS as COOP_MIN_ROWS,
+};
+pub use delta_rows::{StateRows, StateSpan};
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -63,7 +70,7 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots, RowBuffers,
+    PlacedExperts, ResolveSlots, RowBuffers, RowPicks,
 };
 pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
 pub use moe_route_gpu::{
@@ -73,6 +80,7 @@ pub use moe_route_gpu::{
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
 pub use norm::LayerNormError;
+pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
@@ -85,6 +93,7 @@ pub use qwen4_step::{
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
 pub use sram_loop::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
+pub use top_logits::{TopAsk, TopRow};
 pub use training::{
     AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
@@ -381,8 +390,8 @@ impl ComputeEngine {
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode qwen4_attn qwen4_idx moe
-                moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
+                q4_lanes q8 fused_decode paged top_logits delta_rows moe_picks qwen4_attn qwen4_idx
+                moe moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
                 stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
     }
@@ -457,6 +466,81 @@ fn grid(groups: u32) -> (u32, u32, u32) {
 /// Grid of 64-wide workgroups covering `n` elements.
 fn groups64(n: usize) -> (u32, u32, u32) {
     grid((n as u32).div_ceil(64))
+}
+
+/// Checks that a storage buffer of `bytes` fits in one binding of `ctx`.
+pub(super) fn check_storage_binding_bytes(
+    ctx: &WgpuContext,
+    what: &str,
+    bytes: u64,
+) -> Result<(), String> {
+    let limit = ComputeEngine::storage_binding_limit(ctx);
+    if bytes > limit {
+        return Err(format!(
+            "{what} takes {bytes} bytes, above the {limit} of one storage binding"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that `tensor`'s backing buffer fits in one storage binding of `ctx`.
+pub(super) fn check_tensor_binding(
+    ctx: &WgpuContext,
+    what: &str,
+    tensor: &UnifiedTensor,
+) -> Result<(), String> {
+    check_storage_binding_bytes(ctx, what, tensor.buffer().size())
+}
+
+impl ComputeEngine {
+    /// Largest single storage binding supported by `ctx` (in bytes), capped to
+    /// `u32::MAX` for WGSL `u32` indexing.
+    #[must_use]
+    pub fn storage_binding_limit(ctx: &WgpuContext) -> u64 {
+        let limits = ctx.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX))
+    }
+}
+
+/// Checked product of `shape` dimensions.
+pub(in crate::engine) fn checked_product(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("{name} size overflows"))
+}
+
+/// Refuses a tensor `t` that is not `want` `f32` values.
+pub(in crate::engine) fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
+    let got = checked_product(name, &t.shape)?;
+    if t.dtype != crate::DType::FP32 || got != want {
+        return Err(format!(
+            "{name} must be {want} f32 values, got {got} {:?}",
+            t.dtype
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a host dimension/count to `u32`.
+pub(in crate::engine) fn to_u32(n: usize) -> Result<u32, String> {
+    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
+}
+
+/// Refuses a compute dispatch grid whose dimension exceeds the device limit `max_wg`.
+pub(in crate::engine) fn check_workgroups(
+    (x, y, z): (u32, u32, u32),
+    max_wg: u32,
+) -> Result<(u32, u32, u32), String> {
+    if x > max_wg || y > max_wg || z > max_wg {
+        return Err(format!(
+            "dispatch grid ({x}, {y}, {z}) exceeds device limit of {max_wg} workgroups per dimension"
+        ));
+    }
+    Ok((x, y, z))
 }
 
 /// A kernel's parameters: the bytes of its `var<uniform>` (a `var<immediate>`
@@ -680,6 +764,15 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels of a key-value cache in pages.
+    paged: paged::PagedKernels,
+    /// The kernels that pick the best logits of a row; `None` inside when the device
+    /// refused them.
+    top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
+    /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
+    delta_rows: delta_rows::DeltaRowPool,
+    /// The kernels that choose the experts of many rows on the device.
+    moe_picks: moe::PickCell,
     /// The Qwen4 full-attention kernels, compiled the first time a layer runs;
     /// `None` inside when the device refused them.
     qwen4_attn: qwen4_attention::Qwen4AttnCell,
@@ -707,7 +800,7 @@ pub struct ComputeEngine {
     sram_loop: sram_loop::Cache,
     /// Whether the kernels read their parameters from immediates.
     immediates: bool,
-    /// Reusable 4-byte storage stubs bound where a kernel declares an optional
+    /// Reusable 16-byte storage stubs bound where a kernel declares an optional
     /// buffer that is unused by the current dispatch. Distinct read-write stubs
     /// keep dispatches free of writable aliasing and preserve bind-group cacheability.
     stub_read: OnceLock<Buffer>,
@@ -748,7 +841,7 @@ impl ComputeEngine {
         Self::stub_buffer(&self.stub_rw_b, ctx, "Stub RW Storage B")
     }
 
-    /// The 4-byte buffer for the table binding of an unscaled rotation.
+    /// The 16-byte buffer for the table binding of an unscaled rotation.
     fn rope_stub(&self, ctx: &WgpuContext) -> &Buffer {
         self.stub_read(ctx)
     }
@@ -900,6 +993,10 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            paged: paged::PagedKernels::default(),
+            top_logits: std::sync::OnceLock::new(),
+            delta_rows: delta_rows::DeltaRowPool::default(),
+            moe_picks: moe::PickCell::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
@@ -1158,6 +1255,7 @@ mod shader_tests {
         };
         let sources = [
             super::immediate_params(&super::shader_source()),
+            super::immediate_params(&super::top_logits::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,
