@@ -148,11 +148,10 @@ impl TensorData {
         context: &WgpuContext,
         buffer: Arc<Buffer>,
         size_in_bytes: u64,
-        pool: Option<Arc<BufferPool>>,
         shape: &[usize],
         dtype: DType,
     ) -> Self {
-        Self::new_with_rank(context, buffer, size_in_bytes, pool, 0, shape, dtype)
+        Self::new_with_rank(context, buffer, size_in_bytes, None, 0, shape, dtype)
     }
 
     fn new_with_rank(
@@ -267,7 +266,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 DType::FP32,
             )),
@@ -321,7 +319,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 dtype,
             )),
@@ -345,7 +342,7 @@ impl UnifiedTensor {
             return Self::empty_unpooled(context, shape, dtype);
         };
         let buffer = Arc::new(buffer);
-        let mut data = TensorData::new(context, buffer, size_in_bytes, None, shape, dtype);
+        let mut data = TensorData::new(context, buffer, size_in_bytes, shape, dtype);
         data.host = Some(host);
         Self {
             data: Arc::new(data),
@@ -424,7 +421,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 dtype,
             )),
@@ -1118,7 +1114,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes as u64,
-                None,
                 shape,
                 dtype,
             )),

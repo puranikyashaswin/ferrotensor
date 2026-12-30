@@ -7,7 +7,7 @@ use crate::kernel_timing::{
 };
 use crate::metal::{HostMemory, Pins};
 use crate::pin::{pin_from_env_value, PinHold, PinOptions, PinnedBytes, PIN_ENV};
-use crate::pool::BufferPool;
+use crate::pool::{BufferPool, TrimMode};
 use crate::profile::{GpuCounterSnapshot, GpuCounters};
 use crate::shader_checks::ShaderChecks;
 use crate::slot_memory::Lent;
@@ -915,10 +915,10 @@ impl WgpuContext {
     /// [`ReadbackError::Stalled`] when the GPU has not finished within the
     /// wait limit, [`ReadbackError::Poll`] when wgpu fails to poll the device.
     pub fn try_synchronize(&self) -> Result<(), ReadbackError> {
-        self.try_synchronize_inner(true)
+        self.try_synchronize_inner(Some(TrimMode::ToCap))
     }
 
-    fn try_synchronize_inner(&self, trim_to_cap: bool) -> Result<(), ReadbackError> {
+    fn try_synchronize_inner(&self, trim: Option<TrimMode>) -> Result<(), ReadbackError> {
         self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
         self.staged.store(0, Ordering::Relaxed);
         self.flush();
@@ -928,13 +928,13 @@ impl WgpuContext {
         let flag = done.clone();
         self.queue
             .on_submitted_work_done(move || flag.store(true, Ordering::Release));
-        self.poll_until_inner(|| done.load(Ordering::Acquire), trim_to_cap)
+        self.poll_until_inner(|| done.load(Ordering::Acquire), trim)
     }
 
     /// Records that `bytes` were uploaded through a staging buffer (by
     /// `create_buffer_init` or `queue.write_buffer`). Once
     /// [`UPLOAD_RELEASE_BYTES`] have accumulated it submits and waits so host
-    /// memory held by staging stays bounded without trimming the active cycle.
+    /// memory held by staging stays bounded without moving the pool cycle.
     /// [`UnifiedTensor`](crate::UnifiedTensor) calls this for its uploads;
     /// call it after uploading through `queue` yourself.
     pub fn note_upload(&self, bytes: u64) {
@@ -946,7 +946,7 @@ impl WgpuContext {
             self.counters
                 .forced_synchronizes
                 .fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = self.try_synchronize_inner(false) {
+            if let Err(e) = self.try_synchronize_inner(None) {
                 log::error!("GPU synchronize failed during upload release: {e}");
             }
         }
@@ -974,22 +974,20 @@ impl WgpuContext {
     /// As [`poll_until_done`](Self::poll_until_done). On error the work is
     /// not treated as finished.
     pub(crate) fn poll_until(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
-        self.poll_until_inner(done, false)
+        self.poll_until_inner(done, Some(TrimMode::Cycle))
     }
 
     fn poll_until_inner(
         &self,
         done: impl Fn() -> bool,
-        trim_to_cap: bool,
+        trim: Option<TrimMode>,
     ) -> Result<(), ReadbackError> {
         self.poll_until_done(done)?;
         // Callers wait for the last submitted work, so that poll let wgpu
         // destroy every buffer dropped before it.
         self.memory().gpu_reclaimed();
-        if trim_to_cap {
-            self.release_idle_buffers_to_cap();
-        } else {
-            self.release_idle_buffers_after_cycle();
+        if let Some(mode) = trim {
+            self.poll_if_dropped(self.pool.trim(mode));
         }
         if let Some(timer) = &self.timer {
             timer.collect();
@@ -1075,7 +1073,7 @@ impl WgpuContext {
         self.flush();
         let memory = self.memory();
         self.poll_until_done(|| memory.completed_serial() >= mark)?;
-        self.release_idle_buffers_after_wait();
+        self.poll_if_dropped(self.pool.trim(TrimMode::Wait));
         Ok(())
     }
 
@@ -1116,7 +1114,7 @@ impl WgpuContext {
             let tracker = memory.clone();
             self.queue
                 .on_submitted_work_done(move || tracker.gpu_completed(serial));
-            self.release_idle_buffers();
+            self.poll_if_dropped(self.pool.trim(TrimMode::Submit));
         }
     }
 
@@ -1128,20 +1126,8 @@ impl WgpuContext {
         }
     }
 
-    fn release_idle_buffers(&self) {
-        self.poll_if_dropped(self.pool.trim());
-    }
-
     pub(crate) fn release_idle_buffers_after_cycle(&self) {
-        self.poll_if_dropped(self.pool.trim_after_cycle());
-    }
-
-    fn release_idle_buffers_after_wait(&self) {
-        self.poll_if_dropped(self.pool.trim_after_wait());
-    }
-
-    fn release_idle_buffers_to_cap(&self) {
-        self.poll_if_dropped(self.pool.trim_to_cap());
+        self.poll_if_dropped(self.pool.trim(TrimMode::Cycle));
     }
 
     /// Polls the device without blocking. Each poll runs wgpu's device

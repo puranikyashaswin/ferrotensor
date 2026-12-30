@@ -84,7 +84,7 @@ pub struct MemoryReport {
     pub peak_total_bytes: u64,
     /// The same, over all phases so far.
     pub overall_peak_total_bytes: u64,
-    /// Most bytes the buffer pool keeps for reuse.
+    /// Base cap on freed buffers the pool keeps across synchronisations, shape changes, or untouched cycles.
     pub pool_cap_bytes: u64,
 }
 

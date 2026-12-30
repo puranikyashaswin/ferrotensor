@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
-/// Default base cap on the bytes a pool keeps idle across explicit
-/// synchronisations, shape changes, or untouched cycles (128 MiB).
-/// [`BufferPool::set_max_pooled_bytes`] sets an explicit cap applied at every
-/// trim; no environment variable or command-line flag does.
+/// Default cap on the bytes a pool keeps for reuse (128 MiB), for every
+/// model and GPU; active-cycle working-set buffers stay pooled between
+/// consecutive steps until a shape change, an untouched cycle, or an explicit
+/// synchronize. [`BufferPool::set_max_pooled_bytes`] gives a pool an explicit
+/// cap applied at every trim; no environment variable or CLI flag does.
 ///
 /// Measured on one NVIDIA L4 (Vulkan) with the small-block memory hint: LoRA
 /// training of SmolLM2-1.7B and Qwen2.5-0.5B held less GPU memory at this cap
@@ -58,6 +59,18 @@ const MAX_REUSE_RATIO: u64 = 2;
 /// buffer is not pinned to a much smaller tensor under length grouping.
 const TIGHT_REUSE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Submissions without a readback or wait before the pool advances its cycle
+/// on its own, bounding idle memory for submit-only loops.
+const MAX_SUBMITS_WITHOUT_CYCLE: u32 = 64;
+
+#[derive(Clone, Copy)]
+pub(crate) enum TrimMode {
+    Submit,
+    Cycle,
+    Wait,
+    ToCap,
+}
+
 /// The largest idle buffer, in bytes, that may serve a request of size class
 /// `class` when none of the class itself is idle.
 fn max_reuse_size(class: u64) -> u64 {
@@ -102,19 +115,13 @@ pub fn size_class(requested: u64) -> u64 {
 ///
 /// # Cap, working-set retention and overflow
 ///
-/// With the default cap (`DEFAULT_MAX_POOLED_BYTES`), buffers returned during
-/// the most recent readback or micro-batch cycle stay pooled for the next
-/// cycle, served lowest creation rank first so steady-state steps hit cached
-/// bind groups. On a miss in a new cycle, completed buffers from earlier
-/// cycles are trimmed down to `max_pooled_bytes` before allocating a new
-/// buffer; buffers untouched for a full cycle are trimmed at cycle boundaries,
-/// and explicit [`WgpuContext::synchronize`](crate::WgpuContext::synchronize)
-/// or [`set_max_pooled_bytes`](Self::set_max_pooled_bytes) trim immediately.
-///
-/// With *overflow* on (the default), buffers returned beyond the cap stay
-/// reusable until the GPU finishes the work recorded before they were
-/// returned. With overflow off, buffers beyond `max_pooled_bytes` are dropped
-/// as they are returned.
+/// Under the default cap (`DEFAULT_MAX_POOLED_BYTES`), buffers returned in the
+/// active readback or micro-batch cycle stay pooled for the next cycle (lowest
+/// creation rank first so steady-state steps hit cached bind groups). Completed
+/// earlier-cycle buffers trim to `max_pooled_bytes` before a new-cycle miss,
+/// after an untouched cycle, or on `synchronize()` / `set_max_pooled_bytes`.
+/// With *overflow* on (default), buffers returned beyond the cap stay reusable
+/// until their GPU work finishes; with overflow off they drop on return.
 pub struct BufferPool {
     buffers: Mutex<PoolState>,
     usage: BufferUsages,
@@ -144,22 +151,12 @@ struct PoolState {
     lists: FreeLists<Arc<Buffer>>,
     next_rank: u64,
     cycle: u64,
-    cycle_created_bytes: u64,
-    /// False once no idle buffer from an earlier cycle (`last_cycle < cycle`)
-    /// remains in `lists`, avoiding repeated polls on misses when only
-    /// current-cycle buffers (such as post-readback weight grads) are idle.
-    prior_cycle_idle: bool,
+    cycle_created: bool,
+    prior_cycle_count: usize,
+    submits_since_cycle: u32,
     max_pooled_bytes: u64,
     explicit_cap: bool,
     overflow: bool,
-}
-
-impl PoolState {
-    fn next_rank(&mut self) -> u64 {
-        let rank = self.next_rank;
-        self.next_rank = self.next_rank.wrapping_add(1);
-        rank
-    }
 }
 
 struct IdleEntry<B> {
@@ -186,25 +183,41 @@ impl<B> Default for FreeLists<B> {
 }
 
 impl<B> FreeLists<B> {
-    /// The lowest-rank idle buffer of exactly `size` bytes, with its rank.
-    fn take(&mut self, size: u64) -> Option<(u64, B)> {
+    fn count(&self, max_cycle: Option<u64>) -> usize {
+        self.free
+            .values()
+            .flatten()
+            .filter(|e| max_cycle.is_none_or(|c| e.last_cycle <= c))
+            .count()
+    }
+
+    fn take_entry(&mut self, size: u64) -> Option<IdleEntry<B>> {
         let list = self.free.get_mut(&size)?;
         let entry = list.pop()?;
         if list.is_empty() {
             self.free.remove(&size);
         }
         self.pooled_bytes -= size;
-        Some((entry.rank, entry.buffer))
+        Some(entry)
     }
 
-    /// The lowest-rank idle buffer of the smallest size from `size` to `max`
-    /// bytes that has one, with that size and its rank.
-    fn take_up_to(&mut self, size: u64, max: u64) -> Option<(u64, u64, B)> {
+    #[cfg(test)]
+    fn take(&mut self, size: u64) -> Option<(u64, B)> {
+        self.take_entry(size).map(|e| (e.rank, e.buffer))
+    }
+
+    fn take_entry_up_to(&mut self, size: u64, max: u64) -> Option<(u64, IdleEntry<B>)> {
         if size > max {
             return None;
         }
         let found = *self.free.range(size..=max).next()?.0;
-        self.take(found).map(|(rank, buffer)| (found, rank, buffer))
+        self.take_entry(found).map(|e| (found, e))
+    }
+
+    #[cfg(test)]
+    fn take_up_to(&mut self, size: u64, max: u64) -> Option<(u64, u64, B)> {
+        self.take_entry_up_to(size, max)
+            .map(|(sz, e)| (sz, e.rank, e.buffer))
     }
 
     fn put(&mut self, size: u64, serial: u64, last_cycle: u64, rank: u64, buffer: B) {
@@ -228,81 +241,52 @@ impl<B> FreeLists<B> {
     }
 
     /// Removes completed idle buffers (`serial <= done`) matching optional
-    /// `max_cycle` (`last_cycle <= max_cycle`), oldest cycle and submission
-    /// first and highest rank first within a submission, until at most `max`
-    /// bytes remain. Returns `(dropped, remaining_matching)` where
-    /// `remaining_matching` is true if any entry matching `max_cycle` still
-    /// remains in `self` (either uncompleted or kept under `max`).
-    #[expect(
-        clippy::expect_used,
-        reason = "indices were collected from the current free lists before removal"
-    )]
+    /// `max_cycle` (`last_cycle <= max_cycle`), oldest cycle/submission and
+    /// highest rank first, until `<= max` bytes remain. Returns `(dropped, remaining_matching)`.
     fn trim_matching(
         &mut self,
         max: u64,
         done: u64,
         max_cycle: Option<u64>,
-    ) -> (Vec<(u64, B)>, bool) {
+    ) -> (Vec<(u64, B)>, usize) {
         if self.pooled_bytes <= max {
-            return (Vec::new(), !self.free.is_empty());
+            return (Vec::new(), self.count(max_cycle));
         }
-        let mut candidates: Vec<(u64, u64, Reverse<u64>, u64, usize)> = Vec::new();
-        let mut remaining_matching = false;
-        for (&size, list) in &self.free {
-            for (idx, entry) in list.iter().enumerate() {
-                if max_cycle.is_none_or(|c| entry.last_cycle <= c) {
-                    if entry.serial <= done {
-                        candidates.push((
-                            entry.last_cycle,
-                            entry.serial,
-                            Reverse(entry.rank),
-                            size,
-                            idx,
-                        ));
+        let (mut cand, mut rem) = (Vec::new(), 0usize);
+        for (&sz, list) in &self.free {
+            for (idx, e) in list.iter().enumerate() {
+                if max_cycle.is_none_or(|c| e.last_cycle <= c) {
+                    if e.serial <= done {
+                        cand.push((e.last_cycle, e.serial, Reverse(e.rank), sz, idx));
                     } else {
-                        remaining_matching = true;
+                        rem += 1;
                     }
                 }
             }
         }
-        if candidates.is_empty() {
-            return (Vec::new(), remaining_matching);
+        if cand.is_empty() {
+            return (Vec::new(), rem);
         }
-        candidates.sort_unstable();
-        let mut remaining = self.pooled_bytes;
-        let mut by_size: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        let mut selected = 0usize;
-        for (_, _, _, size, idx) in candidates {
-            if remaining <= max {
-                remaining_matching = true;
-                break;
-            }
-            by_size.entry(size).or_default().push(idx);
-            remaining -= size;
-            selected += 1;
+        cand.sort_unstable();
+        let (mut left, mut take) = (self.pooled_bytes, 0);
+        while take < cand.len() && left > max {
+            left -= cand[take].3;
+            take += 1;
         }
-        let mut out = Vec::with_capacity(selected);
-        for (size, mut indices) in by_size {
-            indices.sort_unstable();
-            let list = self.free.get_mut(&size).expect("listed size");
-            let mut drop_iter = indices.into_iter().peekable();
-            let mut kept = Vec::with_capacity(list.len());
-            for (idx, entry) in list.drain(..).enumerate() {
-                if drop_iter.peek() == Some(&idx) {
-                    drop_iter.next();
-                    self.pooled_bytes -= size;
-                    out.push((size, entry.buffer));
-                } else {
-                    kept.push(entry);
+        rem += cand.len() - take;
+        cand.truncate(take);
+        cand.sort_unstable_by_key(|a| Reverse((a.3, a.4)));
+        let mut out = Vec::with_capacity(take);
+        for (_, _, _, sz, idx) in cand {
+            if let Some(list) = self.free.get_mut(&sz) {
+                out.push((sz, list.remove(idx).buffer));
+                self.pooled_bytes -= sz;
+                if list.is_empty() {
+                    self.free.remove(&sz);
                 }
             }
-            if kept.is_empty() {
-                self.free.remove(&size);
-            } else {
-                *list = kept;
-            }
         }
-        (out, remaining_matching)
+        (out, rem)
     }
 
     fn drain(&mut self) -> Vec<(u64, B)> {
@@ -342,24 +326,19 @@ impl BufferPool {
         Self::new_with_context(usage, Arc::new(GpuCounters::default()), None)
     }
 
-    /// A pool wired to a [`WgpuContext`](crate::WgpuContext)'s shared counters
-    /// and cached `max_buffer_size` limit.
     pub(crate) fn new_with_context(
         usage: BufferUsages,
         counters: Arc<GpuCounters>,
-        max_buffer_size_limit: Option<u64>,
+        max_buffer_size: Option<u64>,
     ) -> Self {
-        let max_buffer_size = match max_buffer_size_limit {
-            Some(limit) => OnceLock::from(limit),
-            None => OnceLock::new(),
-        };
         Self {
             buffers: Mutex::new(PoolState {
                 lists: FreeLists::default(),
                 next_rank: 0,
                 cycle: 0,
-                cycle_created_bytes: 0,
-                prior_cycle_idle: false,
+                cycle_created: false,
+                prior_cycle_count: 0,
+                submits_since_cycle: 0,
                 max_pooled_bytes: DEFAULT_MAX_POOLED_BYTES,
                 explicit_cap: false,
                 overflow: true,
@@ -367,7 +346,7 @@ impl BufferPool {
             usage,
             tracker: Arc::new(MemoryTracker::new()),
             counters,
-            max_buffer_size,
+            max_buffer_size: max_buffer_size.map_or_else(OnceLock::new, OnceLock::from),
             bind_groups: Arc::new(BindGroupCache::default()),
             pins: OnceLock::new(),
             created: AtomicU64::new(0),
@@ -379,11 +358,16 @@ impl BufferPool {
         }
     }
 
-    fn poll_device(&self, device: &Device) {
+    fn poll_device(&self, device: &Device, wait: bool) {
         self.counters.device_polls.fetch_add(1, Relaxed);
         let started = self.counters.clock();
-        if let Err(e) = device.poll(wgpu::PollType::Poll) {
-            log::warn!("non-blocking device poll failed during buffer pool trim: {e}");
+        let kind = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        if let Err(e) = device.poll(kind) {
+            log::warn!("device poll failed during buffer pool maintenance: {e}");
         }
         GpuCounters::add_since(&self.counters.poll_nanos, started);
     }
@@ -414,14 +398,12 @@ impl BufferPool {
         }
     }
 
-    /// Batch version of [`let_go`](Self::let_go) evicting dropped buffers
-    /// under a single bind-group cache lock.
     fn let_go_dropped(&self, dropped: &[(u64, Arc<Buffer>)], awaiting_gpu: bool) {
         if dropped.is_empty() {
             return;
         }
         self.bind_groups
-            .evict_batch(dropped.iter().map(|(_, buffer)| buffer.as_ref()));
+            .evict_batch(dropped.iter().map(|(_, b)| b.as_ref()));
         let pins = self.pins.get();
         for (size, buffer) in dropped {
             self.tracker.pool_let_go(buffer.size());
@@ -436,8 +418,8 @@ impl BufferPool {
     }
 
     fn release_all(&self, state: &mut PoolState) {
-        state.cycle_created_bytes = 0;
-        state.prior_cycle_idle = false;
+        state.cycle_created = false;
+        state.prior_cycle_count = 0;
         let dropped = state.lists.drain();
         self.let_go_dropped(&dropped, true);
     }
@@ -458,7 +440,8 @@ impl BufferPool {
         }
     }
 
-    /// The most bytes of freed buffers the pool keeps
+    /// Base cap on freed buffers kept across synchronisations, shape changes,
+    /// untouched cycles, or every trim when set explicitly
     /// ([`DEFAULT_MAX_POOLED_BYTES`] unless changed).
     #[expect(
         clippy::unwrap_used,
@@ -521,109 +504,162 @@ impl BufferPool {
         self.reused.load(Relaxed)
     }
 
-    /// A free buffer for a tensor of `size` bytes together with its creation
-    /// rank: an idle one of the [`size_class`] of `size`, else the smallest
-    /// idle one within its reuse window, else a new one of that size.
+    fn finish_hit(
+        &self,
+        taken: u64,
+        rank: u64,
+        buffer: Arc<Buffer>,
+        exact: u64,
+    ) -> (Arc<Buffer>, u64) {
+        self.tracker.pool_take(taken);
+        self.reused.fetch_add(1, Relaxed);
+        self.note_bound(&buffer, exact);
+        (buffer, rank)
+    }
+
+    fn create_buffer_raw(&self, device: &Device, created: u64) -> Buffer {
+        let label = "Pooled Buffer";
+        self.pins
+            .get()
+            .and_then(|pins| pins.zeroed(label, created, self.usage))
+            .unwrap_or_else(|| {
+                device.create_buffer(&BufferDescriptor {
+                    label: Some(label),
+                    size: created,
+                    usage: self.usage,
+                    mapped_at_creation: false,
+                })
+            })
+    }
+
+    fn create_buffer_checked(&self, device: &Device, created: u64) -> Result<Buffer, wgpu::Error> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buf = self.create_buffer_raw(device, created);
+        pollster::block_on(scope.pop()).map_or(Ok(buf), Err)
+    }
+
     #[expect(
         clippy::unwrap_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.buffers.lock().unwrap()
+    }
+
+    fn drop_and_poll(&self, device: &Device, dropped: Vec<(u64, Arc<Buffer>)>) {
+        if !dropped.is_empty() {
+            self.let_go_dropped(&dropped, false);
+            drop(dropped);
+            self.poll_device(device, false);
+        }
+    }
+
+    fn reclaim_all_idle_on_oom(&self, device: &Device) {
+        let done = self.tracker.completed_serial();
+        let finished = self.lock().lists.trim_matching(0, done, None).0;
+        self.drop_and_poll(device, finished);
+        self.poll_device(device, true);
+        let rest = {
+            let mut st = self.lock();
+            st.cycle_created = false;
+            st.prior_cycle_count = 0;
+            st.lists.drain()
+        };
+        self.tracker.gpu_reclaimed();
+        self.drop_and_poll(device, rest);
+    }
+
+    fn try_create_with_oom_reclaim<E1, E2>(
+        &self,
+        device: &Device,
+        first: impl FnOnce() -> Result<Buffer, E1>,
+        retry: impl FnOnce() -> Result<Buffer, E2>,
+    ) -> Result<Buffer, E2> {
+        match first() {
+            Ok(buf) => Ok(buf),
+            Err(_) => {
+                self.reclaim_all_idle_on_oom(device);
+                retry()
+            }
+        }
+    }
+
+    fn needs_prior_trim(st: &PoolState) -> bool {
+        !st.explicit_cap
+            && st.cycle > 0
+            && st.prior_cycle_count > 0
+            && st.lists.pooled_bytes > st.max_pooled_bytes
+    }
+
+    /// A free buffer for `size` bytes with its creation rank: an idle one of
+    /// [`size_class`], else the smallest idle one in its reuse window, else a new one.
     pub fn get_with_rank(&self, device: &Device, size: u64) -> (Arc<Buffer>, u64) {
-        let exact = wgpu_buffer_size(size);
-        let class = size_class(size);
-        let max_buffer_size = *self
+        let (exact, class) = (wgpu_buffer_size(size), size_class(size));
+        let max_buf = *self
             .max_buffer_size
             .get_or_init(|| device.limits().max_buffer_size);
-        let created = if class <= max_buffer_size {
-            class
-        } else {
-            exact
-        };
-        let take_idle = |state: &mut PoolState| {
-            state
+        let created = if class <= max_buf { class } else { exact };
+        let take_idle = |st: &mut PoolState| {
+            let (taken, e) = st
                 .lists
-                .take(class)
-                .map(|(rank, buffer)| (class, rank, buffer))
-                .or_else(|| {
-                    (class != exact)
-                        .then(|| state.lists.take(exact).map(|(r, b)| (exact, r, b)))
-                        .flatten()
-                })
-                .or_else(|| state.lists.take_up_to(class, max_reuse_size(class)))
+                .take_entry(class)
+                .map(|e| (class, e))
+                .or_else(|| st.lists.take_entry(exact).map(|e| (exact, e)))
+                .or_else(|| st.lists.take_entry_up_to(class, max_reuse_size(class)))?;
+            if e.last_cycle < st.cycle {
+                st.prior_cycle_count = st.prior_cycle_count.saturating_sub(1);
+            }
+            Some((taken, e.rank, e.buffer))
         };
         let evicted = {
-            let mut state = self.buffers.lock().unwrap();
-            if let Some((taken, rank, buffer)) = take_idle(&mut state) {
-                drop(state);
-                self.tracker.pool_take(taken);
-                self.reused.fetch_add(1, Relaxed);
-                self.note_bound(&buffer, exact);
-                return (buffer, rank);
+            let mut st = self.lock();
+            if let Some((t, r, b)) = take_idle(&mut st) {
+                drop(st);
+                return self.finish_hit(t, r, b, exact);
             }
-            if !state.explicit_cap
-                && state.cycle > 0
-                && state.prior_cycle_idle
-                && state.lists.pooled_bytes > state.max_pooled_bytes
-            {
-                drop(state);
-                // Refresh completed_serial() before trimming (e.g. right after
-                // PendingReadback::finish resolved map_async).
-                self.poll_device(device);
-                state = self.buffers.lock().unwrap();
-                if let Some((taken, rank, buffer)) = take_idle(&mut state) {
-                    drop(state);
-                    self.tracker.pool_take(taken);
-                    self.reused.fetch_add(1, Relaxed);
-                    self.note_bound(&buffer, exact);
-                    return (buffer, rank);
+            if Self::needs_prior_trim(&st) {
+                drop(st);
+                self.poll_device(device, false);
+                st = self.lock();
+                if let Some((t, r, b)) = take_idle(&mut st) {
+                    drop(st);
+                    return self.finish_hit(t, r, b, exact);
                 }
             }
-            state.cycle_created_bytes = state.cycle_created_bytes.saturating_add(created);
-            if !state.explicit_cap
-                && state.cycle > 0
-                && state.prior_cycle_idle
-                && state.lists.pooled_bytes > state.max_pooled_bytes
-            {
-                let completed = self.tracker.completed_serial();
-                let max = state.max_pooled_bytes;
-                let prev_cycle = state.cycle - 1;
-                let (dropped, still_prior) =
-                    state.lists.trim_matching(max, completed, Some(prev_cycle));
-                state.prior_cycle_idle = still_prior;
+            st.cycle_created = true;
+            if Self::needs_prior_trim(&st) {
+                let (max, prev) = (st.max_pooled_bytes, st.cycle - 1);
+                let (dropped, still) =
+                    st.lists
+                        .trim_matching(max, self.tracker.completed_serial(), Some(prev));
+                st.prior_cycle_count = still;
                 dropped
             } else {
                 Vec::new()
             }
         };
-        if !evicted.is_empty() {
-            self.let_go_dropped(&evicted, false);
-            drop(evicted);
-            self.poll_device(device);
-        }
-
+        self.drop_and_poll(device, evicted);
         self.created.fetch_add(1, Relaxed);
         let started = self
             .time_creates
             .load(Relaxed)
             .then(std::time::Instant::now);
-        let label = "Pooled Buffer";
-        let pinned = self
-            .pins
-            .get()
-            .and_then(|pins| pins.zeroed(label, created, self.usage));
-        let buffer = Arc::new(pinned.unwrap_or_else(|| {
-            device.create_buffer(&BufferDescriptor {
-                label: Some(label),
-                size: created,
-                usage: self.usage,
-                mapped_at_creation: false,
-            })
-        }));
+        let Ok(raw) = self.try_create_with_oom_reclaim(
+            device,
+            || self.create_buffer_checked(device, created),
+            || Ok::<_, std::convert::Infallible>(self.create_buffer_raw(device, created)),
+        );
+        let buffer = Arc::new(raw);
         if let Some(started) = started {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.create_nanos.fetch_add(nanos, Relaxed);
         }
-        let rank = self.buffers.lock().unwrap().next_rank();
+        let rank = {
+            let mut st = self.lock();
+            let r = st.next_rank;
+            st.next_rank = r.wrapping_add(1);
+            r
+        };
         self.tracker.pool_created(buffer.size());
         self.note_bound(&buffer, exact);
         (buffer, rank)
@@ -695,69 +731,47 @@ impl BufferPool {
         self.tracker.pool_put(size);
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "lock poisoning means another thread panicked while holding the lock"
-    )]
     pub(crate) fn reset_cycle_created(&self) {
-        self.buffers.lock().unwrap().cycle_created_bytes = 0;
+        self.lock().cycle_created = false;
     }
 
-    /// Drops completed idle buffers outside the active cycle working set (or
-    /// above `max_pooled_bytes` when an explicit cap is set).
-    pub(crate) fn trim(&self) -> usize {
-        self.trim_inner(false, false, false)
-    }
-
-    /// Advances the cycle counter and drops completed idle buffers untouched
-    /// across a full cycle (or above `max_pooled_bytes` under an explicit cap).
-    pub(crate) fn trim_after_cycle(&self) -> usize {
-        self.trim_inner(true, false, false)
-    }
-
-    /// Advances the cycle counter after waiting on an earlier micro-batch:
-    /// trims all completed idle buffers down to `max_pooled_bytes` if the
-    /// overlapping micro-batch created any new buffer, else keeps the active
-    /// cycle working set and trims buffers untouched for a full cycle.
-    pub(crate) fn trim_after_wait(&self) -> usize {
-        self.trim_inner(true, false, true)
-    }
-
-    /// Drops completed idle buffers down to [`max_pooled_bytes`](Self::max_pooled_bytes)
-    /// on an explicit synchronisation.
-    pub(crate) fn trim_to_cap(&self) -> usize {
-        self.trim_inner(false, true, false)
-    }
-
-    #[expect(
-        clippy::unwrap_used,
-        reason = "lock poisoning means another thread panicked while holding the lock"
-    )]
-    fn trim_inner(
-        &self,
-        advance_cycle: bool,
-        force_cap: bool,
-        trim_if_shape_changed: bool,
-    ) -> usize {
+    pub(crate) fn trim(&self, mode: TrimMode) -> usize {
         let completed = self.tracker.completed_serial();
         let dropped = {
-            let mut state = self.buffers.lock().unwrap();
-            let shape_changed = trim_if_shape_changed && state.cycle_created_bytes > 0;
-            if advance_cycle {
-                state.cycle = state.cycle.saturating_add(1);
-                state.cycle_created_bytes = 0;
-                state.prior_cycle_idle = !state.lists.free.is_empty();
+            let mut st = self.lock();
+            let force_cap = matches!(mode, TrimMode::ToCap);
+            let advance = match mode {
+                TrimMode::Cycle | TrimMode::Wait => true,
+                TrimMode::ToCap => false,
+                TrimMode::Submit => {
+                    st.submits_since_cycle = st.submits_since_cycle.saturating_add(1);
+                    st.submits_since_cycle >= MAX_SUBMITS_WITHOUT_CYCLE
+                }
+            };
+            if advance || force_cap {
+                st.submits_since_cycle = 0;
             }
-            let max = state.max_pooled_bytes;
-            if force_cap || state.explicit_cap || shape_changed {
-                let (dropped, _) = state.lists.trim_matching(max, completed, None);
-                dropped
-            } else if let Some(stale_cycle) = state.cycle.checked_sub(2) {
-                let (dropped, _) = state.lists.trim_matching(max, completed, Some(stale_cycle));
-                dropped
+            let shape_changed = matches!(mode, TrimMode::Wait) && st.cycle_created;
+            if advance {
+                st.cycle = st.cycle.saturating_add(1);
+                st.cycle_created = false;
+                st.prior_cycle_count = st.lists.count(None);
+            }
+            let max = st.max_pooled_bytes;
+            let dropped = if force_cap || st.explicit_cap || shape_changed {
+                st.lists.trim_matching(max, completed, None).0
+            } else if let Some(stale) = st.cycle.checked_sub(2) {
+                st.lists.trim_matching(max, completed, Some(stale)).0
             } else {
                 Vec::new()
+            };
+            if !dropped.is_empty() {
+                st.prior_cycle_count = st
+                    .cycle
+                    .checked_sub(1)
+                    .map_or(0, |p| st.lists.count(Some(p)));
             }
+            dropped
         };
         self.let_go_dropped(&dropped, false);
         dropped.len()
@@ -844,7 +858,7 @@ mod tests {
         l.put(1024, 2, 1, 1, "cycle1_active");
         let (out, still_prior) = l.trim_matching(0, 2, Some(0));
         assert_eq!(out, vec![(1024, "cycle0_done")]);
-        assert!(!still_prior);
+        assert_eq!(still_prior, 0);
         assert_eq!(l.pooled_bytes, 1024);
         assert_eq!(l.take(1024), Some((1, "cycle1_active")));
     }
@@ -938,6 +952,50 @@ mod tests {
             l.take_up_to(big, max_reuse_size(big)),
             Some((big + big / 4, 3, "quarter big"))
         );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn oom_recovery_reclaims_idle_buffers_waits_and_retries_once() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let engine = crate::ComputeEngine::new(&ctx);
+        let six: Vec<_> = (0..6)
+            .map(|_| {
+                let t = crate::UnifiedTensor::empty(&ctx, &[8 << 20]);
+                engine.gradient_scale(&ctx, &t, 1.0);
+                t
+            })
+            .collect();
+        drop(six);
+        ctx.flush();
+        assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+        let (limit, req, tries) = (180 << 20u64, 48 << 20u64, std::cell::Cell::new(0usize));
+        let alloc = || {
+            tries.set(tries.get() + 1);
+            if ctx.pool.pooled_bytes() + req > limit {
+                return Err("oom");
+            }
+            ctx.pool
+                .create_buffer_checked(&ctx.device, req)
+                .map_err(|_| "wgpu")
+        };
+        assert_eq!(
+            ctx.pool
+                .try_create_with_oom_reclaim(&ctx.device, alloc, alloc)
+                .map(|b| b.size()),
+            Ok(req)
+        );
+        assert_eq!((tries.get(), ctx.pool.pooled_bytes()), (2, 0));
+        let fails = std::cell::Cell::new(0usize);
+        let fail = || {
+            fails.set(fails.get() + 1);
+            Err::<Buffer, _>("oom")
+        };
+        assert!(ctx
+            .pool
+            .try_create_with_oom_reclaim(&ctx.device, fail, fail)
+            .is_err());
+        assert_eq!(fails.get(), 2);
     }
 
     #[test]
