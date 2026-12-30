@@ -180,7 +180,8 @@ fn every_buffer_of_a_training_run_comes_back_to_the_pool() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_state_of_the_optimizer_gets_buffers_of_its_own_size() {
-    const MANY_ROWS: usize = 100;
+    // With these rows no idle buffer is as large as the state, some are larger.
+    const MANY_ROWS: usize = 130;
     let dir = TempDir::new("mixed-length-optimizer");
     write_tiny_llama(dir.path());
     let gpu = gpu();
