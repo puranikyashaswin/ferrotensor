@@ -55,7 +55,7 @@ def ticket_of(messages: list) -> tuple:
 
 
 class StandIn(ThreadingHTTPServer):
-    """Plays a scripted agent: perfect, talk, bad or think. `fault` "busy" fails the first request."""
+    """Plays a scripted agent: perfect, done, talk, bad, loop or think. `fault` "busy" fails the first request."""
 
     daemon_threads = True
     request_queue_size = 128
@@ -79,12 +79,16 @@ class StandIn(ThreadingHTTPServer):
         path = f"{folder}/{agent_jobs.source_name(ticket.module)}"
         if self.script == "talk":
             return "", TALK, []
+        if self.script == "loop":
+            return "", "", [("read_file", json.dumps({"path": path, "last_line": 5}))]
         if self.script == "bad":
             return ("", "", [BAD_CALLS[step]]) if step < len(BAD_CALLS) else ("", TALK, [])
         if step == 0:
             call = ("read_file", json.dumps({"path": path, "last_line": 5}))
         elif step == 1:
             call = ("edit_file", json.dumps({"path": path, "old_text": ticket.new, "new_text": ticket.old}))
+        elif self.script == "done":
+            return "", f"I repaired {path}.", []
         else:
             call = ("run_check", "{}")
         return "thought" if self.script == "think" else "", "", [call]
@@ -255,9 +259,44 @@ class Jobs(unittest.TestCase):
 
     def test_talk_only(self):
         server = StandIn("talk")
-        code, report, _ = run_jobs(server, "--turns", "3")
-        self.assertEqual((code, report["failed"], report["tickets_solved"], len(server.bodies)), (0, 0, 0, 3))
-        self.assertEqual([body["messages"][-1]["role"] for body in server.bodies], ["user"] * 3)
+        code, report, printed = run_jobs(server, "--turns", "6")
+        # The second reply without a call ends the ticket, long before --turns.
+        self.assertEqual((code, report["failed"], report["tickets_solved"], len(server.bodies)), (0, 0, 0, 2))
+        self.assertEqual((report["given_up"], report["repeated_replies"], report["stuck"]), (1, 1, 0))
+        self.assertEqual([body["messages"][-1]["role"] for body in server.bodies], ["user"] * 2)
+        self.assertIn("the check does not pass yet", server.bodies[1]["messages"][-1]["content"])
+        self.assertIn("equal to an earlier one of their job: 1 of 2 (50%); jobs stuck: 0, tickets given up: 1", printed)
+
+    def test_a_model_that_says_it_is_done_after_the_repair_is_not_told_otherwise(self):
+        server = StandIn("done")
+        code, report, _ = run_jobs(server, "--tickets", "2")
+        self.assertEqual((code, report["tickets_solved"], report["given_up"], len(server.bodies)), (0, 2, 0, 6))
+        self.assertNotIn("does not pass yet", json.dumps(server.bodies[-1]))
+
+    def test_the_same_reply_three_times_in_a_row_ends_the_job(self):
+        for tools in ("native", "text"):
+            with self.subTest(tools=tools):
+                server = StandIn("loop")
+                code, report, printed = run_jobs(server, "--tools", tools)
+                self.assertEqual((code, report["failed"], report["stuck"], len(server.bodies)), (1, 1, 1, 3))
+                self.assertEqual((report["repeated_replies"], report["whole_replies"]), (2, 3))
+                self.assertIn("stuck: the same reply 3 times in a row", printed)
+
+    def test_calls_that_differ_are_no_repeats(self):
+        _, report, _ = run_jobs(StandIn())
+        self.assertEqual((report["repeated_replies"], report["whole_replies"]), (0, 3))
+
+    def test_texts_hold_every_reply_and_whole_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "texts.jsonl"
+            path.write_text("old\n", encoding="utf-8")
+            with mock.patch.object(agent_jobs.Tools, "run", lambda *_: "x" * 90000):
+                _, report, _ = run_jobs(StandIn(), "--turns", "2", "--texts", str(path))
+            lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([line["kind"] for line in lines], ["reply", "tool"] * 2)
+        self.assertEqual(lines[1]["result"], "Tool result:\n" + "x" * 90000)
+        self.assertEqual([line["turn"] for line in lines], [1, 1, 2, 2])
+        self.assertNotIn("xxxx", report["file"])
 
     def test_broken_tool_calls_count_and_go_back_in_a_form_a_server_reads(self):
         server = StandIn("bad")
@@ -548,12 +587,19 @@ class ToolsOfAnAgent(unittest.TestCase):
     def test_a_list_pattern_of_many_stars_ends_at_once(self):
         (self.work / ("a" * 200)).write_text("", encoding="utf-8")
         started = time.perf_counter()
-        self.assertEqual(self.tools.call("list_files", {"pattern": "*a" * 40 + "*b"}), "Tool result:\n")
+        self.assertEqual(self.tools.call("list_files", {"pattern": "*a" * 40 + "*b"}),
+                         "Tool result:\nno file matches")
         self.assertLess(time.perf_counter() - started, 1)
 
     def test_list_files(self):
         self.assertEqual(self.tools.call("list_files", {"pattern": "text*"}), "Tool result:\nticket_01/textwrap.py")
         self.assertIn("ticket_01/check.py", self.tools.call("list_files", {}))
+        both = "Tool result:\nticket_01/check.py\nticket_01/textwrap.py"
+        for pattern in ("ticket_01/*", "./ticket_01/*", "ticket_01/", "ticket_01", "ticket_*/*.py"):
+            self.assertEqual(self.tools.call("list_files", {"pattern": pattern}), both, pattern)
+        for pattern in (".", "", "./"):
+            self.assertEqual(self.tools.call("list_files", {"pattern": pattern}), self.tools.call("list_files", {}))
+        self.assertEqual(self.tools.call("list_files", {"pattern": "ticket_02/*"}), "Tool result:\nno file matches")
 
     def test_the_check_cannot_be_changed(self):
         for path in ("ticket_01/check.py", "checks.py"):
