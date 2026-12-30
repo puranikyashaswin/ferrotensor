@@ -53,7 +53,8 @@
 //! the last rows. `--model 1.7B` or `--model 7B` times the seven products of a layer
 //! of SmolLM2 or Qwen2.5 of that size instead, in groups of 64 (`--group N` sets
 //! another size), on the tiles that multiply codes with every split up to 16;
-//! `--shared-input` lets the products of a pass prepare their input once.
+//! `--shared-input` lets the products of a pass prepare their input once. `1.7B-joined`
+//! and `7B-joined` time q, k, v as one product and gate, up as one.
 //!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
@@ -633,6 +634,14 @@ const Q4_7B_WEIGHTS: [(&str, usize, usize); 4] = [
     ("mlp down", 18_944, 3584),
 ];
 
+/// The products of [`Q4_1_7B_WEIGHTS`] on one input as one product each.
+const Q4_1_7B_JOINED: [(&str, usize, usize); 2] =
+    [("attn q+k+v", 2048, 6144), ("mlp gate+up", 2048, 16_384)];
+
+/// Those of [`Q4_7B_WEIGHTS`].
+const Q4_7B_JOINED: [(&str, usize, usize); 2] =
+    [("attn q+k+v", 3584, 4608), ("mlp gate+up", 3584, 37_888)];
+
 /// A kernel `--q4-blocks` times.
 #[derive(Clone, Copy)]
 enum BlockKernel {
@@ -735,6 +744,8 @@ fn q4_blocks_main(o: &Options) {
         None => &Q4_BLOCK_WEIGHTS,
         Some("1.7B") => &Q4_1_7B_WEIGHTS,
         Some("7B") => &Q4_7B_WEIGHTS,
+        Some("1.7B-joined") => &Q4_1_7B_JOINED,
+        Some("7B-joined") => &Q4_7B_JOINED,
         Some(other) => panic!("--q4-blocks has no model {other}"),
     };
     for &(name, k, n) in weights {
