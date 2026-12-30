@@ -1,9 +1,8 @@
 //! The reading of a reply that may hold tool calls, while it arrives.
 
 use super::tools::{CallSyntax, ToolForm};
-use super::Value;
 use serde::de::IgnoredAny;
-use serde_json::Deserializer;
+use serde_json::{Deserializer, Value};
 use std::collections::HashMap;
 
 /// The tag before a call, for a model that writes its calls in tags.
@@ -32,19 +31,19 @@ impl OfferedTools {
     #[must_use]
     pub fn new(tools: &Value) -> Self {
         let mut functions = HashMap::new();
-        for tool in tools.as_list().unwrap_or_default() {
+        for tool in tools.as_array().into_iter().flatten() {
             let function = tool.get("function").unwrap_or(tool);
             let Some(name) = function.get("name").and_then(Value::as_str) else {
                 continue;
             };
             let mut types = HashMap::new();
             let properties = function.get("parameters").and_then(|p| p.get("properties"));
-            if let Some(Value::Dict(properties)) = properties {
-                for (key, schema) in properties.iter() {
+            if let Some(Value::Object(properties)) = properties {
+                for (key, schema) in properties {
                     let kind = match schema.get("type") {
-                        Some(Value::Str(kind)) => Some(kind.to_string()),
+                        Some(Value::String(kind)) => Some(kind.clone()),
                         // `["string", "null"]` is a string for our purpose.
-                        Some(Value::List(kinds)) => kinds
+                        Some(Value::Array(kinds)) => kinds
                             .iter()
                             .filter_map(Value::as_str)
                             .find(|kind| *kind != "null")
@@ -52,7 +51,7 @@ impl OfferedTools {
                         _ => None,
                     };
                     if let Some(kind) = kind {
-                        types.insert(key.to_string(), kind);
+                        types.insert(key.clone(), kind);
                     }
                 }
             }
@@ -83,7 +82,7 @@ impl OfferedTools {
 
 /// `text` as a JSON string.
 fn json_string(text: &str) -> String {
-    serde_json::Value::from(text).to_string()
+    Value::from(text).to_string()
 }
 
 /// One tool call of a reply.
@@ -99,8 +98,12 @@ pub struct ToolCall {
 /// A piece of a reply: text for the reader, or a tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplyPiece {
-    /// Text of the answer.
+    /// Text of the answer, as the model wrote it.
     Text(String),
+    /// The white space before a call that follows at once. The templates write
+    /// it themselves, so it is no part of the answer, but a stop string may
+    /// stand in it.
+    Space(String),
     /// A whole call.
     Call(ToolCall),
 }
@@ -109,14 +112,13 @@ pub enum ReplyPiece {
 ///
 /// Text goes out as soon as it cannot be the start of a call. A call comes out
 /// whole, once its JSON is known to be good: what turns out to be no call comes
-/// back as the text that it was, and a part of the arguments could not be taken
-/// back. The content loses the white space at its two ends and before a call,
-/// which the templates write themselves when the reply goes back to the model.
+/// back as the text that it was, byte for byte, and a part of the arguments
+/// could not be taken back.
 ///
 /// Tagged calls are taken with any name. JSON without tags is a call only when
 /// it stands on a line of its own or in a code block, names a function that the
-/// request offers and has nothing but the parts of a call. A list of such
-/// objects is as many calls.
+/// request offers and has nothing but the parts of a call, in any order. A list
+/// of such objects is as many calls.
 #[derive(Debug)]
 pub struct ReplyReader {
     syntax: CallSyntax,
@@ -125,8 +127,11 @@ pub struct ReplyReader {
     /// Text that has not gone out yet, from the start of what `place` names.
     buffer: String,
     place: Place,
-    /// White space at the start of the reply or after a call is dropped.
-    skip_space: bool,
+    /// The white space before what `place` names, unless that is text. It is
+    /// text again when no call comes of it.
+    space: String,
+    /// Nothing but white space came since the last call.
+    after_call: bool,
     /// A thought can only open the reply.
     may_think: bool,
     /// Only white space stands before the buffer on its line.
@@ -192,7 +197,8 @@ impl ReplyReader {
             } else {
                 Place::Text
             },
-            skip_space: true,
+            space: String::new(),
+            after_call: false,
             may_think: !in_thought && !turn.ends_with(THOUGHT_CLOSE),
             line_start: true,
             block: CodeBlock::None,
@@ -207,12 +213,6 @@ impl ReplyReader {
         self.ended
     }
 
-    /// Whether the text so far ends inside a call.
-    #[must_use]
-    pub fn in_call(&self) -> bool {
-        matches!(self.place, Place::Tagged(_) | Place::Untagged { .. })
-    }
-
     /// Takes the next text of the reply and returns what is ready.
     pub fn push(&mut self, text: &str) -> Vec<ReplyPiece> {
         let mut pieces = Vec::new();
@@ -223,19 +223,22 @@ impl ReplyReader {
         pieces
     }
 
-    /// Ends the reply and returns what was held back.
-    pub fn finish(&mut self) -> Vec<ReplyPiece> {
+    /// Ends the reply and returns what was held back. `cut_off` says that a
+    /// limit ended it and not the model: then a call without its closing tag is
+    /// not whole.
+    pub fn finish(&mut self, cut_off: bool) -> Vec<ReplyPiece> {
         let mut pieces = Vec::new();
         while !self.buffer.is_empty() || !matches!(self.place, Place::Text | Place::Thought) {
             let rest = std::mem::take(&mut self.buffer);
             match std::mem::replace(&mut self.place, Place::Text) {
-                Place::Thought => add_text(&mut pieces, &rest),
-                Place::Text => add_text(&mut pieces, rest.trim_end()),
-                Place::Untagged { before, .. } => add_text(&mut pieces, &format!("{before}{rest}")),
+                Place::Text if self.after_call && rest.trim_start().is_empty() => {}
+                Place::Text | Place::Thought => add_text(&mut pieces, &rest),
+                Place::Untagged { before, .. } => {
+                    self.not_a_call(&mut pieces, &format!("{before}{rest}"));
+                }
                 Place::Tagged(scan) => {
-                    // The model may end its turn without the closing tag.
                     if let Scan::End(end) = scan.found {
-                        if CALL_CLOSE.starts_with(rest[end..].trim()) {
+                        if !cut_off && CALL_CLOSE.starts_with(rest[end..].trim()) {
                             if let Some(calls) = json_calls(&rest[..end]) {
                                 self.add_calls(&mut pieces, calls, 0);
                                 continue;
@@ -246,7 +249,7 @@ impl ReplyReader {
                         // More calls may follow the one that is broken.
                         at + CALL_CLOSE.len()
                     });
-                    add_text(&mut pieces, &format!("{CALL_OPEN}{}", &rest[..end]));
+                    self.not_a_call(&mut pieces, &format!("{CALL_OPEN}{}", &rest[..end]));
                     self.buffer = rest[end..].to_owned();
                     while self.step(&mut pieces) {}
                 }
@@ -266,53 +269,71 @@ impl ReplyReader {
     }
 
     fn step_text(&mut self, pieces: &mut Vec<ReplyPiece>) -> bool {
-        if self.skip_space {
-            let spaces = self.buffer.len() - self.buffer.trim_start().len();
-            self.buffer.drain(..spaces);
-            if self.buffer.is_empty() {
-                return false;
-            }
-            self.skip_space = false;
-        }
         if self.may_think {
-            if self.buffer.starts_with(THOUGHT_OPEN) {
+            let start = self.buffer.trim_start();
+            if start.starts_with(THOUGHT_OPEN) {
                 self.may_think = false;
                 self.place = Place::Thought;
                 return true;
             }
-            if THOUGHT_OPEN.starts_with(&self.buffer) {
+            if THOUGHT_OPEN.starts_with(start) {
                 return false;
             }
             self.may_think = false;
         }
         match self.next_in_text() {
             Next::Text(end) => {
-                add_text(pieces, &self.buffer[..end]);
-                self.buffer.drain(..end);
+                self.release(pieces, end);
                 false
             }
             Next::Tag(at) => {
-                add_text(pieces, self.buffer[..at].trim_end());
-                self.buffer.drain(..at + CALL_OPEN.len());
+                self.hold_space(pieces, at);
+                self.buffer.drain(..CALL_OPEN.len());
                 self.place = Place::Tagged(ObjectScan::default());
                 true
             }
             Next::Object { text, object } => {
-                add_text(pieces, self.buffer[..text].trim_end());
+                self.hold_space(pieces, text);
                 self.place = Place::Untagged {
                     scan: ObjectScan::default(),
-                    before: self.buffer[text..object].to_owned(),
+                    before: self.buffer.drain(..object - text).collect(),
                 };
-                self.buffer.drain(..object);
                 true
             }
             Next::BlockEnd(at) => {
-                add_text(pieces, self.buffer[..at].trim_end());
-                self.buffer.drain(..at + FENCE.len());
-                self.skip_space = true;
+                if self.after_call && self.buffer[..at].trim_start().is_empty() {
+                    self.buffer.drain(..at);
+                } else {
+                    self.release(pieces, at);
+                }
+                self.buffer.drain(..FENCE.len());
                 true
             }
         }
+    }
+
+    /// Gives out the first `end` bytes of the buffer as text.
+    fn release(&mut self, pieces: &mut Vec<ReplyPiece>, end: usize) {
+        if end > 0 {
+            self.after_call = false;
+            add_text(pieces, &self.buffer[..end]);
+            self.buffer.drain(..end);
+        }
+    }
+
+    /// Gives out the text of the first `end` bytes of the buffer and keeps the
+    /// white space at its end, until it is known whether a call follows.
+    fn hold_space(&mut self, pieces: &mut Vec<ReplyPiece>, end: usize) {
+        let text = self.buffer[..end].trim_end().len();
+        self.release(pieces, text);
+        self.space = self.buffer.drain(..end - text).collect();
+    }
+
+    /// Gives back what was held, since it is no call.
+    fn not_a_call(&mut self, pieces: &mut Vec<ReplyPiece>, held: &str) {
+        self.after_call = false;
+        let space = std::mem::take(&mut self.space);
+        add_text(pieces, &format!("{space}{held}"));
     }
 
     /// Looks for the start of a call. `line_start` and `block` are left as they
@@ -406,7 +427,8 @@ impl ReplyReader {
     }
 
     /// Whether `text` starts with an object, or a list of objects, whose first
-    /// keys are those of a call, up to the name of a function that is offered.
+    /// keys are those of a call, up to its arguments or the name of a function
+    /// that is offered.
     fn object_head(&self, text: &str) -> Head {
         let text = text.strip_prefix('[').map_or(text, str::trim_start);
         if text.is_empty() {
@@ -437,6 +459,8 @@ impl ReplyReader {
                 }
                 ("type" | "id", Short::Whole(_, after)) => after.trim_start(),
                 ("type" | "id", Short::Open(_)) => return Head::Open,
+                // The name may stand last. It is looked at when the object is whole.
+                ("arguments" | "parameters", _) => return Head::Call,
                 _ => return Head::Other,
             };
             if rest.is_empty() {
@@ -455,7 +479,6 @@ impl ReplyReader {
             add_text(pieces, &self.buffer[..end]);
             self.buffer.drain(..end);
             self.place = Place::Text;
-            self.skip_space = false;
             self.line_start = true;
             return true;
         }
@@ -503,10 +526,9 @@ impl ReplyReader {
             Some(calls) => self.add_calls(pieces, calls, end),
             None => {
                 // A call that cannot be read stays visible as text.
-                add_text(pieces, &format!("{CALL_OPEN}{}", &self.buffer[..end]));
-                self.buffer.drain(..end);
+                let body: String = self.buffer.drain(..end).collect();
+                self.not_a_call(pieces, &format!("{CALL_OPEN}{body}"));
                 self.place = Place::Text;
-                self.skip_space = true;
                 self.line_start = true;
             }
         }
@@ -532,7 +554,8 @@ impl ReplyReader {
             }
             self.add_calls(pieces, calls, end);
         } else {
-            add_text(pieces, &format!("{before}{json}"));
+            let held = format!("{before}{json}");
+            self.not_a_call(pieces, &held);
             if in_block {
                 self.block = CodeBlock::Shown;
             }
@@ -546,10 +569,14 @@ impl ReplyReader {
     /// Gives out the calls that end at `end` in the buffer.
     fn add_calls(&mut self, pieces: &mut Vec<ReplyPiece>, calls: Vec<ToolCall>, end: usize) {
         let most = if self.one_call { 1 } else { calls.len() };
+        let space = std::mem::take(&mut self.space);
+        if !space.is_empty() {
+            pieces.push(ReplyPiece::Space(space));
+        }
         pieces.extend(calls.into_iter().take(most).map(ReplyPiece::Call));
         self.buffer.drain(..end);
         self.place = Place::Text;
-        self.skip_space = true;
+        self.after_call = true;
         self.line_start = true;
         if self.one_call {
             self.ended = true;
@@ -745,18 +772,19 @@ fn json_calls(text: &str) -> Option<Vec<ToolCall>> {
 /// Reads `{"name": NAME, "arguments": {...}}`. The arguments may be called
 /// `parameters`, or be left out, and Llama 3 also calls the name `function`.
 fn json_call(text: &str) -> Option<ToolCall> {
-    let members = members(text)?;
-    let value = |wanted: &str| members.iter().rev().find(|(key, _)| key == wanted);
+    let parts = members(text)?;
+    let value = |wanted: &str| parts.iter().rev().find(|(key, _)| key == wanted);
     let (_, name) = value("name").or_else(|| value("function"))?;
     let Ok(name) = serde_json::from_str::<String>(name) else {
         return None;
     };
     let arguments = value("arguments").or_else(|| value("parameters"));
     let arguments = arguments.map_or("{}", |(_, text)| *text);
-    (!name.is_empty() && arguments.starts_with('{')).then(|| ToolCall {
-        name,
-        arguments: arguments.to_owned(),
-    })
+    // Some models write the arguments as a string, as the API gives them out.
+    let arguments =
+        serde_json::from_str::<String>(arguments).unwrap_or_else(|_| arguments.to_owned());
+    let is_object = members(&arguments).is_some();
+    (!name.is_empty() && is_object).then_some(ToolCall { name, arguments })
 }
 
 /// Whether every object has its arguments and no key that a call does not have.
@@ -829,11 +857,12 @@ mod tests {
     ) -> (String, Vec<(String, String)>) {
         let mut reader = ReplyReader::new(form, tools(), prompt);
         let mut pieces: Vec<ReplyPiece> = parts.into_iter().flat_map(|p| reader.push(p)).collect();
-        pieces.extend(reader.finish());
+        pieces.extend(reader.finish(false));
         let (mut text, mut calls) = (String::new(), Vec::new());
         for piece in pieces {
             match piece {
                 ReplyPiece::Text(piece) => text.push_str(&piece),
+                ReplyPiece::Space(space) => assert_eq!(space.trim(), ""),
                 ReplyPiece::Call(call) => calls.push((call.name, call.arguments)),
             }
         }
@@ -864,7 +893,7 @@ mod tests {
         check(
             QWEN,
             &after_text,
-            "I look it up.",
+            "\nI look it up.",
             &[("get_weather", arguments)],
         );
         let two = format!(
@@ -888,7 +917,7 @@ mod tests {
             r#"{"id": 123456789012345678901, "x": 1.0,"text": "a } \" </tool_call> {\n"}"#;
         let call =
             format!("<tool_call>{{\"name\":\"edit\",\"arguments\":{arguments}}}</tool_call> Done.");
-        check(QWEN, &call, "Done.", &[("edit", arguments)]);
+        check(QWEN, &call, " Done.", &[("edit", arguments)]);
         // A tagged call may name a function that is not there: the client says so.
         let unknown = "<tool_call>{\"name\": \"nothing\"}</tool_call>";
         check(QWEN, unknown, "", &[("nothing", "{}")]);
@@ -917,6 +946,100 @@ mod tests {
         check(QWEN, "<tool_call>", "<tool_call>", &[]);
     }
 
+    /// A reply in which a call breaks off is its text, byte for byte.
+    fn check_broken_off(form: ToolForm, replies: &[&str]) {
+        for reply in replies {
+            check(form, reply, reply, &[]);
+        }
+    }
+
+    #[test]
+    fn a_call_in_tags_that_breaks_off_leaves_the_reply_as_it_was() {
+        check_broken_off(
+            QWEN,
+            &[
+                " Look:\n\n<tool_call>\n{\"name\": \"edit\", \"argu",
+                "a <tool_call> b\n",
+                "Look:\n <tool_call>\n{\"name\": \"edit\", 1}\n</tool_call> \n\n",
+                "\n\t\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn json_that_breaks_off_leaves_the_reply_as_it_was() {
+        for form in [QWEN, LLAMA] {
+            check_broken_off(
+                form,
+                &[
+                    "Look:\n{\"name\": \"get_time\", \"age\": 3}\n",
+                    "Look: \n\n  {\"name\": \"get_time\", \"argu",
+                    "Look:\n\n```json\n{\"name\": \"get_time\", \"arguments\": {\n",
+                    "\n<|python_tag|> {\"name\": \"get_time\"} \n",
+                    "{\"parameters\": {\"type\": \"object\"}, \"strict\": true}\n",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_that_breaks_off_leaves_the_reply_as_it_was() {
+        check_broken_off(
+            FUNCTION,
+            &[
+                "Look:\n\n<tool_call>\n<function=edit>\n<parameter=path>\na",
+                " x \n<tool_call>\nno function\n</tool_call>\n\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_call_without_its_closing_tag_is_taken_only_from_a_model_that_ended() {
+        let object = "{\"name\": \"get_time\", \"arguments\": {}}";
+        for end in ["", "\n", "\n</tool"] {
+            let reply = format!("\n<tool_call>{object}{end}");
+            let read = |cut_off| {
+                let mut reader = ReplyReader::new(QWEN, tools(), "");
+                assert_eq!(reader.push(&reply), []);
+                reader.finish(cut_off)
+            };
+            assert_eq!(read(true), [ReplyPiece::Text(reply.clone())]);
+            let ended = read(false);
+            assert!(matches!(
+                &ended[..],
+                [ReplyPiece::Space(_), ReplyPiece::Call(_)]
+            ));
+        }
+    }
+
+    #[test]
+    fn the_keys_of_a_call_may_stand_in_any_order() {
+        let arguments = r#"{"city": "a } \" b"}"#;
+        let call =
+            format!(r#"{{"parameters": {arguments}, "type": "function", "name": "get_weather"}}"#);
+        for form in [QWEN, LLAMA] {
+            check(form, &call, "", &[("get_weather", arguments)]);
+            check(
+                form,
+                &format!("```\n[{call}]\n```"),
+                "",
+                &[("get_weather", arguments)],
+            );
+        }
+        let other = call.replace("get_weather", "nothing");
+        check(QWEN, &other, &other, &[]);
+    }
+
+    #[test]
+    fn arguments_may_be_a_string_that_holds_an_object() {
+        let call = r#"{"name": "edit", "arguments": "{\"path\": \"a\"}"}"#;
+        check(QWEN, call, "", &[("edit", r#"{"path": "a"}"#)]);
+        let tagged = format!("<tool_call>{call}</tool_call>");
+        check(QWEN, &tagged, "", &[("edit", r#"{"path": "a"}"#)]);
+        let text = r#"{"name": "edit", "arguments": "path a"}"#;
+        check(QWEN, text, text, &[]);
+    }
+
     #[test]
     fn json_without_tags_is_read_in_the_forms_that_models_write() {
         // Greedy replies of Qwen2.5-Coder-1.5B-Instruct, whose template asks for tags.
@@ -929,8 +1052,10 @@ mod tests {
             check(form, block, "", &[("edit", path)]);
             let mixed =
                 format!("First the file.\n\n{block}\nThen the weather:\n{bare}\nThat is all.");
-            let text = "First the file.Then the weather:That is all.";
+            let text = "First the file.\nThen the weather:\nThat is all.";
             check(form, &mixed, text, &[("edit", path), ("get_weather", city)]);
+            let note = format!("```\n{bare}\nThe weather.\n```\n");
+            check(form, &note, "\nThe weather.\n\n", &[("get_weather", city)]);
             let two_in_a_block = format!("```\n{bare}\n{bare}\n```\n");
             check(form, &two_in_a_block, "", &[("get_weather", city); 2]);
         }
@@ -1001,6 +1126,7 @@ mod tests {
             let pieces = reader.push(text);
             let texts = pieces.iter().map(|piece| match piece {
                 ReplyPiece::Text(text) => text.as_str(),
+                ReplyPiece::Space(_) => "SPACE ",
                 ReplyPiece::Call(_) => "CALL",
             });
             texts.collect()
@@ -1013,8 +1139,9 @@ mod tests {
         assert_eq!(sent("o"), "\n```json\n{\"name\": \"go");
         assert_eq!(sent("\"}\n```\n{\"na"), "\"}\n```");
         assert_eq!(sent("me\": \"get_time\", \"arguments\": {"), "");
-        assert_eq!(sent("}}"), "CALL");
-        assert_eq!(sent("bye"), "bye");
+        assert_eq!(sent("}}"), "SPACE CALL");
+        assert_eq!(sent("\n"), "");
+        assert_eq!(sent("bye"), "\nbye");
     }
 
     #[test]
@@ -1058,10 +1185,11 @@ mod tests {
             name: "get_time".to_owned(),
             arguments: "{}".to_owned(),
         };
-        assert_eq!(pieces, [ReplyPiece::Call(time)]);
+        let space = ReplyPiece::Space("\n".to_owned());
+        assert_eq!(pieces, [space, ReplyPiece::Call(time)]);
         assert!(reader.ended());
         assert_eq!(reader.push(call), []);
-        assert_eq!(reader.finish(), []);
+        assert_eq!(reader.finish(false), []);
         // Also when the calls come as a list.
         let mut reader = ReplyReader::new(one_call, tools(), "");
         let time = ToolCall {

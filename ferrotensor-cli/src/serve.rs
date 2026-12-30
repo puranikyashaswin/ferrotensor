@@ -862,6 +862,7 @@ impl ChatRequest {
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let response_format_type = check_common_unsupported_fields(obj)?;
+        tools::parallel_calls(obj)?;
         let (prompt, tools) = match &defaults.template {
             Template::Chat(t) => {
                 check_chat_without_tools(obj)?;
@@ -878,7 +879,7 @@ impl ChatRequest {
             Template::Qwen4 => {
                 reject_non_text_response_format(response_format_type)?;
                 let (prompt, tools) = qwen4::prompt(obj, body)?;
-                (prompt, Some(tools))
+                (prompt, tools)
             }
         };
         let max_tokens = match (
@@ -958,6 +959,12 @@ impl StopFilter {
         }
         let release = self.pending.len() - self.held_len();
         self.pending.drain(..release).collect()
+    }
+
+    /// Whether a stop string ends in `delta`.
+    fn would_stop(&self, delta: &str) -> bool {
+        let text = format!("{}{delta}", self.pending);
+        crate::earliest_stop_text(&text, &self.stops).is_some()
     }
 
     /// The text still held back when the reply ends.
@@ -1441,6 +1448,12 @@ impl<'a> ReplyTransport<'a> {
                 ReplyPiece::Text(text) => {
                     self.push_answer(&text);
                 }
+                // No part of the answer, unless a stop string in it ends the reply.
+                ReplyPiece::Space(space) => {
+                    if self.filter.would_stop(&space) {
+                        self.push_answer(&space);
+                    }
+                }
                 ReplyPiece::Call(call) => self.push_tool_call(call.name, call.arguments),
             }
         }
@@ -1559,22 +1572,19 @@ impl<'a> ReplyTransport<'a> {
         completion_tokens: usize,
         max_new: usize,
     ) -> io::Result<()> {
-        let mut cut_call = false;
+        let why = |stopped| finish_reason(stopped, timed_out, completion_tokens, max_new);
+        let stopped = self.stopped();
         if let Some(mut reader) = self.reader.take() {
-            let in_call = reader.in_call();
-            let pieces = reader.finish();
-            cut_call = in_call && !matches!(pieces.last(), Some(ReplyPiece::Call(_)));
+            let pieces = reader.finish(why(stopped) == "length");
             self.push_pieces(pieces);
         }
         let tail = self.filter.finish();
         if let Some(io_error) = self.write_error.take() {
             return Err(io_error);
         }
-        let plain = finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new);
-        let reason = if self.calls.is_empty() || (cut_call && plain == "length") {
-            plain
-        } else {
-            "tool_calls"
+        let reason = match why(stopped || self.filter.stopped) {
+            "stop" if !self.calls.is_empty() => "tool_calls",
+            reason => reason,
         };
         if self.request.stream {
             self.ensure_stream_started();

@@ -13,8 +13,10 @@ FERROTENSOR_TOOL_PROMPT_CASES=FILE.
 """
 import datetime
 import json
+import re
 import sys
 
+import jinja2
 import transformers
 import transformers.utils.chat_template_utils as template_utils
 from transformers import AutoTokenizer
@@ -146,17 +148,22 @@ def template_messages(messages):
 
 
 def prompts(tokenizer, **template):
-    """The prompt of every request, or none where the template refuses it."""
+    """The prompt of every request, or the words with which the template refuses it."""
     out = {}
     for name, request in REQUESTS.items():
         tools = None if request.get("tool_choice") == "none" else request["tools"]
         try:
             out[name] = tokenizer.apply_chat_template(
                 template_messages(request["messages"]), tools=tools, tokenize=False, add_generation_prompt=True, **template)
-        except Exception as error:
-            print(f"{tokenizer.name_or_path}: {name}: {type(error).__name__}: {error}", file=sys.stderr)
-            out[name] = None
+        except jinja2.exceptions.TemplateError as error:
+            out[name] = {"refused": str(error)}
     return out
+
+
+def licence(folder):
+    """The licence that the model page names."""
+    found = re.search(r"^license: *(\S+)", open(f"{folder}/README.md", encoding="utf-8").read(), re.M)
+    return found and found[1]
 
 
 def main():
@@ -165,12 +172,12 @@ def main():
         name, revision = open(f"{folder}/.revision").read().split()
         tokenizer = AutoTokenizer.from_pretrained(folder)
         tokens = {k: v for k, v in tokenizer.special_tokens_map.items() if isinstance(v, str)}
-        models.append({"model": name, "revision": revision, "template": tokenizer.chat_template, "tokens": tokens,
+        models.append({"model": name, "revision": revision, "licence": licence(folder), "template": tokenizer.chat_template, "tokens": tokens,
                        "prompts": prompts(tokenizer)})
     if not models:
         sys.exit(__doc__)
     tokens = {"bos_token": "<|begin_of_text|>"}
-    models.append({"model": "a small template with JSON calls without tags", "revision": None, "template": IPYTHON,
+    models.append({"model": "a small template with JSON calls without tags", "revision": None, "licence": None, "template": IPYTHON,
                    "tokens": tokens, "prompts": prompts(tokenizer, chat_template=IPYTHON, **tokens)})
 
     def line(value):

@@ -58,30 +58,34 @@ pub(super) struct ReplyTools {
 }
 
 impl ReplyTools {
-    /// `form` for a request, which may ask for one call at most.
+    /// `form` and the tools of a request, which may ask for one call at most.
     ///
     /// # Errors
-    /// A 400 for `parallel_tool_calls` that is not true or false.
-    pub(super) fn new(
-        obj: &Map<String, Value>,
-        form: ToolForm,
-        offered: OfferedTools,
-    ) -> ApiResult<Self> {
-        let parallel = match field(obj, "parallel_tool_calls") {
-            None => true,
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| ApiError::invalid("parallel_tool_calls must be true or false"))?,
-        };
-        let one_call = form.one_call || !parallel;
-        let form = ToolForm { one_call, ..form };
-        Ok(Self { form, offered })
+    /// As [`parallel_calls`].
+    pub(super) fn new(obj: &Map<String, Value>, form: ToolForm) -> ApiResult<Self> {
+        let one_call = form.one_call || !parallel_calls(obj)?;
+        Ok(Self {
+            form: ToolForm { one_call, ..form },
+            offered: OfferedTools::new(field(obj, "tools").unwrap_or(&Value::Null)),
+        })
     }
 
     /// The reader for the reply to `prompt`.
     pub(super) fn reader(&self, prompt: &str) -> ReplyReader {
         ReplyReader::new(self.form, self.offered.clone(), prompt)
     }
+}
+
+/// Whether a reply may hold more than one call: `parallel_tool_calls`, by
+/// default true.
+///
+/// # Errors
+/// A 400 for a value that is not true or false.
+pub(super) fn parallel_calls(obj: &Map<String, Value>) -> ApiResult<bool> {
+    let given = field(obj, "parallel_tool_calls").map(Value::as_bool);
+    given
+        .unwrap_or(Some(true))
+        .ok_or_else(|| ApiError::invalid("parallel_tool_calls must be true or false"))
 }
 
 /// Whether the model may call the tools of a request: `tool_choice` "auto",
@@ -148,7 +152,10 @@ pub(super) fn prompt(
             let used = [
                 (offered, "tools"),
                 (called, "a message with a tool call or its answer"),
-                (may_call && obj.contains_key("tool_choice"), "tool_choice"),
+                (
+                    may_call && field(obj, "tool_choice").is_some(),
+                    "tool_choice",
+                ),
             ];
             return match used.into_iter().find(|(is_used, _)| *is_used) {
                 Some((_, what)) => Err(ApiError::invalid(format!(
@@ -172,10 +179,7 @@ pub(super) fn prompt(
     let prompt = template
         .render_chat(&parsed.messages, tools.as_ref())
         .map_err(|e| ApiError::invalid(e.to_string()))?;
-    let reply = match &tools {
-        Some(tools) => Some(ReplyTools::new(obj, form, OfferedTools::new(tools))?),
-        None => None,
-    };
+    let reply = offered.then(|| ReplyTools::new(obj, form)).transpose()?;
     Ok(Some((prompt, reply)))
 }
 
@@ -185,6 +189,7 @@ mod tests {
     use super::super::tests::{connected_pair, defaults, ids};
     use super::super::{ChatRequest, ReplyTransport, Template};
     use super::*;
+    use ferrotensor_loader::tokenizer::byte_level_tokenizer_json;
     use std::io::Read;
     use std::path::Path;
     use std::sync::Arc;
@@ -199,7 +204,11 @@ mod tests {
     const TOOL: &str = r#"{"type":"function","function":{"name":"f","strict":true,"description":"d","parameters":{"type":"object","properties":{}}}}"#;
 
     fn parse(template: &str, fields: &str) -> ApiResult<ChatRequest> {
-        let json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json().to_string();
+        parse_with(byte_level_tokenizer_json(), template, fields)
+    }
+
+    fn parse_with(tokenizer: Value, template: &str, fields: &str) -> ApiResult<ChatRequest> {
+        let json = tokenizer.to_string();
         let tokenizer = Tokenizer::from_json_text_with_config_and_templates(
             Path::new("test"),
             &json,
@@ -225,6 +234,7 @@ mod tests {
             "",
             r#","tools":[]"#,
             r#","tool_choice":"auto""#,
+            r#","tool_choice":null,"tools":null,"parallel_tool_calls":null"#,
             &format!(r#","tools":[{TOOL}],"tool_choice":"none""#),
         ] {
             let request = accepted(&format!("{user}{more}"));
@@ -266,12 +276,15 @@ mod tests {
             let tools = accepted(&with(value)).tools.expect("a reader");
             assert_eq!(tools.form.one_call, one_call, "{value}");
         }
-        let error = parse(WITH_TOOLS, &with("1")).expect_err("1");
-        assert!(
-            error.message.contains("parallel_tool_calls"),
-            "{}",
-            error.message
-        );
+        let plain = format!(r#""messages":[{USER}],"parallel_tool_calls":1"#);
+        for (template, fields) in [
+            (WITH_TOOLS, with("1")),
+            (WITH_TOOLS, plain.clone()),
+            (PLAIN, plain),
+        ] {
+            let error = parse(template, &fields).expect_err("1");
+            assert!(error.status == 400 && error.message.contains("parallel_tool_calls"));
+        }
     }
 
     #[test]
@@ -315,8 +328,25 @@ mod tests {
                 error.message
             );
         }
-        let plain = parse(PLAIN, &format!(r#""messages":[{USER}]"#)).unwrap();
-        assert_eq!((&*plain.prompt, plain.tools), ("<user>x<go>", None));
+        for more in ["", r#","tool_choice":null"#, r#","tool_choice":"none""#] {
+            let plain = parse(PLAIN, &format!(r#""messages":[{USER}]{more}"#)).expect(more);
+            assert_eq!((&*plain.prompt, plain.tools), ("<user>x<go>", None));
+        }
+    }
+
+    #[test]
+    fn a_tokenizer_that_drops_the_tags_of_a_call_is_named_as_the_reason() {
+        let mut tokenizer = byte_level_tokenizer_json();
+        let tag = |id: usize, tag: &str| {
+            serde_json::json!({"id": id, "content": tag, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true})
+        };
+        tokenizer["added_tokens"] = serde_json::json!([tag(259, CALL_OPEN), tag(260, CALL_CLOSE)]);
+        let fields = format!(r#""messages":[{USER}],"tools":[{TOOL}]"#);
+        let error = parse_with(tokenizer, WITH_TOOLS, &fields).expect_err("a special token");
+        assert!(error
+            .message
+            .ends_with("its tokenizer leaves <tool_call> out of a reply"));
     }
 
     /// What a client gets when the model writes `parts` in `tokens` of 9 tokens at most.
@@ -394,16 +424,26 @@ mod tests {
     fn a_call_that_is_cut_off_is_text_with_the_reason_length() {
         let cut = r#"<tool_call>{"name": "f", "argu"#;
         let (choice, _) = whole("", &["a ", cut], 9);
-        assert_eq!(choice["message"]["content"], format!("a{cut}"));
+        assert_eq!(choice["message"]["content"], format!("a {cut}"));
         assert_eq!(choice["finish_reason"], "length");
-        // Also after a call that is whole; one that ends with the last token is whole.
+        let in_the_tag = CALL.strip_suffix("ol_call>").unwrap();
+        let (choice, _) = whole("", &[in_the_tag], 9);
+        assert_eq!(choice["message"]["content"], in_the_tag);
+        assert_eq!(choice["finish_reason"], "length");
+        // Also after a call that is whole.
         let (choice, _) = whole("", &[CALL, cut], 9);
         assert_eq!(
             choice["message"]["tool_calls"].as_array().map(Vec::len),
             Some(1)
         );
         assert_eq!(choice["finish_reason"], "length");
-        assert_eq!(whole("", &[CALL], 9).0["finish_reason"], "tool_calls");
+        assert_eq!(whole("", &[CALL, " and"], 9).0["finish_reason"], "length");
+        // The model ended by itself.
+        let (choice, _) = whole("", &[in_the_tag], 8);
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        // The reply was over with its one call.
+        let one = r#","parallel_tool_calls":false"#;
+        assert_eq!(whole(one, &[CALL], 9).0["finish_reason"], "tool_calls");
     }
 
     #[test]
@@ -416,6 +456,16 @@ mod tests {
         let (choice, stopped) = whole(stop, &["one END", " two"], 4);
         assert_eq!(choice["message"]["content"], "one ");
         assert!(stopped && choice["finish_reason"] == "stop");
+        // The space before a call is left out of the answer, but a stop string in it counts.
+        let line_end = r#","stop":"\n""#;
+        for parts in [&["one ", "\n\n", CALL][..], &["one ", "\n"], &["one \ntwo"]] {
+            let (choice, _) = whole(line_end, parts, 4);
+            assert_eq!(choice["message"]["content"], "one ", "{parts:?}");
+            assert_eq!(choice["message"].get("tool_calls"), None);
+            assert_eq!(choice["finish_reason"], "stop");
+        }
+        let (choice, _) = whole("", &["one ", "\n\n", CALL], 4);
+        assert_eq!(choice["message"]["content"], "one");
     }
 
     #[test]

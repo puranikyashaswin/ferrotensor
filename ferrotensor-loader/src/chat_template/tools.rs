@@ -105,7 +105,7 @@ impl ChatTemplate {
                 CallSyntax::TaggedFunction,
             ]
             .into_iter()
-            .find(|syntax| reads_probe(*syntax, call, &tools))
+            .find(|syntax| reads_probe(*syntax, call))
         } else {
             syntax_of_example(&offered)
         };
@@ -185,14 +185,15 @@ fn difference<'a>(text: &'a str, other: &str) -> &'a str {
 
 /// Whether a reader of `syntax` finds in `call` the one call of the probe and
 /// nothing else.
-fn reads_probe(syntax: CallSyntax, call: &str, tools: &Value) -> bool {
+fn reads_probe(syntax: CallSyntax, call: &str) -> bool {
     let form = ToolForm {
         syntax,
         one_call: false,
     };
-    let mut reader = ReplyReader::new(form, OfferedTools::new(tools), "");
+    let offered = OfferedTools::new(&serde_json::json!([{ "name": PROBE }]));
+    let mut reader = ReplyReader::new(form, offered, "");
     let mut pieces = reader.push(call);
-    pieces.extend(reader.finish());
+    pieces.extend(reader.finish(false));
     let [ReplyPiece::Call(call)] = &pieces[..] else {
         return false;
     };
@@ -413,8 +414,15 @@ mod tests {
         model: String,
         template: String,
         tokens: BTreeMap<String, Value>,
-        /// The prompt of each request, or none when the template refuses it.
-        prompts: BTreeMap<String, Option<String>>,
+        /// The answer of the template to each request.
+        prompts: BTreeMap<String, Answer>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Answer {
+        Prompt(String),
+        Refusal { refused: String },
     }
 
     /// 22 December 2026, 13:45:07 UTC, the time of the script.
@@ -451,13 +459,15 @@ mod tests {
                     .and_then(|(messages, tools)| {
                         template.render_at(NOW, messages, tools, Vec::new())
                     });
-                match (want, got) {
-                    (Some(want), Ok(got)) if *want == got => {}
-                    (None, Err(_)) => {}
-                    (want, got) => wrong.push(format!(
-                        "{}: {name}\n  want {want:?}\n  got  {got:?}",
-                        model.model
-                    )),
+                let got = match got {
+                    Ok(prompt) => Answer::Prompt(prompt),
+                    Err(e) => Answer::Refusal {
+                        refused: e.to_string(),
+                    },
+                };
+                if *want != got {
+                    let model = &model.model;
+                    wrong.push(format!("{model}: {name}\n  want {want:?}\n  got  {got:?}"));
                 }
             }
         }
@@ -469,40 +479,43 @@ mod tests {
         compare(&released());
     }
 
-    /// The same for models whose templates cannot be in the repository.
-    #[test]
-    #[ignore = "needs FERROTENSOR_TOOL_PROMPT_CASES, a file of scripts/gen_tool_prompts.py"]
-    fn prompts_of_other_models_are_those_of_apply_chat_template() {
-        let path = std::env::var("FERROTENSOR_TOOL_PROMPT_CASES").expect("the path of the cases");
-        let cases = cases(Path::new(&path));
-        compare(&cases);
+    /// Compares the form that is found in each template with the one its model uses.
+    fn check_forms(cases: &Cases) {
         for model in &cases.models {
-            println!("{}: {:?}", model.model, model.template().tool_form());
+            let (syntax, one_call) = match &*model.model {
+                "Qwen/Qwen2.5-7B-Instruct"
+                | "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+                | "Qwen/Qwen3-0.6B"
+                | "ibm-granite/granite-4.1-3b"
+                // It leaves earlier calls out, so its instructions decide.
+                | "HuggingFaceTB/SmolLM3-3B" => (CallSyntax::TaggedJson, false),
+                "meta-llama/Llama-3.2-1B-Instruct"
+                | "a small template with JSON calls without tags" => (CallSyntax::BareJson, true),
+                other => panic!("the form of {other} is not known here"),
+            };
+            let found = model.template().tool_form();
+            assert_eq!(found, Ok(ToolForm { syntax, one_call }), "{}", model.model);
         }
     }
 
     #[test]
     fn the_form_of_a_call_is_found_from_the_template() {
-        let form = |syntax, one_call| ToolForm { syntax, one_call };
-        let want = [
-            ("Qwen/Qwen2.5-7B-Instruct", CallSyntax::TaggedJson, false),
-            ("Qwen/Qwen3-0.6B", CallSyntax::TaggedJson, false),
-            ("ibm-granite/granite-4.1-3b", CallSyntax::TaggedJson, false),
-            // It leaves earlier calls out, so its instructions decide.
-            ("HuggingFaceTB/SmolLM3-3B", CallSyntax::TaggedJson, false),
-            (
-                "a small template with JSON calls without tags",
-                CallSyntax::BareJson,
-                true,
-            ),
-        ];
-        let models = released().models;
-        assert_eq!(models.len(), want.len());
-        for (model, (name, syntax, one_call)) in models.iter().zip(want) {
-            assert_eq!(model.model, name);
-            let found = model.template().tool_form();
-            assert_eq!(found, Ok(form(syntax, one_call)), "{name}");
-        }
+        let cases = released();
+        assert_eq!(cases.models.len(), 5);
+        check_forms(&cases);
+    }
+
+    /// Both for models whose templates cannot be in the repository.
+    #[test]
+    #[ignore = "needs FERROTENSOR_TOOL_PROMPT_CASES, a file of scripts/gen_tool_prompts.py"]
+    fn templates_outside_the_repository_give_the_same_prompts() {
+        let Ok(path) = std::env::var("FERROTENSOR_TOOL_PROMPT_CASES") else {
+            println!("skipped: FERROTENSOR_TOOL_PROMPT_CASES is not set");
+            return;
+        };
+        let cases = cases(Path::new(&path));
+        compare(&cases);
+        check_forms(&cases);
     }
 
     fn form_of(template: &str) -> Result<ToolForm, String> {

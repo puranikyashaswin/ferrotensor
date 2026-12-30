@@ -430,8 +430,7 @@ mod tests {
     use super::super::CALL_FORM;
     use super::*;
     use ferrotensor_loader::chat_template::{
-        OfferedTools as Schemas, ReplyPiece as Piece, ReplyReader, ToolCall, Value, CALL_CLOSE,
-        CALL_OPEN,
+        OfferedTools as Schemas, ReplyPiece as Piece, ReplyReader, ToolCall, CALL_CLOSE, CALL_OPEN,
     };
 
     fn list(text: &str) -> Vec<Json> {
@@ -578,7 +577,7 @@ mod tests {
     }
 
     fn schemas() -> Schemas {
-        let tools: Value = serde_json::from_str(
+        let tools: serde_json::Value = serde_json::from_str(
             r#"[{"type":"function","function":{"name":"edit","parameters":{"properties":{
                 "path":{"type":"string"},"count":{"type":"integer"},"text":{"type":["string","null"]}}}}}]"#,
         )
@@ -626,7 +625,7 @@ mod tests {
         for part in parts {
             pieces.extend(parser.push(part));
         }
-        pieces.extend(parser.finish());
+        pieces.extend(parser.finish(false));
         pieces
     }
 
@@ -635,15 +634,15 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Text(text) => Some(text.as_str()),
-                Piece::Call(_) => None,
+                _ => None,
             })
             .collect()
     }
 
     #[test]
-    fn content_loses_the_whitespace_at_both_ends() {
+    fn content_without_a_call_is_what_the_model_wrote() {
         let pieces = run(&["\n\n  Hello", " wor", "ld \n", "\n"]);
-        assert_eq!(text(&pieces), "Hello world");
+        assert_eq!(text(&pieces), "\n\n  Hello world \n\n");
     }
 
     #[test]
@@ -659,7 +658,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Call(call) => Some(call),
-                Piece::Text(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(calls.len(), 1);
@@ -675,7 +674,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Call(call) => Some(call.name.as_str()),
-                Piece::Text(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(names, ["a", "b"]);
@@ -693,7 +692,7 @@ mod tests {
         let bad = run(&["<tool_call>\nnot a call\n</tool_call>"]);
         assert_eq!(text(&bad), "<tool_call>\nnot a call\n</tool_call>");
         let open = run(&["x <tool_call>\n<function=f>"]);
-        assert_eq!(text(&open), "x<tool_call>\n<function=f>");
+        assert_eq!(text(&open), "x <tool_call>\n<function=f>");
     }
 
     #[test]

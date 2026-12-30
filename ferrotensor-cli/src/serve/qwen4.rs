@@ -21,13 +21,11 @@ use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
-use ferrotensor_loader::chat_template::{
-    CallSyntax, OfferedTools, ToolForm, Value, CALL_CLOSE, CALL_OPEN,
-};
+use ferrotensor_loader::chat_template::{CallSyntax, ToolForm, CALL_CLOSE, CALL_OPEN};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
-use serde_json::{Map, Value as JsonValue};
+use serde_json::{Map, Value};
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -55,27 +53,22 @@ struct Body {
     tools: Option<Vec<Json>>,
 }
 
-/// The tools of a request body as the reader of the reply takes them.
-#[derive(Deserialize)]
-struct Offered {
-    tools: Value,
-}
-
-/// The prompt of a request in the Qwen4 template, and what reads its reply.
-pub(super) fn prompt(obj: &Map<String, JsonValue>, body: &[u8]) -> ApiResult<(String, ReplyTools)> {
+/// The prompt of a request in the Qwen4 template, and what reads its reply when
+/// it offers tools.
+pub(super) fn prompt(
+    obj: &Map<String, Value>,
+    body: &[u8],
+) -> ApiResult<(String, Option<ReplyTools>)> {
     let parsed: Body = serde_json::from_slice(body)
         .map_err(|e| ApiError::invalid(format!("the messages or tools are not valid: {e}")))?;
     let may_call = tools::may_call(obj)?;
     let tools = parsed.tools.filter(|_| may_call).unwrap_or_default();
     let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
-    let offered = if tools.is_empty() {
-        OfferedTools::default()
-    } else {
-        let body: Offered = serde_json::from_slice(body)
-            .map_err(|e| ApiError::invalid(format!("the tools are not valid: {e}")))?;
-        OfferedTools::new(&body.tools)
-    };
-    Ok((text, ReplyTools::new(obj, CALL_FORM, offered)?))
+    let offered = !tools.is_empty();
+    let reply = offered
+        .then(|| ReplyTools::new(obj, CALL_FORM))
+        .transpose()?;
+    Ok((text, reply))
 }
 
 /// What a file of the prompt cache belongs to: the model files and the flags
@@ -628,6 +621,7 @@ impl Backend {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ferrotensor_loader::chat_template::OfferedTools;
 
     fn defaults() -> Defaults {
         Defaults {
@@ -684,7 +678,7 @@ mod tests {
             request.prompt,
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
-        assert_eq!(request.tools.unwrap().offered, OfferedTools::default());
+        assert_eq!(request.tools, None);
     }
 
     #[test]
@@ -697,11 +691,17 @@ mod tests {
         assert!(request
             .prompt
             .contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\""));
-        assert_ne!(request.tools.unwrap().offered, OfferedTools::default());
+        let offered = request.tools.expect("a reader").offered;
+        let tools: Value = serde_json::from_str(&format!("[{tool}]")).unwrap();
+        assert_eq!(offered, OfferedTools::new(&tools));
         let none =
             ChatRequest::parse(with(r#","tool_choice":"none""#).as_bytes(), &defaults()).unwrap();
         assert!(!none.prompt.contains("# Tools"));
-        assert_eq!(none.tools.unwrap().offered, OfferedTools::default());
+        // Nothing reads calls out of the reply, whatever the model writes.
+        assert_eq!(none.tools, None);
+        let one = with(r#","parallel_tool_calls":false"#);
+        let one = ChatRequest::parse(one.as_bytes(), &defaults()).unwrap();
+        assert!(one.tools.expect("a reader").form.one_call);
     }
 
     #[test]
