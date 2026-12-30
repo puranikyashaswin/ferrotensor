@@ -462,7 +462,6 @@ impl Lfm2ModelBuilder<'_> {
                     ],
                     max_binding,
                 )?,
-                q_scale: muse.qk_scale_factor,
                 head_norms: head_norms.clone(),
                 o_proj: self
                     .one_weight(&[projection("self_attn.o_proj", q, hidden)], max_binding)?,

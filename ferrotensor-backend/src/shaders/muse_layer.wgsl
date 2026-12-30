@@ -2,99 +2,16 @@
 // THE STEPS BETWEEN THE PRODUCTS OF A MUSE GLIMMER LAYER
 // ============================================================================
 // A layer stores its query, key, value and gate weights as one matrix, so one
-// product gives a row [q | k | v | gate] per token. These kernels do what stands
-// between that product and the others, each in one dispatch:
+// product gives a row [q | k | v | gate] per token. The kernels of the paged cache
+// split it into heads; these two do the rest of what stands between the products:
 //
-// muse_qkv_split: normalises every query and key head, rotates both (RoPE) when
-// the layer has positions, and writes q, and k and v into the KV cache.
 // muse_gate: the attention's output times sigmoid(gate), read from the row.
 // muse_sandwich: the norm of a sublayer's output, the residual sum, and the norm
 // of the sum that the next sublayer starts from.
 //
-// The arithmetic of each step is that of rms_norm, rope, sigmoid and add of
+// The arithmetic of each step is that of rms_norm, sigmoid and add of
 // kernels.wgsl; only the order of the sums of squares differs. Sizes come in the
 // parameters, so no kernel depends on the size of a buffer.
-
-@group(0) @binding(0) var<storage, read> mq_in: array<f32>; // [rows, width]
-@group(0) @binding(1) var<storage, read_write> mq_q: array<f32>; // [rows, q_heads * head_dim]
-@group(0) @binding(2) var<storage, read_write> mq_key: array<f32>; // the key cache
-@group(0) @binding(3) var<storage, read_write> mq_value: array<f32>; // the value cache
-@group(0) @binding(4) var<uniform> mq_params: array<vec4<u32>, 3>; // [head_dim, q_heads, kv_heads, rows], [width, position of row 0, theta bits, RoPE flag], [first value in the caches, q scale bits, eps bits, 0]
-
-const MQ_WG: u32 = 64u;
-// The threads' values, then the sums of 8 threads each.
-var<workgroup> mq_red: array<f32, 72>;
-
-// The sum of `v` over the workgroup's threads, in a fixed order.
-fn mq_total(lid: u32, v: f32) -> f32 {
-    mq_red[lid] = v;
-    workgroupBarrier();
-    if (lid < 8u) {
-        var part = 0.0;
-        for (var i = 0u; i < 8u; i++) { part += mq_red[lid * 8u + i]; }
-        mq_red[MQ_WG + lid] = part;
-    }
-    workgroupBarrier();
-    var total = 0.0;
-    for (var i = 0u; i < 8u; i++) { total += mq_red[MQ_WG + i]; }
-    return total;
-}
-
-// One workgroup per query head and per key head of a row; a key head's
-// workgroup also copies the value head beside it.
-@compute @workgroup_size(64)
-fn muse_qkv_split(
-    @builtin(local_invocation_index) lid: u32,
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let head_dim = mq_params[0].x;
-    let half_dim = head_dim / 2u;
-    let q_heads = mq_params[0].y;
-    let kv_heads = mq_params[0].z;
-    let vectors = q_heads + kv_heads;
-    let id = wg.x + wg.y * nwg.x;
-    if (id >= mq_params[0].w * vectors) { return; } // uniform: the whole workgroup exits
-    let row = id / vectors;
-    let head = id % vectors;
-    let first = row * mq_params[1].x + head * head_dim;
-    var squares = 0.0;
-    for (var i = lid; i < half_dim; i += MQ_WG) {
-        let a = mq_in[first + i];
-        let b = mq_in[first + half_dim + i];
-        squares += a * a + b * b;
-    }
-    let mean = mq_total(lid, squares) / f32(head_dim);
-    let inv_rms = 1.0 / sqrt(mean + bitcast<f32>(mq_params[2].z));
-    let is_query = head < q_heads;
-    let scale = select(1.0, bitcast<f32>(mq_params[2].y), is_query);
-    let pos = f32(mq_params[1].y + row);
-    let theta = bitcast<f32>(mq_params[1].z);
-    let rotate = mq_params[1].w != 0u;
-    for (var i = lid; i < half_dim; i += MQ_WG) {
-        let a = mq_in[first + i] * inv_rms * scale;
-        let b = mq_in[first + half_dim + i] * inv_rms * scale;
-        var r = vec2<f32>(a, b);
-        if (rotate) {
-            let angle = pos * pow(theta, -2.0 * f32(i) / f32(head_dim));
-            let cos_a = cos(angle);
-            let sin_a = sin(angle);
-            r = vec2<f32>(a * cos_a - b * sin_a, a * sin_a + b * cos_a);
-        }
-        if (is_query) {
-            let at = (row * q_heads + head) * head_dim + i;
-            mq_q[at] = r.x;
-            mq_q[at + half_dim] = r.y;
-        } else {
-            let at = mq_params[2].x + (row * kv_heads + head - q_heads) * head_dim + i;
-            mq_key[at] = r.x;
-            mq_key[at + half_dim] = r.y;
-            let value = first + kv_heads * head_dim + i;
-            mq_value[at] = mq_in[value];
-            mq_value[at + half_dim] = mq_in[value + half_dim];
-        }
-    }
-}
 
 @group(0) @binding(0) var<storage, read> mg_attended: array<vec4<f32>>; // [rows, n]
 @group(0) @binding(1) var<storage, read> mg_in: array<vec4<f32>>; // [rows, width]

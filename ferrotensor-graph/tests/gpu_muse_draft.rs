@@ -351,7 +351,7 @@ fn read_all(gpu: &common::Gpu, tensors: &[UnifiedTensor]) -> Vec<Vec<f32>> {
 
 /// Runs `ids` in one step and returns the most likely token after each.
 fn run(
-    (gpu, model, convs): (&common::Gpu, &DraftedMuse, &mut Conversations),
+    (gpu, model, convs): (&common::Gpu, &dyn PagedModel, &mut Conversations),
     sequence: &mut Sequence,
     ids: &[u32],
 ) -> Vec<u32> {
@@ -454,15 +454,18 @@ fn muse_with_its_draft_head_writes_the_text_of_muse_alone() {
     let prompt: Vec<u32> = tokens.into_iter().take(6).map(|v| v as u32).collect();
     const NEW: usize = 16;
 
-    let kv = muse.new_kv_cache(prompt.len() + NEW);
+    let mut convs = cache(&muse, &gpu, 64 << 20);
+    let begin = convs.begin(&gpu.engine, &prompt, prompt.len() + NEW);
+    let mut sequence = begin.unwrap().sequence;
     let mut alone: Vec<u32> = Vec::new();
     while alone.len() < NEW {
-        let (ids, pos) = match alone.last() {
-            None => (&prompt[..], 0),
-            Some(last) => (std::slice::from_ref(last), prompt.len() + alone.len() - 1),
+        let ids = match alone.last() {
+            None => prompt.clone(),
+            Some(&last) => vec![last],
         };
-        let row = muse.forward_last_row(&gpu.engine, ids, pos, &kv).unwrap();
-        let next = argmax_rows(&gpu, &row)[0];
+        let after = run((&gpu, &muse, &mut convs), &mut sequence, &ids);
+        convs.advance(&mut sequence, &ids).unwrap();
+        let next = *after.last().unwrap();
         alone.push(next);
     }
 

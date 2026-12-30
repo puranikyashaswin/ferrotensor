@@ -1,6 +1,6 @@
 //! The fused kernels of a Muse Glimmer layer against f64 references written from
-//! the formulas of the released model code: the split of the joined query, key,
-//! value and gate row, the gate, and the norms around a residual sum. Run with:
+//! the formulas of the released model code: the gate, and the norms around a
+//! residual sum. Run with:
 //!
 //! ```text
 //! cargo test -p ferrotensor-backend --test gpu_muse_layer -- --ignored --test-threads=1
@@ -11,7 +11,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use ferrotensor_backend::{ComputeEngine, MuseHeads, MuseRows, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, MuseRows, UnifiedTensor, WgpuContext};
 use support::max_abs_diff_f64;
 
 fn assert_max_abs_diff_le(label: &str, got: &[f32], want: &[f64], tol: f64) {
@@ -64,111 +64,8 @@ fn rms_normed(x: &[f64], eps: f64) -> Vec<f64> {
     x.iter().map(|v| v * inv).collect()
 }
 
-/// `x` rotated by RoPE at position `pos`, the pairs being `(i, i + d / 2)`.
-fn rotated(x: &[f64], pos: usize, theta: f64) -> Vec<f64> {
-    let (d, half) = (x.len(), x.len() / 2);
-    let mut out = vec![0.0; d];
-    for i in 0..half {
-        let angle = pos as f64 * theta.powf(-2.0 * i as f64 / d as f64);
-        let (sin, cos) = angle.sin_cos();
-        out[i] = x[i] * cos - x[half + i] * sin;
-        out[half + i] = x[i] * sin + x[half + i] * cos;
-    }
-    out
-}
-
 fn to_f64(x: &[f32]) -> Vec<f64> {
     x.iter().map(|&v| f64::from(v)).collect()
-}
-
-#[test]
-#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
-fn the_joined_row_splits_into_normed_and_rotated_heads_and_fills_the_cache() {
-    let g = Gpu::new();
-    // Muse Glimmer 1.5's own shape for one token and for a few, a small layer
-    // whose heads are shorter than the workgroup, and heads longer than it.
-    for (case, &(head_dim, q_heads, kv_heads, rows)) in [
-        (128, 32, 2, 1),
-        (128, 32, 2, 5),
-        (32, 8, 2, 3),
-        (4, 1, 1, 70),
-        (200, 3, 1, 2),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let shape = MuseRows {
-            head_dim,
-            q_heads,
-            kv_heads,
-            rows,
-        };
-        let joined = values(rows * shape.width(), 10 + case as u64);
-        let joined_t = g.upload(&joined, &[1, rows, shape.width()]);
-        for theta in [Some(500_000.0f32), None] {
-            let heads = MuseHeads {
-                pos: 9,
-                theta,
-                q_scale: 3.87,
-                eps: 1e-5,
-            };
-            let kv_width = shape.kv_width();
-            let cache_shape = [1, rows + 12, kv_width];
-            let before = values((rows + 12) * kv_width, 77);
-            let (key, value) = (
-                g.upload(&before, &cache_shape),
-                g.upload(&before, &cache_shape),
-            );
-            let q = UnifiedTensor::zeros(&g.ctx, &[1, rows, shape.q_width()]);
-            g.engine
-                .muse_qkv_split(&g.ctx, &joined_t, (&shape, &heads), &q, (&key, &value))
-                .unwrap();
-
-            let head = |row: usize, first: usize, scale: f32| {
-                let at = row * shape.width() + first;
-                let mut h = rms_normed(&to_f64(&joined[at..at + head_dim]), 1e-5f32.into());
-                h.iter_mut().for_each(|v| *v *= f64::from(scale));
-                match theta {
-                    Some(theta) => rotated(&h, heads.pos + row, f64::from(theta)),
-                    None => h,
-                }
-            };
-            let mut want_q = Vec::new();
-            let (mut want_k, mut want_v) = (to_f64(&before), to_f64(&before));
-            for row in 0..rows {
-                for h in 0..q_heads {
-                    want_q.extend(head(row, h * head_dim, heads.q_scale));
-                }
-                let k_first = shape.q_width();
-                let to = (heads.pos + row) * kv_width;
-                for h in 0..kv_heads {
-                    let k = head(row, k_first + h * head_dim, 1.0);
-                    want_k[to + h * head_dim..to + (h + 1) * head_dim].copy_from_slice(&k);
-                }
-                let v_first = row * shape.width() + k_first + kv_width;
-                want_v[to..to + kv_width]
-                    .copy_from_slice(&to_f64(&joined[v_first..v_first + kv_width]));
-            }
-            let got_q = g.read(&q);
-            let got_k = g.read(&key);
-            let got_v = g.read(&value);
-            let (dq, dk) = (
-                max_abs_diff_f64(&got_q, &want_q),
-                max_abs_diff_f64(&got_k, &want_k),
-            );
-            eprintln!("{shape:?} theta {theta:?}: q within {dq:.2e}, keys within {dk:.2e}");
-            // The angle's own f32 rounding, at most a few 1e-6 at these
-            // positions, times values of up to 3.87 * sqrt(head_dim).
-            assert_max_abs_diff_le(&format!("{shape:?} {theta:?} q"), &got_q, &want_q, 1e-4);
-            assert_max_abs_diff_le(&format!("{shape:?} {theta:?} k"), &got_k, &want_k, 3e-5);
-            assert_max_abs_diff_le(
-                &format!("{shape:?} {theta:?} v (exact copy)"),
-                &got_v,
-                &want_v,
-                0.0,
-            );
-        }
-    }
 }
 
 #[test]
@@ -295,44 +192,27 @@ fn wrong_sizes_are_refused_before_anything_runs() {
         kv_heads: 2,
         rows: 2,
     };
-    let heads = MuseHeads {
-        pos: 0,
-        theta: Some(10_000.0),
-        q_scale: 1.0,
-        eps: 1e-5,
-    };
     let t = |n: usize| UnifiedTensor::zeros(&g.ctx, &[n]);
     let (joined, q) = (t(2 * rows.width()), t(2 * rows.q_width()));
-    let (key, value) = (t(3 * rows.kv_width()), t(3 * rows.kv_width()));
-    let split = |joined, rows, heads, q, cache| {
-        g.engine
-            .muse_qkv_split(&g.ctx, joined, (rows, heads), q, cache)
-    };
-    assert!(split(&joined, &rows, &heads, &q, (&key, &value)).is_ok());
-    // A short row, a short query output, and a third row past the cache's end.
-    assert!(split(&q, &rows, &heads, &q, (&key, &value)).is_err());
-    assert!(split(&joined, &rows, &heads, &key, (&key, &value)).is_err());
-    let late = MuseHeads { pos: 2, ..heads };
-    assert!(split(&joined, &rows, &late, &q, (&key, &value)).is_err());
-    // An f16 cache, and heads that are not whole vec4s.
-    let half = UnifiedTensor::empty_fp16(&g.ctx, &[3 * rows.kv_width()]);
-    assert!(split(&joined, &rows, &heads, &q, (&half, &half)).is_err());
+    let out = t(2 * rows.q_width());
+    let gate =
+        |attended, joined, rows, out| g.engine.muse_gate(&g.ctx, attended, (joined, rows), out);
+    assert!(gate(&q, &joined, &rows, &out).is_ok());
+    // A short row, a short attention output, and a short result.
+    let short = t(rows.q_width());
+    assert!(gate(&q, &q, &rows, &out).is_err());
+    assert!(gate(&short, &joined, &rows, &out).is_err());
+    assert!(gate(&q, &joined, &rows, &short).is_err());
+    // An f16 result, and heads that are not whole vec4s.
+    let half = UnifiedTensor::empty_fp16(&g.ctx, &[2 * rows.q_width()]);
+    assert!(gate(&q, &joined, &rows, &half).is_err());
     let odd = MuseRows {
         head_dim: 30,
         ..rows
     };
     let q_odd = t(2 * odd.q_width());
-    let odd_err = split(&t(2 * odd.width()), &odd, &heads, &q_odd, (&key, &value))
-        .expect_err("heads that are not whole vec4s must be refused");
-    assert!(
-        odd_err.contains("not a layer"),
-        "expected layer shape error for head_dim=30, got: {odd_err}"
-    );
-    let out = t(2 * rows.q_width());
-    assert!(g
-        .engine
-        .muse_gate(&g.ctx, &key, (&joined, &rows), &out)
-        .is_err());
+    let err = gate(&q_odd, &t(2 * odd.width()), &odd, &q_odd).unwrap_err();
+    assert!(err.contains("not a layer"), "{err}");
     // Rows of 6 values are not whole vec4s.
     let six = t(6);
     let [a, x, sum, normed] = [&six, &six, &six, &six];
@@ -359,35 +239,10 @@ fn muse_layer_kernels_propagate_nan_and_infinities() {
         rows: 2,
     };
     let mut joined = vec![1.0f32; shape.rows * shape.width()];
-    // Row 0 query head 0 has NaN; row 1 query head 0 has +inf; gate col 0 has NaN,
-    // gate col 1 has +inf, gate col 2 has -inf.
-    joined[0] = f32::NAN;
-    joined[shape.width()] = f32::INFINITY;
-    let gate_off = shape.q_width() + 2 * shape.kv_width();
-    joined[gate_off] = f32::NAN;
-    joined[gate_off + 1] = f32::INFINITY;
-    joined[gate_off + 2] = f32::NEG_INFINITY;
+    // Gate column 0 has NaN, column 1 +inf and column 2 -inf.
+    let first = shape.q_width() + 2 * shape.kv_width();
+    joined[first..first + 3].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
     let joined_t = g.upload(&joined, &[1, shape.rows, shape.width()]);
-    let q = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);
-    let key = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
-    let value = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
-    let heads = MuseHeads {
-        pos: 0,
-        theta: None,
-        q_scale: 1.0,
-        eps: 1e-5,
-    };
-    g.engine
-        .muse_qkv_split(&g.ctx, &joined_t, (&shape, &heads), &q, (&key, &value))
-        .unwrap();
-    let got_q = g.read(&q);
-    assert!(got_q[0].is_nan(), "muse_qkv_split NaN must propagate");
-    assert!(
-        got_q[shape.q_width()].is_nan(),
-        "muse_qkv_split +inf RMSNorm yields NaN (inf / inf)"
-    );
-    // Clean query head 1 on row 0 stays finite.
-    assert!(got_q[shape.head_dim].is_finite());
 
     let attended = vec![2.0f32; shape.rows * shape.q_width()];
     let gated = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.q_width()]);

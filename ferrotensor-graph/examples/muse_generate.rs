@@ -13,6 +13,10 @@
 //! `NEW_TOKENS` (32 by default). Greedy decoding needs no softcap, since the cap
 //! keeps the order of the logits.
 //!
+//! On a GPU with cooperative matrices the example has the products of several tokens
+//! run on them ([`ComputeEngine::enable_inference_coop_quant`]), which rounds their
+//! inputs to f16.
+//!
 //! With `--draft DRAFT_DIR` it then writes the same text again with the DFlash-2
 //! draft head of `DRAFT_DIR`: the head proposes a block of tokens, one step of Muse
 //! checks them, and those that Muse would have picked are kept. It prints how many
@@ -24,7 +28,9 @@ use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_graph::muse_draft::DraftedMuse;
-use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter, PagedModel, Part, Wanted};
+use ferrotensor_graph::paged::{
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Sequence, Wanted,
+};
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::tokenizer::Tokenizer;
@@ -148,36 +154,8 @@ impl Until<'_> {
     }
 }
 
-/// Muse alone, one token after the other.
-fn decode(gpu: &Gpu, model: &MuseModel, prompt: &[u32], until: &Until<'_>) -> Result<Run> {
-    let cache = model.new_kv_cache(prompt.len() + until.new_tokens);
-    let mut run = Run::default();
-    let started = Instant::now();
-    let mut next = gpu.argmax(&model.forward_last_row(&gpu.engine, prompt, 0, &cache)?)?[0];
-    run.prompt_s = started.elapsed().as_secs_f64();
-    let started = Instant::now();
-    while !until.ended(&run.tokens) {
-        run.tokens.push(next);
-        if until.ended(&run.tokens) {
-            break;
-        }
-        let pos = prompt.len() + run.tokens.len() - 1;
-        next = gpu.argmax(&model.forward_last_row(&gpu.engine, &[next], pos, &cache)?)?[0];
-    }
-    run.decode_s = started.elapsed().as_secs_f64();
-    Ok(run)
-}
-
-/// Muse with its draft head: a block of proposals, then a step that checks them.
-fn decode_drafted(
-    gpu: &Gpu,
-    model: &DraftedMuse,
-    prompt: &[u32],
-    until: &Until<'_>,
-) -> Result<Run> {
-    let engine = &gpu.engine;
-    // A block more than the text, so that the head drafts up to its end.
-    let total = prompt.len() + until.new_tokens + model.block();
+/// A cache in pages for one text of up to `total` tokens.
+fn cache(gpu: &Gpu, model: &dyn PagedModel, total: usize) -> Result<Conversations> {
     let page: usize = model
         .layer_shapes()?
         .iter()
@@ -191,26 +169,52 @@ fn decode_drafted(
         dtype: DType::FP32,
         max_states: None,
     };
-    let mut cache = Conversations::new(model, engine, limits)?;
-    let begin = cache.begin(engine, prompt, total);
+    Ok(Conversations::new(model, &gpu.engine, limits)?)
+}
+
+/// Reads `prompt` into a new sequence for up to `total` tokens, in steps of [`CHUNK`], and
+/// returns it with the logits of its last token.
+fn read_prompt(
+    gpu: &Gpu,
+    model: &dyn PagedModel,
+    cache: &mut Conversations,
+    prompt: &[u32],
+    total: usize,
+) -> Result<(Sequence, Tensor)> {
+    let begin = cache.begin(&gpu.engine, prompt, total);
     let mut sequence = begin
         .map_err(|e| format!("the cache refused the prompt: {e:?}"))?
         .sequence;
-
-    let mut run = Run::default();
-    let started = Instant::now();
-    let mut next = None;
+    let mut last = None;
     for ids in prompt.chunks(CHUNK) {
         let part = Part {
             sequence: &mut sequence,
             ids,
             logits: Wanted::Last,
         };
-        let logits = cache.run(model, engine, &mut [part])?;
+        last = cache.run(model, &gpu.engine, &mut [part])?;
         cache.advance(&mut sequence, ids)?;
-        next = logits;
     }
-    let first = gpu.argmax(&next.ok_or("the prompt has no tokens")?)?[0];
+    Ok((sequence, last.ok_or("the prompt has no tokens")?))
+}
+
+/// The greedy text after `prompt`: one token a step, or with `drafter` a block of
+/// proposals and then a step that checks them.
+fn decode(
+    gpu: &Gpu,
+    model: &dyn PagedModel,
+    drafter: Option<&dyn Drafter>,
+    prompt: &[u32],
+    until: &Until<'_>,
+) -> Result<Run> {
+    let engine = &gpu.engine;
+    // A block more than the text, so that the head drafts up to its end.
+    let total = prompt.len() + until.new_tokens + drafter.map_or(0, Drafter::block);
+    let mut cache = cache(gpu, model, total)?;
+    let mut run = Run::default();
+    let started = Instant::now();
+    let (mut sequence, logits) = read_prompt(gpu, model, &mut cache, prompt, total)?;
+    let first = gpu.argmax(&logits)?[0];
     run.prompt_s = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
@@ -219,14 +223,17 @@ fn decode_drafted(
     }
     while !until.ended(&run.tokens) {
         let last = run.tokens[run.tokens.len() - 1];
-        let pass = cache.draft(model, engine, &mut [(&mut sequence, last)])?;
-        let mut read = Vec::with_capacity(pass.tensors.len());
-        for tensor in &pass.tensors {
-            read.push(pollster::block_on(tensor.to_vec(&gpu.ctx))?);
+        let mut proposed = Vec::new();
+        if let Some(drafter) = drafter {
+            let pass = cache.draft(drafter, engine, &mut [(&mut sequence, last)])?;
+            let mut read = Vec::with_capacity(pass.tensors.len());
+            for tensor in &pass.tensors {
+                read.push(pollster::block_on(tensor.to_vec(&gpu.ctx))?);
+            }
+            proposed = pass.choose(drafter, &read).concat();
+            // The step gives one token more than it keeps of the proposals.
+            proposed.truncate(until.new_tokens - run.tokens.len() - 1);
         }
-        let mut proposed = pass.choose(model, &read).concat();
-        // The step gives one token more than it keeps of the proposals.
-        proposed.truncate(until.new_tokens - run.tokens.len() - 1);
         let ids = [&[last], &proposed[..]].concat();
         let part = Part {
             sequence: &mut sequence,
@@ -260,8 +267,8 @@ fn difference(
         .take_while(|(a, b)| a == b)
         .count();
     let ids = [prompt, &alone[..same]].concat();
-    let cache = model.new_kv_cache(ids.len());
-    let logits = model.forward_last_row(&gpu.engine, &ids, 0, &cache)?;
+    let mut cache = cache(gpu, model, ids.len())?;
+    let (_, logits) = read_prompt(gpu, model, &mut cache, &ids, ids.len())?;
     let mut logits = pollster::block_on(logits.data.to_vec(&gpu.ctx))?;
     model.cap_logits(&mut logits);
     let mut order: Vec<usize> = (0..logits.len()).collect();
@@ -314,6 +321,9 @@ fn main() -> Result<()> {
 
     let ctx = Arc::new(pollster::block_on(WgpuContext::try_new())?);
     let engine = Arc::new(ComputeEngine::new(&ctx));
+    // The prompt and the blocks of proposals run on cooperative matrices where the device
+    // has them. A step over the cache repeats on the f32 kernels what is too large for f16.
+    engine.enable_inference_coop_quant();
     let gpu = Gpu { ctx, engine };
     let started = Instant::now();
     let mut weights = WeightsContext::new();
@@ -322,7 +332,7 @@ fn main() -> Result<()> {
         .build_muse(&muse)?;
     eprintln!("loaded in {:.1} s", started.elapsed().as_secs_f64());
 
-    let alone = decode(&gpu, &model, &prompt, &until)?;
+    let alone = decode(&gpu, &model, None, &prompt, &until)?;
     println!("{}", tokenizer.decode(&alone.tokens)?);
     eprintln!(
         "prompt of {} tokens in {:.2} s, {} new tokens, {}",
@@ -335,7 +345,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let model = load_drafted(&gpu, model, &dir)?;
-    let drafted = decode_drafted(&gpu, &model, &prompt, &until)?;
+    let drafted = decode(&gpu, &model, Some(&model), &prompt, &until)?;
     eprintln!(
         "with the draft head: prompt in {:.2} s, {} of {} proposed tokens kept, {}",
         drafted.prompt_s,

@@ -82,7 +82,7 @@ pub use moe_route_gpu::{
 };
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
-pub use muse_layer::{MuseHeads, MuseRows};
+pub use muse_layer::MuseRows;
 pub use norm::LayerNormError;
 pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};

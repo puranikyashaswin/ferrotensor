@@ -24,17 +24,10 @@
 //! the norm after a sublayer, the residual sum and the norm before the next one.
 
 use crate::paged::{LayerShape, LayerStep, PagedModel, Step};
-use crate::{KVCache, KVCacheLayer, Linear, RMSNorm};
-use ferrotensor_autograd::{no_grad, Tensor};
-use ferrotensor_backend::{
-    AttentionOptions, ComputeEngine, MuseHeads, MuseRows, PagedHeads, UnifiedTensor, WgpuContext,
-};
+use crate::{Linear, RMSNorm};
+use ferrotensor_autograd::Tensor;
+use ferrotensor_backend::{ComputeEngine, MuseRows, PagedHeads, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
-
-/// Most tokens [`MuseModel::forward_last_row`] takes through the layers in one
-/// pass: its buffers grow with the pass, by about half a megabyte a token for
-/// the released model.
-const PROMPT_PASS: usize = 4096;
 
 /// Weights per scale and zero point in Meta's INT4 build.
 pub const INT4_GROUP: usize = 256;
@@ -176,10 +169,8 @@ pub struct MuseBlock {
     /// `[hidden, q + k + v + gate]`: the attention's four input projections side by
     /// side.
     pub qkvg: Linear,
-    /// The factor on the normalised query heads (`qk_scale_factor`).
-    pub q_scale: f32,
-    /// `[2, head_dim]`: that factor and ones, as the weights of the norms of the query
-    /// and key heads.
+    /// `[2, head_dim]`: the weights of the norms of the query and key heads, which are
+    /// the factor on the query's (`qk_scale_factor`) and ones.
     pub head_norms: UnifiedTensor,
     /// The attention's output projection.
     pub o_proj: Linear,
@@ -221,15 +212,6 @@ fn sandwich(
     Ok([sum, normed].map(|t| Tensor::frozen(ctx.clone(), t)))
 }
 
-/// Where the keys and values of a pass go and what its rows see.
-#[derive(Clone, Copy)]
-enum Past<'a> {
-    /// The rows follow each other from a position on, against a cache in one piece.
-    Run(usize, &'a KVCacheLayer),
-    /// The rows are those of a step over a cache in pages.
-    Pages(LayerStep<'a>),
-}
-
 impl MuseBlock {
     /// The layer on `x`, whose [`input_norm`](Self::input_norm) gave `normed`: its
     /// output, and that through the norm `next`.
@@ -238,9 +220,9 @@ impl MuseBlock {
         engine: &ComputeEngine,
         [x, normed]: [&Tensor; 2],
         next: &RMSNorm,
-        past: Past<'_>,
+        step: LayerStep<'_>,
     ) -> Result<[Tensor; 2], String> {
-        let a = self.attend(engine, normed, past)?;
+        let a = self.attend(engine, normed, step)?;
         let [h, m] = sandwich(engine, [&a, x], &self.post_attn_norm, &self.pre_ff_norm)?;
         let f = self
             .down_proj
@@ -253,14 +235,13 @@ impl MuseBlock {
         &self,
         engine: &ComputeEngine,
         normed: &Tensor,
-        past: Past<'_>,
+        LayerStep { rows, cache, .. }: LayerStep<'_>,
     ) -> Result<Tensor, String> {
         let ctx = &normed.ctx;
         let LayerShape {
             heads,
             kv_heads,
             head_dim,
-            window,
             ..
         } = self.attention;
         let layout = MuseRows {
@@ -272,55 +253,22 @@ impl MuseBlock {
         let row = self.qkvg.forward(engine, normed);
         let shape = [1, layout.rows, layout.q_width()];
         let [q, attended, gated] = [(); 3].map(|()| UnifiedTensor::empty(ctx, &shape));
-        let eps = self.input_norm.eps;
-        match past {
-            Past::Run(pos, KVCacheLayer { key, value }) => {
-                let split = MuseHeads {
-                    pos,
-                    theta: self.rope_theta,
-                    q_scale: self.q_scale,
-                    eps,
-                };
-                engine
-                    .muse_qkv_split(ctx, &row.data, (&layout, &split), &q, (key, value))
-                    .map_err(|e| format!("the split of the joined projections: {e}"))?;
-                let by_head =
-                    |t: &UnifiedTensor, heads| t.reshaped(&[1, t.shape[1], heads, head_dim]);
-                engine.flash_attention_inference(
-                    ctx,
-                    [
-                        &by_head(&q, heads),
-                        &by_head(key, kv_heads),
-                        &by_head(value, kv_heads),
-                        &by_head(&attended, heads),
-                    ],
-                    &AttentionOptions {
-                        causal: true,
-                        causal_offset: pos as u32,
-                        window: window.unwrap_or(0),
-                        ..AttentionOptions::default()
-                    },
-                );
-            }
-            Past::Pages(LayerStep { rows, cache, .. }) => {
-                let split = PagedHeads {
-                    width: layout.width(),
-                    first: 0,
-                    q_heads: heads,
-                    kv_heads,
-                    theta: self.rope_theta,
-                    norms: &self.head_norms,
-                    eps,
-                };
-                let (k, v) = (&cache.key, &cache.value);
-                engine
-                    .paged_split_heads(ctx, rows, &row.data, &split, Some(&q), (k, v))
-                    .map_err(|e| format!("the split of the joined projections: {e}"))?;
-                engine
-                    .paged_attention(ctx, rows, &q, (k, v, kv_heads), &attended)
-                    .map_err(|e| format!("the attention over pages: {e}"))?;
-            }
-        }
+        let split = PagedHeads {
+            width: layout.width(),
+            first: 0,
+            q_heads: heads,
+            kv_heads,
+            theta: self.rope_theta,
+            norms: &self.head_norms,
+            eps: self.input_norm.eps,
+        };
+        let (k, v) = (&cache.key, &cache.value);
+        engine
+            .paged_split_heads(ctx, rows, &row.data, &split, Some(&q), (k, v))
+            .map_err(|e| format!("the split of the joined projections: {e}"))?;
+        engine
+            .paged_attention(ctx, rows, &q, (k, v, kv_heads), &attended)
+            .map_err(|e| format!("the attention over pages: {e}"))?;
         engine
             .muse_gate(ctx, &attended, (&row.data, &layout), &gated)
             .map_err(|e| format!("the gate of the attention: {e}"))?;
@@ -350,8 +298,6 @@ pub struct MuseModel {
     pub logit_cap: Option<f32>,
 }
 
-/// The passes run without a gradient graph, which would keep the buffers of
-/// every layer alive until the pass ends.
 impl MuseModel {
     /// The logits of a row, one for each token the output head knows.
     pub(crate) fn head_width(&self) -> usize {
@@ -379,96 +325,13 @@ impl MuseModel {
         Ok(())
     }
 
-    /// Logits `[1, ids.len(), vocab]` for `ids`, the first at position `pos`, times
-    /// `output_multiplier` and before the softcap. The keys and values are written
-    /// to `cache` from `pos` on, and attention reads the cache.
-    ///
-    /// # Errors
-    /// A sentence when a token id is out of range, when the logits do not fit one
-    /// storage binding, or when a kernel refuses the input.
-    pub fn forward(
+    /// The layers on the rows of a step over a cache in pages: the output of the final
+    /// norm, and the outputs of the layers `keep`, which a draft head reads.
+    pub(crate) fn step_states(
         &self,
         engine: &ComputeEngine,
         ids: &[u32],
-        pos: usize,
-        cache: &KVCache,
-    ) -> Result<Tensor, String> {
-        self.check_logits_fit(ids.len())?;
-        no_grad(|| self.head(engine, &self.run_cached(engine, ids, pos, cache)?))
-    }
-
-    /// The logits of the last of `ids` (one row of `vocab` values), as
-    /// [`forward`](Self::forward) gives them, with the head run on that
-    /// position alone: a prompt is spared the vocabulary-sized product and the
-    /// logits buffer of its other positions. The keys and values of all of `ids`
-    /// still join `cache`. A long prompt is read in parts of up to 4,096 tokens.
-    ///
-    /// # Errors
-    /// A sentence when `ids` is empty, a token id is out of range, or a kernel
-    /// refuses the input.
-    pub fn forward_last_row(
-        &self,
-        engine: &ComputeEngine,
-        ids: &[u32],
-        pos: usize,
-        cache: &KVCache,
-    ) -> Result<Tensor, String> {
-        let limit = ComputeEngine::storage_binding_limit(self.device());
-        let fits = limit / (4 * self.widest_values().max(1)) as u64;
-        let pass = usize::try_from(fits).map_or(PROMPT_PASS, |fits| fits.min(PROMPT_PASS));
-        self.forward_last_row_in_parts(engine, ids, pos, cache, pass)
-    }
-
-    /// [`forward_last_row`](Self::forward_last_row) with at most `pass` tokens
-    /// in one pass.
-    ///
-    /// # Errors
-    /// As [`forward_last_row`](Self::forward_last_row).
-    #[doc(hidden)]
-    pub fn forward_last_row_in_parts(
-        &self,
-        engine: &ComputeEngine,
-        ids: &[u32],
-        pos: usize,
-        cache: &KVCache,
-        pass: usize,
-    ) -> Result<Tensor, String> {
-        no_grad(|| {
-            let mut pos = pos;
-            let mut last = None;
-            for part in ids.chunks(pass.max(1)) {
-                last = Some((self.run_cached(engine, part, pos, cache)?, part.len()));
-                pos += part.len();
-            }
-            let (normed, rows) = last.ok_or("a pass needs at least one token")?;
-            self.step_logits(engine, normed, (rows, &[rows as u32 - 1]))
-        })
-    }
-
-    /// The output of the final norm for `ids` against a cache in one piece.
-    fn run_cached(
-        &self,
-        engine: &ComputeEngine,
-        ids: &[u32],
-        pos: usize,
-        cache: &KVCache,
-    ) -> Result<Tensor, String> {
-        let past = |i: usize| {
-            let layer = cache.layers.get(i);
-            layer
-                .map(|layer| Past::Run(pos, layer))
-                .ok_or_else(|| format!("the cache has no layer {i}"))
-        };
-        Ok(self.run_layers(engine, ids, past, &[])?.0)
-    }
-
-    /// The layers on the embeddings of `ids`, layer `i` with the cache `past(i)`: the
-    /// output of the last through the final norm, and the outputs of the layers `keep`.
-    fn run_layers<'a>(
-        &self,
-        engine: &ComputeEngine,
-        ids: &[u32],
-        past: impl Fn(usize) -> Result<Past<'a>, String>,
+        step: Step<'_>,
         keep: &[usize],
     ) -> Result<(Tensor, Vec<Tensor>), String> {
         let mut x = self
@@ -479,7 +342,7 @@ impl MuseModel {
         let mut normed = after(0).forward(engine, &x);
         let mut kept = Vec::with_capacity(keep.len());
         for (i, layer) in self.layers.iter().enumerate() {
-            [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), past(i)?)?;
+            [x, normed] = layer.forward(engine, [&x, &normed], after(i + 1), step.layer(i)?)?;
             if keep.contains(&i) {
                 kept.push(x.clone());
             }
@@ -489,18 +352,6 @@ impl MuseModel {
             }
         }
         Ok((normed, kept))
-    }
-
-    /// The layers on the rows of a step over a cache in pages: the output of the final
-    /// norm, and the outputs of the layers `keep`, which a draft head reads.
-    pub(crate) fn step_states(
-        &self,
-        engine: &ComputeEngine,
-        ids: &[u32],
-        step: Step<'_>,
-        keep: &[usize],
-    ) -> Result<(Tensor, Vec<Tensor>), String> {
-        self.run_layers(engine, ids, |i| step.layer(i).map(Past::Pages), keep)
     }
 
     /// The logits of the rows `outputs` of the `rows` rows `normed`, outputs of the
@@ -547,28 +398,13 @@ impl MuseModel {
     }
 
     /// Applies the softcap in place to logits read back from
-    /// [`forward`](Self::forward); without a cap they are left as they are.
+    /// [`forward_step`](PagedModel::forward_step); without a cap they are left as they
+    /// are.
     pub fn cap_logits(&self, logits: &mut [f32]) {
         if let Some(cap) = self.logit_cap {
             for v in logits {
                 *v = cap * (*v / cap).tanh();
             }
-        }
-    }
-
-    /// A KV cache of `max_seq` positions, f32, one layer per decoder layer.
-    #[must_use]
-    pub fn new_kv_cache(&self, max_seq: usize) -> KVCache {
-        let ctx = self.device();
-        let layer = |l: &MuseBlock| {
-            let shape = [1, max_seq, l.attention.kv_heads * l.attention.head_dim];
-            KVCacheLayer {
-                key: UnifiedTensor::zeros(ctx, &shape),
-                value: UnifiedTensor::zeros(ctx, &shape),
-            }
-        };
-        KVCache {
-            layers: self.layers.iter().map(layer).collect(),
         }
     }
 }

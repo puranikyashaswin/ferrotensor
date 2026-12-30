@@ -1,7 +1,7 @@
 //! Muse Glimmer 1.5's text model at reduced size against a float64 NumPy
 //! reference of the released model code (`scripts/muse_reference.py`): all
-//! positions in one pass, decoding token by token past the sliding window, and
-//! steps over a cache in pages. Run it with:
+//! positions in one step, and token by token past the sliding window and a page of
+//! the cache. Run it with:
 //!
 //! ```text
 //! FERROTENSOR_MUSE_TINY_FIXTURE=DIR FERROTENSOR_RUN_GPU_TESTS=1 \
@@ -25,7 +25,7 @@ mod common;
 mod support;
 
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{ComputeEngine, DType};
+use ferrotensor_backend::DType;
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_graph::paged::{CacheLimits, Conversations, Part, Wanted};
@@ -142,19 +142,34 @@ fn logits(gpu: &common::Gpu, model: &MuseModel, out: &Tensor) -> Vec<f32> {
     v
 }
 
-/// The logits of all of `ids` in one pass.
-fn one_pass(gpu: &common::Gpu, model: &MuseModel, ids: &[u32]) -> Vec<f32> {
-    let cache = model.new_kv_cache(ids.len());
-    logits(
-        gpu,
-        model,
-        &model.forward(&gpu.engine, ids, 0, &cache).unwrap(),
-    )
+/// A cache in pages for `model`.
+fn cache(gpu: &common::Gpu, model: &MuseModel) -> Conversations {
+    let limits = CacheLimits {
+        bytes: 64 << 20,
+        context: 1024,
+        chunk: 1024,
+        dtype: DType::FP32,
+        max_states: None,
+    };
+    Conversations::new(model, &gpu.engine, limits).unwrap()
+}
+
+/// The logits of `ids` in one step: of all of them, or of the last.
+fn one_step(gpu: &common::Gpu, model: &MuseModel, ids: &[u32], wanted: Wanted) -> Vec<f32> {
+    let mut cache = cache(gpu, model);
+    let begin = cache.begin(&gpu.engine, ids, ids.len());
+    let part = Part {
+        sequence: &mut begin.unwrap().sequence,
+        ids,
+        logits: wanted,
+    };
+    let out = cache.run(model, &gpu.engine, &mut [part]).unwrap();
+    logits(gpu, model, &out.unwrap())
 }
 
 #[test]
 #[ignore = "needs a GPU"]
-fn reduced_muse_matches_the_reference_in_one_pass() {
+fn reduced_muse_matches_the_reference_in_one_step() {
     let Some(dirs) = support::fixture_dirs(FIXTURE) else {
         return;
     };
@@ -163,8 +178,13 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
         let model = build(&gpu, &dir);
         let (ids, want, _) = expected(&dir);
         on_each_product(&gpu, &dir, |products, bound| {
-            let label = format!("{}: {products}, one pass", dir.display());
-            assert_near(&label, &one_pass(&gpu, &model, &ids), &want, bound);
+            let label = format!("{}: {products}, one step", dir.display());
+            assert_near(
+                &label,
+                &one_step(&gpu, &model, &ids, Wanted::All),
+                &want,
+                bound,
+            );
         });
     }
 }
@@ -193,40 +213,17 @@ fn a_device_with_small_bindings_gets_the_logits_from_weights_in_parts() {
             dir.display(),
             parts.lm_head.len()
         );
-        assert_near(&label, &one_pass(&gpu, &parts, &ids), &want, F32_BOUND);
+        assert_near(
+            &label,
+            &one_step(&gpu, &parts, &ids, Wanted::All),
+            &want,
+            F32_BOUND,
+        );
 
         // Below that the model is refused, with the name of what does not fit.
         let err = try_build(&gpu, &dir, Some(limit - 1)).err().unwrap();
         assert!(err.contains("layers.0.self_attn.q_proj"), "{err}");
         assert!(err.contains("storage binding"), "{err}");
-    }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn a_prompt_read_in_parts_gives_the_logits_of_one_pass() {
-    let Some(dirs) = support::fixture_dirs(FIXTURE) else {
-        return;
-    };
-    let gpu = common::gpu();
-    gpu.engine.set_coop_routed(false);
-    for dir in dirs {
-        let (ids, want, vocab) = expected(&dir);
-        let model = build(&gpu, &dir);
-        // Parts shorter and longer than the sliding window of 8, and one that ends
-        // on the last token.
-        for pass in [1, 3, 7, 11, ids.len()] {
-            let cache = model.new_kv_cache(ids.len());
-            let out = model
-                .forward_last_row_in_parts(&gpu.engine, &ids, 0, &cache, pass)
-                .unwrap();
-            assert_near(
-                &format!("{}: parts of {pass}", dir.display()),
-                &logits(&gpu, &model, &out),
-                &want[want.len() - vocab..],
-                F32_BOUND,
-            );
-        }
     }
 }
 
@@ -245,15 +242,11 @@ fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
     let memory = gpu.ctx.memory();
     let mut peak = |layers: usize| {
         model.layers.truncate(layers);
-        let cache = model.new_kv_cache(ids.len());
         let run = || {
             gpu.ctx.synchronize();
             let before = memory.live_bytes();
             memory.reset_peak();
-            let out = model
-                .forward_last_row(&gpu.engine, &ids, 0, &cache)
-                .unwrap();
-            logits(&gpu, &model, &out);
+            one_step(&gpu, &model, &ids, Wanted::Last);
             memory.peak_live_bytes().saturating_sub(before)
         };
         // The second pass finds the pool filled.
@@ -269,33 +262,7 @@ fn a_prompt_holds_the_buffers_of_one_layer_at_a_time() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn reduced_muse_decodes_token_by_token_with_its_cache() {
-    let Some(dirs) = support::fixture_dirs(FIXTURE) else {
-        return;
-    };
-    let gpu = common::gpu();
-    const PREFILL: usize = 12;
-    for dir in dirs {
-        let model = build(&gpu, &dir);
-        let (ids, want, vocab) = expected(&dir);
-        let cache = model.new_kv_cache(ids.len());
-        let mut got = Vec::new();
-        for (pos, ids) in std::iter::once((0, &ids[..PREFILL]))
-            .chain((PREFILL..ids.len()).map(|t| (t, &ids[t..=t])))
-        {
-            let out = model
-                .forward_last_row(&gpu.engine, ids, pos, &cache)
-                .unwrap();
-            got.extend(logits(&gpu, &model, &out));
-        }
-        let label = format!("{}: token by token", dir.display());
-        assert_near(&label, &got, &want[(PREFILL - 1) * vocab..], F32_BOUND);
-    }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn steps_over_a_cache_in_pages_match_the_reference() {
+fn two_texts_in_one_cache_match_the_reference_token_by_token() {
     let Some(dirs) = support::fixture_dirs(FIXTURE) else {
         return;
     };
@@ -304,15 +271,8 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
         let model = build(&gpu, &dir);
         let (ids, want, vocab) = expected(&dir);
         let (other_ids, other_want, _) = expected_text(&dir, ["other_ids", "other_logits"]);
-        let limits = CacheLimits {
-            bytes: 64 << 20,
-            context: 256,
-            chunk: 64,
-            dtype: DType::FP32,
-            max_states: None,
-        };
         on_each_product(&gpu, &dir, |products, bound| {
-            let mut cache = Conversations::new(&model, &gpu.engine, limits).unwrap();
+            let mut cache = cache(&gpu, &model);
             let [mut a, mut b] = [(); 2].map(|()| {
                 let begin = cache.begin(&gpu.engine, &[], ids.len());
                 begin.unwrap().sequence
@@ -354,23 +314,6 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
             cache.finish(b);
         });
     }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn a_pass_whose_logits_no_buffer_holds_is_refused() {
-    let Some(dir) = int4_fixture() else {
-        return;
-    };
-    let gpu = common::gpu();
-    let model = build(&gpu, &dir);
-    let (_, _, vocab) = expected(&dir);
-    let limit = ComputeEngine::storage_binding_limit(&gpu.ctx);
-    let ids = vec![0; limit as usize / (4 * vocab) + 1];
-    // Refused before the cache is looked at, which has no room for them.
-    let cache = model.new_kv_cache(1);
-    let err = model.forward(&gpu.engine, &ids, 0, &cache).err().unwrap();
-    assert!(err.contains("storage binding"), "{err}");
 }
 
 /// A tensor of a checkpoint.
