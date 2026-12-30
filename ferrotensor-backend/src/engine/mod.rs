@@ -43,6 +43,7 @@ mod norm;
 mod paged;
 mod q4_blocks;
 mod q4_lanes;
+mod q4_multirow;
 mod q8;
 mod quant;
 mod qwen4_attention;
@@ -392,7 +393,7 @@ impl ComputeEngine {
                 flash_attn_v2_bw_dq flash_attn_v2_bw_dkdv flash_group_sum split_reduce adamw_fused;
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
-                transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
+                transposed_a_skips_thin small_m_skips decode_matvec q4_fast q4_multirow decode_wide
                 decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
                 q4_lanes q8 fused_decode muse_layer delta_rows moe_picks paged top_logits
@@ -652,6 +653,7 @@ pub struct ComputeEngine {
     decode_matvec: decode_matvec::DecodeMatvec,
     /// The 4-bit matvec kernels for groups of 64, compiled the first time a variant runs.
     q4_fast: matvec_q4_fast::Q4Fast,
+    q4_multirow: q4_multirow::Q4MultiRow,
     /// The wide decode matvec kernels, compiled the first time a variant runs;
     /// `None` inside is a variant this device refused.
     decode_wide: decode_matvec_wide::DecodeWide,
@@ -917,6 +919,7 @@ impl ComputeEngine {
             small_m_skips: profile.is_metal(),
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             q4_fast: matvec_q4_fast::Q4Fast::new(),
+            q4_multirow: q4_multirow::Q4MultiRow::default(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
             decode_mode_f16: decode_matvec_wide::DecodeMode::from_env_and_calibration(

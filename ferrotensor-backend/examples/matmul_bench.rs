@@ -648,6 +648,9 @@ enum BlockKernel {
     Router,
     /// The few-row matvec, at most this many rows in a dispatch.
     Rows(u32),
+    /// The matvec that unpacks the codes once for all rows, with this many
+    /// columns per workgroup.
+    MultiRow(u32),
     Coop(CoopConfig),
 }
 
@@ -664,6 +667,9 @@ fn block_kernels(
     let mut out = vec![BlockKernel::Router];
     if m <= 32 && !in_blocks {
         out.extend([4, 8, 16].map(BlockKernel::Rows));
+    }
+    if (2..=16).contains(&m) && !in_blocks {
+        out.extend([8, 16, 32].map(BlockKernel::MultiRow));
     }
     if !coop {
         return out;
@@ -708,6 +714,9 @@ fn block_kernels(
 /// every split of K up to 16.
 fn code_kernels((m, k): (usize, usize), group: usize) -> Vec<BlockKernel> {
     let mut out = vec![BlockKernel::Router];
+    if (2..=16).contains(&m) {
+        out.extend([8, 16, 32].map(BlockKernel::MultiRow));
+    }
     for tile in CoopTile::CODES {
         if tile.bm as usize > m.next_multiple_of(16) {
             continue;
@@ -805,6 +814,9 @@ fn q4_blocks_main(o: &Options) {
                             let config = engine.q4_fast_config(&ctx, dims.2, size as u32);
                             engine.matvec_q4_rows_with(&ctx, (config, rows), dims, [&a, w, &out]);
                         }
+                        BlockKernel::MultiRow(cols) => {
+                            engine.matvec_q4_multirow_with(&ctx, cols, dims, [&a, w, &out])?;
+                        }
                         BlockKernel::Coop(config) => {
                             engine.matmul_coop_config_into(
                                 &ctx,
@@ -820,6 +832,9 @@ fn q4_blocks_main(o: &Options) {
                 let shape = match kernel {
                     BlockKernel::Router => "\"kernel\":\"router\"".to_string(),
                     BlockKernel::Rows(rows) => format!("\"kernel\":\"rows\",\"rows\":{rows}"),
+                    BlockKernel::MultiRow(cols) => {
+                        format!("\"kernel\":\"multirow\",\"cols\":{cols}")
+                    }
                     BlockKernel::Coop(c) => format!(
                         "\"kernel\":\"coop\",\"tile\":\"{}\",\"split\":{}",
                         c.tile.name(),

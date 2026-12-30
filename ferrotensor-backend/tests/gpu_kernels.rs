@@ -522,6 +522,71 @@ fn fast_q4_matvec_matches_the_f64_reference_of_the_decoded_weights() {
 
 #[test]
 #[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn multi_row_q4_matvec_matches_the_f64_reference() {
+    // Every number of rows the kernel takes, with every width of its workgroup,
+    // against the f64 product with the host-decoded weights.
+    let (_lock, g) = gpu();
+    let mut worst = 0f64;
+    let shapes = [(64, 3), (1088, 37), (256, 512), (3584, 70)];
+    for (seed, &(k, n)) in shapes.iter().enumerate() {
+        let w: Vec<f32> = rand_vec(k * n, 2900 + seed as u64)
+            .iter()
+            .map(|v| v * 0.1 + 0.03)
+            .collect();
+        let x = rand_vec(16 * k, 3000 + seed as u64);
+        for size in [32usize, 64, 128, 256] {
+            if !k.is_multiple_of(size) {
+                continue;
+            }
+            let group = Q4Group::new(size).unwrap();
+            let words = q4::quantize(&w, k, n, group).unwrap();
+            let w_dq = q4::dequantize(&words, k, n, group);
+            let w_q = UnifiedTensor::from_q4_words(&g.ctx, &words, [k, n], group).unwrap();
+            let mut want = vec![0f64; 16 * n];
+            for (r, row) in want.chunks_exact_mut(n).enumerate() {
+                for (i, weights) in w_dq.chunks_exact(n).enumerate() {
+                    let v = f64::from(x[r * k + i]);
+                    for (sum, &q) in row.iter_mut().zip(weights) {
+                        *sum += v * f64::from(q);
+                    }
+                }
+            }
+            // Groups of 32 take every number of rows, the others 8.
+            let rows = if size == 32 { 2..=16usize } else { 8..=8 };
+            for m in rows {
+                let xt = upload(&x[..m * k], &[m, k]);
+                for cols in [8, 16, 32] {
+                    let y = zeros(&[m, n]);
+                    g.engine
+                        .matvec_q4_multirow_with(
+                            &g.ctx,
+                            cols,
+                            (m as u32, k as u32, n as u32),
+                            [&xt, &w_q, &y],
+                        )
+                        .unwrap();
+                    for (at, (&gv, &wv)) in read(&y).iter().zip(&want).enumerate() {
+                        let err = (f64::from(gv) - wv).abs();
+                        worst = worst.max(err);
+                        assert!(
+                            err <= 1e-4 + 1e-4 * wv.abs(),
+                            "{m}x{k}x{n} groups of {size}, {cols} columns, row {} column {}: got {gv}, want {wv}",
+                            at / n,
+                            at % n
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "multi-row q4 matvec vs f64 reference: max |diff| {worst:.3e}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
 fn few_row_q4_products_match_the_f64_reference_and_the_one_row_kernel() {
     // `matmul_q4b` of 2 to 20 rows against the f64 product with the
     // host-decoded weights, and on an Apple GPU row by row against the
