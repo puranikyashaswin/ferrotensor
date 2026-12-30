@@ -1593,6 +1593,7 @@ fn gpt_neox_checkpoint_loads_heads_partial_rope_and_parallel_residual() {
         "num_attention_heads": HEADS,
         "num_hidden_layers": 1,
         "max_position_embeddings": 32,
+        "rotary_pct": 0.5,
         "vocab_size": VOCAB,
         "tie_word_embeddings": false
     });
