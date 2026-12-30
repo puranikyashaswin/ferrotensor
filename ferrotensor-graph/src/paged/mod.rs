@@ -592,23 +592,24 @@ impl Conversations {
                 log::warn!("paged cache growth to {want:?} failed ({err}); clamping cap");
                 self.cache.ctx.pool.clear();
                 self.clamp_caps();
-                let over = need.iter().zip(&self.caps).any(|(&n, &c)| n > c);
-                return Err(if over {
-                    Refused::TooLong(need)
-                } else {
-                    Refused::Later
-                });
+                return Err(Refused::Failed(err));
             }
             self.book.grow(&want);
         }
         let begin = self.book.begin(prompt, total)?;
-        let ctx = &self.cache.ctx;
-        if let Err(err) = ctx.catch_errors(|| self.cache.copy(engine, &begin.copies)) {
-            log::warn!("paged cache page copy failed ({err}); clamping cap");
-            ctx.pool.clear();
-            self.book.finish(begin.sequence);
-            self.clamp_caps();
-            return Err(Refused::Later);
+        #[cfg(test)]
+        let run_copy = !begin.copies.is_empty() || self.cache.fail_copy.load(Relaxed);
+        #[cfg(not(test))]
+        let run_copy = !begin.copies.is_empty();
+        if run_copy {
+            let ctx = &self.cache.ctx;
+            if let Err(err) = ctx.catch_errors(|| self.cache.copy(engine, &begin.copies)) {
+                log::warn!("paged cache page copy failed ({err}); clamping cap");
+                ctx.pool.clear();
+                self.book.finish(begin.sequence);
+                self.clamp_caps();
+                return Err(Refused::Failed(err));
+            }
         }
         Ok(begin)
     }
@@ -1191,13 +1192,13 @@ mod tests {
         drop(UnifiedTensor::empty(&ctx, &[64]));
         assert!(ctx.pool.pooled_bytes() > 0);
         let r = gc.begin(&engine, &q, (over - 1) * PAGE);
-        assert!(matches!(r, Err(super::Refused::TooLong(_))));
+        assert!(matches!(r, Err(super::Refused::Failed(_))));
         assert_eq!((gc.caps.as_slice(), ctx.pool.pooled_bytes()), (&[1][..], 0));
         gc.finish(s1);
         drop(UnifiedTensor::empty(&ctx, &[64]));
         gc.cache.fail_copy.store(true, super::Relaxed);
         let r2 = gc.begin(&engine, &q, PAGE);
-        assert!(matches!(r2, Err(super::Refused::Later)) && ctx.pool.pooled_bytes() == 0);
+        assert!(matches!(r2, Err(super::Refused::Failed(_))) && ctx.pool.pooled_bytes() == 0);
         let s2 = gc.begin(&engine, &q, PAGE).expect("b2").sequence;
         assert!(!gc.release_pages());
         gc.finish(s2);

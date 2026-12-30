@@ -616,36 +616,37 @@ impl<'a> Floor<'a> {
             }
             let total = asked.2.len() + asked.3 .0.saturating_sub(asked.3 .1);
             #[cfg(test)]
-            let (inj_l, inj_o) = (self.test_inj(3), self.test_inj(4));
-            let res = self.m.0.ctx.catch_errors(|| {
-                #[cfg(test)]
-                if inj_l || inj_o {
-                    if inj_o {
-                        let ctx = &self.m.0.ctx;
-                        let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
-                        drop(UnifiedTensor::empty(ctx, &[n]));
-                    }
-                    return Err(Refused::Later);
+            let res = if self.test_inj(3) {
+                Err(Refused::Later)
+            } else if self.test_inj(4) {
+                let ctx = &self.m.0.ctx;
+                let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
+                match ctx.catch_errors(|| drop(UnifiedTensor::empty(ctx, &[n]))) {
+                    Ok(()) => Err(Refused::Later),
+                    Err(e) => Err(Refused::Failed(e)),
                 }
+            } else {
                 self.cache.begin(&self.m.0.engine, &asked.2, total)
-            });
+            };
+            #[cfg(not(test))]
+            let res = self.cache.begin(&self.m.0.engine, &asked.2, total);
             let why = match res {
-                Ok(Ok(b)) => {
+                Ok(b) => {
                     #[cfg(test)]
                     self.mark(5, b.sequence.len());
                     asked.begin(self.cfg.3);
                     running.push(Running(asked, b.sequence, [b.branch, None], None, false));
                     continue;
                 }
-                Ok(Err(Refused::TooLong(_))) => {
+                Err(Refused::TooLong(_)) => {
                     asked.1 .1 = true;
                     waiting.push_front(asked);
                     return Ok(());
                 }
-                Ok(Err(Refused::Later)) => {
+                Err(Refused::Later) => {
                     "the paged KV cache cannot admit this conversation right now; try again".into()
                 }
-                Err(err) => {
+                Err(Refused::Failed(err)) => {
                     self.m.0.ctx.pool.clear();
                     if !self.device_alive() {
                         return Err(err.into());
@@ -669,9 +670,7 @@ impl<'a> Floor<'a> {
     fn share_out(&self, running: &[Running]) -> Vec<usize> {
         let is_rep = |r: &&Running| r.3.is_some() && !r.0 .5 .1.load(RLX);
         let replies = running.iter().filter(is_rep).count();
-        let ch = self.cache.limits().chunk;
-        let c = ch.min(self.cfg.2.saturating_sub(replies));
-        let budget = [c, BESIDE_REPLIES][usize::from(replies > 0)].min(c);
+        let budget = prefill_budget(replies, self.cache.limits().chunk, self.cfg.2);
         let cap = |r: &Running| {
             if r.0 .5 .1.load(RLX) {
                 (false, 0)
@@ -683,7 +682,7 @@ impl<'a> Floor<'a> {
                 (false, stop.map_or(rem, |s| rem.min(s - at)))
             }
         };
-        fair_prefill_shares(&running.iter().map(cap).collect::<Vec<_>>(), budget)
+        waterfall_shares(&running.iter().map(cap).collect::<Vec<_>>(), budget)
     }
 
     fn step(&mut self, running: &mut [Running]) -> Result<Vec<(usize, u32)>> {
@@ -807,21 +806,23 @@ impl<'a> Floor<'a> {
     }
 }
 
-/// Equal-share water-filling over reading conversations, rolling unused tokens forward.
-fn fair_prefill_shares(caps: &[(bool, usize)], mut budget: usize) -> Vec<usize> {
-    let mut shares: Vec<_> = caps.iter().map(|&(d, c)| usize::from(d) * c).collect();
-    let keep = |(i, &(d, c)): (usize, &(bool, usize))| (!d && c > 0).then_some(i);
-    let mut active: Vec<_> = caps.iter().enumerate().filter_map(keep).collect();
-    while budget > 0 && !active.is_empty() {
-        let each = (budget / active.len()).max(1);
-        for &i in &active {
-            let add = (caps[i].1 - shares[i]).min(each).min(budget);
-            shares[i] += add;
-            budget -= add;
-        }
-        active.retain(|&i| shares[i] < caps[i].1);
-    }
-    shares
+fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
+    let c = chunk.min(max_rows.saturating_sub(replies));
+    [c, BESIDE_REPLIES][usize::from(replies > 0)].min(c)
+}
+
+/// Greedy waterfall prefill sharing in admission order; decoding rows take 1.
+fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
+    caps.iter()
+        .map(|&(decoding, cap)| {
+            if decoding {
+                return cap;
+            }
+            let take = cap.min(left);
+            left -= take;
+            take
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -945,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_plan_fair_prefill_and_fallback_limits() {
+    fn memory_plan_waterfall_prefill_and_fallback_limits() {
         let (g, m) = (1u64 << 30, MIB);
         let pm = |f, w, wt, sh, a| plan_memory((f, w, 576 * m), wt, (192 << 10, 8192), (sh, a));
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
@@ -961,17 +962,12 @@ mod tests {
         let pw = pm(8 * g, 3260 * m, Some(1024 * m), false, false);
         assert!(pw.0[2] == 1024 * m && pw.total() <= 8 * g);
         assert!(pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"]))).is_err());
-        for chunk in [PROMPT_CHUNK, 256] {
-            let mut rem = [20_000usize, 100, 100, 100, 100];
-            for _ in 0..3 {
-                let caps: Vec<_> = rem.iter().map(|&r| (r == 0, r.max(1))).collect();
-                let b = [chunk, BESIDE_REPLIES][usize::from(caps.iter().any(|c| c.0))].min(chunk);
-                for (r, take) in rem.iter_mut().zip(fair_prefill_shares(&caps, b)) {
-                    *r = r.saturating_sub(take);
-                }
-            }
-            assert!(rem[1..].iter().all(|&r| r == 0) && rem[0] < 20_000);
-        }
+        assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
+        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), BESIDE_REPLIES);
+        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
+        let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
+        assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
+        assert_eq!(waterfall_shares(&caps[1..], PROMPT_CHUNK), [400, 300, 100]);
         assert_eq!((QUEUE_DEPTH, MAX_CONNECTIONS), (16, 64));
         let (l, addr) = bind();
         let (shared, jobs, _acc) = start_listener(l, "one".into(), defaults(), None).unwrap();

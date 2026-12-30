@@ -314,6 +314,8 @@ pub enum Refused {
     Later,
     /// It needs more pages than the cache has, by pool.
     TooLong(Vec<usize>),
+    /// A GPU allocation or page copy failed while preparing the sequence.
+    Failed(String),
 }
 
 /// The pages of a cache.
