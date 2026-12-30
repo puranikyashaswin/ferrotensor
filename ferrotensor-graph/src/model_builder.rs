@@ -3,17 +3,19 @@
 //! Loads Hugging Face safetensors checkpoints of three families into the same
 //! decoder structure, with optional LoRA adapters:
 //!
-//! * **Llama-style** (`model_type` `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`,
-//!   `smollm3`, such as SmolLM2, SmolLM3, TinyLlama, Qwen2.5, Qwen3): every block
+//! * **Llama-style** (`model_type` `granite`, `llama`, `mistral`, `phi3`, `qwen2`,
+//!   `qwen3`, `smollm3`, such as SmolLM2, SmolLM3, TinyLlama, Qwen2.5, Qwen3, Granite): every block
 //!   is RoPE grouped-query attention plus a SwiGLU MLP; weights named
 //!   `self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, `input_layernorm`,
 //!   `post_attention_layernorm` and `model.norm`. A projection with a
 //!   `<name>.bias` tensor (Qwen2) gets that bias. When a checkpoint has
 //!   `self_attn.q_norm` / `self_attn.k_norm` (Qwen3), they are loaded as
-//!   per-head query/key norms ([`Attention::q_norm`]). Mistral and Qwen2
-//!   sliding-window attention is applied per layer ([`Attention::window`]).
-//!   SmolLM3 has layers without RoPE ([`Attention::rope`]). Config features the
-//!   forward pass lacks are refused ([`family_spec`]).
+//!   per-head query/key norms ([`Attention::q_norm`]). Mistral, Phi-3 and
+//!   Qwen2 sliding-window attention is applied per layer
+//!   ([`Attention::window`]). Granite applies `embedding_multiplier`,
+//!   `residual_multiplier`, `attention_multiplier` and `logits_scaling`. SmolLM3
+//!   has layers without RoPE ([`Attention::rope`]). Config
+//!   features the forward pass lacks are refused ([`family_spec`]).
 //! * **LFM2** (see [`family_spec`]): blocks are short convolutions or
 //!   attention, named `operator_norm`, `ffn_norm`, `feed_forward.w{1,2,3}`,
 //!   with the final norm stored as `model.embedding_norm`.
@@ -955,6 +957,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: self.build_head_norm(&format!("{prefix}.{q_norm}"), head_dim)?,
             k_norm: self.build_head_norm(&format!("{prefix}.{k_norm}"), head_dim)?,
             window: spec.window(layer_idx),
+            attention_scale: spec.attention_scale,
             rope: has_rope,
             fused: FusedSlot::default(),
         })
@@ -1081,6 +1084,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: None,
             k_norm: None,
             window: None,
+            attention_scale: None,
             rope: false,
             fused: FusedSlot::default(),
         };
@@ -1116,6 +1120,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             op: Lfm2LayerOp::Attention(attention),
             ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
             mlp,
+            residual_scale: 1.0,
         })
     }
 
@@ -1190,6 +1195,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             op,
             ffn_norm: self.build_rms_norm(&format!("{prefix}.{}", names.ffn_norm))?,
             mlp: self.build_mlp(spec, &format!("{prefix}.{}", names.mlp), seed)?,
+            residual_scale: spec.residual_scale,
         })
     }
 
@@ -1293,8 +1299,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
             self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0)
         };
 
-        let mut model =
-            Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head).with_architecture(arch);
+        let mut model = Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head)
+            .with_architecture(arch)
+            .with_embedding_scale(spec.embedding_scale)
+            .with_logits_scale(spec.logits_scale);
         if spec.positions == Positions::Learned {
             model = model.with_learned_positions(self.load_positions(ckpt_prefix)?);
         }

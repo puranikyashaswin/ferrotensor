@@ -554,6 +554,41 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_model_with_a_multiplier_is_refused_by_the_name_of_it() {
+    let dir = common::TempDir::new("paged_multipliers");
+    common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
+    let gpu = common::gpu();
+    let build = || common::build_model(&gpu, dir.path(), None, false);
+    assert_eq!(build().layer_shapes().unwrap().len(), LAYERS);
+
+    let mut residual = build();
+    residual.layers[LAYERS - 1].residual_scale = 0.22;
+    let mut attention = build();
+    attentions(&mut attention)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.attention_scale = Some(0.015625));
+    for (name, model) in [
+        ("embedding_multiplier", build().with_embedding_scale(12.0)),
+        ("logits_scaling", build().with_logits_scale(0.125)),
+        ("residual_multiplier", residual),
+        ("attention_multiplier", attention),
+    ] {
+        let limits = CacheLimits {
+            bytes: 1 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let error = Conversations::new(&model, &gpu.engine, limits)
+            .err()
+            .expect("a multiplier must be refused");
+        assert!(error.contains(name), "{name}: {error}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn conversations_enforces_limits_ownership_growth_full_cache_and_overflow_isolation() {
     let dir = common::TempDir::new("paged_guards");
     common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());

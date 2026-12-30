@@ -96,6 +96,9 @@ pub struct Lfm2Block {
     pub ffn_norm: RMSNorm,
     /// Feed-forward.
     pub mlp: MLP,
+    /// Multiplier applied to attention and MLP outputs before adding to the
+    /// residual stream (`1.0` skips the op).
+    pub residual_scale: f32,
 }
 
 /// Where the real rows of a batch padded on the right sit in its flattened
@@ -136,6 +139,15 @@ impl PackedRows {
             .iter()
             .map(|row| u32::try_from(self.rows.binary_search(row).ok()?).ok())
             .collect()
+    }
+}
+
+/// Scales `x` by `factor`, returning `x` untouched when `factor == 1.0`.
+fn maybe_scale(engine: &ComputeEngine, x: Tensor, factor: f32) -> Tensor {
+    if factor == 1.0 {
+        x
+    } else {
+        Tensor::scale(&x, factor, engine)
     }
 }
 
@@ -198,6 +210,7 @@ impl Lfm2Block {
         // one; a view of its buffer made earlier would still alias it, so the
         // callers of this method hand over a tensor made for this pass.
         let in_place = cache.is_some()
+            && self.residual_scale == 1.0
             && !ferrotensor_autograd::grad_enabled()
             && !x.requires_grad
             && Arc::strong_count(&x.data) == 1
@@ -235,16 +248,40 @@ impl Lfm2Block {
     ) -> Tensor {
         // Residual 1: x + Op(Norm(x))
         let n = self.operator_norm.forward(engine, x);
-        let h = match &self.op {
-            Lfm2LayerOp::Conv(conv) => Tensor::add(x, &conv.forward(engine, &n), engine),
+        if self.residual_scale == 1.0 {
+            let h = match &self.op {
+                Lfm2LayerOp::Conv(conv) => Tensor::add(x, &conv.forward(engine, &n), engine),
+                Lfm2LayerOp::Attention(attn) => attn.forward_residual(
+                    engine,
+                    (&n, x),
+                    (pos, cache, mask),
+                    dropout_seed,
+                    in_place,
+                ),
+            };
+
+            // Residual 2: h + MLP(Norm(h))
+            let m = self.ffn_norm.forward(engine, &h);
+            return self.mlp.forward_residual(engine, (&m, &h), in_place);
+        }
+        let delta = match &self.op {
+            Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
             Lfm2LayerOp::Attention(attn) => {
-                attn.forward_residual(engine, (&n, x), (pos, cache, mask), dropout_seed, in_place)
+                attn.forward_with_dropout(engine, &n, pos, cache, mask, dropout_seed)
             }
         };
-
-        // Residual 2: h + MLP(Norm(h))
+        let h = Tensor::add(
+            x,
+            &Tensor::scale(&delta, self.residual_scale, engine),
+            engine,
+        );
         let m = self.ffn_norm.forward(engine, &h);
-        self.mlp.forward_residual(engine, (&m, &h), in_place)
+        let mlp_out = self.mlp.forward(engine, &m);
+        Tensor::add(
+            &h,
+            &Tensor::scale(&mlp_out, self.residual_scale, engine),
+            engine,
+        )
     }
 
     /// The block of a pass without a cache, with its two residual adds
@@ -285,8 +322,15 @@ impl Lfm2Block {
         delta: &Tensor,
         next: Option<&RMSNorm>,
     ) -> (Tensor, Option<Tensor>) {
+        let scaled_delta;
+        let delta = if self.residual_scale == 1.0 {
+            delta
+        } else {
+            scaled_delta = Tensor::scale(delta, self.residual_scale, engine);
+            &scaled_delta
+        };
         let (h, m) = add_then_norm(engine, x, delta, &self.ffn_norm);
-        let mlp_out = self.mlp.forward(engine, &m);
+        let mlp_out = maybe_scale(engine, self.mlp.forward(engine, &m), self.residual_scale);
         match next {
             Some(next) if next.bias.is_none() => {
                 let (out, normed) =
@@ -552,6 +596,10 @@ pub struct Lfm2Model {
     pub norm_f: RMSNorm,
     /// Projection to vocabulary logits.
     pub lm_head: Linear,
+    /// Multiplier applied to token embeddings (`1.0` skips the op).
+    pub embedding_scale: f32,
+    /// Multiplier applied to `lm_head` logits (`1.0` skips the op).
+    pub logits_scale: f32,
     /// Host copy of `embed_tokens` for the embedding lookup, which runs on
     /// the CPU: given by the model builder from the checkpoint (rounded to f16
     /// when the GPU table is f16), or else read back from the GPU once on
@@ -587,10 +635,30 @@ impl Lfm2Model {
             layers,
             norm_f,
             lm_head,
+            embedding_scale: 1.0,
+            logits_scale: 1.0,
             embed_host: RefCell::new(None),
             architecture: Architecture::Lfm2,
             checkpoint_blocks: false,
         }
+    }
+
+    /// Sets the multiplier applied to token embeddings (`1.0` skips the op).
+    pub fn with_embedding_scale(mut self, scale: f32) -> Self {
+        self.embedding_scale = scale;
+        self
+    }
+
+    /// Sets the multiplier applied to `lm_head` logits (`1.0` skips the op).
+    pub fn with_logits_scale(mut self, scale: f32) -> Self {
+        self.logits_scale = scale;
+        self
+    }
+
+    /// Applies any post-head logit scaling (`logits * logits_scale`), leaving
+    /// `logits` untouched when `logits_scale == 1.0`.
+    pub fn finish_logits(&self, engine: &ComputeEngine, logits: Tensor) -> Tensor {
+        maybe_scale(engine, logits, self.logits_scale)
     }
 
     /// Adds learned position embeddings `table` (`[positions, hidden]`), which
@@ -969,7 +1037,8 @@ impl Lfm2Model {
         let x = self.blocks_output(engine, input_ids, pos, cache, mask, dropout_seed);
         // Final norm and head.
         let x = self.norm_f.forward(engine, &x);
-        self.lm_head.forward(engine, &x)
+        let logits = self.lm_head.forward(engine, &x);
+        self.finish_logits(engine, logits)
     }
 
     /// [`forward_with_dropout`](Self::forward_with_dropout) at position 0
@@ -1006,9 +1075,12 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.blocks_output(engine, input_ids, pos, cache, None, None);
         match input_ids.len() {
-            0 | 1 => self
-                .lm_head
-                .forward(engine, &self.norm_f.forward(engine, &x)),
+            0 | 1 => {
+                let logits = self
+                    .lm_head
+                    .forward(engine, &self.norm_f.forward(engine, &x));
+                self.finish_logits(engine, logits)
+            }
             n => self.head_on_rows(engine, x, &[(n - 1) as u32]),
         }
     }
@@ -1126,13 +1198,15 @@ impl Lfm2Model {
         let gathered = UnifiedTensor::empty(&ctx, &[1, 1, hidden]);
         engine.embedding_gather_table(&ctx, &self.embed_tokens.data, token, &gathered)?;
         let mut x = Tensor::frozen(ctx, gathered);
+        x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(norm) = &self.embedding_norm {
             x = norm.forward(engine, &x);
         }
         let x = self.run_blocks(engine, x, pos, cache, None, None);
-        Ok(self
+        let logits = self
             .lm_head
-            .forward(engine, &self.norm_f.forward(engine, &x)))
+            .forward(engine, &self.norm_f.forward(engine, &x));
+        Ok(self.finish_logits(engine, logits))
     }
 
     /// Logits `[head_rows.len(), vocab]` of the positions `head_rows` of the
@@ -1143,11 +1217,13 @@ impl Lfm2Model {
     fn head_on_rows(&self, engine: &ComputeEngine, x: Tensor, head_rows: &[u32]) -> Tensor {
         if let Some(rows) = Tensor::gather_rows(&x, head_rows, engine) {
             let rows = self.norm_f.forward(engine, &rows);
-            return self.lm_head.forward(engine, &rows);
+            let logits = self.lm_head.forward(engine, &rows);
+            return self.finish_logits(engine, logits);
         }
         let logits = self
             .lm_head
             .forward(engine, &self.norm_f.forward(engine, &x));
+        let logits = self.finish_logits(engine, logits);
         Tensor::gather_rows(&logits, head_rows, engine).unwrap_or(logits)
     }
 
@@ -1245,7 +1321,8 @@ impl Lfm2Model {
     ) -> Tensor {
         let x = self.batch_blocks_output(engine, rows, dropout_seed);
         let x = self.norm_f.forward(engine, &x);
-        self.lm_head.forward(engine, &x)
+        let logits = self.lm_head.forward(engine, &x);
+        self.finish_logits(engine, logits)
     }
 
     /// [`forward_batch_with_dropout`](Self::forward_batch_with_dropout) with
@@ -1475,6 +1552,7 @@ impl Lfm2Model {
         at: &[&[u32]],
     ) -> Tensor {
         let mut x = self.lookup_embeddings(engine, ctx, rows);
+        x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(table) = &self.embed_positions {
             let positions = table.data.shape.first().copied().unwrap_or(0);
             let last = at.iter().flat_map(|row| row.iter()).max();
@@ -1814,10 +1892,21 @@ impl PagedModel for Lfm2Model {
             layers,
             norm_f: _,
             lm_head: _,
+            embedding_scale,
+            logits_scale,
             embed_host: _,
             architecture: _,
             checkpoint_blocks: _,
         } = self;
+        // `forward_step` leaves out some multipliers of a Granite config, so a model
+        // with any of them is refused.
+        let refused = |name: &str| format!("the cache in pages does not support {name}");
+        if *embedding_scale != 1.0 {
+            return Err(refused("embedding_multiplier"));
+        }
+        if *logits_scale != 1.0 {
+            return Err(refused("logits_scaling"));
+        }
         layers
             .iter()
             .map(|block| {
@@ -1826,8 +1915,15 @@ impl PagedModel for Lfm2Model {
                     op,
                     ffn_norm: _,
                     mlp: _,
+                    residual_scale,
                 } = block;
+                if *residual_scale != 1.0 {
+                    return Err(refused("residual_multiplier"));
+                }
                 match op {
+                    Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => {
+                        Err(refused("attention_multiplier"))
+                    }
                     Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
                     Lfm2LayerOp::Conv(_) => {
                         Err("the model has convolution blocks, which keep no cache".to_string())

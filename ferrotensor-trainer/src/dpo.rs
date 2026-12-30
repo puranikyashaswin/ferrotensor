@@ -226,8 +226,14 @@ fn log_probs_of_rows(
         let hidden = scored_hidden(model, engine, pass, None, &scored.positions)?;
         let limit = head_bytes_bound(&hidden.ctx, head_memory_limit);
         let chunk_rows = head_chunk_rows_within(n, vocab, limit).unwrap_or(n);
-        let row_loss =
-            chunked_row_losses(&model.lm_head, &hidden, &scored.targets, chunk_rows, engine)?;
+        let row_loss = chunked_row_losses(
+            &model.lm_head,
+            &hidden,
+            &scored.targets,
+            chunk_rows,
+            model.logits_scale,
+            engine,
+        )?;
         let losses = pollster::block_on(row_loss.to_vec(&hidden.ctx))
             .map_err(|e| TrainError(format!("reading the log-probabilities failed: {e:?}")))?;
         out.extend(
@@ -675,6 +681,7 @@ fn run_frozen_head(
     rows: &HeadRows,
     (beta, seed, pairs): (f32, f32, usize),
     chunk_rows: usize,
+    logits_scale: f32,
     engine: &ComputeEngine,
 ) -> Result<(GpuCrossEntropy, f32), TrainError> {
     let largest = beta * seed / pairs.max(1) as f32;
@@ -689,6 +696,7 @@ fn run_frozen_head(
         hidden,
         rows.weighted(|_| stand_in),
         chunk_rows,
+        logits_scale,
         engine,
     )?;
     Ok((ce, stand_in))
@@ -719,7 +727,7 @@ enum PassRun {
 /// for one that trains, which adds its own gradients as it runs and so needs
 /// the final weights.
 fn head_dpo_grads(
-    head: &Linear,
+    (head, logits_scale): (&Linear, f32),
     passes: &[(Tensor, HeadRows)],
     reference: &[f64],
     beta: f32,
@@ -742,16 +750,38 @@ fn head_dpo_grads(
         let (losses, run) = if whole {
             let width = hidden.data.shape.last().copied().unwrap_or(1);
             let table = hidden.data.reshaped(&[n, width]);
-            let (input, logits) = forward_rows(head, &table, hidden.requires_grad, 0..n, engine);
+            let (input, logits) = forward_rows(
+                head,
+                &table,
+                hidden.requires_grad,
+                0..n,
+                logits_scale,
+                engine,
+            );
             // Only the losses are read, and they do not depend on the weights.
             let (grad, losses) = ce_kernel(&logits, &rows.targets, &vec![0.0; n], engine);
             grad.set_memory_category(MemoryCategory::Loss);
             (losses, PassRun::Kept { input, logits })
         } else if trains {
-            let losses = chunked_row_losses(head, hidden, &rows.targets, chunk_rows(n), engine)?;
+            let losses = chunked_row_losses(
+                head,
+                hidden,
+                &rows.targets,
+                chunk_rows(n),
+                logits_scale,
+                engine,
+            )?;
             (losses, PassRun::Again)
         } else {
-            let (ce, stand_in) = run_frozen_head(head, hidden, rows, bound, chunk_rows(n), engine)?;
+            let (ce, stand_in) = run_frozen_head(
+                head,
+                hidden,
+                rows,
+                bound,
+                chunk_rows(n),
+                logits_scale,
+                engine,
+            )?;
             let grad = ce.grad;
             (ce.row_loss, PassRun::StoodIn { grad, stand_in })
         };
@@ -800,7 +830,7 @@ fn head_dpo_grads(
             PassRun::Again => {
                 let n = rows.positions.len();
                 let spec = rows.weighted(weight);
-                run_chunked_head(head, hidden, spec, chunk_rows(n), engine)?.grad
+                run_chunked_head(head, hidden, spec, chunk_rows(n), logits_scale, engine)?.grad
             }
         });
     }
@@ -1102,7 +1132,7 @@ impl Trainer {
         let tag = self.ctx.memory().scope(MemoryCategory::Loss);
         let limit = head_bytes_bound(&self.ctx, self.head_limit(vocab));
         let (pairs, grads) = head_dpo_grads(
-            &self.model.lm_head,
+            (&self.model.lm_head, self.model.logits_scale),
             &passes,
             &reference,
             beta,
@@ -1460,7 +1490,7 @@ mod tests {
             for chunk in [1, 3, 4] {
                 let what = format!("beta {beta}, seed {seed}, chunks of {chunk}");
                 let (ce, stand_in) =
-                    run_frozen_head(&head, &hidden, &rows, (beta, seed, 1), chunk, &engine)
+                    run_frozen_head(&head, &hidden, &rows, (beta, seed, 1), chunk, 1.0, &engine)
                         .expect("head");
                 let got = pollster::block_on(ce.grad.to_vec(&ctx)).expect("readback");
                 let losses = pollster::block_on(ce.row_loss.to_vec(&ctx)).expect("readback");
@@ -1531,7 +1561,7 @@ mod tests {
             let limit = (rows * CLASSES) as u64 * crate::HEAD_LOGIT_BYTES_PER_VALUE;
             let reference = [-3.0, -4.0, -5.0, -6.0];
             dispatches(&|| {
-                head_dpo_grads(&head, &passes, &reference, 0.5, 1.0, limit, &engine)
+                head_dpo_grads((&head, 1.0), &passes, &reference, 0.5, 1.0, limit, &engine)
                     .expect("gradients");
             })
         };
@@ -1620,9 +1650,16 @@ mod tests {
                     })
                     .collect();
                 let limit = (chunk * CLASSES) as u64 * crate::HEAD_LOGIT_BYTES_PER_VALUE;
-                let (pairs, grads) =
-                    head_dpo_grads(&head, &passes, &reference, beta, seed, limit, &engine)
-                        .expect("gradients");
+                let (pairs, grads) = head_dpo_grads(
+                    (&head, 1.0),
+                    &passes,
+                    &reference,
+                    beta,
+                    seed,
+                    limit,
+                    &engine,
+                )
+                .expect("gradients");
                 let what = format!("head trains: {trains}, chunks of {chunk}");
 
                 assert_eq!(pairs.len(), whole.pairs.len(), "{what}");

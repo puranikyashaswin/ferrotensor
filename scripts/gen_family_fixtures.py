@@ -114,6 +114,12 @@ WINDOW = 4
 
 MISTRAL_THETA = 10_000.0
 
+GRANITE_EMBEDDING_MULT = 3.5
+GRANITE_RESIDUAL_MULT = 0.4
+# Distinct from 1 / sqrt(HEAD_DIM) = 0.25.
+GRANITE_ATTENTION_MULT = 0.125
+GRANITE_LOGITS_SCALING = 2.5
+
 LLAMA3_THETA = 500_000.0
 LLAMA3_SCALING = {
     "factor": 8.0,
@@ -245,6 +251,48 @@ def check_qwen2_window(model, config):
     attn = model.model.layers[0].self_attn
     assert attn.q_proj.bias is not None and attn.q_proj.bias.abs().max() > 0.1
     logits_without_window(model, window_layers={1})
+
+
+def check_granite(model, config):
+    """Granite: all four scaling multipliers match the config and each one
+    alone moves the logits."""
+    attn = model.model.layers[0].self_attn
+    assert attn.q_proj.bias is None and attn.o_proj.bias is None
+    assert model.lm_head.weight.data_ptr() != model.model.embed_tokens.weight.data_ptr()
+    assert config.embedding_multiplier == GRANITE_EMBEDDING_MULT
+    assert config.residual_multiplier == GRANITE_RESIDUAL_MULT
+    assert config.attention_multiplier == GRANITE_ATTENTION_MULT
+    assert config.logits_scaling == GRANITE_LOGITS_SCALING
+    assert attn.scaling == GRANITE_ATTENTION_MULT, attn.scaling
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        with_scales = model(input_ids=ids).logits
+        checks = []
+        plain = copy.deepcopy(model)
+        plain.config.embedding_multiplier = 1.0
+        plain.model.embedding_multiplier = 1.0
+        checks.append(("embedding_multiplier", plain(input_ids=ids).logits))
+
+        plain = copy.deepcopy(model)
+        plain.config.residual_multiplier = 1.0
+        for layer in plain.model.layers:
+            layer.residual_multiplier = 1.0
+        checks.append(("residual_multiplier", plain(input_ids=ids).logits))
+
+        plain = copy.deepcopy(model)
+        default_scale = HEAD_DIM ** -0.5
+        plain.config.attention_multiplier = default_scale
+        for layer in plain.model.layers:
+            layer.self_attn.scaling = default_scale
+        checks.append(("attention_multiplier", plain(input_ids=ids).logits))
+
+        plain = copy.deepcopy(model)
+        plain.config.logits_scaling = 1.0
+        plain.logits_scaling = 1.0
+        checks.append(("logits_scaling", plain(input_ids=ids).logits))
+    for name, without in checks:
+        moved = (with_scales - without).abs().max().item()
+        assert moved > 0.05, f"granite {name} does not change the logits ({moved})"
 
 
 def check_smollm3(model, config):
@@ -416,6 +464,28 @@ FAMILIES = {
         },
         check=check_phi3,
         seed=5,
+    ),
+    # Granite: Llama-style weights with an untied lm_head and all four
+    # multipliers set away from their Llama values.
+    "granite": Row(
+        cls="GraniteForCausalLM",
+        config={
+            **BASE_CONFIG,
+            "architectures": ["GraniteForCausalLM"],
+            "attention_bias": False,
+            "attention_multiplier": GRANITE_ATTENTION_MULT,
+            "embedding_multiplier": GRANITE_EMBEDDING_MULT,
+            "logits_scaling": GRANITE_LOGITS_SCALING,
+            "max_position_embeddings": 128,
+            "mlp_bias": False,
+            "model_type": "granite",
+            "residual_multiplier": GRANITE_RESIDUAL_MULT,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10_000.0,
+            "tie_word_embeddings": False,
+        },
+        check=check_granite,
+        seed=6,
     ),
     # SmolLM3: Llama layout with per-layer NoPE (layer 0 RoPE, layer 1 NoPE),
     # default RoPE base of 2e6, rms_norm_eps 1e-6 and tied embeddings.

@@ -2324,6 +2324,34 @@ impl Tensor {
         seed: u64,
         engine: &ComputeEngine,
     ) -> Tensor {
+        Self::flash_attention_windowed_scaled(
+            q,
+            k,
+            v,
+            mask,
+            (causal, window, None),
+            dropout_prob,
+            seed,
+            engine,
+        )
+    }
+
+    /// [`flash_attention_windowed`](Self::flash_attention_windowed) with an
+    /// optional attention score `scale` (`None` keeps `1 / sqrt(head_dim)`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window and scale are extra inputs of the fused attention call"
+    )]
+    pub fn flash_attention_windowed_scaled(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        (causal, window, scale): (bool, u32, Option<f32>),
+        dropout_prob: f32,
+        seed: u64,
+        engine: &ComputeEngine,
+    ) -> Tensor {
         // Output shape same as Query
         let out_data = UnifiedTensor::empty(&q.ctx, &q.data.shape);
         let mask_data = mask.map(|m| &*m.data);
@@ -2332,6 +2360,7 @@ impl Tensor {
             window,
             dropout_prob,
             seed,
+            scale,
             ..Default::default()
         };
 
@@ -2360,6 +2389,7 @@ impl Tensor {
             mask: mask.cloned(),
             causal,
             window,
+            scale,
             dropout_prob,
             seed,
             out: out_data.clone(),
@@ -2384,6 +2414,8 @@ pub struct FlashAttentionNode {
     pub causal: bool,
     /// Sliding-window size in tokens; 0 means unlimited.
     pub window: u32,
+    /// Attention score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
     /// Attention dropout probability.
     pub dropout_prob: f32,
     /// Dropout RNG seed.
@@ -2418,6 +2450,7 @@ impl AutogradNode for FlashAttentionNode {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            scale: self.scale,
             ..Default::default()
         };
         let (q, k, v) = (&self.q.data, &self.k.data, &self.v.data);

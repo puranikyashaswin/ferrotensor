@@ -206,6 +206,20 @@ pub struct Lfm2Config {
     /// size; `transformers` defaults to `true`, and `false` is not computed.
     #[serde(default)]
     pub scale_attn_weights: Option<bool>,
+    /// Granite: multiplier applied to token embeddings (`1.0` when absent).
+    #[serde(default)]
+    pub embedding_multiplier: Option<f32>,
+    /// Granite: multiplier applied to attention and MLP outputs before adding
+    /// to the residual stream (`1.0` when absent).
+    #[serde(default)]
+    pub residual_multiplier: Option<f32>,
+    /// Granite: attention score scale replacing `1 / sqrt(head_dim)` (`1.0`
+    /// when absent in `GraniteConfig`).
+    #[serde(default)]
+    pub attention_multiplier: Option<f32>,
+    /// Granite: divisor applied to `lm_head` logits (`1.0` when absent).
+    #[serde(default)]
+    pub logits_scaling: Option<f32>,
     /// SmolLM3: per-layer RoPE flags (`1` = RoPE, `0` = NoPE).
     #[serde(default)]
     pub no_rope_layers: Option<Vec<i64>>,
@@ -1360,6 +1374,32 @@ mod tests {
         let cfg =
             ModelLoader::config_from_bytes(Path::new("config.json"), plain.as_bytes()).unwrap();
         assert_eq!(cfg.pre_quantized_description(), None);
+    }
+
+    #[test]
+    fn granite_multipliers_deserialize_and_default_to_none() {
+        let base = r#""model_type": "granite", "hidden_size": 8, "intermediate_size": 16,
+            "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32"#;
+        let defaults = ModelLoader::config_from_bytes(
+            Path::new("config.json"),
+            format!("{{{base}}}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(defaults.embedding_multiplier, None);
+        assert_eq!(defaults.residual_multiplier, None);
+        assert_eq!(defaults.attention_multiplier, None);
+        assert_eq!(defaults.logits_scaling, None);
+
+        let with_scales = format!(
+            "{{{base}, \"embedding_multiplier\": 12.0, \"residual_multiplier\": 0.22, \
+             \"attention_multiplier\": 0.015625, \"logits_scaling\": 16.0}}"
+        );
+        let cfg = ModelLoader::config_from_bytes(Path::new("config.json"), with_scales.as_bytes())
+            .unwrap();
+        assert_eq!(cfg.embedding_multiplier, Some(12.0));
+        assert_eq!(cfg.residual_multiplier, Some(0.22));
+        assert_eq!(cfg.attention_multiplier, Some(0.015625));
+        assert_eq!(cfg.logits_scaling, Some(16.0));
     }
 
     #[test]
