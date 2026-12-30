@@ -4,8 +4,12 @@ use crate::metal::Pins;
 use crate::profile::GpuCounters;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 
 /// Default cap on the bytes a pool keeps for reuse (128 MiB), for every
@@ -145,6 +149,11 @@ pub struct BufferPool {
     /// Number of entries in `bound`; lets `bound_size` and `forget_bound`
     /// avoid locking when no oversized buffer is live.
     bound_count: AtomicUsize,
+    gpu_timeout: Option<Duration>,
+    gpu_stalled: Arc<AtomicBool>,
+    queue: Option<Arc<wgpu::Queue>>,
+    #[cfg(test)]
+    oom_limit: AtomicU64,
 }
 
 struct PoolState {
@@ -242,7 +251,8 @@ impl<B> FreeLists<B> {
 
     /// Removes completed idle buffers (`serial <= done`) matching optional
     /// `max_cycle` (`last_cycle <= max_cycle`), oldest cycle/submission and
-    /// highest rank first, until `<= max` bytes remain. Returns `(dropped, remaining_matching)`.
+    /// highest rank first, until `<= max` bytes remain. Returns `(dropped, remaining_matching)`;
+    /// when `pooled_bytes <= max`, no scan runs and `remaining_matching` is 0.
     fn trim_matching(
         &mut self,
         max: u64,
@@ -250,7 +260,7 @@ impl<B> FreeLists<B> {
         max_cycle: Option<u64>,
     ) -> (Vec<(u64, B)>, usize) {
         if self.pooled_bytes <= max {
-            return (Vec::new(), self.count(max_cycle));
+            return (Vec::new(), 0);
         }
         let (mut cand, mut rem) = (Vec::new(), 0usize);
         for (&sz, list) in &self.free {
@@ -323,13 +333,25 @@ impl std::fmt::Debug for BufferPool {
 impl BufferPool {
     /// A pool whose buffers are created with `usage`, with overflow on.
     pub fn new(usage: BufferUsages) -> Self {
-        Self::new_with_context(usage, Arc::new(GpuCounters::default()), None)
+        let env = std::env::var(crate::context::GPU_TIMEOUT_ENV).ok();
+        let timeout = crate::context::gpu_timeout_from_env_value(env.as_deref());
+        Self::new_with_context(
+            usage,
+            Arc::new(GpuCounters::default()),
+            None,
+            (timeout, Arc::new(AtomicBool::new(false)), None),
+        )
     }
 
     pub(crate) fn new_with_context(
         usage: BufferUsages,
         counters: Arc<GpuCounters>,
         max_buffer_size: Option<u64>,
+        (gpu_timeout, gpu_stalled, queue): (
+            Option<Duration>,
+            Arc<AtomicBool>,
+            Option<Arc<wgpu::Queue>>,
+        ),
     ) -> Self {
         Self {
             buffers: Mutex::new(PoolState {
@@ -355,21 +377,29 @@ impl BufferPool {
             create_nanos: AtomicU64::new(0),
             bound: Mutex::new(HashMap::default()),
             bound_count: AtomicUsize::new(0),
+            gpu_timeout,
+            gpu_stalled,
+            queue,
+            #[cfg(test)]
+            oom_limit: AtomicU64::new(0),
         }
     }
 
-    fn poll_device(&self, device: &Device, wait: bool) {
+    fn poll_device_checked(&self, device: &Device) -> Result<(), crate::tensor::ReadbackError> {
         self.counters.device_polls.fetch_add(1, Relaxed);
         let started = self.counters.clock();
-        let kind = if wait {
-            wgpu::PollType::wait_indefinitely()
-        } else {
-            wgpu::PollType::Poll
-        };
-        if let Err(e) = device.poll(kind) {
+        let res = device
+            .poll(wgpu::PollType::Poll)
+            .map(|_| ())
+            .map_err(|e| crate::tensor::ReadbackError::Poll(Arc::new(e)));
+        GpuCounters::add_since(&self.counters.poll_nanos, started);
+        res
+    }
+
+    fn poll_device(&self, device: &Device) {
+        if let Err(e) = self.poll_device_checked(device) {
             log::warn!("device poll failed during buffer pool maintenance: {e}");
         }
-        GpuCounters::add_since(&self.counters.poll_nanos, started);
     }
 
     /// Counters of the tensors drawn from (and returned to) this pool, and
@@ -532,12 +562,6 @@ impl BufferPool {
             })
     }
 
-    fn create_buffer_checked(&self, device: &Device, created: u64) -> Result<Buffer, wgpu::Error> {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let buf = self.create_buffer_raw(device, created);
-        pollster::block_on(scope.pop()).map_or(Ok(buf), Err)
-    }
-
     #[expect(
         clippy::unwrap_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
@@ -550,38 +574,78 @@ impl BufferPool {
         if !dropped.is_empty() {
             self.let_go_dropped(&dropped, false);
             drop(dropped);
-            self.poll_device(device, false);
+            self.poll_device(device);
         }
     }
 
     fn reclaim_all_idle_on_oom(&self, device: &Device) {
         let done = self.tracker.completed_serial();
-        let finished = self.lock().lists.trim_matching(0, done, None).0;
-        self.drop_and_poll(device, finished);
-        self.poll_device(device, true);
+        let first = self.lock().lists.trim_matching(0, done, None).0;
+        self.drop_and_poll(device, first);
+        let target = self.tracker.recording_serial().saturating_sub(1);
+        let q_done = Arc::new(AtomicBool::new(self.queue.is_none()));
+        if let Some(q) = &self.queue {
+            let f = Arc::clone(&q_done);
+            q.on_submitted_work_done(move || f.store(true, Release));
+        }
+        let waited = crate::context::wait_until(
+            self.gpu_timeout,
+            &self.gpu_stalled,
+            || self.poll_device_checked(device),
+            || q_done.load(Acquire) && self.tracker.completed_serial() >= target,
+        );
+        assert!(
+            waited.is_ok(),
+            "GPU wait during out-of-memory buffer reclamation failed: {:?}",
+            waited.err()
+        );
         let rest = {
             let mut st = self.lock();
-            st.cycle_created = false;
-            st.prior_cycle_count = 0;
-            st.lists.drain()
+            let dropped = st
+                .lists
+                .trim_matching(0, self.tracker.completed_serial(), None)
+                .0;
+            st.prior_cycle_count = st
+                .cycle
+                .checked_sub(1)
+                .map_or(0, |p| st.lists.count(Some(p)));
+            dropped
         };
-        self.tracker.gpu_reclaimed();
         self.drop_and_poll(device, rest);
     }
 
-    fn try_create_with_oom_reclaim<E1, E2>(
+    pub(crate) fn create_with_oom_retry(
         &self,
         device: &Device,
-        first: impl FnOnce() -> Result<Buffer, E1>,
-        retry: impl FnOnce() -> Result<Buffer, E2>,
-    ) -> Result<Buffer, E2> {
-        match first() {
-            Ok(buf) => Ok(buf),
-            Err(_) => {
-                self.reclaim_all_idle_on_oom(device);
-                retry()
+        size_hint: u64,
+        mut make: impl FnMut() -> Buffer,
+    ) -> Buffer {
+        #[cfg(test)]
+        let over = || {
+            let l = self.oom_limit.load(Relaxed);
+            l > 0 && self.pooled_bytes() + self.tracker.awaiting_gpu_bytes() + size_hint > l
+        };
+        #[cfg(not(test))]
+        let _ = size_hint;
+        #[cfg(test)]
+        let sim = over();
+        #[cfg(not(test))]
+        let sim = false;
+        if !sim {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buf = make();
+            if pollster::block_on(scope.pop()).is_none() {
+                return buf;
             }
+            drop(buf);
         }
+        self.reclaim_all_idle_on_oom(device);
+        #[cfg(test)]
+        assert!(
+            !over(),
+            "OOM creating {size_hint}-byte buffer after reclaim"
+        );
+        make()
     }
 
     fn needs_prior_trim(st: &PoolState) -> bool {
@@ -619,7 +683,7 @@ impl BufferPool {
             }
             if Self::needs_prior_trim(&st) {
                 drop(st);
-                self.poll_device(device, false);
+                self.poll_device(device);
                 st = self.lock();
                 if let Some((t, r, b)) = take_idle(&mut st) {
                     drop(st);
@@ -644,11 +708,8 @@ impl BufferPool {
             .time_creates
             .load(Relaxed)
             .then(std::time::Instant::now);
-        let Ok(raw) = self.try_create_with_oom_reclaim(
-            device,
-            || self.create_buffer_checked(device, created),
-            || Ok::<_, std::convert::Infallible>(self.create_buffer_raw(device, created)),
-        );
+        let raw =
+            self.create_with_oom_retry(device, created, || self.create_buffer_raw(device, created));
         let buffer = Arc::new(raw);
         if let Some(started) = started {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -956,7 +1017,8 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn oom_recovery_reclaims_idle_buffers_waits_and_retries_once() {
+    fn oom_recovery_reclaims_idle_buffers_waits_and_retries_once(
+    ) -> Result<(), crate::tensor::ReadbackError> {
         let ctx = pollster::block_on(crate::WgpuContext::new());
         let engine = crate::ComputeEngine::new(&ctx);
         let six: Vec<_> = (0..6)
@@ -968,34 +1030,36 @@ mod tests {
             .collect();
         drop(six);
         ctx.flush();
-        assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
-        let (limit, req, tries) = (180 << 20u64, 48 << 20u64, std::cell::Cell::new(0usize));
-        let alloc = || {
-            tries.set(tries.get() + 1);
-            if ctx.pool.pooled_bytes() + req > limit {
-                return Err("oom");
-            }
-            ctx.pool
-                .create_buffer_checked(&ctx.device, req)
-                .map_err(|_| "wgpu")
-        };
+        let unsub = crate::UnifiedTensor::empty(&ctx, &[8 << 20]);
+        engine.gradient_scale(&ctx, &unsub, 1.0);
+        drop(unsub);
+        let live = crate::UnifiedTensor::new(&ctx, &[2.0, 4.0], &[2]);
+        engine.gradient_scale(&ctx, &live, 3.0);
         assert_eq!(
-            ctx.pool
-                .try_create_with_oom_reclaim(&ctx.device, alloc, alloc)
-                .map(|b| b.size()),
-            Ok(req)
+            (ctx.pool.pooled_bytes(), ctx.memory().recording_serial()),
+            (6 * 33_554_432, 2)
         );
-        assert_eq!((tries.get(), ctx.pool.pooled_bytes()), (2, 0));
-        let fails = std::cell::Cell::new(0usize);
-        let fail = || {
-            fails.set(fails.get() + 1);
-            Err::<Buffer, _>("oom")
-        };
-        assert!(ctx
-            .pool
-            .try_create_with_oom_reclaim(&ctx.device, fail, fail)
-            .is_err());
-        assert_eq!(fails.get(), 2);
+        ctx.pool.oom_limit.store(96 << 20, Relaxed);
+        let (buf, _) = ctx.pool.get_with_rank(&ctx.device, 48 << 20);
+        let extra = ctx.zeroed_buffer("OomExtra", 4 << 20);
+        assert_eq!((buf.size(), extra.size()), (50_331_648, 4 << 20));
+        assert_eq!(
+            (
+                ctx.pool.pooled_bytes(),
+                ctx.memory().completed_serial(),
+                ctx.memory().recording_serial(),
+            ),
+            (33_554_432, 1, 2)
+        );
+        drop((buf, extra));
+        assert_eq!(pollster::block_on(live.to_vec(&ctx))?, vec![6.0, 12.0]);
+        ctx.pool.oom_limit.store(16 << 20, Relaxed);
+        let fail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.pool.get_with_rank(&ctx.device, 24 << 20)
+        }));
+        ctx.pool.oom_limit.store(0, Relaxed);
+        assert!(fail.is_err());
+        Ok(())
     }
 
     #[test]

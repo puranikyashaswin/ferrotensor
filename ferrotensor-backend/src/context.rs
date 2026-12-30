@@ -63,7 +63,7 @@ pub const GPU_TIMEOUT_ENV: &str = "FERROTENSOR_GPU_TIMEOUT_SECS";
 
 /// The wait limit [`GPU_TIMEOUT_ENV`] asks for, from its `value`; `None` is
 /// no limit.
-fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
+pub(crate) fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
     let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Some(DEFAULT_GPU_TIMEOUT);
     };
@@ -109,7 +109,7 @@ pub fn record_gpu_stall() {
 /// # Errors
 /// What `poll` returns, or [`ReadbackError::Stalled`] on expiry or after an
 /// earlier expiry.
-fn wait_until(
+pub(crate) fn wait_until(
     timeout: Option<Duration>,
     stalled: &AtomicBool,
     mut poll: impl FnMut() -> Result<(), ReadbackError>,
@@ -215,7 +215,7 @@ pub struct WgpuContext {
     /// Longest wait for the GPU, from [`GPU_TIMEOUT_ENV`]; `None` is no limit.
     gpu_timeout: Option<Duration>,
     /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
-    gpu_stalled: AtomicBool,
+    gpu_stalled: Arc<AtomicBool>,
     /// The spin on a second device that keeps the GPU's clock up between
     /// submissions, from [`CLOCK_HOLD_ENV`] or
     /// [`hold_gpu_clock`](Self::hold_gpu_clock).
@@ -524,17 +524,24 @@ impl WgpuContext {
                 source,
             })?;
         let counters = Arc::new(GpuCounters::default());
+        let env = |name: &str| std::env::var(name).ok();
+        let gpu_timeout = gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref());
+        let (gpu_stalled, queue) = (Arc::new(AtomicBool::new(false)), Arc::new(queue));
         let pool = Arc::new(BufferPool::new_with_context(
             TENSOR_USAGE,
             Arc::clone(&counters),
             Some(device.limits().max_buffer_size),
+            (
+                gpu_timeout,
+                Arc::clone(&gpu_stalled),
+                Some(Arc::clone(&queue)),
+            ),
         ));
         pool.set_overflow(crate::pool::pool_overflow_from_env_value(
             std::env::var(crate::pool::POOL_OVERFLOW_ENV)
                 .ok()
                 .as_deref(),
         ));
-        let env = |name: &str| std::env::var(name).ok();
         let max_pending_ops =
             limit_from_env_value(env(PENDING_OPS_ENV).as_deref(), MAX_PENDING_OPS);
         let max_pass_dispatches =
@@ -554,7 +561,7 @@ impl WgpuContext {
             instance,
             adapter,
             device: Arc::new(device),
-            queue: Arc::new(queue),
+            queue,
             pool,
             pending: Mutex::new(Pending::default()),
             staged: AtomicU64::new(0),
@@ -563,8 +570,8 @@ impl WgpuContext {
             max_pending_ops,
             max_pass_dispatches,
             shader_checks: ShaderChecks::from_env(),
-            gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
-            gpu_stalled: AtomicBool::new(false),
+            gpu_timeout,
+            gpu_stalled,
             staging: Mutex::default(),
             immediates,
             profile,
@@ -630,18 +637,26 @@ impl WgpuContext {
         pins.map(|pins| pins.bytes()).unwrap_or_default()
     }
 
+    /// Creates a buffer on `device`, reclaiming completed idle pool buffers
+    /// and retrying once on out-of-memory.
+    pub(crate) fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
+        self.pool
+            .create_with_oom_retry(&self.device, desc.size, || self.device.create_buffer(desc))
+    }
+
     /// A storage buffer with `contents` and zeros up to a whole word.
     pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
+        let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
-            .unwrap_or_else(|| {
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(label),
-                        contents,
-                        usage: TENSOR_USAGE,
-                    })
-            })
+        let desc = wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: TENSOR_USAGE,
+        };
+        self.pool.create_with_oom_retry(&self.device, size, || {
+            pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE))
+                .unwrap_or_else(|| self.device.create_buffer_init(&desc))
+        })
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
@@ -663,15 +678,16 @@ impl WgpuContext {
     pub(crate) fn zeroed_buffer(&self, label: &str, bytes: u64) -> wgpu::Buffer {
         let size = crate::memory::wgpu_buffer_size(bytes);
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.zeroed(label, size, TENSOR_USAGE))
-            .unwrap_or_else(|| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: TENSOR_USAGE,
-                    mapped_at_creation: false,
-                })
-            })
+        let desc = wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: false,
+        };
+        self.pool.create_with_oom_retry(&self.device, size, || {
+            pins.and_then(|p| p.zeroed(label, size, TENSOR_USAGE))
+                .unwrap_or_else(|| self.device.create_buffer(&desc))
+        })
     }
 
     /// Hardware capability and dispatch-policy profile of the active GPU.

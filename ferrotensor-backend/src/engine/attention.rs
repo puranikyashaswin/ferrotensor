@@ -923,7 +923,7 @@ impl ComputeEngine {
         let stats: &dyn Arg = match saved {
             Some(s) => s.buffer(),
             None => {
-                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                let buffer = ctx.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Flash Bwd Stats"),
                     size: (dims.batch * dims.heads * dims.seq_q).max(1) as u64 * 8,
                     usage: wgpu::BufferUsages::STORAGE,
@@ -1000,7 +1000,7 @@ impl ComputeEngine {
         // this call like the stats scratch above.
         let partial_size = (b * dims.seq_k * h * dims.head_dim).max(1) as u64 * 4;
         let partial = |label: &'static str| {
-            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = ctx.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: partial_size,
                 usage: wgpu::BufferUsages::STORAGE,
