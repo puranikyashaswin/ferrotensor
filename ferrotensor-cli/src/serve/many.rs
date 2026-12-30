@@ -485,17 +485,22 @@ struct GrowBack {
     good_steps: usize,
     /// Good steps until the next try; 0 while nothing has been refused.
     wait: usize,
+    /// Nothing went well since the last refusal, so another one belongs to it.
+    refused: bool,
 }
 
 impl GrowBack {
     fn refused(&mut self) {
-        self.good_steps = 0;
-        self.wait = (2 * self.wait).clamp(FIRST_WAIT, LONGEST_WAIT);
+        if !std::mem::replace(&mut self.refused, true) {
+            self.good_steps = 0;
+            self.wait = (2 * self.wait).clamp(FIRST_WAIT, LONGEST_WAIT);
+        }
     }
 
-    /// Counts a good step and says whether the wait is over with it.
-    fn is_due(&mut self) -> bool {
-        self.good_steps += 1;
+    /// Counts good steps and says whether the wait is over with them.
+    fn is_due(&mut self, steps: usize) -> bool {
+        self.refused = false;
+        self.good_steps += steps;
         let due = self.good_steps >= self.wait;
         if due {
             self.good_steps = 0;
@@ -686,7 +691,9 @@ impl<'a> Floor<'a> {
             }
             match stepped {
                 Ok(tokens) => {
-                    self.count_good_step(&running);
+                    let ran = running.iter().filter(|r| r.in_step).count();
+                    self.good_batch = self.good_batch.max(ran.min(self.max_batch));
+                    self.count_good_steps(1);
                     self.settle(&mut running, &tokens);
                 }
                 Err(fault) => self.give_up(&mut waiting, &mut running, &fault.message)?,
@@ -794,7 +801,12 @@ impl<'a> Floor<'a> {
         let read = fault.map_or_else(|| errors.finish(), Err);
         #[cfg(test)]
         self.mark(|c| c.solo_tokens.store(ids_out.len(), Relaxed));
-        let msg = match read.map(|()| out) {
+        let done = read.map(|()| out);
+        if matches!(done, Ok(Ok(_))) {
+            // Requests that the pages in hand are too few for run only here.
+            self.count_good_steps(ids_out.len());
+        }
+        let msg = match done {
             Ok(Ok(cached)) if !handoff => {
                 #[cfg(test)]
                 self.mark(|c| {
@@ -859,10 +871,8 @@ impl<'a> Floor<'a> {
     }
 
     /// Raises the batch and the pages again when enough steps went well since the last refusal.
-    fn count_good_step(&mut self, running: &[Running]) {
-        let ran = running.iter().filter(|r| r.in_step).count();
-        self.good_batch = self.good_batch.max(ran.min(self.max_batch));
-        if !self.grow_back.is_due() {
+    fn count_good_steps(&mut self, steps: usize) {
+        if !self.grow_back.is_due(steps) {
             return;
         }
         if self.max_batch == self.planned_batch && self.cache.has_planned_caps() {
@@ -970,6 +980,11 @@ impl<'a> Floor<'a> {
                             self.cache.finish(std::mem::take(&mut r.sequence));
                         }
                         self.cache.release_pages();
+                    } else if running.is_empty() {
+                        // No memory for its pages: it runs alone, as one that is too long.
+                        asked.solo_only = true;
+                        waiting.push_front(asked);
+                        return Ok(());
                     }
                     format!("paged KV cache admission failed: {l}")
                 }
@@ -1634,11 +1649,18 @@ mod tests {
     fn admit_refused_returns_503() {
         let rec = start_srv("adm503", 2, 16, 0, 60_000, 0);
         assert_eq!(exchange(rec.addr, "warm", 2).0, 200);
-        for (code, sub) in [(3, "KV"), (4, "admi")] {
-            rec.counters.inject_fault.store(code, Relaxed);
-            let (s, b) = exchange(rec.addr, "try", 2);
-            assert!(s == 503 && b.contains(sub) && exchange(rec.addr, "ok", 2).0 == 200);
-        }
+        rec.counters.inject_fault.store(3, Relaxed);
+        let (s, b) = exchange(rec.addr, "try", 2);
+        assert!(s == 503 && b.contains("KV") && exchange(rec.addr, "ok", 2).0 == 200);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_request_that_finds_no_memory_for_pages_runs_alone() {
+        let short = start_srv("short", 2, 16, 0, 60_000, 0);
+        short.counters.inject_fault.store(4, Relaxed);
+        assert_eq!(exchange(short.addr, "try", 2).0, 200);
+        assert_eq!(short.counters.solo_tokens.load(Relaxed), 2);
     }
 
     #[test]
@@ -1723,11 +1745,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GPU"]
+    fn the_pages_grow_back_while_every_request_needs_more_than_there_are() {
+        with_floor("lone", |floor| {
+            let counters = Arc::new(TestCounters::default());
+            counters.inject_fault.store(7, Relaxed);
+            floor.test = Some(counters);
+            replies(floor, 1, 4);
+            assert!(floor.cache.book().pages() == [1] && !floor.cache.has_planned_caps());
+            let steps = fail_steps(floor, true, |_, _| false);
+            replies(floor, 1, PAGE + 4);
+            assert!(floor.cache.has_planned_caps() && steps.borrow().is_empty());
+            replies(floor, 2, PAGE + 4);
+            assert!(steps
+                .borrow()
+                .iter()
+                .any(|&(conversations, _)| conversations == 2));
+        });
+    }
+
+    #[test]
+    fn refusals_with_no_good_step_between_them_count_once() {
+        let mut grow_back = GrowBack::default();
+        (0..2).for_each(|_| grow_back.refused());
+        assert_eq!(grow_back.wait, FIRST_WAIT);
+        assert!(!grow_back.is_due(1));
+        grow_back.refused();
+        assert_eq!(grow_back.wait, 2 * FIRST_WAIT);
+    }
+
+    #[test]
     fn tries_get_rarer_while_the_memory_stays_away() {
         let (mut grow_back, mut tries) = (GrowBack::default(), Vec::new());
         grow_back.refused();
         for step in 1..=20_000 {
-            if grow_back.is_due() {
+            if grow_back.is_due(1) {
                 tries.push(step);
                 grow_back.refused();
             }
@@ -1772,6 +1824,73 @@ mod tests {
             assert_eq!(floor.step(&mut running).unwrap().len(), 1);
             assert_eq!(running[0].sequence.len(), 3);
         });
+    }
+
+    /// The reply to `asked`, whose step number `failing` goes along with a buffer that the
+    /// device refuses, and then runs again.
+    fn reply_with_a_refusal(
+        floor: &mut Floor<'_>,
+        (asked, inbox): (Asked, Receiver<Event>),
+        failing: Option<usize>,
+    ) -> Vec<u32> {
+        let (ctx, engine) = (&floor.base.ctx, &floor.base.engine);
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+        floor.admit(&mut waiting, &mut running).unwrap();
+        for step in 0.. {
+            if failing == Some(step) {
+                let refused = ctx.catch_faults(|| {
+                    let [from, to] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
+                    engine.copy_tensor_slice(ctx, &from, 0, &to, 0, 4);
+                });
+                assert!(refused.is_err() && floor.step(&mut running).is_err());
+                ctx.pool.clear();
+            }
+            let tokens = floor.step(&mut running).unwrap();
+            floor.settle(&mut running, &tokens);
+            if running.is_empty() {
+                break;
+            }
+        }
+        let token = |event| match event {
+            Event::Token(id) => Some(id),
+            _ => None,
+        };
+        inbox.try_iter().filter_map(token).collect()
+    }
+
+    /// The reply to a prompt of `prompt` tokens after a conversation that begins with the first
+    /// `shared` of them.
+    fn reply_after(
+        tag: &str,
+        (shared, prompt): (usize, usize),
+        failing: Option<usize>,
+    ) -> Vec<u32> {
+        with_floor(tag, |floor| {
+            let ids = |n: usize| (0..n).map(|i| (i * 37 % 250) as u32).collect::<Vec<_>>();
+            let (mut first, _inbox) = ask(1, 1);
+            first.ids = ids(shared);
+            reply_with_a_refusal(floor, (first, _inbox), None);
+            let (mut second, inbox) = ask(1, 100);
+            second.ids = ids(prompt);
+            reply_with_a_refusal(floor, (second, inbox), failing)
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_page_copy_outlives_the_failed_step_after_it() {
+        // 40 tokens fill part of a page, which the second conversation gets a copy of.
+        let good = reply_after("copy", (40, 60), None);
+        assert_eq!(reply_after("copy", (40, 60), Some(0)), good);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_piece_of_a_prompt_outlives_the_failed_step_after_it() {
+        // The first step takes 64 tokens and picks none, so nothing waits for its work.
+        let good = reply_after("piece", (1, 100), None);
+        assert_eq!(reply_after("piece", (1, 100), Some(1)), good);
     }
 
     #[test]

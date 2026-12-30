@@ -616,12 +616,8 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
     ctx.counters
         .uniform_bytes
         .fetch_add(bytes.len() as u64, Relaxed);
-    ctx.device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Uniform"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
+    let size = crate::memory::wgpu_buffer_size(bytes.len() as u64);
+    ctx.upload_buffer("Uniform", bytes, size, wgpu::BufferUsages::UNIFORM)
 }
 
 /// Compiled WGSL kernels and the methods that dispatch them.

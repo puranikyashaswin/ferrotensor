@@ -1278,11 +1278,13 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_failed_page_copy_leaves_the_caps() {
-        let (_model, engine, mut cache, _) = small_cache();
+        let (model, engine, mut cache, _) = small_cache();
         let first = cache.begin(&engine, &[1, 2, 3], PAGE).expect("first");
         cache.finish(first.sequence);
+        drop(UnifiedTensor::empty(&model.ctx, &[64]));
         cache.cache.fail_copy.store(true, super::Relaxed);
         assert!(cache.begin(&engine, &[1, 2, 3], PAGE).is_err());
+        assert_eq!(model.ctx.pool.pooled_bytes(), 0);
         assert!(cache.has_planned_caps() && cache.caps != cache.book().pages());
     }
 
@@ -1304,9 +1306,6 @@ mod tests {
         assert!(fail(gc.begin(&eng, &q, (over - 1) * PAGE)));
         assert_eq!((gc.caps[0], ctx.pool.pooled_bytes()), (1, 0));
         gc.finish(s1);
-        fill();
-        gc.cache.fail_copy.store(true, super::Relaxed);
-        assert!(fail(gc.begin(&eng, &q, PAGE)) && ctx.pool.pooled_bytes() == 0);
         let s2 = gc.begin(&eng, &q, PAGE).expect("b2").sequence;
         assert!(!gc.release_pages());
         gc.finish(s2);
