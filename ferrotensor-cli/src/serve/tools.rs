@@ -178,3 +178,256 @@ pub(super) fn prompt(
     };
     Ok(Some((prompt, reply)))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::super::tests::{connected_pair, defaults, ids};
+    use super::super::{ChatRequest, ReplyTransport, Template};
+    use super::*;
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const PLAIN: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}<go>";
+    const WITH_TOOLS: &str = "{% for t in tools or [] %}[{{ t | tojson }}]{% endfor %}\
+        {% for m in messages %}<{{ m.role }}>{{ m.content or '' }}{% for c in m.tool_calls or [] %}\
+        <tool_call>{\"name\": \"{{ c.function.name }}\", \"arguments\": {{ c.function.arguments | tojson }}}</tool_call>\
+        {% endfor %}{% endfor %}<go>";
+    const USER: &str = r#"{"role":"user","content":"x"}"#;
+    const TOOL: &str = r#"{"type":"function","function":{"name":"f","strict":true,"description":"d","parameters":{"type":"object","properties":{}}}}"#;
+
+    fn parse(template: &str, fields: &str) -> ApiResult<ChatRequest> {
+        let json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json().to_string();
+        let tokenizer = Tokenizer::from_json_text_with_config_and_templates(
+            Path::new("test"),
+            &json,
+            None,
+            None,
+            Some(template),
+            None,
+            None,
+        );
+        let mut defaults = defaults();
+        defaults.template = Template::Model(Arc::new(ModelTemplate::new(tokenizer.unwrap())));
+        ChatRequest::parse(format!("{{{fields}}}").as_bytes(), &defaults)
+    }
+
+    fn accepted(fields: &str) -> ChatRequest {
+        parse(WITH_TOOLS, fields).expect(fields)
+    }
+
+    #[test]
+    fn a_request_without_tools_has_the_prompt_it_had() {
+        let user = format!(r#""messages":[{USER}]"#);
+        for more in [
+            "",
+            r#","tools":[]"#,
+            r#","tool_choice":"auto""#,
+            &format!(r#","tools":[{TOOL}],"tool_choice":"none""#),
+        ] {
+            let request = accepted(&format!("{user}{more}"));
+            assert_eq!(
+                (&*request.prompt, request.tools),
+                ("<user>x<go>", None),
+                "{more}"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_reach_the_prompt_in_the_order_of_the_request() {
+        let request = accepted(&format!(r#""messages":[{USER}],"tools":[{TOOL}]"#));
+        let tool = r#"{"type": "function", "function": {"name": "f", "strict": true, "description": "d", "parameters": {"type": "object", "properties": {}}}}"#;
+        assert_eq!(request.prompt, format!("[{tool}]<user>x<go>"));
+        let form = request.tools.expect("a reader").form;
+        assert_eq!(
+            (form.syntax, form.one_call),
+            (CallSyntax::TaggedJson, false)
+        );
+    }
+
+    #[test]
+    fn a_call_and_its_answer_reach_the_prompt_also_without_tools() {
+        let call = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":2}"}}]}"#;
+        let answer = r#"{"role":"tool","tool_call_id":"a","content":"y"}"#;
+        let request = accepted(&format!(r#""messages":[{USER},{call},{answer}]"#));
+        let want = r#"<user>x<assistant><tool_call>{"name": "f", "arguments": {"b": 1, "a": 2}}</tool_call><tool>y<go>"#;
+        assert_eq!((&*request.prompt, request.tools), (want, None));
+    }
+
+    #[test]
+    fn no_parallel_calls_means_one_call_at_most() {
+        let with = |value: &str| {
+            format!(r#""messages":[{USER}],"tools":[{TOOL}],"parallel_tool_calls":{value}"#)
+        };
+        for (value, one_call) in [("false", true), ("true", false), ("null", false)] {
+            let tools = accepted(&with(value)).tools.expect("a reader");
+            assert_eq!(tools.form.one_call, one_call, "{value}");
+        }
+        let error = parse(WITH_TOOLS, &with("1")).expect_err("1");
+        assert!(
+            error.message.contains("parallel_tool_calls"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_promised_or_read_is_a_400_with_the_field() {
+        for (fields, reason) in [
+            (
+                r#""tool_choice":"required""#,
+                "tool_choice \"required\" is not",
+            ),
+            (
+                r#""tool_choice":{"type":"function","function":{"name":"f"}}"#,
+                "tool_choice with the name",
+            ),
+            (r#""tool_choice":1"#, "tool_choice must be"),
+            (r#""tools":"f""#, "tools must be an array"),
+            (r#""tools":[{"type":"web_search"}]"#, "tools[0].type"),
+        ] {
+            let error = parse(WITH_TOOLS, &format!(r#""messages":[{USER}],{fields}"#));
+            let error = error.expect_err(fields);
+            assert!(
+                error.status == 400 && error.message.contains(reason),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_without_a_form_for_tools_is_named_as_the_reason() {
+        let answer = r#"{"role":"tool","tool_call_id":"a","content":"y"}"#;
+        for fields in [
+            format!(r#""messages":[{USER}],"tools":[{TOOL}]"#),
+            format!(r#""messages":[{USER},{answer}]"#),
+            format!(r#""messages":[{USER}],"tool_choice":"auto""#),
+        ] {
+            let error = parse(PLAIN, &fields).expect_err(&fields);
+            let reason = "the chat template of this model has no form for tools";
+            assert!(
+                error.status == 400 && error.message.ends_with(reason),
+                "{}",
+                error.message
+            );
+        }
+        let plain = parse(PLAIN, &format!(r#""messages":[{USER}]"#)).unwrap();
+        assert_eq!((&*plain.prompt, plain.tools), ("<user>x<go>", None));
+    }
+
+    /// What a client gets when the model writes `parts` in `tokens` of 9 tokens at most.
+    fn sent(more: &str, parts: &[&str], tokens: usize, keep_alive: Duration) -> (String, bool) {
+        let request = accepted(&format!(r#""messages":[{USER}],"tools":[{TOOL}]{more}"#));
+        let (mut server, mut client) = connected_pair();
+        let mut transport = ReplyTransport::open(&mut server, &request, ids()).unwrap();
+        transport.keep_alive_after = keep_alive;
+        for part in parts {
+            assert!(!transport.push_text(part));
+        }
+        let stopped = transport.stopped();
+        transport.finish(false, 5, tokens, 9).unwrap();
+        drop(server);
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        (
+            text.split_once("\r\n\r\n").expect("a head").1.to_owned(),
+            stopped,
+        )
+    }
+
+    fn whole(more: &str, parts: &[&str], tokens: usize) -> (Value, bool) {
+        let (body, stopped) = sent(more, parts, tokens, Duration::MAX);
+        let body: Value = serde_json::from_str(&body).expect("one JSON object");
+        (body["choices"][0].clone(), stopped)
+    }
+
+    const CALL: &str = r#"<tool_call>{"name": "f", "arguments": {"a": "END"}}</tool_call>"#;
+
+    #[test]
+    fn a_stream_gives_the_name_of_a_call_before_its_arguments() {
+        let (open, close) = CALL.split_at(30);
+        let parts = ["Look: ", open, close];
+        let (body, _) = sent(r#","stream":true"#, &parts, 4, Duration::MAX);
+        let chunks = body.lines().filter_map(|line| line.strip_prefix("data: {"));
+        let choices: Vec<Value> = chunks
+            .map(|chunk| serde_json::from_str::<Value>(&format!("{{{chunk}")).unwrap())
+            .map(|chunk| chunk["choices"][0].clone())
+            .collect();
+        let deltas: Vec<&Value> = choices.iter().map(|choice| &choice["delta"]).collect();
+        assert_eq!(deltas[1]["content"], "Look:");
+        let begun = &deltas[2]["tool_calls"][0];
+        assert!(begun["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("call_")));
+        assert_eq!(
+            (&begun["index"], &begun["type"]),
+            (&0.into(), &"function".into())
+        );
+        assert_eq!(
+            begun["function"],
+            serde_json::json!({"name": "f", "arguments": ""})
+        );
+        let filled = serde_json::json!({"index": 0, "function": {"arguments": "{\"a\": \"END\"}"}});
+        assert_eq!(deltas[3]["tool_calls"][0], filled);
+        assert_eq!(choices.last().unwrap()["finish_reason"], "tool_calls");
+        assert!(!body.contains("tool_call>") && body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn a_stream_shows_life_while_a_call_is_held_back() {
+        let parts = CALL.split_at(30);
+        let send = |after| sent(r#","stream":true"#, &[parts.0, parts.1], 4, after).0;
+        let comment = ": running the prompt\n\n";
+        let silent = send(Duration::MAX);
+        assert_eq!(silent.matches(comment).count(), 0);
+        let alive = send(Duration::ZERO);
+        assert!(
+            alive.find(comment) < alive.find("\"name\":\"f\""),
+            "{alive}"
+        );
+        assert_eq!(alive.replace(comment, ""), silent);
+    }
+
+    #[test]
+    fn a_call_that_is_cut_off_is_text_with_the_reason_length() {
+        let cut = r#"<tool_call>{"name": "f", "argu"#;
+        let (choice, _) = whole("", &["a ", cut], 9);
+        assert_eq!(choice["message"]["content"], format!("a{cut}"));
+        assert_eq!(choice["finish_reason"], "length");
+        // Also after a call that is whole; one that ends with the last token is whole.
+        let (choice, _) = whole("", &[CALL, cut], 9);
+        assert_eq!(
+            choice["message"]["tool_calls"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(choice["finish_reason"], "length");
+        assert_eq!(whole("", &[CALL], 9).0["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn a_stop_string_counts_in_the_answer_and_not_in_a_call() {
+        let stop = r#","stop":"END""#;
+        let (choice, stopped) = whole(stop, &[CALL], 4);
+        let call = &choice["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["arguments"], r#"{"a": "END"}"#);
+        assert!(!stopped);
+        let (choice, stopped) = whole(stop, &["one END", " two"], 4);
+        assert_eq!(choice["message"]["content"], "one ");
+        assert!(stopped && choice["finish_reason"] == "stop");
+    }
+
+    #[test]
+    fn a_reply_stops_after_its_one_call() {
+        let (choice, stopped) = whole(r#","parallel_tool_calls":false"#, &[CALL, CALL], 4);
+        assert!(stopped && choice["finish_reason"] == "tool_calls");
+        assert_eq!(
+            choice["message"]["tool_calls"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert!(!whole("", &[CALL, CALL], 4).1);
+    }
+}

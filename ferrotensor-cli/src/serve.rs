@@ -1837,7 +1837,7 @@ mod tests {
         parse(body).expect_err("the request should be refused")
     }
 
-    fn ids() -> ReplyIds {
+    pub(super) fn ids() -> ReplyIds {
         ReplyIds {
             id: "chatcmpl-1".into(),
             created: 1_700_000_000,
@@ -2608,7 +2608,7 @@ mod tests {
 
     // --- a client that left ------------------------------------------------
 
-    fn connected_pair() -> (TcpStream, TcpStream) {
+    pub(super) fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
