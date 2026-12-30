@@ -2120,7 +2120,8 @@ without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
   ends after its first call.
 - The template of SmolLM3 leaves the calls of earlier turns out of the prompt;
   the model sees only the answers.
-- Llama 3.2 can end a text with `<|eom_id|>`, at which the server does not stop.
+- Llama 3.2 ends a call with `<|eom_id|>`, at which the server does not stop. A
+  whole call ends the reply; after a broken one the model writes on.
 - A whole number beyond 64 bits in a tool or in an earlier call is a rounded one
   in the prompt. In a reply the arguments are the text of the model.
 

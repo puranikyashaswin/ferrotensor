@@ -670,6 +670,40 @@ mod tests {
         assert_eq!(name("other.pack"), "other.pack");
     }
 
+    /// The template trims a reply that comes back, so the client may keep its white space.
+    #[test]
+    fn white_space_around_a_reply_does_not_change_what_the_next_turn_runs() {
+        let ids = |text: &str| text.bytes().map(u32::from).collect::<Vec<u32>>();
+        let prompt = |turns: serde_json::Value| {
+            let body = serde_json::json!({ "messages": turns }).to_string();
+            let request = ChatRequest::parse(body.as_bytes(), &defaults());
+            request.expect("a request").prompt
+        };
+        let user = serde_json::json!({"role": "user", "content": "Hi"});
+        let first = prompt(serde_json::json!([user]));
+        for (reply, is_kept) in [
+            ("Hello.", true),
+            ("\n\nHello.", false),
+            ("Hello. \n", false),
+        ] {
+            let history = ids(&format!("{first}{reply}<|im_end|>\n"));
+            let next = |content: &str| {
+                let reply = serde_json::json!({"role": "assistant", "content": content});
+                plan_reuse(
+                    &history,
+                    &ids(&prompt(serde_json::json!([user, reply, user]))),
+                )
+            };
+            assert_eq!(next(reply), next(reply.trim()), "{reply:?}");
+            let want = if is_kept {
+                Reuse::Extend(history.len())
+            } else {
+                Reuse::Reset
+            };
+            assert_eq!(next(reply), want, "{reply:?}");
+        }
+    }
+
     #[test]
     fn a_request_is_rendered_with_the_qwen4_template() {
         let body = br#"{"model":"x","messages":[{"role":"user","content":"Hi"}]}"#;

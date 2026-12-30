@@ -505,6 +505,51 @@ mod tests {
         check_forms(&cases);
     }
 
+    /// The next prompt starts with the prompt and the reply before it, so a server that keeps
+    /// them runs only what is new.
+    #[test]
+    fn the_prompt_after_a_call_goes_on_from_the_reply() {
+        let cases = released();
+        let request = &cases.requests["one tool"];
+        let tools = Some(&request.tools);
+        for model in &cases.models {
+            let template = model.template();
+            let form = template.tool_form().expect("a form");
+            let reply = match form.syntax {
+                CallSyntax::BareJson => r#"{"name": "get_weather", "parameters": {"city": "Köln"}}"#,
+                _ => "I look it up.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Köln\"}}\n</tool_call>",
+            };
+            let prompt = template.render_chat(&request.messages, tools);
+            let prompt = prompt.expect("a prompt");
+            let offered = OfferedTools::new(&serde_json::json!([{ "name": "get_weather" }]));
+            let mut reader = ReplyReader::new(form, offered, &prompt);
+            let mut pieces = reader.push(reply);
+            pieces.extend(reader.finish(false));
+            let (mut content, mut calls) = (String::new(), Vec::new());
+            for piece in pieces {
+                match piece {
+                    ReplyPiece::Text(text) => content.push_str(&text),
+                    ReplyPiece::Space(_) => {}
+                    ReplyPiece::Call(call) => calls.push(serde_json::json!({"id": "c",
+                        "function": {"name": call.name, "arguments": call.arguments}})),
+                }
+            }
+            assert_eq!(calls.len(), 1, "{}", model.model);
+            let turns = serde_json::json!([
+                {"role": "assistant", "content": content, "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "c", "content": "rain"}]);
+            let turns: Value = serde_json::from_value(turns).expect("messages");
+            let lists = [&request.messages, &turns].map(|list| list.as_list().expect("a list"));
+            let next = template.render_chat(&Value::list(lists.concat()), tools);
+            let goes_on = next
+                .expect("a prompt")
+                .starts_with(&format!("{prompt}{reply}"));
+            // The template of SmolLM3 leaves the calls out.
+            let keeps_calls = model.model != "HuggingFaceTB/SmolLM3-3B";
+            assert_eq!(goes_on, keeps_calls, "{}", model.model);
+        }
+    }
+
     /// Both for models whose templates cannot be in the repository.
     #[test]
     #[ignore = "needs FERROTENSOR_TOOL_PROMPT_CASES, a file of scripts/gen_tool_prompts.py"]
