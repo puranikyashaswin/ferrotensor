@@ -650,6 +650,15 @@ pub fn merge_adapter(
     }
     validate_config_model_type(&config, &config_path)?;
     match config.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("bloom") => {
+            return Err(format!(
+                "{}: merge does not support BLOOM checkpoints: their tensor names \
+                 (transformer.h.N.self_attention.query_key_value.*) differ from the model's \
+                 internal names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
         Some("gpt_neo") => {
             return Err(format!(
                 "{}: merge does not support GPT-Neo checkpoints: their tensor names \
@@ -1185,6 +1194,41 @@ mod tests {
         assert!(err.contains("GPT-NeoX"), "{err}");
         assert!(
             err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_bloom_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_bloom_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "bloom",
+                "n_embed": 16,
+                "n_head": 4,
+                "n_layer": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("BLOOM"), "{err}");
+        assert!(
+            err.contains("transformer.h.N.self_attention.query_key_value.*"),
             "{err}"
         );
         assert!(!out.exists());

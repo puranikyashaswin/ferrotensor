@@ -411,9 +411,11 @@ pub fn seed_for(module: &str) -> u64 {
 /// Refuses a model whose layout PiSSA does not handle.
 ///
 /// # Errors
-/// When `config` is not a supported family, is GPT-2 (it stores a projection
-/// as `[in, out]` and splits `c_attn` into three modules), is GPT-Neo
-/// (checkpoint names `transformer.h.N.attn.attention.*` differ from internal
+/// When `config` is not a supported family, is BLOOM (fused
+/// `query_key_value` and `transformer.h.N.self_attention.*` differ from
+/// internal names), is GPT-2 (it stores a projection as `[in, out]` and splits
+/// `c_attn` into three modules), is GPT-Neo (checkpoint names
+/// `transformer.h.N.attn.attention.*` differ from internal
 /// `model.layers.N.self_attn.*`), is GPT-NeoX (fused `query_key_value` and
 /// `gpt_neox.layers.N.attention.*` differ from internal names), or is OPT
 /// (checkpoint names `model.decoder.layers.N.*` differ from internal
@@ -421,6 +423,12 @@ pub fn seed_for(module: &str) -> u64 {
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
     match spec.architecture {
+        Architecture::Bloom => Err(
+            "--lora-init pissa does not support BLOOM checkpoints: their fused \
+             query_key_value weight and tensor names (transformer.h.N.self_attention.*) differ \
+             from the model's internal names (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
         Architecture::Gpt2 => Err(
             "--lora-init pissa does not support GPT-2 checkpoints: they store a projection as \
              [in, out] and one c_attn for q, k and v"
@@ -1337,6 +1345,20 @@ mod tests {
         .expect("gpt_neox config");
         let e = check_family(&gpt_neox).expect_err("gpt_neox");
         assert!(e.contains("GPT-NeoX"), "{e}");
+        let bloom = config(serde_json::json!({
+            "architectures": ["BloomForCausalLM"],
+            "apply_residual_connection_post_layernorm": false,
+            "layer_norm_epsilon": 1e-05,
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_inner": null,
+            "n_layer": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 96
+        }));
+        let e = check_family(&bloom).expect_err("bloom");
+        assert!(e.contains("BLOOM"), "{e}");
     }
 
     #[test]
