@@ -306,7 +306,7 @@ fn a_mix_that_keeps_its_rows_is_as_right_as_one_that_does_not() {
     if !subgroups32::run(&ctx, &e) {
         return;
     }
-    let h = Hyper::random(&ctx, &mut rng);
+    let mut h = Hyper::random(&ctx, &mut rng);
     assert!(e.hyper_mix_routes(&ctx, &h.weights(true)));
     let kept = 12;
     for (rows, first_row) in [(1usize, 0usize), (1, 11), (4, 8), (3, 5), (10, 2)] {
@@ -345,8 +345,14 @@ fn a_mix_that_keeps_its_rows_is_as_right_as_one_that_does_not() {
         );
         // The two are different shaders, and a driver may add the parts of a
         // sum in another order in each. So both are held to the f64 result
-        // and not to each other's bits. On a Tesla T4 each repeats its own
-        // bits and is off by at most 3.1e-7 (block input) and 8.3e-8.
+        // and not to each other's bits. A value may be off by a rounding step of
+        // the largest one for each of its sixteen roundings in a row: two for the
+        // stream, four for the norm, six for the gate, four for the sum of the
+        // streams. The worst seen is 9.1e-7, on a Tesla T4.
+        let limit = |want: &[f64]| {
+            let largest = want.iter().fold(0.0f64, |m, w| m.max(w.abs()));
+            16.0 * f64::from(f32::EPSILON) * largest
+        };
         for r in 0..rows {
             let row: Vec<f64> = (0..TOTAL)
                 .map(|i| {
@@ -356,6 +362,8 @@ fn a_mix_that_keeps_its_rows_is_as_right_as_one_that_does_not() {
                 })
                 .collect();
             let (want_out, want_coef) = h.reference(&row);
+            let (most_out, most_coef) = (limit(&want_out), limit(&want_coef));
+            assert!(most_out < 1e-5 && most_coef < 1e-5);
             let off = |got: &[f32], want: &[f64]| {
                 got.iter().zip(want).fold(0.0f64, |m, (g, w)| {
                     assert!(g.is_finite());
@@ -368,8 +376,18 @@ fn a_mix_that_keeps_its_rows_is_as_right_as_one_that_does_not() {
                 println!(
                     "{name}, row {r} of {rows}: block input {out:.2e}, coefficients {coef:.2e}"
                 );
-                assert!(out < 1e-6 && coef < 1e-6, "{name}, row {r} of {rows}");
+                assert!(
+                    out < most_out && coef < most_coef,
+                    "{name}, row {r} of {rows}: over {most_out:.2e} or {most_coef:.2e}"
+                );
             }
+            // A mix without one of its two million gate weights is past the limit.
+            let at = h.up.iter().position(|w| *w != 0.0).unwrap();
+            let weight = std::mem::take(&mut h.up[at]);
+            let without = off(&out[r * HIDDEN..][..HIDDEN], &h.reference(&row).0);
+            h.up[at] = weight;
+            println!("without a weight {without:.2e}, limit {most_out:.2e}");
+            assert!(without > most_out, "row {r} of {rows}");
         }
         // What it keeps are its own bits.
         let mut want = (old_x, old_coef);
