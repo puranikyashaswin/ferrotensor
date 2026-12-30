@@ -153,6 +153,15 @@ impl ComputeEngine {
             .map(|_| ())
     }
 
+    /// Stores `why` as the refusal of the kernels of Muse's layers and of its draft head
+    /// that are not compiled yet, as a device that cannot build them does: a test sees
+    /// with it what becomes of a model there.
+    #[doc(hidden)]
+    pub fn refuse_muse_kernels(&self, why: &str) {
+        self.muse_layer.get_or_init(|| Err(why.to_string()));
+        self.draft_conv.get_or_init(|| Err(why.to_string()));
+    }
+
     /// Splits the `joined` rows: every query and key head is divided by its
     /// root mean square and multiplied by its scale, both are rotated when the
     /// layer has positions, the queries go to `q` (`[rows, q_width]`) and the

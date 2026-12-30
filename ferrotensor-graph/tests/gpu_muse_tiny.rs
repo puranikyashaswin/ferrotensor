@@ -449,6 +449,27 @@ fn weights_that_do_not_fit_the_settings_are_refused_by_name() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_device_that_cannot_build_the_kernels_is_refused_before_the_weights_are_read() {
+    let Some(dir) = int4_fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.refuse_muse_kernels("no such shader");
+    let (config, muse) = load_muse_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse(&muse)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("kernels of Muse's layers"), "{err}");
+    assert!(err.contains("no such shader"), "{err}");
+    assert!(weights.tensors_read().is_empty());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn settings_that_muse_does_not_follow_are_refused() {
     let Some(dir) = int4_fixture() else {
         return;

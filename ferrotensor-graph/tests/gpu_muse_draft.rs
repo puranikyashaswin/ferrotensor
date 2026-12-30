@@ -554,6 +554,27 @@ fn a_head_with_weights_that_it_does_not_read_is_refused() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_device_that_cannot_build_the_convolution_is_refused_before_the_weights_are_read() {
+    let Some(dir) = support::fixture_dir(DRAFT) else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.refuse_muse_kernels("no such shader");
+    let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_draft(&draft)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("convolution of a draft head"), "{err}");
+    assert!(err.contains("no such shader"), "{err}");
+    assert!(weights.tensors_read().is_empty());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn a_block_goes_into_the_reserved_pages_and_gives_them_back() {
     let gpu = common::gpu();
     let Some((muse, draft, _)) = load_muse_and_draft(&gpu) else {
