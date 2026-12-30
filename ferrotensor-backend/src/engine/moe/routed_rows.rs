@@ -1005,6 +1005,18 @@ mod tests {
         max_abs / scale
     }
 
+    /// [`rel_err_f64`] of the worst row, each row of `hidden` values against its own size.
+    fn worst_row_err_f64(got: &[f32], want: &[f64], hidden: usize) -> f64 {
+        if got.len() != want.len() {
+            return f64::INFINITY;
+        }
+        got.chunks(hidden)
+            .zip(want.chunks(hidden))
+            .map(|(g, w)| rel_err_f64(g, w))
+            .max_by(f64::total_cmp)
+            .unwrap_or(f64::INFINITY)
+    }
+
     fn emulated_engine_with(
         ctx: &WgpuContext,
         frag: crate::engine::coop::Frag,
@@ -1883,6 +1895,59 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn coop_moe_emulated_tiles_hold_when_the_last_output_tile_is_not_full() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(coop_engine) =
+            emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
+        else {
+            eprintln!(
+                "coop_moe_emulated_tiles_hold_when_the_last_output_tile_is_not_full: skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        coop_engine.enable_inference_coop_quant();
+        // 96 outputs are one full tile of 64 columns and one of 32.
+        let (hidden, inter, experts) = (96, 32, 3);
+        let group = crate::q4::Q4Group::new(32).expect("g32");
+        let enc = ExpertEncoding::Q4 {
+            group: group.size() as u32,
+        };
+        let pool: Vec<Q4ExpertData> = (0..experts)
+            .map(|e| pack_q4_expert(hidden, inter, group, 900 + e as u64))
+            .collect();
+        let slots = ExpertSlots::with_encoding(&ctx, experts, hidden, inter, enc).expect("slots");
+        for (e, ex) in pool.iter().enumerate() {
+            slots.write_slot_bytes(&ctx, e, &ex.bytes).expect("write");
+        }
+        // 1, 16 and 17 rows for the three experts.
+        let rows = 34;
+        let mut logits = vec![-6.0f32; rows * experts];
+        for r in 0..rows {
+            logits[r * experts + usize::from(r >= 1) + usize::from(r >= 17)] = 4.0;
+        }
+        let x = det_values(rows * hidden, 44, 0.8);
+        let xt = UnifiedTensor::new(&ctx, &x, &[rows, hidden]);
+        let lt = UnifiedTensor::new(&ctx, &logits, &[rows, experts]);
+        let picks = RowPicks {
+            experts,
+            top_k: 1,
+            shared: false,
+        };
+        verify_coop_tiles_f64(
+            (&ctx, &coop_engine),
+            (&slots, &pool),
+            picks,
+            (&x, &xt, &lt),
+            &[(0, 1), (1, 16), (2, 16), (2, 1)],
+            crate::engine::coop::emulate::tests::rounding_of(&ctx),
+        );
+        let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
+        assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn coop_moe_emulated_provokes_overflow_and_repeats_in_f32() {
         let ctx = pollster::block_on(WgpuContext::new());
         let Some(coop_engine) =
@@ -1964,7 +2029,7 @@ mod tests {
             (rows, hidden, inter, experts, top_k),
             (true, 0.0, None),
         );
-        let rel_retry = rel_err_f64(&got_retry, &want_f32);
+        let rel_retry = worst_row_err_f64(&got_retry, &want_f32, hidden);
         assert!(rel_retry <= 1e-5, "f32 repeat rel err {rel_retry:e} > 1e-5");
 
         // Part B: decoded Q4 weight overflow (code=15 * scale=5000.0 = 75000.0 > 65504.0).
@@ -2119,7 +2184,7 @@ mod tests {
                 got.iter().all(|v| v.is_finite()),
                 "{label}: old f32 kernels must stay finite on 70,000.0"
             );
-            let rel = rel_err_f64(&got, &want_f32);
+            let rel = worst_row_err_f64(&got, &want_f32, hidden);
             assert!(
                 rel.is_finite() && rel <= 1e-6,
                 "{label}: rel err {rel:e} > 1e-6"

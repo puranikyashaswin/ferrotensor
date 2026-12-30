@@ -264,7 +264,83 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
         let left = pollster::block_on(state.to_vec(&ctx)).unwrap();
         let each = width * key_dim;
         assert!(left[3 * each..4 * each].iter().all(|&x| x == 7.0));
+        let left = pollster::block_on(past.to_vec(&ctx)).unwrap();
+        let each = (taps - 1) * channels;
+        assert!(left[3 * each..4 * each].iter().all(|&x| x == 7.0));
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_sequence_without_rows_between_two_keeps_its_state() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let dims = DeltaDims {
+        key_heads: 1,
+        value_heads: 3,
+        key_dim: 8,
+        value_dim: 12,
+    };
+    let (taps, n) = (3, dims.value_heads);
+    let (channels, width) = (dims.channels(), n * dims.value_dim);
+    let (conv, matrix) = ((taps - 1) * channels, width * dims.key_dim);
+    let mut rng = Rng(7);
+    let weight = UnifiedTensor::new(&ctx, &rng.vec(taps * channels, 0.8), &[taps, channels]);
+    let rates: Vec<f32> = rng.vec(2 * n, 1.0).into_iter().map(f32::abs).collect();
+    let heads = UnifiedTensor::new(&ctx, &rates, &[2, n]);
+    let span = |rows, from, to| StateSpan {
+        rows,
+        from,
+        to,
+        prev_tokens: [0; 2],
+    };
+    let start = [span(2, None, 0), span(3, None, 2), span(4, None, 4)];
+    let next = [
+        span(2, Some(0), 1),
+        span(0, Some(2), 3),
+        span(3, Some(4), 5),
+    ];
+    let inputs = [9, 5].map(|rows| {
+        let x = rng.vec(rows * channels, 2.0);
+        let ba = rng.vec(rows * 2 * n, 3.0);
+        (
+            UnifiedTensor::new(&ctx, &x, &[rows, channels]),
+            UnifiedTensor::new(&ctx, &ba, &[rows, 2 * n]),
+        )
+    });
+    let bits = |t: &UnifiedTensor| -> Vec<u32> {
+        let values = pollster::block_on(t.to_vec(&ctx)).unwrap();
+        values.into_iter().map(f32::to_bits).collect()
+    };
+    // After each of the two steps: both states, then what the kernels gave.
+    let run = |second: &[StateSpan]| {
+        let full = |each: usize| UnifiedTensor::new(&ctx, &vec![7.0f32; 6 * each], &[6, each]);
+        let (past, state) = (full(conv), full(matrix));
+        [(&start[..], &inputs[0]), (second, &inputs[1])].map(|(spans, (x, ba))| {
+            let rows = StateRows::new(&ctx, spans).unwrap();
+            let qkv = UnifiedTensor::empty(&ctx, &[rows.len(), channels]);
+            let core = UnifiedTensor::empty(&ctx, &[rows.len(), width]);
+            engine
+                .delta_conv(&ctx, &rows, (dims, taps), (x, &weight), &past, &qkv)
+                .unwrap();
+            engine
+                .delta_rule(&ctx, &rows, (dims, taps), (&qkv, ba, &heads), &state, &core)
+                .unwrap();
+            [bits(&past), bits(&state), bits(&qkv), bits(&core)]
+        })
+    };
+    let [before, with] = run(&next);
+    let [_, without] = run(&[next[0], next[2]]);
+    // The second sequence's state moves from place 2 to place 3 and nothing else differs.
+    for (i, each) in [conv, matrix].into_iter().enumerate() {
+        let kept = &before[i][2 * each..3 * each];
+        assert!(kept.iter().any(|&x| x != 7.0f32.to_bits()));
+        let mut want = without[i].clone();
+        want[3 * each..4 * each].copy_from_slice(kept);
+        assert!(with[i] == want, "state {i} differs");
+    }
+    assert!(with[2..] == without[2..], "the other sequences differ");
 }
 
 #[test]
