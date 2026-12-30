@@ -70,6 +70,7 @@ jobs:
           python3 -I benchmarks/render_tables.py benchmarks/results.json >/dev/null
           python3 -I benchmarks/test_check_results.py
           python3 -I benchmarks/test_agent_swarm.py
+          python3 -I benchmarks/test_agent_jobs.py
           python3 -I benchmarks/workloads/test_workloads.py
 
   gpu-vulkan:
