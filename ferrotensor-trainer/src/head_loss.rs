@@ -171,12 +171,12 @@ pub(crate) fn check_row_split(
     Ok(())
 }
 
-/// Runs `head` and the weighted cross-entropy `spec` over chunks of
-/// `chunk_rows` rows of `hidden` (`[.., width]`, f32, one row per entry of
-/// `spec`). The returned `grad` is `d loss / d hidden`, shaped like `hidden`
-/// (a one-element placeholder when `hidden` needs no gradient), and
-/// `row_loss` holds every row's loss. The head's trainable tensors have had
-/// the gradient of every chunk added.
+/// Runs `head` (with post-head `logits_scale`; `1.0` skips scaling) and the
+/// weighted cross-entropy `spec` over chunks of `chunk_rows` rows of `hidden`
+/// (`[.., width]`, f32, one row per entry of `spec`). The returned `grad` is
+/// `d loss / d hidden`, shaped like `hidden` (a one-element placeholder when
+/// `hidden` needs no gradient), and `row_loss` holds every row's loss. The
+/// head's trainable tensors have had the gradient of every chunk added.
 ///
 /// A chunk whose rows are all left out of the loss is skipped: its gradient
 /// is zero.
@@ -189,6 +189,7 @@ pub(crate) fn run_chunked_head(
     hidden: &Tensor,
     spec: CeRows,
     chunk_rows: usize,
+    logits_scale: f32,
     engine: &ComputeEngine,
 ) -> Result<GpuCrossEntropy, TrainError> {
     let ctx = &hidden.ctx;
@@ -220,8 +221,14 @@ pub(crate) fn run_chunked_head(
             .any(|&t| t != MASKED_CE_SKIP)
         {
             // The logits are dropped at the end of the chunk.
-            let (input, logits) =
-                forward_rows(head, &table, hidden.requires_grad, start..end, engine);
+            let (input, logits) = forward_rows(
+                head,
+                &table,
+                hidden.requires_grad,
+                start..end,
+                logits_scale,
+                engine,
+            );
             let (chunk_grad, chunk_loss) = backward_rows(
                 &input,
                 &logits,
@@ -244,14 +251,16 @@ pub(crate) fn run_chunked_head(
     })
 }
 
-/// The rows `rows` of `table` (`[all rows, width]`) through `head`: a leaf
-/// that holds a copy of them, which takes a gradient when `needs_grad`, and
-/// their logits. Backward through the logits stops at the leaf.
+/// The rows `rows` of `table` (`[all rows, width]`) through `head` (scaled by
+/// `logits_scale`; `1.0` skips scaling): a leaf that holds a copy of them,
+/// which takes a gradient when `needs_grad`, and their logits. Backward
+/// through the logits stops at the leaf.
 pub(crate) fn forward_rows(
     head: &Linear,
     table: &UnifiedTensor,
     needs_grad: bool,
     rows: std::ops::Range<usize>,
+    logits_scale: f32,
     engine: &ComputeEngine,
 ) -> (Tensor, Tensor) {
     let ctx = &head.weight.ctx;
@@ -276,7 +285,11 @@ pub(crate) fn forward_rows(
     };
     let logits = {
         let _forward = ctx.memory().scope(MemoryCategory::Activations);
-        head.forward(engine, &input)
+        let mut logits = head.forward(engine, &input);
+        if logits_scale != 1.0 {
+            logits = Tensor::scale(&logits, logits_scale, engine);
+        }
+        logits
     };
     logits.data.set_memory_category(MemoryCategory::Loss);
     (input, logits)
@@ -338,7 +351,7 @@ pub fn chunked_head_cross_entropy(
     let Some(spec) = masked_ce_rows(rows, vocab, target_ids, loss_mask, sequences, 1.0) else {
         return Ok(None);
     };
-    let ce = run_chunked_head(head, hidden, spec, chunk_rows, engine)?;
+    let ce = run_chunked_head(head, hidden, spec, chunk_rows, 1.0, engine)?;
     let ctx = &hidden.ctx;
     let losses =
         pollster::block_on(ce.row_loss.to_vec(ctx)).expect("GPU device lost during readback");
@@ -366,10 +379,6 @@ pub fn chunked_head_cross_entropy(
 ///
 /// A chunk whose rows are all left out is skipped. The kernel still writes
 /// a gradient for the rows of a chunk, which is dropped with it.
-#[expect(
-    clippy::expect_used,
-    reason = "a readback fails only on device loss, and the caller has no error path"
-)]
 pub fn chunked_head_loss(
     head: &Linear,
     hidden: &Tensor,
@@ -378,23 +387,48 @@ pub fn chunked_head_loss(
     chunk_rows: usize,
     engine: &ComputeEngine,
 ) -> Result<Option<(f32, usize)>, TrainError> {
+    chunked_head_loss_scaled(head, hidden, target_ids, loss_mask, chunk_rows, 1.0, engine)
+}
+
+/// [`chunked_head_loss`] with logits scaled by `logits_scale` (`1.0` skips scaling).
+#[expect(
+    clippy::expect_used,
+    reason = "a readback fails only on device loss, and the caller has no error path"
+)]
+fn chunked_head_loss_scaled(
+    head: &Linear,
+    hidden: &Tensor,
+    target_ids: &[u32],
+    loss_mask: &[u8],
+    chunk_rows: usize,
+    logits_scale: f32,
+    engine: &ComputeEngine,
+) -> Result<Option<(f32, usize)>, TrainError> {
     let (_, vocab, rows) = head_dims(head, hidden, chunk_rows)?;
     check_row_split(rows, vocab, 1)?;
     let ctx = &hidden.ctx;
     let Some(spec) = masked_ce_rows(rows, vocab, target_ids, loss_mask, 1, 1.0) else {
         return Ok(None);
     };
-    let row_loss = chunked_row_losses(head, hidden, &spec.targets, chunk_rows, engine)?;
+    let row_loss = chunked_row_losses(
+        head,
+        hidden,
+        &spec.targets,
+        chunk_rows,
+        logits_scale,
+        engine,
+    )?;
     let losses = pollster::block_on(row_loss.to_vec(ctx)).expect("GPU device lost during readback");
     let tokens: usize = spec.tokens.iter().sum();
     let sum: f64 = losses.iter().map(|&l| f64::from(l)).sum();
     Ok(Some(((sum / tokens as f64) as f32, tokens)))
 }
 
-/// The loss of each row of `hidden` (`[.., width]`, f32) under `head` against
-/// `targets` ([`MASKED_CE_SKIP`] leaves a row out, with loss 0), with no
-/// gradient and the logits formed `chunk_rows` rows at a time. A chunk whose
-/// rows are all left out is skipped.
+/// The loss of each row of `hidden` (`[.., width]`, f32) under `head` (scaled
+/// by `logits_scale`; `1.0` skips scaling) against `targets`
+/// ([`MASKED_CE_SKIP`] leaves a row out, with loss 0), with no gradient and
+/// the logits formed `chunk_rows` rows at a time. A chunk whose rows are all
+/// left out is skipped.
 ///
 /// # Errors
 /// If `chunk_rows` is 0, `hidden` is not f32 or does not match the head's
@@ -404,6 +438,7 @@ pub(crate) fn chunked_row_losses(
     hidden: &Tensor,
     targets: &[u32],
     chunk_rows: usize,
+    logits_scale: f32,
     engine: &ComputeEngine,
 ) -> Result<UnifiedTensor, TrainError> {
     let (width, _, rows) = head_dims(head, hidden, chunk_rows)?;
@@ -434,7 +469,10 @@ pub(crate) fn chunked_row_losses(
             n * width * f32_bytes,
         );
         let chunk_loss = no_grad(|| {
-            let logits = head.forward(engine, &Tensor::frozen(ctx.clone(), part));
+            let mut logits = head.forward(engine, &Tensor::frozen(ctx.clone(), part));
+            if logits_scale != 1.0 {
+                logits = Tensor::scale(&logits, logits_scale, engine);
+            }
             logits.data.set_memory_category(MemoryCategory::Loss);
             let (grad, loss) = ce_kernel(&logits, chunk, &weights[..n], engine);
             grad.set_memory_category(MemoryCategory::Loss);
@@ -478,12 +516,13 @@ pub fn supervised_head_loss(
             .ok_or_else(no_head_input)?;
     let limit = head_bytes_bound(&hidden.ctx, head_memory_limit);
     let chunk_rows = head_chunk_rows_within(rows, vocab, limit).unwrap_or(rows);
-    chunked_head_loss(
+    chunked_head_loss_scaled(
         &model.lm_head,
         &hidden,
         &scored.targets,
         &vec![1; rows],
         chunk_rows,
+        model.logits_scale,
         engine,
     )
 }
@@ -521,13 +560,14 @@ mod tests {
             tokens: vec![4],
         };
         for (targets, weights) in [(3, 4), (4, 3), (5, 4), (4, 5), (0, 0)] {
-            let result = run_chunked_head(&head, &hidden, spec(targets, weights), 2, &engine);
+            let result = run_chunked_head(&head, &hidden, spec(targets, weights), 2, 1.0, &engine);
             assert!(
                 result.is_err(),
                 "{targets} targets and {weights} weights for 4 rows"
             );
         }
-        let ce = run_chunked_head(&head, &hidden, spec(4, 4), 2, &engine).expect("a fitting spec");
+        let ce =
+            run_chunked_head(&head, &hidden, spec(4, 4), 2, 1.0, &engine).expect("a fitting spec");
         assert_eq!(ce.tokens, [4]);
     }
 

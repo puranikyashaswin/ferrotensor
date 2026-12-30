@@ -1119,6 +1119,20 @@ pub(crate) fn load_validated_checkpoint(
     source.check_not_pre_quantized(&config)?;
     let family = family_spec(&config)
         .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
+    if matches!(
+        family.architecture,
+        Architecture::GptNeo | Architecture::GptNeoX | Architecture::Opt
+    ) {
+        let name = match family.architecture {
+            Architecture::GptNeo => "gpt_neo",
+            Architecture::GptNeoX => "gpt_neox",
+            _ => "opt",
+        };
+        return Err(crate::unmet(format!(
+            "{}: plan and finetune do not support {name} models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            source.config_label().display()
+        )));
+    }
     Ok(ValidatedCheckpoint {
         source,
         config,
@@ -1479,6 +1493,12 @@ fn plan_model(
         .collect();
     if ckpt.family.architecture == Architecture::Lfm2 {
         notes.push("LFM2 blocks are estimated as Llama blocks; not calibrated".into());
+    }
+    if ckpt.config.model_type.as_deref() == Some("granite") {
+        notes.push(
+            "Granite memory estimate is calibrated on Llama-style models without Granite scaling ops"
+                .into(),
+        );
     }
     if let Some(profile) = lengths.filter(|_| plan.config.padded_len < plan.config.seq_len) {
         notes.push(format!(
@@ -2671,5 +2691,99 @@ mod tests {
                 .to_string();
             assert_eq!(error, format!("{flag} must be positive"));
         }
+    }
+
+    #[test]
+    fn opt_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-opt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "opt",
+                "hidden_size": 16,
+                "ffn_dim": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "max_position_embeddings": 64,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("opt must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("opt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_neo_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-gpt-neo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neo",
+                "hidden_size": 16,
+                "intermediate_size": null,
+                "num_heads": 4,
+                "num_layers": 2,
+                "max_position_embeddings": 64,
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 4,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("gpt_neo must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("gpt_neo"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_neox_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-gpt-neox-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neox",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "rotary_pct": 0.5,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("gpt_neox must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("gpt_neox"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

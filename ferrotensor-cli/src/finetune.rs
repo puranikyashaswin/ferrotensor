@@ -726,6 +726,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     if train_args.data.task == crate::Task::Choices {
         return Err(unmet(crate::CHOICES_IS_EVAL_ONLY));
     }
+    if train_args.data.task == crate::Task::Generate {
+        return Err(unmet(crate::GENERATE_IS_EVAL_ONLY));
+    }
     crate::hold_out::validate(train_args.hold_out, train_args.data.task)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(

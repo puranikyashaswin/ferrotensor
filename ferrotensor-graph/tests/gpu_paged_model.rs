@@ -449,17 +449,29 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         .for_each(|a| a.window = Some(130));
     let mut qwen3 = build();
     attentions(&mut qwen3).for_each(|a| (a.q_norm, a.k_norm) = (Some(norm(3)), Some(norm(4))));
+    let mut smollm3 = build();
+    attentions(&mut smollm3)
+        .skip(1)
+        .for_each(|a| a.rope = false);
     let mut gpt2 = build();
     attentions(&mut gpt2).for_each(|a| a.rope = false);
     let table = pseudo_random(700 * HIDDEN, 5, 0.5);
     let table = UnifiedTensor::new(&gpu.ctx, &table, &[700, HIDDEN]);
     let gpt2 = gpt2.with_learned_positions(Tensor::frozen(gpu.ctx.clone(), table));
+    let mut opt = build();
+    attentions(&mut opt).for_each(|a| a.rope = false);
+    let table = pseudo_random(702 * HIDDEN, 6, 0.5);
+    let table = UnifiedTensor::new(&gpu.ctx, &table, &[702, HIDDEN]);
+    let opt = opt.with_learned_positions_offset(Tensor::frozen(gpu.ctx.clone(), table), 2);
+    assert_eq!(opt.max_positions(), Some(700));
     for (what, model) in [
         ("Llama", &llama),
         ("a window on every layer, as Mistral", &mistral),
         ("a window on some layers, as Qwen2", &qwen2),
         ("norms of the heads, as Qwen3", &qwen3),
+        ("no RoPE in some layers, as SmolLM3", &smollm3),
         ("learned positions, as GPT-2", &gpt2),
+        ("learned positions from the third row on, as OPT", &opt),
     ] {
         let whole = |ids: &[u32]| read(&gpu, &model.forward_last_row(&gpu.engine, ids, 0, None));
         check(what, &gpu, model, &whole, VOCAB);
@@ -544,6 +556,49 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         eprintln!(
             "note: cooperative matmul inactive on this adapter; skipping duplicate f16 cooperative routing check"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_model_that_the_page_path_does_not_model_is_refused_by_name() {
+    let dir = common::TempDir::new("paged_multipliers");
+    common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
+    let gpu = common::gpu();
+    let build = || common::build_model(&gpu, dir.path(), None, false);
+    assert_eq!(build().layer_shapes().unwrap().len(), LAYERS);
+
+    let mut residual = build();
+    residual.layers[LAYERS - 1].residual_scale = 0.22;
+    let mut attention = build();
+    attentions(&mut attention)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.attention_scale = Some(0.015625));
+    let mut parallel = build();
+    parallel.layers[LAYERS - 1].parallel_residual = true;
+    let mut partial = build();
+    attentions(&mut partial)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.rotary_dim = a.head_dim / 2);
+    for (name, model) in [
+        ("embedding_multiplier", build().with_embedding_scale(12.0)),
+        ("logits_scaling", build().with_logits_scale(0.125)),
+        ("residual_multiplier", residual),
+        ("attention_multiplier", attention),
+        ("use_parallel_residual", parallel),
+        ("rotary_pct", partial),
+    ] {
+        let limits = CacheLimits {
+            bytes: 1 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let error = Conversations::new(&model, &gpu.engine, limits)
+            .err()
+            .expect("the model must be refused");
+        assert!(error.contains(name), "{name}: {error}");
     }
 }
 

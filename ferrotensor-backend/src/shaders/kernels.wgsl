@@ -43,8 +43,8 @@ fn row_max(lid: u32, v: f32) -> f32 {
 
 // --- 2. Rotary Positional Embeddings (RoPE) ---
 @group(0) @binding(0) var<storage, read_write> rope_data: array<f32>;
-@group(0) @binding(1) var<storage, read> rope_inv_freq: array<f32>; // head_dim / 2 inverse frequencies, read when the table flag is set
-@group(0) @binding(2) var<uniform> rope_params: array<vec4<u32>, 2>; // [head_dim, seq, pos, heads], [theta bits, inverse, table flag, 0]
+@group(0) @binding(1) var<storage, read> rope_inv_freq: array<f32>; // rotary_dim / 2 inverse frequencies, read when the table flag is set
+@group(0) @binding(2) var<uniform> rope_params: array<vec4<u32>, 2>; // [head_dim, seq, pos, heads], [theta bits, inverse, table flag, rotary_dim (0 = head_dim)]
 
 @compute @workgroup_size(64)
 fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -54,11 +54,14 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let half_dim = head_dim / 2u;
     let token_idx = idx / half_dim;
     let dim_idx = idx % half_dim;
+    let rotary_dim = select(rope_params[1].w, head_dim, rope_params[1].w == 0u);
+    let rotary_half = rotary_dim / 2u;
+    if (dim_idx >= rotary_half) { return; }
     let seq_len = rope_params[0].y;
     let base_pos = rope_params[0].z;
     let heads = max(rope_params[0].w, 1u); // head vectors per token
     let pos = f32(base_pos + (token_idx / heads) % seq_len);
-    let freq_exp = -2.0 * f32(dim_idx) / f32(head_dim);
+    let freq_exp = -2.0 * f32(dim_idx) / f32(rotary_dim);
     // inverse = 1 rotates by -angle: the transposed rotation, i.e. the backward pass.
     let dir = select(1.0, -1.0, rope_params[1].y != 0u);
     // The table (scaled RoPE) replaces theta^(-2i/d); without it the angle is as before.
@@ -72,7 +75,7 @@ fn rope(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let cos_a = cos(angle);
     let sin_a = sin(angle);
     let idx1 = token_idx * head_dim + dim_idx;
-    let idx2 = idx1 + half_dim;
+    let idx2 = idx1 + rotary_half;
     if (idx1 >= arrayLength(&rope_data)) { return; }
     let v1 = rope_data[idx1];
     let v2 = rope_data[idx2];
@@ -100,11 +103,20 @@ fn rope_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     let half_dim = head_dim / 2u;
     let token_idx = idx / half_dim;
     let dim_idx = idx % half_dim;
+    let rotary_dim = select(ropo_params[1].w, head_dim, ropo_params[1].w == 0u);
+    let rotary_half = rotary_dim / 2u;
+    if (dim_idx >= rotary_half) {
+        let p1 = token_idx * head_dim + dim_idx + rotary_half;
+        let p2 = token_idx * head_dim + dim_idx + half_dim;
+        if (p1 < arrayLength(&ropo_dst)) { ropo_dst[p1] = ropo_src[p1]; }
+        if (p2 < arrayLength(&ropo_dst)) { ropo_dst[p2] = ropo_src[p2]; }
+        return;
+    }
     let seq_len = ropo_params[0].y;
     let base_pos = ropo_params[0].z;
     let heads = max(ropo_params[0].w, 1u);
     let pos = f32(base_pos + (token_idx / heads) % seq_len);
-    let freq_exp = -2.0 * f32(dim_idx) / f32(head_dim);
+    let freq_exp = -2.0 * f32(dim_idx) / f32(rotary_dim);
     let dir = select(1.0, -1.0, ropo_params[1].y != 0u);
     var inv_freq = 0.0;
     if (ropo_params[1].z != 0u) {
@@ -116,7 +128,7 @@ fn rope_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     let cos_a = cos(angle);
     let sin_a = sin(angle);
     let idx1 = token_idx * head_dim + dim_idx;
-    let idx2 = idx1 + half_dim;
+    let idx2 = idx1 + rotary_half;
     if (idx1 >= arrayLength(&ropo_dst)) { return; }
     let v1 = ropo_src[idx1];
     let v2 = ropo_src[idx2];

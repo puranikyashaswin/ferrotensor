@@ -3,9 +3,16 @@
 //! with a sliding window on its second layer, Mistral (a sliding window on
 //! every layer), Qwen3 (per-head q/k norms and a different head size), Llama 3
 //! (scaled RoPE), Phi-3 (fused qkv and gate_up weights, a sliding window on
-//! every layer) and GPT-2 (LayerNorm, learned
+//! every layer), Granite (embedding, residual, attention and logits scaling
+//! multipliers), SmolLM3 (a layer without RoPE), GPT-2 (LayerNorm, learned
 //! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
-//! of 97).
+//! of 97), GPT-Neo (LayerNorm, learned positions, no RoPE, unscaled attention
+//! scores, global and local layers, a plain GELU MLP and the two unread
+//! attention buffers), GPT-NeoX (LayerNorm, partial RoPE, parallel and
+//! sequential residuals, head-interleaved `query_key_value`, `attention.dense`,
+//! a plain GELU MLP, untied `embed_out.weight` and the three unread attention
+//! buffers) and OPT (LayerNorm, learned positions with fixed offset 2, no
+//! RoPE, a plain ReLU MLP).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -28,12 +35,12 @@
 mod common;
 
 use common::{gpu, host, Gpu};
-use ferrotensor_autograd::no_grad;
+use ferrotensor_autograd::{no_grad, AdamW};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
-use ferrotensor_graph::{FusedMode, Linear};
+use ferrotensor_graph::{FuseChoice, FusedMode, Linear};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
-use ferrotensor_trainer::masked_cross_entropy;
+use ferrotensor_trainer::{masked_cross_entropy, supervised_head_loss, Trainer};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -69,6 +76,40 @@ const GPT2_LINEARS: &[&str] = &[
     "self_attn.c_proj",
     "mlp.c_fc",
     "mlp.c_proj",
+];
+
+/// GPT-Neo names its attention output projection `out_proj` and its plain MLP
+/// projections `c_fc` and `c_proj`.
+const GPT_NEO_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "mlp.c_fc",
+    "mlp.c_proj",
+];
+
+/// GPT-NeoX names its attention output projection `dense` and its plain MLP
+/// projections `dense_h_to_4h` and `dense_4h_to_h`; the model keeps
+/// `query_key_value` as three projections.
+const GPT_NEOX_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.dense",
+    "mlp.dense_h_to_4h",
+    "mlp.dense_4h_to_h",
+];
+
+/// OPT names its attention output projection `out_proj` and its plain MLP
+/// projections `fc1` and `fc2` directly under `model.layers.N`.
+const OPT_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
+    "fc1",
+    "fc2",
 ];
 
 /// What differs between the rows of the fixture table.
@@ -109,6 +150,10 @@ fn drop_positions(model: &mut Lfm2Model) {
     model.embed_positions = None;
 }
 
+fn drop_position_offset(model: &mut Lfm2Model) {
+    model.embed_positions_offset = 0;
+}
+
 fn drop_rope_scaling(model: &mut Lfm2Model) {
     for layer in &mut model.layers {
         if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
@@ -131,6 +176,37 @@ fn drop_qk_norms(model: &mut Lfm2Model) {
             attn.q_norm = None;
             attn.k_norm = None;
         }
+    }
+}
+
+fn drop_granite_scales(model: &mut Lfm2Model) {
+    model.embedding_scale = 1.0;
+    model.logits_scale = 1.0;
+    for layer in &mut model.layers {
+        layer.residual_scale = 1.0;
+        if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+            attn.attention_scale = None;
+        }
+    }
+}
+
+fn enable_all_rope(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+            attn.rope = true;
+        }
+    }
+}
+
+fn disable_parallel_residual(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        layer.parallel_residual = false;
+    }
+}
+
+fn enable_parallel_residual(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        layer.parallel_residual = true;
     }
 }
 
@@ -226,6 +302,35 @@ const PHI3: Family = Family {
     unread: &[],
 };
 
+/// Granite: Llama-style weights with an untied head and four scaling
+/// multipliers (`embedding_multiplier`, `residual_multiplier`,
+/// `attention_multiplier` and `logits_scaling`).
+const GRANITE: Family = Family {
+    name: "granite",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_granite_scales,
+    unread: &[],
+};
+
+/// SmolLM3: Llama layout with RoPE on layer 0 and NoPE on layer 1, RoPE base
+/// 2e6 and tied embeddings. The control enables RoPE on every layer.
+const SMOLLM3: Family = Family {
+    name: "smollm3",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: enable_all_rope,
+    unread: &[],
+};
+
 /// GPT-2: biases on every projection, learned positions instead of RoPE, and
 /// the two attention buffers of old checkpoints, which nothing reads. The
 /// control drops the position table, which moves the logits.
@@ -250,6 +355,82 @@ const GPT2: Family = Family {
     control: drop_positions,
     // With the dot: "attn.bias" alone would also match `c_attn.bias`.
     unread: &[".attn.bias", ".attn.masked_bias"],
+};
+
+/// GPT-Neo: learned positions instead of RoPE, unscaled attention scores
+/// (`1.0`), layer 0 global and layer 1 local with window 4, biases on
+/// `out_proj`, `c_fc` and `c_proj` only, a plain GELU MLP, and the two
+/// attention buffers of old checkpoints, which nothing reads. The control
+/// drops the local window; a separate test checks the attention scale.
+const GPT_NEO: Family = Family {
+    name: "gpt_neo",
+    linears: GPT_NEO_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "out_proj", "c_fc", "c_proj"],
+    vocab: 96,
+    biased: &["out_proj", "c_fc", "c_proj"],
+    rope_table: None,
+    windows: &[None, Some(4)],
+    control: drop_windows,
+    unread: &[".attn.attention.bias", ".attn.attention.masked_bias"],
+};
+
+/// GPT-NeoX: partial RoPE (`rotary_dim = 8` of `head_dim = 16`), parallel
+/// attention and MLP residuals, biases on every projection, a plain GELU MLP,
+/// untied `embed_out.weight`, and the three attention buffers of old
+/// checkpoints, which nothing reads. The control switches parallel residuals
+/// off; a separate test checks `rotary_dim`.
+const GPT_NEOX: Family = Family {
+    name: "gpt_neox",
+    linears: GPT_NEOX_LINEARS,
+    // `dense` matches all three dense projections; `attention.dense` selects
+    // the output projection only.
+    lora_targets: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "attention.dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    vocab: 96,
+    biased: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    rope_table: None,
+    windows: &[None, None],
+    control: disable_parallel_residual,
+    unread: &[
+        ".attention.bias",
+        ".attention.masked_bias",
+        ".attention.rotary_emb.inv_freq",
+    ],
+};
+
+/// GPT-NeoX with `use_parallel_residual: false`. The control switches parallel
+/// residuals on.
+const GPT_NEOX_SEQUENTIAL: Family = Family {
+    name: "gpt_neox_sequential",
+    control: enable_parallel_residual,
+    ..GPT_NEOX
+};
+
+/// OPT: biases on every projection, learned positions with fixed offset 2
+/// instead of RoPE, and a plain ReLU MLP. The control drops the offset.
+const OPT: Family = Family {
+    name: "opt",
+    linears: OPT_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+    vocab: 96,
+    biased: &["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_position_offset,
+    unread: &[],
 };
 
 #[derive(Deserialize)]
@@ -623,7 +804,13 @@ family!(mistral, MISTRAL);
 family!(llama3, LLAMA3);
 family!(qwen3, QWEN3);
 family!(phi3, PHI3);
+family!(granite, GRANITE);
+family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
+family!(gpt_neo, GPT_NEO);
+family!(gpt_neox, GPT_NEOX);
+family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
+family!(opt, OPT);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
 /// reads the scaled table and the window too: its logits and loss stay with
@@ -689,6 +876,154 @@ fn mistral_fused_attention_applies_the_window() {
     fused_attention_applies_the_feature(&MISTRAL);
 }
 
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn granite_fused_attention_applies_the_scale() {
+    fused_attention_applies_the_feature(&GRANITE);
+}
+
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn granite_each_scale_moves_the_logits() {
+    let Some(fixture) = Fixture::load(GRANITE.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+
+    type Reset = fn(&mut Lfm2Model);
+    let cases: [(&str, Reset); 4] = [
+        ("embedding_scale", |m| m.embedding_scale = 1.0),
+        ("residual_scale", |m| {
+            for layer in &mut m.layers {
+                layer.residual_scale = 1.0;
+            }
+        }),
+        ("attention_scale", |m| {
+            for layer in &mut m.layers {
+                if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+                    attn.attention_scale = None;
+                }
+            }
+        }),
+        ("logits_scale", |m| m.logits_scale = 1.0),
+    ];
+
+    for (name, reset) in cases {
+        let mut model = fixture.build(&gpu, None, false);
+        reset(&mut model);
+        let moved = max_abs_diff(
+            &host(&gpu, &model.forward(&gpu.engine, ids, 0, None, None)),
+            expected,
+        );
+        assert!(
+            moved > 0.05,
+            "resetting granite {name} barely changes the logits ({moved})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn granite_chunked_head_applies_logits_scaling() {
+    let Some(fixture) = Fixture::load(GRANITE.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = || LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: vec!["q_proj".to_string()],
+    };
+    let ids = &fixture.case.ids;
+    let targets = &fixture.case.targets;
+    let mask = vec![1u8; ids.len()];
+
+    let full_model = fixture.build(&gpu, Some(lora()), false);
+    let logits = full_model.forward(&gpu.engine, ids, 0, None, None);
+    let loss =
+        masked_cross_entropy(&logits, targets, &mask, &gpu.engine).expect("supervised positions");
+    loss.tensor.backward(&gpu.engine);
+    let expected_grad = {
+        let Lfm2LayerOp::Attention(attn) = &full_model.layers[0].op else {
+            panic!("layer 0 should be attention");
+        };
+        let grad = attn
+            .q_proj
+            .lora
+            .as_ref()
+            .expect("q_proj adapter")
+            .b
+            .grad
+            .borrow()
+            .clone()
+            .expect("q_proj B gradient");
+        pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback")
+    };
+    assert!(
+        expected_grad.iter().any(|v| v.abs() > 1e-3),
+        "expected gradient is too small to test"
+    );
+
+    let chunked_model = fixture.build(&gpu, Some(lora()), false);
+    let (eval_loss, eval_tokens) =
+        supervised_head_loss(&chunked_model, &gpu.engine, ids, targets, &mask, 1)
+            .expect("supervised head loss")
+            .expect("supervised positions");
+    assert_eq!(eval_tokens, ids.len());
+    assert!(
+        (eval_loss - loss.value).abs() <= ATOL,
+        "supervised_head_loss {eval_loss} vs full {loss_value}",
+        loss_value = loss.value
+    );
+
+    let train_params = chunked_model.lora_params();
+    let mut trainer = Trainer::new(
+        chunked_model,
+        Box::new(AdamW::new(gpu.engine.clone(), 0.0)),
+        gpu.ctx.clone(),
+        gpu.engine.clone(),
+    )
+    .with_head_chunk_rows(3)
+    .with_grad_accum_steps(2)
+    .with_length_bucket(1)
+    .with_supervised_head_rows(false);
+    let stats = trainer
+        .train_step_masked(ids, targets, Some(&mask), &train_params)
+        .expect("chunked training step");
+    assert!(!stats.optimizer_step);
+    assert_eq!(stats.tokens, ids.len());
+    assert!(
+        (stats.loss - loss.value).abs() <= ATOL,
+        "chunked loss {} vs full {}",
+        stats.loss,
+        loss.value
+    );
+
+    let Lfm2LayerOp::Attention(attn) = &trainer.model.layers[0].op else {
+        panic!("layer 0 should be attention");
+    };
+    let grad = attn
+        .q_proj
+        .lora
+        .as_ref()
+        .expect("q_proj adapter")
+        .b
+        .grad
+        .borrow()
+        .clone()
+        .expect("chunked q_proj B gradient");
+    let actual_grad = pollster::block_on(grad.to_vec(&gpu.ctx)).expect("GPU readback");
+    for (index, (&got, &want)) in actual_grad.iter().zip(&expected_grad).enumerate() {
+        let got = got * 2.0;
+        assert!(
+            (got - want).abs() <= ATOL + RTOL * want.abs(),
+            "chunked q_proj grad B[{index}] {got} vs {want}"
+        );
+    }
+}
+
 /// GPT-2 has no RoPE and a bias on every projection, so no projection group
 /// fuses: forcing the fused mode builds none, and the training forward still
 /// matches transformers (a fused attention kernel would rotate Q and K with
@@ -749,4 +1084,317 @@ fn gpt2_decoding_takes_no_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "GPT-2 cached decoding");
+}
+
+/// SmolLM3 uses RoPE on layer 0 and NoPE on layer 1: forcing fused training
+/// projections fuses QKV on layer 0 only (and both GateUp MLPs), training
+/// logits and loss stay with transformers, and turning RoPE on for layer 1
+/// moves the logits.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn smollm3_fused_skips_nope_layer() {
+    let Some(fixture) = Fixture::load(SMOLLM3.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), true);
+    let (qkv, gate_up) = model
+        .enable_fused_projections_with(&gpu.engine, FusedMode::Force, FuseChoice::ON, 0)
+        .expect("enable");
+    assert_eq!((qkv, gate_up), (1, 2), "only layer 0 QKV fuses");
+    let Lfm2LayerOp::Attention(attn0) = &model.layers[0].op else {
+        panic!("layer 0 should be attention");
+    };
+    let Lfm2LayerOp::Attention(attn1) = &model.layers[1].op else {
+        panic!("layer 1 should be attention");
+    };
+    assert!(attn0.rope && attn0.fused.get().is_some());
+    assert!(!attn1.rope && attn1.fused.get().is_none());
+
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        2e-2,
+        "smollm3 fused logits vs transformers",
+    );
+    let mask = vec![1u8; ids.len()];
+    let loss = masked_cross_entropy(&logits, &fixture.case.targets, &mask, &gpu.engine)
+        .expect("supervised positions");
+    assert!(
+        (loss.value - fixture.case.loss).abs() <= 1e-2,
+        "smollm3 fused loss {} vs transformers {}",
+        loss.value,
+        fixture.case.loss
+    );
+
+    enable_all_rope(&mut model);
+    let with_all_rope = host(
+        &gpu,
+        &model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None),
+    );
+    assert!(
+        max_abs_diff(&with_all_rope, expected) > 0.05,
+        "enabling RoPE on the NoPE layer barely changes the fused logits"
+    );
+}
+
+/// SmolLM3 fused decode fuses QKV on the RoPE layer only (and both GateUp
+/// MLPs), and cached decoding matches transformers.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn smollm3_fused_decode_takes_rope_layer_only() {
+    let Some(fixture) = Fixture::load(SMOLLM3.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    let groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(groups, (1, 2), "only layer 0 QKV fuses for decode");
+    let Lfm2LayerOp::Attention(attn0) = &model.layers[0].op else {
+        panic!("layer 0 should be attention");
+    };
+    let Lfm2LayerOp::Attention(attn1) = &model.layers[1].op else {
+        panic!("layer 1 should be attention");
+    };
+    assert!(attn0.rope);
+    assert!(!attn1.rope);
+
+    let ids = &fixture.case.ids;
+    let (_, expected) = fixture.expected("logits");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "smollm3 cached decoding");
+}
+
+/// OPT has no RoPE, no gate projection and a bias on every projection, so
+/// neither `enable_fused_projections` nor `enable_fused_decode` builds any
+/// group: forcing the fused mode builds none, the training forward still
+/// matches transformers, and cached decoding without a gradient still matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn opt_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(OPT.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "OPT has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "OPT training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "OPT has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "OPT cached decoding");
+}
+
+/// GPT-Neo leaves attention scores unscaled (`attention_scale = Some(1.0)`).
+/// Resetting it to `None` (the default `1 / sqrt(head_dim)`) must move the
+/// logits by more than 0.05.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neo_attention_scale_moves_the_logits() {
+    let Some(fixture) = Fixture::load(GPT_NEO.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    for layer in &mut model.layers {
+        let Lfm2LayerOp::Attention(attn) = &mut layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.attention_scale, Some(1.0), "GPT-Neo attention scale");
+        attn.attention_scale = None;
+    }
+    let (_, expected) = fixture.expected("logits");
+    let moved = max_abs_diff(
+        &host(
+            &gpu,
+            &model.forward(&gpu.engine, &fixture.case.ids, 0, None, None),
+        ),
+        expected,
+    );
+    assert!(
+        moved > 0.05,
+        "resetting gpt_neo attention_scale barely changes the logits ({moved})"
+    );
+}
+
+/// GPT-Neo has no RoPE and no gate projection, so neither
+/// `enable_fused_projections` nor `enable_fused_decode` builds any group:
+/// forcing the fused mode builds none, the training forward still matches
+/// transformers, and cached decoding without a gradient still matches past
+/// the window of layer 1.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neo_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPT_NEO.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-Neo has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    assert!(ids.len() > 4, "input must extend past the window of 4");
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "GPT-Neo training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "GPT-Neo has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "GPT-Neo cached decoding");
+}
+
+/// GPT-NeoX rotates half of each head (`rotary_dim = 8` of `head_dim = 16`).
+/// Setting `rotary_dim = head_dim` must move the logits by more than 0.05.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neox_rotary_dim_moves_the_logits() {
+    let Some(fixture) = Fixture::load(GPT_NEOX.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    for layer in &mut model.layers {
+        let Lfm2LayerOp::Attention(attn) = &mut layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.head_dim, 16, "GPT-NeoX head_dim");
+        assert_eq!(attn.rotary_dim, 8, "GPT-NeoX rotary_dim");
+        attn.rotary_dim = attn.head_dim;
+    }
+    let (_, expected) = fixture.expected("logits");
+    let moved = max_abs_diff(
+        &host(
+            &gpu,
+            &model.forward(&gpu.engine, &fixture.case.ids, 0, None, None),
+        ),
+        expected,
+    );
+    assert!(
+        moved > 0.05,
+        "resetting gpt_neox rotary_dim barely changes the logits ({moved})"
+    );
+}
+
+/// GPT-NeoX has partial RoPE, biases on every projection and no gate
+/// projection, so neither `enable_fused_projections` nor `enable_fused_decode`
+/// builds any group: forcing the fused mode builds none, the training forward
+/// still matches transformers, and cached decoding without a gradient still
+/// matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neox_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPT_NEOX.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-NeoX has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "GPT-NeoX training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "GPT-NeoX has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(
+        &decoded,
+        expected,
+        REFERENCE_TOL,
+        "GPT-NeoX cached decoding",
+    );
 }

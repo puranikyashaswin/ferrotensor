@@ -2675,6 +2675,38 @@ fn write_tiny_mistral_tokenizer(dir: &Path) {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn serve_gives_a_smollm3_model_the_reply_of_generate() {
+    let model = chatml_model_dir("serve-smollm3");
+    let config_path = model.path().join("config.json");
+    let mut config = json_body(&std::fs::read_to_string(&config_path).expect("read config"));
+    config["model_type"] = serde_json::json!("smollm3");
+    // RoPE in the first layer, none in the second.
+    assert_eq!(config["num_hidden_layers"], 2);
+    config["no_rope_layers"] = serde_json::json!([1, 0]);
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let generated = greedy_generate(model.path(), "w5 w6", "4", &["--f32-kv-cache"]);
+
+    let server = Server::start(model.path(), &[]);
+    let body = chat_body(&[("user", "w5 w6")], serde_json::json!({}));
+    let (status, reply) = http_post(&server.addr, "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json_body(&reply);
+    assert_eq!(
+        reply["choices"][0]["message"]["content"], generated["text"],
+        "{reply} {generated}"
+    );
+    assert_eq!(
+        reply["usage"]["prompt_tokens"], generated["prompt_tokens"],
+        "{reply} {generated}"
+    );
+    assert_eq!(
+        reply["usage"]["completion_tokens"], generated["new_tokens"],
+        "{reply} {generated}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
     let model = model_dir("serve-mistral");
     write_tiny_mistral_tokenizer(model.path());
@@ -2699,6 +2731,39 @@ fn serve_generate_and_chat_give_a_mistral_prompt_one_bos() {
     assert_eq!(status, 200, "{reply}");
     let reply = json_body(&reply);
     assert_eq!(reply["usage"]["prompt_tokens"], 5, "{reply}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_gives_a_granite_model_the_reply_of_generate() {
+    let model = chatml_model_dir("serve-granite");
+    let config_path = model.path().join("config.json");
+    let mut config = json_body(&std::fs::read_to_string(&config_path).expect("read config"));
+    config["model_type"] = serde_json::json!("granite");
+    config["embedding_multiplier"] = serde_json::json!(12.0);
+    config["residual_multiplier"] = serde_json::json!(0.22);
+    config["attention_multiplier"] = serde_json::json!(0.25);
+    config["logits_scaling"] = serde_json::json!(2.0);
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let generated = greedy_generate(model.path(), "w5 w6", "4", &["--f32-kv-cache"]);
+
+    let server = Server::start(model.path(), &[]);
+    let body = chat_body(&[("user", "w5 w6")], serde_json::json!({}));
+    let (status, reply) = http_post(&server.addr, "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json_body(&reply);
+    assert_eq!(
+        reply["choices"][0]["message"]["content"], generated["text"],
+        "{reply} {generated}"
+    );
+    assert_eq!(
+        reply["usage"]["prompt_tokens"], generated["prompt_tokens"],
+        "{reply} {generated}"
+    );
+    assert_eq!(
+        reply["usage"]["completion_tokens"], generated["new_tokens"],
+        "{reply} {generated}"
+    );
 }
 
 #[test]
