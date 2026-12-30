@@ -147,6 +147,20 @@ fn cut_at_stop(text: &str, until: &[String]) -> (String, bool) {
     (answer, found)
 }
 
+/// The ids that end an answer: the end tokens of the model, and each stop text
+/// that is one special token, which the decoded text of the answer hides.
+fn stop_ids(tokenizer: &Tokenizer, config_eos: &[u32], until: &[String]) -> Vec<u32> {
+    let mut stop = vec![tokenizer.eos_token_id];
+    stop.extend(config_eos);
+    let hidden = |id: &&u32| tokenizer.decode(&[**id]).is_ok_and(|text| text.is_empty());
+    stop.extend(
+        until
+            .iter()
+            .filter_map(|text| tokenizer.vocab.get(text).filter(hidden)),
+    );
+    stop
+}
+
 fn stop_name(stopped: bool, new_tokens: usize, max_new_tokens: usize) -> &'static str {
     if stopped {
         "text"
@@ -171,6 +185,7 @@ pub(crate) async fn eval(args: &EvalArgs) -> Result<()> {
     base.head_memory = args.head_memory_mib.map(crate::head_memory_bytes);
     // Every prompt is encoded and cut before the first is generated, so that a
     // bad one fails before any output.
+    let vocab = base.config.vocab_size;
     let mut cut = 0usize;
     let mut cuts = Vec::with_capacity(items.len());
     for item in &items {
@@ -179,6 +194,11 @@ pub(crate) async fn eval(args: &EvalArgs) -> Result<()> {
         let ids = context_ids(&base.tokenizer, &item.context).map_err(|e| at(e.to_string()))?;
         if ids.is_empty() {
             return Err(at("context encodes to no tokens".to_string()));
+        }
+        if let Some(id) = ids.iter().find(|&&id| id as usize >= vocab) {
+            return Err(at(format!(
+                "context has token id {id}, outside the model's vocabulary of {vocab}"
+            )));
         }
         let result = cut_left(
             ids,
@@ -204,8 +224,12 @@ pub(crate) async fn eval(args: &EvalArgs) -> Result<()> {
     let mut cache = DecodeCache::new(&base, &model, capacity, KvCacheDtype::F16);
     let t = Instant::now();
     for (item, cut) in items.iter().zip(&cuts) {
-        let mut prompt = Prompt::raw(&base.tokenizer, &base.config, cut.ids.clone());
-        prompt.stop_text.clone_from(&item.until);
+        let prompt = Prompt {
+            ids: cut.ids.clone(),
+            stop: stop_ids(&base.tokenizer, &base.config.eos_token_ids, &item.until),
+            stop_text: item.until.clone(),
+            cancel: None,
+        };
         if let Some(cache) = &mut cache {
             // An answer must not depend on the item before it.
             cache.ids.clear();
@@ -343,17 +367,21 @@ mod tests {
         assert!(cut_left(ids("abc"), Some(3), 4).is_err());
     }
 
-    #[test]
-    fn context_starts_with_bos_without_doubling_it() {
+    /// Puts `<s>` before a text. `<s>` and `<|endoftext|>` are special, `Hi` and
+    /// `END` are words.
+    fn word_tokenizer() -> Tokenizer {
+        let special = |id: u32, content: &str| {
+            serde_json::json!({
+                "id": id, "content": content, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false,
+                "special": true
+            })
+        };
         let json = serde_json::json!({
             "version": "1.0",
             "truncation": null,
             "padding": null,
-            "added_tokens": [{
-                "id": 1, "content": "<s>", "single_word": false,
-                "lstrip": false, "rstrip": false, "normalized": false,
-                "special": true
-            }],
+            "added_tokens": [special(1, "<s>"), special(3, "<|endoftext|>")],
             "normalizer": null,
             "pre_tokenizer": { "type": "Whitespace" },
             "post_processor": {
@@ -373,13 +401,16 @@ mod tests {
             "decoder": null,
             "model": {
                 "type": "WordLevel",
-                "vocab": {"<s>": 1, "Hi": 2},
+                "vocab": {"<s>": 1, "Hi": 2, "<|endoftext|>": 3, "END": 4},
                 "unk_token": "<s>"
             }
         });
-        let tokenizer =
-            Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None)
-                .unwrap();
+        Tokenizer::from_json_text(Path::new("tokenizer.json"), &json.to_string(), None).unwrap()
+    }
+
+    #[test]
+    fn context_starts_with_bos_without_doubling_it() {
+        let tokenizer = word_tokenizer();
         assert_eq!(context_ids(&tokenizer, "Hi").unwrap(), [1, 2]);
         assert_eq!(context_ids(&tokenizer, "<s> Hi").unwrap(), [1, 2]);
     }
@@ -411,6 +442,22 @@ mod tests {
             cut_at_stop("abcdef", &stops(&["ab"])),
             ("".to_string(), true)
         );
+    }
+
+    /// The decoded text of an answer hides special tokens, so a stop text that
+    /// is one has to end the answer by its id.
+    #[test]
+    fn a_stop_text_that_is_a_special_token_stops_by_its_id() {
+        let mut tokenizer = word_tokenizer();
+        tokenizer.eos_token_id = 9;
+        let stops = |until: &[&str]| {
+            let until: Vec<_> = until.iter().map(|s| (*s).to_string()).collect();
+            stop_ids(&tokenizer, &[8], &until)
+        };
+        assert_eq!(stops(&["END", "", "</s>", "<s>"]), [9, 8, 1]);
+        // `<|endoftext|>` ends an answer only when it is asked for.
+        assert_eq!(stops(&["END"]), [9, 8]);
+        assert_eq!(stops(&["<|endoftext|>"]), [9, 8, 3]);
     }
 
     #[test]

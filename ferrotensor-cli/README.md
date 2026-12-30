@@ -481,9 +481,10 @@ With `--json`, stdout has one line per item:
 {"id":"q1","text":" Paris","prompt_tokens":5,"new_tokens":2,"stopped":"text"}
 ```
 
-`stopped` is `text` at a stop text, `token` at the model's end token and
-`length` at `max_new_tokens`. The text ends before the stop text and is not
-trimmed.
+`stopped` is `text` at a stop text, `token` at an end token of the model or at a
+stop text that is a special token such as `<|im_end|>`, and `length` at
+`max_new_tokens`. The text ends before the stop text, holds no special tokens
+and is not trimmed.
 
 - No chat template is applied, and `--seq-len` is not used. A prompt that
   already starts with bos gets no second one.
@@ -492,6 +493,10 @@ trimmed.
 - These exit with 2 and name the line, before anything is written: a bad line,
   an id used twice, a prompt with no tokens, and a `max_new_tokens` that is 0 or
   leaves no room for the prompt.
+- The end tokens are those of `config.json` and the tokenizer.
+  `generation_config.json` is not read, so a model that names others only there
+  can write on where transformers stops.
+- A stop text of a special token and other text together never matches.
 - Prompts run one after another; they are not batched.
 
 `scripts/gsm8k.py` makes the prompts of GSM8K (version 3.0 of the harness's
