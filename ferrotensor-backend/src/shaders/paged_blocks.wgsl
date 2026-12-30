@@ -65,6 +65,8 @@ fn paged_attention_blocks(
     if (li < 64u) { pb_full[li] = vec4<f32>(); }
     workgroupBarrier();
     let zero = coopLoad<coop_mat16x16<f32, C>>(&pb_full[0], 4u);
+    // The subgroups store their scores where the others still read the zeros.
+    workgroupBarrier();
 
     // Scores: a subgroup has 32 keys.
 %PB_SCORES%
