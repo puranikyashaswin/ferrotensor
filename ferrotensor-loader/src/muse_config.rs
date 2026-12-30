@@ -265,6 +265,7 @@ mod tests {
 
     #[test]
     fn settings_that_the_model_does_not_compute_are_refused_by_name() {
+        let mut wrong = Vec::new();
         for (from, to, needle) in [
             (
                 r#""hidden_activation": "silu""#,
@@ -313,8 +314,11 @@ mod tests {
             ),
         ] {
             assert!(BASE_MUSE.contains(from), "{from}");
-            let err = load(&BASE_MUSE.replacen(from, to, 1)).unwrap_err();
-            assert!(err.contains(needle), "expected {needle:?} in: {err}");
+            match load(&BASE_MUSE.replacen(from, to, 1)) {
+                Err(err) if err.contains(needle) => {}
+                other => wrong.push(format!("{to}: {:?}", other.err())),
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -450,38 +450,53 @@ fn weights_that_do_not_fit_the_settings_are_refused_by_name() {
     assert!(err.contains("q_proj.bias"), "{err}");
 }
 
-#[test]
-#[ignore = "needs a GPU"]
-fn settings_that_do_not_fit_the_weights_are_refused_by_name() {
+/// The INT4 checkpoint with settings that `change` leaves is refused, and `name` is in the
+/// reason.
+fn assert_refused(name: &str, change: impl Fn(&mut Value)) {
     let Some(dir) = int4_fixture() else {
         return;
     };
-    let gpu = common::gpu();
-    let refused = |name: &str, change: &dyn Fn(&mut Value)| {
-        let other = changed(&dir, |_| {});
-        let path = other.path().join("config.json");
-        let mut config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        change(&mut config);
-        std::fs::write(&path, config.to_string()).unwrap();
-        let err = refusal(&gpu, other.path());
-        assert!(err.contains(name), "{name}: {err}");
-    };
-    refused("vocab_size", &|c| {
-        c["text_config"]["vocab_size"] = 661.into()
+    let other = changed(&dir, |_| {});
+    let path = other.path().join("config.json");
+    let mut config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut config);
+    std::fs::write(&path, config.to_string()).unwrap();
+    let err = refusal(&common::gpu(), other.path());
+    assert!(err.contains(name), "{name}: {err}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_vocabulary_that_is_not_the_rows_of_the_table_is_refused() {
+    assert_refused("vocab_size", |c| {
+        c["text_config"]["vocab_size"] = 661.into();
     });
-    // One layer less than the weights hold.
-    refused("num_hidden_layers", &|c| {
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn settings_with_fewer_layers_than_the_weights_hold_are_refused() {
+    assert_refused("num_hidden_layers", |c| {
         let text = &mut c["text_config"];
         text["num_hidden_layers"] = 3.into();
         for list in ["layer_types", "layer_rope_theta"] {
             text[list].as_array_mut().unwrap().pop();
         }
     });
-    refused("sliding_window", &|c| {
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_window_that_does_not_fit_in_32_bits_is_refused() {
+    assert_refused("sliding_window", |c| {
         c["text_config"]["sliding_window"] = (1u64 << 32).into();
     });
-    // Another packing under the same names of tensors.
-    refused("quant_method", &|c| {
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn another_packing_under_the_same_names_is_refused() {
+    assert_refused("quant_method", |c| {
         c["quantization_config"]["quant_method"] = "gptq".into();
     });
 }
