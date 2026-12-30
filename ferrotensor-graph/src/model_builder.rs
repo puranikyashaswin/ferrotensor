@@ -52,6 +52,13 @@
 //!   `mlp.{dense_h_to_4h,dense_4h_to_h}` of width `4 * hidden_size`, optional
 //!   `transformer.` prefix, and tied head unless `tie_word_embeddings` is
 //!   false or `lm_head.weight` is present.
+//! * **Falcon** (`model_type` `falcon`, 7b form only, see [`family_spec`]):
+//!   single shared LayerNorm with a bias, full RoPE, parallel attention and
+//!   MLP residuals, contiguous MQA `self_attention.query_key_value` split into
+//!   `q_proj`, `k_proj` and `v_proj` at load time (`num_kv_heads = 1`),
+//!   `self_attention.dense`, plain `mlp.{dense_h_to_4h,dense_4h_to_h}`, no
+//!   linear biases, optional `transformer.` prefix, and tied head unless
+//!   `tie_word_embeddings` is false or `lm_head.weight` is present.
 //! * **OPT** (`model_type` `opt`, see [`family_spec`]): LayerNorm with a bias,
 //!   learned position embeddings with fixed offset 2 (`max_position_embeddings + 2`
 //!   rows), no RoPE, separate `self_attn.{q,k,v,out}_proj` and plain
@@ -877,11 +884,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let bias = self.read_optional_bias(&fused_prefix, total_out)?;
-        let q_end = q_out * cols;
-        let k_end = (q_out + kv_out) * cols;
+        let [q_data, k_data, v_data] = split_contiguous_qkv(&data, q_out, kv_out, cols);
         let q_proj = self.build_linear_from_rows(
             &format!("{prefix}.{q_name}.weight"),
-            &data[..q_end],
+            q_data,
             q_out,
             cols,
             bias.as_deref().map(|b| &b[..q_out]),
@@ -890,7 +896,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         )?;
         let k_proj = self.build_linear_from_rows(
             &format!("{prefix}.{k_name}.weight"),
-            &data[q_end..k_end],
+            k_data,
             kv_out,
             cols,
             bias.as_deref().map(|b| &b[q_out..q_out + kv_out]),
@@ -899,7 +905,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         )?;
         let v_proj = self.build_linear_from_rows(
             &format!("{prefix}.{v_name}.weight"),
-            &data[k_end..],
+            v_data,
             kv_out,
             cols,
             bias.as_deref().map(|b| &b[q_out + kv_out..]),
@@ -1396,6 +1402,139 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
+    /// One Falcon-7b block: single shared `input_layernorm`, parallel
+    /// attention and MLP residuals, contiguous MQA `query_key_value`
+    /// (`num_kv_heads = 1`), full RoPE, and no linear biases.
+    fn build_falcon_layer(
+        &self,
+        spec: &FamilySpec,
+        ckpt_prefix: &str,
+        layer_idx: usize,
+    ) -> Result<Lfm2Block> {
+        let names = &spec.names;
+        let ckpt = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
+        check_falcon_biases(self.weights, names, &ckpt)?;
+        let own_attn = format!("model.layers.{layer_idx}.self_attn");
+        let seed = layer_idx as u64 + 1;
+        let hidden = self.config.hidden_size;
+        let n_heads = self.config.num_attention_heads;
+        if n_heads == 0 || !hidden.is_multiple_of(n_heads) {
+            return Err(BuildError::Other(format!(
+                "hidden_size ({hidden}) must be a positive multiple of num_attention_heads ({n_heads})"
+            )));
+        }
+        let head_dim = self.config.head_dim.unwrap_or(hidden / n_heads);
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        if n_heads * head_dim != hidden {
+            return Err(BuildError::Other(format!(
+                "num_attention_heads ({n_heads}) * head_dim ({head_dim}) must equal hidden_size ({hidden}) for Falcon"
+            )));
+        }
+        let num_kv_heads = 1;
+        let q_out = n_heads * head_dim;
+        let kv_out = num_kv_heads * head_dim;
+        let total_out = q_out + 2 * kv_out;
+
+        let attn_ckpt = format!("{ckpt}.{}", names.attn);
+        let qkv_prefix = format!("{attn_ckpt}.query_key_value");
+        self.reject_pre_quantized(&qkv_prefix)?;
+        let qkv_weight_name = format!("{qkv_prefix}.weight");
+        let (qkv_data, qkv_shape) = self.read(&qkv_weight_name)?;
+        let [rows, cols] = qkv_shape[..] else {
+            return Err(BuildError::Other(format!(
+                "{qkv_weight_name} must be 2-D, got {qkv_shape:?}"
+            )));
+        };
+        if rows != total_out || cols != hidden {
+            return Err(BuildError::Other(format!(
+                "{qkv_weight_name} has shape {qkv_shape:?}, expected [{total_out}, {hidden}]"
+            )));
+        }
+        let [q_w, k_w, v_w] = split_contiguous_qkv(&qkv_data, q_out, kv_out, cols);
+        let q_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.q_proj.weight"),
+            q_w,
+            q_out,
+            cols,
+            None,
+            "query_key_value.q_proj",
+            seed,
+        )?;
+        let k_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.k_proj.weight"),
+            k_w,
+            kv_out,
+            cols,
+            None,
+            "query_key_value.k_proj",
+            seed,
+        )?;
+        let v_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.v_proj.weight"),
+            v_w,
+            kv_out,
+            cols,
+            None,
+            "query_key_value.v_proj",
+            seed,
+        )?;
+
+        let dense_prefix = format!("{attn_ckpt}.dense");
+        self.reject_pre_quantized(&dense_prefix)?;
+        let dense_weight = self.load_linear_weight_tensor(&dense_prefix)?;
+        let dense_lora = format!("{}.dense", names.attn);
+        let o_proj = self.maybe_add_lora(Linear::new(dense_weight), &dense_lora, seed);
+
+        let rotary_dim = spec.rotary_dim(head_dim);
+        let rope_inv_freq = spec
+            .rope
+            .map(|scaling| {
+                RopeFreqs::new(
+                    &self.ctx,
+                    &scaling.inv_freq(rotary_dim, spec.rope_theta),
+                    rotary_dim,
+                )
+            })
+            .transpose()
+            .map_err(|e| BuildError::Other(e.to_string()))?;
+
+        let attention = Attention {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            n_heads,
+            head_dim,
+            rotary_dim,
+            num_kv_heads,
+            dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
+            rope_theta: spec.rope_theta as f32,
+            rope_inv_freq,
+            q_norm: None,
+            k_norm: None,
+            window: None,
+            attention_scale: None,
+            rope: true,
+            alibi: None,
+            fused: FusedSlot::default(),
+        };
+
+        let mlp_prefix = format!("{ckpt}.{}", names.mlp);
+        let mlp = self.build_mlp(spec, &mlp_prefix, seed)?;
+        Ok(Lfm2Block {
+            operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
+            op: Lfm2LayerOp::Attention(attention),
+            ffn_norm: None,
+            mlp,
+            residual_scale: 1.0,
+            parallel_residual: spec.parallel_residual,
+        })
+    }
+
     /// The learned position table (`{ckpt_prefix}wpe.weight` for GPT-2 and
     /// GPT-Neo, `{ckpt_prefix}decoder.embed_positions.weight` for OPT),
     /// `[max_positions + offset, hidden]`, as an f32 tensor.
@@ -1453,6 +1592,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "transformer.",
                 "word_embeddings.weight",
                 "no BLOOM token embedding (transformer.word_embeddings.weight or word_embeddings.weight)",
+            ),
+            Architecture::Falcon => self.optional_prefix(
+                "transformer.",
+                "word_embeddings.weight",
+                "no Falcon token embedding (transformer.word_embeddings.weight or word_embeddings.weight)",
             ),
             Architecture::Gpt2 => self.optional_prefix(
                 "transformer.",
@@ -1643,7 +1787,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let ckpt_prefix = self.family_prefix(arch)?;
         let embed_name = match arch {
-            Architecture::Bloom => format!("{ckpt_prefix}word_embeddings"),
+            Architecture::Bloom | Architecture::Falcon => format!("{ckpt_prefix}word_embeddings"),
             Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
             Architecture::GptNeoX => format!("{ckpt_prefix}embed_in"),
             Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
@@ -1686,6 +1830,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 Architecture::Bloom => {
                     self.build_interleaved_qkv_layer(&spec, ckpt_prefix, i, bloom_alibi.as_ref())?
                 }
+                Architecture::Falcon => self.build_falcon_layer(&spec, ckpt_prefix, i)?,
                 Architecture::Llama
                 | Architecture::Lfm2
                 | Architecture::GptNeo
@@ -1742,6 +1887,22 @@ impl<'a> Lfm2ModelBuilder<'a> {
             } else {
                 return Err(BuildError::Other(
                     "BLOOM checkpoint has no lm_head.weight and tie_word_embeddings is false"
+                        .into(),
+                ));
+            }
+        } else if arch == Architecture::Falcon {
+            if self.has("lm_head.bias")? {
+                return Err(BuildError::Other(
+                    "lm_head.bias is present but bias is false".into(),
+                ));
+            }
+            if self.has("lm_head.weight")? {
+                self.build_linear("lm_head", "lm_head", 0)?
+            } else if self.config.tie_word_embeddings.unwrap_or(true) {
+                self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
+            } else {
+                return Err(BuildError::Other(
+                    "Falcon checkpoint has no lm_head.weight and tie_word_embeddings is false"
                         .into(),
                 ));
             }
@@ -1811,6 +1972,39 @@ impl<'a> Lfm2ModelBuilder<'a> {
             None => model,
         })
     }
+}
+
+/// Checks that none of the four Falcon-7b block projections carries a `.bias`
+/// tensor.
+fn check_falcon_biases(
+    weights: &WeightsContext,
+    names: &crate::family::Names,
+    prefix: &str,
+) -> Result<()> {
+    let attn_prefix = format!("{prefix}.{}", names.attn);
+    let mlp_prefix = format!("{prefix}.{}", names.mlp);
+    let [qkv_name, _, _, dense_name] = names.attn_proj;
+    let [_, up_name, down_name] = names.mlp_proj;
+    for proj in [
+        format!("{attn_prefix}.{qkv_name}"),
+        format!("{attn_prefix}.{dense_name}"),
+        format!("{mlp_prefix}.{up_name}"),
+        format!("{mlp_prefix}.{down_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = weights
+            .get_tensor_info(&bias_name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| {
+                BuildError::Other(format!("cannot read {bias_name} from the checkpoint: {e}"))
+            })?;
+        if has_bias {
+            return Err(BuildError::Other(format!(
+                "{bias_name} is present but bias is false"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that the six Phi block projections carry `.bias` and that no
@@ -1923,6 +2117,15 @@ fn split_columns(data: &[f32], rows: usize) -> [Vec<f32>; 3] {
     parts
 }
 
+/// Splits a contiguous `[q_out + 2 * kv_out, cols]` QKV tensor (Q then K then
+/// V, as in Phi-3/Phi-4 and Falcon-7b MQA) into separate Q, K and V slices.
+fn split_contiguous_qkv(data: &[f32], q_out: usize, kv_out: usize, cols: usize) -> [&[f32]; 3] {
+    debug_assert_eq!(data.len(), (q_out + 2 * kv_out) * cols);
+    let q_end = q_out * cols;
+    let k_end = (q_out + kv_out) * cols;
+    [&data[..q_end], &data[q_end..k_end], &data[k_end..]]
+}
+
 /// Splits a GPT-NeoX head-interleaved `query_key_value` weight
 /// `[n_heads, 3, head_dim, cols]` (or bias with `cols == 1`) into separate Q,
 /// K and V buffers of shape `[n_heads * head_dim, cols]`.
@@ -2017,8 +2220,8 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
-        stored_layers, Q4Group, Q4Selection,
+        lora_seed, lora_target_matches, module_matches, split_columns, split_contiguous_qkv,
+        split_head_interleaved_qkv, stored_layers, Q4Group, Q4Selection,
     };
 
     #[test]
@@ -2337,6 +2540,120 @@ mod tests {
             lora_selected(&["dense"], &bloom_lora),
             ["self_attention.dense", "dense_h_to_4h", "dense_4h_to_h"]
         );
+    }
+
+    #[test]
+    fn split_contiguous_qkv_splits_mqa_blocks_without_interleaving() {
+        // 3 query heads, 1 kv head, head_dim 2, cols 4 -> [6 + 2 + 2, 4] = 40 values.
+        let data: Vec<f32> = (0..40).map(|i| i as f32).collect();
+        let [q, k, v] = split_contiguous_qkv(&data, 6, 2, 4);
+        assert_eq!(q, &data[..24]);
+        assert_eq!(k, &data[24..32]);
+        assert_eq!(v, &data[32..40]);
+    }
+
+    #[test]
+    fn falcon_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.dense.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.dense_h_to_4h.weight",
+            "model.layers.0.mlp.dense_4h_to_h.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+        let falcon_lora = [
+            "query_key_value.q_proj",
+            "query_key_value.k_proj",
+            "query_key_value.v_proj",
+            "self_attention.dense",
+            "dense_h_to_4h",
+            "dense_4h_to_h",
+        ];
+        assert_eq!(
+            lora_selected(&["q_proj", "k_proj", "v_proj"], &falcon_lora),
+            [
+                "query_key_value.q_proj",
+                "query_key_value.k_proj",
+                "query_key_value.v_proj"
+            ]
+        );
+        assert_eq!(
+            lora_selected(&["self_attention.dense"], &falcon_lora),
+            ["self_attention.dense"]
+        );
+        assert_eq!(
+            lora_selected(&["dense"], &falcon_lora),
+            ["self_attention.dense", "dense_h_to_4h", "dense_4h_to_h"]
+        );
+    }
+
+    #[test]
+    fn falcon_bias_check_refuses_unexpected_block_biases() {
+        use super::{check_falcon_biases, BuildError};
+        use crate::family::FALCON_NAMES;
+        use ferrotensor_loader::WeightsContext;
+        use safetensors::tensor::TensorView;
+        use safetensors::Dtype;
+        use std::collections::HashMap;
+
+        let zero = 0.0f32.to_le_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-falcon-bias-check-{}.safetensors",
+            std::process::id()
+        ));
+        let load = |names: &[&str]| -> WeightsContext {
+            let views: HashMap<String, TensorView<'_>> = names
+                .iter()
+                .map(|&name| {
+                    (
+                        name.to_string(),
+                        TensorView::new(Dtype::F32, vec![1], &zero).expect("view"),
+                    )
+                })
+                .collect();
+            let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+            std::fs::write(&path, data).expect("write");
+            let mut weights = WeightsContext::new();
+            weights.load_file(&path).expect("load");
+            weights
+        };
+
+        for prefix in ["transformer.h.0", "h.0"] {
+            let none = load(&[]);
+            assert_eq!(check_falcon_biases(&none, &FALCON_NAMES, prefix), Ok(()));
+            drop(none);
+
+            for suffix in [
+                "self_attention.query_key_value.bias",
+                "self_attention.dense.bias",
+                "mlp.dense_h_to_4h.bias",
+                "mlp.dense_4h_to_h.bias",
+            ] {
+                let target = format!("{prefix}.{suffix}");
+                let with_one = load(&[target.as_str()]);
+                assert_eq!(
+                    check_falcon_biases(&with_one, &FALCON_NAMES, prefix),
+                    Err(BuildError::Other(format!(
+                        "{target} is present but bias is false"
+                    ))),
+                    "{target}"
+                );
+                drop(with_one);
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

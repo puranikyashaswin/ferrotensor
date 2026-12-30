@@ -321,6 +321,36 @@ pub struct Lfm2Config {
     /// [`ModelLoader::config_from_bytes`] for `phi` only.
     #[serde(skip)]
     pub qk_layernorm: Option<bool>,
+    /// Falcon: whether keys and values share one head (`multi_query`, default
+    /// `true`). Filled by [`ModelLoader::config_from_bytes`] for `falcon`
+    /// only so other families ignore the key.
+    #[serde(skip)]
+    pub multi_query: Option<bool>,
+    /// Falcon: whether attention and MLP run in parallel from the same input
+    /// residual (`parallel_attn`, default `true`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `falcon` only.
+    #[serde(skip)]
+    pub parallel_attn: Option<bool>,
+    /// Falcon: whether the checkpoint uses the 40B/180B decoder architecture
+    /// (`new_decoder_architecture`, default `false`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `falcon` only.
+    #[serde(skip)]
+    pub new_decoder_architecture: Option<bool>,
+    /// Falcon: whether attention uses Falcon ALiBi position biases (`alibi`,
+    /// default `false`). Filled by [`ModelLoader::config_from_bytes`] for
+    /// `falcon` only.
+    #[serde(skip)]
+    pub alibi: Option<bool>,
+    /// Falcon: whether linear layers carry a bias (`bias`, default `false`).
+    /// Filled by [`ModelLoader::config_from_bytes`] for `falcon` only so
+    /// other families ignore the key.
+    #[serde(skip)]
+    pub bias: Option<bool>,
+    /// Falcon: number of LayerNorms in a parallel attention block
+    /// (`num_ln_in_parallel_attn`, absent/null means 1 for the 7b form).
+    /// Filled by [`ModelLoader::config_from_bytes`] for `falcon` only.
+    #[serde(skip)]
+    pub num_ln_in_parallel_attn: Option<usize>,
 }
 
 impl Lfm2Config {
@@ -705,6 +735,7 @@ fn drop_ignored_names(obj: &mut serde_json::Map<String, serde_json::Value>) -> b
         Some("gpt2") => ("activation_function", "n_inner"),
         Some("opt") => ("activation_function", "ffn_dim"),
         Some("gpt_neo") => ("activation_function", "intermediate_size"),
+        Some("falcon") => ("activation", "ffn_hidden_size"),
         _ => ("hidden_act", "intermediate_size"),
     };
     let before = obj.len();
@@ -883,6 +914,113 @@ fn parse_bloom_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Loader
     Ok(config)
 }
 
+/// Reads Falcon-specific keys (`n_embed`, `n_layer`, `n_head`,
+/// `ffn_hidden_size`, `activation`, `multi_query`, `parallel_attn`,
+/// `new_decoder_architecture`, `alibi`, `bias`, `num_ln_in_parallel_attn`,
+/// `apply_residual_connection_post_layernorm`) and fills the `transformers`
+/// 5.27.1 defaults without affecting other model families, refusing
+/// conflicting spellings by name.
+fn parse_falcon_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    if obj
+        .get("ffn_hidden_size")
+        .and_then(serde_json::Value::as_u64)
+        == Some(0)
+    {
+        return Err(json_error(
+            origin,
+            "invalid ffn_hidden_size: 0 (must be positive)",
+        ));
+    }
+    if obj
+        .get("intermediate_size")
+        .and_then(serde_json::Value::as_u64)
+        == Some(0)
+    {
+        return Err(json_error(
+            origin,
+            "invalid intermediate_size: 0 (must be positive)",
+        ));
+    }
+    for (alias, canonical) in [
+        ("n_embed", "hidden_size"),
+        ("n_layer", "num_hidden_layers"),
+        ("n_head", "num_attention_heads"),
+    ] {
+        rename_alias(origin, obj, alias, canonical)?;
+    }
+    for key in ["activation", "ffn_hidden_size"] {
+        if obj.get(key).is_some_and(serde_json::Value::is_null) {
+            obj.remove(key);
+        }
+    }
+    drop_ignored_names(obj);
+    rename_alias(origin, obj, "ffn_hidden_size", "intermediate_size")?;
+    if let Some(act_val) = obj.get("activation").filter(|v| !v.is_string()) {
+        return Err(json_error(
+            origin,
+            format!("invalid activation: {act_val} (expected a string)"),
+        ));
+    }
+    rename_alias(origin, obj, "activation", "hidden_act")?;
+    for (key, default) in [
+        ("vocab_size", 65_024),
+        ("hidden_size", 4_544),
+        ("num_hidden_layers", 32),
+        ("num_attention_heads", 71),
+        ("max_position_embeddings", 2_048),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    let multi_query = parse_opt_bool(origin, obj, "multi_query")?;
+    let parallel_attn = parse_opt_bool(origin, obj, "parallel_attn")?;
+    let new_decoder_architecture = parse_opt_bool(origin, obj, "new_decoder_architecture")?;
+    let alibi = parse_opt_bool(origin, obj, "alibi")?;
+    let bias = parse_opt_bool(origin, obj, "bias")?;
+    let num_ln_in_parallel_attn = match obj.get("num_ln_in_parallel_attn") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    json_error(
+                        origin,
+                        format!(
+                            "invalid num_ln_in_parallel_attn: {value} (expected a non-negative integer)"
+                        ),
+                    )
+                })?,
+        ),
+    };
+    let apply_residual_connection_post_layernorm =
+        parse_opt_bool(origin, obj, "apply_residual_connection_post_layernorm")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if config.intermediate_size == 0 {
+        config.intermediate_size = config.hidden_size.saturating_mul(4);
+    }
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(true);
+    }
+    if multi_query.unwrap_or(true) && !new_decoder_architecture.unwrap_or(false) {
+        config.num_key_value_heads = Some(1);
+    }
+    config.multi_query = multi_query;
+    config.parallel_attn = parallel_attn;
+    config.new_decoder_architecture = new_decoder_architecture;
+    config.alibi = alibi;
+    config.bias = bias;
+    config.num_ln_in_parallel_attn = num_ln_in_parallel_attn;
+    config.apply_residual_connection_post_layernorm = apply_residual_connection_post_layernorm;
+    Ok(config)
+}
+
 /// Reads StarCoder2-specific keys (`norm_epsilon`, `use_bias`, `norm_type`,
 /// `mlp_type`), clears an omitted `sliding_window`, and fills the
 /// `transformers` 5.27.1 defaults without affecting other model families.
@@ -1052,6 +1190,10 @@ impl ModelLoader {
         match model_type_of_bytes(bytes).as_deref() {
             Some("bloom") => {
                 let config = parse_bloom_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("falcon") => {
+                let config = parse_falcon_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             Some("gpt_neo") => {
@@ -2874,5 +3016,203 @@ mod tests {
         assert_eq!(cfg.norm_eps, 1e-6);
         assert_eq!(cfg.partial_rotary_factor, None);
         assert_eq!(cfg.qk_layernorm, None);
+    }
+
+    #[test]
+    fn falcon_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "falcon"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 65_024);
+        assert_eq!(cfg.hidden_size, 4_544);
+        assert_eq!(cfg.intermediate_size, 18_176);
+        assert_eq!(cfg.num_hidden_layers, 32);
+        assert_eq!(cfg.num_attention_heads, 71);
+        assert_eq!(cfg.num_key_value_heads, Some(1));
+        assert_eq!(cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.multi_query, None);
+        assert_eq!(cfg.parallel_attn, None);
+        assert_eq!(cfg.new_decoder_architecture, None);
+        assert_eq!(cfg.alibi, None);
+        assert_eq!(cfg.bias, None);
+        assert_eq!(cfg.num_ln_in_parallel_attn, None);
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
+
+        let full = r#"{
+            "model_type": "falcon",
+            "vocab_size": 64,
+            "n_embed": 32,
+            "n_layer": 2,
+            "n_head": 4,
+            "ffn_hidden_size": 48,
+            "max_position_embeddings": 128,
+            "layer_norm_epsilon": 1e-6,
+            "activation": "gelu",
+            "rope_theta": 50000.0,
+            "multi_query": true,
+            "parallel_attn": true,
+            "new_decoder_architecture": false,
+            "alibi": false,
+            "bias": false,
+            "num_ln_in_parallel_attn": 1,
+            "num_kv_heads": 8,
+            "num_key_value_heads": 4,
+            "apply_residual_connection_post_layernorm": false,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 64);
+        assert_eq!(cfg.hidden_size, 32);
+        assert_eq!(cfg.intermediate_size, 48);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_key_value_heads, Some(1));
+        assert_eq!(cfg.max_position_embeddings, Some(128));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu"));
+        assert_eq!(cfg.rope_theta, Some(50_000.0));
+        assert_eq!(cfg.multi_query, Some(true));
+        assert_eq!(cfg.parallel_attn, Some(true));
+        assert_eq!(cfg.new_decoder_architecture, Some(false));
+        assert_eq!(cfg.alibi, Some(false));
+        assert_eq!(cfg.bias, Some(false));
+        assert_eq!(cfg.num_ln_in_parallel_attn, Some(1));
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, Some(false));
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+
+        // Null ffn_hidden_size keeps explicit intermediate_size; without it,
+        // defaults to 4 * hidden_size.
+        let null_ffn = r#"{
+            "model_type": "falcon",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "ffn_hidden_size": null,
+            "intermediate_size": 48
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), null_ffn.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 48);
+
+        let omitted_ffn = r#"{
+            "model_type": "falcon",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "ffn_hidden_size": null
+        }"#;
+        let cfg = ModelLoader::config_from_bytes(Path::new("config.json"), omitted_ffn.as_bytes())
+            .unwrap();
+        assert_eq!(cfg.intermediate_size, 128);
+    }
+
+    #[test]
+    fn falcon_reads_activation_and_ffn_hidden_size_first() {
+        let read = |body: &str| {
+            let text = format!(
+                r#"{{"model_type": "falcon", "hidden_size": 32, "num_attention_heads": 4, {body}}}"#
+            );
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap()
+        };
+        let cfg = read(
+            r#""activation": "gelu", "hidden_act": "relu", "activation_function": "silu",
+               "ffn_hidden_size": 48, "intermediate_size": 64, "n_inner": 65, "ffn_dim": 66"#,
+        );
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu"));
+        assert_eq!(cfg.intermediate_size, 48);
+
+        let cfg = read(
+            r#""activation": null, "hidden_act": "relu",
+               "ffn_hidden_size": null, "intermediate_size": 64"#,
+        );
+        assert_eq!(cfg.hidden_act.as_deref(), Some("relu"));
+        assert_eq!(cfg.intermediate_size, 64);
+    }
+
+    #[test]
+    fn falcon_config_refuses_conflicts_and_bad_types() {
+        for (body, needles) in [
+            (
+                r#""n_embed": 32, "hidden_size": 64"#,
+                &["n_embed", "hidden_size"][..],
+            ),
+            (
+                r#""n_layer": 2, "num_hidden_layers": 4"#,
+                &["n_layer", "num_hidden_layers"][..],
+            ),
+            (
+                r#""n_head": 4, "num_attention_heads": 8"#,
+                &["n_head", "num_attention_heads"][..],
+            ),
+            (r#""ffn_hidden_size": 0"#, &["ffn_hidden_size"][..]),
+            (r#""intermediate_size": 0"#, &["intermediate_size"][..]),
+            (r#""activation": 123"#, &["activation"][..]),
+            (r#""multi_query": "true""#, &["multi_query"][..]),
+            (r#""parallel_attn": 1"#, &["parallel_attn"][..]),
+            (
+                r#""new_decoder_architecture": 0"#,
+                &["new_decoder_architecture"][..],
+            ),
+            (r#""alibi": "false""#, &["alibi"][..]),
+            (r#""bias": "false""#, &["bias"][..]),
+            (
+                r#""num_ln_in_parallel_attn": "1""#,
+                &["num_ln_in_parallel_attn"][..],
+            ),
+            (
+                r#""num_ln_in_parallel_attn": -1"#,
+                &["num_ln_in_parallel_attn"][..],
+            ),
+            (
+                r#""apply_residual_connection_post_layernorm": "false""#,
+                &["apply_residual_connection_post_layernorm"][..],
+            ),
+        ] {
+            let text = format!(r#"{{"model_type": "falcon", {body}}}"#);
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            for needle in needles {
+                assert!(err.contains(needle), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_families_ignore_falcon_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "multi_query": "ignored",
+            "parallel_attn": "ignored",
+            "new_decoder_architecture": "ignored",
+            "alibi": "ignored",
+            "bias": "ignored",
+            "num_ln_in_parallel_attn": "ignored",
+            "apply_residual_connection_post_layernorm": "ignored",
+            "ffn_hidden_size": 0,
+            "activation": 123
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 32);
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.multi_query, None);
+        assert_eq!(cfg.parallel_attn, None);
+        assert_eq!(cfg.new_decoder_architecture, None);
+        assert_eq!(cfg.alibi, None);
+        assert_eq!(cfg.bias, None);
+        assert_eq!(cfg.num_ln_in_parallel_attn, None);
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
     }
 }
