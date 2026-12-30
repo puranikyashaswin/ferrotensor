@@ -1,8 +1,8 @@
 //! The multi-row matvec for 4-bit weights: two to sixteen rows of activations,
 //! with every code unpacked once for all the rows (see
 //! matvec_multirow_q4.wgsl). It is the 4-bit form of the kernels in
-//! multirow.rs. No GPU has timed it, so the router does not use it:
-//! `matmul_bench --q4-blocks` and the tests call it.
+//! multirow.rs. No GPU has timed it, so the router uses it only when
+//! `FERROTENSOR_Q4_MULTIROW` is set; `matmul_bench --q4-blocks` calls it too.
 
 use super::multirow::MAX_ROWS;
 use super::{grid, immediate_params, uniform, ComputeEngine, Kernel};
@@ -22,6 +22,61 @@ const COLS: [u32; 3] = [8, 16, 32];
 
 /// Group sizes the shader reads: a block of 32 codes has one scale.
 const GROUPS: [usize; 4] = [32, 64, 128, 256];
+
+/// Environment variable that sends 4-bit products of 2 to 16 rows to this
+/// kernel: `on`, or its columns per workgroup (`8`, `16` or `32`). Unset or
+/// `off` leaves them where they were. A benchmarking switch.
+const ENV: &str = "FERROTENSOR_Q4_MULTIROW";
+
+/// Which products the router sends here, fixed when the engine is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Q4MultiRowMode {
+    Off,
+    /// The columns per workgroup follow the width of the weight.
+    Auto,
+    Cols(u32),
+}
+
+impl Q4MultiRowMode {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("off") => Ok(Self::Off),
+            Some("on") => Ok(Self::Auto),
+            Some(other) => match other.parse() {
+                Ok(cols) if COLS.contains(&cols) => Ok(Self::Cols(cols)),
+                _ => Err(format!("{ENV}={other:?} is not `on`, `off`, 8, 16 or 32")),
+            },
+        }
+    }
+
+    /// Reads [`ENV`] once; a value that is not valid logs a warning and is off.
+    pub(super) fn from_env() -> Self {
+        let mode = Self::parse(std::env::var(ENV).ok().as_deref()).unwrap_or_else(|message| {
+            log::warn!("{message}; it stays off");
+            Self::Off
+        });
+        if mode != Self::Off {
+            log::info!(
+                "{ENV}: 4-bit products of 2 to {MAX_ROWS} rows run matvec_multirow_q4 ({mode:?})"
+            );
+        }
+        mode
+    }
+
+    /// Columns per workgroup for a weight with `n` columns, or `None` when off.
+    // `Auto` gives 64 workgroups or more from 512 columns on. Not measured.
+    fn cols(self, n: u32) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Cols(cols) => Some(cols),
+            Self::Auto => Some(match n {
+                0..1024 => 8,
+                1024..2048 => 16,
+                _ => 32,
+            }),
+        }
+    }
+}
 
 /// A compiled variant: columns per workgroup, rows, and weights per group.
 type Key = (u32, u32, u32);
@@ -116,6 +171,22 @@ fn compile(ctx: &WgpuContext, immediates: bool, key: Key) -> Result<Kernel, Stri
 }
 
 impl ComputeEngine {
+    /// Records the product with the multi-row kernel when
+    /// `FERROTENSOR_Q4_MULTIROW` asks for it and the kernel takes it, and
+    /// returns whether it did; `false` records nothing.
+    pub(super) fn matvec_q4_multirow_routed(
+        &self,
+        ctx: &WgpuContext,
+        dims: (u32, u32, u32),
+        tensors: [&UnifiedTensor; 3],
+    ) -> bool {
+        tensors[1].dtype == DType::Q4
+            && self.q4_multirow_mode.cols(dims.2).is_some_and(|cols| {
+                self.matvec_q4_multirow_with(ctx, cols, dims, tensors)
+                    .is_ok()
+            })
+    }
+
     /// Records `out[M, N] = a[M, K] @ b[K, N]` for a plainly stored 4-bit `b`
     /// with `cols` output columns per workgroup (8, 16 or 32).
     ///
@@ -188,6 +259,20 @@ impl ComputeEngine {
 #[allow(clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_is_off_unless_it_names_a_width() {
+        let parse = Q4MultiRowMode::parse;
+        assert_eq!(parse(None), Ok(Q4MultiRowMode::Off));
+        assert_eq!(parse(Some("off")), Ok(Q4MultiRowMode::Off));
+        assert_eq!(parse(Some(" on ")), Ok(Q4MultiRowMode::Auto));
+        assert_eq!(parse(Some("16")), Ok(Q4MultiRowMode::Cols(16)));
+        for bad in ["", "1", "64", "yes"] {
+            assert!(parse(Some(bad)).is_err(), "{bad:?}");
+        }
+        let widths = [512, 1536, 3584].map(|n| Q4MultiRowMode::Auto.cols(n));
+        assert_eq!(widths, [Some(8), Some(16), Some(32)]);
+    }
 
     #[test]
     fn every_variant_validates_in_uniform_and_immediates_forms() {

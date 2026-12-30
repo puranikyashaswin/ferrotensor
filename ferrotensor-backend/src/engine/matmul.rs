@@ -655,6 +655,12 @@ impl ComputeEngine {
             }
             return None;
         }
+        if matches!(layout, Layout::Plain)
+            && ep == Epilogue::STORE
+            && self.matvec_q4_multirow_routed(ctx, (m, k, n), [a, b, out])
+        {
+            return None;
+        }
         let coop_layout = match layout {
             Layout::Plain => Some(false),
             Layout::TransposedB => Some(true),
