@@ -509,7 +509,10 @@ mod tests {
                 let before = ctx.gpu_counters().dispatches;
                 let outs = weights.map(|w| {
                     let out = UnifiedTensor::zeros(&ctx, &[m, w.shape[1]]);
-                    engine.matmul_q4b(&ctx, a, w, &out);
+                    // Past the router, which gives a few rows to another kernel on some cards.
+                    engine
+                        .matmul_coop_into(&ctx, false, [a, w, &out], Epilogue::STORE)
+                        .expect("the kernel runs");
                     out
                 });
                 (
