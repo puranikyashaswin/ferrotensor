@@ -33,6 +33,7 @@ use ferrotensor_loader::muse_config::load_muse_config;
 use ferrotensor_loader::WeightsContext;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const FIXTURE: &str = "FERROTENSOR_MUSE_TINY_FIXTURE";
@@ -67,9 +68,16 @@ fn expected_tensor(dir: &Path, name: &str) -> Vec<f32> {
 
 /// The input ids, the expected logits (capped) and the vocabulary size.
 fn expected(dir: &Path) -> (Vec<u32>, Vec<f64>, usize) {
-    let ids = expected_tensor(dir, "input_ids");
-    let ids: Vec<u32> = ids.into_iter().map(|v| v as u32).collect();
-    let logits = expected_tensor(dir, "logits");
+    expected_text(dir, ["input_ids", "logits"])
+}
+
+/// The same of the text whose ids and logits have these names.
+fn expected_text(dir: &Path, [ids, logits]: [&str; 2]) -> (Vec<u32>, Vec<f64>, usize) {
+    let ids: Vec<u32> = expected_tensor(dir, ids)
+        .into_iter()
+        .map(|v| v as u32)
+        .collect();
+    let logits = expected_tensor(dir, logits);
     let vocab = logits.len() / ids.len();
     (ids, logits.into_iter().map(f64::from).collect(), vocab)
 }
@@ -292,9 +300,10 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
     for dir in dirs {
         let model = build(&gpu, &dir);
         let (ids, want, vocab) = expected(&dir);
+        let (other_ids, other_want, _) = expected_text(&dir, ["other_ids", "other_logits"]);
         let limits = CacheLimits {
             bytes: 64 << 20,
-            context: 128,
+            context: 256,
             chunk: 64,
             dtype: DType::FP32,
             max_states: None,
@@ -302,36 +311,42 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
         on_each_product(&gpu, &dir, |products, bound| {
             let mut cache = Conversations::new(&model, &gpu.engine, limits).unwrap();
             let [mut a, mut b] = [(); 2].map(|()| {
-                let begin = cache.begin(&gpu.engine, &ids, ids.len());
+                let begin = cache.begin(&gpu.engine, &[], ids.len());
                 begin.unwrap().sequence
             });
-            // One sequence reads 12 tokens at once and then one by one; the other shares
-            // its first two steps and reads the prompt in two parts.
+            // One text is read 12 tokens at once and then one by one; the other shares the
+            // first steps and is read in parts of up to 64. Both end in the second page.
             let mut steps = vec![
-                (0..12, Wanted::All, 0..6, Wanted::None),
-                (12..13, Wanted::Last, 6..ids.len(), Wanted::Last),
+                (0..12, 0..6, Wanted::None),
+                (12..13, 6..70, Wanted::All),
+                (13..14, 70..134, Wanted::All),
+                (14..15, 134..ids.len(), Wanted::Last),
             ];
-            steps.extend((13..ids.len()).map(|t| (t..t + 1, Wanted::Last, 0..0, Wanted::None)));
+            steps.extend((15..ids.len()).map(|t| (t..t + 1, 0..0, Wanted::None)));
             let (mut got, mut got_b) = (Vec::new(), Vec::new());
-            for (of_a, wanted_a, of_b, wanted_b) in steps {
+            for (of_a, of_b, wanted_b) in steps {
                 let part = |sequence, ids, logits| Part {
                     sequence,
                     ids,
                     logits,
                 };
-                let (ids_a, ids_b) = (&ids[of_a], &ids[of_b]);
-                let mut parts = [part(&mut a, ids_a, wanted_a), part(&mut b, ids_b, wanted_b)];
+                let (ids_a, ids_b) = (&ids[of_a], &other_ids[of_b]);
+                let mut parts = [
+                    part(&mut a, ids_a, Wanted::All),
+                    part(&mut b, ids_b, wanted_b),
+                ];
                 let out = cache.run(&model, &gpu.engine, &mut parts).unwrap().unwrap();
                 cache.advance(&mut a, ids_a).unwrap();
                 cache.advance(&mut b, ids_b).unwrap();
-                got.extend(logits(&gpu, &model, &out));
-                if wanted_b == Wanted::Last {
-                    got_b = got.split_off(got.len() - vocab);
-                }
+                let mut rows = logits(&gpu, &model, &out);
+                got_b.extend(rows.split_off(ids_a.len() * vocab));
+                got.extend(rows);
             }
             let label = format!("{}: {products}, over pages", dir.display());
             assert_near(&label, &got, &want, bound);
-            assert_near(&label, &got_b, &want[want.len() - vocab..], bound);
+            let last = other_want.len() - vocab;
+            let want_b = [&other_want[6 * vocab..134 * vocab], &other_want[last..]].concat();
+            assert_near(&format!("{label}, the other text"), &got_b, &want_b, bound);
             cache.finish(a);
             cache.finish(b);
         });
@@ -433,18 +448,65 @@ fn weights_that_do_not_fit_the_settings_are_refused_by_name() {
     });
     let err = refusal(&gpu, biased.path());
     assert!(err.contains("q_proj.bias"), "{err}");
+}
 
-    // A vocab_size that is not the rows of the table.
-    let other = changed(&dir, |_| {});
-    let config = other.path().join("config.json");
-    let (_, _, vocab) = expected(&dir);
-    let text = std::fs::read_to_string(&config).unwrap();
-    let from = format!("\"vocab_size\": {vocab}");
-    assert!(text.contains(&from));
-    let to = format!("\"vocab_size\": {}", vocab + 1);
-    std::fs::write(&config, text.replace(&from, &to)).unwrap();
-    let err = refusal(&gpu, other.path());
-    assert!(err.contains("vocab_size"), "{err}");
+#[test]
+#[ignore = "needs a GPU"]
+fn settings_that_do_not_fit_the_weights_are_refused_by_name() {
+    let Some(dir) = int4_fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let refused = |name: &str, change: &dyn Fn(&mut Value)| {
+        let other = changed(&dir, |_| {});
+        let path = other.path().join("config.json");
+        let mut config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut config);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let err = refusal(&gpu, other.path());
+        assert!(err.contains(name), "{name}: {err}");
+    };
+    refused("vocab_size", &|c| {
+        c["text_config"]["vocab_size"] = 661.into()
+    });
+    // One layer less than the weights hold.
+    refused("num_hidden_layers", &|c| {
+        let text = &mut c["text_config"];
+        text["num_hidden_layers"] = 3.into();
+        for list in ["layer_types", "layer_rope_theta"] {
+            text[list].as_array_mut().unwrap().pop();
+        }
+    });
+    refused("sliding_window", &|c| {
+        c["text_config"]["sliding_window"] = (1u64 << 32).into();
+    });
+    // Another packing under the same names of tensors.
+    refused("quant_method", &|c| {
+        c["quantization_config"]["quant_method"] = "gptq".into();
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_text_model_with_weights_that_it_does_not_read_is_refused() {
+    let Some(dir) = int4_fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let stored = |name: &str| Stored {
+        name: name.to_string(),
+        dtype: Dtype::F32,
+        shape: vec![1],
+        bytes: vec![0; 4],
+    };
+    // The weights of the vision part are not read and stand beside every release.
+    let vision = "model.vision_tower.layers.9.norm1.weight";
+    let with_vision = changed(&dir, |tensors| tensors.push(stored(vision)));
+    assert!(try_build(&gpu, with_vision.path(), None).is_ok());
+    let extra = "model.language_model.layers.0.self_attn.q_norm.weight";
+    let with_extra = changed(&dir, |tensors| tensors.push(stored(extra)));
+    let err = refusal(&gpu, with_extra.path());
+    assert!(err.contains(extra), "{err}");
 }
 
 #[test]

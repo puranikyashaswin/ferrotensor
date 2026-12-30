@@ -224,7 +224,7 @@ fn decode_drafted(
         for tensor in &pass.tensors {
             read.push(pollster::block_on(tensor.to_vec(&gpu.ctx))?);
         }
-        let mut proposed = pass.choose(model, &[last], &read).concat();
+        let mut proposed = pass.choose(model, &read).concat();
         // The step gives one token more than it keeps of the proposals.
         proposed.truncate(until.new_tokens - run.tokens.len() - 1);
         let ids = [&[last], &proposed[..]].concat();

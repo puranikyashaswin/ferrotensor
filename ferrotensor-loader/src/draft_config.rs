@@ -112,6 +112,11 @@ fn checked(decoder: &Lfm2Config, r: Released) -> Result<DraftConfig, String> {
             r.hidden_act, r.attention_bias, r.rope_parameters.rope_type
         ),
     )?;
+    let theta = r.rope_parameters.rope_theta;
+    need(
+        theta.is_finite() && theta > 0.0,
+        format!("rope_theta is {theta}, not a number above 0"),
+    )?;
     need(
         r.layer_types.len() == decoder.num_hidden_layers
             && r.layer_types.iter().all(|t| t == "sliding_attention")
@@ -241,6 +246,11 @@ mod tests {
                 r#""rope_type": "default""#,
                 r#""rope_type": "yarn""#,
                 "yarn",
+            ),
+            (
+                r#""rope_theta": 500000.0"#,
+                r#""rope_theta": -500000.0"#,
+                "rope_theta",
             ),
             (
                 r#"["sliding_attention", "#,

@@ -38,21 +38,21 @@ pub struct DraftPass {
     /// What [`Drafter::draft_step`] gave for the sequences that took part, to be read
     /// back; empty when none did.
     pub tensors: Vec<UnifiedTensor>,
-    /// The places in `blocks` of the sequences that took part, in order.
-    pub included: Vec<usize>,
+    /// The last token of each of the blocks, `None` for a sequence that took no part.
+    last: Vec<Option<u32>>,
 }
 
 impl DraftPass {
-    /// The tokens proposed for each of the blocks, whose tokens were `last`, from the
-    /// values of [`tensors`](Self::tensors): none for a sequence that took no part.
+    /// The tokens proposed for each of the blocks, from the values of
+    /// [`tensors`](Self::tensors): none for a sequence that took no part.
     #[must_use]
-    pub fn choose(&self, drafter: &dyn Drafter, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<u32>> {
-        let mut proposed = vec![Vec::new(); last.len()];
-        let taking_part: Vec<u32> = self.included.iter().map(|&i| last[i]).collect();
-        for (&i, tokens) in self.included.iter().zip(drafter.choose(&taking_part, read)) {
-            proposed[i] = tokens;
-        }
-        proposed
+    pub fn choose(&self, drafter: &dyn Drafter, read: &[Vec<f32>]) -> Vec<Vec<u32>> {
+        let taking_part: Vec<u32> = self.last.iter().copied().flatten().collect();
+        let mut proposed = drafter.choose(&taking_part, read).into_iter();
+        self.last
+            .iter()
+            .map(|last| last.and_then(|_| proposed.next()).unwrap_or_default())
+            .collect()
     }
 }
 
@@ -90,10 +90,14 @@ impl Conversations {
         let included: Vec<usize> = (0..blocks.len())
             .filter(|&i| blocks[i].0.room() >= rows)
             .collect();
+        let mut last = vec![None; blocks.len()];
+        for &i in &included {
+            last[i] = Some(blocks[i].1);
+        }
         if included.is_empty() {
             return Ok(DraftPass {
                 tensors: Vec::new(),
-                included,
+                last,
             });
         }
         let tensors = included
@@ -106,7 +110,7 @@ impl Conversations {
         }
         Ok(DraftPass {
             tensors: tensors?,
-            included,
+            last,
         })
     }
 

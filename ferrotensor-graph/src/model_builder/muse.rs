@@ -1,6 +1,6 @@
 //! Builds Muse Glimmer 1.5's text model and its draft head from their checkpoints.
 
-use super::{BuildError, Lfm2ModelBuilder, Result};
+use super::{stored_layers, BuildError, Lfm2ModelBuilder, Result};
 use crate::muse::{MuseBlock, MuseEmbedding, MuseModel, MuseTable, INT4_GROUP};
 use crate::muse_draft::{DraftBlock, DraftConv, DraftSelector, MuseDraft};
 use crate::paged::LayerShape;
@@ -9,7 +9,7 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::{pack_fractional_bytes, packed_words, Q4Group};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor};
 use ferrotensor_loader::draft_config::DraftConfig;
-use ferrotensor_loader::muse_config::MuseTextConfig;
+use ferrotensor_loader::muse_config::{check_packing, MuseTextConfig};
 use safetensors::Dtype;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -75,9 +75,37 @@ impl Lfm2ModelBuilder<'_> {
             }
         }
         if !self.has(&format!("{probe}.weight_packed"))? {
-            self.check_not_pre_quantized()?;
+            return self.check_not_pre_quantized();
+        }
+        check_packing(self.config.quantization_config.as_ref()).map_err(BuildError::Other)
+    }
+
+    /// Refuses a checkpoint with weights that begin with one of `prefixes` and that the
+    /// model did not read: `what` would compute something else than the checkpoint says.
+    fn check_all_read(&self, what: &str, prefixes: &[&str]) -> Result<()> {
+        let read: HashSet<String> = self.weights.tensors_read().into_iter().collect();
+        let mut unread: Vec<&str> = self
+            .weights
+            .tensor_names()
+            .filter(|name| prefixes.iter().any(|p| name.starts_with(p)) && !read.contains(*name))
+            .collect();
+        unread.sort_unstable();
+        if !unread.is_empty() {
+            return Err(BuildError::Other(format!(
+                "{what} does not read {}",
+                unread.join(", ")
+            )));
         }
         Ok(())
+    }
+
+    /// A sliding window as the kernels take it.
+    fn window(&self, positions: usize) -> Result<u32> {
+        u32::try_from(positions).map_err(|_| {
+            BuildError::Other(format!(
+                "sliding_window {positions} does not fit in 32 bits"
+            ))
+        })
     }
 
     /// The bytes of `name`, which must be `[rows, columns]` values of `dtype`.
@@ -291,15 +319,13 @@ impl Lfm2ModelBuilder<'_> {
     fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
         let (vocab, hidden) = (self.config.vocab_size, self.config.hidden_size);
         let table = if self.check_token_table(prefix)? {
-            let rows = self.int4_rows(&Projection {
-                prefix: prefix.into(),
-                inputs: hidden,
-                outputs: vocab,
-            })?;
+            // The host decodes the rows, so their scales and zero points are read as f32.
+            let groups = [vocab, hidden.div_ceil(INT4_GROUP)];
+            let codes = format!("{prefix}.weight_packed");
             MuseTable::Int4 {
-                codes: rows.codes,
-                scales: self.read(&format!("{prefix}.weight_scale"))?.0,
-                offsets: self.read(&format!("{prefix}.weight_offset"))?.0,
+                codes: self.exact_bytes(&codes, Dtype::U8, [vocab, hidden / 2])?,
+                scales: self.exact_values(&format!("{prefix}.weight_scale"), &groups)?,
+                offsets: self.exact_values(&format!("{prefix}.weight_offset"), &groups)?,
             }
         } else {
             MuseTable::Float(self.exact_values(&format!("{prefix}.weight"), &[vocab, hidden])?)
@@ -369,6 +395,14 @@ impl Lfm2ModelBuilder<'_> {
         self.check_muse_settings(&format!("{p}.embed_tokens"))?;
         let c = &self.config;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
+        let names = self.weights.tensor_names();
+        let stored = stored_layers(names.filter(|name| name.starts_with(p)));
+        if stored != c.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "the weights hold {stored} layers, but config.json gives num_hidden_layers {}",
+                c.num_hidden_layers
+            )));
+        }
         let attention = self.muse_attention()?;
         self.engine
             .muse_layer_ready(&self.ctx, hidden)
@@ -410,7 +444,8 @@ impl Lfm2ModelBuilder<'_> {
             let window = muse
                 .sliding_window
                 .filter(|_| kind == "sliding_attention")
-                .map(|w| u32::try_from(w).unwrap_or(u32::MAX));
+                .map(|positions| self.window(positions))
+                .transpose()?;
             layers.push(MuseBlock {
                 input_norm: centered(at("input_layernorm.weight"), muse.rms_norm_eps)?,
                 attention: LayerShape {
@@ -452,6 +487,7 @@ impl Lfm2ModelBuilder<'_> {
             });
         }
         let final_norm = self.exact_values(&format!("{p}.norm.weight"), &[hidden])?;
+        self.check_all_read("Muse Glimmer's text model", &[p, "lm_head"])?;
         Ok(MuseModel {
             embed_tokens,
             embed_norm: RMSNorm::new(self.wrap(upload(&vec![1.0; hidden])), muse.rms_norm_eps),
@@ -480,14 +516,8 @@ impl Lfm2ModelBuilder<'_> {
             .map_err(BuildError::Other)?;
         let c = &self.config;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
-        let window = u32::try_from(draft.sliding_window).map_err(|_| {
-            BuildError::Other(format!(
-                "sliding_window {} does not fit in 32 bits",
-                draft.sliding_window
-            ))
-        })?;
         let attention = LayerShape {
-            window: Some(window),
+            window: Some(self.window(draft.sliding_window)?),
             ..self.muse_attention()?
         };
         let q = attention.heads * attention.head_dim;
@@ -582,19 +612,7 @@ impl Lfm2ModelBuilder<'_> {
                 next: table("successor_codebook")?,
             },
         };
-        let read: HashSet<String> = self.weights.tensors_read().into_iter().collect();
-        let mut unread: Vec<&str> = self
-            .weights
-            .tensor_names()
-            .filter(|name| !read.contains(*name))
-            .collect();
-        unread.sort_unstable();
-        if !unread.is_empty() {
-            return Err(BuildError::Other(format!(
-                "the draft head does not read {}",
-                unread.join(", ")
-            )));
-        }
+        self.check_all_read("the draft head", &[""])?;
         Ok(head)
     }
 }

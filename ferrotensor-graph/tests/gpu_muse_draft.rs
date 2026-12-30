@@ -408,11 +408,16 @@ fn the_candidates_and_the_drafted_tokens_are_the_references() {
             let before = &tokens[..p as usize];
             let begin = convs.begin(&gpu.engine, before, before.len() + block);
             let mut sequence = begin.unwrap().sequence;
-            run((&gpu, &drafted, &mut convs), &mut sequence, before);
-            convs.advance(&mut sequence, before).unwrap();
+            for ids in before.chunks(64) {
+                run((&gpu, &drafted, &mut convs), &mut sequence, ids);
+                convs.advance(&mut sequence, ids).unwrap();
+            }
             sequence
         })
         .collect();
+    // One of the blocks begins in a page and ends in the next.
+    let crosses = |p: usize| p / PAGE < (p + block - 1) / PAGE;
+    assert!(at.iter().any(|&p| crosses(p as usize)));
     let last: Vec<u32> = at.iter().map(|&p| tokens[p as usize]).collect();
     let mut blocks: Vec<(&mut Sequence, u32)> =
         sequences.iter_mut().zip(last.iter().copied()).collect();
@@ -430,7 +435,7 @@ fn the_candidates_and_the_drafted_tokens_are_the_references() {
     let err = rel_err(&got_logits, &want);
     eprintln!("the candidates' logits within {err:.2e} of the largest");
     assert!(err < 1e-4, "{err}");
-    assert_eq!(pass.choose(&drafted, &last, &read).concat(), want_drafted);
+    assert_eq!(pass.choose(&drafted, &read).concat(), want_drafted);
 }
 
 #[test]
@@ -479,7 +484,7 @@ fn muse_with_its_draft_head_writes_the_text_of_muse_alone() {
                 .draft(&drafted, &gpu.engine, &mut [(&mut sequence, last)])
                 .unwrap();
             let read = read_all(&gpu, &pass.tensors);
-            let mut proposed = pass.choose(&drafted, &[last], &read).concat();
+            let mut proposed = pass.choose(&drafted, &read).concat();
             assert_eq!(proposed.len(), drafted.block() - 1);
             if right > 0 {
                 let known = &alone[text.len()..];
@@ -595,17 +600,17 @@ fn a_block_goes_into_the_reserved_pages_and_gives_them_back() {
     let pass = convs
         .draft(&drafted, &gpu.engine, &mut [(&mut full, 1), (&mut room, 2)])
         .unwrap();
-    assert_eq!(pass.included, [1]);
     assert_eq!(convs.book().held(), held);
     let read = read_all(&gpu, &pass.tensors);
-    let proposed = pass.choose(&drafted, &[1, 2], &read);
+    let proposed = pass.choose(&drafted, &read);
     assert_eq!([proposed[0].len(), proposed[1].len()], [0, block - 1]);
 
     // Nobody has room: no pass, and no error.
     let pass = convs
         .draft(&drafted, &gpu.engine, &mut [(&mut full, 1)])
         .unwrap();
-    assert!(pass.included.is_empty() && pass.tensors.is_empty());
+    assert!(pass.tensors.is_empty());
+    assert_eq!(pass.choose(&drafted, &[]), [[0u32; 0]]);
 
     // A sequence of another cache.
     let mut other = cache(&drafted, &gpu, 64 << 20);
