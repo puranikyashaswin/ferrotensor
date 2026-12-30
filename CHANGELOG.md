@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-hub`: `FerrotensorHub::find_snapshot` finds the cached snapshot of a branch, a tag or a commit.
 
 ### Changed
+- With f16 weights, a frozen linear weight of a safetensors file is transposed and rounded straight from the bytes of the file, with no f32 copy of the whole matrix. The uploaded bytes are the same. `ferrotensor serve` with SmolLM2-1.7B in the page cache listened after 7.2 s in place of 9.8 to 9.9 s (medians of five runs, 8 shared Neoverse-V1 cores, software Vulkan). New in `ferrotensor-backend`: `UnifiedTensor::from_stored_transposed` and `StoredFloat`.
 - Loading a model joins the q, k, v and the gate, up weights of each layer on the GPU when their rows are long enough. Before, they were read back and joined by the host. SmolLM2-1.7B in 16 bits with one new token took 13.5 to 14.0 s on a Tesla T4, 20.4 to 22.2 s before.
 - `ferrotensor finetune` writes a merged model by default, which takes as much disk as the base; before, it wrote the adapter only, as `--no-merge` does now. A data file that does not load ends it with exit code 2 before the plan.
 - `ferrotensor-trainer`: `TrainingState` gains two public fields (`hold_out` and `hold_out_digest`) so `--resume` checks that `--hold-out` matches the saved split; code that builds a `TrainingState` field by field needs an update.

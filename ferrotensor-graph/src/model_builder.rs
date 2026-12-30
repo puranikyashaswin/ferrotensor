@@ -43,8 +43,11 @@ use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
-use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DType, RopeFreqs, StoredFloat, UnifiedTensor, WgpuContext,
+};
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
+use safetensors::Dtype;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -567,10 +570,51 @@ impl<'a> Lfm2ModelBuilder<'a> {
         }
     }
 
+    /// The frozen f16 weight `name` of a safetensors file, transposed and
+    /// rounded straight from the bytes of the file. `None` when this build
+    /// stores it another way or the file holds something else than a float
+    /// matrix, so the caller reads it as f32.
+    fn upload_stored_linear(&self, name: &str) -> Result<Option<UnifiedTensor>> {
+        if self.linear_dtype() != DType::FP16 || self.weights.pack().is_some() {
+            return Ok(None);
+        }
+        let Some(meta) = self.weights.get_tensor_info(name).map_err(|e| {
+            BuildError::Other(format!("cannot read {name} from the checkpoint: {e}"))
+        })?
+        else {
+            return Ok(None);
+        };
+        let stored = match meta.dtype {
+            Dtype::F32 => StoredFloat::F32,
+            Dtype::F16 => StoredFloat::F16,
+            Dtype::BF16 => StoredFloat::BF16,
+            _ => return Ok(None),
+        };
+        let [rows, cols] = meta.shape[..] else {
+            return Ok(None);
+        };
+        let logical = [cols, rows];
+        if self.q8_for(&logical) || self.q4_for(name, &logical).is_some() {
+            return Ok(None);
+        }
+        let mut uploaded = None;
+        self.weights
+            .read_bytes(name, |bytes, _| {
+                uploaded = Some(UnifiedTensor::from_stored_transposed(
+                    &self.ctx, bytes, stored, rows, cols,
+                ));
+            })
+            .map_err(|e| BuildError::Other(format!("failed to load weight {name}: {e}")))?;
+        Ok(uploaded)
+    }
+
     /// Load a PyTorch `[out, in]` weight transposed to `[in, out]`.
     fn load_linear_weight_tensor(&self, prefix: &str) -> Result<Tensor> {
         let name = format!("{prefix}.weight");
         if let Some(weight) = self.upload_packed_linear(&name)? {
+            return Ok(self.wrap(weight));
+        }
+        if let Some(weight) = self.upload_stored_linear(&name)? {
             return Ok(self.wrap(weight));
         }
         let (data, shape) = self.read(&name)?;
