@@ -2088,7 +2088,7 @@ messages with `tool_calls` and messages with the role `tool` work for every
 model whose own chat template has a form for tools. The template is tried at the
 start with a test tool, and the line `tools:` on stderr says whether the model
 takes them. The prompt is the one that `apply_chat_template` of transformers
-makes.
+makes; with `tool_choice` `none` it has no tools, and no call is read.
 
 | Checked with the template of | A call in the reply |
 |---|---|
@@ -2103,13 +2103,16 @@ without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
 - JSON without tags is a call for all but Qwen4 when it starts a line or a code
   block, names a tool of the request and has only the keys of a call; a list of
   such objects is as many calls. Qwen2.5-Coder writes its calls that way. So a
-  reply that only shows how a call would look is read as a call.
+  reply that only shows how a call would look is read as a call, and a call in
+  the middle of a line stays text.
 - A stream sends text at once and a call when it is whole: first a piece with
   `index`, `id` and the name, then one with the arguments. While a call is held
-  back, a comment goes out every 5 seconds. A stop string counts in the text and
-  not inside a call.
-- A call that is no valid JSON, or that `max_tokens` cuts off, comes back as
-  text, in the second case with the `finish_reason` `length`.
+  back, a comment goes out every 5 seconds. After a `<tool_call>` that is never
+  closed the rest of the text waits for the end of the reply. A stop string
+  counts in the text and not inside a call.
+- A call that is no valid JSON or not whole comes back as the text that it was.
+  When `max_tokens` or the time limit ends a reply, the `finish_reason` is
+  `length`, also behind a whole call.
 - The arguments are valid JSON, but they are not checked against the schema of
   the tool, also with `"strict": true`.
 - `tool_choice` `required` or with a function gets a 400, because the server
@@ -2117,6 +2120,9 @@ without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
   ends after its first call.
 - The template of SmolLM3 leaves the calls of earlier turns out of the prompt;
   the model sees only the answers.
+- Llama 3.2 can end a text with `<|eom_id|>`, at which the server does not stop.
+- A whole number beyond 64 bits in a tool or in an earlier call is a rounded one
+  in the prompt. In a reply the arguments are the text of the model.
 
 ### Web pages cannot use the server
 
