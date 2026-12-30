@@ -1090,6 +1090,87 @@ fn pre_quantized_checkpoints_are_rejected_early_with_clear_message() {
     }
 }
 
+/// A vocab_size other than the rows of the token table, or of a separate
+/// `lm_head`, ends the load with both numbers. One more panicked in the
+/// forward and one fewer gave wrong text.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn a_vocab_size_that_does_not_fit_the_weights_is_refused() {
+    let gpu = gpu();
+    for (tied, vocab, tensor) in [
+        (true, VOCAB + 1, "model.embed_tokens.weight"),
+        (true, VOCAB - 1, "model.embed_tokens.weight"),
+        (false, VOCAB + 3, "model.embed_tokens.weight"),
+    ] {
+        let dir = TempDir::new("vocab-rows");
+        write_checkpoint(&dir.0, Dtype::F32, tied);
+        let path = dir.0.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
+        config["vocab_size"] = vocab.into();
+        std::fs::write(&path, config.to_string()).expect("write config");
+        let config = ModelLoader::load_config(&path).expect("config");
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir.0).expect("weights");
+        let error = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+            .build()
+            .err()
+            .expect("the vocab_size does not fit")
+            .to_string();
+        let numbers =
+            format!("{VOCAB} rows, one per token, but config.json gives vocab_size {vocab}");
+        assert!(
+            error.contains(tensor) && error.contains(&numbers),
+            "{error}"
+        );
+    }
+
+    // A separate head with fewer rows than the table.
+    let dir = TempDir::new("vocab-rows-head");
+    write_checkpoint(&dir.0, Dtype::F32, false);
+    let file = dir.0.join("model.safetensors");
+    let bytes = std::fs::read(&file).expect("read weights");
+    let stored = safetensors::SafeTensors::deserialize(&bytes).expect("parse weights");
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = stored
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            let values: Vec<f32> = view
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            (name, view.shape().to_vec(), values)
+        })
+        .collect();
+    for (name, shape, values) in &mut tensors {
+        if name == "lm_head.weight" {
+            shape[0] = VOCAB - 2;
+            values.truncate((VOCAB - 2) * HIDDEN);
+        }
+    }
+    let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+        .collect();
+    write_safetensors_f32(&dir.0, &borrowed);
+    let config = ModelLoader::load_config(dir.0.join("config.json")).expect("config");
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir.0).expect("weights");
+    let error = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build()
+        .err()
+        .expect("the head does not fit")
+        .to_string();
+    let numbers = format!(
+        "lm_head) has {} rows, one per token, but config.json gives vocab_size {VOCAB}",
+        VOCAB - 2
+    );
+    assert!(error.contains(&numbers), "{error}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn every_model_offered_by_download_model_script_passes_model_builder() {
