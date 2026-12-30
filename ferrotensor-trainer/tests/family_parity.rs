@@ -823,6 +823,31 @@ fn every_weight_is_used(family: &Family) {
 
 /// One module of tests per family, each with the same checks on its own
 /// fixture.
+/// The builder refuses a `vocab_size` one larger or one smaller than the
+/// fixture's token table, with both numbers.
+fn a_vocab_size_that_does_not_fit_is_refused(family: &Family) {
+    let Some(fixture) = Fixture::load(family.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let weights = fixture.weights();
+    for vocab in [family.vocab + 1, family.vocab - 1] {
+        let mut config =
+            ModelLoader::load_config(fixture.dir.join("model/config.json")).expect("config");
+        config.vocab_size = vocab;
+        let error = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+            .build()
+            .err()
+            .expect("the vocab_size does not fit")
+            .to_string();
+        let numbers = format!(
+            "has {} rows, one per token, but config.json gives vocab_size {vocab}",
+            family.vocab
+        );
+        assert!(error.contains(&numbers), "{}: {error}", family.name);
+    }
+}
+
 macro_rules! family {
     ($module:ident, $family:expr) => {
         mod $module {
@@ -856,6 +881,12 @@ macro_rules! family {
             #[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
             fn every_weight_is_used() {
                 super::every_weight_is_used(&$family);
+            }
+
+            #[test]
+            #[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+            fn a_vocab_size_that_does_not_fit_is_refused() {
+                super::a_vocab_size_that_does_not_fit_is_refused(&$family);
             }
         }
     };
