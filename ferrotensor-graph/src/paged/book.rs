@@ -315,7 +315,12 @@ pub enum Refused {
     /// It needs more pages than the cache has, by pool.
     TooLong(Vec<usize>),
     /// A GPU allocation or page copy failed while preparing the sequence.
-    Failed(String),
+    Failed {
+        /// The underlying GPU error message.
+        err: String,
+        /// `true` when existing GPU page buffers were modified and dropped.
+        pages_lost: bool,
+    },
 }
 
 /// The pages of a cache.
