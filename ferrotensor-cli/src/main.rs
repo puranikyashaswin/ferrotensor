@@ -26,6 +26,7 @@ mod classify;
 mod csv_rows;
 mod disk_room;
 mod dpo;
+mod eval_tasks;
 mod export_gguf;
 mod finetune;
 mod fused_optim;
@@ -357,6 +358,10 @@ enum Task {
     /// `{prompt, chosen, rejected[, system]}`; the reference is the base
     /// model with the adapter off.
     Dpo,
+    /// `eval` only: score given answers. JSONL `{id, context, choices}`; per
+    /// choice, its log probability after the context and whether it is the
+    /// greedy one. No chat template; --seq-len is not used.
+    Choices,
 }
 
 impl Task {
@@ -365,6 +370,7 @@ impl Task {
             Self::Sft => "sft",
             Self::Pretrain => "pretrain",
             Self::Dpo => "dpo",
+            Self::Choices => "choices",
         }
     }
 }
@@ -1885,6 +1891,9 @@ fn load_dataset_with_family(
                 "--task dpo reads preference pairs, not text examples",
             ))
         }
+        (Task::Choices, _) => {
+            return Err(unmet(CHOICES_IS_EVAL_ONLY))
+        }
         (Task::Pretrain, "bin") => match &args.loss_mask {
             Some(mask_path) => {
                 let tokens = TextDataset::read_token_bin(path)?;
@@ -1939,6 +1948,9 @@ fn load_dataset_with_family(
     }
     Ok(ds)
 }
+
+/// Why `train` and `finetune` refuse `--task choices`.
+const CHOICES_IS_EVAL_ONLY: &str = "--task choices scores answers and is for eval only";
 
 fn load_json_sft(
     path: &Path,
@@ -2127,6 +2139,9 @@ fn dpo_eval_line(
 }
 
 async fn eval(args: EvalArgs) -> Result<()> {
+    if args.data.task == Task::Choices {
+        return eval_tasks::eval(&args).await;
+    }
     // A preference file is read before the model loads, so a bad one fails
     // without a GPU.
     let preferences = if args.data.task == Task::Dpo {
@@ -3317,6 +3332,9 @@ async fn train_with_options(
         return Err(unmet(
             "--batch-size, --grad-accum and --lora-rank must be positive",
         ));
+    }
+    if args.data.task == Task::Choices {
+        return Err(unmet(CHOICES_IS_EVAL_ONLY));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
     pretrain::check_muon(args.optimizer, &args.muon, args.lr)?;

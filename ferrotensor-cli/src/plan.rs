@@ -7,6 +7,7 @@ use crate::Exit;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, ValueEnum};
 use ferrotensor_backend::adapters::{self, AdapterReport};
+use ferrotensor_backend::q4::{self, Q4Group};
 use ferrotensor_graph::family::{family_spec, Architecture, FamilySpec};
 use ferrotensor_loader::Lfm2Config;
 use serde_json::{json, Map, Value};
@@ -325,25 +326,26 @@ const TO_F16: &str = "use --weights f16";
 /// when it can. `lm_head` multiplies by its whole weight in one binding, in
 /// training and in decoding, and it is the largest weight of a decoder: the
 /// vocabulary is wider than the MLP. With a 4-bit `lm_head` its largest buffer
-/// is the codes, at 4 bits per weight, and the frozen embedding table of the
-/// same size is looked up on the host. The device is opened with the limit its
-/// adapter reports and wgpu refuses a larger binding, so nothing that would run
-/// is refused here. `to_f16` says how the caller's user gets f16 weights, for a
-/// head that is too large only in f32.
+/// holds the codes and one `u32` per group (scale and minimum), and the frozen
+/// embedding table of the same size is looked up on the host. The device is
+/// opened with the limit its adapter reports and wgpu refuses a larger binding,
+/// so nothing that would run is refused here. `to_f16` says how the caller's
+/// user gets f16 weights, for a head that is too large only in f32.
 pub(crate) fn too_large_to_bind(
     shape: &ModelShape,
     precision: Precision,
-    q4_head: bool,
+    q4_head: Option<Q4Group>,
     limit: u64,
     to_f16: &str,
 ) -> Option<String> {
-    let bytes = |shape: &ModelShape, precision: Precision, q4_head: bool| {
+    let bytes = |shape: &ModelShape, precision: Precision, q4_head: Option<Q4Group>| {
+        if precision == Precision::Q4 {
+            if let Some(group) = q4_head {
+                return q4::packed_words(shape.hidden, shape.vocab, group) as u64 * 4;
+            }
+        }
         let weights = shape.vocab as f64 * shape.hidden as f64;
-        let per_weight = if precision == Precision::Q4 && q4_head {
-            0.5
-        } else {
-            precision.lm_head_bytes_per_weight()
-        };
+        let per_weight = precision.lm_head_bytes_per_weight();
         (weights * per_weight).ceil() as u64
     };
     let needs = bytes(shape, precision, q4_head);
@@ -351,7 +353,7 @@ pub(crate) fn too_large_to_bind(
         return None;
     }
     let mut advice = Vec::new();
-    if precision == Precision::F32 && bytes(shape, Precision::F16, false) <= limit {
+    if precision == Precision::F32 && bytes(shape, Precision::F16, None) <= limit {
         advice.push(to_f16.to_string());
     }
     if let Some(smaller) = ModelShape::documented()
@@ -558,8 +560,8 @@ pub struct Pinned {
     pub checkpointing: Option<Checkpointing>,
     /// `--head-memory-mib` in bytes [the trainer's default].
     pub head_bytes: Option<u64>,
-    /// Whether `lm_head` is stored at 4 bits.
-    pub q4_head: bool,
+    /// The group size when `lm_head` is stored at 4 bits.
+    pub q4_head: Option<Q4Group>,
 }
 
 /// A chosen configuration and whether it fits the budget.
@@ -1586,7 +1588,7 @@ fn plan_documented(args: &PlanArgs, budget_mib: u64, pinned: Pinned, limit: Opti
     for shape in ModelShape::documented() {
         let mut plan = choose(&shape, budget_mib, args.weights, args.lora_rank, pinned);
         let unbindable =
-            limit.and_then(|limit| too_large_to_bind(&shape, args.weights, false, limit, TO_F16));
+            limit.and_then(|limit| too_large_to_bind(&shape, args.weights, None, limit, TO_F16));
         plan.fits &= unbindable.is_none();
         notes.extend(unbindable);
         any_fits |= plan.fits;
@@ -1935,7 +1937,7 @@ mod tests {
         let llama = shape("llama", 2048, 128_256);
         let (llvmpipe, h100) = (134_217_728, 2_147_483_644);
         assert_eq!(
-            too_large_to_bind(&qwen, Precision::F16, false, llvmpipe, "").as_deref(),
+            too_large_to_bind(&qwen, Precision::F16, None, llvmpipe, "").as_deref(),
             Some(
                 "Qwen/Qwen2.5-0.5B-Instruct cannot run on this GPU: its lm_head.weight (151936 x \
                  896, f16) takes 272269312 bytes, and a shader here reads at most 134217728 bytes \
@@ -1944,7 +1946,7 @@ mod tests {
             )
         );
         let refused = |shape: &ModelShape, precision, limit| {
-            too_large_to_bind(shape, precision, false, limit, "").is_some()
+            too_large_to_bind(shape, precision, None, limit, "").is_some()
         };
         assert!(refused(&llama, Precision::Q4, 525_336_575));
         assert!(!refused(&llama, Precision::Q4, 525_336_576));
@@ -1959,12 +1961,12 @@ mod tests {
         // SmolLM2-360M takes 94 MB in f16 and 189 MB in f32.
         let small = smollm2("SmolLM2-360M");
         assert!(!refused(&small, Precision::F16, llvmpipe));
-        let why = too_large_to_bind(&small, Precision::F32, false, llvmpipe, "do so");
+        let why = too_large_to_bind(&small, Precision::F32, None, llvmpipe, "do so");
         assert!(why.is_some_and(|w| w.contains("; do so, or use a model")));
     }
 
     #[test]
-    fn a_q4_head_needs_its_codes_bound_not_its_f16_size() {
+    fn a_q4_head_needs_its_packed_buffer_bound_not_its_f16_size() {
         let shape = ModelShape {
             name: "qwen".to_string(),
             hidden: 896,
@@ -1973,11 +1975,43 @@ mod tests {
         };
         let head = 151_936 * 896;
         let f16 = head * 2;
-        let q4_codes = head / 2;
-        assert!(too_large_to_bind(&shape, Precision::Q4, false, q4_codes, "").is_some());
-        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes, "").is_none());
-        assert!(too_large_to_bind(&shape, Precision::Q4, true, q4_codes - 1, "").is_some());
-        assert!(f16 > q4_codes);
+        // 136,134,656 weights in 2,127,104 groups of 64: each group has 32 code
+        // bytes and one 4-byte scale/minimum word, so 76,575,744 bytes.
+        let group_64 = 2_127_104 * (32 + 4);
+        // 4,254,208 groups of 32: each group has 16 code bytes and one 4-byte
+        // scale/minimum word, so 85,084,160 bytes.
+        let group_32 = 4_254_208 * (16 + 4);
+        let g64 = Q4Group::new(64).expect("group 64");
+        let g32 = Q4Group::new(32).expect("group 32");
+        assert!(too_large_to_bind(&shape, Precision::Q4, None, group_64, "").is_some());
+        assert!(too_large_to_bind(&shape, Precision::Q4, Some(g64), group_64, "").is_none());
+        assert!(too_large_to_bind(&shape, Precision::Q4, Some(g64), group_64 - 1, "").is_some());
+        assert!(too_large_to_bind(&shape, Precision::Q4, Some(g32), group_32, "").is_none());
+        assert!(too_large_to_bind(&shape, Precision::Q4, Some(g32), group_32 - 1, "").is_some());
+        assert!(f16 > group_64);
+    }
+
+    #[test]
+    fn a_q4_head_whose_codes_alone_fit_128_mib_is_refused() {
+        let limit = 134_217_728;
+        let refused = |vocab, group| {
+            let shape = ModelShape {
+                name: "llama".to_string(),
+                hidden: 2048,
+                vocab,
+                ..smollm2("SmolLM2-135M")
+            };
+            let group = Q4Group::new(group).expect("group");
+            too_large_to_bind(&shape, Precision::Q4, Some(group), limit, "")
+        };
+        // The codes take 131,334,144 bytes, and each group 4 bytes more.
+        for (group, bytes) in [(32, 164_167_680), (64, 147_750_912), (256, 135_438_336)] {
+            let why = refused(128_256, group).expect("refused");
+            assert!(why.contains(&format!("takes {bytes} bytes")), "{why}");
+        }
+        // 134,217,216 bytes, and with one more token 134,218,368.
+        assert!(refused(116_508, 64).is_none());
+        assert!(refused(116_509, 64).is_some());
     }
 
     #[test]
