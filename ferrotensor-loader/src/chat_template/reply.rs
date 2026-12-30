@@ -115,7 +115,8 @@ pub enum ReplyPiece {
 ///
 /// Tagged calls are taken with any name. JSON without tags is a call only when
 /// it stands on a line of its own or in a code block, names a function that the
-/// request offers and has nothing but the parts of a call.
+/// request offers and has nothing but the parts of a call. A list of such
+/// objects is as many calls.
 #[derive(Debug)]
 pub struct ReplyReader {
     syntax: CallSyntax,
@@ -229,8 +230,8 @@ impl ReplyReader {
                     // The model may end its turn without the closing tag.
                     if let Scan::End(end) = scan.found {
                         if CALL_CLOSE.starts_with(rest[end..].trim()) {
-                            if let Some(call) = json_call(&rest[..end]) {
-                                pieces.push(ReplyPiece::Call(call));
+                            if let Some(calls) = json_calls(&rest[..end]) {
+                                self.add_calls(&mut pieces, calls, 0);
                                 continue;
                             }
                         }
@@ -372,7 +373,7 @@ impl ReplyReader {
                     break;
                 }
             }
-            if untagged && line_start && c == '{' && block != CodeBlock::Shown {
+            if untagged && line_start && matches!(c, '{' | '[') && block != CodeBlock::Shown {
                 match self.object_head(rest) {
                     Head::Open => break,
                     Head::Call => {
@@ -398,9 +399,10 @@ impl ReplyReader {
         Next::Text(ready)
     }
 
-    /// Whether `text` starts with an object whose first keys are those of a
-    /// call, up to the name of a function that is offered.
+    /// Whether `text` starts with an object, or a list of objects, whose first
+    /// keys are those of a call, up to the name of a function that is offered.
     fn object_head(&self, text: &str) -> Head {
+        let text = text.strip_prefix('[').map_or(text, str::trim_start);
         if text.is_empty() {
             return Head::Open;
         }
@@ -461,11 +463,12 @@ impl ReplyReader {
         let Place::Tagged(scan) = &mut self.place else {
             return false;
         };
-        let (call, end) = if self.syntax == CallSyntax::TaggedFunction {
+        let (calls, end) = if self.syntax == CallSyntax::TaggedFunction {
             let Some(at) = scan.find_after(&self.buffer, CALL_CLOSE) else {
                 return false;
             };
-            (function_call(&self.buffer[..at], &self.tools), at)
+            let call = function_call(&self.buffer[..at], &self.tools);
+            (call.map(|call| vec![call]), at)
         } else {
             match scan.object(&self.buffer) {
                 Scan::Open => return false,
@@ -473,7 +476,7 @@ impl ReplyReader {
                     let after = self.buffer[end..].trim_start();
                     let at = self.buffer.len() - after.len();
                     if after.starts_with(CALL_CLOSE) {
-                        (json_call(&self.buffer[..end]), at)
+                        (json_calls(&self.buffer[..end]), at)
                     } else if CALL_CLOSE.starts_with(after) {
                         return false;
                     } else {
@@ -490,8 +493,8 @@ impl ReplyReader {
             }
         };
         let end = end + CALL_CLOSE.len();
-        match call {
-            Some(call) => self.add_call(pieces, call, end),
+        match calls {
+            Some(calls) => self.add_calls(pieces, calls, end),
             None => {
                 // A call that cannot be read stays visible as text.
                 add_text(pieces, &format!("{CALL_OPEN}{}", &self.buffer[..end]));
@@ -513,14 +516,17 @@ impl ReplyReader {
             Scan::End(end) | Scan::Broken(end) => end,
         };
         let in_block = before.starts_with(FENCE);
-        let object = &self.buffer[..end];
-        if let Some(call) = json_call(object).filter(|_| only_call_keys(object)) {
+        let json = &self.buffer[..end];
+        let calls = json_calls(json).filter(|calls| {
+            only_call_keys(json) && calls.iter().all(|call| self.tools.has(&call.name))
+        });
+        if let Some(calls) = calls {
             if in_block {
                 self.block = CodeBlock::Calls;
             }
-            self.add_call(pieces, call, end);
+            self.add_calls(pieces, calls, end);
         } else {
-            add_text(pieces, &format!("{before}{object}"));
+            add_text(pieces, &format!("{before}{json}"));
             if in_block {
                 self.block = CodeBlock::Shown;
             }
@@ -531,9 +537,10 @@ impl ReplyReader {
         true
     }
 
-    /// Gives out the call that ends at `end` in the buffer.
-    fn add_call(&mut self, pieces: &mut Vec<ReplyPiece>, call: ToolCall, end: usize) {
-        pieces.push(ReplyPiece::Call(call));
+    /// Gives out the calls that end at `end` in the buffer.
+    fn add_calls(&mut self, pieces: &mut Vec<ReplyPiece>, calls: Vec<ToolCall>, end: usize) {
+        let most = if self.one_call { 1 } else { calls.len() };
+        pieces.extend(calls.into_iter().take(most).map(ReplyPiece::Call));
         self.buffer.drain(..end);
         self.place = Place::Text;
         self.skip_space = true;
@@ -605,8 +612,8 @@ fn short_string(text: &str) -> Short<'_> {
     }
 }
 
-/// Where the JSON object at the start of a text that grows ends. Text that was
-/// looked at is not looked at again.
+/// Where the JSON object or list at the start of a text that grows ends. Text
+/// that was looked at is not looked at again.
 #[derive(Debug, Default)]
 struct ObjectScan {
     at: usize,
@@ -620,9 +627,9 @@ struct ObjectScan {
 enum Scan {
     #[default]
     Open,
-    /// The object ends before this place.
+    /// The object or list ends before this place.
     End(usize),
-    /// What stands at this place cannot be in an object.
+    /// What stands at this place cannot be in it.
     Broken(usize),
 }
 
@@ -638,15 +645,16 @@ impl ObjectScan {
                 }
             } else {
                 match byte {
-                    b'{' => self.depth += 1,
-                    b'}' if self.depth == 1 => {
-                        self.depth = 0;
-                        self.found = Scan::End(self.at + 1);
-                    }
-                    b'}' if self.depth > 1 => self.depth -= 1,
+                    b'{' | b'[' => self.depth += 1,
                     b' ' | b'\t' | b'\r' | b'\n' => {}
-                    b'<' | b'}' => self.found = Scan::Broken(self.at),
+                    b'<' => self.found = Scan::Broken(self.at),
                     _ if self.depth == 0 => self.found = Scan::Broken(self.at),
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.found = Scan::End(self.at + 1);
+                        }
+                    }
                     b'"' => self.in_string = true,
                     _ => {}
                 }
@@ -667,29 +675,33 @@ impl ObjectScan {
     }
 }
 
-/// The keys of a JSON object with the text of their values; `None` when the
-/// text is not one whole object.
+/// The JSON value at the start of a text, and what follows it.
 ///
 /// The text of the arguments goes to the client as the model wrote it. Read and
 /// written again, a number beyond 64 bits would change.
+fn first_value(text: &str) -> Option<(&str, &str)> {
+    let mut values = Deserializer::from_str(text).into_iter::<IgnoredAny>();
+    match values.next() {
+        Some(Ok(_)) => Some(text.split_at(values.byte_offset())),
+        _ => None,
+    }
+}
+
+/// The keys of a JSON object with the text of their values; `None` when the
+/// text is not one whole object.
 fn members(text: &str) -> Option<Vec<(String, &str)>> {
     let mut rest = text.trim().strip_prefix('{')?.trim_start();
     let mut out = Vec::new();
-    if rest.strip_prefix('}').is_some_and(str::is_empty) {
+    if rest == "}" {
         return Some(out);
     }
     loop {
-        let mut keys = Deserializer::from_str(rest).into_iter::<String>();
-        let Some(Ok(key)) = keys.next() else {
+        let (key, after) = first_value(rest)?;
+        let Ok(key) = serde_json::from_str(key) else {
             return None;
         };
-        let value = rest[keys.byte_offset()..].trim_start();
-        let value = value.strip_prefix(':')?.trim_start();
-        let mut values = Deserializer::from_str(value).into_iter::<IgnoredAny>();
-        let Some(Ok(_)) = values.next() else {
-            return None;
-        };
-        let (value, after) = value.split_at(values.byte_offset());
+        let value = after.trim_start().strip_prefix(':')?.trim_start();
+        let (value, after) = first_value(value)?;
         out.push((key, value));
         let after = after.trim_start();
         if after == "}" {
@@ -697,6 +709,31 @@ fn members(text: &str) -> Option<Vec<(String, &str)>> {
         }
         rest = after.strip_prefix(',')?.trim_start();
     }
+}
+
+/// The text of each object of a JSON list, or of the one object that the text
+/// is; `None` when it is neither.
+fn objects(text: &str) -> Option<Vec<&str>> {
+    let text = text.trim();
+    let Some(list) = text.strip_prefix('[') else {
+        return Some(vec![text]);
+    };
+    let (mut rest, mut out) = (list, Vec::new());
+    loop {
+        let (value, after) = first_value(rest.trim_start())?;
+        out.push(value);
+        let after = after.trim_start();
+        if after == "]" {
+            return Some(out);
+        }
+        rest = after.strip_prefix(',')?;
+    }
+}
+
+/// The calls that a JSON object or a list of objects holds, `None` when a part
+/// of it is no call.
+fn json_calls(text: &str) -> Option<Vec<ToolCall>> {
+    objects(text)?.into_iter().map(json_call).collect()
 }
 
 /// Reads `{"name": NAME, "arguments": {...}}`. The arguments may be called
@@ -716,14 +753,17 @@ fn json_call(text: &str) -> Option<ToolCall> {
     })
 }
 
-/// Whether an object has its arguments and no key that a call does not have.
+/// Whether every object has its arguments and no key that a call does not have.
 fn only_call_keys(text: &str) -> bool {
-    let members = members(text).unwrap_or_default();
     let is_arguments = |key: &str| matches!(key, "arguments" | "parameters");
-    members.iter().any(|(key, _)| is_arguments(key))
-        && members.iter().all(|(key, _)| {
-            is_arguments(key) || matches!(&**key, "name" | "function" | "type" | "id")
-        })
+    let is_call = |object: &str| {
+        let members = members(object).unwrap_or_default();
+        members.iter().any(|(key, _)| is_arguments(key))
+            && members.iter().all(|(key, _)| {
+                is_arguments(key) || matches!(&**key, "name" | "function" | "type" | "id")
+            })
+    };
+    objects(text).is_some_and(|objects| objects.into_iter().all(is_call))
 }
 
 /// Reads `<function=NAME>` and a `<parameter=KEY>` block for each argument.
@@ -861,6 +901,7 @@ mod tests {
             "<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"path\": \"a}}\n</tool_call>",
             "<tool_call>\nnot a call\n</tool_call>",
             "<tool_call></tool_call>",
+            "<tool_call>[]</tool_call>",
         ] {
             check(QWEN, &format!("{bad}\n{good}"), bad, &[("get_time", "{}")]);
         }
@@ -887,6 +928,26 @@ mod tests {
             let two_in_a_block = format!("```\n{bare}\n{bare}\n```\n");
             check(form, &two_in_a_block, "", &[("get_weather", city); 2]);
         }
+        // Two calls at once by Qwen2.5-Coder-7B-Instruct.
+        let one = |name: &str, city: &str| {
+            format!("{{\n        \"name\": \"{name}\",\n        \"arguments\": {city}\n    }}")
+        };
+        let list = format!(
+            "[\n    {},\n    {}\n]",
+            one("get_weather", city),
+            one("edit", "{}")
+        );
+        let calls = [("get_weather", city), ("edit", "{}")];
+        for form in [QWEN, LLAMA] {
+            check(form, &format!("```json\n{list}\n```"), "", &calls);
+            check(form, &list, "", &calls);
+        }
+        check(
+            QWEN,
+            &format!("<tool_call>\n{list}\n</tool_call>"),
+            "",
+            &calls,
+        );
         // Llama-3.2-1B-Instruct, with the tag that most tokenizers leave out.
         let llama =
             r#"{"type": "function", "function": "get_weather", "parameters": {"city": "Paris"}}"#;
@@ -906,7 +967,13 @@ mod tests {
             "{\"name\": \"get_weather\", \"arguments\": [1]}",
             "{\"name\": \"get_weather\", \"arguments\": {\"city\": ",
             "A call is {\"name\": \"get_time\", \"arguments\": {}} on one line.",
-            "```json\n[\n  {\"name\": \"get_time\", \"arguments\": {}}\n]\n```",
+            // One part of a list is no call: a function that is not offered,
+            // another key, no object at all.
+            "```json\n[\n  {\"name\": \"get_time\", \"arguments\": {}},\n  {\"name\": \"add\", \"arguments\": {}}\n]\n```",
+            "[{\"name\": \"get_time\", \"arguments\": {}}, {\"name\": \"get_time\", \"arguments\": {}, \"why\": 1}]",
+            "[{\"name\": \"get_time\", \"arguments\": {}}, 3]",
+            "[{\"name\": \"get_time\", \"arguments\": {}}",
+            "[get_time](x) and [] and\n[\"get_time\"]\n[1, 2]",
             "```rust\nfn main() {\n    {\n        println!(\"{}\", 1);\n    }\n}\n```\nIt prints 1.",
             "{\"get_time\"}",
             "``",
@@ -989,6 +1056,15 @@ mod tests {
         assert!(reader.ended());
         assert_eq!(reader.push(call), []);
         assert_eq!(reader.finish(), []);
+        // Also when the calls come as a list.
+        let mut reader = ReplyReader::new(one_call, tools(), "");
+        let time = ToolCall {
+            name: "get_time".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let pieces = reader.push(&format!("[{call}, {call}]"));
+        assert_eq!(pieces, [ReplyPiece::Call(time)]);
+        assert!(reader.ended());
     }
 
     #[test]
