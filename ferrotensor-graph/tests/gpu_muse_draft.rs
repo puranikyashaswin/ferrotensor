@@ -524,6 +524,30 @@ fn a_head_that_does_not_fit_the_model_is_refused() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn a_head_with_weights_that_it_does_not_read_is_refused() {
+    let (Some(muse), Some(dir)) = (int4_muse_dir(), support::fixture_dir(DRAFT)) else {
+        return;
+    };
+    let gpu = common::gpu();
+    // An output head of its own would give other proposals than Muse's.
+    let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_file(dir.join("model.safetensors")).unwrap();
+    let both = common::TempDir::new("muse-draft-and-head");
+    let other = both.path().join("other.safetensors");
+    std::fs::copy(muse.join("model.safetensors"), &other).unwrap();
+    weights.load_file(&other).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_draft(&draft)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("does not read"), "{err}");
+    assert!(err.contains("lm_head.weight_packed"), "{err}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn a_block_goes_into_the_reserved_pages_and_gives_them_back() {
     let gpu = common::gpu();
     let Some((muse, draft, _)) = load_muse_and_draft(&gpu) else {

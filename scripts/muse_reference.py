@@ -45,7 +45,7 @@ import numpy as np
 
 # The head has more values than the four input projections of an attention together, so that a test can split the one and
 # not the others.
-V, H, NQ, NKV, D, I, L, T = (700, 256, 8, 2, 32, 512, 4, 20) if INT4 else (700, 64, 8, 2, 16, 128, 4, 20)
+V, H, NQ, NKV, D, I, L, T = (660, 256, 8, 2, 32, 512, 4, 20) if INT4 else (660, 64, 8, 2, 16, 128, 4, 20)
 WINDOW, THETA, QK_SCALE = 8, 500000.0, 3.87
 OUT_MULT, CAP, EPS, POST_EPS = 0.19611613513818404, 20.0, 1e-5, 1e-8
 LAYER_TYPES = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
