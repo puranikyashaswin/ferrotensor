@@ -512,7 +512,8 @@ fn main() {
                 "{past} must increment coop_f16_overflows (before {before}, after {overflows})"
             );
             before = overflows;
-            assert!(got[0].is_nan(), "{past}: {}", got[0]);
+            assert!(got[5 * n].is_nan(), "{past}: row 5 got {}", got[5 * n]);
+            assert!(got[0].is_finite(), "{past}: clean row 0 got {}", got[0]);
         }
     }
 

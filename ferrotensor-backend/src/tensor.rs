@@ -11,7 +11,7 @@ use crate::slot_memory::Lent;
 use crate::{SlotMemory, WgpuContext};
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use wgpu::Buffer;
@@ -141,6 +141,8 @@ struct TensorData {
     pins: Option<Arc<Pins>>,
     /// The buffer's memory, where the host can write it.
     host: Option<Arc<HostMemory>>,
+    /// Whether the buffer holds raw `u32` indices/ids rather than `f32` floats.
+    is_u32: AtomicBool,
 }
 
 impl TensorData {
@@ -191,6 +193,7 @@ impl TensorData {
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
             host: None,
+            is_u32: AtomicBool::new(false),
         }
     }
 }
@@ -438,21 +441,35 @@ impl UnifiedTensor {
         }
     }
 
+    /// Marks this tensor's underlying buffer as holding `u32` integers.
+    pub(crate) fn mark_u32(&self) {
+        self.data.is_u32.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this tensor's buffer was created or written as `u32` integers.
+    pub(crate) fn is_u32(&self) -> bool {
+        self.data.is_u32.load(Ordering::Relaxed)
+    }
+
     /// Uploads `u32` values as an `f32`-typed raw tensor (e.g. token ids or
     /// scatter indices), avoiding a temporary byte copy on little-endian hosts.
     pub fn from_u32(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
-        #[cfg(target_endian = "little")]
-        {
-            Self::from_bytes(context, bytemuck::cast_slice(data), shape)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let mut bytes = Vec::with_capacity(data.len() * 4);
-            for &v in data {
-                bytes.extend_from_slice(&v.to_le_bytes());
+        let tensor = {
+            #[cfg(target_endian = "little")]
+            {
+                Self::from_bytes(context, bytemuck::cast_slice(data), shape)
             }
-            Self::from_bytes(context, &bytes, shape)
-        }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut bytes = Vec::with_capacity(data.len() * 4);
+                for &v in data {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                Self::from_bytes(context, &bytes, shape)
+            }
+        };
+        tensor.mark_u32();
+        tensor
     }
 
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
@@ -1052,7 +1069,57 @@ impl UnifiedTensor {
     }
 }
 
+/// The type of the little-endian values that
+/// [`UnifiedTensor::from_stored_transposed`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredFloat {
+    /// 32-bit floats.
+    F32,
+    /// IEEE 754 half precision.
+    F16,
+    /// The upper 16 bits of an f32.
+    BF16,
+}
+
+impl StoredFloat {
+    /// Bytes of one value.
+    pub const fn size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
+        }
+    }
+}
+
 impl UnifiedTensor {
+    /// Uploads the transpose of the row-major `[rows, cols]` matrix whose
+    /// values a checkpoint holds as `bytes`, as a `[cols, rows]`
+    /// [`DType::FP16`] tensor, with no f32 copy of the matrix.
+    ///
+    /// The buffer holds the same bytes as widening the values to f32 and
+    /// passing them to [`from_f32_transposed`](Self::from_f32_transposed).
+    ///
+    /// # Panics
+    /// If `bytes` does not hold `rows * cols` values.
+    pub fn from_stored_transposed(
+        context: &WgpuContext,
+        bytes: &[u8],
+        stored: StoredFloat,
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        assert_eq!(
+            bytes.len(),
+            rows * cols * stored.size(),
+            "from_stored_transposed: {} bytes for a [{rows}, {cols}] matrix of {stored:?}",
+            bytes.len()
+        );
+        let len = upload_len(rows * cols, DType::FP16);
+        Self::from_fill(context, len, &[cols, rows], DType::FP16, |out| {
+            write_stored_transposed(bytes, stored, rows, cols, out)
+        })
+    }
+
     /// Uploads the transpose of the row-major `[rows, cols]` matrix `data`
     /// as a `[cols, rows]` tensor of `dtype`, converting each value while it
     /// is written into the upload bytes, so no transposed f32 copy is made on
@@ -1194,6 +1261,77 @@ fn write_transposed(src: &[f32], rows: usize, cols: usize, dtype: DType, out: &m
             }
         }
     });
+}
+
+/// Writes the `[cols, rows]` transpose of the stored row-major `[rows, cols]` matrix `src` into
+/// `out` as little-endian f16, with the bytes that [`write_transposed`] writes for the widened
+/// values.
+// Each tile is narrowed along the source rows, where the values lie side by side, and turned
+// after that.
+fn write_stored_transposed(
+    src: &[u8],
+    stored: StoredFloat,
+    rows: usize,
+    cols: usize,
+    out: &mut [u8],
+) {
+    let size = stored.size();
+    debug_assert_eq!(src.len(), rows * cols * size);
+    debug_assert!(out.len() >= rows * cols * 2);
+    if src.is_empty() {
+        return;
+    }
+    let bands: Vec<(usize, &mut [u8])> = out[..rows * cols * 2]
+        .chunks_mut(TRANSPOSE_TILE * rows * 2)
+        .enumerate()
+        .collect();
+    crate::par::map(bands, |(band, bytes)| {
+        let first = band * TRANSPOSE_TILE;
+        let width = bytes.len() / (rows * 2);
+        let mut tile = [[half::f16::ZERO; TRANSPOSE_TILE]; TRANSPOSE_TILE];
+        for start in (0..rows).step_by(TRANSPOSE_TILE) {
+            let height = TRANSPOSE_TILE.min(rows - start);
+            for (r, line) in tile[..height].iter_mut().enumerate() {
+                let at = ((start + r) * cols + first) * size;
+                narrow_stored(&src[at..at + width * size], stored, &mut line[..width]);
+            }
+            for (c, out_row) in bytes.chunks_mut(rows * 2).enumerate() {
+                let dst = &mut out_row[start * 2..(start + height) * 2];
+                for (d, line) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&tile) {
+                    *d = line[c].to_le_bytes();
+                }
+            }
+        }
+    });
+}
+
+/// Rounds at most [`TRANSPOSE_TILE`] stored values to f16.
+fn narrow_stored(src: &[u8], stored: StoredFloat, out: &mut [half::f16]) {
+    use half::slice::HalfFloatSliceExt;
+    let mut values = [0f32; TRANSPOSE_TILE];
+    let values = &mut values[..out.len()];
+    match stored {
+        StoredFloat::F32 => {
+            for (v, s) in values.iter_mut().zip(src.as_chunks::<4>().0) {
+                *v = f32::from_le_bytes(*s);
+            }
+        }
+        StoredFloat::BF16 => {
+            for (v, s) in values.iter_mut().zip(src.as_chunks::<2>().0) {
+                *v = f32::from_bits(u32::from(u16::from_le_bytes(*s)) << 16);
+            }
+        }
+        StoredFloat::F16 => {
+            for (h, s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                let bits = u16::from_le_bytes(*s);
+                // Widening and rounding again sets the quiet bit of a NaN.
+                let quiet = u16::from(bits & 0x7fff > 0x7c00) << 9;
+                *h = half::f16::from_bits(bits | quiet);
+            }
+            return;
+        }
+    }
+    out.convert_from_f32_slice(values);
 }
 
 /// Converts `data` to little-endian IEEE 754 f16 bytes padded to whole 32-bit
@@ -1495,7 +1633,10 @@ impl PendingReadbacks {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{staging_layout, upload_len, widen_f16_words, write_transposed, DType};
+    use super::{
+        staging_layout, upload_len, widen_f16_words, write_stored_transposed, write_transposed,
+        DType, StoredFloat,
+    };
 
     #[test]
     fn readback_parts_share_a_staging_buffer_up_to_the_limit() {
@@ -1692,6 +1833,56 @@ mod tests {
         assert_same(&values, rows, 13);
         assert_same(&values, 13, rows);
         assert_same(&values, 1, values.len());
+    }
+
+    /// Compares `write_stored_transposed` with widening to f32, as the loader
+    /// does, and `write_transposed`.
+    fn assert_stored_same(src: &[u8], stored: StoredFloat, rows: usize, cols: usize) {
+        let wide: Vec<f32> = match stored {
+            StoredFloat::F32 => (src.as_chunks::<4>().0.iter())
+                .map(|b| f32::from_le_bytes(*b))
+                .collect(),
+            StoredFloat::F16 => (src.as_chunks::<2>().0.iter())
+                .map(|b| half::f16::from_le_bytes(*b).to_f32())
+                .collect(),
+            StoredFloat::BF16 => (src.as_chunks::<2>().0.iter())
+                .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+                .collect(),
+        };
+        let want = new_transposed_bytes(&wide, rows, cols, DType::FP16);
+        let mut got = vec![0u8; want.len()];
+        write_stored_transposed(src, stored, rows, cols, &mut got);
+        if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
+            panic!("{stored:?} [{rows}, {cols}]: first differing byte at {i}");
+        }
+    }
+
+    #[test]
+    fn stored_values_transpose_to_the_bytes_of_the_widened_ones() {
+        for (rows, cols) in [
+            (0, 5),
+            (1, 1),
+            (1, 200),
+            (200, 1),
+            (64, 64),
+            (65, 129),
+            (129, 65),
+            (150, 257),
+        ] {
+            for stored in [StoredFloat::F32, StoredFloat::F16, StoredFloat::BF16] {
+                let bits = pseudo_random_bits(rows * cols, (rows * 131 + cols) as u64);
+                let src: Vec<u8> = bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes()[..stored.size()].to_vec())
+                    .collect();
+                assert_stored_same(&src, stored, rows, cols);
+            }
+        }
+        let every: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        assert_stored_same(&every, StoredFloat::F16, 256, 256);
+        assert_stored_same(&every, StoredFloat::BF16, 256, 256);
+        let edges: Vec<u8> = edge_values().iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_stored_same(&edges, StoredFloat::F32, 1, edges.len() / 4);
     }
 
     #[test]
