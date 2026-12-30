@@ -491,19 +491,24 @@ def assistant_message(reply: dict, calls: list, options) -> dict:
     return message
 
 
-def released_sampling(path: str) -> dict:
-    """The sampling of a generation_config.json. A model released without sampling takes the likeliest token."""
+def released_sampling(path: str) -> tuple[dict, dict]:
+    """The sampling of a generation_config.json, and the penalties in it that are not sent.
+
+    A model released without sampling takes the likeliest token.
+    """
     with open(path, encoding="utf-8") as file:
         config = json.load(file)
     if not isinstance(config, dict):
         raise ValueError("not a JSON object")
+    penalties = {key: config[key] for key in ("repetition_penalty", "no_repeat_ngram_size")
+                 if config.get(key) not in (None, 0, 1)}
     if not config.get("do_sample"):
-        return {"temperature": 0}
+        return {"temperature": 0}, penalties
     sampling = {key: config[key] for key in ("temperature", "top_p", "top_k") if config.get(key) is not None}
     for key, value in sampling.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{key} is not a number")
-    return sampling
+    return sampling, penalties
 
 
 def request_seed(options, state: dict) -> int:
@@ -852,7 +857,8 @@ def report_of(options, jobs: list[dict], seconds: float, memory: dict) -> dict:
             "tool_calls": sum(job["tool_calls"] for job in jobs), "tool_bad": sum(job["tool_bad"] for job in jobs),
             "broken_off": sum(turn["broken"] for turn in turns),
             "whole_replies": len(whole), "repeated_replies": sum(bool(turn.get("repeated")) for turn in whole),
-            "sampling": options.sampling, "stuck": sum(job["stuck"] for job in jobs), "given_up": sum(job["given_up"] for job in jobs),
+            "sampling": options.sampling, "sampling_not_sent": options.not_sent,
+            "stuck": sum(job["stuck"] for job in jobs), "given_up": sum(job["given_up"] for job in jobs),
             "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
             "tokens_counted_from": "chunks" if any(t["tokens_counted_from"] == "chunks" for t in whole) else "usage",
             **place_speeds(turns), "slowest_5_percent": slow_replies(turns), "phases": phases,
@@ -907,7 +913,9 @@ def table(report: dict) -> str:
     lines.append(f"replies equal to an earlier one of their job: {again} of {whole} ({again / max(whole, 1) * 100:.0f}%); "
                  f"jobs stuck: {report['stuck']}, tickets given up: {report['given_up']}")
     sent = ", ".join(f"{key} {value:g}" for key, value in report["sampling"].items())
-    lines.append(f"sampling asked for: {sent or 'none, the server took its own'}")
+    left = ", ".join(f"{key} {value}" for key, value in report["sampling_not_sent"].items())
+    lines.append(f"sampling asked for: {sent or 'none, the server took its own'}"
+                 + (f"; released with, but not sent: {left}" if left else ""))
     if whole and cut / whole > 0.05:
         lines.append(f"{cut} of {whole} replies ({cut / whole * 100:.0f}%) ended at --max-tokens. A cut thought "
                      "makes no tool call, so the solved count is too low.")
@@ -988,10 +996,10 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
         options.target = endpoint(options.url)
     except OptionError as error:
         parser.error(str(error))
-    options.sampling = {}
+    options.sampling, options.not_sent = {}, {}
     if options.generation_config:
         try:
-            options.sampling = released_sampling(options.generation_config)
+            options.sampling, options.not_sent = released_sampling(options.generation_config)
         except (OSError, ValueError) as error:
             parser.error(f"--generation-config: {error}")
     if options.temperature is not None:

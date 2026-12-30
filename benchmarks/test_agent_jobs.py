@@ -289,7 +289,7 @@ class Jobs(unittest.TestCase):
                             '"repetition_penalty": 1.1, "eos_token_id": [1, 2]}', encoding="utf-8")
             cases = [([], {}, "none, the server took its own"),
                      (["--generation-config", str(path)], {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
-                      "temperature 0.7, top_p 0.8, top_k 20"),
+                      "temperature 0.7, top_p 0.8, top_k 20; released with, but not sent: repetition_penalty 1.1"),
                      (["--generation-config", str(path), "--temperature", "0"],
                       {"temperature": 0, "top_p": 0.8, "top_k": 20}, "temperature 0, top_p 0.8, top_k 20")]
             for arguments, sent, named in cases:
@@ -537,7 +537,7 @@ class Start(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "generation_config.json"
             path.write_text('{"eos_token_id": 2}', encoding="utf-8")
-            self.assertEqual(agent_jobs.released_sampling(str(path)), {"temperature": 0})
+            self.assertEqual(agent_jobs.released_sampling(str(path)), ({"temperature": 0}, {}))
             for text in ("[1]", "{", '{"do_sample": true, "top_p": "high"}'):
                 path.write_text(text, encoding="utf-8")
                 with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()) as errors:
