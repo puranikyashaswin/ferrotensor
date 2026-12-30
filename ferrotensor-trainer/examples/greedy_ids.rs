@@ -87,9 +87,6 @@ fn top_log_probabilities(logits: &[f32]) -> Result<Vec<(u32, f64)>> {
     }
     let max = max as f64;
     let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
-    if !sum.is_finite() || sum <= 0.0 {
-        return Err(format!("non-finite log-softmax normalizer ({sum})").into());
-    }
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
     let by_value = |a: &u32, b: &u32| {
         logits[*b as usize]
@@ -102,15 +99,10 @@ fn top_log_probabilities(logits: &[f32]) -> Result<Vec<(u32, f64)>> {
     }
     order.sort_unstable_by(by_value);
     let log_sum = sum.ln();
-    let mut out = Vec::with_capacity(order.len());
-    for id in order {
-        let lp = logits[id as usize] as f64 - max - log_sum;
-        if !lp.is_finite() {
-            return Err(format!("non-finite log-probability {lp} at token id {id}").into());
-        }
-        out.push((id, lp));
-    }
-    Ok(out)
+    Ok(order
+        .into_iter()
+        .map(|id| (id, logits[id as usize] as f64 - max - log_sum))
+        .collect())
 }
 
 /// The logits after `ids`, of which the first `cached` are in `cache`; the

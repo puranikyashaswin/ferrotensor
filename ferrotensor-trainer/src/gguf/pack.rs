@@ -185,13 +185,18 @@ fn write_own(tensor: &GgufTensor<'_>, bytes: &[u8], out: &mut impl Write) -> std
     Ok(())
 }
 
-/// Fails when any value of `tensor` is non-finite (NaN or infinity) or when
-/// an f16 write would turn a finite value above 65504 into infinity.
+/// Fails when an f16 write of a non-f16 `tensor` would turn a finite value
+/// above 65504 into infinity or encounters a non-finite value. Stored f16
+/// tensors cannot overflow f16 and are checked for non-finite values while
+/// being written so they are not read twice.
 fn check_f16_range(
     weights: &ferrotensor_loader::WeightsContext,
     tensor: &GgufTensor<'_>,
 ) -> Result<()> {
-    if tensor.values.is_some() {
+    if tensor.values.is_some()
+        || tensor.target != super::Float::F16
+        || tensor.stored == super::Float::F16
+    {
         return Ok(());
     }
     let mut bad: Option<String> = None;
@@ -223,8 +228,9 @@ fn check_f16_range(
 /// Fails, before writing, for every input [`export_gguf`](super::export_gguf) refuses, when
 /// `out` exists, when the adapter is a PiSSA adapter, holds base weights or
 /// does not match the base, and when a bf16 or f32 weight holds a value above
-/// the f16 range. I/O errors while writing are returned as they occur, as
-/// `std::io::Error`.
+/// the f16 range. Non-finite values in stored f16 or f32-targeted weights are
+/// found while writing, and the unfinished temporary file is removed. I/O
+/// errors while writing are returned as they occur, as `std::io::Error`.
 pub fn pack(
     model_dir: &Path,
     name: &str,
@@ -268,7 +274,7 @@ pub fn pack(
         }
         // The same checks as a merge: LoRA metadata, no trained base weights,
         // every target present with the shape the adapter expects.
-        adapters_by_target(adapter, &weights, &fused)?;
+        adapters_by_target(adapter, &weights, Ok(&fused))?;
     }
     for tensor in &tensors {
         check_f16_range(&weights, tensor)?;
@@ -967,6 +973,74 @@ mod tests {
         assert!(!out.exists());
         let left = temp_files_of(&out);
         assert!(left.is_empty(), "temporary files left: {left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pack_skips_precheck_for_stored_f16_and_refuses_non_finite_while_writing() {
+        let dir = write_tiny_model("pack_f16_non_finite");
+        let tensors = source(&dir);
+        let write_f16 = |up_bits: Option<u16>| {
+            let owned: Vec<_> = tensors
+                .iter()
+                .map(|(n, (s, vals))| {
+                    let f16 = s.len() == 2;
+                    let mut bytes = encoded(vals.iter().copied(), f16);
+                    if let (Some(bits), true) = (up_bits, n == "model.layers.0.mlp.up_proj.weight")
+                    {
+                        bytes[..2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                    let dt = if f16 {
+                        safetensors::Dtype::F16
+                    } else {
+                        safetensors::Dtype::F32
+                    };
+                    (n.clone(), dt, s.clone(), bytes)
+                })
+                .collect();
+            let views = owned.iter().map(|(n, dt, s, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, s.clone(), d).unwrap(),
+                )
+            });
+            std::fs::write(
+                dir.join("model.safetensors"),
+                safetensors::tensor::serialize(views, &None).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Pre-write check_f16_range skips stored f16 without reading it; pack
+        // still refuses non-finite stored f16 while writing and deletes temp files.
+        write_f16(Some(0x7e00));
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir).unwrap();
+        let up = GgufTensor {
+            name: "blk.0.ffn_up.weight".into(),
+            source: "model.layers.0.mlp.up_proj.weight".into(),
+            shape: vec![4, 8],
+            values: None,
+            stored: crate::merge::Float::F16,
+            target: crate::merge::Float::F16,
+            rope_heads: None,
+            transposed: false,
+            low_ranks: Vec::new(),
+        };
+        check_f16_range(&weights, &up).unwrap();
+        assert!(weights.tensors_read().is_empty());
+
+        let out = dir.join("tiny.ft.gguf");
+        let err = pack(&dir, "tiny", None, &out).unwrap_err().to_string();
+        assert!(
+            err.contains("model.layers.0.mlp.up_proj.weight") && err.contains("non-finite"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+
+        write_f16(None);
+        pack(&dir, "tiny", None, &out).unwrap();
+        assert!(out.is_file());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

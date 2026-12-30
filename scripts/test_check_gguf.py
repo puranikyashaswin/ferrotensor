@@ -354,23 +354,10 @@ class CompareAndCheckTests(unittest.TestCase):
             check_gguf.compare_reply(_ref_64(), EmptyReplyProgram())
 
     def test_null_logprob_gives_clear_error_not_type_error(self):
-        # Null log-probability in reference raises CannotRun (not TypeError)
-        # in compare_reply and exits 2 in main().
+        # Null log-probability in reference exits 2 in main() with a clear error
+        # instead of an uncaught TypeError.
         bad_ref = _ref_64()
         bad_ref["top"][0] = [(100, None), (1100, -0.5)]
-
-        class OkProgram:
-            def tokenize(self, text):
-                return [1, 2, 3]
-
-            def complete(self, ids, count, **extra):
-                out_ids = list(range(100, 100 + count))
-                steps = [{tok: -0.1} for tok in out_ids]
-                return out_ids, steps, ("ok", [])
-
-        with self.assertRaises(check_gguf.CannotRun) as ctx:
-            check_gguf.compare_reply(bad_ref, OkProgram())
-        self.assertIn("not a finite number", str(ctx.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

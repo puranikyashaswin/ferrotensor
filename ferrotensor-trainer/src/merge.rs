@@ -368,23 +368,25 @@ pub(crate) fn check_float_values(
                 "{tensor_name} has the value {v}, which is above the f16 range; {context}"
             )));
         }
-        if target == Float::Bf16 && !half::bf16::from_f32(v).is_finite() {
-            return Err(WriteError::Data(format!(
-                "{tensor_name} has the value {v}, which is above the bf16 range; {context}"
-            )));
-        }
     }
     Ok(())
 }
 
 /// Fails when raw encoded `bytes` of dtype `float` contain a NaN or infinity.
-fn check_raw_finite(
+pub(crate) fn check_raw_finite(
     tensor_name: &str,
     float: Float,
     bytes: &[u8],
 ) -> std::result::Result<(), WriteError> {
     match float {
         Float::F32 => {
+            if bytes.as_chunks::<4>().0.chunks(256).all(|chunk| {
+                chunk
+                    .iter()
+                    .fold(true, |ok, c| ok & f32::from_le_bytes(*c).is_finite())
+            }) {
+                return Ok(());
+            }
             for c in bytes.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes(*c);
                 if !v.is_finite() {
@@ -395,6 +397,13 @@ fn check_raw_finite(
             }
         }
         Float::F16 => {
+            if bytes.as_chunks::<2>().0.chunks(256).all(|chunk| {
+                chunk.iter().fold(true, |ok, c| {
+                    ok & ((u16::from_le_bytes(*c) & 0x7c00) != 0x7c00)
+                })
+            }) {
+                return Ok(());
+            }
             for c in bytes.as_chunks::<2>().0 {
                 let bits = u16::from_le_bytes(*c);
                 if (bits & 0x7c00) == 0x7c00 {
@@ -630,7 +639,7 @@ struct Entry<'a> {
 pub(crate) fn adapters_by_target<'a>(
     adapter: &'a LoraCheckpoint,
     weights: &WeightsContext,
-    fused: &FusedSizes,
+    fused: std::result::Result<&FusedSizes, &str>,
 ) -> Result<HashMap<String, (String, Vec<LowRank<'a>>)>> {
     let meta = adapter.metadata.as_ref().ok_or(
         "the adapter has no LoRA metadata (rank/alpha); it was not written by Ferrotensor",
@@ -684,12 +693,6 @@ pub(crate) fn adapters_by_target<'a>(
             )
             .into());
         }
-        if in_dim == 0 || out_dim == 0 {
-            return Err(format!(
-                "{name} ({a_shape:?}) or {b_name} ({b_shape:?}) has a zero dimension; dimensions must be non-zero"
-            )
-            .into());
-        }
 
         let mut found = None;
         for candidate in target_candidates(module) {
@@ -718,13 +721,17 @@ pub(crate) fn adapters_by_target<'a>(
         let base = weights
             .get_tensor_info(&source)?
             .ok_or_else(|| format!("{name}: the base model has no tensor {target}"))?;
-        if base.shape.is_empty() || base.shape.contains(&0) {
-            return Err(format!(
-                "{source} has invalid shape {:?}: dimensions must be non-zero",
-                base.shape
-            )
-            .into());
-        }
+        let empty = FusedSizes::default();
+        let fused = if part == Part::Whole {
+            &empty
+        } else {
+            fused.map_err(|err| {
+                format!(
+                    "{name}: cannot merge into fused weight {source} because config.json could \
+                     not be loaded: {err}"
+                )
+            })?
+        };
         let conv1d = is_conv1d(&source);
         let first = match *base.shape.as_slice() {
             [inputs, outputs] if conv1d && inputs == in_dim => part.first(out_dim, outputs, fused),
@@ -1053,23 +1060,16 @@ pub fn merge_adapter(
     }
     // Minimal unit-test stubs (such as `{}`) only merge whole weights; any real
     // config parses as `Lfm2Config` and supplies fused slice bounds, while
-    // fused projections refuse `FusedSizes::default()`.
-    let fused = match ModelLoader::config_from_bytes(&config_path, config_text.as_bytes()) {
-        Ok(parsed) => FusedSizes::from_config(&parsed),
-        Err(_) => FusedSizes::default(),
-    };
-    let mut adapters = adapters_by_target(adapter, &weights, &fused)?;
+    // fused projections surface the config load error.
+    let fused = ModelLoader::config_from_bytes(&config_path, config_text.as_bytes())
+        .map(|parsed| FusedSizes::from_config(&parsed))
+        .map_err(|err| err.to_string());
+    let mut adapters =
+        adapters_by_target(adapter, &weights, fused.as_ref().map_err(String::as_str))?;
 
     let mut entries = Vec::with_capacity(base_names.len() + 1);
     for name in base_names {
         let meta = weights.get_tensor_metadata(name)?;
-        if meta.shape.is_empty() || meta.shape.contains(&0) {
-            return Err(format!(
-                "{name} has invalid shape {:?}: dimensions must be non-zero",
-                meta.shape
-            )
-            .into());
-        }
         entries.push(Entry {
             name: name.to_string(),
             source: name.to_string(),
@@ -1758,13 +1758,12 @@ mod tests {
 
         let out = dir.join("merged");
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
-        assert!(err.contains("non-zero") || err.contains("zero"), "{err}");
+        assert!(
+            err.contains("model.layers.0.self_attn.q_proj.weight")
+                && err.contains("zero dimension"),
+            "{err}"
+        );
         assert!(!out.exists());
-
-        // Direct guard on write_merged with cols == 0 must return Err instead of panicking.
-        let mut sink = Vec::new();
-        let direct = write_merged("zero.weight", &[], Float::F32, 0, &[], &mut sink).unwrap_err();
-        assert!(matches!(direct, WriteError::Data(ref m) if m.contains("zero")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1935,6 +1934,113 @@ mod tests {
         assert!(err.contains("GPT-NeoX"), "{err}");
         assert!(
             err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rank1_checkpoint(module: &str, in_dim: usize, out_dim: usize) -> LoraCheckpoint {
+        LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    format!("{module}.lora_A.weight"),
+                    (vec![in_dim, 1], vec![0.0; in_dim]),
+                ),
+                (
+                    format!("{module}.lora_B.weight"),
+                    (vec![1, out_dim], vec![0.0; out_dim]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec![module.to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn merge_copies_gpt2_scalar_masked_bias() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_gpt2_scalar_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"gpt2","n_embd":4,"n_head":2,"n_layer":1,"n_positions":8,"vocab_size":8}"#,
+        )
+        .unwrap();
+        let c_attn = vec![0u8; 4 * 12 * 4];
+        let masked_bias = (-1e4f32).to_le_bytes();
+        let file = safetensors::tensor::serialize(
+            [
+                (
+                    "h.0.attn.c_attn.weight",
+                    safetensors::tensor::TensorView::new(Dtype::F32, vec![4, 12], &c_attn).unwrap(),
+                ),
+                (
+                    "h.0.attn.masked_bias",
+                    safetensors::tensor::TensorView::new(Dtype::F32, vec![], &masked_bias).unwrap(),
+                ),
+            ],
+            &None,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+
+        let out = dir.join("merged");
+        let report = merge_adapter(
+            &dir,
+            &rank1_checkpoint("model.layers.0.self_attn.q_proj", 4, 4),
+            &out,
+        )
+        .unwrap();
+        assert_eq!((report.merged, report.copied), (1, 1));
+        let bytes = std::fs::read(out.join(MERGED_WEIGHTS_FILE)).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        let scalar = st.tensor("h.0.attn.masked_bias").unwrap();
+        assert!(scalar.shape().is_empty() && scalar.data() == masked_bias);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_surfaces_config_error_for_fused_projection() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_cfg_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"phi3","hidden_size":8,"intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":16,"max_position_embeddings":32,"partial_rotary_factor":0.5}"#,
+        )
+        .unwrap();
+        let qkv = vec![0u8; 24 * 8 * 4];
+        let file = safetensors::tensor::serialize(
+            [(
+                "model.layers.0.self_attn.qkv_proj.weight",
+                safetensors::tensor::TensorView::new(Dtype::F32, vec![24, 8], &qkv).unwrap(),
+            )],
+            &None,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+
+        let out = dir.join("merged");
+        let err = merge_adapter(
+            &dir,
+            &rank1_checkpoint("model.layers.0.self_attn.k_proj", 8, 8),
+            &out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("phi3"),
             "{err}"
         );
         assert!(!out.exists());

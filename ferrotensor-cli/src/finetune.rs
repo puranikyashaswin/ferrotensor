@@ -221,9 +221,15 @@ fn why_not_merged(
             args.train_modules
         ))
     } else if model.config.model_type.as_deref() == Some("gpt2") {
-        Some("an adapter of a GPT-2 model cannot be merged".to_string())
+        Some(
+            "finetune does not merge a GPT-2 adapter; run `ferrotensor merge` afterwards"
+                .to_string(),
+        )
     } else if model.config.model_type.as_deref() == Some("phi3") {
-        Some("an adapter of a Phi-3 model cannot be merged".to_string())
+        Some(
+            "finetune does not merge a Phi-3 adapter; run `ferrotensor merge` afterwards"
+                .to_string(),
+        )
     } else if args.rank != 0 {
         Some(format!("rank {} saves nothing; rank 0 merges", args.rank))
     } else {

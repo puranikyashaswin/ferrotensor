@@ -678,9 +678,10 @@ and says on stderr which of the six stages begins:
   file, does not train on them, and measures the loss on them before and after.
   Without it (and without `--eval-data`) no rows are held out and every usable
   row (up to `--max-samples`) is trained on.
-- `--no-merge` stops after training. A pack file, `--train-modules` other than
-  `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
-  before, and one line says why no merged model is written.
+- `--no-merge` stops after training. A pack file and `--train-modules` other than
+  `lora` cannot be merged; `finetune` also does not merge a GPT-2 or Phi-3 model
+  (merge its saved adapter afterwards with `ferrotensor merge`). In each case it
+  trains as before, and one line says why no merged model is written.
 - A GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
   their MLP. `train` takes them.
 - A run that is stopped and continued with `--resume` ends with the same

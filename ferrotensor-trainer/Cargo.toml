@@ -28,3 +28,7 @@ half = "2"
 
 [lints]
 workspace = true
+
+[[example]]
+name = "greedy_ids"
+test = true

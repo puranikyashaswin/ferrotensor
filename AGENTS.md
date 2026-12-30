@@ -339,19 +339,28 @@ PiSSA adapter; `generate` with a
 prompt that encodes to no tokens or is longer than the model's context; `chat`
 refusing a tokenizer without a supported chat template or a message longer than the
 model's context; and `merge`
-refusing its input (a non-empty `--out`, a quantized base, an adapter that
-does not match the base); `export-gguf` refusing its input (an `--out` that
+refusing its input (a non-empty `--out`, a quantized base, an unsupported
+`model_type` including `gpt_neo`, `gpt_neox` and `opt`, an adapter that does not
+match the base or its `config.json` fused slice sizes, a `config.json` load error
+when merging a fused projection, an adapted weight with a zero dimension, or a
+non-finite weight value or f16 overflow); `export-gguf` refusing its input (an `--out` that
 exists, a `model_type` other than `gpt2`, `llama`, `mistral`, `phi3`, `qwen2` or
 `qwen3` (`lfm2` because llama.cpp's needs per-head query and key norms), a config `family_spec`
-refuses, `rope_type` `llama3` on a model other than `llama` and `mistral` (the builder runs it,
+refuses, `phi3` with `partial_rotary_factor` other than 1 or
+`num_attention_heads * head_dim != hidden_size`, `rope_type` `llama3` on a model other than `llama` and `mistral` (the builder runs it,
 llama.cpp reads the factors for `llama` only), a
 `sliding_attention` entry in the `layer_types` of a `qwen3` config, an activation
 other than the one llama.cpp runs (SiLU, and `gelu_new` in its three names for `gpt2`;
 `pack` refuses it too), a bias other than those of `gpt2` and the query, key and value biases of a
-`qwen2` model, a quantized base, a tokenizer that
+`qwen2` model, a quantized base, a missing required tensor (including `lm_head.weight`
+when `tie_word_embeddings` is false and the query, key and value biases of `qwen2`), a
+tensor whose shape disagrees with `config.json` or has a zero dimension, an extra tensor
+`config.json` does not describe, a non-finite weight value or f16 overflow (found while
+writing, removing the unfinished temporary file), a tokenizer that
 is neither byte-level BPE with the GPT-2, SmolLM, Qwen2 or Llama 3 pre-tokenizer nor SentencePiece in
 the form of TinyLlama or Mistral v0.3, a `model.ignore_merges` that llama.cpp reads otherwise,
-an added token with `lstrip` or `single_word`, or with `rstrip` where the set is not that of Phi-3, an adapter that
+an added token with `lstrip` or `single_word`, or with `rstrip` where the set is not that of Phi-3,
+`add_bos_token: true` with no BOS token id, an adapter that
 does not match the base; with `--adapter-only`, which writes the adapter
 alone, a scaled RoPE, a sliding window, an activation, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or

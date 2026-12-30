@@ -308,7 +308,7 @@ def compare_reply(reference, program):
             )
         for token, candidates in zip(got, steps):
             step_where = f"token {done + 1}"
-            ours = _finite_map(dict(top[done]), "reference", step_where, CannotRun)
+            ours = dict(top[done])
             if token == ids[done]:
                 if candidates:
                     shared = ours.keys() & candidates.keys()
