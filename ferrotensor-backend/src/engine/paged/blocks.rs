@@ -28,7 +28,8 @@ impl BlockShape {
     pub(super) fn of(group: usize, head_dim: usize) -> Option<Self> {
         let whole = |n: u32, by: u32| n > 0 && by.is_multiple_of(n);
         let (group, head_dim) = (u32::try_from(group).ok()?, u32::try_from(head_dim).ok()?);
-        let takes = whole(group, VECTORS) && matches!(head_dim, 64 | 128);
+        // MEASURING ONLY: 7 heads leave 4 of the 32 vectors empty.
+        let takes = (whole(group, VECTORS) || group == 7) && matches!(head_dim, 64 | 128);
         takes.then_some(Self { group, head_dim })
     }
 
@@ -271,11 +272,11 @@ pub(super) mod tests {
         let capabilities = naga::valid::Capabilities::COOPERATIVE_MATRIX
             | naga::valid::Capabilities::SHADER_FLOAT16
             | naga::valid::Capabilities::IMMEDIATES;
-        for (group, head_dim) in [(16, 128), (4, 128), (1, 64), (32, 64), (8, 128)] {
+        for (group, head_dim) in [(16, 128), (4, 128), (1, 64), (32, 64), (8, 128), (7, 128)] {
             let Some(shape) = BlockShape::of(group, head_dim) else {
                 panic!("{group} heads of {head_dim}");
             };
-            assert_eq!(shape.rows() as usize * group, 32);
+            assert_eq!(shape.rows() as usize, 32 / group);
             assert!(shape.workgroup_bytes() <= 32 * 1024);
             let src = shape.source();
             assert!(!src.contains('%') || !src.contains("%PB_"), "{src}");

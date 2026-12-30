@@ -1289,6 +1289,9 @@ mod tests {
             (32, 8, 64, None),
             (32, 2, 128, None),
             (32, 8, 128, Some(16)),
+            (28, 4, 128, None),
+            (28, 4, 128, Some(16)),
+            (7, 1, 64, None),
         ] {
             if !super::paged_blocks_enabled(
                 std::env::var("FERROTENSOR_PAGED_BLOCKS").ok().as_deref(),
@@ -1384,8 +1387,13 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn one_question_far_into_a_long_sequence_has_one_answer() {
+        one_answer((32, 8, 128));
+        one_answer((28, 4, 128));
+    }
+
+    fn one_answer(shape: (usize, usize, usize)) {
         const PAGES: usize = 140;
-        let shape @ (heads, kv_heads, head_dim) = (32usize, 8usize, 128usize);
+        let (heads, kv_heads, head_dim) = shape;
         let ctx = pollster::block_on(crate::WgpuContext::new());
         let Some(engine) = crate::ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
             return;

@@ -212,6 +212,85 @@ fn check(what: &str, gpu: &Gpu, model: &dyn PagedModel, whole: Whole<'_>, vocab:
     }
 }
 
+/// The tiny Llama with the heads of Qwen2.5-7B, 28 on 4 with 128 values each.
+fn write_seven_to_one(dir: &Path) {
+    let (heads, kv_heads, head_dim) = (28, 4, 128);
+    let mut weights = common::tiny_llama_weights();
+    for l in 0..common::LAYERS {
+        for (i, (name, shape)) in [
+            ("q_proj", [heads * head_dim, HIDDEN]),
+            ("k_proj", [kv_heads * head_dim, HIDDEN]),
+            ("v_proj", [kv_heads * head_dim, HIDDEN]),
+            ("o_proj", [HIDDEN, heads * head_dim]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seed = 900 + (10 * l + i) as u64;
+            let values = pseudo_random(shape[0] * shape[1], seed, 0.2);
+            let name = format!("model.layers.{l}.self_attn.{name}.weight");
+            weights.insert(name, (shape.to_vec(), values));
+        }
+    }
+    common::write_tiny_llama(dir, &weights);
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    config["num_attention_heads"] = heads.into();
+    config["num_key_value_heads"] = kv_heads.into();
+    config["head_dim"] = head_dim.into();
+    std::fs::write(path, config.to_string()).unwrap();
+}
+
+/// MEASURING ONLY: the logits of a model with 7 query heads on a KV head, read with the
+/// block kernel (or its emulated form), against a whole pass on a plain engine. Run it
+/// alone: it sets FERROTENSOR_PAGED_BLOCKS.
+#[test]
+#[ignore = "needs a GPU"]
+fn seven_heads_on_one_get_the_logits_of_a_whole_pass() {
+    let dir = common::TempDir::new("paged-seven");
+    write_seven_to_one(dir.path());
+    let plain = common::gpu();
+    let engine = ferrotensor_backend::ComputeEngine::new_coop_sixteen_or_emulated(&plain.ctx);
+    let coop = Gpu {
+        ctx: plain.ctx.clone(),
+        engine: std::sync::Arc::new(engine.expect("cooperative matrices or their emulation")),
+    };
+    let model = common::build_model(&plain, dir.path(), None, false);
+    let whole = |ids: &[u32]| read(&plain, &model.forward_last_row(&plain.engine, ids, 0, None));
+    let prompts: Vec<Vec<u32>> = [201, 330, 67, 518]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| ids(n, 60 + i as u64, VOCAB))
+        .collect();
+    for chunk in [256, 77, 5] {
+        let mut errors = Vec::new();
+        let mut replies = Vec::new();
+        for blocks in ["0", "1"] {
+            std::env::set_var("FERROTENSOR_PAGED_BLOCKS", blocks);
+            let limits = CacheLimits {
+                bytes: 256 << 20,
+                context: 600,
+                chunk,
+                dtype: DType::FP16,
+                max_states: None,
+            };
+            let mut cache = Conversations::new(&model, &coop.engine, limits).unwrap();
+            let on = (&coop, &model as &dyn PagedModel, &whole as Whole<'_>);
+            let (got, _, worst) = side_by_side(on, &mut cache, &prompts, chunk);
+            eprintln!(
+                "7 to 1, parts of {chunk}, blocks {blocks}: within {worst:.3e} of a whole pass"
+            );
+            assert!(worst < 1e-2, "parts of {chunk}, blocks {blocks}: {worst}");
+            errors.push(worst);
+            replies.push(got);
+        }
+        // Another kernel rounds in another way: an equal error means that it did not run.
+        assert_ne!(errors[0], errors[1], "the block kernel did not run");
+        assert_eq!(replies[0], replies[1]);
+    }
+}
+
 /// The attention of every layer.
 fn attentions(model: &mut Lfm2Model) -> impl Iterator<Item = &mut Attention> {
     model.layers.iter_mut().filter_map(|l| match &mut l.op {
