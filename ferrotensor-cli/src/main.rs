@@ -26,6 +26,7 @@ mod classify;
 mod csv_rows;
 mod disk_room;
 mod dpo;
+mod eval_generate;
 mod eval_tasks;
 mod export_gguf;
 mod finetune;
@@ -362,6 +363,10 @@ enum Task {
     /// choice, its log probability after the context and whether it is the
     /// greedy one. No chat template; --seq-len is not used.
     Choices,
+    /// `eval` only: write a greedy answer to each prompt. JSONL
+    /// `{id, context, until, max_new_tokens}`. No chat template; --seq-len is
+    /// not used.
+    Generate,
 }
 
 impl Task {
@@ -371,6 +376,7 @@ impl Task {
             Self::Pretrain => "pretrain",
             Self::Dpo => "dpo",
             Self::Choices => "choices",
+            Self::Generate => "generate",
         }
     }
 }
@@ -1894,6 +1900,9 @@ fn load_dataset_with_family(
         (Task::Choices, _) => {
             return Err(unmet(CHOICES_IS_EVAL_ONLY))
         }
+        (Task::Generate, _) => {
+            return Err(unmet(GENERATE_IS_EVAL_ONLY))
+        }
         (Task::Pretrain, "bin") => match &args.loss_mask {
             Some(mask_path) => {
                 let tokens = TextDataset::read_token_bin(path)?;
@@ -1951,6 +1960,9 @@ fn load_dataset_with_family(
 
 /// Why `train` and `finetune` refuse `--task choices`.
 const CHOICES_IS_EVAL_ONLY: &str = "--task choices scores answers and is for eval only";
+
+/// Why `train` and `finetune` refuse `--task generate`.
+const GENERATE_IS_EVAL_ONLY: &str = "--task generate writes answers and is for eval only";
 
 fn load_json_sft(
     path: &Path,
@@ -2139,6 +2151,9 @@ fn dpo_eval_line(
 }
 
 async fn eval(args: EvalArgs) -> Result<()> {
+    if args.data.task == Task::Generate {
+        return eval_generate::eval(&args).await;
+    }
     if args.data.task == Task::Choices {
         return eval_tasks::eval(&args).await;
     }
@@ -3278,6 +3293,9 @@ async fn train_with_options(
     }
     if args.data.task == Task::Choices {
         return Err(unmet(CHOICES_IS_EVAL_ONLY));
+    }
+    if args.data.task == Task::Generate {
+        return Err(unmet(GENERATE_IS_EVAL_ONLY));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
     pretrain::check_muon(args.optimizer, &args.muon, args.lr)?;
