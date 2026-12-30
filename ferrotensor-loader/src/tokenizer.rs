@@ -1324,6 +1324,7 @@ fn config_eos_token_ids_from(text: &str) -> Vec<u32> {
 ///
 /// `temperature <= 0` means greedy decoding. `top_k == 0` and
 /// `top_p >= 1` disable the respective filters.
+#[derive(Clone)]
 pub struct Sampler {
     /// Softmax temperature.
     pub temperature: f32,

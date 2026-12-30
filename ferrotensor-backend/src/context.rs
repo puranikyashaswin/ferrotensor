@@ -221,6 +221,89 @@ pub struct WgpuContext {
     clock_hold: OnceLock<ClockHold>,
 }
 
+/// Why GPU work failed: the first error that wgpu's error scopes caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuFault {
+    /// What wgpu says about it.
+    pub message: String,
+    /// Whether the device refused memory, whatever other errors followed from it.
+    pub memory_refused: bool,
+}
+
+impl GpuFault {
+    fn first(
+        validation: Option<wgpu::Error>,
+        internal: Option<wgpu::Error>,
+        out_of_memory: Option<wgpu::Error>,
+    ) -> Result<(), Self> {
+        let memory_refused = out_of_memory.is_some();
+        match validation.or(internal).or(out_of_memory) {
+            Some(error) => Err(Self {
+                message: error.to_string(),
+                memory_refused,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for GpuFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GpuFault {}
+
+/// The open error scopes of a thread; see [`WgpuContext::watch_errors`].
+pub struct ErrorWatch<'a> {
+    device: &'a Device,
+    /// For validation, internal and out-of-memory errors: wgpu wants the scope opened last
+    /// closed first, and an array drops its first element first.
+    scopes: Option<[wgpu::ErrorScopeGuard; 3]>,
+}
+
+fn open_error_scopes(device: &Device) -> [wgpu::ErrorScopeGuard; 3] {
+    let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    [validation, internal, out_of_memory]
+}
+
+impl ErrorWatch<'_> {
+    /// The errors since the watch began or was last read. wgpu reports an error in the call
+    /// that fails, so this does not wait for the GPU.
+    ///
+    /// # Errors
+    /// The first of them.
+    pub fn read(&mut self) -> Result<(), GpuFault> {
+        let errors = self.close();
+        self.scopes = Some(open_error_scopes(self.device));
+        errors
+    }
+
+    /// As [`read`](Self::read), and ends the watch.
+    ///
+    /// # Errors
+    /// The first error since the last read.
+    pub fn finish(mut self) -> Result<(), GpuFault> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<(), GpuFault> {
+        let Some([validation, internal, out_of_memory]) = self.scopes.take() else {
+            return Ok(());
+        };
+        let validation = pollster::block_on(validation.pop());
+        let internal = pollster::block_on(internal.pop());
+        GpuFault::first(
+            validation,
+            internal,
+            pollster::block_on(out_of_memory.pop()),
+        )
+    }
+}
+
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
 /// encoded into it.
 #[derive(Default)]
@@ -1230,17 +1313,28 @@ impl WgpuContext {
     // error. wgpu panics on an error that no scope catches, so a kernel built
     // at run time needs both scopes to fall back instead of ending the process.
     pub fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
-        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let value = build();
-        // wgpu requires the innermost scope to be popped first.
-        let validation_error = pollster::block_on(validation.pop());
-        let internal_error = pollster::block_on(internal.pop());
-        let oom_error = pollster::block_on(oom.pop());
-        match validation_error.or(internal_error).or(oom_error) {
-            Some(e) => Err(e.to_string()),
-            None => Ok(value),
+        self.catch_faults(build).map_err(|fault| fault.message)
+    }
+
+    /// As [`catch_errors`](Self::catch_errors), but the error also says whether the
+    /// device refused memory.
+    ///
+    /// # Errors
+    ///
+    /// The first error that `work` raised.
+    pub fn catch_faults<T>(&self, work: impl FnOnce() -> T) -> Result<T, GpuFault> {
+        let errors = self.watch_errors();
+        let value = work();
+        errors.finish()?;
+        Ok(value)
+    }
+
+    /// Collects the errors of the GPU work this thread records from now on, for
+    /// work whose errors are needed before all of it is done.
+    pub fn watch_errors(&self) -> ErrorWatch<'_> {
+        ErrorWatch {
+            device: &self.device,
+            scopes: Some(open_error_scopes(&self.device)),
         }
     }
 
@@ -1313,6 +1407,40 @@ impl WgpuContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_says_whether_memory_was_refused() {
+        let source = || Box::new(std::io::Error::other("source"));
+        let invalid = || wgpu::Error::Validation {
+            source: source(),
+            description: "a buffer is invalid".into(),
+        };
+        let refused = || wgpu::Error::OutOfMemory { source: source() };
+        let memory_refused = |validation, memory| {
+            let caught = GpuFault::first(validation, None, memory);
+            caught.map_err(|fault| fault.memory_refused)
+        };
+        assert_eq!(memory_refused(None, Some(refused())), Err(true));
+        assert_eq!(memory_refused(Some(invalid()), Some(refused())), Err(true));
+        assert_eq!(memory_refused(Some(invalid()), None), Err(false));
+        assert_eq!(memory_refused(None, None), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_error_watch_reports_each_error_once() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let mut errors = ctx.watch_errors();
+        assert_eq!(errors.read(), Ok(()));
+        drop(crate::UnifiedTensor::empty_unpooled(
+            &ctx,
+            &[too_large],
+            crate::DType::FP32,
+        ));
+        assert!(errors.read().is_err_and(|fault| !fault.memory_refused));
+        assert_eq!(errors.finish(), Ok(()));
+    }
 
     #[test]
     fn submit_limits_take_a_positive_integer_from_the_environment() {
