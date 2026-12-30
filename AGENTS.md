@@ -180,6 +180,10 @@ See
   `{"id": ..., "context": ..., "choices": [...]}` object per line. No chat
   template. See
   [Multiple choice](ferrotensor-cli/README.md#multiple-choice-eval---task-choices).
+- Prompts to answer (`--task generate`, `eval` only): `.jsonl`, one
+  `{"id": ..., "context": ...}` object per line with an optional `"until"`
+  (stop texts) and `"max_new_tokens"`. No chat template. See
+  [Written answers](ferrotensor-cli/README.md#written-answers-eval---task-generate).
 - Preferences (`--task dpo`, with `train` and `eval`): `.jsonl`, one
   `{"prompt": ..., "chosen": ..., "rejected": ...}` object per line with an
   optional `"system"`, or a `.json` array of them. Wrapped in the chat template
@@ -200,7 +204,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array; with `--task pretrain` the plan for `pretrain`: `task`, `parameters`, `shape`, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `needed_budget_mib`, `margin`, `fits`, `train_command`, `notes`, and no `model` key |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key, then `base_model` (hub id, or the name of the directory), `revision` (the commit; null when the model did not come from the hub), `data_sha256`, `merged` (the merged model directory, or null), `model_card` (its `README.md`, or null) and, only when `merged` is null, `not_merged` (why) |
 | `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data` or `--hold-out`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses; a `train`, `finetune` or `pretrain` run that SIGTERM or SIGUSR1 stopped after saving has, in place of all of these, only `preempted` (`SIGTERM` or `SIGUSR1`), `step` (optimizer steps done), `saved` (the file it wrote) and `resume` (how to continue) |
-| `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file; with `--task choices`, instead of one object, one per item and line: `id` (as in the data) and `choices`, per answer `logprob` (the sum over its tokens), `greedy` and `tokens` |
+| `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file; with `--task choices`, instead of one object, one per item and line: `id` (as in the data) and `choices`, per answer `logprob` (the sum over its tokens), `greedy` and `tokens`; with `--task generate`, also one per item and line: `id`, `text`, `prompt_tokens`, `new_tokens` and `stopped` (`text`, `token` or `length`) |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses`; with `--fast` also `fast`: `weight_late` and `weight_left_out` (the share of the routing weight whose experts were added a layer late or not at all), `mb_read_per_token` and `passes` (`rows`, `passes`, `tokens`, `tokens_per_pass`, `ms_per_pass`, `ms_gpu_wait_per_pass`, `ms_drafts_per_pass`, and for the guesses of the `head` and those by `copy`: `passes`, `ran`, `judged` and `right` per depth) |
 | `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn); with `--fast` also `fast`, as for `generate` |
@@ -556,20 +560,32 @@ overflow) and reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
-splits K, and the attention forward pass, on tiny shapes. The verdict is
-stored in `coop-check.txt` next to the autotune cache file. A failure turns the
-kernels off with one warning on stderr, and later runs on that driver skip them
-without a recheck. `ferrotensor info --json` reports `coop_default` (`on`,
-`off`, `forced`, or `refused by self-check`), and `info --check` runs the same
-checks and reports each one.
+splits K, and (when cooperative flash attention is on) the attention forward
+pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+autotune cache file. Optional quantized and MoE cooperative checks store their
+separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
+they run at startup during the first-use check; with the variable unset,
+quantized/MoE cooperative routing stays off in all CLI commands (no command
+calls `ComputeEngine::enable_inference_coop_quant` yet) so those checks do not
+run unless a library caller opts in via `enable_inference_coop_quant`, in which
+case they run lazily on first quantized cooperative dispatch. A failure there
+turns off only quantized/MoE cooperative routing while leaving core f16 kernels
+on. A core failure turns the kernels off with one warning on stderr, and later runs
+on that driver skip them without a recheck. `ferrotensor info --json` reports
+`coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
+`info --check` runs the checks for kernels that are switched on (omitting
+flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
+running quantized/MoE checks if the first-use check refused them) and reports
+each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
 too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
 built, sends them there where those kernels run; any other value counts as
 off. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
-the sums are f32; a value past the f16 range is clamped, counted as above and
-marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
+the sums are f32; a value past the f16 range is clamped, counted as above, and
+marks its overflowing output row with a NaN (or every row of its output tile
+when a decoded weight overflows). The doc comment of `COOP_QUANT_ENV` in
 `ferrotensor-backend/src/engine/coop/mod.rs` states the error bound that
 `tests/gpu_coop.rs` checks. Those tests skip on an adapter without the
 matrices.
@@ -635,7 +651,11 @@ warning.
   `FERROTENSOR_FAMILY_FIXTURES` (CI sets it) and skip with a message when it
   is unset.
   The Qwen4 tests read one family of variables and skip with a message when
-  the one they need is unset: `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
+  the one they need is unset (in `ferrotensor-backend/tests/gpu_qwen4_moe.rs`,
+  `FERROTENSOR_REQUIRE_FIXTURES=1` turns a missing fixture into a failure,
+  which CI sets in `gpu-qwen4`; the other Qwen4 test
+  suites still skip when their variable is unset):
+  `FERROTENSOR_QWEN4_TINY_FIXTURE` (the tiny
   random checkpoint with its transformers reference: `config.json`,
   `model.safetensors` and one `.npy` file per array),
   `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with

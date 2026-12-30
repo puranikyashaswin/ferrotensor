@@ -159,16 +159,16 @@ fn ep_store(r: u32, col: u32, acc: f32) {{
     )
 }
 
-/// The statement that poisons the first element of the workgroup's output
-/// tile (`m0`, `n0`, `base`, `m` and `n` are in scope) when an `a` value
-/// overflowed f16.
+/// The statement that poisons element `(r, n0)` of the workgroup's output tile
+/// (`r`, `n0`, `base`, `m` and `n` are in scope) when a staged value affecting
+/// row `r` overflowed f16.
 pub(in crate::engine) fn poison(kind: EpilogueKind) -> &'static str {
     match kind {
         EpilogueKind::AlphaBeta | EpilogueKind::Residual => {
-            "c[base + m0 * n + n0] = bitcast<f32>(0x7fc00000u);"
+            "c[base + r * n + n0] = bitcast<f32>(0x7fc00000u);"
         }
-        EpilogueKind::ColumnSplit { .. } => "ep_put(m0, n0, bitcast<f32>(0x7fc00000u));",
-        EpilogueKind::SwiGluBackward => "c[m0 * 2u * n + n0] = bitcast<f32>(0x7fc00000u);",
+        EpilogueKind::ColumnSplit { .. } => "ep_put(r, n0, bitcast<f32>(0x7fc00000u));",
+        EpilogueKind::SwiGluBackward => "c[r * 2u * n + n0] = bitcast<f32>(0x7fc00000u);",
     }
 }
 

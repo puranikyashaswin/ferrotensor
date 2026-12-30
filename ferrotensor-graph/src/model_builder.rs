@@ -3,16 +3,19 @@
 //! Loads Hugging Face safetensors checkpoints of three families into the same
 //! decoder structure, with optional LoRA adapters:
 //!
-//! * **Llama-style** (`model_type` `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`,
-//!   such as SmolLM2, TinyLlama, Qwen2.5, Qwen3): every block is RoPE grouped-query
-//!   attention plus a SwiGLU MLP; weights named `self_attn.{q,k,v,o}_proj`,
-//!   `mlp.{gate,up,down}_proj`, `input_layernorm`, `post_attention_layernorm`
-//!   and `model.norm`. A projection with a `<name>.bias` tensor (Qwen2) gets
-//!   that bias. When a checkpoint has `self_attn.q_norm` / `self_attn.k_norm`
-//!   (Qwen3), they are loaded as per-head query/key norms
-//!   ([`Attention::q_norm`]). Mistral and Qwen2 sliding-window attention is
-//!   applied per layer ([`Attention::window`]). Config features the forward
-//!   pass lacks are refused ([`family_spec`]).
+//! * **Llama-style** (`model_type` `granite`, `llama`, `mistral`, `phi3`, `qwen2`,
+//!   `qwen3`, `smollm3`, such as SmolLM2, SmolLM3, TinyLlama, Qwen2.5, Qwen3, Granite): every block
+//!   is RoPE grouped-query attention plus a SwiGLU MLP; weights named
+//!   `self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, `input_layernorm`,
+//!   `post_attention_layernorm` and `model.norm`. A projection with a
+//!   `<name>.bias` tensor (Qwen2) gets that bias. When a checkpoint has
+//!   `self_attn.q_norm` / `self_attn.k_norm` (Qwen3), they are loaded as
+//!   per-head query/key norms ([`Attention::q_norm`]). Mistral, Phi-3 and
+//!   Qwen2 sliding-window attention is applied per layer
+//!   ([`Attention::window`]). Granite applies `embedding_multiplier`,
+//!   `residual_multiplier`, `attention_multiplier` and `logits_scaling`. SmolLM3
+//!   has layers without RoPE ([`Attention::rope`]). Config
+//!   features the forward pass lacks are refused ([`family_spec`]).
 //! * **LFM2** (see [`family_spec`]): blocks are short convolutions or
 //!   attention, named `operator_norm`, `ffn_norm`, `feed_forward.w{1,2,3}`,
 //!   with the final norm stored as `model.embedding_norm`.
@@ -26,6 +29,25 @@
 //!   code that matches adapter names to checkpoint tensors (`merge`) does
 //!   not find a weight with the wrong layout. The `attn.bias` and
 //!   `attn.masked_bias` buffers of old checkpoints are never read.
+//! * **GPT-Neo** (`model_type` `gpt_neo`, see [`family_spec`]): LayerNorm with
+//!   a bias, learned position embeddings, no RoPE, unscaled attention scores
+//!   (`1.0`), per-layer global or local causal attention, standard `[out, in]`
+//!   weights named `attn.attention.{q_proj,k_proj,v_proj}` (no bias),
+//!   `attn.attention.out_proj` (with bias) and `mlp.{c_fc,c_proj}` (with bias),
+//!   and optional `transformer.` prefix. The `attn.attention.bias` and
+//!   `attn.attention.masked_bias` buffers are never read.
+//! * **GPT-NeoX** (`model_type` `gpt_neox`, see [`family_spec`]): LayerNorm
+//!   with a bias, partial RoPE, optional parallel attention and MLP residuals,
+//!   head-interleaved `attention.query_key_value` split into `q_proj`, `k_proj`
+//!   and `v_proj` at load time, `attention.dense`, plain `mlp.{dense_h_to_4h,
+//!   dense_4h_to_h}`, optional `gpt_neox.` prefix, and `embed_out.weight` or
+//!   `lm_head.weight` head (untied by default). The `attention.bias`,
+//!   `attention.masked_bias` and `attention.rotary_emb.inv_freq` buffers are
+//!   never read.
+//! * **OPT** (`model_type` `opt`, see [`family_spec`]): LayerNorm with a bias,
+//!   learned position embeddings with fixed offset 2 (`max_position_embeddings + 2`
+//!   rows), no RoPE, separate `self_attn.{q,k,v,out}_proj` and plain
+//!   `{fc1,fc2}` projections with optional biases, and optional `model.` prefix.
 //!
 //! Base weights are frozen ([`Tensor::frozen`]) unless
 //! [`Lfm2ModelBuilder::with_trainable_base`] is set, so LoRA training skips
@@ -42,8 +64,11 @@ use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
 use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
-use ferrotensor_backend::{ComputeEngine, DType, RopeFreqs, UnifiedTensor, WgpuContext};
+use ferrotensor_backend::{
+    ComputeEngine, DType, RopeFreqs, StoredFloat, UnifiedTensor, WgpuContext,
+};
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
+use safetensors::Dtype;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -69,7 +94,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
         "attn" | "attention" => &["self_attn"],
-        "mlp" => &[".mlp.", ".feed_forward."],
+        "mlp" => &[".mlp.", ".feed_forward.", ".fc1.", ".fc2."],
         "head" => &["lm_head"],
         other => return name.contains(other),
     };
@@ -566,10 +591,51 @@ impl<'a> Lfm2ModelBuilder<'a> {
         }
     }
 
+    /// The frozen f16 weight `name` of a safetensors file, transposed and
+    /// rounded straight from the bytes of the file. `None` when this build
+    /// stores it another way or the file holds something else than a float
+    /// matrix, so the caller reads it as f32.
+    fn upload_stored_linear(&self, name: &str) -> Result<Option<UnifiedTensor>> {
+        if self.linear_dtype() != DType::FP16 || self.weights.pack().is_some() {
+            return Ok(None);
+        }
+        let Some(meta) = self.weights.get_tensor_info(name).map_err(|e| {
+            BuildError::Other(format!("cannot read {name} from the checkpoint: {e}"))
+        })?
+        else {
+            return Ok(None);
+        };
+        let stored = match meta.dtype {
+            Dtype::F32 => StoredFloat::F32,
+            Dtype::F16 => StoredFloat::F16,
+            Dtype::BF16 => StoredFloat::BF16,
+            _ => return Ok(None),
+        };
+        let [rows, cols] = meta.shape[..] else {
+            return Ok(None);
+        };
+        let logical = [cols, rows];
+        if self.q8_for(&logical) || self.q4_for(name, &logical).is_some() {
+            return Ok(None);
+        }
+        let mut uploaded = None;
+        self.weights
+            .read_bytes(name, |bytes, _| {
+                uploaded = Some(UnifiedTensor::from_stored_transposed(
+                    &self.ctx, bytes, stored, rows, cols,
+                ));
+            })
+            .map_err(|e| BuildError::Other(format!("failed to load weight {name}: {e}")))?;
+        Ok(uploaded)
+    }
+
     /// Load a PyTorch `[out, in]` weight transposed to `[in, out]`.
     fn load_linear_weight_tensor(&self, prefix: &str) -> Result<Tensor> {
         let name = format!("{prefix}.weight");
         if let Some(weight) = self.upload_packed_linear(&name)? {
+            return Ok(self.wrap(weight));
+        }
+        if let Some(weight) = self.upload_stored_linear(&name)? {
             return Ok(self.wrap(weight));
         }
         let (data, shape) = self.read(&name)?;
@@ -812,20 +878,26 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
     fn build_mlp(&self, spec: &FamilySpec, prefix: &str, seed: u64) -> Result<MLP> {
         let [gate, up, down] = spec.names.mlp_proj;
-        let (gate_proj, up_proj) = if self.has(&format!("{prefix}.{gate}.weight"))? {
+        let (gate_proj, up_proj) = if !spec.gated_mlp {
             (
-                self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?,
+                None,
+                self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
+            )
+        } else if self.has(&format!("{prefix}.{gate}.weight"))? {
+            (
+                Some(self.build_linear(&format!("{prefix}.{gate}"), gate, seed)?),
                 self.build_linear(&format!("{prefix}.{up}"), up, seed)?,
             )
         } else if self.has(&format!("{prefix}.gate_up_proj.weight"))? {
-            self.build_fused_gate_up(prefix, [gate, up], seed)?
+            let (gate_proj, up_proj) = self.build_fused_gate_up(prefix, [gate, up], seed)?;
+            (Some(gate_proj), up_proj)
         } else {
             return Err(BuildError::Other(format!(
                 "missing MLP projections: neither {prefix}.{gate}.weight nor {prefix}.gate_up_proj.weight found"
             )));
         };
         Ok(MLP {
-            gate_proj: Some(gate_proj),
+            gate_proj,
             up_proj,
             down_proj: self.build_linear(&format!("{prefix}.{down}"), down, seed)?,
             act: spec.act,
@@ -851,10 +923,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "num_attention_heads ({n_heads}) must be a positive multiple of num_key_value_heads ({num_kv_heads})"
             )));
         }
-        if head_dim > 128 || !head_dim.is_multiple_of(2) {
-            return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
-            )));
+        let rope = spec.positions == Positions::Rope;
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(if rope {
+                format!(
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                )
+            } else {
+                format!(
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                )
+            }));
         }
         if self.has(&format!("{prefix}.q_layernorm.weight"))? {
             return Err(BuildError::Other(
@@ -864,10 +943,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let [q_name, k_name, v_name, o_name] = spec.names.attn_proj;
         let [q_norm, k_norm] = spec.names.head_norms;
 
+        let has_rope = spec.has_rope(layer_idx);
         let rope_theta = spec.rope_theta;
         // The table is built once per layer; it is `head_dim / 2` floats.
         let rope_inv_freq = spec
             .rope
+            .filter(|_| has_rope)
             .map(|scaling| {
                 RopeFreqs::new(&self.ctx, &scaling.inv_freq(head_dim, rope_theta), head_dim)
             })
@@ -901,6 +982,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             o_proj: self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?,
             n_heads,
             head_dim,
+            rotary_dim: spec.rotary_dim(head_dim),
             num_kv_heads,
             dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
             rope_theta: rope_theta as f32,
@@ -908,7 +990,8 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: self.build_head_norm(&format!("{prefix}.{q_norm}"), head_dim)?,
             k_norm: self.build_head_norm(&format!("{prefix}.{k_norm}"), head_dim)?,
             window: spec.window(layer_idx),
-            rope: true,
+            attention_scale: spec.attention_scale,
+            rope: has_rope,
             fused: FusedSlot::default(),
         })
     }
@@ -1027,6 +1110,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )?,
             n_heads,
             head_dim,
+            rotary_dim: head_dim,
             num_kv_heads: n_heads,
             dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
             rope_theta: spec.rope_theta as f32,
@@ -1034,6 +1118,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             q_norm: None,
             k_norm: None,
             window: None,
+            attention_scale: None,
             rope: false,
             fused: FusedSlot::default(),
         };
@@ -1069,13 +1154,173 @@ impl<'a> Lfm2ModelBuilder<'a> {
             op: Lfm2LayerOp::Attention(attention),
             ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
             mlp,
+            residual_scale: 1.0,
+            parallel_residual: false,
         })
     }
 
-    /// The learned position table `{ckpt_prefix}wpe.weight`, `[positions, hidden]`,
-    /// as an f32 tensor.
-    fn load_positions(&self, ckpt_prefix: &str) -> Result<Tensor> {
-        let name = format!("{ckpt_prefix}wpe.weight");
+    /// One GPT-NeoX block. `ckpt_prefix` is `gpt_neox.` or empty, and the
+    /// weights are named `model.layers.N....` inside the model.
+    fn build_gpt_neox_layer(
+        &self,
+        spec: &FamilySpec,
+        ckpt_prefix: &str,
+        layer_idx: usize,
+    ) -> Result<Lfm2Block> {
+        let names = &spec.names;
+        let ckpt = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
+        let own_attn = format!("model.layers.{layer_idx}.self_attn");
+        let seed = layer_idx as u64 + 1;
+        let hidden = self.config.hidden_size;
+        let n_heads = self.config.num_attention_heads;
+        if n_heads == 0 || !hidden.is_multiple_of(n_heads) {
+            return Err(BuildError::Other(format!(
+                "hidden_size ({hidden}) must be a positive multiple of num_attention_heads ({n_heads})"
+            )));
+        }
+        let head_dim = self.config.head_dim.unwrap_or(hidden / n_heads);
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        if n_heads * head_dim != hidden {
+            return Err(BuildError::Other(format!(
+                "num_attention_heads ({n_heads}) * head_dim ({head_dim}) must equal hidden_size ({hidden}) for GPT-NeoX"
+            )));
+        }
+        let rotary_dim = spec.rotary_dim(head_dim);
+        let use_attn_bias = self.config.attention_bias.unwrap_or(true);
+
+        let attn_ckpt = format!("{ckpt}.{}", names.attn);
+        let qkv_prefix = format!("{attn_ckpt}.query_key_value");
+        self.reject_pre_quantized(&qkv_prefix)?;
+        let qkv_weight_name = format!("{qkv_prefix}.weight");
+        let (qkv_data, qkv_shape) = self.read(&qkv_weight_name)?;
+        let [rows, cols] = qkv_shape[..] else {
+            return Err(BuildError::Other(format!(
+                "{qkv_weight_name} must be 2-D, got {qkv_shape:?}"
+            )));
+        };
+        if rows != 3 * hidden || cols != hidden {
+            return Err(BuildError::Other(format!(
+                "{qkv_weight_name} has shape {qkv_shape:?}, expected [{}, {hidden}]",
+                3 * hidden
+            )));
+        }
+        let qkv_bias = if use_attn_bias {
+            self.read_optional_bias(&qkv_prefix, 3 * hidden)?
+        } else {
+            None
+        };
+        let [q_w, k_w, v_w] = split_head_interleaved_qkv(&qkv_data, n_heads, head_dim, hidden);
+        let [q_b, k_b, v_b] = match qkv_bias {
+            Some(ref bias) => {
+                let [qb, kb, vb] = split_head_interleaved_qkv(bias, n_heads, head_dim, 1);
+                [Some(qb), Some(kb), Some(vb)]
+            }
+            None => [None, None, None],
+        };
+        let q_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.q_proj.weight"),
+            &q_w,
+            hidden,
+            hidden,
+            q_b.as_deref(),
+            "query_key_value.q_proj",
+            seed,
+        )?;
+        let k_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.k_proj.weight"),
+            &k_w,
+            hidden,
+            hidden,
+            k_b.as_deref(),
+            "query_key_value.k_proj",
+            seed,
+        )?;
+        let v_proj = self.build_linear_from_rows(
+            &format!("{own_attn}.v_proj.weight"),
+            &v_w,
+            hidden,
+            hidden,
+            v_b.as_deref(),
+            "query_key_value.v_proj",
+            seed,
+        )?;
+
+        let dense_prefix = format!("{attn_ckpt}.dense");
+        self.reject_pre_quantized(&dense_prefix)?;
+        let dense_weight = self.load_linear_weight_tensor(&dense_prefix)?;
+        let dense_bias = if use_attn_bias {
+            self.read_optional_bias(&dense_prefix, hidden)?
+                .map(|b| self.wrap(UnifiedTensor::new(&self.ctx, &b, &[hidden])))
+        } else {
+            None
+        };
+        let o_proj = Linear {
+            bias: dense_bias,
+            ..self.maybe_add_lora(Linear::new(dense_weight), "attention.dense", seed)
+        };
+
+        let rope_inv_freq = spec
+            .rope
+            .map(|scaling| {
+                RopeFreqs::new(
+                    &self.ctx,
+                    &scaling.inv_freq(rotary_dim, spec.rope_theta),
+                    rotary_dim,
+                )
+            })
+            .transpose()
+            .map_err(|e| BuildError::Other(e.to_string()))?;
+
+        let attention = Attention {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            n_heads,
+            head_dim,
+            rotary_dim,
+            num_kv_heads: n_heads,
+            dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
+            rope_theta: spec.rope_theta as f32,
+            rope_inv_freq,
+            q_norm: None,
+            k_norm: None,
+            window: None,
+            attention_scale: None,
+            rope: true,
+            fused: FusedSlot::default(),
+        };
+
+        Ok(Lfm2Block {
+            operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
+            op: Lfm2LayerOp::Attention(attention),
+            ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
+            mlp: self.build_mlp(spec, &format!("{ckpt}.{}", names.mlp), seed)?,
+            residual_scale: 1.0,
+            parallel_residual: spec.parallel_residual,
+        })
+    }
+
+    /// The learned position table (`{ckpt_prefix}wpe.weight` for GPT-2 and
+    /// GPT-Neo, `{ckpt_prefix}decoder.embed_positions.weight` for OPT),
+    /// `[max_positions + offset, hidden]`, as an f32 tensor.
+    fn load_positions(&self, spec: &FamilySpec, ckpt_prefix: &str) -> Result<Tensor> {
+        let offset = spec.position_offset();
+        let (name, limit_key) = match spec.architecture {
+            Architecture::GptNeo => (
+                format!("{ckpt_prefix}wpe.weight"),
+                "max_position_embeddings",
+            ),
+            Architecture::Opt => (
+                format!("{ckpt_prefix}decoder.embed_positions.weight"),
+                "max_position_embeddings",
+            ),
+            _ => (format!("{ckpt_prefix}wpe.weight"), "n_positions"),
+        };
         let (data, shape) = self.read(&name)?;
         let hidden = self.config.hidden_size;
         let [positions, width] = shape[..] else {
@@ -1083,32 +1328,72 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "{name} must be 2-D, got {shape:?}"
             )));
         };
-        if width != hidden || positions == 0 {
-            return Err(BuildError::Other(format!(
-                "{name} has shape {shape:?}, expected [positions, {hidden}]"
-            )));
+        if width != hidden || positions <= offset {
+            return Err(BuildError::Other(if offset == 0 {
+                format!("{name} has shape {shape:?}, expected [positions, {hidden}]")
+            } else {
+                format!(
+                    "{name} has shape {shape:?}, expected [positions, {hidden}] with more than {offset} rows"
+                )
+            }));
         }
-        if let Some(n) = self.config.max_position_embeddings {
-            if n != positions {
-                return Err(BuildError::Other(format!(
-                    "{name} has {positions} positions but the config says n_positions is {n}"
-                )));
+        if let Some(n) = spec.position_limit(&self.config) {
+            let expected = n.saturating_add(offset);
+            if expected != positions {
+                return Err(BuildError::Other(if offset == 0 {
+                    format!(
+                        "{name} has {positions} positions but the config says {limit_key} is {n}"
+                    )
+                } else {
+                    format!(
+                        "{name} has {positions} rows but the config says {limit_key} is {n} (expected {expected} rows with offset {offset})"
+                    )
+                }));
             }
         }
         Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
     }
 
-    /// The checkpoint's prefix for the GPT-2 names: `transformer.` for a
-    /// `GPT2LMHeadModel` file, empty for a base `GPT2Model` file.
-    fn gpt2_prefix(&self) -> Result<&'static str> {
-        if self.has("transformer.wte.weight")? {
-            Ok("transformer.")
-        } else if self.has("wte.weight")? {
+    /// The checkpoint's prefix for GPT-2 and GPT-Neo (`transformer.` or empty)
+    /// or OPT (`model.` or empty).
+    fn family_prefix(&self, arch: Architecture) -> Result<&'static str> {
+        match arch {
+            Architecture::Gpt2 => self.optional_prefix(
+                "transformer.",
+                "wte.weight",
+                "no GPT-2 token embedding (transformer.wte.weight or wte.weight)",
+            ),
+            Architecture::GptNeo => self.optional_prefix(
+                "transformer.",
+                "wte.weight",
+                "no GPT-Neo token embedding (transformer.wte.weight or wte.weight)",
+            ),
+            Architecture::GptNeoX => self.optional_prefix(
+                "gpt_neox.",
+                "embed_in.weight",
+                "no GPT-NeoX token embedding (gpt_neox.embed_in.weight or embed_in.weight)",
+            ),
+            Architecture::Opt => self.optional_prefix(
+                "model.",
+                "decoder.embed_tokens.weight",
+                "no OPT token embedding (model.decoder.embed_tokens.weight or decoder.embed_tokens.weight)",
+            ),
+            Architecture::Llama | Architecture::Lfm2 => Ok(""),
+        }
+    }
+
+    fn optional_prefix(
+        &self,
+        prefix: &'static str,
+        tensor: &str,
+        missing_msg: &str,
+    ) -> Result<&'static str> {
+        if self.has(&format!("{prefix}{tensor}"))? {
+            Ok(prefix)
+        } else if self.has(tensor)? {
             Ok("")
         } else {
-            Err(BuildError::Other(
-                "no GPT-2 token embedding (transformer.wte.weight or wte.weight)".into(),
-            ))
+            Err(BuildError::Other(missing_msg.into()))
         }
     }
 
@@ -1125,9 +1410,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
-    fn build_layer(&self, spec: &FamilySpec, layer_idx: usize) -> Result<Lfm2Block> {
+    fn build_layer(
+        &self,
+        spec: &FamilySpec,
+        ckpt_prefix: &str,
+        layer_idx: usize,
+    ) -> Result<Lfm2Block> {
         let names = &spec.names;
-        let prefix = format!("{}.{layer_idx}", names.layers);
+        let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
         let seed = layer_idx as u64 + 1;
         let op = match spec.layer(layer_idx)? {
             LayerKind::Conv => Lfm2LayerOp::Conv(self.build_conv(&format!("{prefix}.conv"), seed)?),
@@ -1138,12 +1428,53 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 seed,
             )?),
         };
+        let mlp_prefix = if names.mlp.is_empty() {
+            prefix.clone()
+        } else {
+            format!("{prefix}.{}", names.mlp)
+        };
         Ok(Lfm2Block {
-            operator_norm: self.build_rms_norm(&format!("{prefix}.{}", names.operator_norm))?,
+            operator_norm: self
+                .build_norm(&format!("{prefix}.{}", names.operator_norm), spec.norm)?,
             op,
-            ffn_norm: self.build_rms_norm(&format!("{prefix}.{}", names.ffn_norm))?,
-            mlp: self.build_mlp(spec, &format!("{prefix}.{}", names.mlp), seed)?,
+            ffn_norm: self.build_norm(&format!("{prefix}.{}", names.ffn_norm), spec.norm)?,
+            mlp: self.build_mlp(spec, &mlp_prefix, seed)?,
+            residual_scale: spec.residual_scale,
+            parallel_residual: spec.parallel_residual,
         })
+    }
+
+    fn build_tied_head(
+        &self,
+        embed_tokens: &Tensor,
+        embed_table: Option<&(Vec<f32>, Vec<usize>)>,
+        embed_name: &str,
+    ) -> Result<Linear> {
+        if let Some(head) = self.borrowed_head(embed_tokens) {
+            return Ok(head);
+        }
+        if let Some(head) = self.tied_head(embed_tokens, embed_table) {
+            // Tied embeddings with a frozen f16 table: the head reads the
+            // table as it is stored, so there is no second copy on the GPU.
+            return Ok(head);
+        }
+        // Tied embeddings: the head is embed_tokens^T, `[hidden, vocab]`,
+        // made from the table already in memory.
+        let read_again;
+        let (data, shape) = match embed_table {
+            Some((data, shape)) => (data.as_slice(), shape.as_slice()),
+            None => {
+                read_again = self.read(&format!("{embed_name}.weight"))?;
+                (read_again.0.as_slice(), read_again.1.as_slice())
+            }
+        };
+        let [vocab, hidden] = shape[..] else {
+            return Err(BuildError::Other(format!(
+                "{embed_name}.weight must be 2-D, got {shape:?}"
+            )));
+        };
+        let weight = self.upload_linear_transposed("lm_head.weight", data, vocab, hidden)?;
+        Ok(self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0))
     }
 
     /// Build the complete model, or explain which weight or setting is
@@ -1183,20 +1514,23 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let n_layers = self.config.num_hidden_layers;
         log::info!("building {arch:?} model with {n_layers} layers");
 
-        let gpt2 = arch == Architecture::Gpt2;
-        let ckpt_prefix = if gpt2 { self.gpt2_prefix()? } else { "" };
-        let embed_name = if gpt2 {
-            format!("{ckpt_prefix}wte")
-        } else {
-            "model.embed_tokens".to_string()
+        let ckpt_prefix = self.family_prefix(arch)?;
+        let embed_name = match arch {
+            Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
+            Architecture::GptNeoX => format!("{ckpt_prefix}embed_in"),
+            Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
+            Architecture::Llama | Architecture::Lfm2 => "model.embed_tokens".to_string(),
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            layers.push(if gpt2 {
-                self.build_gpt2_layer(&spec, ckpt_prefix, i)?
-            } else {
-                self.build_layer(&spec, i)?
+            layers.push(match arch {
+                Architecture::Gpt2 => self.build_gpt2_layer(&spec, ckpt_prefix, i)?,
+                Architecture::GptNeoX => self.build_gpt_neox_layer(&spec, ckpt_prefix, i)?,
+                Architecture::Llama
+                | Architecture::Lfm2
+                | Architecture::GptNeo
+                | Architecture::Opt => self.build_layer(&spec, ckpt_prefix, i)?,
             });
         }
 
@@ -1218,38 +1552,41 @@ impl<'a> Lfm2ModelBuilder<'a> {
             BuildError::Other(format!("no final norm ({})", tried.join(" or ")))
         })?;
 
-        let lm_head = if self.has("lm_head.weight")? {
+        let lm_head = if arch == Architecture::GptNeoX {
+            let has_embed_out = self.has("embed_out.weight")?;
+            let has_lm_head = self.has("lm_head.weight")?;
+            if has_embed_out && has_lm_head {
+                return Err(BuildError::Other(
+                    "GPT-NeoX checkpoint has both embed_out.weight and lm_head.weight; only one output head is supported"
+                        .into(),
+                ));
+            }
+            if has_embed_out {
+                self.build_linear("embed_out", "lm_head", 0)?
+            } else if has_lm_head {
+                self.build_linear("lm_head", "lm_head", 0)?
+            } else if self.config.tie_word_embeddings == Some(true) {
+                self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
+            } else {
+                return Err(BuildError::Other(
+                    "GPT-NeoX checkpoint has no output head (embed_out.weight or lm_head.weight) and tie_word_embeddings is not true"
+                        .into(),
+                ));
+            }
+        } else if self.has("lm_head.weight")? {
             self.build_linear("lm_head", "lm_head", 0)?
-        } else if let Some(head) = self.borrowed_head(&embed_tokens) {
-            head
-        } else if let Some(head) = self.tied_head(&embed_tokens, embed_table.as_ref()) {
-            // Tied embeddings with a frozen f16 table: the head reads the
-            // table as it is stored, so there is no second copy on the GPU.
-            head
         } else {
-            // Tied embeddings: the head is embed_tokens^T, `[hidden, vocab]`,
-            // made from the table already in memory.
-            let read_again;
-            let (data, shape) = match &embed_table {
-                Some((data, shape)) => (data.as_slice(), shape.as_slice()),
-                None => {
-                    read_again = self.read(&format!("{embed_name}.weight"))?;
-                    (read_again.0.as_slice(), read_again.1.as_slice())
-                }
-            };
-            let [vocab, hidden] = shape[..] else {
-                return Err(BuildError::Other(format!(
-                    "{embed_name}.weight must be 2-D, got {shape:?}"
-                )));
-            };
-            let weight = self.upload_linear_transposed("lm_head.weight", data, vocab, hidden)?;
-            self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0)
+            self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
         };
 
-        let mut model =
-            Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head).with_architecture(arch);
+        let mut model = Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head)
+            .with_architecture(arch)
+            .with_embedding_scale(spec.embedding_scale)
+            .with_logits_scale(spec.logits_scale);
         if spec.positions == Positions::Learned {
-            model = model.with_learned_positions(self.load_positions(ckpt_prefix)?);
+            let offset = spec.position_offset();
+            model = model
+                .with_learned_positions_offset(self.load_positions(&spec, ckpt_prefix)?, offset);
         }
         if let Some(q4) = &self.q4 {
             if !model
@@ -1296,6 +1633,31 @@ fn split_columns(data: &[f32], rows: usize) -> [Vec<f32>; 3] {
     for row in data.chunks_exact(3 * width) {
         for (part, columns) in parts.iter_mut().zip(row.chunks_exact(width)) {
             part.extend_from_slice(columns);
+        }
+    }
+    parts
+}
+
+/// Splits a GPT-NeoX head-interleaved `query_key_value` weight
+/// `[n_heads, 3, head_dim, cols]` (or bias with `cols == 1`) into separate Q,
+/// K and V buffers of shape `[n_heads * head_dim, cols]`.
+fn split_head_interleaved_qkv(
+    data: &[f32],
+    n_heads: usize,
+    head_dim: usize,
+    cols: usize,
+) -> [Vec<f32>; 3] {
+    debug_assert_eq!(data.len(), n_heads * 3 * head_dim * cols);
+    let chunk = head_dim * cols;
+    let per_proj = n_heads * chunk;
+    let mut parts = [
+        Vec::with_capacity(per_proj),
+        Vec::with_capacity(per_proj),
+        Vec::with_capacity(per_proj),
+    ];
+    for head in data.chunks_exact(3 * chunk) {
+        for (part, slice) in parts.iter_mut().zip(head.chunks_exact(chunk)) {
+            part.extend_from_slice(slice);
         }
     }
     parts
@@ -1370,7 +1732,8 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        lora_seed, lora_target_matches, module_matches, split_columns, Q4Group, Q4Selection,
+        lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
+        Q4Group, Q4Selection,
     };
 
     #[test]
@@ -1478,6 +1841,8 @@ mod tests {
             "w1",
             "w2",
             "w3",
+            "fc1",
+            "fc2",
         ];
         let mut seeds = std::collections::HashSet::new();
         let mut count = 0;
@@ -1508,6 +1873,27 @@ mod tests {
     }
 
     #[test]
+    fn split_head_interleaved_qkv_splits_distinct_values() {
+        // 2 heads, head_dim 2, cols 2 -> shape [2, 3, 2, 2] = 24 distinct values.
+        let data: Vec<f32> = (0..24).map(|i| i as f32).collect();
+        let [q, k, v] = split_head_interleaved_qkv(&data, 2, 2, 2);
+        // Head 0: q=[0..4], k=[4..8], v=[8..12]
+        // Head 1: q=[12..16], k=[16..20], v=[20..24]
+        assert_eq!(q, vec![0.0, 1.0, 2.0, 3.0, 12.0, 13.0, 14.0, 15.0]);
+        assert_eq!(k, vec![4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]);
+        assert_eq!(v, vec![8.0, 9.0, 10.0, 11.0, 20.0, 21.0, 22.0, 23.0]);
+        // Differs from contiguous Phi-3 split [3, hidden, cols].
+        assert_ne!(q, data[..8]);
+
+        // Bias shape [2, 3, 2] = 12 distinct values.
+        let bias: Vec<f32> = (100..112).map(|i| i as f32).collect();
+        let [qb, kb, vb] = split_head_interleaved_qkv(&bias, 2, 2, 1);
+        assert_eq!(qb, vec![100.0, 101.0, 106.0, 107.0]);
+        assert_eq!(kb, vec![102.0, 103.0, 108.0, 109.0]);
+        assert_eq!(vb, vec![104.0, 105.0, 110.0, 111.0]);
+    }
+
+    #[test]
     fn the_embed_key_covers_the_position_table() {
         assert!(module_matches("embed", "model.embed_positions.weight"));
         assert!(module_matches("all", "model.embed_positions.weight"));
@@ -1521,6 +1907,87 @@ mod tests {
             "layers",
             "model.layers.0.self_attn.q_proj.weight"
         ));
+        assert!(module_matches("mlp", "model.layers.0.fc1.weight"));
+        assert!(module_matches("mlp", "model.layers.0.fc2.weight"));
+        assert!(module_matches("mlp", "model.decoder.layers.0.fc1.weight"));
+        assert!(module_matches("mlp", "model.decoder.layers.0.fc2.weight"));
+        assert!(module_matches(
+            "attn",
+            "model.decoder.layers.0.self_attn.out_proj.weight"
+        ));
+        assert!(module_matches(
+            "layers",
+            "model.decoder.layers.0.self_attn.out_proj.weight"
+        ));
+    }
+
+    #[test]
+    fn gpt_neo_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.out_proj.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.c_fc.weight",
+            "model.layers.0.mlp.c_proj.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+        assert!(module_matches("embed", "model.embed_positions.weight"));
+    }
+
+    #[test]
+    fn gpt_neox_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.dense.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.dense_h_to_4h.weight",
+            "model.layers.0.mlp.dense_4h_to_h.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+        let neox_lora = [
+            "query_key_value.q_proj",
+            "query_key_value.k_proj",
+            "query_key_value.v_proj",
+            "attention.dense",
+            "dense_h_to_4h",
+            "dense_4h_to_h",
+        ];
+        assert_eq!(
+            lora_selected(&["q_proj", "k_proj", "v_proj"], &neox_lora),
+            [
+                "query_key_value.q_proj",
+                "query_key_value.k_proj",
+                "query_key_value.v_proj"
+            ]
+        );
+        assert_eq!(
+            lora_selected(&["attention.dense"], &neox_lora),
+            ["attention.dense"]
+        );
+        assert_eq!(
+            lora_selected(&["dense"], &neox_lora),
+            ["attention.dense", "dense_h_to_4h", "dense_4h_to_h"]
+        );
     }
 
     /// The linear weights of a three-layer Llama model and an LFM2 block.

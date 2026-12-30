@@ -346,6 +346,7 @@ impl Attention {
             || self.q_norm.is_some()
             || self.k_norm.is_some()
             || !self.rope
+            || self.rotary_dim != self.head_dim
             || !choice.wants(FuseKind::Qkv, self.qkv_shape(rows))
         {
             return Ok(false);
@@ -411,8 +412,8 @@ impl Attention {
         input: &Tensor,
         rank: usize,
     ) -> Option<Arc<FusedProjections>> {
-        if !self.rope {
-            // The fused kernel rotates q and k inside itself.
+        if !self.rope || self.rotary_dim != self.head_dim {
+            // The fused kernel rotates full head_dim inside itself.
             return None;
         }
         let group = self.fused.get()?;
@@ -439,6 +440,7 @@ impl Attention {
             inv_freq: self.rope_inv_freq.clone(),
             pos: pos as u32,
             window: self.window.unwrap_or(0),
+            scale: self.attention_scale,
             dropout_prob,
             seed,
         }

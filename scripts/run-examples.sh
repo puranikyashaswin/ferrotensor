@@ -54,6 +54,7 @@ EXAMPLES=(
   "gpu|fused_op|ferrotensor-backend|fused_op||"
   "gpu|ops_test|ferrotensor-backend|ops_test||"
   "gpu|matmul_bench (quick)|ferrotensor-backend|matmul_bench||--quick"
+  "gpu|attention_bench (quick)|ferrotensor-backend|attention_bench||--quick"
   # Without cooperative matrices it says so and exits 0.
   "gpu|fused_bench (quick)|ferrotensor-backend|fused_bench||--quick"
   "gpu|flash_attention|ferrotensor-graph|flash_attention||"
