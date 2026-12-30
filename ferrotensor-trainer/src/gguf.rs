@@ -2182,6 +2182,7 @@ mod tests {
             .unwrap();
             Arch::of(&parsed, Path::new("config.json"))
         };
+        assert!(arch_of("bloom").is_err());
         assert!(arch_of("gpt_neo").is_err());
         assert!(arch_of("gpt_neox").is_err());
         assert!(arch_of("opt").is_err());

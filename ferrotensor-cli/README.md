@@ -119,9 +119,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
   on older installs). `finetune` is the one command that runs it for you
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
-- A `config.json` whose `model_type` is not in the supported list (`gpt2`,
-  `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`, `phi3`,
-  `qwen2`, `qwen3`, `smollm3`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+- A `config.json` whose `model_type` is not in the supported list (`bloom`,
+  `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
+  `phi3`, `qwen2`, `qwen3`, `smollm3`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
@@ -463,6 +463,20 @@ ignored.
   `--head-memory-mib`. `--lora` scores with an adapter.
 - Each choice is one forward pass; choices are not batched.
 
+`scripts/choices.py` makes the requests of MMLU, HellaSwag and ARC (tasks
+`mmlu`, `hellaswag`, `arc_easy` and `arc_challenge` of the harness, no
+examples) from their data files and counts the right picks: `acc` takes the
+likeliest answer, `acc_norm` the likeliest per character. The harness reports
+only `acc` for MMLU. Parquet files need `pyarrow`:
+
+```bash
+python scripts/choices.py items --task arc_easy --data test.parquet --out items.jsonl
+ferrotensor eval --model DIR --task choices --data items.jsonl --json > answers.jsonl
+python scripts/choices.py score --items items.jsonl --answers answers.jsonl
+```
+
+`--limit` takes the first questions only, for MMLU the first of each subject.
+
 ## Written answers: `eval --task generate`
 
 Writes a greedy answer to each prompt by the rules of lm-evaluation-harness
@@ -682,7 +696,7 @@ and says on stderr which of the six stages begins:
   `lora` cannot be merged; `finetune` also does not merge a GPT-2 or Phi-3 model
   (merge its saved adapter afterwards with `ferrotensor merge`). In each case it
   trains as before, and one line says why no merged model is written.
-- A GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
+- A BLOOM model, a GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
   their MLP. `train` takes them.
 - A run that is stopped and continued with `--resume` ends with the same
   adapter, merged model and card as one that never stopped.
@@ -1366,7 +1380,7 @@ decomposed accents (`e` and U+0301 for `é`) gives other tokens there than in
 Ferrotensor.
 
 Refused with exit code 2, with no file left behind: an existing `--out`; any other
-`model_type` (including `gpt_neo`, `gpt_neox`, `granite`, `opt`, `smollm3`, and
+`model_type` (including `bloom`, `gpt_neo`, `gpt_neox`, `granite`, `opt`, `smollm3`, and
 `lfm2`: llama.cpp's `lfm2` needs per-head query and key norms,
 which the LFM2 models that load here do not have); an activation other than the
 one llama.cpp runs (SiLU, and for `gpt2` the tanh form of GELU); `rope_type`

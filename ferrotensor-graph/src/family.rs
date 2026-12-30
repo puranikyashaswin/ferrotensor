@@ -29,8 +29,8 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2",
-    "qwen3", "smollm3",
+    "bloom", "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3",
+    "qwen2", "qwen3", "smollm3",
 ];
 
 /// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
@@ -81,6 +81,11 @@ pub enum Architecture {
     Llama,
     /// Liquid LFM2 naming; conv and attention blocks per `layer_types`.
     Lfm2,
+    /// BLOOM naming: LayerNorm with a bias (including `word_embeddings_layernorm`),
+    /// ALiBi position biases, no RoPE, fused head-interleaved
+    /// `query_key_value`, `self_attention.dense`, and a plain two-matrix MLP
+    /// (`dense_h_to_4h`, `dense_4h_to_h`) of width `4 * hidden_size`.
+    Bloom,
     /// GPT-2 naming: LayerNorm with a bias, learned position embeddings, no
     /// RoPE, biases on every projection and a plain two-matrix MLP. The
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
@@ -109,6 +114,7 @@ impl Architecture {
         match self {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
+            Self::Bloom => &BLOOM_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
             Self::GptNeo => &GPT_NEO_NAMES,
             Self::GptNeoX => &GPT_NEOX_NAMES,
@@ -163,6 +169,9 @@ pub enum Positions {
     /// A learned table added to the token embeddings, row `p` for position
     /// `p`; attention has no RoPE.
     Learned,
+    /// ALiBi additive linear bias per head and key position (BLOOM); no RoPE
+    /// and no learned position table.
+    Alibi,
 }
 
 /// What one decoder layer computes.
@@ -225,6 +234,27 @@ pub(crate) const LFM2_NAMES: Names = Names {
     mlp: "feed_forward",
     mlp_proj: ["w1", "w3", "w2"],
     final_norms: &["model.norm", "model.embedding_norm"],
+};
+
+/// BLOOM names, relative to the optional `transformer.` prefix. The
+/// checkpoint's `query_key_value` is head-interleaved and split into `q_proj`,
+/// `k_proj` and `v_proj` at load time (`lfm::attn_names`). The empty gate name
+/// says the MLP has no gate.
+pub(crate) const BLOOM_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "input_layernorm",
+    ffn_norm: "post_attention_layernorm",
+    attn: "self_attention",
+    attn_proj: [
+        "query_key_value",
+        "query_key_value",
+        "query_key_value",
+        "dense",
+    ],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "dense_h_to_4h", "dense_4h_to_h"],
+    final_norms: &["ln_f"],
 };
 
 /// GPT-2 names, as the checkpoint has them relative to the optional
@@ -355,6 +385,7 @@ impl FamilySpec {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
             Architecture::Llama
+            | Architecture::Bloom
             | Architecture::Gpt2
             | Architecture::GptNeoX
             | Architecture::Opt => {
@@ -678,18 +709,22 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         validate_model_type(raw)?;
     }
 
+    let bloom = model_type == Some("bloom");
     let gpt2 = model_type == Some("gpt2");
     let gpt_neo = model_type == Some("gpt_neo");
     let gpt_neox = model_type == Some("gpt_neox");
     let opt = model_type == Some("opt");
-    let lfm2 = !gpt2
+    let lfm2 = !bloom
+        && !gpt2
         && !gpt_neo
         && !gpt_neox
         && !opt
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
-    let (architecture, names) = if gpt2 {
+    let (architecture, names) = if bloom {
+        (Architecture::Bloom, BLOOM_NAMES)
+    } else if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
     } else if gpt_neo {
         (Architecture::GptNeo, GPT_NEO_NAMES)
@@ -703,7 +738,10 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Llama, LLAMA_NAMES)
     };
 
-    let act = if gpt2 || gpt_neo {
+    let act = if bloom {
+        // BLOOM has no activation key and always uses tanh GELU (bloom_gelu_forward).
+        Act::GeluTanh
+    } else if gpt2 || gpt_neo {
         parse_act(
             config.hidden_act.as_deref(),
             Act::GeluTanh,
@@ -720,6 +758,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     } else {
         parse_act(config.hidden_act.as_deref(), Act::Silu, "hidden_act")?
     };
+    if bloom {
+        refuse_bloom_options(config)?;
+    }
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
     }
@@ -849,6 +890,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         };
 
     let (norm, positions, gated_mlp) = match architecture {
+        Architecture::Bloom => (NormKind::Layer, Positions::Alibi, false),
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
@@ -1045,6 +1087,25 @@ fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> 
              attention divides its scores by the square root of the head size"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuses the BLOOM config options that the forward pass does not compute.
+fn refuse_bloom_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.apply_residual_connection_post_layernorm == Some(true) {
+        return Err(BuildError::Other(
+            "apply_residual_connection_post_layernorm true is not supported: \
+             post-LN BLOOM layers are not computed"
+                .into(),
+        ));
+    }
+    let expected = config.hidden_size.saturating_mul(4);
+    if config.intermediate_size != expected {
+        return Err(BuildError::Other(format!(
+            "n_inner ({}) is not supported: BLOOM always uses 4 * hidden_size ({expected})",
+            config.intermediate_size
+        )));
     }
     Ok(())
 }
@@ -2225,6 +2286,7 @@ mod tests {
         }
         for &kind in SUPPORTED_MODEL_TYPES {
             let json = match kind {
+                "bloom" => bloom_config(),
                 "gpt2" => gpt2_config(),
                 "gpt_neo" => gpt_neo_config(),
                 "gpt_neox" => gpt_neox_config(),
@@ -2797,5 +2859,94 @@ mod tests {
         assert_eq!(spec.architecture, Architecture::Llama);
         assert_eq!(spec.partial_rotary_factor, 1.0);
         assert!(!spec.parallel_residual);
+    }
+
+    fn bloom_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["BloomForCausalLM"],
+            "apply_residual_connection_post_layernorm": false,
+            "attention_dropout": 0.0,
+            "hidden_dropout": 0.0,
+            "layer_norm_epsilon": 1e-5,
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_inner": null,
+            "n_layer": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 250880
+        })
+    }
+
+    #[test]
+    fn bloom_spec_reads_keys_and_defaults() {
+        let cfg = config(bloom_config());
+        let spec = family_spec(&cfg).expect("bloom spec");
+        assert_eq!(spec.architecture, Architecture::Bloom);
+        assert_eq!(spec.names, BLOOM_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Alibi);
+        assert!(!spec.gated_mlp);
+        assert!(!spec.parallel_residual);
+        assert!(!spec.has_rope(0));
+        assert!(!spec.has_window());
+        assert_eq!(spec.attention_scale, None);
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 100_000, "--seq-len"), Ok(()));
+
+        let mut omitted = bloom_config();
+        let obj = omitted.as_object_mut().expect("object");
+        for key in [
+            "apply_residual_connection_post_layernorm",
+            "attention_dropout",
+            "hidden_dropout",
+            "layer_norm_epsilon",
+            "n_inner",
+            "tie_word_embeddings",
+            "vocab_size",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_cfg = config(omitted);
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted bloom spec");
+        assert_eq!(omitted_cfg.intermediate_size, 256);
+        assert_eq!(omitted_cfg.vocab_size, 250_880);
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(true));
+        assert_eq!(omitted_spec.act, Act::GeluTanh);
+        assert_eq!(omitted_spec.positions, Positions::Alibi);
+    }
+
+    #[test]
+    fn bloom_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"apply_residual_connection_post_layernorm": true}),
+                "apply_residual_connection_post_layernorm true is not supported: post-LN BLOOM layers are not computed",
+            ),
+            (
+                serde_json::json!({"n_inner": 128}),
+                "n_inner (128) is not supported: BLOOM always uses 4 * hidden_size (256)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"bloom\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(bloom_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn bloom_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "apply_residual_connection_post_layernorm": true
+        }))
+        .expect("qwen2 ignores BLOOM keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
     }
 }

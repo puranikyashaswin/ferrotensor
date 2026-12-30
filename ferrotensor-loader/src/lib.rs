@@ -292,6 +292,11 @@ pub struct Lfm2Config {
     /// Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
     #[serde(skip)]
     pub attention_bias: Option<bool>,
+    /// BLOOM: whether to add the residual connection after LayerNorm (default
+    /// `false`; `true` is refused). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `bloom` only.
+    #[serde(skip)]
+    pub apply_residual_connection_post_layernorm: Option<bool>,
 }
 
 impl Lfm2Config {
@@ -621,6 +626,14 @@ fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, Lo
                 config.max_position_embeddings = Some(2048);
             }
         }
+        Some("bloom") => {
+            if config.intermediate_size == 0 {
+                config.intermediate_size = config.hidden_size.saturating_mul(4);
+            }
+            if config.tie_word_embeddings.is_none() {
+                config.tie_word_embeddings = Some(true);
+            }
+        }
         _ => {}
     }
     validate_config(path, &config)?;
@@ -790,6 +803,32 @@ fn parse_gpt_neox_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Loa
     Ok(config)
 }
 
+/// Reads BLOOM-specific keys (`n_embed`,
+/// `apply_residual_connection_post_layernorm`) and fills the `transformers`
+/// 5.27.1 `vocab_size` default without affecting other model families.
+fn parse_bloom_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    rename_alias(origin, obj, "n_embed", "hidden_size")?;
+    if obj.get("vocab_size").is_none_or(serde_json::Value::is_null) {
+        obj.insert("vocab_size".to_string(), serde_json::json!(250_880));
+    }
+    if obj.get("n_inner").and_then(serde_json::Value::as_u64) == Some(0) {
+        return Err(json_error(
+            origin,
+            "invalid n_inner: 0 (BLOOM always uses 4 * hidden_size)",
+        ));
+    }
+    let apply_residual_connection_post_layernorm =
+        parse_opt_bool(origin, obj, "apply_residual_connection_post_layernorm")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    config.apply_residual_connection_post_layernorm = apply_residual_connection_post_layernorm;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -821,6 +860,10 @@ impl ModelLoader {
     /// inconsistent; the message names `origin`.
     pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
         match model_type_of_bytes(bytes).as_deref() {
+            Some("bloom") => {
+                let config = parse_bloom_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
             Some("gpt_neo") => {
                 let config = parse_gpt_neo_config(origin, bytes)?;
                 return finish_config(origin, config);
@@ -2125,5 +2168,113 @@ mod tests {
         assert_eq!(cfg.rotary_emb_base, None);
         assert_eq!(cfg.use_parallel_residual, None);
         assert_eq!(cfg.attention_bias, None);
+    }
+
+    #[test]
+    fn bloom_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.hidden_size, 64);
+        assert_eq!(cfg.intermediate_size, 256);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.vocab_size, 250_880);
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
+        assert_eq!(cfg.attention_dropout, None);
+        assert_eq!(cfg.max_position_embeddings, None);
+
+        let full = r#"{
+            "model_type": "bloom",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 100,
+            "layer_norm_epsilon": 1e-6,
+            "tie_word_embeddings": false,
+            "apply_residual_connection_post_layernorm": false,
+            "attention_dropout": 0.1,
+            "hidden_dropout": 0.2,
+            "seq_length": 2048,
+            "n_inner": null
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.hidden_size, 32);
+        assert_eq!(cfg.intermediate_size, 128);
+        assert_eq!(cfg.vocab_size, 100);
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, Some(false));
+        assert_eq!(cfg.attention_dropout, Some(0.1));
+        assert_eq!(cfg.max_position_embeddings, None);
+    }
+
+    #[test]
+    fn bloom_config_refuses_conflicts_and_bad_types() {
+        let conflict = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "hidden_size": 32,
+            "n_head": 4,
+            "n_layer": 2
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n_embed") && err.contains("hidden_size"),
+            "{err}"
+        );
+
+        let zero_inner = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2,
+            "n_inner": 0
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), zero_inner.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("n_inner"), "{err}");
+
+        let bad_post_ln = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2,
+            "apply_residual_connection_post_layernorm": "true"
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), bad_post_ln.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("apply_residual_connection_post_layernorm"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn other_families_ignore_bloom_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "apply_residual_connection_post_layernorm": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
     }
 }

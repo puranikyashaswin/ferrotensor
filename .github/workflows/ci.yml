@@ -73,6 +73,7 @@ jobs:
           python3 -I benchmarks/test_agent_swarm.py
           python3 -I benchmarks/test_agent_jobs.py
           python3 -I scripts/test_gsm8k.py
+          python3 -I scripts/test_choices.py
           python3 -I benchmarks/workloads/test_workloads.py
       - name: GGUF check script unit tests
         if: matrix.os == 'ubuntu-latest'
