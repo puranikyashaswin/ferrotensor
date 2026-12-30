@@ -23,6 +23,12 @@ one of their job. Three equal replies in a row end a job as failed. Two replies 
 tool call end a ticket, since the agent says that it is done. --texts keeps all replies and tool
 results.
 
+At temperature 0 a model can repeat itself. So the requests ask for the sampling that the model
+was released with: --generation-config names its generation_config.json. Without it no sampling is
+sent, and the server takes its own values. --temperature 0 asks for the likeliest token. Each request
+has a seed of its own, made from --seed, the job and the turn, so a run can be repeated. The report
+names what was sent.
+
 A stall shows in two more numbers. "slowest 5%" is the tokens/s while writing of the slowest 5
 percent of replies, all their tokens over all their seconds. Only replies of 16 tokens or more
 count, since a few tokens say little about a speed. The longest gap is the longest wait between
@@ -386,7 +392,7 @@ class Tools:
             if done.returncode != 0:
                 return (f"error: the search did not end within its limits of time ({SEARCH_SECONDS:g} s) "
                         "and memory. Use a simpler pattern.")
-            return done.stdout
+            return done.stdout or "no line matches"
         if name == "edit_file":
             path = inside(self.folder, str(arguments.get("path", "")))
             if path.name.lower() == "check.py":
@@ -394,7 +400,11 @@ class Tools:
             old, new = str(arguments.get("old_text", "")), str(arguments.get("new_text", ""))
             text = path.read_text(encoding="utf-8")
             if text.count(old) != 1:
-                return f"error: old text occurs {text.count(old)} times"
+                how = ("Give more lines around it" if old in text
+                       else "Read the file and copy the text exactly, without the line numbers")
+                return f"error: old text occurs {text.count(old)} times, nothing changed. {how}."
+            if old == new:
+                return "error: old and new text are the same, nothing changed."
             # Encoded before the file is opened, so that a text that cannot be written leaves it whole.
             path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
             return "changed"
@@ -485,9 +495,33 @@ def assistant_message(reply: dict, calls: list, options) -> dict:
     return message
 
 
-def request_body(options, messages: list, native: bool) -> dict:
+def released_sampling(path: str) -> tuple[dict, dict]:
+    """The sampling of a generation_config.json, and the penalties in it that are not sent.
+
+    A model released without sampling takes the likeliest token.
+    """
+    with open(path, encoding="utf-8") as file:
+        config = json.load(file)
+    if not isinstance(config, dict):
+        raise ValueError("not a JSON object")
+    penalties = {key: config[key] for key in ("repetition_penalty", "no_repeat_ngram_size")
+                 if config.get(key) not in (None, 0, 1)}
+    if not config.get("do_sample"):
+        return {"temperature": 0}, penalties
+    sampling = {key: config[key] for key in ("temperature", "top_p", "top_k") if config.get(key) is not None}
+    for key, value in sampling.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} is not a number")
+    return sampling, penalties
+
+
+def request_seed(options, state: dict) -> int:
+    return random.Random(f"request {options.seed} {state['job']} {state['turn']}").getrandbits(31)
+
+
+def request_body(options, messages: list, native: bool, seed: int) -> dict:
     body = {"messages": messages, "stream": True, "stream_options": {"include_usage": True},
-            "temperature": 0, "seed": options.seed, "max_tokens": options.max_tokens}
+            **options.sampling, "seed": seed, "max_tokens": options.max_tokens}
     if native:
         body["tools"] = tool_definitions()
     if options.model:
@@ -534,7 +568,8 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
         cancel = threading.Event() if leaves else None
         sent = len(history)
         started = time.perf_counter()
-        reply = ask(options.target, request_body(options, build_messages(history, native), native),
+        reply = ask(options.target, request_body(options, build_messages(history, native), native,
+                                                  request_seed(options, state)),
                     options.timeout, cancel, cancel.set if leaves else None)
         broken = leaves and cancel.is_set()
         row = {"job": state["job"], "place": state["place"], "ticket": ticket.index, "turn": state["turn"],
@@ -826,6 +861,7 @@ def report_of(options, jobs: list[dict], seconds: float, memory: dict) -> dict:
             "tool_calls": sum(job["tool_calls"] for job in jobs), "tool_bad": sum(job["tool_bad"] for job in jobs),
             "broken_off": sum(turn["broken"] for turn in turns),
             "whole_replies": len(whole), "repeated_replies": sum(bool(turn.get("repeated")) for turn in whole),
+            "sampling": options.sampling, "sampling_not_sent": options.not_sent,
             "stuck": sum(job["stuck"] for job in jobs), "given_up": sum(job["given_up"] for job in jobs),
             "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
             "tokens_counted_from": "chunks" if any(t["tokens_counted_from"] == "chunks" for t in whole) else "usage",
@@ -880,6 +916,10 @@ def table(report: dict) -> str:
     again = report["repeated_replies"]
     lines.append(f"replies equal to an earlier one of their job: {again} of {whole} ({again / max(whole, 1) * 100:.0f}%); "
                  f"jobs stuck: {report['stuck']}, tickets given up: {report['given_up']}")
+    sent = ", ".join(f"{key} {value:g}" for key, value in report["sampling"].items())
+    left = ", ".join(f"{key} {value}" for key, value in report["sampling_not_sent"].items())
+    lines.append(f"sampling asked for: {sent or 'none, the server took its own'}"
+                 + (f"; released with, but not sent: {left}" if left else ""))
     if whole and cut / whole > 0.05:
         lines.append(f"{cut} of {whole} replies ({cut / whole * 100:.0f}%) ended at --max-tokens. A cut thought "
                      "makes no tool call, so the solved count is too low.")
@@ -905,6 +945,13 @@ def share(text: str) -> float:
     return value
 
 
+def at_least_zero(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise ValueError
+    return value
+
+
 def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -920,6 +967,11 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--tickets", type=positive(int), help="most tickets of a job (default: until the context is full)")
     parser.add_argument("--turns", type=positive(int), default=15, help="most requests a ticket (default: %(default)s)")
     parser.add_argument("--seed", type=int, default=0, help="seed of the jobs and the requests (default: %(default)s)")
+    parser.add_argument("--generation-config", metavar="FILE",
+                        help="generation_config.json of the model, for the sampling to ask for "
+                             "(default: send none, the server takes its own)")
+    parser.add_argument("--temperature", type=at_least_zero, metavar="X",
+                        help="ask for this temperature instead; 0 takes the likeliest token")
     parser.add_argument("--max-context", type=positive(int), default=40000,
                         help="a job ends as its prompt comes near this many tokens; the server needs room "
                              "for --max-tokens above it (default: %(default)s)")
@@ -948,6 +1000,14 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
         options.target = endpoint(options.url)
     except OptionError as error:
         parser.error(str(error))
+    options.sampling, options.not_sent = {}, {}
+    if options.generation_config:
+        try:
+            options.sampling, options.not_sent = released_sampling(options.generation_config)
+        except (OSError, ValueError) as error:
+            parser.error(f"--generation-config: {error}")
+    if options.temperature is not None:
+        options.sampling["temperature"] = options.temperature
     if options.one_at_a_time:
         options.jobs = options.jobs or options.agents
         options.agents = 1

@@ -282,6 +282,35 @@ class Jobs(unittest.TestCase):
                 self.assertEqual((report["repeated_replies"], report["whole_replies"]), (2, 3))
                 self.assertIn("stuck: the same reply 3 times in a row", printed)
 
+    def test_the_released_sampling_is_sent_and_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "generation_config.json"
+            path.write_text('{"do_sample": true, "temperature": 0.7, "top_p": 0.8, "top_k": 20, '
+                            '"repetition_penalty": 1.1, "eos_token_id": [1, 2]}', encoding="utf-8")
+            cases = [([], {}, "none, the server took its own"),
+                     (["--generation-config", str(path)], {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+                      "temperature 0.7, top_p 0.8, top_k 20; released with, but not sent: repetition_penalty 1.1"),
+                     (["--generation-config", str(path), "--temperature", "0"],
+                      {"temperature": 0, "top_p": 0.8, "top_k": 20}, "temperature 0, top_p 0.8, top_k 20")]
+            for arguments, sent, named in cases:
+                with self.subTest(arguments=arguments[2:]):
+                    server = StandIn()
+                    _, report, printed = run_jobs(server, *arguments)
+                    self.assertEqual(report["sampling"], sent)
+                    self.assertIn("sampling asked for: " + named, printed)
+                    keys = ("temperature", "top_p", "top_k", "repetition_penalty")
+                    for body in server.bodies:
+                        self.assertEqual({key: body[key] for key in keys if key in body}, sent)
+
+    def test_each_request_has_a_seed_that_comes_back_in_the_next_run(self):
+        first, again, other = StandIn(), StandIn(), StandIn()
+        for server, seed in ((first, "1"), (again, "1"), (other, "2")):
+            run_jobs(server, "--seed", seed)
+        seeds = [[body["seed"] for body in server.bodies] for server in (first, again, other)]
+        self.assertEqual(len(set(seeds[0])), 3)
+        self.assertEqual(seeds[0], seeds[1])
+        self.assertFalse(set(seeds[0]) & set(seeds[2]))
+
     def test_calls_that_differ_are_no_repeats(self):
         _, report, _ = run_jobs(StandIn())
         self.assertEqual((report["repeated_replies"], report["whole_replies"]), (0, 3))
@@ -504,6 +533,19 @@ class Start(unittest.TestCase):
             agent_jobs.parse_options(["--url", "http://x", "--stop-share", "2"])
         self.assertEqual(raised.exception.code, 2)
 
+    def test_generation_config_that_is_greedy_or_broken(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "generation_config.json"
+            path.write_text('{"eos_token_id": 2}', encoding="utf-8")
+            self.assertEqual(agent_jobs.released_sampling(str(path)), ({"temperature": 0}, {}))
+            for text in ("[1]", "{", '{"do_sample": true, "top_p": "high"}'):
+                path.write_text(text, encoding="utf-8")
+                with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as raised:
+                        agent_jobs.parse_options(["--url", "http://x", "--generation-config", str(path)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("--generation-config", errors.getvalue())
+
 
 class Check(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "the address space limit works on Linux")
@@ -608,6 +650,19 @@ class ToolsOfAnAgent(unittest.TestCase):
         # Even a check file that was changed by other means is not the one that runs.
         (self.work / "check.py").write_text("pass\n", encoding="utf-8")
         self.assertIn("exit_code: 1", self.tools.call("run_check", {}))
+
+    def test_a_call_without_effect_says_so(self):
+        path = self.work / "textwrap.py"
+        before = path.read_bytes()
+        call = {"path": "ticket_01/textwrap.py"}
+        for old, new, told in (("class TextWrapper:", "class TextWrapper:", "old and new text are the same"),
+                               ("1: def wrap(", "x", "occurs 0 times, nothing changed. Read the file and copy"),
+                               ("def ", "x", "nothing changed. Give more lines")):
+            result = self.tools.call("edit_file", {**call, "old_text": old, "new_text": new})
+            self.assertTrue(result.startswith("Tool result:\nerror: "), result)
+            self.assertIn(told, result)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.tools.call("search", {"pattern": "in no file at all"}), "Tool result:\nno line matches")
 
     def test_results_do_not_name_the_temporary_folder(self):
         for result in (self.tools.call("run_check", {}), self.tools.call("read_file", {"path": "no.py"}),
