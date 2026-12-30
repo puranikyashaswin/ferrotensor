@@ -304,14 +304,28 @@ fn the_server_for_one_request_at_a_time_takes_tools_too() {
         server.log
     );
     check_loop(&server);
-    let more = json!({"stop": "Paris", "parallel_tool_calls": false});
-    let (one, _) = whole(ask(&server.addr, &user("one"), &more));
-    assert_eq!(one, first_call(), "a stop string does not cut a call");
-    let (one, _) = whole(ask(&server.addr, &user("two"), &more));
-    assert_eq!(
-        one,
-        (Value::Null, vec![weather("Rome")], "tool_calls".to_owned())
-    );
+    let with_stop = ask(&server.addr, &user("one"), &json!({"stop": "city"}));
+    assert_eq!(whole(with_stop).0, first_call(), "a stop string cut a call");
+}
+
+/// The model writes on after its call, so the token count shows where it stopped.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_model_stops_after_the_one_call_that_is_allowed() {
+    let model = model("tools-single");
+    let want = (Value::Null, vec![weather("Rome")], "tool_calls".to_owned());
+    for flags in [&[][..], &["--cache-gb", "0.000001"]] {
+        let server = Server::start(model.path(), flags);
+        let more = json!({"parallel_tool_calls": false});
+        let (status, body) = ask(&server.addr, &user("two"), &more);
+        // The fourth of the six pieces ends the first call.
+        assert_eq!(
+            json_body(&body)["usage"]["completion_tokens"],
+            4,
+            "{flags:?}"
+        );
+        assert_eq!(whole((status, body)).0, want, "{flags:?}");
+    }
 }
 
 #[test]

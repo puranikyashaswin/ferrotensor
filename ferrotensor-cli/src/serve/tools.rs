@@ -385,10 +385,8 @@ mod tests {
         let silent = send(Duration::MAX);
         assert_eq!(silent.matches(comment).count(), 0);
         let alive = send(Duration::ZERO);
-        assert!(
-            alive.find(comment) < alive.find("\"name\":\"f\""),
-            "{alive}"
-        );
+        let at = |text: &str| alive.find(text).expect(text);
+        assert!(at(comment) < at("\"name\":\"f\""), "{alive}");
         assert_eq!(alive.replace(comment, ""), silent);
     }
 
