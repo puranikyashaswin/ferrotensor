@@ -584,6 +584,8 @@ pub struct Attention {
     pub n_heads: usize,
     /// Dimension of each head (at most 128).
     pub head_dim: usize,
+    /// Leading dimensions of each head rotated by RoPE (`head_dim` for full RoPE).
+    pub rotary_dim: usize,
     /// Number of key/value heads; divides `n_heads`.
     pub num_kv_heads: usize,
     /// Attention dropout probability.
@@ -719,10 +721,11 @@ impl Attention {
         let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, pos, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, pos, freqs, engine),
             )
         } else {
             (q, k)
@@ -799,10 +802,11 @@ impl Attention {
         };
         let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, 0, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, 0, freqs, engine),
             )
         } else {
             (q, k)
@@ -847,8 +851,9 @@ impl Attention {
             q_norm: _,
             k_norm: _,
             window,
-            // `Lfm2Model::layer_shapes` refuses a layer that sets it.
+            // `Lfm2Model::layer_shapes` refuses a layer that sets one of these two.
             attention_scale: _,
+            rotary_dim: _,
             rope: _,
             fused: _,
         } = self;

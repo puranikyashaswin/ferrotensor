@@ -99,6 +99,9 @@ pub struct Lfm2Block {
     /// Multiplier applied to attention and MLP outputs before adding to the
     /// residual stream (`1.0` skips the op).
     pub residual_scale: f32,
+    /// When `true` (GPT-NeoX), compute `x + attn(ln1(x)) + mlp(ln2(x))` from
+    /// the same residual input instead of sequentially.
+    pub parallel_residual: bool,
 }
 
 /// Where the real rows of a batch padded on the right sit in its flattened
@@ -211,6 +214,7 @@ impl Lfm2Block {
         // callers of this method hand over a tensor made for this pass.
         let in_place = cache.is_some()
             && self.residual_scale == 1.0
+            && !self.parallel_residual
             && !ferrotensor_autograd::grad_enabled()
             && !x.requires_grad
             && Arc::strong_count(&x.data) == 1
@@ -246,6 +250,20 @@ impl Lfm2Block {
         dropout_seed: Option<u64>,
         in_place: bool,
     ) -> Tensor {
+        if self.parallel_residual {
+            let n = self.operator_norm.forward(engine, x);
+            let attn_out = match &self.op {
+                Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
+                Lfm2LayerOp::Attention(attn) => {
+                    attn.forward_with_dropout(engine, &n, pos, cache, mask, dropout_seed)
+                }
+            };
+            let m = self.ffn_norm.forward(engine, x);
+            let mlp_out = self.mlp.forward(engine, &m);
+            let attn_out = maybe_scale(engine, attn_out, self.residual_scale);
+            let mlp_out = maybe_scale(engine, mlp_out, self.residual_scale);
+            return Tensor::add(&Tensor::add(&mlp_out, &attn_out, engine), x, engine);
+        }
         // Residual 1: x + Op(Norm(x))
         let n = self.operator_norm.forward(engine, x);
         if self.residual_scale == 1.0 {
@@ -303,6 +321,12 @@ impl Lfm2Block {
         dropout_seed: Option<u64>,
         next: Option<&RMSNorm>,
     ) -> (Tensor, Option<Tensor>) {
+        if self.parallel_residual {
+            return (
+                self.forward_with_dropout(engine, x, pos, None, mask, dropout_seed),
+                None,
+            );
+        }
         let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
         let delta = match &self.op {
             Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
@@ -373,6 +397,9 @@ impl Lfm2Block {
         packed: &PackedRows,
         dropout_seed: Option<u64>,
     ) -> Option<(Tensor, Option<Tensor>)> {
+        if self.parallel_residual {
+            return None;
+        }
         let Lfm2LayerOp::Attention(attn) = &self.op else {
             return None;
         };
@@ -489,6 +516,7 @@ fn mlp_prefix(prefix: &str, mlp: &str) -> String {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
+        Architecture::GptNeoX => ["q_proj", "k_proj", "v_proj", "dense"],
         Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
@@ -496,11 +524,13 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for GPT-2, GPT-Neo and OPT, whose gate name is
-/// empty and unused.
+/// names of the family table for GPT-2, GPT-Neo, GPT-NeoX and OPT, whose gate
+/// name is empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
-        Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => arch.names().mlp_proj,
+        Architecture::Gpt2 | Architecture::GptNeo | Architecture::GptNeoX | Architecture::Opt => {
+            arch.names().mlp_proj
+        }
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
 }
@@ -1411,6 +1441,7 @@ impl Lfm2Model {
         let seq = rows.first().map_or(0, |r| r.len());
         if !self.supports_batching()
             || !self.supports_head_input()
+            || self.layers.iter().any(|l| l.parallel_residual)
             || head_rows.is_empty()
             || rows.len() != lens.len()
             || rows.iter().any(|r| r.len() != seq)
@@ -1931,8 +1962,9 @@ impl PagedModel for Lfm2Model {
             architecture: _,
             checkpoint_blocks: _,
         } = self;
-        // `forward_step` leaves out some multipliers of a Granite config and the
-        // attention scale of GPT-Neo, so a model with any of them is refused.
+        // `forward_step` leaves out some multipliers of a Granite config, the
+        // attention scale of GPT-Neo, and the partial RoPE and parallel residual
+        // of GPT-NeoX, so a model with any of them is refused.
         let refused = |name: &str| format!("the cache in pages does not support {name}");
         if *embedding_scale != 1.0 {
             return Err(refused("embedding_multiplier"));
@@ -1949,14 +1981,21 @@ impl PagedModel for Lfm2Model {
                     ffn_norm: _,
                     mlp: _,
                     residual_scale,
+                    parallel_residual,
                 } = block;
                 if *residual_scale != 1.0 {
                     return Err(refused("residual_multiplier"));
+                }
+                if *parallel_residual {
+                    return Err(refused("use_parallel_residual"));
                 }
                 match op {
                     Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => Err(refused(
                         "an attention scale of its own (attention_multiplier, or GPT-Neo)",
                     )),
+                    Lfm2LayerOp::Attention(attn) if attn.rotary_dim != attn.head_dim => {
+                        Err(refused("RoPE on a part of each head (rotary_pct)"))
+                    }
                     Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
                     Lfm2LayerOp::Conv(_) => {
                         Err("the model has convolution blocks, which keep no cache".to_string())
@@ -2155,5 +2194,27 @@ mod tests {
             ["q_proj", "k_proj", "v_proj", "out_proj"]
         );
         assert_eq!(mlp_names(Architecture::GptNeo), ["", "c_fc", "c_proj"]);
+    }
+
+    #[test]
+    fn gpt_neox_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::GPT_NEOX_NAMES;
+        assert_eq!(
+            block_names(Architecture::GptNeoX),
+            [
+                GPT_NEOX_NAMES.operator_norm,
+                GPT_NEOX_NAMES.ffn_norm,
+                GPT_NEOX_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::GptNeoX),
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::GptNeoX),
+            ["", "dense_h_to_4h", "dense_4h_to_h"]
+        );
     }
 }

@@ -414,8 +414,10 @@ pub fn seed_for(module: &str) -> u64 {
 /// When `config` is not a supported family, is GPT-2 (it stores a projection
 /// as `[in, out]` and splits `c_attn` into three modules), is GPT-Neo
 /// (checkpoint names `transformer.h.N.attn.attention.*` differ from internal
-/// `model.layers.N.self_attn.*`), or is OPT (checkpoint names
-/// `model.decoder.layers.N.*` differ from internal `model.layers.N.*`).
+/// `model.layers.N.self_attn.*`), is GPT-NeoX (fused `query_key_value` and
+/// `gpt_neox.layers.N.attention.*` differ from internal names), or is OPT
+/// (checkpoint names `model.decoder.layers.N.*` differ from internal
+/// `model.layers.N.*`).
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
     match spec.architecture {
@@ -428,6 +430,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
             "--lora-init pissa does not support GPT-Neo checkpoints: their tensor names \
              (transformer.h.N.attn.attention.*) differ from the model's internal names \
              (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
+        Architecture::GptNeoX => Err(
+            "--lora-init pissa does not support GPT-NeoX checkpoints: their fused \
+             query_key_value weight and tensor names (gpt_neox.layers.N.attention.*) differ from \
+             the model's internal names (model.layers.N.self_attn.*)"
                 .to_string(),
         ),
         Architecture::Opt => Err(
@@ -1305,6 +1313,30 @@ mod tests {
         }));
         let e = check_family(&gpt_neo).expect_err("gpt_neo");
         assert!(e.contains("GPT-Neo"), "{e}");
+        let gpt_neox = ferrotensor_loader::ModelLoader::config_from_bytes(
+            Path::new("config.json"),
+            serde_json::json!({
+                "architectures": ["GPTNeoXForCausalLM"],
+                "hidden_act": "gelu",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "layer_norm_eps": 1e-05,
+                "max_position_embeddings": 128,
+                "model_type": "gpt_neox",
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "rotary_emb_base": 10000.0,
+                "rotary_pct": 0.5,
+                "tie_word_embeddings": false,
+                "use_parallel_residual": true,
+                "vocab_size": 96
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("gpt_neox config");
+        let e = check_family(&gpt_neox).expect_err("gpt_neox");
+        assert!(e.contains("GPT-NeoX"), "{e}");
     }
 
     #[test]
