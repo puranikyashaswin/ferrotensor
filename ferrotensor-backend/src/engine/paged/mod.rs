@@ -1376,4 +1376,89 @@ mod tests {
             }
         }
     }
+
+    /// The bits of the block kernel's answer to one question, asked again and again, far
+    /// into a long sequence. A store that a thread makes before another one has read the
+    /// same place shows only in some workgroups of some runs, so a single comparison can
+    /// pass with it. A device without cooperative matrices runs a small emulated form.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn one_question_far_into_a_long_sequence_has_one_answer() {
+        const PAGES: usize = 140;
+        let shape @ (heads, kv_heads, head_dim) = (32usize, 8usize, 128usize);
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let Some(engine) = crate::ComputeEngine::new_coop_sixteen_or_emulated(&ctx) else {
+            return;
+        };
+        let real = crate::ComputeEngine::new(&ctx).coop_sixteen();
+        let (step, runs) = if real { (1024, 24) } else { (16, 3) };
+        assert!(
+            engine
+                .paged_block_kernel_for_shape(&ctx, shape, true)
+                .is_some(),
+            "the block kernel does not take {shape:?} here"
+        );
+        let values = |n: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect()
+        };
+        let kv_shape = [PAGES, kv_heads, PAGE, head_dim];
+        let held = |seed| {
+            let data = values(kv_shape.iter().product(), seed);
+            crate::UnifiedTensor::from_f32_as_f16(&ctx, &data, &kv_shape)
+        };
+        let (k, v) = (held(51), held(52));
+        let pages: Vec<u32> = (0..PAGES as u32).rev().collect();
+        let position = PAGES * PAGE - step;
+        assert!(position > 16_000);
+        let spans = [span(position, step, 0, &pages)];
+        let rows = super::PagedRows::new(&ctx, &spans, None, (heads, head_dim)).expect("rows");
+        let width = heads * head_dim;
+        let q = crate::UnifiedTensor::new(&ctx, &values(step * width, 53), &[step, width]);
+        let run = |most: Option<u32>| {
+            let out = crate::UnifiedTensor::zeros(&ctx, &[step, width]);
+            engine
+                .paged_attention_impl(
+                    &ctx,
+                    &rows,
+                    &q,
+                    (&k, &v, kv_heads),
+                    &out,
+                    most,
+                    most.is_none(),
+                )
+                .expect("paged attention");
+            pollster::block_on(out.to_vec_widened(&ctx)).expect("readback")
+        };
+        // Row by row, on the other kernel.
+        let want = run(Some(16));
+        let peak = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+        let first = run(None);
+        for number in 0..runs {
+            let again = if number == 0 {
+                first.clone()
+            } else {
+                run(None)
+            };
+            let other = |x: &f32, y: &f32| x.to_bits() != y.to_bits();
+            let changed = first.iter().zip(&again).filter(|(x, y)| other(x, y));
+            let far = again.iter().zip(&want).filter(|(x, y)| {
+                ((*x - *y).abs() / peak).is_nan() || (*x - *y).abs() > 2e-3 * peak
+            });
+            let (changed, far) = (changed.count(), far.count());
+            assert!(
+                changed == 0 && far == 0,
+                "run {number} of {runs}: {changed} of {} values are not those of the first run, \
+                 {far} are off the row kernel by more than 2e-3 of the largest",
+                first.len()
+            );
+        }
+    }
 }
