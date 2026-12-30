@@ -1,7 +1,7 @@
 //! Tools in a chat template: the prompt of a conversation in the form of the
 //! chat completions API, and the form in which the model writes its calls.
 
-use super::reply::{ReplyPiece, ReplyReader};
+use super::reply::{OfferedTools, ReplyPiece, ReplyReader};
 use super::{ChatTemplate, TemplateError, Value};
 
 /// How a model writes a tool call.
@@ -190,7 +190,7 @@ fn reads_probe(syntax: CallSyntax, call: &str, tools: &Value) -> bool {
         syntax,
         one_call: false,
     };
-    let mut reader = ReplyReader::new(form, tools, "");
+    let mut reader = ReplyReader::new(form, OfferedTools::new(tools), "");
     let mut pieces = reader.push(call);
     pieces.extend(reader.finish());
     let [ReplyPiece::Call(call)] = &pieces[..] else {

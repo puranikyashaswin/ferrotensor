@@ -6,8 +6,10 @@ use serde::de::IgnoredAny;
 use serde_json::Deserializer;
 use std::collections::HashMap;
 
-const CALL_OPEN: &str = "<tool_call>";
-const CALL_CLOSE: &str = "</tool_call>";
+/// The tag before a call, for a model that writes its calls in tags.
+pub const CALL_OPEN: &str = "<tool_call>";
+/// The tag after a call.
+pub const CALL_CLOSE: &str = "</tool_call>";
 const THOUGHT_OPEN: &str = "<think>";
 const THOUGHT_CLOSE: &str = "</think>";
 const FENCE: &str = "```";
@@ -21,11 +23,14 @@ const MAX_FENCE_LABEL: usize = 16;
 
 /// The functions that a request offers, with the JSON type that each declares
 /// for its parameters.
-#[derive(Debug)]
-struct OfferedTools(HashMap<String, HashMap<String, String>>);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfferedTools(HashMap<String, HashMap<String, String>>);
 
 impl OfferedTools {
-    fn new(tools: &Value) -> Self {
+    /// Reads the `tools` of a request, each in the form of the chat completions
+    /// API or as a bare function schema. Entries without a name are left out.
+    #[must_use]
+    pub fn new(tools: &Value) -> Self {
         let mut functions = HashMap::new();
         for tool in tools.as_list().unwrap_or_default() {
             let function = tool.get("function").unwrap_or(tool);
@@ -173,13 +178,13 @@ impl ReplyReader {
     /// The prompt tells whether the reply is inside a thought already, may open
     /// one or cannot. Calls are not looked for inside a thought.
     #[must_use]
-    pub fn new(form: ToolForm, tools: &Value, prompt: &str) -> Self {
+    pub fn new(form: ToolForm, tools: OfferedTools, prompt: &str) -> Self {
         let turn = prompt.trim_end();
         let in_thought = turn.ends_with(THOUGHT_OPEN);
         Self {
             syntax: form.syntax,
             one_call: form.one_call,
-            tools: OfferedTools::new(tools),
+            tools,
             buffer: String::new(),
             place: if in_thought {
                 Place::Thought
@@ -759,14 +764,15 @@ mod tests {
         }
     }
 
-    fn tools() -> Value {
-        serde_json::from_str(
+    fn tools() -> OfferedTools {
+        let tools: Value = serde_json::from_str(
             r#"[{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"}}}}},
                 {"type":"function","function":{"name":"get_time"}},
                 {"type":"function","function":{"name":"edit","parameters":{"properties":{
                     "path":{"type":"string"},"count":{"type":"integer"},"text":{"type":["string","null"]}}}}}]"#,
         )
-        .expect("the tools")
+        .expect("the tools");
+        OfferedTools::new(&tools)
     }
 
     /// The text and the calls of `parts`, which arrive one after another.
@@ -775,7 +781,7 @@ mod tests {
         prompt: &str,
         parts: impl IntoIterator<Item = &'a str>,
     ) -> (String, Vec<(String, String)>) {
-        let mut reader = ReplyReader::new(form, &tools(), prompt);
+        let mut reader = ReplyReader::new(form, tools(), prompt);
         let mut pieces: Vec<ReplyPiece> = parts.into_iter().flat_map(|p| reader.push(p)).collect();
         pieces.extend(reader.finish());
         let (mut text, mut calls) = (String::new(), Vec::new());
@@ -917,7 +923,7 @@ mod tests {
 
     #[test]
     fn text_goes_out_as_soon_as_it_cannot_be_a_call() {
-        let mut reader = ReplyReader::new(QWEN, &tools(), "");
+        let mut reader = ReplyReader::new(QWEN, tools(), "");
         let mut sent = |text: &str| -> String {
             let pieces = reader.push(text);
             let texts = pieces.iter().map(|piece| match piece {
@@ -972,7 +978,7 @@ mod tests {
             ..LLAMA
         };
         let call = r#"{"name": "get_time", "parameters": {}}"#;
-        let mut reader = ReplyReader::new(one_call, &tools(), "");
+        let mut reader = ReplyReader::new(one_call, tools(), "");
         assert!(reader.push("One moment.\n").len() == 1 && !reader.ended());
         let pieces = reader.push(&format!("{call}\n{call}\nmore"));
         let time = ToolCall {

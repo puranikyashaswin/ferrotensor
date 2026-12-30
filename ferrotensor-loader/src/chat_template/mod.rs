@@ -37,7 +37,7 @@ mod reply;
 mod tools;
 mod value;
 
-pub use reply::{ReplyPiece, ReplyReader, ToolCall};
+pub use reply::{OfferedTools, ReplyPiece, ReplyReader, ToolCall, CALL_CLOSE, CALL_OPEN};
 pub use tools::{CallSyntax, ToolForm};
 pub use value::{JsonStyle, Value};
 
