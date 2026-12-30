@@ -33,8 +33,7 @@ INT4 = "--int4" in sys.argv[2:]
 import numpy as np
 
 # The head has more values than the four input projections of an attention together, so that a test can split the one and
-# not the others. The tokens fill more than a page of 128 of the paged cache, and more than the 32 rows from which on
-# products run on cooperative matrices.
+# not the others. The tokens fill more than a page of 128 of the paged cache.
 V, H, NQ, NKV, D, I, L, T = (660, 256, 8, 2, 32, 512, 4, 136) if INT4 else (660, 64, 8, 2, 16, 128, 4, 136)
 WINDOW, THETA, QK_SCALE = 8, 500000.0, 3.87
 OUT_MULT, CAP, EPS, POST_EPS = 0.19611613513818404, 20.0, 1e-5, 1e-8

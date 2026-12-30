@@ -13,10 +13,10 @@
 //! (Unix) or `;` (Windows). Without it the tests print a skip line, or fail when
 //! `FERROTENSOR_REQUIRE_FIXTURES=1`.
 //!
-//! On a device with cooperative matrices, products of 32 rows and more against 4-bit
-//! weights can run on them, which rounds their operands to f16. There the passes of
-//! that many rows run twice: on the f32 kernels, and on those matrices with a bound of
-//! its own.
+//! On a device with cooperative matrices, products of several rows against 4-bit
+//! weights can run on them, which rounds their operands to f16. There the comparisons
+//! with such products run twice: on the f32 kernels, and on those matrices with a bound
+//! of its own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -108,14 +108,15 @@ fn build(gpu: &common::Gpu, dir: &Path) -> MuseModel {
 const F32_BOUND: f64 = 1e-4;
 
 /// The same with products of f16-rounded operands. The released formula rounds
-/// every weight to bf16, which moves the logits of the published INT4 weights by
-/// 3e-3; f16 keeps three bits more.
+/// every weight to bf16, which moves the logits of the first four released layers by up
+/// to 3.1e-3; f16 keeps three bits more.
 const F16_BOUND: f64 = 5e-3;
 
 /// Runs `test` on the f32 kernels and, for INT4 weights where the device has cooperative
 /// matrices for them, again on those, each time with the bound that holds there.
 fn on_each_product(gpu: &common::Gpu, dir: &Path, test: impl Fn(&str, f64)) {
     gpu.engine.enable_inference_coop_quant();
+    let active = gpu.engine.coop_matmul_active();
     let cooperative = is_int4(dir) && gpu.engine.coop_quant_active();
     gpu.engine.set_coop_routed(false);
     test("f32 products", F32_BOUND);
@@ -123,6 +124,8 @@ fn on_each_product(gpu: &common::Gpu, dir: &Path, test: impl Fn(&str, f64)) {
         gpu.engine.set_coop_routed(true);
         test("f16 cooperative products", F16_BOUND);
     }
+    // For the next checkpoint.
+    gpu.engine.set_coop_routed(active);
 }
 
 /// Holds `got` against the reference's `want`; NaN and infinities fail.
