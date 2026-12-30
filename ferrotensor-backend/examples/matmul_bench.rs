@@ -50,7 +50,10 @@
 //! over copies as `--q4` does. `gbs` is the weight bytes over `us`, the wall
 //! time per product without kernel timestamps, and `max_rel_diff` the largest
 //! difference from the one-row kernel over the largest value, on the first and
-//! the last rows.
+//! the last rows. `--model 1.7B` or `--model 7B` times the seven products of a layer
+//! of SmolLM2 or Qwen2.5 of that size instead, in groups of 64 (`--group N` sets
+//! another size), on the tiles that multiply codes with every split up to 16;
+//! `--shared-input` lets the products of a pass prepare their input once.
 //!
 //! `--fused` times the base-weight products of a SmolLM2 training step
 //! instead (135M, 360M and 1.7B; `--model NAME` keeps one): the fused QKV
@@ -91,6 +94,8 @@ struct Options {
     q4_blocks: bool,
     int8: bool,
     in_blocks: bool,
+    shared_input: bool,
+    group: Option<usize>,
     tiles: bool,
     model: Option<String>,
     rows: Vec<usize>,
@@ -108,6 +113,8 @@ fn options() -> Options {
         q4_blocks: false,
         int8: false,
         in_blocks: false,
+        shared_input: false,
+        group: None,
         tiles: false,
         model: None,
         rows: vec![32, 48, 64, 80, 96, 128, 1024],
@@ -131,6 +138,11 @@ fn options() -> Options {
             }
             "--int8" => o.int8 = true,
             "--in-blocks" => o.in_blocks = true,
+            "--shared-input" => o.shared_input = true,
+            "--group" => {
+                let size = args.next().expect("--group takes a size");
+                o.group = Some(size.parse().expect("--group takes a number"));
+            }
             "--tiles" => o.tiles = true,
             "--model" => o.model = Some(args.next().expect("--model takes a size")),
             "--rows" => {
@@ -606,6 +618,21 @@ const Q4_BLOCK_WEIGHTS: [(&str, usize, usize); 5] = [
     ("head", 6656, 202_048),
 ];
 
+/// Name, K and N of the products of a layer of SmolLM2-1.7B, each on its own.
+const Q4_1_7B_WEIGHTS: [(&str, usize, usize); 3] = [
+    ("attn q, k, v, o", 2048, 2048),
+    ("mlp gate, up", 2048, 8192),
+    ("mlp down", 8192, 2048),
+];
+
+/// Those of Qwen2.5-7B.
+const Q4_7B_WEIGHTS: [(&str, usize, usize); 4] = [
+    ("attn q, o", 3584, 3584),
+    ("attn k, v", 3584, 512),
+    ("mlp gate, up", 3584, 18_944),
+    ("mlp down", 18_944, 3584),
+];
+
 /// A kernel `--q4-blocks` times.
 #[derive(Clone, Copy)]
 enum BlockKernel {
@@ -622,6 +649,7 @@ enum BlockKernel {
 /// steps, or a group and a burst of codes on a tile that multiplies them.
 fn block_kernels(
     (m, k, n): (usize, usize, usize),
+    group: usize,
     (coop, in_blocks): (bool, bool),
 ) -> Vec<BlockKernel> {
     let mut out = vec![BlockKernel::Router];
@@ -644,7 +672,7 @@ fn block_kernels(
         let groups = n.div_ceil(tile.bn as usize) * m.div_ceil(height);
         let bk = tile.bk as usize;
         let (step, least) = if tile.codes > 0 {
-            let burst = Q4_GROUP.max(bk * tile.codes as usize);
+            let burst = group.max(bk * tile.codes as usize);
             (burst, burst)
         } else {
             (bk, 2 * bk)
@@ -667,6 +695,26 @@ fn block_kernels(
     out
 }
 
+/// The router and the tiles that multiply codes, no higher than `m` rows need, with
+/// every split of K up to 16.
+fn code_kernels((m, k): (usize, usize), group: usize) -> Vec<BlockKernel> {
+    let mut out = vec![BlockKernel::Router];
+    for tile in CoopTile::CODES {
+        if tile.bm as usize > m.next_multiple_of(16) {
+            continue;
+        }
+        let burst = group.max((tile.bk * tile.codes) as usize);
+        let mut splits: Vec<u32> = (1..=16).map(|s| effective_split(k, burst, s)).collect();
+        splits.dedup();
+        out.extend(
+            splits
+                .into_iter()
+                .map(|split| BlockKernel::Coop(CoopConfig { tile, split })),
+        );
+    }
+    out
+}
+
 /// The first and the last of `m` rows, four of each at most.
 fn checked_rows(m: usize) -> Vec<usize> {
     (0..m).filter(|&r| r < 4 || r + 4 >= m).collect()
@@ -675,16 +723,25 @@ fn checked_rows(m: usize) -> Vec<usize> {
 fn q4_blocks_main(o: &Options) {
     let Rig { ctx, engine } = rig(KernelTiming::Off);
     eprintln!("adapter: {}", ctx.adapter_info());
-    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
+    let size = o
+        .group
+        .unwrap_or(if o.model.is_some() { 64 } else { Q4_GROUP });
+    let group = Q4Group::new(size).expect("a supported group size");
     let quick = [("quick", 512, 320)];
-    let weights: &[(&str, usize, usize)] = if o.quick { &quick } else { &Q4_BLOCK_WEIGHTS };
+    let weights: &[(&str, usize, usize)] = match o.model.as_deref() {
+        _ if o.quick => &quick,
+        None => &Q4_BLOCK_WEIGHTS,
+        Some("1.7B") => &Q4_1_7B_WEIGHTS,
+        Some("7B") => &Q4_7B_WEIGHTS,
+        Some(other) => panic!("--q4-blocks has no model {other}"),
+    };
     for &(name, k, n) in weights {
         let bytes = q4::packed_words(k, n, group) * 4;
         if bytes as u64 > ctx.device.limits().max_storage_buffer_binding_size {
             eprintln!("{name}: {bytes} bytes do not fit one binding here: skipped");
             continue;
         }
-        let words = q4_words(k, n);
+        let words = q4_words(k, n, size);
         let copies = if o.quick {
             1
         } else {
@@ -720,13 +777,19 @@ fn q4_blocks_main(o: &Options) {
                 })
                 .collect();
             let peak = want.iter().flatten().fold(0.0f32, |p, v| p.max(v.abs()));
-            for kernel in block_kernels((m, k, n), (engine.coop_matmul_available(), o.in_blocks)) {
+            let kernels = if o.model.is_some() {
+                code_kernels((m, k), size)
+            } else {
+                let kinds = (engine.coop_matmul_available(), o.in_blocks);
+                block_kernels((m, k, n), size, kinds)
+            };
+            for kernel in kernels {
                 let run = |w: &UnifiedTensor| -> Result<(), String> {
                     let dims = (m as u32, k as u32, n as u32);
                     match kernel {
                         BlockKernel::Router => engine.matmul_q4b(&ctx, &a, w, &out),
                         BlockKernel::Rows(rows) => {
-                            let config = engine.q4_fast_config(&ctx, dims.2, Q4_GROUP as u32);
+                            let config = engine.q4_fast_config(&ctx, dims.2, size as u32);
                             engine.matvec_q4_rows_with(&ctx, (config, rows), dims, [&a, w, &out]);
                         }
                         BlockKernel::Coop(config) => {
@@ -768,9 +831,11 @@ fn q4_blocks_main(o: &Options) {
                 let mut wall = Vec::new();
                 for _ in 0..o.reps {
                     let start = Instant::now();
+                    let shared = o.shared_input.then(|| engine.share_input(&a));
                     for w in &copies {
                         run(w).expect("the kernel ran before");
                     }
+                    drop(shared);
                     ctx.synchronize();
                     wall.push(start.elapsed().as_secs_f64() * 1e6 / copies.len() as f64);
                 }
@@ -848,7 +913,7 @@ fn q4_variants(sweep: bool, subgroups: bool) -> Vec<Q4FastConfig> {
 }
 
 /// Random 4-bit weights `[k, n]`, about `1 / sqrt(k)` in size.
-fn q4_words(k: usize, n: usize) -> Vec<u32> {
+fn q4_words(k: usize, n: usize, size: usize) -> Vec<u32> {
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     let codes: Vec<u8> = (0..k * n / 16)
         .flat_map(|_| {
@@ -858,10 +923,10 @@ fn q4_words(k: usize, n: usize) -> Vec<u32> {
             s.to_le_bytes()
         })
         .collect();
-    let groups = k * n / Q4_GROUP;
+    let groups = k * n / size;
     let scales = vec![half::f16::from_f32(0.2 / (k as f32).sqrt()); groups];
     let offsets = vec![half::f16::from_f32(-7.375); groups];
-    let group = Q4Group::new(Q4_GROUP).expect("a supported group size");
+    let group = Q4Group::new(size).expect("a supported group size");
     q4::pack_fractional(&codes, &scales, &offsets, k, n, group).expect("whole groups")
 }
 
@@ -888,7 +953,7 @@ fn q4_main(o: &Options) {
             eprintln!("{name}: {bytes} bytes do not fit one binding here: skipped");
             continue;
         }
-        let words = q4_words(k, n);
+        let words = q4_words(k, n, Q4_GROUP);
         let copies = if o.quick {
             1
         } else {
