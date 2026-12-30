@@ -872,6 +872,9 @@ mod tests {
         let bloom_err = err(&checkpoint(false), Architecture::Bloom);
         assert!(bloom_err.contains("Bloom"), "{bloom_err}");
 
+        let phi_err = err(&checkpoint(false), Architecture::Phi);
+        assert!(phi_err.contains("Phi"), "{phi_err}");
+
         let starcoder2_err = err(&checkpoint(false), Architecture::Starcoder2);
         assert!(starcoder2_err.contains("Starcoder2"), "{starcoder2_err}");
 

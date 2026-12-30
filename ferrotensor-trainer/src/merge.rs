@@ -686,6 +686,15 @@ pub fn merge_adapter(
             )
             .into());
         }
+        Some("phi") => {
+            return Err(format!(
+                "{}: merge does not support Phi checkpoints (phi): \
+                 their plain two-matrix MLP (mlp.fc1, mlp.fc2), shared LayerNorm and biases are \
+                 not supported",
+                config_path.display()
+            )
+            .into());
+        }
         Some("starcoder2") => {
             return Err(format!(
                 "{}: merge does not support StarCoder2 checkpoints (starcoder2): \
@@ -1283,6 +1292,47 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("StarCoder2"), "{err}");
         assert!(err.contains("starcoder2"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_phi_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_phi_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "phi",
+                "hidden_size": 40,
+                "intermediate_size": 64,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "hidden_act": "gelu_new",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.4,
+                "qk_layernorm": false,
+                "tie_word_embeddings": false,
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("Phi"), "{err}");
+        assert!(err.contains("phi"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
