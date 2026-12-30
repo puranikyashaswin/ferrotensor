@@ -449,6 +449,10 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         .for_each(|a| a.window = Some(130));
     let mut qwen3 = build();
     attentions(&mut qwen3).for_each(|a| (a.q_norm, a.k_norm) = (Some(norm(3)), Some(norm(4))));
+    let mut smollm3 = build();
+    attentions(&mut smollm3)
+        .skip(1)
+        .for_each(|a| a.rope = false);
     let mut gpt2 = build();
     attentions(&mut gpt2).for_each(|a| a.rope = false);
     let table = pseudo_random(700 * HIDDEN, 5, 0.5);
@@ -459,6 +463,7 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         ("a window on every layer, as Mistral", &mistral),
         ("a window on some layers, as Qwen2", &qwen2),
         ("norms of the heads, as Qwen3", &qwen3),
+        ("no RoPE in some layers, as SmolLM3", &smollm3),
         ("learned positions, as GPT-2", &gpt2),
     ] {
         let whole = |ids: &[u32]| read(&gpu, &model.forward_last_row(&gpu.engine, ids, 0, None));
