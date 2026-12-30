@@ -17,6 +17,18 @@ and last ten minutes (halves under 20 minutes), the wait for the first text, als
 cached tokens, peak memory and the seconds of checks and searches, which run on the processor of
 this machine. --out writes the same and every turn as JSON.
 
+A model can get stuck and write the same again and again. Such replies are cheap for a server that
+keeps or guesses text, so the report gives their share: replies that are word for word an earlier
+one of their job. Three equal replies in a row end a job as failed. Two replies in a row without a
+tool call end a ticket, since the agent says that it is done. --texts keeps all replies and tool
+results.
+
+At temperature 0 a model can repeat itself. So the requests ask for the sampling that the model
+was released with: --generation-config names its generation_config.json. Without it no sampling is
+sent, and the server takes its own values. --temperature 0 asks for the likeliest token. Each request
+has a seed of its own, made from --seed, the job and the turn, so a run can be repeated. The report
+names what was sent.
+
 A stall shows in two more numbers. "slowest 5%" is the tokens/s while writing of the slowest 5
 percent of replies, all their tokens over all their seconds. Only replies of 16 tokens or more
 count, since a few tokens say little about a speed. The longest gap is the longest wait between
@@ -56,6 +68,8 @@ SEARCH_SECONDS = 5.0
 SPREAD_SECONDS = 30.0  # the first agents start over this time
 SAMPLE_SECONDS = 5.0  # between two samples of the memory
 FAILURE_PAUSE = 1.0
+STUCK_REPLIES = 3  # equal replies in a row that end a job
+TEXTS_LOCK = threading.Lock()
 LARGE_PROMPT = 30000
 MIN_RATE_TOKENS = 16  # a shorter reply has no speed worth ranking
 
@@ -63,7 +77,7 @@ MIN_RATE_TOKENS = 16  # a shorter reply has no speed worth ranking
 TOOLS_TEXT = """# Tools
 
 list_files(pattern: string = "*")
-  Lists the files of your folder. The pattern is a shell pattern for the file name.
+  Lists the files of your folder. The pattern is a shell pattern for the file name or the path.
 
 read_file(path: string, first_line: integer = 1, last_line: integer = 400)
   Returns the lines of a text file with their numbers, at most 400 in one call. Read the part of a
@@ -351,9 +365,13 @@ class Tools:
     def run(self, name: str, arguments: dict) -> str:
         if name == "list_files":
             pattern = str(arguments.get("pattern", "*"))
-            files = sorted(p.relative_to(self.folder).as_posix() for p in self.folder.rglob("*")
-                           if p.is_file() and fnmatch.fnmatch(p.name, pattern))
-            return "\n".join(files)[:4000]
+            pattern = pattern.removeprefix("./").rstrip("/")
+            pattern = "*" if pattern in ("", ".") else pattern
+            files = sorted(p.relative_to(self.folder).as_posix() for p in self.folder.rglob("*") if p.is_file())
+            files = [path for path in files if fnmatch.fnmatch(path.rsplit("/", 1)[-1], pattern)
+                     or fnmatch.fnmatch(path, pattern) or path.startswith(pattern + "/")]
+            # An empty result reads like a folder that cannot be opened.
+            return "\n".join(files)[:4000] or "no file matches"
         if name == "read_file":
             path = inside(self.folder, str(arguments.get("path", "")))
             first = int(arguments.get("first_line", 1))
@@ -374,7 +392,7 @@ class Tools:
             if done.returncode != 0:
                 return (f"error: the search did not end within its limits of time ({SEARCH_SECONDS:g} s) "
                         "and memory. Use a simpler pattern.")
-            return done.stdout
+            return done.stdout or "no line matches"
         if name == "edit_file":
             path = inside(self.folder, str(arguments.get("path", "")))
             if path.name.lower() == "check.py":
@@ -382,7 +400,11 @@ class Tools:
             old, new = str(arguments.get("old_text", "")), str(arguments.get("new_text", ""))
             text = path.read_text(encoding="utf-8")
             if text.count(old) != 1:
-                return f"error: old text occurs {text.count(old)} times"
+                how = ("Give more lines around it" if old in text
+                       else "Read the file and copy the text exactly, without the line numbers")
+                return f"error: old text occurs {text.count(old)} times, nothing changed. {how}."
+            if old == new:
+                return "error: old and new text are the same, nothing changed."
             # Encoded before the file is opened, so that a text that cannot be written leaves it whole.
             path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
             return "changed"
@@ -397,7 +419,8 @@ def tool_definitions() -> list[dict]:
         return {"type": "function", "function": {"name": name, "description": description,
                 "parameters": {"type": "object", "properties": properties, "required": required}}}
     return [
-        one("list_files", "List files in the agent folder.", {"pattern": {"type": "string"}}, []),
+        one("list_files", "List files in the agent folder by a shell pattern for the name or the path.",
+            {"pattern": {"type": "string"}}, []),
         one("read_file", "Read lines of a file.", {"path": {"type": "string"}, "first_line": {"type": "integer"}, "last_line": {"type": "integer"}}, ["path"]),
         one("search", "Search a regular expression in files.", {"pattern": {"type": "string"}, "folder": {"type": "string"}, "ignore_case": {"type": "boolean"}}, ["pattern"]),
         one("edit_file", "Replace one exact old text with new text.", {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["path", "old_text", "new_text"]),
@@ -472,9 +495,33 @@ def assistant_message(reply: dict, calls: list, options) -> dict:
     return message
 
 
-def request_body(options, messages: list, native: bool) -> dict:
+def released_sampling(path: str) -> tuple[dict, dict]:
+    """The sampling of a generation_config.json, and the penalties in it that are not sent.
+
+    A model released without sampling takes the likeliest token.
+    """
+    with open(path, encoding="utf-8") as file:
+        config = json.load(file)
+    if not isinstance(config, dict):
+        raise ValueError("not a JSON object")
+    penalties = {key: config[key] for key in ("repetition_penalty", "no_repeat_ngram_size")
+                 if config.get(key) not in (None, 0, 1)}
+    if not config.get("do_sample"):
+        return {"temperature": 0}, penalties
+    sampling = {key: config[key] for key in ("temperature", "top_p", "top_k") if config.get(key) is not None}
+    for key, value in sampling.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} is not a number")
+    return sampling, penalties
+
+
+def request_seed(options, state: dict) -> int:
+    return random.Random(f"request {options.seed} {state['job']} {state['turn']}").getrandbits(31)
+
+
+def request_body(options, messages: list, native: bool, seed: int) -> dict:
     body = {"messages": messages, "stream": True, "stream_options": {"include_usage": True},
-            "temperature": 0, "seed": options.seed, "max_tokens": options.max_tokens}
+            **options.sampling, "seed": seed, "max_tokens": options.max_tokens}
     if native:
         body["tools"] = tool_definitions()
     if options.model:
@@ -490,6 +537,14 @@ def next_prompt(history: list, state: dict) -> int:
     return prompt + new + len(json.dumps(history[sent + 1:])) // 4
 
 
+def keep_text(options, row: dict, kind: str, text: dict) -> None:
+    """Adds one line to the file of --texts."""
+    if options.texts:
+        line = json.dumps({"kind": kind, **{key: row[key] for key in ("job", "place", "ticket", "turn")}, **text})
+        with TEXTS_LOCK, open(options.texts, "a", encoding="utf-8") as file:
+            file.write(line + "\n")
+
+
 def time_up(deadline: float | None) -> bool:
     return deadline is not None and time.perf_counter() >= deadline
 
@@ -502,6 +557,7 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
     tools = Tools(folder, work, ticket, options.sandbox)
     native = options.tools == "native"
     passed = False
+    silent = 0  # replies in a row without a tool call
     for _ in range(options.turns):
         if time_up(state["deadline"]):
             return "cut", passed
@@ -512,7 +568,8 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
         cancel = threading.Event() if leaves else None
         sent = len(history)
         started = time.perf_counter()
-        reply = ask(options.target, request_body(options, build_messages(history, native), native),
+        reply = ask(options.target, request_body(options, build_messages(history, native), native,
+                                                  request_seed(options, state)),
                     options.timeout, cancel, cancel.set if leaves else None)
         broken = leaves and cancel.is_set()
         row = {"job": state["job"], "place": state["place"], "ticket": ticket.index, "turn": state["turn"],
@@ -528,13 +585,27 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
             return "failed", passed
         state["last"] = (reply.get("prompt_tokens"), reply.get("new_tokens") or 0, sent)
         calls = parse_tool_call(reply, not native)
+        said = (reply.get("content") or "", tuple((call["name"], call["raw"]) for call in calls))
+        row["repeated"] = said in state["replies"]
+        state["replies"].append(said)
+        keep_text(options, row, "reply", {"content": said[0], "calls": said[1],
+                                          "reasoning": reply.get("reasoning_content") or ""})
+        if state["replies"][-STUCK_REPLIES:] == [said] * STUCK_REPLIES:
+            state["reason"] = f"stuck: the same reply {STUCK_REPLIES} times in a row"
+            state["stuck"] = True
+            return "failed", passed
         history.append(assistant_message({**reply, "turn": state["turn"]}, calls, options))
         if options.history == "dropped" and reply.get("reasoning_content"):
             # The thought does not go back, so the token count of the reply would be far too high.
             state["last"] = (reply.get("prompt_tokens"), len(json.dumps(history[sent])) // 4, sent)
-        if not calls:
+        silent = 0 if calls else silent + 1
+        if silent == 2:
+            state["given_up"] += 1
+            return "next", passed
+        if silent and not passed:
             # A request cannot end with a reply of the model.
-            history.append({"role": "user", "content": "Continue with a tool call or say what you changed."})
+            history.append({"role": "user", "content": "There was no tool call, and the check does not pass yet. "
+                            "Go on with a tool call. A second reply without one ends the ticket."})
         changed = False
         for call in calls:
             state["tool_calls"] += 1
@@ -549,6 +620,7 @@ def run_ticket(options, ticket: Ticket, history: list, folder: Path, work: Path,
                 changed = changed or call["name"] in ("edit_file", "run_check")
             if result.startswith("Tool result:\nerror:"):
                 state["tool_bad"] += 1
+            keep_text(options, row, "tool", {"name": call["name"], "arguments": call["raw"], "result": result})
             if native:
                 history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
             else:
@@ -583,7 +655,8 @@ def stop_turn(options, job: int) -> int | None:
 
 def new_job(job: int, place: int) -> dict:
     return {"job": job, "place": place, "end": "finished", "reason": None, "turns": [], "tool_calls": 0,
-            "tool_bad": 0, "tickets_tried": [], "tickets_solved": [], "check_seconds": 0.0, "search_seconds": 0.0}
+            "tool_bad": 0, "replies": [], "stuck": False, "given_up": 0,
+            "tickets_tried": [], "tickets_solved": [], "check_seconds": 0.0, "search_seconds": 0.0}
 
 
 def run_one_job(options, state: dict, start: float, deadline: float | None) -> None:
@@ -787,7 +860,10 @@ def report_of(options, jobs: list[dict], seconds: float, memory: dict) -> dict:
             "tickets_solved": sum(len(job["tickets_solved"]) for job in jobs),
             "tool_calls": sum(job["tool_calls"] for job in jobs), "tool_bad": sum(job["tool_bad"] for job in jobs),
             "broken_off": sum(turn["broken"] for turn in turns),
-            "whole_replies": len(whole), "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
+            "whole_replies": len(whole), "repeated_replies": sum(bool(turn.get("repeated")) for turn in whole),
+            "sampling": options.sampling, "sampling_not_sent": options.not_sent,
+            "stuck": sum(job["stuck"] for job in jobs), "given_up": sum(job["given_up"] for job in jobs),
+            "cut_at_max_tokens": sum(turn["finish_reason"] == "length" for turn in whole),
             "tokens_counted_from": "chunks" if any(t["tokens_counted_from"] == "chunks" for t in whole) else "usage",
             **place_speeds(turns), "slowest_5_percent": slow_replies(turns), "phases": phases,
             "longest_gap": seconds_stats(whole, "longest_gap_seconds"), "first_text": seconds_stats(whole),
@@ -837,6 +913,13 @@ def table(report: dict) -> str:
     lines.append(f"largest prompt {report['largest_prompt'] or '-'}, turns above {LARGE_PROMPT}: "
                  f"{report['turns_above_30000']}, replies cut at --max-tokens: {report['cut_at_max_tokens']}")
     cut, whole = report["cut_at_max_tokens"], report["whole_replies"]
+    again = report["repeated_replies"]
+    lines.append(f"replies equal to an earlier one of their job: {again} of {whole} ({again / max(whole, 1) * 100:.0f}%); "
+                 f"jobs stuck: {report['stuck']}, tickets given up: {report['given_up']}")
+    sent = ", ".join(f"{key} {value:g}" for key, value in report["sampling"].items())
+    left = ", ".join(f"{key} {value}" for key, value in report["sampling_not_sent"].items())
+    lines.append(f"sampling asked for: {sent or 'none, the server took its own'}"
+                 + (f"; released with, but not sent: {left}" if left else ""))
     if whole and cut / whole > 0.05:
         lines.append(f"{cut} of {whole} replies ({cut / whole * 100:.0f}%) ended at --max-tokens. A cut thought "
                      "makes no tool call, so the solved count is too low.")
@@ -862,6 +945,13 @@ def share(text: str) -> float:
     return value
 
 
+def at_least_zero(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise ValueError
+    return value
+
+
 def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -877,6 +967,11 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--tickets", type=positive(int), help="most tickets of a job (default: until the context is full)")
     parser.add_argument("--turns", type=positive(int), default=15, help="most requests a ticket (default: %(default)s)")
     parser.add_argument("--seed", type=int, default=0, help="seed of the jobs and the requests (default: %(default)s)")
+    parser.add_argument("--generation-config", metavar="FILE",
+                        help="generation_config.json of the model, for the sampling to ask for "
+                             "(default: send none, the server takes its own)")
+    parser.add_argument("--temperature", type=at_least_zero, metavar="X",
+                        help="ask for this temperature instead; 0 takes the likeliest token")
     parser.add_argument("--max-context", type=positive(int), default=40000,
                         help="a job ends as its prompt comes near this many tokens; the server needs room "
                              "for --max-tokens above it (default: %(default)s)")
@@ -897,12 +992,22 @@ def parse_options(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--min-speed", type=positive(float), metavar="X",
                         help="exit code 1 unless every agent writes faster than X tokens/s")
     parser.add_argument("--out", help="write all results as JSON")
+    parser.add_argument("--texts", metavar="FILE",
+                        help="write every reply and tool result in full, one JSON object a line")
     parser.add_argument("--check-tickets", action="store_true", help="only prove the tickets and list them")
     options = parser.parse_args(argv)
     try:
         options.target = endpoint(options.url)
     except OptionError as error:
         parser.error(str(error))
+    options.sampling, options.not_sent = {}, {}
+    if options.generation_config:
+        try:
+            options.sampling, options.not_sent = released_sampling(options.generation_config)
+        except (OSError, ValueError) as error:
+            parser.error(f"--generation-config: {error}")
+    if options.temperature is not None:
+        options.sampling["temperature"] = options.temperature
     if options.one_at_a_time:
         options.jobs = options.jobs or options.agents
         options.agents = 1
@@ -959,6 +1064,8 @@ def main(argv: list[str] | None = None) -> int:
     if first["error"] and first["error"] != "empty reply":
         print(f"error: the server does not answer: {first['error']}", file=sys.stderr)
         return 2
+    if options.texts:
+        open(options.texts, "w", encoding="utf-8").close()
     memory = Memory(options.server_pid, options.gpu_memory)
     memory.start()
     jobs, seconds = run_jobs(options)

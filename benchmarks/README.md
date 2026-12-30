@@ -64,7 +64,14 @@ Some agents leave in the middle of a reply. It reports the slowest and the media
 agent, the first and the last ten minutes, the slowest 5 percent of replies, the
 longest gap inside a reply, the wait for the first text by prompt size, cached
 tokens, peak memory, the seconds of checks and searches and the number of tickets
-solved.
+solved. It also counts replies that repeat an earlier one of their job word for word.
+A model stuck in a loop makes the speed say little about real work, and three equal
+replies in a row end its job as failed. `--texts FILE` keeps all replies and tool
+results.
+
+Give `--generation-config FILE`, the `generation_config.json` of the model, to ask for
+the sampling it was released with. Without it the server takes its own values. The
+report names what was sent. A model can repeat itself at `--temperature 0`.
 
 The checks run code that the model wrote. Give a command that shuts them in
 (`--sandbox`), or `--no-sandbox` on a machine that may be thrown away.
