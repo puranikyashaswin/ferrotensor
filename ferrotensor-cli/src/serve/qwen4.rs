@@ -777,14 +777,14 @@ mod tests {
         (args.model.model, args.qwen4.context) = (model.into(), 256);
         args.prompt_cache = Some(states.clone());
         let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
-        let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).ok();
+        let mut backend = Some(pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap());
         // The answer, and how many experts the first layer then holds.
         let mut hello = |step| {
             let body = br#"{"messages":[{"role":"system","content":"Be short."},{"role":"user","content":"hi"}],"max_tokens":9,"temperature":0}"#;
             let request = ChatRequest::parse(body, &defaults()).unwrap();
             let answer = super::super::tests::ask(step, request, |job| {
                 let served = backend.take().unwrap().serve_one(&args, &input, job);
-                backend = pollster::block_on(served).ok();
+                backend = Some(pollster::block_on(served).unwrap());
             });
             (
                 answer,
