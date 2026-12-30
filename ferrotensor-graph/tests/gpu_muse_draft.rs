@@ -337,7 +337,7 @@ fn cache(model: &dyn PagedModel, gpu: &common::Gpu, bytes: u64) -> Conversations
     let limits = CacheLimits {
         bytes,
         context: 1024,
-        chunk: 32,
+        chunk: 64,
         dtype: DType::FP32,
         max_states: None,
     };

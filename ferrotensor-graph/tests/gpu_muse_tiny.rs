@@ -13,10 +13,10 @@
 //! (Unix) or `;` (Windows). Without it the tests print a skip line, or fail when
 //! `FERROTENSOR_REQUIRE_FIXTURES=1`.
 //!
-//! On a device with cooperative matrices, products of several rows against 4-bit
-//! weights round their operands to f16. There the comparisons with the reference
-//! run twice: with those kernels off, to the bound of the f32 kernels, and with
-//! them on, to a bound of its own.
+//! On a device with cooperative matrices, products of 32 rows and more against 4-bit
+//! weights can run on them, which rounds their operands to f16. There the passes of
+//! that many rows run twice: on the f32 kernels, and on those matrices with a bound of
+//! its own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -104,13 +104,14 @@ const F32_BOUND: f64 = 1e-4;
 /// 3e-3; f16 keeps three bits more.
 const F16_BOUND: f64 = 5e-3;
 
-/// Runs `test` with the cooperative kernels off and, where the device has them,
-/// again with them on, each time with the bound that holds there.
-fn on_each_product(gpu: &common::Gpu, test: impl Fn(&str, f64)) {
-    let active = gpu.engine.coop_matmul_active();
+/// Runs `test` on the f32 kernels and, for INT4 weights where the device has cooperative
+/// matrices for them, again on those, each time with the bound that holds there.
+fn on_each_product(gpu: &common::Gpu, dir: &Path, test: impl Fn(&str, f64)) {
+    gpu.engine.enable_inference_coop_quant();
+    let cooperative = is_int4(dir) && gpu.engine.coop_quant_active();
     gpu.engine.set_coop_routed(false);
     test("f32 products", F32_BOUND);
-    if active {
+    if cooperative {
         gpu.engine.set_coop_routed(true);
         test("f16 cooperative products", F16_BOUND);
     }
@@ -150,7 +151,7 @@ fn reduced_muse_matches_the_reference_in_one_pass() {
     for dir in dirs {
         let model = build(&gpu, &dir);
         let (ids, want, _) = expected(&dir);
-        on_each_product(&gpu, |products, bound| {
+        on_each_product(&gpu, &dir, |products, bound| {
             let label = format!("{}: {products}, one pass", dir.display());
             assert_near(&label, &one_pass(&gpu, &model, &ids), &want, bound);
         });
@@ -266,20 +267,18 @@ fn reduced_muse_decodes_token_by_token_with_its_cache() {
     for dir in dirs {
         let model = build(&gpu, &dir);
         let (ids, want, vocab) = expected(&dir);
-        on_each_product(&gpu, |products, bound| {
-            let cache = model.new_kv_cache(ids.len());
-            let mut got = Vec::new();
-            for (pos, ids) in std::iter::once((0, &ids[..PREFILL]))
-                .chain((PREFILL..ids.len()).map(|t| (t, &ids[t..=t])))
-            {
-                let out = model
-                    .forward_last_row(&gpu.engine, ids, pos, &cache)
-                    .unwrap();
-                got.extend(logits(&gpu, &model, &out));
-            }
-            let label = format!("{}: {products}, token by token", dir.display());
-            assert_near(&label, &got, &want[(PREFILL - 1) * vocab..], bound);
-        });
+        let cache = model.new_kv_cache(ids.len());
+        let mut got = Vec::new();
+        for (pos, ids) in std::iter::once((0, &ids[..PREFILL]))
+            .chain((PREFILL..ids.len()).map(|t| (t, &ids[t..=t])))
+        {
+            let out = model
+                .forward_last_row(&gpu.engine, ids, pos, &cache)
+                .unwrap();
+            got.extend(logits(&gpu, &model, &out));
+        }
+        let label = format!("{}: token by token", dir.display());
+        assert_near(&label, &got, &want[(PREFILL - 1) * vocab..], F32_BOUND);
     }
 }
 
@@ -296,11 +295,11 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
         let limits = CacheLimits {
             bytes: 64 << 20,
             context: 128,
-            chunk: 32,
+            chunk: 64,
             dtype: DType::FP32,
             max_states: None,
         };
-        on_each_product(&gpu, |products, bound| {
+        on_each_product(&gpu, &dir, |products, bound| {
             let mut cache = Conversations::new(&model, &gpu.engine, limits).unwrap();
             let [mut a, mut b] = [(); 2].map(|()| {
                 let begin = cache.begin(&gpu.engine, &ids, ids.len());
