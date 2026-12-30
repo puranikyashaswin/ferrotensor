@@ -2746,9 +2746,10 @@ mod tests {
         };
         let good = hello(&mut server(), 0, false);
         assert_eq!(good.0, 200);
-        // While the prompt is read, into a cache with nothing in it yet.
+        // While the prompt is read. The small model says the same with a broken cache.
         let engine = &mut server();
-        assert_eq!(hello(engine, 1, false).0, 500);
+        assert!(hello(engine, 1, false).0 == 500 && engine.cache.is_none());
+        assert_eq!(base.ctx.pool.pooled_bytes(), 0);
         assert_eq!(hello(engine, 0, false), good);
         // In the middle of the reply.
         let (_, streamed) = hello(engine, 4, true);
