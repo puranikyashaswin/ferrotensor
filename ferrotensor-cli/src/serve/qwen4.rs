@@ -18,7 +18,7 @@ use super::{
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, ErrorWatch, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -411,16 +411,16 @@ impl Backend {
     /// Answers one request on its connection, closes the connection, then
     /// runs the closing tokens of the reply into the model state. Returns why it failed.
     fn answer(&mut self, job: Job) -> Option<String> {
+        let ctx = Arc::clone(&self.ctx);
+        let errors = ctx.watch_errors();
         if let Some(mut socket) = JobSocket::accept(job.stream) {
             if let Err(e) = self.reply(&job.request, socket.stream_mut()) {
                 log::debug!("the client did not take the reply: {e}");
             }
         }
-        let ctx = Arc::clone(&self.ctx);
-        let closed = ctx.catch_faults(|| self.close_turn());
-        self.failed
-            .take()
-            .or(closed.err().map(|fault| fault.message))
+        self.close_turn();
+        let fault = errors.finish().err();
+        self.failed.take().or(fault.map(|fault| fault.message))
     }
 
     /// The model state after an error: empty.
@@ -552,8 +552,9 @@ impl Backend {
         max_new: usize,
         deadline: Option<Instant>,
         out: &mut Output<'_>,
-        errors: &mut ErrorWatch<'_>,
     ) -> Result<Generated> {
+        let ctx = Arc::clone(&self.ctx);
+        let mut errors = ctx.watch_errors();
         let request = out.request();
         let mut sampler = Sampler::new(
             request.temperature,
@@ -707,12 +708,11 @@ impl Backend {
         let max_new = request.max_tokens.min(room);
         let deadline = Instant::now().checked_add(self.timeout);
         let mut out = Output::open(stream, request, self.ids.next())?;
-        let ctx = Arc::clone(&self.ctx);
-        let mut errors = ctx.watch_errors();
-        let run = match self.generate(&ids, max_new, deadline, &mut out, &mut errors) {
+        let run = match self.generate(&ids, max_new, deadline, &mut out) {
             Ok(run) => run,
             Err(e) => {
                 self.failed = Some(e.to_string());
+                self.reset_state();
                 return out.fail(e.as_ref());
             }
         };
