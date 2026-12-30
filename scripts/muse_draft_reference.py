@@ -162,7 +162,7 @@ class Head:
         return self.ckpt.linear(p + "o_proj", out.reshape(P, B, -1))
 
     def draft(self, tokens, at, context, first):
-        """For each position in `at`, whose token is the last accepted one: the final norm's output for its block, the
+        """For each position in `at`, whose token is the last accepted one: the
         candidates of each mask row with their logits, and the drafted tokens. context: ``context`` of the tokens from
         position `first` on; those from `at` on are not looked at."""
         at = np.asarray(at)
@@ -193,7 +193,7 @@ class Head:
             for r in range(self.block - 1):
                 score = unary[i, r] + following[best[i, r]] @ (previous[token] * hidden[i, r])
                 token = drafted[i, r] = best[i, r][score.argmax()]
-        return x, best, unary, drafted
+        return best, unary, drafted
 
 
 def write_st(path, tensors):
@@ -280,10 +280,10 @@ if not STATES:
     # Blocks after one token, inside the window, and past it, up to one that starts at the last token.
     at = [1, 4, 11, len(tokens) - 1]
     context = head.context(states)
-    x, best, unary, drafted = head.draft(tokens, at, context, 0)
+    best, unary, drafted = head.draft(tokens, at, context, 0)
     f32 = lambda a: (np.asarray(a, np.float32), "F32")
     write_st(os.path.join(out_dir, "expected.safetensors"),
-             {"tokens": f32(tokens), "states": f32(states), "at": f32(at), "context": f32(context), "hidden": f32(x),
+             {"tokens": f32(tokens), "states": f32(states), "at": f32(at), "context": f32(context),
               "candidates": f32(best), "logits": f32(unary), "drafted": f32(drafted)})
     print(f"wrote {out_dir}: {head.layers} layers, blocks of {head.block} at {at}; drafted {drafted.tolist()}")
 else:
@@ -297,7 +297,7 @@ else:
     # Every new token but the last can be the last accepted one.
     at = np.arange(prompt, end - 1)
     # Its context is the tokens before it: the outputs of a token's own row predict the next one.
-    drafted = head.draft(tokens, at, head.context(given["states"]), first)[3]
+    drafted = head.draft(tokens, at, head.context(given["states"]), first)[2]
     accepted = []
     for p, row in zip(at, drafted):
         ahead = tokens[p + 1: end][: len(row)]

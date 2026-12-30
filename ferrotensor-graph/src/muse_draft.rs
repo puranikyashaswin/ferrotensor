@@ -148,9 +148,7 @@ pub struct MuseDraft {
 impl MuseDraft {
     /// What the head keeps of accepted tokens, `[1, seq, hidden]`: `states` are the
     /// outputs of Muse's layers `config.target_layer_ids` at those tokens, each
-    /// `[1, seq, hidden]` (see [`MuseModel::hidden_states`]).
-    ///
-    /// [`MuseModel::hidden_states`]: crate::muse::MuseModel::hidden_states
+    /// `[1, seq, hidden]`.
     ///
     /// # Errors
     /// A sentence when `states` does not match `config.target_layer_ids`.

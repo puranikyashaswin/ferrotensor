@@ -2,7 +2,7 @@
 //!
 //! The released `config.json` nests the text model under `text_config`, beside
 //! the vision encoder's `vision_config`. The fields every decoder has read as
-//! an [`Lfm2Config`](crate::Lfm2Config); [`MuseTextConfig`] holds the ones only
+//! an [`Lfm2Config`]; [`MuseTextConfig`] holds the ones only
 //! Muse has.
 
 use crate::{Lfm2Config, LoaderError};
@@ -70,14 +70,18 @@ struct Released {
 /// an unsupported activation, attention bias, or scaled RoPE, its per-layer
 /// lists do not have one entry per layer, or a sliding layer has no window.
 pub fn load_muse_config(path: &Path) -> Result<(Lfm2Config, MuseTextConfig), LoaderError> {
+    parse(path, &std::fs::read(path)?)
+}
+
+/// The configuration in `bytes`, which `path` names in errors.
+fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, MuseTextConfig), LoaderError> {
     let bad = |msg: String| {
         LoaderError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: {msg}", path.display()),
         ))
     };
-    let bytes = std::fs::read(path)?;
-    let released: Released = serde_json::from_slice(&bytes)?;
+    let released: Released = serde_json::from_slice(bytes)?;
     if released.model_type.as_deref() != Some("muse_glimmer") {
         return Err(bad(format!(
             "model_type is {:?}, not \"muse_glimmer\"",
@@ -179,23 +183,13 @@ mod tests {
         }
     }"#;
 
-    fn load_str(text: &str) -> Result<(Lfm2Config, MuseTextConfig), String> {
-        let dir = std::env::temp_dir().join(format!(
-            "ft-muse-cfg-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("config.json");
-        std::fs::write(&path, text).unwrap();
-        let res = load_muse_config(&path).map_err(|e| e.to_string());
-        let _ = std::fs::remove_dir_all(&dir);
-        res
+    fn load(text: &str) -> Result<(Lfm2Config, MuseTextConfig), String> {
+        parse(Path::new("config.json"), text.as_bytes()).map_err(|e| e.to_string())
     }
 
     #[test]
     fn valid_muse_config_parses() {
-        let (dec, muse) = load_str(BASE_MUSE).unwrap();
+        let (dec, muse) = load(BASE_MUSE).unwrap();
         assert_eq!(dec.num_hidden_layers, 2);
         assert_eq!(muse.layer_types.len(), 2);
     }
@@ -226,7 +220,7 @@ mod tests {
             ),
         ] {
             assert!(BASE_MUSE.contains(from), "{from}");
-            let err = load_str(&BASE_MUSE.replacen(from, to, 1)).unwrap_err();
+            let err = load(&BASE_MUSE.replacen(from, to, 1)).unwrap_err();
             assert!(err.contains(needle), "expected {needle:?} in: {err}");
         }
     }
