@@ -300,7 +300,7 @@ fn hyper_rows(ctx: &WgpuContext, e: &ComputeEngine, h: &Hyper, rng: &mut Rng, ro
 
 #[test]
 #[ignore = "needs a GPU"]
-fn a_mix_that_keeps_its_rows_has_the_bits_of_one_that_does_not() {
+fn a_mix_that_keeps_its_rows_is_as_right_as_one_that_does_not() {
     let (_lock, ctx, e) = gpu();
     let mut rng = Rng(5);
     if !subgroups32::run(&ctx, &e) {
@@ -315,11 +315,12 @@ fn a_mix_that_keeps_its_rows_has_the_bits_of_one_that_does_not() {
             continue;
         }
         let new = |v: &[f32], n: usize| UnifiedTensor::new(&ctx, v, &[v.len() / n, n]);
-        let x = new(&rng.vec(rows * TOTAL, 1.5), TOTAL);
-        let (block, coef) = (rng.vec(rows * HIDDEN, 2.0), rng.vec(rows * 4, 1.0));
+        let streams = rng.vec(rows * TOTAL, 1.5);
+        let x = new(&streams, TOTAL);
+        let (block, scales) = (rng.vec(rows * HIDDEN, 2.0), rng.vec(rows * 4, 1.0));
         let pending = HyperPending {
             block: &new(&block, HIDDEN),
-            coef: &new(&coef, 4),
+            coef: &new(&scales, 4),
             scale: 2.0,
         };
         let (old_x, old_coef) = (rng.vec(kept * HIDDEN, 1.0), rng.vec(kept * 4, 1.0));
@@ -338,11 +339,42 @@ fn a_mix_that_keeps_its_rows_has_the_bits_of_one_that_does_not() {
             .unwrap();
         let out = read(&ctx, &plain.block_input);
         let coef = read(&ctx, plain.coef.as_ref().unwrap());
-        assert_eq!(read(&ctx, &both.block_input), out);
-        assert_eq!(read(&ctx, both.coef.as_ref().unwrap()), coef);
+        let (kept_out, kept_coef) = (
+            read(&ctx, &both.block_input),
+            read(&ctx, both.coef.as_ref().unwrap()),
+        );
+        // The two are different shaders, and a driver may add the parts of a
+        // sum in another order in each. So both are held to the f64 result
+        // and not to each other's bits. On a Tesla T4 each repeats its own
+        // bits and is off by at most 3.1e-7 (block input) and 8.3e-8.
+        for r in 0..rows {
+            let row: Vec<f64> = (0..TOTAL)
+                .map(|i| {
+                    let c = f64::from(scales[r * 4 + i / HIDDEN]);
+                    let b = f64::from(block[r * HIDDEN + i % HIDDEN]);
+                    f64::from(streams[r * TOTAL + i]) + 2.0 * c * b
+                })
+                .collect();
+            let (want_out, want_coef) = h.reference(&row);
+            let off = |got: &[f32], want: &[f64]| {
+                got.iter().zip(want).fold(0.0f64, |m, (g, w)| {
+                    assert!(g.is_finite());
+                    m.max((f64::from(*g) - w).abs())
+                })
+            };
+            for (name, out, coef) in [("plain", &out, &coef), ("keeping", &kept_out, &kept_coef)] {
+                let out = off(&out[r * HIDDEN..][..HIDDEN], &want_out);
+                let coef = off(&coef[r * 4..][..4], &want_coef);
+                println!(
+                    "{name}, row {r} of {rows}: block input {out:.2e}, coefficients {coef:.2e}"
+                );
+                assert!(out < 1e-6 && coef < 1e-6, "{name}, row {r} of {rows}");
+            }
+        }
+        // What it keeps are its own bits.
         let mut want = (old_x, old_coef);
-        want.0[first_row * HIDDEN..][..rows * HIDDEN].copy_from_slice(&out);
-        want.1[first_row * 4..][..rows * 4].copy_from_slice(&coef);
+        want.0[first_row * HIDDEN..][..rows * HIDDEN].copy_from_slice(&kept_out);
+        want.1[first_row * 4..][..rows * 4].copy_from_slice(&kept_coef);
         assert_eq!(read(&ctx, &keep_x), want.0);
         assert_eq!(read(&ctx, &keep_coef), want.1);
 
