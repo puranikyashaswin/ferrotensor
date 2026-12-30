@@ -152,6 +152,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
 - Multiple choice data (`eval --task choices`): `.jsonl`. See
   [Multiple choice](#multiple-choice-eval---task-choices).
+- Prompts to answer (`eval --task generate`): `.jsonl`. See
+  [Written answers](#written-answers-eval---task-generate).
 - Outputs in `--out`: `lora_adapters.safetensors` (+ `.state.json` and
   `.state.safetensors` for `--resume`; with `--train-modules` other than `lora` the file is
   `trained_weights.safetensors` and holds the f32 base weights that
@@ -258,7 +260,7 @@ lora`; `pretrain` has no such flag.
 `export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
-`{"error": "<message>"}`. `chat --json` and `eval --task choices --json` are the
+`{"error": "<message>"}`. `chat --json` and `eval --json` with `--task choices` or `--task generate` are the
 exceptions: they print one JSON object per reply or item, each on its own line. `classify-train`, `classify-predict`,
 `export-adapter`, `monitor`, `demo` and `benchmark` take no `--json`. The keys
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
@@ -460,6 +462,47 @@ ignored.
 - Only the positions that predict an answer reach the output head, within
   `--head-memory-mib`. `--lora` scores with an adapter.
 - Each choice is one forward pass; choices are not batched.
+
+## Written answers: `eval --task generate`
+
+Writes a greedy answer to each prompt by the rules of lm-evaluation-harness
+for its `generate_until` requests, so a test with written answers, such as
+GSM8K, can run on this engine. Each line of the data file holds an id (any
+JSON value) and a prompt. The stop texts and the longest answer in tokens
+(256 when missing) are optional:
+
+```json
+{"id": "q1", "context": "The capital of France is", "until": ["."], "max_new_tokens": 64}
+```
+
+With `--json`, stdout has one line per item:
+
+```json
+{"id":"q1","text":" Paris","prompt_tokens":5,"new_tokens":2,"stopped":"text"}
+```
+
+`stopped` is `text` at a stop text, `token` at the model's end token and
+`length` at `max_new_tokens`. The text ends before the stop text and is not
+trimmed.
+
+- No chat template is applied, and `--seq-len` is not used. A prompt that
+  already starts with bos gets no second one.
+- A prompt longer than the model's positions minus `max_new_tokens` is cut from
+  the left, with a note on stderr.
+- These exit with 2 and name the line, before anything is written: a bad line,
+  an id used twice, a prompt with no tokens, and a `max_new_tokens` that is 0 or
+  leaves no room for the prompt.
+- Prompts run one after another; they are not batched.
+
+`scripts/gsm8k.py` makes the prompts of GSM8K (version 3.0 of the harness's
+task, five examples) from its two data files and scores the answers with the
+harness's two filters:
+
+```bash
+python scripts/gsm8k.py prompts --train train.jsonl --test test.jsonl --out items.jsonl
+ferrotensor eval --model DIR --task generate --data items.jsonl --json > answers.jsonl
+python scripts/gsm8k.py score --test test.jsonl --answers answers.jsonl
+```
 
 ## Fine-tune in one command: `finetune`
 
