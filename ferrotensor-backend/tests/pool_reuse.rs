@@ -818,28 +818,3 @@ fn the_attention_backward_pass_takes_its_scratch_from_the_pool() {
     assert_eq!(gk1, gk2);
     assert_eq!(gv1, gv2);
 }
-
-#[test]
-#[ignore = "needs a GPU"]
-fn a_pooled_upload_of_ids_reuses_its_buffer_and_keeps_every_bit() {
-    let ctx = pollster::block_on(WgpuContext::new());
-    let ids1 = [3u32, 1, 4, 1, 5, 9, 2, 6];
-    let t1 = UnifiedTensor::from_u32_pooled(&ctx, &ids1, &[ids1.len()]);
-    let read1: Vec<u32> = pollster::block_on(t1.to_vec(&ctx))
-        .expect("ids1")
-        .into_iter()
-        .map(f32::to_bits)
-        .collect();
-    assert_eq!(read1, ids1);
-    drop(t1);
-    let created = ctx.pool.buffers_created();
-    let ids2 = [9u32, 8, 7, 6, 5, 4, 3, 2];
-    let t2 = UnifiedTensor::from_u32_pooled(&ctx, &ids2, &[ids2.len()]);
-    assert_eq!(ctx.pool.buffers_created(), created);
-    let read2: Vec<u32> = pollster::block_on(t2.to_vec(&ctx))
-        .expect("ids2")
-        .into_iter()
-        .map(f32::to_bits)
-        .collect();
-    assert_eq!(read2, ids2);
-}

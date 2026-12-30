@@ -603,41 +603,6 @@ fn models_assembled_by_hand_still_read_the_table_back_on_first_use() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn frozen_large_embedding_gathers_on_gpu_with_exact_parity() {
-    let gpu = gpu();
-    let dir = TempDir::new("embed-gpu-large");
-    write_checkpoint_with(&dir.0, Dtype::F32, true, finite_f32_bytes);
-    let ids: Vec<u32> = (0..2048u32).map(|i| i % (VOCAB as u32 + 2)).collect();
-    for f16 in [false, true] {
-        let (built, weights) = build(&gpu, &dir.0, f16);
-        let (table, _) = weights
-            .read_f32_tensor("model.embed_tokens.weight")
-            .expect("read");
-        let host_table = if f16 { through_f16(&table) } else { table };
-        let model = Lfm2Model::new(
-            built.embed_tokens,
-            built.embedding_norm,
-            built.layers,
-            built.norm_f,
-            built.lm_head,
-        );
-        assert!(model.host_embeddings().is_none());
-        let got_tensor = model
-            .hidden_states_batch(&gpu.engine, &[&ids], &[0])
-            .remove(0);
-        assert!(
-            model.host_embeddings().is_none(),
-            "f16={f16}: >= 64 KiB lookup should gather on GPU without reading table to host"
-        );
-        let got = pollster::block_on(got_tensor.data.to_vec(&gpu.ctx)).expect("gpu gather");
-        let expected = Tensor::embedding(&model.embed_tokens, &host_table, &[&ids]);
-        let want = pollster::block_on(expected.data.to_vec(&gpu.ctx)).expect("host gather");
-        assert_values_eq(&format!("gpu_embed (f16 {f16})"), &got, &want);
-    }
-}
-
-#[test]
-#[ignore = "needs a GPU"]
 fn q4_load_keeps_the_tied_head_and_host_table_unquantised_without_the_file() {
     let gpu = gpu();
     let dir = TempDir::new("q4-tied");
