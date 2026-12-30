@@ -230,9 +230,10 @@ async fn score(base: &Loaded, model: &Lfm2Model, split: &Split) -> Result<Choice
             rows * row_bytes,
         );
         let logits = no_grad(|| {
-            model
+            let logits = model
                 .lm_head
-                .forward(engine, &Tensor::frozen(ctx.clone(), part))
+                .forward(engine, &Tensor::frozen(ctx.clone(), part));
+            model.finish_logits(engine, logits)
         });
         // The loss kernel of training, one value per row. Its gradient has
         // weight 0 and is dropped.
@@ -589,11 +590,33 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn scores_equal_log_softmax_of_the_full_logits() {
+        check_scores("llama", serde_json::json!({}));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn granite_scores_equal_log_softmax_of_the_full_logits() {
+        check_scores(
+            "granite",
+            serde_json::json!({
+                "model_type": "granite",
+                "embedding_multiplier": 12.0,
+                "residual_multiplier": 0.22,
+                "attention_multiplier": 0.25,
+                "logits_scaling": 2.0,
+            }),
+        );
+    }
+
+    /// Holds [`score_guarded`] against [`host_score`] on a random Llama whose
+    /// config gets the keys of `changes`.
+    fn check_scores(name: &str, changes: serde_json::Value) {
         if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
             eprintln!("skipping the choices score test; set FERROTENSOR_RUN_GPU_TESTS=1");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("ferrotensor-choices-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor-choices-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let size = ferrotensor_trainer::pretrain::LlamaSize {
             layers: 2,
@@ -604,6 +627,13 @@ mod tests {
             vocab: BYTE_LEVEL_VOCAB_SIZE,
         };
         ferrotensor_trainer::pretrain::write_random_llama(&dir, &size, 0).unwrap();
+        let config_path = dir.join("config.json");
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        for (key, value) in changes.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        std::fs::write(&config_path, config.to_string()).unwrap();
         let tokenizer = byte_level_tokenizer_json().to_string();
         std::fs::write(dir.join("tokenizer.json"), tokenizer).unwrap();
         let mut base = pollster::block_on(load_base(
