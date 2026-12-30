@@ -493,8 +493,9 @@ and is not trimmed.
 - These exit with 2 and name the line, before anything is written: a bad line,
   an id used twice, a prompt with no tokens, and a `max_new_tokens` that is 0 or
   leaves no room for the prompt.
-- The end tokens are those of `config.json`, `generation_config.json` and the
-  tokenizer.
+- The end tokens are those of `config.json` and the tokenizer.
+  `generation_config.json` is not read, so a model that names others only there
+  can write on where transformers stops.
 - A stop text of a special token and other text together never matches.
 - Prompts run one after another; they are not batched.
 
