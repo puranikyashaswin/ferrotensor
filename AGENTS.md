@@ -570,8 +570,9 @@ too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
 built, sends them there where those kernels run; any other value counts as
 off. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
-the sums are f32; a value past the f16 range is clamped, counted as above and
-marks its output tile with a NaN. The doc comment of `COOP_QUANT_ENV` in
+the sums are f32; a value past the f16 range is clamped, counted as above, and
+marks its overflowing output row with a NaN (or every row of its output tile
+when a decoded weight overflows). The doc comment of `COOP_QUANT_ENV` in
 `ferrotensor-backend/src/engine/coop/mod.rs` states the error bound that
 `tests/gpu_coop.rs` checks. Those tests skip on an adapter without the
 matrices.

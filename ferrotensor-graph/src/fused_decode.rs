@@ -50,7 +50,7 @@ pub(crate) struct DecodeGroup {
     bias: Option<Tensor>,
     lora: Option<DecodeLora>,
     /// Output width of each projection.
-    widths: Vec<usize>,
+    pub(crate) widths: Vec<usize>,
 }
 
 /// The fused decode group of one layer, empty until enabled.

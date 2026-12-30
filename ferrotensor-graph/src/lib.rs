@@ -19,6 +19,7 @@ pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
+pub mod paged;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
@@ -826,6 +827,76 @@ impl Attention {
         Some(self.o_proj.forward(engine, &out))
     }
 
+    /// What the layer needs from a cache in pages.
+    pub(crate) fn shape(&self) -> paged::LayerShape {
+        paged::LayerShape {
+            heads: self.n_heads,
+            kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            window: self.window,
+            device: 0,
+            draft: false,
+            page_aux_f32: 0,
+            aux_group_tokens: 0,
+        }
+    }
+
+    /// Attention of the rows `x` (`[1, rows, hidden]`) of a step over a cache in
+    /// pages, whose keys and values join the cache first. For inference: the result
+    /// carries no gradient, and there is no dropout.
+    ///
+    /// # Errors
+    /// Returns an error if paged RoPE, store, or attention fails on the GPU backend.
+    pub(crate) fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let ctx = &x.ctx;
+        let restored = self
+            .unfused_qkv(ctx)
+            .or_else(|| self.decode_unfused_qkv(ctx));
+        let [q_proj, k_proj, v_proj] = match &restored {
+            Some([q, k, v]) => [q, k, v],
+            None => [&self.q_proj, &self.k_proj, &self.v_proj],
+        };
+        let q = per_head_norm(
+            self.q_norm.as_ref(),
+            engine,
+            q_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let k = per_head_norm(
+            self.k_norm.as_ref(),
+            engine,
+            k_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let v = v_proj.forward(engine, x);
+        let turned = |t: Tensor| -> Result<Tensor, String> {
+            if !self.rope {
+                return Ok(t);
+            }
+            let out = UnifiedTensor::empty(ctx, &t.data.shape);
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            engine
+                .paged_rope(ctx, rows, (&t.data, &out), freqs)
+                .map_err(|e| format!("the rotation of a step's rows: {e}"))?;
+            Ok(Tensor::frozen(ctx.clone(), out))
+        };
+        let (q, k) = (turned(q)?, turned(k)?);
+        let layer = (&cache.key, &cache.value, self.num_kv_heads);
+        let out = UnifiedTensor::empty(ctx, &q.data.shape);
+        engine
+            .paged_store(ctx, rows, (&k.data, &v.data), layer)
+            .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
+            .map_err(|e| format!("the attention over pages: {e}"))?;
+        Ok(self
+            .o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), out)))
+    }
+
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
     /// width]`) against the KV cache, after writing `k` and `v` at `pos`, and
     /// the output projection of the result.
@@ -1083,6 +1154,26 @@ impl MLP {
         map.extend(self.up_proj.named_params(&format!("{}.{up}", prefix)));
         map.extend(self.down_proj.named_params(&format!("{}.{down}", prefix)));
         map
+    }
+
+    /// Widest per-row `f32` activation tensor bound in a single storage buffer
+    /// during [`forward`](Self::forward) or [`forward_residual`](Self::forward_residual).
+    pub(crate) fn widest_row(&self) -> usize {
+        let mut width = self
+            .up_proj
+            .out_features()
+            .max(self.down_proj.in_features())
+            .max(self.down_proj.out_features());
+        if let Some(gate) = &self.gate_proj {
+            width = width.max(gate.out_features());
+        }
+        if let Some(group) = self.fused.decode.get() {
+            width = width.max(group.widths.iter().sum());
+        }
+        if let Some(group) = self.fused.get() {
+            width = width.max(group.widths().iter().sum());
+        }
+        width
     }
 
     /// Only the LoRA adapter tensors (what LoRA fine-tuning updates).
