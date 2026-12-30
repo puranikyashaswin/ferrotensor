@@ -1646,10 +1646,45 @@ impl Lfm2Model {
     ) -> Tensor {
         // A training table changes every optimizer step, so its rows are
         // gathered on the GPU rather than read back and gathered on the host,
-        // which would wait for the GPU on every forward. A frozen table keeps
-        // the host lookup from a cached copy: one upload and no dispatch.
+        // which would wait for the GPU on every forward.
         if self.embed_tokens.requires_grad {
             return Tensor::embedding_gpu(&self.embed_tokens, rows, engine);
+        }
+        // Gather multi-token frozen embeddings on the GPU instead of copying
+        // megabytes of widened rows on the host and uploading them over PCIe
+        // each step. Keep tiny lookups (such as single-token sampling decode)
+        // on the host copy.
+        const GPU_EMBED_MIN_BYTES: usize = 64 * 1024;
+        let seq_len = rows.first().map_or(0, |r| r.len());
+        let total_tokens = rows.len().saturating_mul(seq_len);
+        let vocab = self.embed_tokens.data.shape.first().copied().unwrap_or(0);
+        let hidden = self.embed_tokens.data.shape.get(1).copied().unwrap_or(0);
+        let out_bytes = total_tokens
+            .saturating_mul(hidden)
+            .saturating_mul(std::mem::size_of::<f32>());
+        if total_tokens > 0
+            && vocab > 0
+            && hidden > 0
+            && matches!(self.embed_tokens.data.dtype, DType::FP32 | DType::FP16)
+            && rows.iter().all(|r| r.len() == seq_len)
+            && vocab
+                .checked_mul(hidden)
+                .is_some_and(|n| u32::try_from(n).is_ok())
+            && out_bytes >= GPU_EMBED_MIN_BYTES
+            && engine.embedding_gather_ready(ctx, self.embed_tokens.data.dtype)
+        {
+            let mut ids = Vec::with_capacity(total_tokens);
+            for row in rows {
+                ids.extend_from_slice(row);
+            }
+            let id_buf = UnifiedTensor::from_u32_pooled(ctx, &ids, &[ids.len()]);
+            let out = UnifiedTensor::empty(ctx, &[rows.len(), seq_len, hidden]);
+            if engine
+                .embedding_gather_table(ctx, &self.embed_tokens.data, &id_buf, &out)
+                .is_ok()
+            {
+                return Tensor::frozen(ctx.clone(), out);
+            }
         }
         let mut cached = self.embed_host.borrow_mut();
         if cached.is_none() {

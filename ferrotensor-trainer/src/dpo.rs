@@ -1091,6 +1091,9 @@ impl Trainer {
         } else {
             1
         };
+        self.ctx
+            .pool
+            .begin_micro_batch(&self.ctx.device, (per_pass * padded.padded_len) as u64);
         // The head and the loss run on the response positions alone.
         let vocab = self.model.lm_head.out_features();
         let scored = scored_passes(targets, masks, padded.padded_len, per_pass, vocab)?;

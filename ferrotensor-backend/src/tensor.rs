@@ -472,6 +472,25 @@ impl UnifiedTensor {
         tensor
     }
 
+    /// Uploads small per-step `u32` metadata (such as token ids or scatter
+    /// indices) into a pooled GPU buffer through reused upload staging buffers,
+    /// falling back to [`from_u32`](Self::from_u32) when work is held or the
+    /// payload is empty or large.
+    pub fn from_u32_pooled(context: &WgpuContext, data: &[u32], shape: &[usize]) -> Self {
+        #[cfg(target_endian = "little")]
+        if !data.is_empty() && data.len() <= (1 << 18) && !context.is_held() {
+            let bytes: &[u8] = bytemuck::cast_slice(data);
+            let tensor = Self::empty(context, shape);
+            if tensor.size_in_bytes() as usize == bytes.len()
+                && context.upload_staged(tensor.buffer(), 0, bytes).is_ok()
+            {
+                tensor.mark_u32();
+                return tensor;
+            }
+        }
+        Self::from_u32(context, data, shape)
+    }
+
     /// Uploads raw IEEE 754 f16 bit patterns as an [`DType::FP16`] tensor,
     /// padded to a whole 32-bit word (at least 4 bytes). Avoids an extra byte
     /// copy on little-endian hosts when the count is non-zero and even.

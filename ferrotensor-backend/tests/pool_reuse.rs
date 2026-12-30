@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used)]
 
 use ferrotensor_backend::memory::wgpu_buffer_size;
+use ferrotensor_backend::pool::{size_class, DEFAULT_MAX_POOLED_BYTES};
 use ferrotensor_backend::{
     wgpu, ComputeEngine, MemoryCategory, StagingPool, UnifiedTensor, WgpuContext,
 };
@@ -576,4 +577,269 @@ fn reused_buffers_preserve_written_tensor_contents() {
     read_ones(&ctx, &ones);
     let _second = run_and_check(10..=13);
     assert_eq!(ctx.pool.buffers_created(), created + 4);
+}
+
+/// The sizes of the tensors of a micro-batch, as a model makes them: some
+/// follow the `padded` tokens, the others the `real` ones.
+fn micro_batch_elements(padded: usize, real: usize) -> Vec<usize> {
+    [padded * 512, real * 2048, real * 4096].repeat(4)
+}
+
+/// The most bytes the pool may hold after micro-batches of which this one
+/// needs the most.
+fn training_limit(padded: usize, real: usize) -> u64 {
+    let in_use: u64 = micro_batch_elements(padded, real)
+        .iter()
+        .map(|&elements| size_class(elements as u64 * 4))
+        .sum();
+    in_use + (in_use / 16).max(DEFAULT_MAX_POOLED_BYTES)
+}
+
+/// A pass whose tensors are all alive at once, submitted at its end.
+fn run_pass(ctx: &WgpuContext, engine: &ComputeEngine, padded: usize, real: usize) {
+    let tensors: Vec<_> = micro_batch_elements(padded, real)
+        .into_iter()
+        .map(|elements| UnifiedTensor::empty(ctx, &[elements]))
+        .collect();
+    for tensor in &tensors {
+        engine.gradient_scale(ctx, tensor, 1.0);
+    }
+    drop(tensors);
+    ctx.submission_mark();
+}
+
+fn run_micro_batch(ctx: &WgpuContext, engine: &ComputeEngine, padded: usize, real: usize) {
+    ctx.pool.begin_micro_batch(&ctx.device, padded as u64);
+    run_pass(ctx, engine, padded, real);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn shorter_micro_batches_leave_the_buffers_of_the_longest_in_place() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let mut made = Vec::new();
+    for tokens in [3200, 1600, 400, 200, 1600, 400, 200, 3200] {
+        let before = ctx.pool.buffers_created();
+        run_micro_batch(&ctx, &engine, tokens, tokens);
+        read_ones(&ctx, &probe);
+        made.push(ctx.pool.buffers_created() - before);
+        assert!(
+            ctx.pool.pooled_bytes() <= training_limit(3200, 3200),
+            "{} bytes held after {tokens} tokens",
+            ctx.pool.pooled_bytes()
+        );
+    }
+    assert!(
+        made[1..7].iter().all(|&new| new <= 2) && made[7] == 0,
+        "new buffers of the 12 of each micro-batch: {made:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn evaluation_between_micro_batches_leaves_their_buffers_in_place() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    run_micro_batch(&ctx, &engine, 3200, 3200);
+    for _ in 0..4 {
+        run_pass(&ctx, &engine, 2800, 2800);
+        read_ones(&ctx, &probe);
+    }
+    let made = ctx.pool.buffers_created();
+    run_micro_batch(&ctx, &engine, 3200, 3200);
+    assert_eq!(ctx.pool.buffers_created(), made);
+}
+
+/// Generation, serving and classification use the pool without a trainer.
+#[test]
+#[ignore = "needs a GPU"]
+fn without_a_trainer_the_cap_holds_as_before() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let mut seen = Vec::new();
+    for tokens in [1600, 100, 100, 700, 1600] {
+        let before = ctx.pool.buffers_created();
+        run_pass(&ctx, &engine, tokens, tokens);
+        read_ones(&ctx, &probe);
+        let made = ctx.pool.buffers_created() - before;
+        seen.push((made, ctx.pool.pooled_bytes()));
+    }
+    // The numbers of the pool before it knew of training.
+    let before = [
+        (12, 177_209_344),
+        (9, 111_607_808),
+        (0, 111_607_808),
+        (8, 123_273_216),
+        (4, 179_568_640),
+    ];
+    assert_eq!(seen, before, "new buffers and idle bytes after each pass");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn micro_batches_with_other_shares_of_padding_stay_below_one_limit() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let before = ctx.memory().live_bytes();
+    for (padded, real) in [
+        (3200, 800),
+        (3190, 1200),
+        (3180, 1700),
+        (3170, 2400),
+        (3160, 3100),
+    ] {
+        run_micro_batch(&ctx, &engine, padded, real);
+        read_ones(&ctx, &probe);
+    }
+    let held = ctx.memory().peak_held_bytes() - before;
+    let limit = training_limit(3160, 3100);
+    assert!(held <= limit, "{held} bytes held, the limit is {limit}");
+}
+
+/// Single buffers left in the GPU allocator's blocks would keep whole blocks.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_micro_batch_longer_than_all_before_starts_with_an_empty_pool() {
+    let (ctx, engine, _probe) = ctx_with_probe();
+    run_micro_batch(&ctx, &engine, 1600, 1600);
+    ctx.pool.begin_micro_batch(&ctx.device, 1600);
+    assert!(ctx.pool.pooled_bytes() > 0, "as long as the one before");
+    ctx.pool.begin_micro_batch(&ctx.device, 1601);
+    assert_eq!(ctx.pool.pooled_bytes(), 0);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_longer_micro_batch_waits_for_the_buffers_still_in_flight() {
+    let (ctx, engine, _probe) = ctx_with_probe();
+    let before = ctx.memory().live_bytes();
+    ctx.memory().reset_peak();
+    run_micro_batch(&ctx, &engine, 1600, 1600);
+    run_micro_batch(&ctx, &engine, 3200, 3200);
+    let total = ctx.memory().peak_total_bytes() - before;
+    let limit = training_limit(3200, 3200);
+    assert!(
+        total <= limit,
+        "{total} bytes at once, the limit is {limit}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn memory_comes_down_when_long_micro_batches_stop() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    run_micro_batch(&ctx, &engine, 3200, 3200);
+    for _ in 0..128 {
+        run_micro_batch(&ctx, &engine, 20, 20);
+        read_ones(&ctx, &probe);
+    }
+    let held = ctx.pool.pooled_bytes();
+    let limit = training_limit(20, 20);
+    assert!(held <= limit, "{held} bytes held, the limit is {limit}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_cap_counts_again_when_training_ends() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let ends: [fn(&WgpuContext); 2] = [|ctx| ctx.pool.end_training(), WgpuContext::synchronize];
+    for end in ends {
+        ctx.pool.begin_micro_batch(&ctx.device, 800);
+        drop(alloc_big(&ctx, &engine, 6));
+        for _ in 0..3 {
+            read_ones(&ctx, &probe);
+        }
+        assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+        end(&ctx);
+        for _ in 0..3 {
+            read_ones(&ctx, &probe);
+        }
+        assert_eq!(ctx.pool.pooled_bytes(), DEFAULT_MAX_POOLED_BYTES);
+        ctx.pool.clear();
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn an_explicit_cap_also_holds_in_training() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    ctx.pool.set_max_pooled_bytes(33_554_432);
+    ctx.pool.begin_micro_batch(&ctx.device, 800);
+    drop(alloc_big(&ctx, &engine, 6));
+    read_ones(&ctx, &probe);
+    assert_eq!(ctx.pool.pooled_bytes(), 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn the_attention_backward_pass_takes_its_scratch_from_the_pool() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+
+    let (b, seq, heads, kv_heads, head_dim) = (1usize, 16usize, 4usize, 2usize, 16usize);
+    let q_data: Vec<f32> = (0..b * seq * heads * head_dim)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+        .collect();
+    let k_data: Vec<f32> = (0..b * seq * kv_heads * head_dim)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+        .collect();
+    let v_data: Vec<f32> = (0..b * seq * kv_heads * head_dim)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+        .collect();
+    let go_data: Vec<f32> = (0..b * seq * heads * head_dim)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.05)
+        .collect();
+    let q = UnifiedTensor::new(&ctx, &q_data, &[b, seq, heads, head_dim]);
+    let k = UnifiedTensor::new(&ctx, &k_data, &[b, seq, kv_heads, head_dim]);
+    let v = UnifiedTensor::new(&ctx, &v_data, &[b, seq, kv_heads, head_dim]);
+    let out = UnifiedTensor::empty(&ctx, &[b, seq, heads, head_dim]);
+    let grad_out = UnifiedTensor::new(&ctx, &go_data, &[b, seq, heads, head_dim]);
+    let grad_q = UnifiedTensor::empty(&ctx, &[b, seq, heads, head_dim]);
+    let grad_k = UnifiedTensor::empty(&ctx, &[b, seq, kv_heads, head_dim]);
+    let grad_v = UnifiedTensor::empty(&ctx, &[b, seq, kv_heads, head_dim]);
+
+    engine.flash_attention_v2(&ctx, &q, &k, &v, &out, true, 0.0, 0, None);
+    engine.flash_attention_v2_backward(
+        &ctx, &q, &k, &v, &out, &grad_out, &grad_q, &grad_k, &grad_v, true,
+    );
+    let gq1 = pollster::block_on(grad_q.to_vec(&ctx)).expect("grad_q");
+    let gk1 = pollster::block_on(grad_k.to_vec(&ctx)).expect("grad_k");
+    let gv1 = pollster::block_on(grad_v.to_vec(&ctx)).expect("grad_v");
+    assert!(gq1.iter().any(|&x| x != 0.0) && gq1.iter().all(|x| x.is_finite()));
+
+    let created = ctx.pool.buffers_created();
+    let reused = ctx.pool.buffers_reused();
+    engine.flash_attention_v2_backward(
+        &ctx, &q, &k, &v, &out, &grad_out, &grad_q, &grad_k, &grad_v, true,
+    );
+    let gq2 = pollster::block_on(grad_q.to_vec(&ctx)).expect("grad_q 2");
+    let gk2 = pollster::block_on(grad_k.to_vec(&ctx)).expect("grad_k 2");
+    let gv2 = pollster::block_on(grad_v.to_vec(&ctx)).expect("grad_v 2");
+    assert_eq!(ctx.pool.buffers_created(), created);
+    assert!(ctx.pool.buffers_reused() >= reused + 3);
+    assert_eq!(gq1, gq2);
+    assert_eq!(gk1, gk2);
+    assert_eq!(gv1, gv2);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pooled_upload_of_ids_reuses_its_buffer_and_keeps_every_bit() {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let ids1 = [3u32, 1, 4, 1, 5, 9, 2, 6];
+    let t1 = UnifiedTensor::from_u32_pooled(&ctx, &ids1, &[ids1.len()]);
+    let read1: Vec<u32> = pollster::block_on(t1.to_vec(&ctx))
+        .expect("ids1")
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(read1, ids1);
+    drop(t1);
+    let created = ctx.pool.buffers_created();
+    let ids2 = [9u32, 8, 7, 6, 5, 4, 3, 2];
+    let t2 = UnifiedTensor::from_u32_pooled(&ctx, &ids2, &[ids2.len()]);
+    assert_eq!(ctx.pool.buffers_created(), created);
+    let read2: Vec<u32> = pollster::block_on(t2.to_vec(&ctx))
+        .expect("ids2")
+        .into_iter()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(read2, ids2);
 }
