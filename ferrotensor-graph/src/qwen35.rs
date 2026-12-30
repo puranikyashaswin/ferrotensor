@@ -191,6 +191,31 @@ impl Qwen35Model {
         self.layers.iter().any(in_layer) || self.lm_head.iter().any(q4)
     }
 
+    /// The logits of the rows `outputs`, in that order, of the `rows` rows `x` that the last
+    /// layer gives: a prompt is spared the vocabulary-sized product of its other rows.
+    /// Without `outputs` nothing is projected.
+    fn step_logits(
+        &self,
+        engine: &ComputeEngine,
+        mut x: Tensor,
+        (rows, outputs): (usize, &[u32]),
+    ) -> Result<Tensor, String> {
+        if outputs.is_empty() {
+            return Ok(x);
+        }
+        if !outputs.iter().copied().eq(0..rows as u32) {
+            x = Tensor::gather_rows(&x, outputs, engine)
+                .ok_or("the rows whose logits are wanted cannot be gathered")?;
+        }
+        let normed = self.norm.forward(engine, &x);
+        let parts = self.lm_head.iter().map(|p| p.forward(engine, &normed));
+        let parts: Vec<Tensor> = parts.collect();
+        Ok(match &parts[..] {
+            [whole] => whole.clone(),
+            parts => join_columns(engine, &normed, parts),
+        })
+    }
+
     /// Refuses `rows` rows of logits that one buffer cannot hold.
     fn check_logits_fit(&self, rows: usize) -> Result<(), String> {
         let limit = self.device().device.limits().max_buffer_size;
@@ -270,21 +295,7 @@ impl PagedModel for Qwen35Model {
                 x.ctx.flush();
             }
         }
-        // A prompt is spared the vocabulary-sized product of its other rows.
-        if outputs.is_empty() {
-            return Ok(x);
-        }
-        if outputs.len() < ids.len() {
-            x = Tensor::gather_rows(&x, outputs, engine)
-                .ok_or("the rows whose logits are wanted cannot be gathered")?;
-        }
-        let normed = self.norm.forward(engine, &x);
-        let parts = self.lm_head.iter().map(|p| p.forward(engine, &normed));
-        let parts: Vec<Tensor> = parts.collect();
-        Ok(match &parts[..] {
-            [whole] => whole.clone(),
-            parts => join_columns(engine, &normed, parts),
-        })
+        self.step_logits(engine, x, (ids.len(), outputs))
     }
 
     fn vocab_size(&self) -> Option<usize> {
@@ -311,5 +322,48 @@ impl PagedModel for Qwen35Model {
         };
         let widest = self.layers.iter().map(widest);
         widest.chain([self.embed_tokens.hidden]).max()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::muse::MuseTable;
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_logits_are_those_of_the_wanted_rows_in_their_order() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let tensor = |values: &[f32], shape: &[usize]| {
+            Tensor::frozen(ctx.clone(), UnifiedTensor::new(&ctx, values, shape))
+        };
+        // A head that hands each normed row on as it is.
+        let model = Qwen35Model {
+            embed_tokens: MuseEmbedding {
+                ctx: ctx.clone(),
+                vocab: 2,
+                hidden: 2,
+                table: MuseTable::Float(vec![0.0; 4]),
+            },
+            layers: Vec::new(),
+            norm: RMSNorm::new(tensor(&[1.0; 2], &[2]), 1e-6),
+            lm_head: vec![Linear::new(tensor(&[1.0, 0.0, 0.0, 1.0], &[2, 2]))],
+        };
+        // The norm leaves both rows as they are.
+        let x = tensor(&[1.0, -1.0, -1.0, 1.0], &[1, 2, 2]);
+        for (outputs, want) in [
+            (&[0u32, 1][..], &[1.0f32, -1.0, -1.0, 1.0][..]),
+            (&[1, 0], &[-1.0, 1.0, 1.0, -1.0]),
+            (&[1, 1], &[-1.0, 1.0, -1.0, 1.0]),
+            (&[1], &[-1.0, 1.0]),
+        ] {
+            let out = model.step_logits(&engine, x.clone(), (2, outputs)).unwrap();
+            let got = pollster::block_on(out.data.to_vec(&ctx)).unwrap();
+            assert_eq!(got.len(), want.len());
+            let near = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5);
+            assert!(near, "rows {outputs:?}: {got:?}, expected {want:?}");
+        }
     }
 }
