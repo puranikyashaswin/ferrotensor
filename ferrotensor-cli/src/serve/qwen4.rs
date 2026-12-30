@@ -18,7 +18,7 @@ use super::{
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, ErrorWatch, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -202,74 +202,20 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
 /// otherwise.
 pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
     validate_args(&args)?;
-    let config = qwen4_run::load_config(&input)?;
-    let tokenizer = qwen4_run::load_tokenizer(&input)?;
-    let chat = qwen4_run::chat_ids(&tokenizer)?;
-    let tags = CallTags {
-        open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
-        close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
-    };
-    // The whole conversation shares one sequence of at most `--context`
-    // tokens.
-    let positions = args.qwen4.context;
-    let Run {
-        ctx,
-        engine,
-        model,
-        watcher,
-        trace,
-        ..
-    } = build_run(
-        &input,
-        &config,
-        positions,
-        &args.qwen4,
-        !args.model.f32_weights,
-        None,
-        false,
-    )
-    .await?;
-    let cache = match &args.prompt_cache {
-        Some(dir) => Some(PromptCache::new(
-            dir.clone(),
-            cache_tag(&input, &args, &config)?,
-            args.prompt_cache_files,
-            args.prompt_cache_gb,
-        )),
-        None => None,
-    };
     let name = match &input {
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
+    let mut backend = Backend::load(&args, &input, &name).await?;
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let addr = listener.local_addr()?;
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
+    let (_, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
     eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
-    let mut backend = Backend {
-        ctx,
-        engine,
-        model,
-        watcher,
-        _trace: trace,
-        tokenizer,
-        chat,
-        tags,
-        eos: config.eos,
-        positions,
-        prefill_chunk: args.qwen4.prefill_chunk(),
-        history: Vec::new(),
-        owes_closing: false,
-        cache,
-        cache_min: args.prompt_cache_min_tokens,
-        ids: IdGenerator::new(shared.name.clone()),
-        timeout: Duration::from_secs(args.request_timeout),
-    };
     while let Ok(job) = jobs.recv() {
-        backend.answer(job);
+        backend = backend.serve_one(&args, &input, job).await?;
     }
     acceptor
         .join()
@@ -303,6 +249,8 @@ struct Backend {
     cache_min: usize,
     ids: IdGenerator,
     timeout: Duration,
+    /// Why the last reply failed.
+    failed: Option<String>,
 }
 
 /// What a reply did, for the log line and the usage numbers.
@@ -387,15 +335,92 @@ impl<'a> Output<'a> {
 }
 
 impl Backend {
+    async fn load(args: &ServeArgs, input: &Qwen4Input, name: &str) -> Result<Self> {
+        let config = qwen4_run::load_config(input)?;
+        let tokenizer = qwen4_run::load_tokenizer(input)?;
+        let chat = qwen4_run::chat_ids(&tokenizer)?;
+        let tags = CallTags {
+            open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
+            close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
+        };
+        // The whole conversation shares one sequence of at most `--context`
+        // tokens.
+        let positions = args.qwen4.context;
+        let Run {
+            ctx,
+            engine,
+            model,
+            watcher,
+            trace,
+            ..
+        } = build_run(
+            input,
+            &config,
+            positions,
+            &args.qwen4,
+            !args.model.f32_weights,
+            None,
+            false,
+        )
+        .await?;
+        let cache = match &args.prompt_cache {
+            Some(dir) => Some(PromptCache::new(
+                dir.clone(),
+                cache_tag(input, args, &config)?,
+                args.prompt_cache_files,
+                args.prompt_cache_gb,
+            )),
+            None => None,
+        };
+        Ok(Self {
+            ctx,
+            engine,
+            model,
+            watcher,
+            _trace: trace,
+            tokenizer,
+            chat,
+            tags,
+            eos: config.eos,
+            positions,
+            prefill_chunk: args.qwen4.prefill_chunk(),
+            history: Vec::new(),
+            owes_closing: false,
+            cache,
+            cache_min: args.prompt_cache_min_tokens,
+            ids: IdGenerator::new(name.to_owned()),
+            timeout: Duration::from_secs(args.request_timeout),
+            failed: None,
+        })
+    }
+
+    /// Answers one request. After a reply that failed the model is loaded anew, because its
+    /// states, expert slots and buffers may hold part of a step. A lost device is an error.
+    async fn serve_one(mut self, args: &ServeArgs, input: &Qwen4Input, job: Job) -> Result<Self> {
+        let Some(why) = self.answer(job) else {
+            return Ok(self);
+        };
+        if !super::many::device_alive(&self.ctx) {
+            return Err(why.into());
+        }
+        let name = self.ids.model.clone();
+        drop(self);
+        Self::load(args, input, &name).await
+    }
+
     /// Answers one request on its connection, closes the connection, then
-    /// runs the closing tokens of the reply into the model state.
-    fn answer(&mut self, job: Job) {
+    /// runs the closing tokens of the reply into the model state. Returns why it failed.
+    fn answer(&mut self, job: Job) -> Option<String> {
         if let Some(mut socket) = JobSocket::accept(job.stream) {
             if let Err(e) = self.reply(&job.request, socket.stream_mut()) {
                 log::debug!("the client did not take the reply: {e}");
             }
         }
-        self.close_turn();
+        let ctx = Arc::clone(&self.ctx);
+        let closed = ctx.catch_faults(|| self.close_turn());
+        self.failed
+            .take()
+            .or(closed.err().map(|fault| fault.message))
     }
 
     /// The model state after an error: empty.
@@ -527,6 +552,7 @@ impl Backend {
         max_new: usize,
         deadline: Option<Instant>,
         out: &mut Output<'_>,
+        errors: &mut ErrorWatch<'_>,
     ) -> Result<Generated> {
         let request = out.request();
         let mut sampler = Sampler::new(
@@ -596,6 +622,10 @@ impl Backend {
             at += chunk.len();
             self.watcher
                 .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx);
+            // Before the state goes into a file and a token of it to the client.
+            errors.read()?;
             if Some(at) == save_at {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);
@@ -652,6 +682,9 @@ impl Backend {
             logits = self.model.step(&self.ctx, &self.engine, next)?;
             self.history.push(next);
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx);
+            errors.read()?;
         }
         let text = self.decode_reply(&reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
@@ -674,10 +707,12 @@ impl Backend {
         let max_new = request.max_tokens.min(room);
         let deadline = Instant::now().checked_add(self.timeout);
         let mut out = Output::open(stream, request, self.ids.next())?;
-        let run = match self.generate(&ids, max_new, deadline, &mut out) {
+        let ctx = Arc::clone(&self.ctx);
+        let mut errors = ctx.watch_errors();
+        let run = match self.generate(&ids, max_new, deadline, &mut out, &mut errors) {
             Ok(run) => run,
             Err(e) => {
-                self.reset_state();
+                self.failed = Some(e.to_string());
                 return out.fail(e.as_ref());
             }
         };
@@ -716,6 +751,38 @@ mod tests {
             seed: None,
             template: Template::Qwen4,
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_refused_allocation_answers_one_request_with_500_and_leaves_nothing() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let states = std::env::temp_dir().join(format!("ft-states-{}", std::process::id()));
+        let files = || std::fs::read_dir(&states).map_or(0, Iterator::count);
+        let mut args = super::super::tests::serve_args(&["--prompt-cache-min-tokens", "1"]);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        args.prompt_cache = Some(states.clone());
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).ok();
+        let mut hello = |step| {
+            let body = br#"{"messages":[{"role":"system","content":"Be short."},{"role":"user","content":"hi"}],"max_tokens":9,"temperature":0}"#;
+            let request = ChatRequest::parse(body, &defaults()).unwrap();
+            super::super::tests::ask(step, request, |job| {
+                let served = backend.take().unwrap().serve_one(&args, &input, job);
+                backend = pollster::block_on(served).ok();
+            })
+        };
+        let good = hello(0);
+        assert!(good.0 == 200 && !good.1.is_empty());
+        std::fs::remove_dir_all(&states).unwrap();
+        // At the first piece of the prompt, before its state is saved, then at the first word.
+        assert_eq!((hello(1).0, files()), (500, 0));
+        assert_eq!((hello(0), files()), (good.clone(), 1));
+        assert_eq!((hello(2).0, hello(0)), (500, good));
+        std::fs::remove_dir_all(&states).unwrap();
     }
 
     #[test]

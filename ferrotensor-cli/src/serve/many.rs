@@ -1172,7 +1172,7 @@ fn probe_twice(mut probe: impl FnMut() -> bool) -> bool {
     probe() || probe()
 }
 
-fn device_alive(ctx: &WgpuContext) -> bool {
+pub(super) fn device_alive(ctx: &WgpuContext) -> bool {
     probe_twice(|| {
         let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
         matches!(ctx.catch_errors(p), Ok(Ok(_)))
