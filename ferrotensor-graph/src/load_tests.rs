@@ -1320,3 +1320,333 @@ fn opt_checkpoint_loads_with_prefix_offset_biases_and_lora() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn gpt_neox_checkpoint_loads_heads_partial_rope_and_parallel_residual() {
+    let gpu = gpu();
+    for (prefix, head_name, parallel) in [
+        ("gpt_neox.", "embed_out.weight", true),
+        ("", "lm_head.weight", false),
+    ] {
+        let dir = TempDir::new(&format!("gpt-neox-load-{parallel}"));
+        let config = serde_json::json!({
+            "model_type": "gpt_neox",
+            "hidden_size": HIDDEN,
+            "intermediate_size": FFN,
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": 1,
+            "max_position_embeddings": 32,
+            "vocab_size": VOCAB,
+            "hidden_act": "gelu",
+            "layer_norm_eps": 1e-5,
+            "rotary_pct": 0.5,
+            "rotary_emb_base": 10000.0,
+            "use_parallel_residual": parallel,
+            "attention_bias": true,
+            "tie_word_embeddings": false
+        });
+        std::fs::write(dir.0.join("config.json"), config.to_string()).expect("config");
+
+        let tensors = vec![
+            (
+                format!("{prefix}embed_in.weight"),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 1),
+            ),
+            (
+                format!("{prefix}layers.0.input_layernorm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.input_layernorm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.post_attention_layernorm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.post_attention_layernorm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.attention.query_key_value.weight"),
+                vec![3 * HIDDEN, HIDDEN],
+                det_f32(3 * HIDDEN * HIDDEN, 2),
+            ),
+            (
+                format!("{prefix}layers.0.attention.query_key_value.bias"),
+                vec![3 * HIDDEN],
+                det_f32(3 * HIDDEN, 3),
+            ),
+            (
+                format!("{prefix}layers.0.attention.dense.weight"),
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 4),
+            ),
+            (
+                format!("{prefix}layers.0.attention.dense.bias"),
+                vec![HIDDEN],
+                det_f32(HIDDEN, 5),
+            ),
+            // Unread buffers from older checkpoints.
+            (
+                format!("{prefix}layers.0.attention.bias"),
+                vec![1, 1, 4, 4],
+                vec![1.0; 16],
+            ),
+            (
+                format!("{prefix}layers.0.attention.masked_bias"),
+                vec![1],
+                vec![-1e9],
+            ),
+            (
+                format!("{prefix}layers.0.attention.rotary_emb.inv_freq"),
+                vec![1],
+                vec![1.0],
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_h_to_4h.weight"),
+                vec![FFN, HIDDEN],
+                det_f32(FFN * HIDDEN, 6),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_h_to_4h.bias"),
+                vec![FFN],
+                det_f32(FFN, 7),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_4h_to_h.weight"),
+                vec![HIDDEN, FFN],
+                det_f32(HIDDEN * FFN, 8),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_4h_to_h.bias"),
+                vec![HIDDEN],
+                det_f32(HIDDEN, 9),
+            ),
+            (
+                format!("{prefix}final_layer_norm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}final_layer_norm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                head_name.to_string(),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 10),
+            ),
+        ];
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(&dir.0, &borrowed);
+
+        let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+        let mut w = WeightsContext::new();
+        w.load_model_dir(&dir.0).expect("weights");
+        let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+            .build()
+            .expect("build gpt_neox");
+
+        let read = w.tensors_read();
+        for suffix in [
+            ".attention.bias",
+            ".attention.masked_bias",
+            ".attention.rotary_emb.inv_freq",
+        ] {
+            assert!(
+                !read.iter().any(|n| n.ends_with(suffix)),
+                "buffer {suffix} should not be read: {read:?}"
+            );
+        }
+        assert_eq!(model.architecture(), crate::family::Architecture::GptNeoX);
+        assert_eq!(model.layers[0].parallel_residual, parallel);
+        assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluErf);
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.head_dim, HIDDEN / HEADS);
+        assert_eq!(attn.rotary_dim, HIDDEN / HEADS / 2);
+        assert_eq!(
+            model
+                .enable_fused_projections(&gpu.engine, crate::FusedMode::Force)
+                .expect("fused proj"),
+            0
+        );
+        assert_eq!(
+            model
+                .enable_fused_decode(&gpu.engine)
+                .expect("fused decode"),
+            (0, 0)
+        );
+        let out = model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+        let vals = pollster::block_on(out.data.to_vec(&gpu.ctx)).expect("readback");
+        assert!(vals.iter().all(|v| v.is_finite()));
+    }
+
+    // Helper to build a one-layer GPT-NeoX tensor list with chosen prefix and heads.
+    let neox_tensors = |prefix: &str, heads: &[&str]| -> Vec<(String, Vec<usize>, Vec<f32>)> {
+        let mut t = vec![
+            (
+                format!("{prefix}embed_in.weight"),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 1),
+            ),
+            (
+                format!("{prefix}layers.0.input_layernorm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.input_layernorm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.post_attention_layernorm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.post_attention_layernorm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}layers.0.attention.query_key_value.weight"),
+                vec![3 * HIDDEN, HIDDEN],
+                det_f32(3 * HIDDEN * HIDDEN, 2),
+            ),
+            (
+                format!("{prefix}layers.0.attention.query_key_value.bias"),
+                vec![3 * HIDDEN],
+                det_f32(3 * HIDDEN, 3),
+            ),
+            (
+                format!("{prefix}layers.0.attention.dense.weight"),
+                vec![HIDDEN, HIDDEN],
+                det_f32(HIDDEN * HIDDEN, 4),
+            ),
+            (
+                format!("{prefix}layers.0.attention.dense.bias"),
+                vec![HIDDEN],
+                det_f32(HIDDEN, 5),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_h_to_4h.weight"),
+                vec![FFN, HIDDEN],
+                det_f32(FFN * HIDDEN, 6),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_h_to_4h.bias"),
+                vec![FFN],
+                det_f32(FFN, 7),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_4h_to_h.weight"),
+                vec![HIDDEN, FFN],
+                det_f32(HIDDEN * FFN, 8),
+            ),
+            (
+                format!("{prefix}layers.0.mlp.dense_4h_to_h.bias"),
+                vec![HIDDEN],
+                det_f32(HIDDEN, 9),
+            ),
+            (
+                format!("{prefix}final_layer_norm.weight"),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                format!("{prefix}final_layer_norm.bias"),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+        ];
+        for (idx, head) in heads.iter().enumerate() {
+            t.push((
+                (*head).to_string(),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 10 + idx as u64),
+            ));
+        }
+        t
+    };
+
+    // Both embed_out.weight and lm_head.weight must be refused by name.
+    let both_dir = TempDir::new("gpt-neox-both-heads");
+    let cfg_json = serde_json::json!({
+        "model_type": "gpt_neox",
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_attention_heads": HEADS,
+        "num_hidden_layers": 1,
+        "max_position_embeddings": 32,
+        "rotary_pct": 0.5,
+        "vocab_size": VOCAB,
+        "tie_word_embeddings": false
+    });
+    std::fs::write(both_dir.0.join("config.json"), cfg_json.to_string()).expect("config");
+    let both_tensors = neox_tensors("gpt_neox.", &["embed_out.weight", "lm_head.weight"]);
+    let both_borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = both_tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+        .collect();
+    write_safetensors_f32(&both_dir.0, &both_borrowed);
+    let cfg = ModelLoader::load_config(both_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&both_dir.0).expect("weights");
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .err()
+        .expect("both heads must be refused")
+        .to_string();
+    assert!(
+        err.contains("embed_out.weight") && err.contains("lm_head.weight"),
+        "{err}"
+    );
+
+    // Missing head with default tie_word_embeddings (false) must be refused; true ties to embed_in.
+    let no_head_dir = TempDir::new("gpt-neox-no-head");
+    let no_head_tensors = neox_tensors("gpt_neox.", &[]);
+    let no_head_borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = no_head_tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+        .collect();
+    write_safetensors_f32(&no_head_dir.0, &no_head_borrowed);
+    std::fs::write(no_head_dir.0.join("config.json"), cfg_json.to_string()).expect("config");
+    let cfg = ModelLoader::load_config(no_head_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&no_head_dir.0).expect("weights");
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .err()
+        .expect("missing untied head must be refused")
+        .to_string();
+    assert!(
+        err.contains("embed_out.weight") && err.contains("tie_word_embeddings"),
+        "{err}"
+    );
+
+    let mut tied_json = cfg_json;
+    tied_json["tie_word_embeddings"] = serde_json::json!(true);
+    std::fs::write(no_head_dir.0.join("config.json"), tied_json.to_string()).expect("config");
+    let cfg = ModelLoader::load_config(no_head_dir.0.join("config.json")).expect("cfg");
+    let tied_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("tied gpt_neox must build");
+    let out = tied_model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+    let vals = pollster::block_on(out.data.to_vec(&gpu.ctx)).expect("readback");
+    assert!(vals.iter().all(|v| v.is_finite()));
+}

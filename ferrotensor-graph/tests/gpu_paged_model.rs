@@ -561,7 +561,7 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn a_model_with_a_multiplier_is_refused_by_the_name_of_it() {
+fn a_model_that_the_page_path_does_not_model_is_refused_by_name() {
     let dir = common::TempDir::new("paged_multipliers");
     common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
     let gpu = common::gpu();
@@ -574,11 +574,19 @@ fn a_model_with_a_multiplier_is_refused_by_the_name_of_it() {
     attentions(&mut attention)
         .skip(LAYERS - 1)
         .for_each(|a| a.attention_scale = Some(0.015625));
+    let mut parallel = build();
+    parallel.layers[LAYERS - 1].parallel_residual = true;
+    let mut partial = build();
+    attentions(&mut partial)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.rotary_dim = a.head_dim / 2);
     for (name, model) in [
         ("embedding_multiplier", build().with_embedding_scale(12.0)),
         ("logits_scaling", build().with_logits_scale(0.125)),
         ("residual_multiplier", residual),
         ("attention_multiplier", attention),
+        ("use_parallel_residual", parallel),
+        ("rotary_pct", partial),
     ] {
         let limits = CacheLimits {
             bytes: 1 << 20,
@@ -589,7 +597,7 @@ fn a_model_with_a_multiplier_is_refused_by_the_name_of_it() {
         };
         let error = Conversations::new(&model, &gpu.engine, limits)
             .err()
-            .expect("a multiplier must be refused");
+            .expect("the model must be refused");
         assert!(error.contains(name), "{name}: {error}");
     }
 }

@@ -270,6 +270,25 @@ pub struct Lfm2Config {
     /// `attention_layers` from it.
     #[serde(default)]
     pub attention_types: Option<serde_json::Value>,
+    /// GPT-NeoX: fraction of each head rotated by RoPE (`rotary_pct`, default
+    /// `0.25`). Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox`
+    /// only so other families ignore the key.
+    #[serde(skip)]
+    pub rotary_pct: Option<f64>,
+    /// GPT-NeoX: legacy RoPE base frequency (`rotary_emb_base`, default
+    /// `10000.0`). Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox`
+    /// only so other families ignore the key.
+    #[serde(skip)]
+    pub rotary_emb_base: Option<f64>,
+    /// GPT-NeoX: whether attention and MLP run in parallel from the same
+    /// residual input (default `true`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
+    #[serde(skip)]
+    pub use_parallel_residual: Option<bool>,
+    /// GPT-NeoX: whether attention projections carry a bias (default `true`).
+    /// Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
+    #[serde(skip)]
+    pub attention_bias: Option<bool>,
 }
 
 impl Lfm2Config {
@@ -334,6 +353,9 @@ pub struct RopeConfig {
     /// RoPE base frequency, if given here.
     #[serde(default)]
     pub rope_theta: Option<f64>,
+    /// Fraction of each attention head rotated by RoPE (GPT-NeoX).
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
     /// Scaling factor of a scaled RoPE, if any.
     #[serde(default)]
     pub factor: Option<f64>,
@@ -548,6 +570,14 @@ fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, Lo
                 config.max_position_embeddings = Some(2048);
             }
         }
+        Some("gpt_neox") => {
+            if config.intermediate_size == 0 {
+                config.intermediate_size = 24576;
+            }
+            if config.max_position_embeddings.is_none() {
+                config.max_position_embeddings = Some(2048);
+            }
+        }
         Some("opt") => {
             if config.intermediate_size == 0 {
                 config.intermediate_size = 3072;
@@ -568,12 +598,72 @@ struct ModelTypePeek {
     model_type: Option<String>,
 }
 
-fn is_gpt_neo_json(bytes: &[u8]) -> bool {
+fn model_type_of_bytes(bytes: &[u8]) -> Option<String> {
     serde_json::from_slice::<ModelTypePeek>(bytes)
         .ok()
         .and_then(|p| p.model_type)
-        .as_deref()
-        == Some("gpt_neo")
+}
+
+fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn rename_alias(
+    origin: &Path,
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    alias: &str,
+    canonical: &str,
+) -> Result<(), LoaderError> {
+    if let Some(alias_val) = obj.remove(alias) {
+        match obj.get(canonical) {
+            Some(canon_val) if !json_values_equal(canon_val, &alias_val) => {
+                return Err(json_error(
+                    origin,
+                    format!("{alias} ({alias_val}) conflicts with {canonical} ({canon_val})"),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                obj.insert(canonical.to_string(), alias_val);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_opt_f64(
+    origin: &Path,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<f64>, LoaderError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_f64().map(Some).ok_or_else(|| {
+            json_error(
+                origin,
+                format!("invalid {key}: {value} (expected a number)"),
+            )
+        }),
+    }
+}
+
+fn parse_opt_bool(
+    origin: &Path,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<bool>, LoaderError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| {
+            json_error(
+                origin,
+                format!("invalid {key}: {value} (expected a boolean)"),
+            )
+        }),
+    }
 }
 
 /// Renames GPT-Neo's `num_heads` and `num_layers` to the canonical keys and
@@ -588,20 +678,7 @@ fn parse_gpt_neo_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Load
         ("num_heads", "num_attention_heads"),
         ("num_layers", "num_hidden_layers"),
     ] {
-        if let Some(alias_val) = obj.remove(alias) {
-            match obj.get(canonical) {
-                Some(canon_val) if canon_val != &alias_val => {
-                    return Err(json_error(
-                        origin,
-                        format!("{alias} ({alias_val}) conflicts with {canonical} ({canon_val})"),
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    obj.insert(canonical.to_string(), alias_val);
-                }
-            }
-        }
+        rename_alias(origin, obj, alias, canonical)?;
     }
     let window_size = match obj.get("window_size") {
         None | Some(serde_json::Value::Null) => None,
@@ -619,6 +696,62 @@ fn parse_gpt_neo_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Load
     };
     let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
     config.window_size = window_size;
+    Ok(config)
+}
+
+/// Reads GPT-NeoX-specific keys (`layer_norm_eps`, `rotary_pct`,
+/// `rotary_emb_base`, `use_parallel_residual`, `attention_bias`) without
+/// affecting other model families, refusing conflicting spellings by name.
+fn parse_gpt_neox_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    if let Some(ln_val) = obj.remove("layer_norm_eps") {
+        if !ln_val.is_null() {
+            if ln_val.as_f64().is_none() {
+                return Err(json_error(
+                    origin,
+                    format!("invalid layer_norm_eps: {ln_val} (expected a number)"),
+                ));
+            }
+            let mut has_canonical = false;
+            for other in ["norm_eps", "rms_norm_eps", "layer_norm_epsilon"] {
+                if let Some(other_val) = obj.get(other) {
+                    if !json_values_equal(other_val, &ln_val) {
+                        return Err(json_error(
+                            origin,
+                            format!(
+                                "layer_norm_eps ({ln_val}) conflicts with {other} ({other_val})"
+                            ),
+                        ));
+                    }
+                    has_canonical = true;
+                }
+            }
+            if !has_canonical {
+                obj.insert("norm_eps".to_string(), ln_val);
+            }
+        }
+    }
+    let rotary_pct = parse_opt_f64(origin, obj, "rotary_pct")?;
+    let rotary_emb_base = parse_opt_f64(origin, obj, "rotary_emb_base")?;
+    if let (Some(base), Some(theta_val)) = (rotary_emb_base, obj.get("rope_theta")) {
+        if !theta_val.is_null() && theta_val.as_f64() != Some(base) {
+            return Err(json_error(
+                origin,
+                format!("rotary_emb_base ({base}) conflicts with rope_theta ({theta_val})"),
+            ));
+        }
+    }
+    let use_parallel_residual = parse_opt_bool(origin, obj, "use_parallel_residual")?;
+    let attention_bias = parse_opt_bool(origin, obj, "attention_bias")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    config.rotary_pct = rotary_pct;
+    config.rotary_emb_base = rotary_emb_base;
+    config.use_parallel_residual = use_parallel_residual;
+    config.attention_bias = attention_bias;
     Ok(config)
 }
 
@@ -652,9 +785,16 @@ impl ModelLoader {
     /// If the bytes are not a config or a size is zero, absurdly large or
     /// inconsistent; the message names `origin`.
     pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
-        if is_gpt_neo_json(bytes) {
-            let config = parse_gpt_neo_config(origin, bytes)?;
-            return finish_config(origin, config);
+        match model_type_of_bytes(bytes).as_deref() {
+            Some("gpt_neo") => {
+                let config = parse_gpt_neo_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("gpt_neox") => {
+                let config = parse_gpt_neox_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            _ => {}
         }
         let mut config: LlamaConfig =
             serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
@@ -1768,5 +1908,158 @@ mod tests {
                 .to_string();
             assert!(err.contains("window_size"), "{bad_window}: {err}");
         }
+    }
+
+    #[test]
+    fn gpt_neox_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{
+            "model_type": "gpt_neox",
+            "hidden_size": 6144,
+            "num_attention_heads": 64,
+            "num_hidden_layers": 44,
+            "vocab_size": 50432
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 24576);
+        assert_eq!(cfg.max_position_embeddings, Some(2048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.rotary_pct, None);
+        assert_eq!(cfg.rotary_emb_base, None);
+        assert_eq!(cfg.use_parallel_residual, None);
+        assert_eq!(cfg.attention_bias, None);
+
+        let full = r#"{
+            "model_type": "gpt_neox",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 96,
+            "max_position_embeddings": 128,
+            "hidden_act": "gelu",
+            "layer_norm_eps": 1e-6,
+            "rotary_pct": 0.5,
+            "rotary_emb_base": 50000,
+            "use_parallel_residual": false,
+            "attention_bias": false,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25
+            }
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.intermediate_size, 128);
+        assert_eq!(cfg.max_position_embeddings, Some(128));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu"));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rotary_pct, Some(0.5));
+        assert_eq!(cfg.rotary_emb_base, Some(50000.0));
+        assert_eq!(cfg.use_parallel_residual, Some(false));
+        assert_eq!(cfg.attention_bias, Some(false));
+        let rope = cfg.rope_parameters.unwrap();
+        assert_eq!(rope.rope_theta, Some(10000.0));
+        assert_eq!(rope.partial_rotary_factor, Some(0.25));
+    }
+
+    #[test]
+    fn gpt_neox_config_refuses_conflicts_and_bad_types() {
+        let conflict_eps = r#"{
+            "model_type": "gpt_neox",
+            "hidden_size": 16,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "layer_norm_eps": 1e-5,
+            "rms_norm_eps": 1e-6
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict_eps.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("layer_norm_eps") && err.contains("rms_norm_eps"),
+            "{err}"
+        );
+
+        let equal_eps = r#"{
+            "model_type": "gpt_neox",
+            "hidden_size": 16,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "layer_norm_eps": 1e-5,
+            "norm_eps": 0.00001
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), equal_eps.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-5);
+
+        let conflict_theta = r#"{
+            "model_type": "gpt_neox",
+            "hidden_size": 16,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rotary_emb_base": 10000,
+            "rope_theta": 50000
+        }"#;
+        let err =
+            ModelLoader::config_from_bytes(Path::new("config.json"), conflict_theta.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("rotary_emb_base") && err.contains("rope_theta"),
+            "{err}"
+        );
+
+        for (field, value) in [
+            ("layer_norm_eps", "\"1e-5\""),
+            ("rotary_pct", "\"0.25\""),
+            ("rotary_emb_base", "true"),
+            ("use_parallel_residual", "1"),
+            ("attention_bias", "\"true\""),
+        ] {
+            let text = format!(
+                r#"{{
+                    "model_type": "gpt_neox",
+                    "hidden_size": 16,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 32,
+                    "{field}": {value}
+                }}"#
+            );
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_families_ignore_gpt_neox_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "layer_norm_eps": 1e-5,
+            "rotary_pct": "ignored",
+            "rotary_emb_base": "ignored",
+            "use_parallel_residual": "ignored",
+            "attention_bias": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rotary_pct, None);
+        assert_eq!(cfg.rotary_emb_base, None);
+        assert_eq!(cfg.use_parallel_residual, None);
+        assert_eq!(cfg.attention_bias, None);
     }
 }

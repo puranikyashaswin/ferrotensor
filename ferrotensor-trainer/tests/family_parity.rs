@@ -8,8 +8,11 @@
 //! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
 //! of 97), GPT-Neo (LayerNorm, learned positions, no RoPE, unscaled attention
 //! scores, global and local layers, a plain GELU MLP and the two unread
-//! attention buffers) and OPT (LayerNorm, learned positions with fixed offset
-//! 2, no RoPE, a plain ReLU MLP).
+//! attention buffers), GPT-NeoX (LayerNorm, partial RoPE, parallel and
+//! sequential residuals, head-interleaved `query_key_value`, `attention.dense`,
+//! a plain GELU MLP, untied `embed_out.weight` and the three unread attention
+//! buffers) and OPT (LayerNorm, learned positions with fixed offset 2, no
+//! RoPE, a plain ReLU MLP).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -84,6 +87,18 @@ const GPT_NEO_LINEARS: &[&str] = &[
     "self_attn.out_proj",
     "mlp.c_fc",
     "mlp.c_proj",
+];
+
+/// GPT-NeoX names its attention output projection `dense` and its plain MLP
+/// projections `dense_h_to_4h` and `dense_4h_to_h`; the model keeps
+/// `query_key_value` as three projections.
+const GPT_NEOX_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.dense",
+    "mlp.dense_h_to_4h",
+    "mlp.dense_4h_to_h",
 ];
 
 /// OPT names its attention output projection `out_proj` and its plain MLP
@@ -180,6 +195,18 @@ fn enable_all_rope(model: &mut Lfm2Model) {
         if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
             attn.rope = true;
         }
+    }
+}
+
+fn disable_parallel_residual(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        layer.parallel_residual = false;
+    }
+}
+
+fn enable_parallel_residual(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        layer.parallel_residual = true;
     }
 }
 
@@ -345,6 +372,51 @@ const GPT_NEO: Family = Family {
     windows: &[None, Some(4)],
     control: drop_windows,
     unread: &[".attn.attention.bias", ".attn.attention.masked_bias"],
+};
+
+/// GPT-NeoX: partial RoPE (`rotary_dim = 8` of `head_dim = 16`), parallel
+/// attention and MLP residuals, biases on every projection, a plain GELU MLP,
+/// untied `embed_out.weight`, and the three attention buffers of old
+/// checkpoints, which nothing reads. The control switches parallel residuals
+/// off; a separate test checks `rotary_dim`.
+const GPT_NEOX: Family = Family {
+    name: "gpt_neox",
+    linears: GPT_NEOX_LINEARS,
+    // `dense` matches all three dense projections; `attention.dense` selects
+    // the output projection only.
+    lora_targets: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "attention.dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    vocab: 96,
+    biased: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    rope_table: None,
+    windows: &[None, None],
+    control: disable_parallel_residual,
+    unread: &[
+        ".attention.bias",
+        ".attention.masked_bias",
+        ".attention.rotary_emb.inv_freq",
+    ],
+};
+
+/// GPT-NeoX with `use_parallel_residual: false`. The control switches parallel
+/// residuals on.
+const GPT_NEOX_SEQUENTIAL: Family = Family {
+    name: "gpt_neox_sequential",
+    control: enable_parallel_residual,
+    ..GPT_NEOX
 };
 
 /// OPT: biases on every projection, learned positions with fixed offset 2
@@ -736,6 +808,8 @@ family!(granite, GRANITE);
 family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
 family!(gpt_neo, GPT_NEO);
+family!(gpt_neox, GPT_NEOX);
+family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
 family!(opt, OPT);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -1237,4 +1311,90 @@ fn gpt_neo_takes_no_fused_projections_or_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "GPT-Neo cached decoding");
+}
+
+/// GPT-NeoX rotates half of each head (`rotary_dim = 8` of `head_dim = 16`).
+/// Setting `rotary_dim = head_dim` must move the logits by more than 0.05.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neox_rotary_dim_moves_the_logits() {
+    let Some(fixture) = Fixture::load(GPT_NEOX.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    for layer in &mut model.layers {
+        let Lfm2LayerOp::Attention(attn) = &mut layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.head_dim, 16, "GPT-NeoX head_dim");
+        assert_eq!(attn.rotary_dim, 8, "GPT-NeoX rotary_dim");
+        attn.rotary_dim = attn.head_dim;
+    }
+    let (_, expected) = fixture.expected("logits");
+    let moved = max_abs_diff(
+        &host(
+            &gpu,
+            &model.forward(&gpu.engine, &fixture.case.ids, 0, None, None),
+        ),
+        expected,
+    );
+    assert!(
+        moved > 0.05,
+        "resetting gpt_neox rotary_dim barely changes the logits ({moved})"
+    );
+}
+
+/// GPT-NeoX has partial RoPE, biases on every projection and no gate
+/// projection, so neither `enable_fused_projections` nor `enable_fused_decode`
+/// builds any group: forcing the fused mode builds none, the training forward
+/// still matches transformers, and cached decoding without a gradient still
+/// matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neox_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPT_NEOX.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-NeoX has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "GPT-NeoX training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "GPT-NeoX has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(
+        &decoded,
+        expected,
+        REFERENCE_TOL,
+        "GPT-NeoX cached decoding",
+    );
 }

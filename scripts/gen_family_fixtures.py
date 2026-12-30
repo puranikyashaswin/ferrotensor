@@ -9,12 +9,15 @@ and norm scales, is random and of order 0.1 to 1, so a dropped bias or a
 missing RoPE scaling moves the logits visibly. The config is written in the
 layout of the configs on the Hugging Face hub and read back by transformers,
 so both sides load the same file. A row has its own generator, so adding a row
-does not change the others. The gpt2, gpt_neo and opt rows have their own
+does not change the others. The gpt2, gpt_neo, gpt_neox and opt rows have their own
 writers too: GPT-2 names, fused `c_attn` and Conv1D weights stored as
 [in, out] differ from the Llama layout of the other rows, GPT-Neo uses
 `transformer.h.N.attn.attention.*` and `transformer.h.N.mlp.*` with unscaled
-attention scores and per-layer global or local attention, and OPT uses
-`model.decoder.*` names with a fixed `+2` offset on `embed_positions.weight`.
+attention scores and per-layer global or local attention, GPT-NeoX uses
+`gpt_neox.layers.N.*` with head-interleaved `attention.query_key_value`,
+`attention.dense`, partial RoPE, parallel or sequential residuals and
+`embed_out.weight`, and OPT uses `model.decoder.*` names with a fixed `+2`
+offset on `embed_positions.weight`.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -38,17 +41,27 @@ Output, for each family NAME:
                                            `transformer.h.N.*` names and the
                                            `attn.attention.bias` and
                                            `attn.attention.masked_bias` buffers;
-                                           opt: the `model.decoder.*` names of
-                                           OPTForCausalLM)
+                                           gpt_neox and gpt_neox_sequential: the
+                                           `gpt_neox.layers.N.*` names,
+                                           `embed_out.weight` and the
+                                           `attention.bias`,
+                                           `attention.masked_bias` and
+                                           `attention.rotary_emb.inv_freq`
+                                           buffers; opt: the `model.decoder.*`
+                                           names of OPTForCausalLM)
     OUT_DIR/NAME/expected.safetensors      `logits` [1, seq, vocab] and
                                            `grad.<name>` [out, in] of the
                                            loss below for every decoder-block
                                            linear weight (gpt2: in the
                                            Ferrotensor names, with `c_attn`
                                            split into q, k and v and every
-                                           Conv1D weight transposed; gpt_neo
-                                           and opt: in the Ferrotensor
-                                           `model.layers.N.*` names)
+                                           Conv1D weight transposed; gpt_neox
+                                           and gpt_neox_sequential: in the
+                                           Ferrotensor `model.layers.N.*` names,
+                                           with head-interleaved
+                                           `query_key_value` split per head into
+                                           q, k and v; gpt_neo and opt: in the
+                                           Ferrotensor `model.layers.N.*` names)
     OUT_DIR/NAME/cases.json                input ids, targets, loss, versions
 
 `--real` records transformers' float32 logits of a real checkpoint on 8
@@ -100,6 +113,17 @@ GPT_NEO_POSITIONS = 128
 GPT_NEO_EPS = 1e-5
 GPT_NEO_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                    "self_attn.out_proj", "mlp.c_fc", "mlp.c_proj"]
+
+# GPT-NeoX: LayerNorm epsilon 1e-5, partial RoPE (rotary_pct 0.5),
+# head-interleaved query_key_value, attention.dense and optional parallel
+# attention and MLP residuals.
+GPT_NEOX_POSITIONS = 128
+GPT_NEOX_EPS = 1e-5
+GPT_NEOX_ROTARY_PCT = 0.5
+GPT_NEOX_ROTARY_DIM = int(HEAD_DIM * GPT_NEOX_ROTARY_PCT)
+GPT_NEOX_THETA = 10_000.0
+GPT_NEOX_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                    "self_attn.dense", "mlp.dense_h_to_4h", "mlp.dense_4h_to_h"]
 
 # OPT: learned positions with fixed offset 2, LayerNorm epsilon 1e-5 and a
 # plain ReLU MLP.
@@ -421,6 +445,77 @@ def check_gpt_neo(model, config):
     )
 
 
+def _gpt_neox_variant(model, config, *, use_parallel_residual=None, rotary_pct=None):
+    """Build a fresh GPTNeoXForCausalLM from a modified config and load
+    `model`'s weights, since `rotary_ndims` and `inv_freq` are set in __init__."""
+    alt_dict = config.to_dict()
+    if use_parallel_residual is not None:
+        alt_dict["use_parallel_residual"] = use_parallel_residual
+    if rotary_pct is not None:
+        alt_dict["rotary_pct"] = rotary_pct
+        if isinstance(alt_dict.get("rope_parameters"), dict):
+            alt_dict["rope_parameters"] = {
+                **alt_dict["rope_parameters"],
+                "partial_rotary_factor": rotary_pct,
+            }
+    alt_config = transformers.GPTNeoXConfig.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.GPTNeoXForCausalLM(alt_config).to(torch.float32).eval()
+    state = {k: v for k, v in model.state_dict().items() if not k.endswith(".inv_freq")}
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    assert all(k.endswith(".inv_freq") for k in result.missing_keys), result.missing_keys
+    return alt
+
+
+def check_gpt_neox(model, config):
+    """GPT-NeoX: LayerNorm with bias, partial RoPE (rotary_dim = head_dim / 2),
+    head-interleaved query_key_value, attention.dense, plain GELU MLP, and
+    both use_parallel_residual and partial_rotary_factor move the logits."""
+    backbone = model.gpt_neox
+    block0 = backbone.layers[0]
+    attn0 = block0.attention
+    assert config.hidden_act == "gelu", config.hidden_act
+    assert type(block0.mlp.act).__name__ in ("GELUActivation", "GELU"), type(block0.mlp.act)
+    assert block0.input_layernorm.eps == GPT_NEOX_EPS
+    assert backbone.final_layer_norm.eps == GPT_NEOX_EPS
+    assert block0.input_layernorm.bias is not None and block0.input_layernorm.bias.abs().max() > 0.1
+    assert block0.use_parallel_residual is config.use_parallel_residual
+    assert attn0.query_key_value.weight.shape == (3 * HIDDEN, HIDDEN)
+    assert attn0.query_key_value.bias is not None and attn0.query_key_value.bias.abs().max() > 0.1
+    assert attn0.dense.bias is not None and attn0.dense.bias.abs().max() > 0.1
+    assert block0.mlp.dense_h_to_4h.bias is not None and block0.mlp.dense_4h_to_h.bias is not None
+    assert block0.mlp.dense_h_to_4h.weight.shape == (FFN, HIDDEN)
+    assert block0.mlp.dense_4h_to_h.weight.shape == (HIDDEN, FFN)
+    assert attn0.rotary_ndims == GPT_NEOX_ROTARY_DIM, attn0.rotary_ndims
+    expected_inv_freq = 1.0 / GPT_NEOX_THETA ** (
+        torch.arange(0, GPT_NEOX_ROTARY_DIM, 2, dtype=torch.float32) / GPT_NEOX_ROTARY_DIM)
+    torch.testing.assert_close(backbone.rotary_emb.inv_freq, expected_inv_freq)
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        flipped = _gpt_neox_variant(
+            model, config, use_parallel_residual=not config.use_parallel_residual)
+        assert flipped.gpt_neox.layers[0].use_parallel_residual is (not config.use_parallel_residual)
+        with_flipped = flipped(input_ids=ids).logits
+
+        full_rope = _gpt_neox_variant(model, config, rotary_pct=1.0)
+        assert full_rope.gpt_neox.layers[0].attention.rotary_ndims == HEAD_DIM
+        assert full_rope.gpt_neox.rotary_emb.inv_freq.shape == (HEAD_DIM // 2,)
+        with_full_rope = full_rope(input_ids=ids).logits
+
+    moved_parallel = (base - with_flipped).abs().max().item()
+    assert moved_parallel > 0.05, (
+        f"flipping use_parallel_residual does not change the logits ({moved_parallel})"
+    )
+    moved_rope = (base - with_full_rope).abs().max().item()
+    assert moved_rope > 0.05, (
+        f"changing partial_rotary_factor to 1.0 does not change the logits ({moved_rope})"
+    )
+
+
 def check_opt(model, config):
     """OPT: learned positions with offset 2, ReLU, pre-LN and biases."""
     decoder = model.model.decoder
@@ -692,6 +787,72 @@ FAMILIES = {
         seed=9,
         kind="gpt_neo",
     ),
+    # GPT-NeoX: LayerNorm with bias, partial RoPE (rotary_pct 0.5, rotary_dim 8
+    # of head_dim 16), parallel attention and MLP residuals, head-interleaved
+    # query_key_value, attention.dense, plain GELU MLP and untied embed_out.
+    "gpt_neox": Row(
+        cls="GPTNeoXForCausalLM",
+        config={
+            "architectures": ["GPTNeoXForCausalLM"],
+            "attention_bias": True,
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "hidden_act": "gelu",
+            "hidden_dropout": 0.0,
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": FFN,
+            "layer_norm_eps": GPT_NEOX_EPS,
+            "max_position_embeddings": GPT_NEOX_POSITIONS,
+            "model_type": "gpt_neox",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "pad_token_id": 64,
+            "rotary_emb_base": GPT_NEOX_THETA,
+            "rotary_pct": GPT_NEOX_ROTARY_PCT,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "use_parallel_residual": True,
+            "vocab_size": VOCAB,
+        },
+        check=check_gpt_neox,
+        seed=10,
+        kind="gpt_neox",
+    ),
+    # GPT-NeoX with sequential attention and MLP residuals.
+    "gpt_neox_sequential": Row(
+        cls="GPTNeoXForCausalLM",
+        config={
+            "architectures": ["GPTNeoXForCausalLM"],
+            "attention_bias": True,
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "hidden_act": "gelu",
+            "hidden_dropout": 0.0,
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": FFN,
+            "layer_norm_eps": GPT_NEOX_EPS,
+            "max_position_embeddings": GPT_NEOX_POSITIONS,
+            "model_type": "gpt_neox",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "pad_token_id": 64,
+            "rotary_emb_base": GPT_NEOX_THETA,
+            "rotary_pct": GPT_NEOX_ROTARY_PCT,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "use_parallel_residual": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_gpt_neox,
+        seed=11,
+        kind="gpt_neox",
+    ),
     # OPT: pre-LN LayerNorm with bias, learned positions with fixed offset 2,
     # no RoPE, biases on every projection, a plain ReLU MLP and a tied head.
     # `pad_token_id` 1 is not in IDS, so padding_idx does not mask an input.
@@ -735,6 +896,9 @@ def write_family(name, row, out):
         return
     if row.kind == "gpt_neo":
         write_gpt_neo(name, row, out)
+        return
+    if row.kind == "gpt_neox":
+        write_gpt_neox(name, row, out)
         return
     if row.kind == "opt":
         write_opt(name, row, out)
@@ -976,6 +1140,101 @@ def write_gpt_neo(name, row, out):
         weights[f"transformer.h.{layer}.attn.attention.bias"] = causal.clone()
         weights[f"transformer.h.{layer}.attn.attention.masked_bias"] = torch.tensor(
             -1e9, dtype=torch.float32)
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_gpt_neox(name, row, out):
+    """The GPT-NeoX fixture: same files as `write_family`, GPT-NeoX layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith("norm.weight"):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith("embed_in.weight"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        val = getattr(config, key)
+        assert val is not None and 0 <= val < VOCAB, f"{name}: {key}={val} outside vocab {VOCAB}"
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    head = getattr(model, "embed_out", None)
+    if head is None:
+        head = model.lm_head
+    tied = head.weight.data_ptr() == model.gpt_neox.embed_in.weight.data_ptr()
+    assert tied == row.config["tie_word_embeddings"], f"{name}: tying is not as declared"
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # Split head-interleaved query_key_value [HEADS, 3, HEAD_DIM, HIDDEN]
+    # into q, k and v gradients matching the loader's un-interleaved weights.
+    expected = {"logits": logits.detach().contiguous()}
+    for layer, block in enumerate(model.gpt_neox.layers):
+        qkv_grad = block.attention.query_key_value.weight.grad
+        assert qkv_grad is not None and qkv_grad.shape == (3 * HIDDEN, HIDDEN)
+        qkv_heads = qkv_grad.reshape(HEADS, 3, HEAD_DIM, HIDDEN)
+        for part, proj in enumerate(["q_proj", "k_proj", "v_proj"]):
+            grad = qkv_heads[:, part].reshape(HIDDEN, HIDDEN)
+            assert grad.abs().max() > 0, f"zero gradient for gpt_neox.layers.{layer}.self_attn.{proj}"
+            expected[f"grad.model.layers.{layer}.self_attn.{proj}.weight"] = grad.contiguous()
+        for internal, param in [
+            ("self_attn.dense", block.attention.dense.weight),
+            ("mlp.dense_h_to_4h", block.mlp.dense_h_to_4h.weight),
+            ("mlp.dense_4h_to_h", block.mlp.dense_4h_to_h.weight),
+        ]:
+            grad = param.grad
+            assert grad is not None and grad.abs().max() > 0, (
+                f"zero gradient for gpt_neox.layers.{layer}.{internal}"
+            )
+            expected[f"grad.model.layers.{layer}.{internal}.weight"] = grad.contiguous()
+
+    # Save the output head as embed_out.weight, matching published checkpoints.
+    weights = {}
+    for param_name, param in model.named_parameters():
+        out_name = "embed_out.weight" if param_name == "lm_head.weight" else param_name
+        weights[out_name] = param.detach().contiguous()
+    assert "embed_out.weight" in weights and "lm_head.weight" not in weights
+    # Old checkpoints store these three buffers, which the model does not read;
+    # transformers 5 marks them non-persistent, so write them explicitly.
+    causal = torch.tril(torch.ones(GPT_NEOX_POSITIONS, GPT_NEOX_POSITIONS)).view(
+        1, 1, GPT_NEOX_POSITIONS, GPT_NEOX_POSITIONS)
+    inv_freq = model.gpt_neox.rotary_emb.inv_freq.detach().contiguous()
+    for layer in range(LAYERS):
+        weights[f"gpt_neox.layers.{layer}.attention.bias"] = causal.clone()
+        weights[f"gpt_neox.layers.{layer}.attention.masked_bias"] = torch.tensor(
+            -1e9, dtype=torch.float32)
+        weights[f"gpt_neox.layers.{layer}.attention.rotary_emb.inv_freq"] = inv_freq.clone()
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {

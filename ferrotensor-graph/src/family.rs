@@ -29,8 +29,8 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "gpt2", "gpt_neo", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2", "qwen3",
-    "smollm3",
+    "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2",
+    "qwen3", "smollm3",
 ];
 
 /// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
@@ -41,6 +41,15 @@ pub const OPT_DEFAULT_MAX_POSITIONS: usize = 2048;
 
 /// Default `max_position_embeddings` of `GPTNeoConfig` in `transformers` 5.27.1.
 pub const GPT_NEO_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `max_position_embeddings` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `rotary_pct` / `partial_rotary_factor` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_ROTARY_PCT: f64 = 0.25;
+
+/// Default `rotary_emb_base` / `rope_theta` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_ROPE_THETA: f64 = 10_000.0;
 
 /// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
 const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
@@ -82,6 +91,11 @@ pub enum Architecture {
     /// causal attention, separate q/k/v/out projections and a plain two-matrix
     /// MLP (`c_fc`, `c_proj`).
     GptNeo,
+    /// GPT-NeoX naming: LayerNorm with a bias, partial RoPE, optional parallel
+    /// attention and MLP residuals, fused head-interleaved `query_key_value`,
+    /// `attention.dense`, and a plain two-matrix MLP (`dense_h_to_4h`,
+    /// `dense_4h_to_h`).
+    GptNeoX,
     /// OPT naming: LayerNorm with a bias, learned position embeddings with
     /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
     /// two-matrix MLP (`fc1`, `fc2`).
@@ -97,6 +111,7 @@ impl Architecture {
             Self::Lfm2 => &LFM2_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
             Self::GptNeo => &GPT_NEO_NAMES,
+            Self::GptNeoX => &GPT_NEOX_NAMES,
             Self::Opt => &OPT_NAMES,
         }
     }
@@ -244,6 +259,27 @@ pub(crate) const GPT_NEO_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// GPT-NeoX names, relative to the optional `gpt_neox.` prefix. The
+/// checkpoint's `query_key_value` is head-interleaved and split into `q_proj`,
+/// `k_proj` and `v_proj` at load time (`lfm::attn_names`). The empty gate name
+/// says the MLP has no gate.
+pub(crate) const GPT_NEOX_NAMES: Names = Names {
+    layers: "layers",
+    operator_norm: "input_layernorm",
+    ffn_norm: "post_attention_layernorm",
+    attn: "attention",
+    attn_proj: [
+        "query_key_value",
+        "query_key_value",
+        "query_key_value",
+        "dense",
+    ],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "dense_h_to_4h", "dense_4h_to_h"],
+    final_norms: &["final_layer_norm"],
+};
+
 /// OPT names, relative to the optional `model.` prefix (`model.decoder.*` for
 /// `OPTForCausalLM`, `decoder.*` for base `OPTModel`). The empty `mlp` name
 /// says `fc1` and `fc2` sit directly on the layer, and the empty gate name
@@ -280,6 +316,10 @@ pub struct FamilySpec {
     pub rope: Option<Llama3Scaling>,
     /// RoPE base frequency.
     pub rope_theta: f64,
+    /// Fraction of each head rotated by RoPE (`1.0` for full RoPE).
+    pub partial_rotary_factor: f64,
+    /// Whether attention and MLP run in parallel from the same input residual.
+    pub parallel_residual: bool,
     /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
     /// `"llama"`), or `None` when `model_type` was explicitly set.
     pub assumed_model_type: Option<&'static str>,
@@ -314,7 +354,10 @@ impl FamilySpec {
     pub fn layer(&self, index: usize) -> Result<LayerKind, BuildError> {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
-            Architecture::Llama | Architecture::Gpt2 | Architecture::Opt => {
+            Architecture::Llama
+            | Architecture::Gpt2
+            | Architecture::GptNeoX
+            | Architecture::Opt => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
                     // Only a family that reads the window gets here with a window
@@ -362,6 +405,17 @@ impl FamilySpec {
             .get(index)
             .copied()
             .unwrap_or(self.positions == Positions::Rope)
+    }
+
+    /// Leading dimensions of each head rotated by RoPE
+    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX, `head_dim` otherwise).
+    #[must_use]
+    pub fn rotary_dim(&self, head_dim: usize) -> usize {
+        if self.architecture == Architecture::GptNeoX {
+            (head_dim as f64 * self.partial_rotary_factor) as usize
+        } else {
+            head_dim
+        }
     }
 
     /// Offset added to a token's position when indexing a learned position
@@ -626,9 +680,11 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
 
     let gpt2 = model_type == Some("gpt2");
     let gpt_neo = model_type == Some("gpt_neo");
+    let gpt_neox = model_type == Some("gpt_neox");
     let opt = model_type == Some("opt");
     let lfm2 = !gpt2
         && !gpt_neo
+        && !gpt_neox
         && !opt
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
@@ -637,6 +693,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Gpt2, GPT2_NAMES)
     } else if gpt_neo {
         (Architecture::GptNeo, GPT_NEO_NAMES)
+    } else if gpt_neox {
+        (Architecture::GptNeoX, GPT_NEOX_NAMES)
     } else if opt {
         (Architecture::Opt, OPT_NAMES)
     } else if lfm2 {
@@ -651,6 +709,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             Act::GeluTanh,
             "activation_function",
         )?
+    } else if gpt_neox {
+        parse_act(config.hidden_act.as_deref(), Act::GeluErf, "hidden_act")?
     } else if opt {
         parse_act(
             config.hidden_act.as_deref(),
@@ -671,12 +731,58 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let default_theta = if model_type == Some("smollm3") {
         SMOLLM3_DEFAULT_ROPE_THETA
     } else {
-        10_000.0
+        GPT_NEOX_DEFAULT_ROPE_THETA
     };
-    let rope_theta = config
-        .rope_theta
-        .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
-        .unwrap_or(default_theta);
+    let (rope_theta, partial_rotary_factor) = if gpt_neox {
+        // transformers 5.27.1 convert_rope_params_to_dict:
+        // rope_parameters = rope_scaling or rope_parameters or {}, then
+        // setdefault from rotary_emb_base / rotary_pct.
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .or(config.rotary_emb_base)
+            .unwrap_or(GPT_NEOX_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rotary_emb_base/rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let factor = rope_obj
+            .and_then(|r| r.partial_rotary_factor)
+            .or(config.rotary_pct)
+            .unwrap_or(GPT_NEOX_DEFAULT_ROTARY_PCT);
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            return Err(BuildError::Other(format!(
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got {factor}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        let rotary_dim = (head_dim as f64 * factor) as usize;
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "rotary_pct/partial_rotary_factor ({factor}) yields rotary_dim {rotary_dim} for head_dim {head_dim}; rotary_dim must be positive and even"
+            )));
+        }
+        (theta, factor)
+    } else {
+        let theta = config
+            .rope_theta
+            .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
+            .unwrap_or(default_theta);
+        (theta, 1.0)
+    };
+    let parallel_residual = gpt_neox && config.use_parallel_residual.unwrap_or(true);
     let rope_layers = if model_type == Some("smollm3") {
         smollm3_rope_layers(config)?
     } else {
@@ -740,6 +846,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
+        Architecture::GptNeoX => (NormKind::Layer, Positions::Rope, false),
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
     };
 
@@ -752,6 +859,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         gated_mlp,
         rope,
         rope_theta,
+        partial_rotary_factor,
+        parallel_residual,
         assumed_model_type: assumed_model_type(config),
         embedding_scale,
         residual_scale,
@@ -2112,6 +2221,7 @@ mod tests {
             let json = match kind {
                 "gpt2" => gpt2_config(),
                 "gpt_neo" => gpt_neo_config(),
+                "gpt_neox" => gpt_neox_config(),
                 "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
@@ -2489,5 +2599,159 @@ mod tests {
         }))
         .expect("qwen2 ignores GPT-Neo keys");
         assert_eq!(spec.architecture, Architecture::Llama);
+    }
+
+    fn gpt_neox_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["GPTNeoXForCausalLM"],
+            "attention_bias": true,
+            "attention_dropout": 0.0,
+            "bos_token_id": 0,
+            "eos_token_id": 2,
+            "hidden_act": "gelu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neox",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "rotary_emb_base": 10000.0,
+            "rotary_pct": 0.5,
+            "tie_word_embeddings": false,
+            "use_parallel_residual": true,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn gpt_neox_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(gpt_neox_config());
+        let spec = family_spec(&cfg).expect("gpt_neox spec");
+        assert_eq!(spec.architecture, Architecture::GptNeoX);
+        assert_eq!(spec.names, GPT_NEOX_NAMES);
+        assert_eq!(spec.act, Act::GeluErf);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 0.5);
+        assert_eq!(spec.rotary_dim(16), 8);
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert_eq!(spec.rope, None);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        // Omitted optional keys take transformers 5.27.1 defaults.
+        let mut omitted = gpt_neox_config();
+        let obj = omitted.as_object_mut().expect("object");
+        for key in [
+            "hidden_act",
+            "rotary_pct",
+            "rotary_emb_base",
+            "use_parallel_residual",
+            "attention_bias",
+            "max_position_embeddings",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_spec = spec_of(omitted);
+        assert_eq!(omitted_spec.act, Act::GeluErf);
+        assert_eq!(omitted_spec.partial_rotary_factor, 0.25);
+        assert_eq!(omitted_spec.rotary_dim(16), 4);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(omitted_spec.parallel_residual);
+
+        // rope_parameters wins over rotary_pct and rotary_emb_base.
+        let new_rope = spec_of(with(
+            gpt_neox_config(),
+            serde_json::json!({
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 50000.0,
+                    "partial_rotary_factor": 0.25
+                }
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 50_000.0);
+        assert_eq!(new_rope.partial_rotary_factor, 0.25);
+        assert_eq!(new_rope.rotary_dim(16), 4);
+
+        // Sequential residual when use_parallel_residual is false.
+        let seq = spec_of(with(
+            gpt_neox_config(),
+            serde_json::json!({"use_parallel_residual": false}),
+        ));
+        assert!(!seq.parallel_residual);
+    }
+
+    #[test]
+    fn gpt_neox_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"rotary_pct": 0.0}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got 0",
+            ),
+            (
+                serde_json::json!({"rotary_pct": -0.5}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got -0.5",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 1.5}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got 1.5",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 0.1}),
+                "rotary_pct/partial_rotary_factor (0.1) yields rotary_dim 1 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 0.2}),
+                "rotary_pct/partial_rotary_factor (0.2) yields rotary_dim 3 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rotary_emb_base": 0.0}),
+                "rotary_emb_base/rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"gpt_neox\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(gpt_neox_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn gpt_neox_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "rotary_pct": 0.0,
+            "rotary_emb_base": -1.0,
+            "use_parallel_residual": true,
+            "attention_bias": true
+        }))
+        .expect("qwen2 ignores GPT-NeoX keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert!(!spec.parallel_residual);
     }
 }

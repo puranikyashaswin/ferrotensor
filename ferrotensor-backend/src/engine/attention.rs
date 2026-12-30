@@ -105,7 +105,14 @@ impl ComputeEngine {
         pos: usize,
         theta: f32,
     ) {
-        self.rotate(ctx, (tensor, None), head_dim, pos, (theta, None), false);
+        self.rotate(
+            ctx,
+            (tensor, None),
+            (head_dim, head_dim),
+            pos,
+            (theta, None),
+            false,
+        );
     }
 
     /// [`rope_theta`](Self::rope_theta) with the inverse frequency of each
@@ -119,7 +126,14 @@ impl ComputeEngine {
         pos: usize,
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
     ) {
-        self.rotate(ctx, (tensor, None), head_dim, pos, (theta, inv_freq), false);
+        self.rotate(
+            ctx,
+            (tensor, None),
+            (head_dim, head_dim),
+            pos,
+            (theta, inv_freq),
+            false,
+        );
     }
 
     /// The inverse of [`rope_theta`](Self::rope_theta), in place: rotates by
@@ -133,7 +147,14 @@ impl ComputeEngine {
         pos: usize,
         theta: f32,
     ) {
-        self.rotate(ctx, (tensor, None), head_dim, pos, (theta, None), true);
+        self.rotate(
+            ctx,
+            (tensor, None),
+            (head_dim, head_dim),
+            pos,
+            (theta, None),
+            true,
+        );
     }
 
     /// The inverse of [`rope_freqs`](Self::rope_freqs), in place.
@@ -145,7 +166,14 @@ impl ComputeEngine {
         pos: usize,
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
     ) {
-        self.rotate(ctx, (tensor, None), head_dim, pos, (theta, inv_freq), true);
+        self.rotate(
+            ctx,
+            (tensor, None),
+            (head_dim, head_dim),
+            pos,
+            (theta, inv_freq),
+            true,
+        );
     }
 
     /// [`rope_theta`](Self::rope_theta) of `input` written to `out` (same
@@ -158,7 +186,14 @@ impl ComputeEngine {
         pos: usize,
         theta: f32,
     ) {
-        self.rotate(ctx, (input, Some(out)), head_dim, pos, (theta, None), false);
+        self.rotate(
+            ctx,
+            (input, Some(out)),
+            (head_dim, head_dim),
+            pos,
+            (theta, None),
+            false,
+        );
     }
 
     /// [`rope_freqs`](Self::rope_freqs) of `input` written to `out` (same
@@ -174,7 +209,31 @@ impl ComputeEngine {
         self.rotate(
             ctx,
             (input, Some(out)),
-            head_dim,
+            (head_dim, head_dim),
+            pos,
+            (theta, inv_freq),
+            false,
+        );
+    }
+
+    /// [`rope_freqs_to`](Self::rope_freqs_to) rotating only the first
+    /// `rotary_dim` elements of each head and copying the rest unchanged.
+    ///
+    /// Pairs `(d, d + rotary_dim / 2)` for `d < rotary_dim / 2` and computes
+    /// frequencies over `rotary_dim`. When `rotary_dim == head_dim`, this is
+    /// identical to [`rope_freqs_to`](Self::rope_freqs_to).
+    pub fn rope_freqs_partial_to(
+        &self,
+        ctx: &WgpuContext,
+        (input, out): (&UnifiedTensor, &UnifiedTensor),
+        (head_dim, rotary_dim): (usize, usize),
+        pos: usize,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+    ) {
+        self.rotate(
+            ctx,
+            (input, Some(out)),
+            (head_dim, rotary_dim),
             pos,
             (theta, inv_freq),
             false,
@@ -191,7 +250,14 @@ impl ComputeEngine {
         pos: usize,
         theta: f32,
     ) {
-        self.rotate(ctx, (input, Some(out)), head_dim, pos, (theta, None), true);
+        self.rotate(
+            ctx,
+            (input, Some(out)),
+            (head_dim, head_dim),
+            pos,
+            (theta, None),
+            true,
+        );
     }
 
     /// [`rope_freqs_inverse`](Self::rope_freqs_inverse) of `input` written
@@ -207,7 +273,26 @@ impl ComputeEngine {
         self.rotate(
             ctx,
             (input, Some(out)),
-            head_dim,
+            (head_dim, head_dim),
+            pos,
+            (theta, inv_freq),
+            true,
+        );
+    }
+
+    /// The inverse of [`rope_freqs_partial_to`](Self::rope_freqs_partial_to).
+    pub fn rope_freqs_partial_inverse_to(
+        &self,
+        ctx: &WgpuContext,
+        (input, out): (&UnifiedTensor, &UnifiedTensor),
+        (head_dim, rotary_dim): (usize, usize),
+        pos: usize,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+    ) {
+        self.rotate(
+            ctx,
+            (input, Some(out)),
+            (head_dim, rotary_dim),
             pos,
             (theta, inv_freq),
             true,
@@ -221,15 +306,19 @@ impl ComputeEngine {
         &self,
         ctx: &WgpuContext,
         (tensor, out): (&UnifiedTensor, Option<&UnifiedTensor>),
-        head_dim: usize,
+        (head_dim, rotary_dim): (usize, usize),
         pos: usize,
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
         inverse: bool,
     ) {
+        assert!(
+            rotary_dim > 0 && rotary_dim <= head_dim && rotary_dim.is_multiple_of(2),
+            "rotary_dim ({rotary_dim}) must be positive, even, and at most head_dim ({head_dim})"
+        );
         if let Some(table) = inv_freq {
             assert!(
-                table.check(head_dim).is_ok(),
-                "the RoPE table was made for head_dim {}, not {head_dim}",
+                table.check(rotary_dim).is_ok(),
+                "the RoPE table was made for head_dim {}, not {rotary_dim}",
                 table.head_dim
             );
         }
@@ -240,6 +329,11 @@ impl ComputeEngine {
         };
         let total = tensor.shape.iter().product::<usize>();
         let heads = total / (tokens * head_dim).max(1);
+        let rotary_word = if rotary_dim == head_dim {
+            0
+        } else {
+            rotary_dim as u32
+        };
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[
@@ -251,7 +345,7 @@ impl ComputeEngine {
                 inverse as u32,
                 // Nonzero: read the inverse frequencies from the table.
                 u32::from(inv_freq.is_some()),
-                0,
+                rotary_word,
             ]),
         );
         let pairs = tensor.shape.iter().product::<usize>() / 2;

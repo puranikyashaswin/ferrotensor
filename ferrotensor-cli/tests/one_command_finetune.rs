@@ -1955,6 +1955,100 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
             add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
         }
+        "gpt_neox" => {
+            let cfg = json!({
+                "model_type": "gpt_neox",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "layer_norm_eps": 1e-5,
+                "hidden_act": "gelu",
+                "rotary_pct": 0.5,
+                "rotary_emb_base": 10000.0,
+                "use_parallel_residual": true,
+                "attention_bias": true,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "gpt_neox.embed_in.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("gpt_neox.layers.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.attention.query_key_value.weight"),
+                    vec![3 * common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attention.query_key_value.bias"),
+                    vec![3 * common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.attention.dense.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attention.dense.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.dense_h_to_4h.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_h_to_4h.bias"),
+                    vec![common::FFN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.dense_4h_to_h.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_4h_to_h.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+            }
+            add(
+                "gpt_neox.final_layer_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add("gpt_neox.final_layer_norm.bias", vec![common::HIDDEN], -1.0);
+            add("embed_out.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+        }
         "opt" => {
             let positions = 128;
             let cfg = json!({
@@ -2053,7 +2147,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
-/// A family that `plan` does not model (`gpt_neo`, `opt`) is refused by
+/// A family that `plan` does not model (`gpt_neo`, `gpt_neox`, `opt`) is refused by
 /// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
@@ -2062,6 +2156,7 @@ fn every_supported_family_trains_merges_and_reloads() {
     let cases = [
         ("gpt2", false),
         ("gpt_neo", false),
+        ("gpt_neox", false),
         ("granite", true),
         ("lfm2", true),
         ("llama", true),
@@ -2075,7 +2170,7 @@ fn every_supported_family_trains_merges_and_reloads() {
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
 
-    let unplanned = ["gpt_neo", "opt"];
+    let unplanned = ["gpt_neo", "gpt_neox", "opt"];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -2233,8 +2328,8 @@ impl Drop for Serving {
 /// `serve` answers a chat with the text and the token counts of `generate`.
 #[test]
 #[ignore = "needs a GPU"]
-fn serve_gives_gpt_neo_and_opt_models_the_reply_of_generate() {
-    for family in ["gpt_neo", "opt"] {
+fn serve_gives_gpt_neo_gpt_neox_and_opt_models_the_reply_of_generate() {
+    for family in ["gpt_neo", "gpt_neox", "opt"] {
         let dir = common::TempDir::new(&format!("serve-{family}"));
         write_tiny_family(dir.path(), family);
         let greedy = [
