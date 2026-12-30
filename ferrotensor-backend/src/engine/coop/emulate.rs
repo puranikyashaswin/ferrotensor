@@ -537,6 +537,47 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn a_shared_input_past_f16_counts_an_overflow_in_every_decoding_product() {
+        let Some((ctx, engine)) = engine() else {
+            return;
+        };
+        let (m, k, n) = (7, 256, 128);
+        let (w, _) = weight(&ctx, (k, n), 256, 36);
+        let mut a = values(m * k, 37);
+        a[5 * k + 5] = 70_000.0;
+        let a = UnifiedTensor::new(&ctx, &a, &[m, k]);
+        // Two products on a tile: the bits of the second, and the overflows of each.
+        let run = |tile| {
+            let config = CoopConfig {
+                tile: CoopTile::by_name(tile).expect("a tile of the list"),
+                split: 1,
+            };
+            let out = UnifiedTensor::zeros(&ctx, &[m, n]);
+            let counts = [(); 2].map(|()| {
+                let count = || pollster::block_on(engine.coop_f16_overflows(&ctx));
+                let before = count().expect("a readback");
+                let tensors = [&a, &w, &out];
+                engine
+                    .matmul_coop_config_into(&ctx, false, tensors, Some(config), Epilogue::STORE)
+                    .expect("the kernel runs");
+                count().expect("a readback") - before
+            });
+            let out = pollster::block_on(out.to_vec(&ctx)).expect("a readback");
+            let bits: Vec<u32> = out.into_iter().map(f32::to_bits).collect();
+            (bits, counts)
+        };
+        for (tile, counted) in [("32x32/w16x16/k32", true), ("16x64/w16x16/k64/c1", false)] {
+            let alone = run(tile);
+            let shared = engine.share_input(&a);
+            assert_eq!(run(tile), alone, "{tile}");
+            drop(shared);
+            // One is enough for a caller to repeat its step in f32.
+            assert_eq!(alone.1.map(|count| count > 0), [counted; 2], "{tile}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn the_router_gives_the_rounded_product_at_any_number_of_rows() {
         let Some((ctx, engine)) = engine() else {
             return;

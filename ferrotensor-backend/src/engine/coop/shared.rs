@@ -4,6 +4,11 @@
 //! it (see `codes.rs`). The projections of a layer read the same input: queries, keys
 //! and values one, gate and up another. While a [`SharedInput`] of that input lives,
 //! the first product prepares it and the others read what it left.
+//!
+//! A tensor starts at the start of its buffer, there are no tensors of a part of one, so
+//! the buffer and the [`Form`] say which values were prepared. The pass counts no
+//! overflows and has none: it divides large finite values. A decoding tile counts them in every
+//! product, shared or not.
 
 use super::codes::Rows;
 use super::{Coop, CoopTile};
