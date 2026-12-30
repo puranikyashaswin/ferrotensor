@@ -693,6 +693,7 @@ impl Trainer {
                         hidden,
                         spec,
                         *chunk_rows,
+                        self.model.logits_scale,
                         &self.engine,
                     )?),
                     None => None,

@@ -205,8 +205,12 @@ def error_text(raw: str) -> str:
         return raw
 
 
-def ask(target: tuple[str, str, int, str], body: dict, timeout: float) -> dict:
-    """Sends one request and times its stream. `error` is None when the reply is whole."""
+def ask(target: tuple[str, str, int, str], body: dict, timeout: float, cancel=None, on_text=None) -> dict:
+    """Sends one request and times its stream. `error` is None when the reply is whole.
+
+    Setting the event `cancel` closes the connection. `on_text` is called after each piece of
+    the reply, so that a caller can set the event in the middle of the stream.
+    """
     scheme, host, port, path = target
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if os.environ.get("OPENAI_API_KEY"):
@@ -215,12 +219,28 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float) -> dict:
     kind = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     connection = kind(host, port, timeout=timeout)
     content, reasoning = [], []
-    first = last = usage = error = None
+    tool_calls = {}
+    called = 0
+    finish = None
+    first = last = gap = usage = error = None
     done = False
+    cancelled = threading.Event()
     start = time.perf_counter()
     try:
         connection.connect()
         connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if cancel is not None:
+            # Kept here: a reply with "Connection: close" takes the socket off the connection.
+            sock = connection.sock
+            def close_on_cancel():
+                while not cancelled.is_set():
+                    if cancel.wait(0.02):
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        return
+            threading.Thread(target=close_on_cancel, daemon=True).start()
         connection.request("POST", path, body=payload, headers=headers)
         response = connection.getresponse()
         if response.status != 200:
@@ -237,15 +257,36 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float) -> dict:
             usage = event.get("usage") or usage
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
+                finish = choice.get("finish_reason") or finish
+                for call in delta.get("tool_calls") or []:
+                    index = call.get("index", 0)
+                    piece = tool_calls.setdefault(index, {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
+                    if call.get("id"):
+                        piece["id"] = call["id"]
+                    if call.get("type"):
+                        piece["type"] = call["type"]
+                    function = call.get("function") or {}
+                    if function.get("name"):
+                        piece["function"]["name"] += function["name"]
+                    if function.get("arguments"):
+                        piece["function"]["arguments"] += function["arguments"]
                 thought = delta.get("reasoning_content") or delta.get("reasoning")
-                if not thought and not delta.get("content"):
+                if not thought and not delta.get("content") and not delta.get("tool_calls"):
                     continue
-                last = time.perf_counter()
+                now = time.perf_counter()
+                if last is not None:
+                    gap = max(gap or 0.0, now - last)
+                last = now
                 first = first or last
                 if thought:
                     reasoning.append(thought)
                 if delta.get("content"):
                     content.append(delta["content"])
+                called += bool(delta.get("tool_calls"))
+                if on_text is not None:
+                    on_text()
+            if cancel is not None and cancel.is_set():
+                break
         if not done:
             error = "the stream ended without [DONE]"
         elif first is None:
@@ -255,18 +296,27 @@ def ask(target: tuple[str, str, int, str], body: dict, timeout: float) -> dict:
     except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError) as problem:
         error = str(problem) or type(problem).__name__
     finally:
+        cancelled.set()
         connection.close()
     counted = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
     return {
         "error": error and " ".join(error.split())[:200],
         "seconds": time.perf_counter() - start,
         "first_text_seconds": first and first - start,
         "writing_seconds": first and last - first,
+        "longest_gap_seconds": gap,
         "prompt_tokens": usage.get("prompt_tokens") if isinstance(usage, dict) else None,
-        "new_tokens": counted if isinstance(counted, int) else len(content) + len(reasoning),
+        "cached_tokens": cached if isinstance(cached, int) else None,
+        "new_tokens": counted if isinstance(counted, int) else len(content) + len(reasoning) + called,
         "tokens_counted_from": "usage" if isinstance(counted, int) else "chunks",
         # A client does not send the thoughts of earlier turns back.
         "text": "".join(content or reasoning),
+        "content": "".join(content),
+        "reasoning_content": "".join(reasoning),
+        "finish_reason": finish,
+        "tool_calls": [tool_calls[index] for index in sorted(tool_calls)],
     }
 
 

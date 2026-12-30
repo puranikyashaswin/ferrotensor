@@ -720,6 +720,26 @@ impl WgpuContext {
         });
     }
 
+    /// Enqueues copies of `size` bytes each from `src` into `dst`, one for
+    /// every `(src_offset, dst_offset)` of `places` (all 4-byte aligned), as
+    /// one recorded operation and without a host sync.
+    pub fn copy_buffer_ranges(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        size: u64,
+        places: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.record(|encoder| {
+            for (from, to) in places {
+                encoder.copy_buffer_to_buffer(src, from, dst, to, size);
+            }
+        });
+    }
+
     /// Records a kernel dispatch into the open compute pass; it runs after
     /// everything recorded before it. Submits once enough ops are pending.
     #[expect(
@@ -1129,6 +1149,43 @@ impl WgpuContext {
     /// pool, and by [`MemoryCategory`](crate::MemoryCategory).
     pub fn memory(&self) -> &Arc<crate::MemoryTracker> {
         self.pool.tracker()
+    }
+
+    /// Largest single storage buffer binding this device accepts (at most `u32::MAX`).
+    pub(crate) fn max_storage_binding_bytes(&self) -> u64 {
+        let limits = self.device.limits();
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(u64::from(u32::MAX))
+    }
+
+    /// Ensures a single storage binding of `bytes` fits within `limit`.
+    pub(crate) fn check_storage_binding_limit(
+        bytes: u64,
+        limit: u64,
+        what: &str,
+    ) -> Result<(), String> {
+        if bytes > limit {
+            return Err(format!(
+                "{what} takes {bytes} bytes, above the {limit} of one storage binding"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ensures a single storage binding of `bytes` fits within this device's limit.
+    pub(crate) fn check_storage_binding_bytes(&self, bytes: u64, what: &str) -> Result<(), String> {
+        Self::check_storage_binding_limit(bytes, self.max_storage_binding_bytes(), what)
+    }
+
+    /// Ensures `buffer` fits within one storage binding on this device.
+    pub(crate) fn check_storage_buffer(
+        &self,
+        buffer: &wgpu::Buffer,
+        what: &str,
+    ) -> Result<(), String> {
+        self.check_storage_binding_bytes(buffer.size(), what)
     }
 
     /// Totals of the GPU work recorded and waited for on this context.

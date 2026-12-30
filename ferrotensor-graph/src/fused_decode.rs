@@ -50,7 +50,7 @@ pub(crate) struct DecodeGroup {
     bias: Option<Tensor>,
     lora: Option<DecodeLora>,
     /// Output width of each projection.
-    widths: Vec<usize>,
+    pub(crate) widths: Vec<usize>,
 }
 
 /// The fused decode group of one layer, empty until enabled.
@@ -182,6 +182,43 @@ fn read_words(ctx: &WgpuContext, t: &UnifiedTensor) -> Result<Vec<f32>, String> 
     pollster::block_on(t.to_vec(ctx)).map_err(|e| format!("reading a weight failed: {e:?}"))
 }
 
+/// Mean bytes a copy of [`join_on_device`] has to move to be worth it, since
+/// each copy has a fixed cost. On a Tesla T4 the device took 8 against 15 ms
+/// at 2,048 bytes and lost at 640 (1.8 against 0.9 ms).
+const DEVICE_JOIN_ROW_BYTES: usize = 2048;
+
+/// [`concat_matrices`] by copies on the device, one for each row of each part.
+/// `None` for packed weights and for f16 rows of an odd width: a copy moves
+/// whole 32-bit words.
+fn join_on_device(
+    ctx: &WgpuContext,
+    parts: &[&Tensor],
+    rows: usize,
+    widths: &[usize],
+) -> Option<UnifiedTensor> {
+    let dtype = parts[0].data.dtype;
+    let bytes = match dtype {
+        DType::FP32 => 4,
+        DType::FP16 if widths.iter().all(|w| w.is_multiple_of(2)) => 2,
+        _ => return None,
+    };
+    let total: usize = widths.iter().sum();
+    let joined = UnifiedTensor::empty_unpooled(ctx, &[rows, total], dtype);
+    let stride = (total * bytes) as u64;
+    let mut col = 0;
+    for (part, width) in parts.iter().zip(widths) {
+        let row = (width * bytes) as u64;
+        ctx.copy_buffer_ranges(
+            part.data.buffer(),
+            joined.buffer(),
+            row,
+            (0..rows as u64).map(|r| (r * row, r * stride + col)),
+        );
+        col += row;
+    }
+    Some(joined)
+}
+
 /// The matrix `[rows, widths.sum()]` made of the matrices `parts` (each
 /// `[rows, width]`) side by side, in the type of the parts.
 fn concat_matrices(
@@ -191,7 +228,18 @@ fn concat_matrices(
     widths: &[usize],
 ) -> Result<UnifiedTensor, String> {
     let total: usize = widths.iter().sum();
-    match parts[0].data.dtype {
+    let dtype = parts[0].data.dtype;
+    let long_rows = matches!(dtype, DType::FP32 | DType::FP16)
+        && total * dtype.size_bytes() >= DEVICE_JOIN_ROW_BYTES * parts.len();
+    let joined = long_rows.then(|| join_on_device(ctx, parts, rows, widths));
+    if let Some(joined) = joined.flatten() {
+        // The caller drops the parts next. Without the wait their memory stays
+        // in use until the queue is empty, for every layer at once.
+        ctx.try_synchronize()
+            .map_err(|e| format!("joining the weights failed: {e}"))?;
+        return Ok(joined);
+    }
+    match dtype {
         DType::FP32 => {
             let words: Vec<Vec<f32>> = parts
                 .iter()
@@ -438,6 +486,7 @@ impl Attention {
             || self.q_norm.is_some()
             || self.k_norm.is_some()
             || !self.rope
+            || self.rotary_dim != self.head_dim
             || !engine.fused_decode_ready(ctx)
         {
             return Ok(false);
@@ -479,6 +528,9 @@ impl Attention {
     /// The group, when it can serve `x`: a pass that carries no gradient,
     /// whose weights are still frozen.
     pub(crate) fn decode_group_for(&self, x: &Tensor) -> Option<Rc<DecodeGroup>> {
+        if self.rotary_dim != self.head_dim {
+            return None;
+        }
         let group = self.fused.decode.get()?;
         let frozen = !self.q_proj.weight.requires_grad
             && !self.k_proj.weight.requires_grad
@@ -708,6 +760,7 @@ impl MLP {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -719,6 +772,61 @@ mod tests {
         assert_eq!(joined, [1, 2, 3, 7, 8, 4, 5, 6, 9, 10]);
         let parts = split_columns(2, &[3, 2], &joined);
         assert_eq!(parts, vec![a.to_vec(), b.to_vec()]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn weights_joined_on_the_device_keep_every_bit() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let bits = |t: &UnifiedTensor| -> Vec<u32> {
+            let words = read_words(&ctx, t).expect("the weight reads back");
+            words.into_iter().map(f32::to_bits).collect()
+        };
+        // An odd f16 width cannot be copied in whole words, so the host joins.
+        for (rows, widths, halves_copied) in [
+            (5, vec![6, 2, 2], true),
+            (3, vec![4, 4], true),
+            (4, vec![3, 1, 1], false),
+            (3, vec![4096, 2048, 2048], true),
+        ] {
+            let total: usize = widths.iter().sum();
+            let whole: Vec<u16> = (0..rows * total)
+                .map(|i| 0x3c00 + (i % 0x3000) as u16)
+                .collect();
+            let halves = split_columns(rows, &widths, &whole);
+            let tensors = |make: &dyn Fn(&[u16], usize) -> UnifiedTensor| -> Vec<Tensor> {
+                let both = halves.iter().zip(&widths);
+                both.map(|(part, &width)| Tensor::frozen(ctx.clone(), make(part, width)))
+                    .collect()
+            };
+            let floats =
+                |part: &[u16]| -> Vec<f32> { part.iter().map(|&h| f32::from(h)).collect() };
+            let half =
+                tensors(&|part, width| UnifiedTensor::from_f16_bits(&ctx, part, &[rows, width]));
+            let full =
+                tensors(&|part, width| UnifiedTensor::new(&ctx, &floats(part), &[rows, width]));
+            for (parts, want, copied) in [
+                (
+                    &half,
+                    UnifiedTensor::from_f16_bits(&ctx, &whole, &[rows, total]),
+                    halves_copied,
+                ),
+                (
+                    &full,
+                    UnifiedTensor::new(&ctx, &floats(&whole), &[rows, total]),
+                    true,
+                ),
+            ] {
+                let parts: Vec<&Tensor> = parts.iter().collect();
+                let joined = join_on_device(&ctx, &parts, rows, &widths);
+                assert_eq!(joined.is_some(), copied);
+                let whole = concat_matrices(&ctx, &parts, rows, &widths).expect("the parts join");
+                for got in joined.iter().chain([&whole]) {
+                    assert_eq!((&got.shape, got.dtype), (&want.shape, want.dtype));
+                    assert_eq!(bits(got), bits(&want), "{rows} rows of {widths:?}");
+                }
+            }
+        }
     }
 
     #[test]
