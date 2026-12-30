@@ -35,6 +35,10 @@ const fn lengths(longest: usize, rest: usize) -> Lengths {
 }
 
 fn batch(lengths: Lengths) -> Batch {
+    batch_of(ROWS, lengths)
+}
+
+fn batch_of(rows_in_batch: usize, lengths: Lengths) -> Batch {
     let max_seq_len = lengths.longest;
     let of_row = |row: usize| {
         if row == 0 {
@@ -46,13 +50,13 @@ fn batch(lengths: Lengths) -> Batch {
     let token = |i: usize| ((i * 7 + 3) % VOCAB) as u32;
     let rows = |first: usize| -> Vec<Vec<u32>> {
         let row = |r: usize| (first..first + of_row(r)).map(token).collect();
-        (0..ROWS).map(row).collect()
+        (0..rows_in_batch).map(row).collect()
     };
     let padded = |rows: &[Vec<u32>]| {
         let pad = |row: &Vec<u32>| [row.clone(), vec![0; max_seq_len - row.len()]].concat();
         rows.iter().map(pad).collect()
     };
-    let real: Vec<Vec<u8>> = (0..ROWS)
+    let real: Vec<Vec<u8>> = (0..rows_in_batch)
         .map(|r| [vec![1; of_row(r)], vec![0; max_seq_len - of_row(r)]].concat())
         .collect();
     let (input, target) = (rows(0), rows(1));
@@ -63,7 +67,7 @@ fn batch(lengths: Lengths) -> Batch {
         target_ids: target,
         attention_mask: real.clone(),
         loss_masks: real,
-        batch_size: ROWS,
+        batch_size: rows_in_batch,
         max_seq_len,
     }
 }
@@ -162,12 +166,33 @@ fn every_buffer_of_a_training_run_comes_back_to_the_pool() {
         }
         after_each_window.push(counts());
     }
-    // What stays is the state of the optimizer, the same after each window and
-    // in buffers of its own size.
+    // What stays is the state of the optimizer, the same after each window.
     let (held, in_use) = after_each_window[0];
     assert!(in_use > 0);
     assert_eq!(held, in_use);
     assert_eq!(after_each_window, [(held, in_use); 4]);
     drop((trainer, params));
     assert_eq!(counts(), (0, 0));
+}
+
+/// The first optimizer step makes the state that then stays. Here it follows a
+/// short micro-batch, for which much larger buffers lie idle.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_state_of_the_optimizer_gets_buffers_of_its_own_size() {
+    const MANY_ROWS: usize = 100;
+    let dir = TempDir::new("mixed-length-optimizer");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let model = build_model(&gpu, dir.path());
+    let (_, params) = sorted_lora_params(&model);
+    let mut trainer = trainer(&gpu, model, 1e-3).with_deferred_loss_readback();
+    trainer.grad_accum_steps = MANY_ROWS + ROWS;
+    for batch in [batch_of(MANY_ROWS, lengths(20, 20)), batch(lengths(8, 8))] {
+        trainer.train_batch(&batch, &params).expect("micro-batch");
+    }
+    assert_eq!(trainer.optimizer_steps(), 1);
+    let pool = &gpu.ctx.pool;
+    assert!(pool.bytes_in_use() > 0);
+    assert_eq!(pool.bytes_held_by_tensors(), pool.bytes_in_use());
 }
