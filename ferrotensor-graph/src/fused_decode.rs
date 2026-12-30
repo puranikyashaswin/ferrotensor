@@ -182,10 +182,10 @@ fn read_words(ctx: &WgpuContext, t: &UnifiedTensor) -> Result<Vec<f32>, String> 
     pollster::block_on(t.to_vec(ctx)).map_err(|e| format!("reading a weight failed: {e:?}"))
 }
 
-/// Mean bytes a copy of [`join_on_device`] has to move to be worth it. Each copy
-/// has a fixed cost: on software Vulkan the host was as fast at 3,072 bytes, and
-/// the device took half the time at 4,096.
-const DEVICE_JOIN_ROW_BYTES: usize = 4096;
+/// Mean bytes a copy of [`join_on_device`] has to move to be worth it, since
+/// each copy has a fixed cost. On a Tesla T4 the device took 8 against 15 ms
+/// at 2,048 bytes and lost at 640 (1.8 against 0.9 ms).
+const DEVICE_JOIN_ROW_BYTES: usize = 2048;
 
 /// [`concat_matrices`] by copies on the device, one for each row of each part.
 /// `None` for packed weights and for f16 rows of an odd width: a copy moves
