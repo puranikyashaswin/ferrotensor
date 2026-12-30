@@ -553,8 +553,6 @@ impl Backend {
         deadline: Option<Instant>,
         out: &mut Output<'_>,
     ) -> Result<Generated> {
-        let ctx = Arc::clone(&self.ctx);
-        let mut errors = ctx.watch_errors();
         let request = out.request();
         let mut sampler = Sampler::new(
             request.temperature,
@@ -562,6 +560,8 @@ impl Backend {
             request.top_p,
             request.seed,
         );
+        let ctx = Arc::clone(&self.ctx);
+        let mut errors = ctx.watch_errors();
         let mut run = Generated {
             prompt_tokens: ids.len(),
             reused: 0,
