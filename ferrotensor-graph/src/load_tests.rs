@@ -1650,3 +1650,32 @@ fn gpt_neox_checkpoint_loads_heads_partial_rope_and_parallel_residual() {
     let vals = pollster::block_on(out.data.to_vec(&gpu.ctx)).expect("readback");
     assert!(vals.iter().all(|v| v.is_finite()));
 }
+
+/// Head counts in `config.json` that fit each other but not the weights end the
+/// load with an error that names the tensor, not with a panic in the forward.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn head_counts_that_do_not_fit_the_weights_are_refused() {
+    let gpu = gpu();
+    for (key, value, tensor) in [
+        ("num_key_value_heads", 1, "model.layers.0.self_attn.k_proj"),
+        ("head_dim", 2, "model.layers.0.self_attn.q_proj"),
+    ] {
+        let dir = TempDir::new("head-counts");
+        write_checkpoint(&dir.0, Dtype::F32, true);
+        let path = dir.0.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("json");
+        config[key] = value.into();
+        std::fs::write(&path, config.to_string()).expect("write config");
+        let config = ModelLoader::load_config(&path).expect("config");
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir.0).expect("weights");
+        let error = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+            .build()
+            .err()
+            .expect("the head count does not fit")
+            .to_string();
+        assert!(error.contains(tensor) && error.contains(key), "{error}");
+    }
+}

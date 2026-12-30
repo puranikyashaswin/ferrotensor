@@ -115,18 +115,10 @@ impl<'a> Splitter<'a> {
             .windows(bare.len().max(1))
             .position(|w| w == bare)
             .ok_or("cannot tell the tokenizer's special tokens from the text")?;
-        // A tokenizer without a bos token still has an id in `bos_token_id`,
-        // which is then an ordinary word: its text tells the two apart.
-        let bos = tokenizer.bos_token_id;
-        let text = tokenizer.decode(&[bos])?;
-        let is_bos = matches!(
-            text.as_str(),
-            "" | "<s>" | "<bos>" | "<|im_start|>" | "<|begin_of_text|>" | "<|endoftext|>"
-        );
         Ok(Self {
             tokenizer,
             start: full[..at].to_vec(),
-            prefix: if is_bos { bos } else { tokenizer.eos_token_id },
+            prefix: tokenizer.prefix_token_id(),
             limit,
         })
     }
@@ -440,6 +432,41 @@ mod tests {
         let splitter = Splitter::new(&tokenizer, None).unwrap();
         let (got, _) = splitter.split("", "cat").unwrap();
         assert_eq!(got, joined(&[2], &[1]));
+    }
+
+    /// Qwen2.5 and Qwen3 have `"bos_token": null` and `<|im_start|>` in the
+    /// vocabulary, SmolLM2-Instruct names it as its bos.
+    #[test]
+    fn an_empty_context_follows_the_declared_bos_token() {
+        let special = |id: u32, content: &str| {
+            serde_json::json!({"id": id, "content": content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false})
+        };
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [special(1, "<|im_start|>"), special(2, "<|im_end|>")],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "<unk>",
+                      "vocab": {"<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "cat": 3}}
+        })
+        .to_string();
+        for (config, prefix) in [
+            (
+                r#"{"bos_token": null, "eos_token": "<|im_end|>"}"#,
+                "<|im_end|>",
+            ),
+            (r#"{"bos_token": "<|im_start|>"}"#, "<|im_start|>"),
+        ] {
+            let tokenizer =
+                Tokenizer::from_json_text(Path::new("tokenizer.json"), &json, Some(config))
+                    .unwrap();
+            let splitter = Splitter::new(&tokenizer, None).unwrap();
+            let (empty, _) = splitter.split("", "cat").unwrap();
+            let (named, _) = splitter.split(prefix, "cat").unwrap();
+            assert_eq!(empty, joined(&[tokenizer.vocab[prefix]], &[3]), "{config}");
+            assert_eq!(empty, named, "{config}");
+        }
     }
 
     /// A word-level tokenizer whose post_processor puts `<s>` before a text:

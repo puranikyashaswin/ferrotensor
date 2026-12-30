@@ -199,6 +199,10 @@ pub struct Tokenizer {
     released_template: Option<(crate::chat_template::ChatTemplate, String)>,
     /// Explicit `add_bos_token` setting from `tokenizer_config.json`, if set.
     add_bos_token: Option<bool>,
+    /// Whether `tokenizer_config.json` names a `bos_token` of the vocabulary
+    /// (`true`) or says `null` (`false`); `None` when it says neither, and
+    /// `bos_token_id` is a guess.
+    has_bos: Option<bool>,
 }
 
 /// Largest `tokenizer.json` the loader will read (real ones are well under 100 MB).
@@ -367,6 +371,10 @@ impl Tokenizer {
         let mut tok = Self::from_json(origin, tokenizer_json, &specials)?;
         tok.released_template = released_template;
         tok.add_bos_token = add_bos_token.or(fallback_add_bos_token);
+        tok.has_bos = match &specials.bos {
+            Some(token) => tok.vocab.contains_key(token).then_some(true),
+            None => specials.no_bos.then_some(false),
+        };
         Ok(tok)
     }
 
@@ -440,6 +448,7 @@ impl Tokenizer {
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            has_bos: None,
             hf_tokenizer: None,
             released_template: None,
             add_bos_token: None,
@@ -494,10 +503,32 @@ impl Tokenizer {
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            has_bos: None,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
             released_template: None,
             add_bos_token: None,
         })
+    }
+
+    /// The token that stands for an empty text: bos, or eos when the tokenizer
+    /// has no bos.
+    ///
+    /// `tokenizer_config.json` decides. When it does not mention a `bos_token`,
+    /// [`bos_token_id`](Self::bos_token_id) counts if its text is a usual bos.
+    /// `<|im_start|>` is not one: it starts a message, and Qwen has it in the
+    /// vocabulary without a bos.
+    pub fn prefix_token_id(&self) -> u32 {
+        let has_bos = self.has_bos.unwrap_or_else(|| {
+            matches!(
+                self.id_to_token.get(&self.bos_token_id).map(String::as_str),
+                Some("<s>" | "<bos>" | "<|begin_of_text|>" | "<|endoftext|>")
+            )
+        });
+        if has_bos {
+            self.bos_token_id
+        } else {
+            self.eos_token_id
+        }
     }
 
     /// Encode text to token IDs, adding the tokenizer's special tokens
@@ -1237,6 +1268,8 @@ fn read_sibling_text(tokenizer_path: &Path, file_name: &str) -> Result<Option<St
 #[derive(Default)]
 struct DeclaredSpecials {
     bos: Option<String>,
+    /// `"bos_token": null`: the model says that it has none.
+    no_bos: bool,
     eos: Option<String>,
     config_eos_ids: Vec<u32>,
 }
@@ -1258,6 +1291,9 @@ fn declared_specials_and_flag_from(
     let config: serde_json::Value = serde_json::from_str(text)?;
     let specials = DeclaredSpecials {
         bos: special_token_text(&config["bos_token"]),
+        no_bos: config
+            .get("bos_token")
+            .is_some_and(serde_json::Value::is_null),
         eos: special_token_text(&config["eos_token"]),
         config_eos_ids: Vec::new(),
     };
@@ -1952,6 +1988,7 @@ mod tests {
             bos_token_id: 1,
             eos_token_id: 2,
             pad_token_id: 0,
+            has_bos: None,
             hf_tokenizer: Some(Arc::new(hf)),
             released_template: None,
             add_bos_token: None,
@@ -2019,6 +2056,9 @@ mod tests {
             assert_eq!(tok.bos_token_id, bos, "{config}");
             assert_eq!(tok.eos_token_id, 2, "{config}");
             assert_eq!(tok.pad_token_id, 0, "{config}");
+            // The guessed <|im_start|> is no bos, so eos stands for an empty text.
+            let prefix = if bos == 0 { 0 } else { 2 };
+            assert_eq!(tok.prefix_token_id(), prefix, "{config}");
             // The Hugging Face encoder never reads bos_token_id.
             assert_eq!(tok.encode("Hi Hi")?, guessed.encode("Hi Hi")?, "{config}");
             assert_eq!(tok.encode("Hi Hi")?, [3, 3], "{config}");

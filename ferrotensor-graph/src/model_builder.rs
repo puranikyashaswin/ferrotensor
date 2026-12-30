@@ -975,11 +975,26 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         };
 
+        let o_proj = self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?;
+        let (q_width, kv_width) = (n_heads * head_dim, num_kv_heads * head_dim);
+        for (name, found, wanted) in [
+            (q_name, q_proj.out_features(), q_width),
+            (k_name, k_proj.out_features(), kv_width),
+            (v_name, v_proj.out_features(), kv_width),
+            (o_name, o_proj.in_features(), q_width),
+        ] {
+            if found != wanted {
+                return Err(BuildError::Other(format!(
+                    "{prefix}.{name}.weight has {found} values for all heads, but config.json gives {wanted}: num_attention_heads {n_heads}, num_key_value_heads {num_kv_heads}, head_dim {head_dim}"
+                )));
+            }
+        }
+
         Ok(Attention {
             q_proj,
             k_proj,
             v_proj,
-            o_proj: self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?,
+            o_proj,
             n_heads,
             head_dim,
             rotary_dim: spec.rotary_dim(head_dim),
