@@ -25,7 +25,7 @@ mod common;
 mod support;
 
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::DType;
+use ferrotensor_backend::{ComputeEngine, DType};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_graph::paged::{CacheLimits, Conversations, Part, Wanted};
@@ -44,11 +44,17 @@ fn is_int4(dir: &Path) -> bool {
     weights.get_tensor_info(packed).unwrap().is_some()
 }
 
-/// A fixture with INT4 weights; one with floats alone does not do.
+/// The fixture with INT4 weights. Without one the test is skipped, as without a fixture.
 fn int4_fixture() -> Option<PathBuf> {
-    let dirs = support::fixture_dirs(FIXTURE)?;
-    let int4 = dirs.into_iter().find(|dir| is_int4(dir));
-    Some(int4.unwrap_or_else(|| panic!("{FIXTURE} names no INT4 checkpoint")))
+    let int4 = support::fixture_dirs(FIXTURE)?
+        .into_iter()
+        .find(|dir| is_int4(dir));
+    if int4.is_none() {
+        let required = std::env::var("FERROTENSOR_REQUIRE_FIXTURES").is_ok_and(|v| v == "1");
+        assert!(!required, "{FIXTURE} names no INT4 checkpoint");
+        eprintln!("skipped: {FIXTURE} names no INT4 checkpoint");
+    }
+    int4
 }
 
 /// The f32 tensor `name` of the reference's outputs in `dir`.
@@ -170,7 +176,11 @@ fn a_device_with_small_bindings_gets_the_logits_from_weights_in_parts() {
         let gate_up = if is_int4(&dir) { 2 } else { 1 };
         assert_eq!(parts.layers[0].gate_up.len(), gate_up);
         let (ids, want, _) = expected(&dir);
-        let label = format!("{}: weights of {limit} bytes at most", dir.display());
+        let label = format!(
+            "{}: weights of {limit} bytes at most, the head in {} parts",
+            dir.display(),
+            parts.lm_head.len()
+        );
         assert_near(&label, &one_pass(&gpu, &parts, &ids), &want, F32_BOUND);
 
         // Below that the model is refused, with the name of what does not fit.
@@ -327,6 +337,23 @@ fn steps_over_a_cache_in_pages_match_the_reference() {
             cache.finish(b);
         });
     }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_pass_whose_logits_no_buffer_holds_is_refused() {
+    let Some(dir) = int4_fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let model = build(&gpu, &dir);
+    let (_, _, vocab) = expected(&dir);
+    let limit = ComputeEngine::storage_binding_limit(&gpu.ctx);
+    let ids = vec![0; limit as usize / (4 * vocab) + 1];
+    // Refused before the cache is looked at, which has no room for them.
+    let cache = model.new_kv_cache(1);
+    let err = model.forward(&gpu.engine, &ids, 0, &cache).err().unwrap();
+    assert!(err.contains("storage binding"), "{err}");
 }
 
 /// A tensor of a checkpoint.

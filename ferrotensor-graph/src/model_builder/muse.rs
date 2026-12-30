@@ -390,7 +390,10 @@ impl Lfm2ModelBuilder<'_> {
             .concat(),
             &[2, attention.head_dim],
         );
+        // The tables of tokens first: a vocabulary that does not fit them is refused before
+        // the layers are loaded.
         let embed_tokens = self.muse_embedding(&format!("{p}.embed_tokens"))?;
+        let lm_head = self.muse_head(max_binding)?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (l, (kind, &theta)) in muse
             .layer_types
@@ -454,7 +457,7 @@ impl Lfm2ModelBuilder<'_> {
             embed_norm: RMSNorm::new(self.wrap(upload(&vec![1.0; hidden])), muse.rms_norm_eps),
             layers,
             norm: RMSNorm::new(self.wrap(upload(&final_norm)), muse.rms_norm_eps),
-            lm_head: self.muse_head(max_binding)?,
+            lm_head,
             output_multiplier: muse.output_multiplier,
             logit_cap: muse.final_logit_softcapping,
         })

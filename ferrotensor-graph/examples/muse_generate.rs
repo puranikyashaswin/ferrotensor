@@ -290,6 +290,15 @@ fn main() -> Result<()> {
     if prompt.is_empty() {
         return Err("the prompt has no tokens".into());
     }
+    let most = config.max_position_embeddings.unwrap_or(usize::MAX);
+    if args.new_tokens > most.saturating_sub(prompt.len()) {
+        return Err(format!(
+            "a prompt of {} tokens and {} new ones are more than the {most} positions of the model",
+            prompt.len(),
+            args.new_tokens
+        )
+        .into());
+    }
     let eos = config.eos_token_ids.clone();
     let until = Until {
         new_tokens: args.new_tokens,

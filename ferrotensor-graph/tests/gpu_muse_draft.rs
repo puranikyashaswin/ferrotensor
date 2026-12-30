@@ -39,7 +39,8 @@ use std::path::{Path, PathBuf};
 const MUSE: &str = "FERROTENSOR_MUSE_TINY_FIXTURE";
 const DRAFT: &str = "FERROTENSOR_MUSE_DRAFT_FIXTURE";
 
-/// The INT4 one of the Muse fixtures; a float one does not do.
+/// The INT4 one of the Muse fixtures. Without one the test is skipped, as without a
+/// fixture.
 fn int4_muse_dir() -> Option<PathBuf> {
     let dirs = support::fixture_dirs(MUSE)?;
     let int4 = dirs.into_iter().find(|dir| {
@@ -48,7 +49,12 @@ fn int4_muse_dir() -> Option<PathBuf> {
         let packed = "model.language_model.embed_tokens.weight_packed";
         weights.get_tensor_info(packed).unwrap().is_some()
     });
-    Some(int4.unwrap_or_else(|| panic!("{MUSE} names no INT4 checkpoint")))
+    if int4.is_none() {
+        let required = std::env::var("FERROTENSOR_REQUIRE_FIXTURES").is_ok_and(|v| v == "1");
+        assert!(!required, "{MUSE} names no INT4 checkpoint");
+        eprintln!("skipped: {MUSE} names no INT4 checkpoint");
+    }
+    int4
 }
 
 fn pairs(bytes: &[u8]) -> impl Iterator<Item = [u8; 2]> + '_ {
