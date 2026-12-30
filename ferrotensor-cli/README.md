@@ -120,11 +120,11 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   on older installs). `finetune` is the one command that runs it for you
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`gpt2`,
-  `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, plus `qwen4_moe` on its
-  own path) or is not a string exits with 2 before weights load, naming the
-  rejected value and the supported list. A config that omits `model_type` keeps
-  loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
-  stderr note (suppressed in the full-screen `chat` UI).
+  `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, `smollm3`, plus
+  `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  load, naming the rejected value and the supported list. A config that omits
+  `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
+  `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
   `chat` and `merge` commands for this run, with `--model` as given (or the
   snapshot directory when `finetune --revision` was passed), or after a

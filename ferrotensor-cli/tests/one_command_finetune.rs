@@ -1582,7 +1582,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
     };
 
     match family {
-        "llama" | "mistral" | "qwen2" | "qwen3" => {
+        "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" => {
             let mut cfg = json!({
                 "model_type": family,
                 "hidden_size": common::HIDDEN,
@@ -1595,6 +1595,9 @@ fn write_tiny_family(dir: &Path, family: &str) {
                 "rope_theta": 10000.0,
                 "tie_word_embeddings": true,
             });
+            if family == "smollm3" {
+                cfg["no_rope_layers"] = json!([1, 0]);
+            }
             if family == "mistral" {
                 cfg["sliding_window"] = json!(16);
             }
@@ -1901,6 +1904,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
+        ("smollm3", true),
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
