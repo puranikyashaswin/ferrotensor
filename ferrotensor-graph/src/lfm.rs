@@ -543,9 +543,10 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
             ["q_proj", "k_proj", "v_proj", "dense"]
         }
         Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
-        Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
-            ["q_proj", "k_proj", "v_proj", "o_proj"]
-        }
+        Architecture::Llama
+        | Architecture::Lfm2
+        | Architecture::StableLm
+        | Architecture::Starcoder2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
 }
 
@@ -563,7 +564,9 @@ pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
         | Architecture::Opt
         | Architecture::Phi
         | Architecture::Starcoder2 => arch.names().mlp_proj,
-        Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
+        Architecture::Llama | Architecture::Lfm2 | Architecture::StableLm => {
+            ["gate_proj", "up_proj", "down_proj"]
+        }
     }
 }
 
@@ -2351,6 +2354,28 @@ mod tests {
         assert_eq!(
             mlp_names(Architecture::Falcon),
             ["", "dense_h_to_4h", "dense_4h_to_h"]
+        );
+    }
+
+    #[test]
+    fn stablelm_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::STABLELM_NAMES;
+        assert_eq!(
+            block_names(Architecture::StableLm),
+            [
+                STABLELM_NAMES.operator_norm,
+                STABLELM_NAMES.ffn_norm,
+                STABLELM_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::StableLm),
+            ["q_proj", "k_proj", "v_proj", "o_proj"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::StableLm),
+            ["gate_proj", "up_proj", "down_proj"]
         );
     }
 }

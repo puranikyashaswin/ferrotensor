@@ -282,9 +282,10 @@ pub struct Lfm2Config {
     /// only so other families ignore the key.
     #[serde(skip)]
     pub rotary_emb_base: Option<f64>,
-    /// GPT-NeoX: whether attention and MLP run in parallel from the same
-    /// residual input (default `true`). Filled by
-    /// [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
+    /// GPT-NeoX and StableLM: whether attention and MLP run in parallel from
+    /// the same residual input (default `true` for `gpt_neox`, `false` for
+    /// `stablelm`). Filled by [`ModelLoader::config_from_bytes`] for
+    /// `gpt_neox` and `stablelm` only.
     #[serde(skip)]
     pub use_parallel_residual: Option<bool>,
     /// GPT-NeoX: whether attention projections carry a bias (default `true`).
@@ -311,16 +312,23 @@ pub struct Lfm2Config {
     /// `starcoder2` only.
     #[serde(skip)]
     pub mlp_type: Option<String>,
-    /// Phi: fraction of each head rotated by RoPE (`partial_rotary_factor`,
-    /// default `0.5`). Filled by [`ModelLoader::config_from_bytes`] for `phi`
-    /// only so other families ignore the key.
+    /// Phi and StableLM: fraction of each head rotated by RoPE
+    /// (`partial_rotary_factor`, default `0.5` for `phi`, `0.25` for
+    /// `stablelm`). Filled by [`ModelLoader::config_from_bytes`] for `phi`
+    /// and `stablelm` only so other families ignore the key.
     #[serde(skip)]
     pub partial_rotary_factor: Option<f64>,
-    /// Phi: whether per-head LayerNorm is applied to queries and keys
-    /// (`qk_layernorm`, default `false`). Filled by
-    /// [`ModelLoader::config_from_bytes`] for `phi` only.
+    /// Phi and StableLM: whether per-head LayerNorm is applied to queries and
+    /// keys (`qk_layernorm`, default `false`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `phi` and `stablelm` only.
     #[serde(skip)]
     pub qk_layernorm: Option<bool>,
+    /// StableLM: whether `q_proj`, `k_proj` and `v_proj` carry a bias
+    /// (`use_qkv_bias`, default `false`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `stablelm` only so other
+    /// families ignore the key.
+    #[serde(skip)]
+    pub use_qkv_bias: Option<bool>,
     /// Falcon: whether keys and values share one head (`multi_query`, default
     /// `true`). Filled by [`ModelLoader::config_from_bytes`] for `falcon`
     /// only so other families ignore the key.
@@ -1157,6 +1165,85 @@ fn parse_phi_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderEr
     Ok(config)
 }
 
+/// Reads StableLM-specific keys (`layer_norm_eps`, `partial_rotary_factor`,
+/// `use_qkv_bias`, `qk_layernorm`, `use_parallel_residual`) and fills the
+/// `transformers` 5.27.1 defaults without affecting other model families,
+/// refusing conflicting spellings by name.
+fn parse_stablelm_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    drop_ignored_names(obj);
+    if let Some(ln_val) = obj.remove("layer_norm_eps").filter(|v| !v.is_null()) {
+        if ln_val.as_f64().is_none() {
+            return Err(json_error(
+                origin,
+                format!("invalid layer_norm_eps: {ln_val} (expected a number)"),
+            ));
+        }
+        let mut has_canonical = false;
+        for other in ["norm_eps", "rms_norm_eps", "layer_norm_epsilon"] {
+            if let Some(other_val) = obj.get(other) {
+                if !json_values_equal(other_val, &ln_val) {
+                    return Err(json_error(
+                        origin,
+                        format!("layer_norm_eps ({ln_val}) conflicts with {other} ({other_val})"),
+                    ));
+                }
+                has_canonical = true;
+            }
+        }
+        if !has_canonical {
+            obj.insert("norm_eps".to_string(), ln_val);
+        }
+    }
+    for (key, default) in [
+        ("vocab_size", 50_304),
+        ("hidden_size", 2_560),
+        ("intermediate_size", 6_912),
+        ("num_hidden_layers", 32),
+        ("num_attention_heads", 32),
+        ("num_key_value_heads", 32),
+        ("max_position_embeddings", 4_096),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    let partial_rotary_factor = parse_opt_f64(origin, obj, "partial_rotary_factor")?;
+    let use_qkv_bias = parse_opt_bool(origin, obj, "use_qkv_bias")?;
+    let qk_layernorm = parse_opt_bool(origin, obj, "qk_layernorm")?;
+    let use_parallel_residual = parse_opt_bool(origin, obj, "use_parallel_residual")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if let Some(top) = partial_rotary_factor {
+        for (source, rope_opt) in [
+            ("rope_scaling", &config.rope_scaling),
+            ("rope_parameters", &config.rope_parameters),
+        ] {
+            if let Some(nested) = rope_opt.as_ref().and_then(|r| r.partial_rotary_factor) {
+                if nested != top {
+                    return Err(json_error(
+                        origin,
+                        format!(
+                            "partial_rotary_factor ({top}) conflicts with {source}.partial_rotary_factor ({nested})"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(false);
+    }
+    config.partial_rotary_factor = partial_rotary_factor;
+    config.use_qkv_bias = use_qkv_bias;
+    config.qk_layernorm = qk_layernorm;
+    config.use_parallel_residual = use_parallel_residual;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -1206,6 +1293,10 @@ impl ModelLoader {
             }
             Some("phi") => {
                 let config = parse_phi_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("stablelm") => {
+                let config = parse_stablelm_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             Some("starcoder2") => {
@@ -2792,12 +2883,13 @@ mod tests {
             ("gpt_neox", "hidden_act", "intermediate_size"),
             ("starcoder2", "hidden_act", "intermediate_size"),
             ("phi", "hidden_act", "intermediate_size"),
+            ("stablelm", "hidden_act", "intermediate_size"),
             ("llama", "hidden_act", "intermediate_size"),
         ] {
             let config = |settings: &[(&str, serde_json::Value)]| {
                 let mut json = serde_json::json!({
                     "model_type": family, "hidden_size": 32, "num_attention_heads": 4,
-                    "num_hidden_layers": 2, "vocab_size": 100
+                    "num_key_value_heads": 4, "num_hidden_layers": 2, "vocab_size": 100
                 });
                 for (name, value) in settings {
                     json[*name] = value.clone();
@@ -2821,7 +2913,7 @@ mod tests {
             }
             for width in widths
                 .into_iter()
-                .filter(|_| !matches!(family, "starcoder2" | "phi"))
+                .filter(|_| !matches!(family, "starcoder2" | "phi" | "stablelm"))
             {
                 assert_eq!(
                     config(&[(width, 37.into())]).intermediate_size,
@@ -3214,5 +3306,198 @@ mod tests {
         assert_eq!(cfg.bias, None);
         assert_eq!(cfg.num_ln_in_parallel_attn, None);
         assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
+    }
+
+    #[test]
+    fn stablelm_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "stablelm"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 50_304);
+        assert_eq!(cfg.hidden_size, 2_560);
+        assert_eq!(cfg.intermediate_size, 6_912);
+        assert_eq!(cfg.num_hidden_layers, 32);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, Some(32));
+        assert_eq!(cfg.max_position_embeddings, Some(4_096));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.partial_rotary_factor, None);
+        assert_eq!(cfg.use_qkv_bias, None);
+        assert_eq!(cfg.qk_layernorm, None);
+        assert_eq!(cfg.use_parallel_residual, None);
+
+        let full = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+            "hidden_act": "silu",
+            "layer_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.25,
+            "use_qkv_bias": true,
+            "qk_layernorm": false,
+            "use_parallel_residual": true,
+            "tie_word_embeddings": true
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 96);
+        assert_eq!(cfg.hidden_size, 64);
+        assert_eq!(cfg.intermediate_size, 128);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_key_value_heads, Some(2));
+        assert_eq!(cfg.max_position_embeddings, Some(128));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("silu"));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rope_theta, Some(10_000.0));
+        assert_eq!(cfg.partial_rotary_factor, Some(0.25));
+        assert_eq!(cfg.use_qkv_bias, Some(true));
+        assert_eq!(cfg.qk_layernorm, Some(false));
+        assert_eq!(cfg.use_parallel_residual, Some(true));
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+    }
+
+    #[test]
+    fn stablelm_config_refuses_conflicts_and_bad_types() {
+        let conflict_eps = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "layer_norm_eps": 1e-5,
+            "rms_norm_eps": 1e-6
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict_eps.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("layer_norm_eps") && err.contains("rms_norm_eps"),
+            "{err}"
+        );
+
+        let equal_eps = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "layer_norm_eps": 1e-5,
+            "norm_eps": 0.00001
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), equal_eps.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-5);
+
+        let conflict_rotary = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.5}
+        }"#;
+        let err =
+            ModelLoader::config_from_bytes(Path::new("config.json"), conflict_rotary.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("rope_parameters"),
+            "{err}"
+        );
+
+        let equal_rotary = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.25}
+        }"#;
+        let cfg = ModelLoader::config_from_bytes(Path::new("config.json"), equal_rotary.as_bytes())
+            .unwrap();
+        assert_eq!(cfg.partial_rotary_factor, Some(0.25));
+
+        let zero_inter = r#"{
+            "model_type": "stablelm",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 0,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), zero_inter.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("intermediate_size"), "{err}");
+
+        for (field, value) in [
+            ("layer_norm_eps", "\"1e-5\""),
+            ("partial_rotary_factor", "\"0.25\""),
+            ("use_qkv_bias", "1"),
+            ("qk_layernorm", "1"),
+            ("use_parallel_residual", "\"true\""),
+        ] {
+            let text = format!(
+                r#"{{
+                    "model_type": "stablelm",
+                    "vocab_size": 96,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "{field}": {value}
+                }}"#
+            );
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_families_ignore_stablelm_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "layer_norm_eps": "ignored",
+            "partial_rotary_factor": "ignored",
+            "use_qkv_bias": "ignored",
+            "qk_layernorm": "ignored",
+            "use_parallel_residual": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.partial_rotary_factor, None);
+        assert_eq!(cfg.use_qkv_bias, None);
+        assert_eq!(cfg.qk_layernorm, None);
+        assert_eq!(cfg.use_parallel_residual, None);
     }
 }

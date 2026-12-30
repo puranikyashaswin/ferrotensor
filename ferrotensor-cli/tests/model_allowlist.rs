@@ -25,6 +25,7 @@ const SUPPORTED: &[&str] = &[
     "qwen2",
     "qwen3",
     "smollm3",
+    "stablelm",
     "starcoder2",
 ];
 

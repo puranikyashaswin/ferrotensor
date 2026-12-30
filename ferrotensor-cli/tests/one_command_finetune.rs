@@ -2358,6 +2358,86 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
             add("lm_head.bias", vec![common::VOCAB], 0.05);
         }
+        "stablelm" => {
+            let cfg = json!({
+                "model_type": "stablelm",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "hidden_act": "silu",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "use_qkv_bias": true,
+                "qk_layernorm": false,
+                "use_parallel_residual": false,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                for (proj, out) in [("q_proj", common::HIDDEN), ("k_proj", kv), ("v_proj", kv)] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![out, common::HIDDEN],
+                        0.2,
+                    );
+                    add(&format!("{p}.self_attn.{proj}.bias"), vec![out], 0.05);
+                }
+                add(
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.up_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.down_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+            }
+            add("model.norm.weight", vec![common::HIDDEN], 0.0);
+            add("model.norm.bias", vec![common::HIDDEN], -1.0);
+            add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+        }
         "starcoder2" => {
             let cfg = json!({
                 "model_type": "starcoder2",
@@ -2445,8 +2525,8 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
 /// A family that `plan` does not model (`bloom`, `falcon`, `gpt_neo`,
-/// `gpt_neox`, `opt`, `phi`, `starcoder2`) is refused by `finetune` before it
-/// writes anything, and trains with `train`.
+/// `gpt_neox`, `opt`, `phi`, `stablelm`, `starcoder2`) is refused by
+/// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
@@ -2467,6 +2547,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("qwen2", true),
         ("qwen3", true),
         ("smollm3", true),
+        ("stablelm", false),
         ("starcoder2", false),
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
@@ -2479,6 +2560,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         "gpt_neox",
         "opt",
         "phi",
+        "stablelm",
         "starcoder2",
     ];
 
@@ -2646,6 +2728,7 @@ fn serve_gives_every_plain_family_the_reply_of_generate() {
         "gpt_neox",
         "opt",
         "phi",
+        "stablelm",
         "starcoder2",
     ] {
         let dir = common::TempDir::new(&format!("serve-{family}"));

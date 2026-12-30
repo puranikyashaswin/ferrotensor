@@ -462,6 +462,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
              their plain two-matrix MLP (mlp.fc1, mlp.fc2), shared LayerNorm and biases are not \
              supported"
             .to_string()),
+        Architecture::StableLm => Err(
+            "--lora-init pissa does not support StableLM checkpoints (stablelm): \
+             their LayerNorm, partial RoPE, optional QKV biases and parallel residuals are not \
+             supported"
+                .to_string(),
+        ),
         Architecture::Starcoder2 => Err(
             "--lora-init pissa does not support StarCoder2 checkpoints (starcoder2): \
              their plain two-matrix MLP (mlp.c_fc, mlp.c_proj) and optional biases are not \
@@ -1439,6 +1445,27 @@ mod tests {
         }));
         let e = check_family(&falcon).expect_err("falcon");
         assert!(e.contains("Falcon") && e.contains("falcon"), "{e}");
+        let stablelm = config(serde_json::json!({
+            "architectures": ["StableLmForCausalLM"],
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "stablelm",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.25,
+            "qk_layernorm": false,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "use_parallel_residual": false,
+            "use_qkv_bias": true,
+            "vocab_size": 96
+        }));
+        let e = check_family(&stablelm).expect_err("stablelm");
+        assert!(e.contains("StableLM") && e.contains("stablelm"), "{e}");
     }
 
     #[test]

@@ -1621,6 +1621,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             Architecture::Llama
             | Architecture::Lfm2
             | Architecture::Phi
+            | Architecture::StableLm
             | Architecture::Starcoder2 => Ok(""),
         }
     }
@@ -1664,6 +1665,15 @@ impl<'a> Lfm2ModelBuilder<'a> {
         if spec.architecture == Architecture::Phi {
             check_phi_biases(self.weights, names, &prefix)?;
         }
+        if spec.architecture == Architecture::StableLm {
+            check_stablelm_tensors(
+                self.weights,
+                self.config.use_qkv_bias.unwrap_or(false),
+                spec.parallel_residual,
+                names,
+                &prefix,
+            )?;
+        }
         if spec.architecture == Architecture::Starcoder2 {
             check_starcoder2_biases(
                 self.weights,
@@ -1691,7 +1701,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             operator_norm: self
                 .build_norm(&format!("{prefix}.{}", names.operator_norm), spec.norm)?,
             op,
-            ffn_norm: if names.ffn_norm.is_empty() {
+            ffn_norm: if names.ffn_norm.is_empty()
+                || (spec.architecture == Architecture::StableLm && spec.parallel_residual)
+            {
                 None
             } else {
                 Some(self.build_norm(&format!("{prefix}.{}", names.ffn_norm), spec.norm)?)
@@ -1794,6 +1806,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             Architecture::Llama
             | Architecture::Lfm2
             | Architecture::Phi
+            | Architecture::StableLm
             | Architecture::Starcoder2 => "model.embed_tokens".to_string(),
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
@@ -1836,6 +1849,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 | Architecture::GptNeo
                 | Architecture::Opt
                 | Architecture::Phi
+                | Architecture::StableLm
                 | Architecture::Starcoder2 => self.build_layer(&spec, ckpt_prefix, i)?,
             });
         }
@@ -1918,6 +1932,22 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 ));
             }
             self.build_linear("lm_head", "lm_head", 0)?
+        } else if arch == Architecture::StableLm {
+            if self.has("lm_head.bias")? {
+                return Err(BuildError::Other(
+                    "lm_head.bias is present but StableLM has no bias on this projection".into(),
+                ));
+            }
+            if self.has("lm_head.weight")? {
+                self.build_linear("lm_head", "lm_head", 0)?
+            } else if self.config.tie_word_embeddings.unwrap_or(false) {
+                self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
+            } else {
+                return Err(BuildError::Other(
+                    "StableLM checkpoint has no lm_head.weight and tie_word_embeddings is false"
+                        .into(),
+                ));
+            }
         } else if arch == Architecture::Starcoder2 {
             if self.has("lm_head.weight")? {
                 self.build_linear("lm_head", "lm_head", 0)?
@@ -2048,6 +2078,80 @@ fn check_phi_biases(
                     BuildError::Other(format!("cannot read {name} from the checkpoint: {e}"))
                 })?;
             if has_norm {
+                return Err(BuildError::Other(format!(
+                    "{name} is present but qk_layernorm is false"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks StableLM per-layer tensor presence: QKV biases follow
+/// `use_qkv_bias`, `o_proj` and MLP projections carry no bias,
+/// `post_attention_layernorm` is absent when `parallel_residual` is true, and
+/// no `q_layernorm` or `k_layernorm` tensors are present.
+fn check_stablelm_tensors(
+    weights: &WeightsContext,
+    use_qkv_bias: bool,
+    parallel_residual: bool,
+    names: &crate::family::Names,
+    prefix: &str,
+) -> Result<()> {
+    let has = |name: &str| -> Result<bool> {
+        weights
+            .get_tensor_info(name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| BuildError::Other(format!("cannot read {name} from the checkpoint: {e}")))
+    };
+    let attn_prefix = format!("{prefix}.{}", names.attn);
+    let mlp_prefix = format!("{prefix}.{}", names.mlp);
+    let [q_name, k_name, v_name, o_name] = names.attn_proj;
+    let [gate_name, up_name, down_name] = names.mlp_proj;
+    let [q_norm, k_norm] = names.head_norms;
+    for proj in [
+        format!("{attn_prefix}.{q_name}"),
+        format!("{attn_prefix}.{k_name}"),
+        format!("{attn_prefix}.{v_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = has(&bias_name)?;
+        if use_qkv_bias && !has_bias {
+            return Err(BuildError::Other(format!("{bias_name} is missing")));
+        }
+        if !use_qkv_bias && has_bias {
+            return Err(BuildError::Other(format!(
+                "{bias_name} is present but use_qkv_bias is false"
+            )));
+        }
+    }
+    for proj in [
+        format!("{attn_prefix}.{o_name}"),
+        format!("{mlp_prefix}.{gate_name}"),
+        format!("{mlp_prefix}.{up_name}"),
+        format!("{mlp_prefix}.{down_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        if has(&bias_name)? {
+            return Err(BuildError::Other(format!(
+                "{bias_name} is present but StableLM has no bias on this projection"
+            )));
+        }
+    }
+    if parallel_residual {
+        for part in ["weight", "bias"] {
+            let name = format!("{prefix}.{}.{part}", names.ffn_norm);
+            if has(&name)? {
+                return Err(BuildError::Other(format!(
+                    "{name} is present but use_parallel_residual is true"
+                )));
+            }
+        }
+    }
+    for norm in [q_norm, k_norm] {
+        for suffix in ["norms.0.weight", "weight", "bias"] {
+            let name = format!("{attn_prefix}.{norm}.{suffix}");
+            if has(&name)? {
                 return Err(BuildError::Other(format!(
                     "{name} is present but qk_layernorm is false"
                 )));
@@ -2842,6 +2946,180 @@ mod tests {
             let weights = load(&with_extra);
             assert_eq!(
                 check_phi_biases(&weights, &PHI_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{extra} is present but qk_layernorm is false"
+                ))),
+                "{extra}"
+            );
+            drop(weights);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stablelm_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+    }
+
+    #[test]
+    fn stablelm_tensor_check_enforces_biases_parallel_norm_and_qk_layernorm() {
+        use super::{check_stablelm_tensors, BuildError};
+        use crate::family::STABLELM_NAMES;
+        use ferrotensor_loader::WeightsContext;
+        use safetensors::tensor::TensorView;
+        use safetensors::Dtype;
+        use std::collections::HashMap;
+
+        let qkv_biases = [
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.self_attn.k_proj.bias",
+            "model.layers.0.self_attn.v_proj.bias",
+        ];
+        let forbidden_biases = [
+            "model.layers.0.self_attn.o_proj.bias",
+            "model.layers.0.mlp.gate_proj.bias",
+            "model.layers.0.mlp.up_proj.bias",
+            "model.layers.0.mlp.down_proj.bias",
+        ];
+        let zero = 0.0f32.to_le_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-stablelm-bias-check-{}.safetensors",
+            std::process::id()
+        ));
+        let load = |names: &[&str]| -> WeightsContext {
+            let views: HashMap<String, TensorView<'_>> = names
+                .iter()
+                .map(|&name| {
+                    (
+                        name.to_string(),
+                        TensorView::new(Dtype::F32, vec![1], &zero).expect("view"),
+                    )
+                })
+                .collect();
+            let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+            std::fs::write(&path, data).expect("write");
+            let mut weights = WeightsContext::new();
+            weights.load_file(&path).expect("load");
+            weights
+        };
+
+        let with_qkv = load(&qkv_biases);
+        assert_eq!(
+            check_stablelm_tensors(&with_qkv, true, false, &STABLELM_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(with_qkv);
+
+        let none = load(&[]);
+        assert_eq!(
+            check_stablelm_tensors(&none, false, false, &STABLELM_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        assert_eq!(
+            check_stablelm_tensors(&none, false, true, &STABLELM_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(none);
+
+        for &target in &qkv_biases {
+            let without: Vec<&str> = qkv_biases
+                .iter()
+                .copied()
+                .filter(|&n| n != target)
+                .collect();
+            let weights = load(&without);
+            assert_eq!(
+                check_stablelm_tensors(&weights, true, false, &STABLELM_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!("{target} is missing"))),
+                "{target}"
+            );
+            drop(weights);
+
+            let with_one = load(&[target]);
+            assert_eq!(
+                check_stablelm_tensors(&with_one, false, false, &STABLELM_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{target} is present but use_qkv_bias is false"
+                ))),
+                "{target}"
+            );
+            drop(with_one);
+        }
+
+        for &extra in &forbidden_biases {
+            let weights = load(&[extra]);
+            assert_eq!(
+                check_stablelm_tensors(&weights, false, false, &STABLELM_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{extra} is present but StableLM has no bias on this projection"
+                ))),
+                "{extra}"
+            );
+            drop(weights);
+
+            let mut with_qkv = qkv_biases.to_vec();
+            with_qkv.push(extra);
+            let weights = load(&with_qkv);
+            assert_eq!(
+                check_stablelm_tensors(&weights, true, false, &STABLELM_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{extra} is present but StableLM has no bias on this projection"
+                ))),
+                "{extra}"
+            );
+            drop(weights);
+        }
+
+        for ffn_norm in [
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.bias",
+        ] {
+            let weights = load(&[ffn_norm]);
+            assert_eq!(
+                check_stablelm_tensors(&weights, false, false, &STABLELM_NAMES, "model.layers.0"),
+                Ok(()),
+                "{ffn_norm}"
+            );
+            assert_eq!(
+                check_stablelm_tensors(&weights, false, true, &STABLELM_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{ffn_norm} is present but use_parallel_residual is true"
+                ))),
+                "{ffn_norm}"
+            );
+            drop(weights);
+        }
+
+        for extra in [
+            "model.layers.0.self_attn.q_layernorm.norms.0.weight",
+            "model.layers.0.self_attn.k_layernorm.norms.0.weight",
+            "model.layers.0.self_attn.q_layernorm.weight",
+            "model.layers.0.self_attn.k_layernorm.weight",
+            "model.layers.0.self_attn.q_layernorm.bias",
+            "model.layers.0.self_attn.k_layernorm.bias",
+        ] {
+            let weights = load(&[extra]);
+            assert_eq!(
+                check_stablelm_tensors(&weights, false, false, &STABLELM_NAMES, "model.layers.0"),
                 Err(BuildError::Other(format!(
                     "{extra} is present but qk_layernorm is false"
                 ))),
