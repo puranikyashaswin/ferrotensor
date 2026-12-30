@@ -651,6 +651,19 @@ class ToolsOfAnAgent(unittest.TestCase):
         (self.work / "check.py").write_text("pass\n", encoding="utf-8")
         self.assertIn("exit_code: 1", self.tools.call("run_check", {}))
 
+    def test_a_call_without_effect_says_so(self):
+        path = self.work / "textwrap.py"
+        before = path.read_bytes()
+        call = {"path": "ticket_01/textwrap.py"}
+        for old, new, told in (("def wrap(", "def wrap(", "old and new text are the same"),
+                               ("1: def wrap(", "x", "occurs 0 times, nothing changed. Read the file and copy"),
+                               ("def ", "x", "nothing changed. Give more lines")):
+            result = self.tools.call("edit_file", {**call, "old_text": old, "new_text": new})
+            self.assertTrue(result.startswith("Tool result:\nerror: "), result)
+            self.assertIn(told, result)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.tools.call("search", {"pattern": "in no file at all"}), "Tool result:\nno line matches")
+
     def test_results_do_not_name_the_temporary_folder(self):
         for result in (self.tools.call("run_check", {}), self.tools.call("read_file", {"path": "no.py"}),
                        self.tools.call("edit_file", {"path": "no.py"})):

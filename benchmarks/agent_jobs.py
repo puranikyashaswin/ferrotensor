@@ -392,7 +392,7 @@ class Tools:
             if done.returncode != 0:
                 return (f"error: the search did not end within its limits of time ({SEARCH_SECONDS:g} s) "
                         "and memory. Use a simpler pattern.")
-            return done.stdout
+            return done.stdout or "no line matches"
         if name == "edit_file":
             path = inside(self.folder, str(arguments.get("path", "")))
             if path.name.lower() == "check.py":
@@ -400,7 +400,11 @@ class Tools:
             old, new = str(arguments.get("old_text", "")), str(arguments.get("new_text", ""))
             text = path.read_text(encoding="utf-8")
             if text.count(old) != 1:
-                return f"error: old text occurs {text.count(old)} times"
+                how = ("Give more lines around it" if old in text
+                       else "Read the file and copy the text exactly, without the line numbers")
+                return f"error: old text occurs {text.count(old)} times, nothing changed. {how}."
+            if old == new:
+                return "error: old and new text are the same, nothing changed."
             # Encoded before the file is opened, so that a text that cannot be written leaves it whole.
             path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
             return "changed"
