@@ -1263,26 +1263,31 @@ mod tests {
         test(&mut floor)
     }
 
-    /// Runs `conversations` conversations of a prompt of three tokens at once, each up to
-    /// `max_new` tokens, every second one sampled with a seed, and returns their replies.
+    /// The request number `i`: a prompt of three tokens, sampled with a seed when `i` is odd.
+    fn ask(i: usize, max_new: usize) -> (Asked, Receiver<Event>) {
+        let (events, inbox) = mpsc::channel();
+        let temperature = if i.is_multiple_of(2) { 0.0 } else { 1.0 };
+        let asked = Asked {
+            place: None,
+            deadline: None,
+            started: false,
+            solo_only: false,
+            ids: vec![10 + i as u32, 20, 30],
+            max_new,
+            emitted: 0,
+            sampler: Sampler::new(temperature, 0, 0.9, Some(i as u64)),
+            events,
+            cancel: Arc::default(),
+        };
+        (asked, inbox)
+    }
+
+    /// Runs `conversations` requests at once, each up to `max_new` tokens, and returns the replies.
     fn replies(floor: &mut Floor<'_>, conversations: usize, max_new: usize) -> Vec<Vec<u32>> {
         let (queue, asks) = mpsc::sync_channel(conversations);
         let mut inboxes = Vec::new();
         for i in 0..conversations {
-            let (events, inbox) = mpsc::channel();
-            let temperature = if i % 2 == 0 { 0.0 } else { 1.0 };
-            let asked = Asked {
-                place: None,
-                deadline: None,
-                started: false,
-                solo_only: false,
-                ids: vec![10 + i as u32, 20, 30],
-                max_new,
-                emitted: 0,
-                sampler: Sampler::new(temperature, 0, 0.9, Some(i as u64)),
-                events,
-                cancel: Arc::default(),
-            };
+            let (asked, inbox) = ask(i, max_new);
             queue.try_send(asked).ok().unwrap();
             inboxes.push(inbox);
         }
@@ -1750,6 +1755,22 @@ mod tests {
             replies(floor, 4, FIRST_WAIT + 10);
             let steps = steps.borrow();
             assert_eq!(steps[after_the_try(&steps, 2)], (2, 2));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_step_is_not_counted_in() {
+        with_floor("counted", |floor| {
+            fail_steps(floor, true, |_, failures| failures == 0);
+            // Without its inbox the request would count as cancelled.
+            let (asked, _inbox) = ask(0, 4);
+            let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+            floor.admit(&mut waiting, &mut running).unwrap();
+            assert!(floor.step(&mut running).is_err());
+            assert_eq!(running[0].sequence.len(), 0);
+            assert_eq!(floor.step(&mut running).unwrap().len(), 1);
+            assert_eq!(running[0].sequence.len(), 3);
         });
     }
 
