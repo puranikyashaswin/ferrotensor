@@ -2083,11 +2083,11 @@ as does a model without a chat template that `chat` supports.
 ### Tools in a request
 
 `tools`, `tool_choice` (`auto` or `none`), `parallel_tool_calls`, assistant
-messages with `tool_calls` and messages with the role `tool` work as in the
-OpenAI API for every model whose own chat template has a form for tools. The
-template is tried at the start with a tool of its own, and the line `tools:` on
-stderr says whether the model takes them. The prompt is the one that
-`apply_chat_template` of transformers makes.
+messages with `tool_calls` and messages with the role `tool` work for every
+model whose own chat template has a form for tools. The template is tried at the
+start with a test tool, and the line `tools:` on stderr says whether the model
+takes them. The prompt is the one that `apply_chat_template` of transformers
+makes.
 
 | Checked with the template of | A call in the reply |
 |---|---|
