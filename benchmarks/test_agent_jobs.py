@@ -655,7 +655,7 @@ class ToolsOfAnAgent(unittest.TestCase):
         path = self.work / "textwrap.py"
         before = path.read_bytes()
         call = {"path": "ticket_01/textwrap.py"}
-        for old, new, told in (("def wrap(", "def wrap(", "old and new text are the same"),
+        for old, new, told in (("class TextWrapper:", "class TextWrapper:", "old and new text are the same"),
                                ("1: def wrap(", "x", "occurs 0 times, nothing changed. Read the file and copy"),
                                ("def ", "x", "nothing changed. Give more lines")):
             result = self.tools.call("edit_file", {**call, "old_text": old, "new_text": new})
