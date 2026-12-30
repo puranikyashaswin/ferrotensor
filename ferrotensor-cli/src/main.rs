@@ -2661,15 +2661,24 @@ async fn generate_tokens(
     draft_tokens: usize,
     emit: impl FnMut(&str),
 ) -> Result<Decoded> {
-    let args = (base, model, prompt, max_new);
-    generate_tokens_with(args, (sampler, cache, draft_tokens), None, emit, None).await
+    let d = draft_tokens;
+    let fut = generate_with(
+        base, model, prompt, max_new, sampler, cache, d, None, emit, None,
+    );
+    fut.await
 }
 
 type StepHook<'a> = Option<&'a mut dyn FnMut(Option<u32>) -> bool>;
 
-async fn generate_tokens_with(
-    (base, model, prompt, max_new): (&Loaded, &Lfm2Model, &Prompt, usize),
-    (sampler, mut cache, draft_tokens): (&mut Sampler, Option<&mut DecodeCache>, usize),
+#[expect(clippy::too_many_arguments, reason = "generation inputs and step hook")]
+async fn generate_with(
+    base: &Loaded,
+    model: &Lfm2Model,
+    prompt: &Prompt,
+    max_new: usize,
+    sampler: &mut Sampler,
+    mut cache: Option<&mut DecodeCache>,
+    draft_tokens: usize,
     prefill_chunk: Option<usize>,
     mut emit: impl FnMut(&str),
     mut on_step: StepHook<'_>,
@@ -2687,13 +2696,15 @@ async fn generate_tokens_with(
     if let (Some(chunk), Some(c)) = (prefill_chunk.filter(|&n| n > 0), cache.as_deref_mut()) {
         while prompt.ids.len().saturating_sub(c.ids.len()) > chunk {
             let from = c.ids.len();
-            let mut cb = None;
-            if coop_may_run(base, chunk) {
-                cb = coop_overflows_before(base).await?;
-            }
+            let cb = if coop_may_run(base, chunk) {
+                coop_overflows_before(base).await?
+            } else {
+                None
+            };
             loop {
-                let ids = &prompt.ids[from..from + chunk];
-                drop(no_grad(|| c.feed(base, model, ids)));
+                drop(no_grad(|| {
+                    c.feed(base, model, &prompt.ids[from..from + chunk])
+                }));
                 base.ctx.try_synchronize()?;
                 let Some(g) = coop_overflow_fallback(base, cb).await? else {
                     break;
@@ -2791,9 +2802,9 @@ async fn generate_tokens_with(
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
-        let out = (&mut emit, on_step);
+        let first = (picks, next);
         let (new_tokens, decode_steps) =
-            decode_ahead(base, model, prompt, max_new, c, (picks, next), out)?;
+            decode_ahead(base, model, prompt, max_new, c, first, &mut emit, on_step)?;
         return Ok(Decoded {
             new_tokens,
             cached_tokens,
@@ -2888,6 +2899,7 @@ fn issue_step(
 /// # Errors
 /// When the tokenizer cannot decode the reply, a readback fails, or the pass
 /// cannot gather its embedding.
+#[expect(clippy::too_many_arguments, reason = "greedy decode and step hook")]
 fn decode_ahead(
     base: &Loaded,
     model: &Lfm2Model,
@@ -2895,7 +2907,8 @@ fn decode_ahead(
     max_new: usize,
     cache: &mut DecodeCache,
     first: (UnifiedTensor, u32),
-    (emit, mut on_step): (&mut impl FnMut(&str), StepHook<'_>),
+    emit: &mut impl FnMut(&str),
+    mut on_step: StepHook<'_>,
 ) -> Result<(usize, usize)> {
     let (mut token, mut next) = first;
     let held = cache.ids.len();

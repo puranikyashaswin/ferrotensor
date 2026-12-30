@@ -244,8 +244,16 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     defaults.template = serve_template;
     let name = model_name(&args.model.model);
     eprintln!("chat template: {template_label}");
-    let p = (chat_template, name.clone(), defaults, listener);
-    let Some((listener, defaults, reason)) = many::try_run((&args, &base, &model), p)? else {
+    let fallback = many::try_run(
+        &args,
+        &base,
+        &model,
+        chat_template,
+        name.clone(),
+        defaults,
+        listener,
+    )?;
+    let Some((listener, defaults, reason)) = fallback else {
         return Ok(());
     };
     let (shared, Some(jobs), acceptor) = start_listener(listener, name, defaults, None)? else {

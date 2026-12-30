@@ -3683,14 +3683,14 @@ mod tests {
         o.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (t, k, p, n) in [(0.0_f32, 0, 1.0, 1), (0.8, 3, 0.9, 3), (1.0, 0, 1.0, 2)] {
             let tot = l.iter().map(|&x| ((x - o[0].1) / t.max(1e-6)).exp()).sum();
-            let row = TopRow {
-                entries: o[..n].to_vec(),
-                total: tot,
-            };
+            let (entries, total) = (o[..n].to_vec(), tot);
+            let row = TopRow { entries, total };
             let mut a = Sampler::new(t, k, p, Some(7));
             let mut b = Sampler::new(t, k, p, Some(7));
-            let top = |s: &mut Sampler| s.sample_top(&row, 6).unwrap_or_else(|| s.sample(&l));
-            assert!((0..8).all(|_| top(&mut a) == b.sample(&l)));
+            for _ in 0..8 {
+                let got = a.sample_top(&row, 6).unwrap_or_else(|| a.sample(&l));
+                assert_eq!(got, b.sample(&l));
+            }
         }
     }
 }
