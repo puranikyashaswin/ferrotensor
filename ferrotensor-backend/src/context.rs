@@ -255,8 +255,8 @@ impl std::fmt::Display for GpuFault {
 impl std::error::Error for GpuFault {}
 
 /// The open error scopes of a thread; see [`WgpuContext::watch_errors`].
-pub struct ErrorWatch<'a> {
-    device: &'a Device,
+pub struct ErrorWatch {
+    device: Arc<Device>,
     /// For validation, internal and out-of-memory errors: wgpu wants the scope opened last
     /// closed first, and an array drops its first element first.
     scopes: Option<[wgpu::ErrorScopeGuard; 3]>,
@@ -269,7 +269,7 @@ fn open_error_scopes(device: &Device) -> [wgpu::ErrorScopeGuard; 3] {
     [validation, internal, out_of_memory]
 }
 
-impl ErrorWatch<'_> {
+impl ErrorWatch {
     /// The errors since the watch began or was last read. wgpu reports an error in the call
     /// that fails, so this does not wait for the GPU.
     ///
@@ -277,7 +277,7 @@ impl ErrorWatch<'_> {
     /// The first of them.
     pub fn read(&mut self) -> Result<(), GpuFault> {
         let errors = self.close();
-        self.scopes = Some(open_error_scopes(self.device));
+        self.scopes = Some(open_error_scopes(&self.device));
         errors
     }
 
@@ -1344,9 +1344,9 @@ impl WgpuContext {
 
     /// Collects the errors of the GPU work this thread records from now on, for
     /// work whose errors are needed before all of it is done.
-    pub fn watch_errors(&self) -> ErrorWatch<'_> {
+    pub fn watch_errors(&self) -> ErrorWatch {
         ErrorWatch {
-            device: &self.device,
+            device: Arc::clone(&self.device),
             scopes: Some(open_error_scopes(&self.device)),
         }
     }

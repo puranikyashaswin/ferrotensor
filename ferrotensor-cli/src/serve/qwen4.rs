@@ -18,7 +18,7 @@ use super::{
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, ErrorWatch, GpuFault, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -249,8 +249,10 @@ struct Backend {
     cache_min: usize,
     ids: IdGenerator,
     timeout: Duration,
-    /// Why the last reply failed.
-    failed: Option<String>,
+    /// The errors of the GPU since the last look.
+    errors: ErrorWatch,
+    /// Why the GPU refused work of the last reply, or that it is lost.
+    refused: Option<String>,
 }
 
 /// What a reply did, for the log line and the usage numbers.
@@ -373,6 +375,7 @@ impl Backend {
             None => None,
         };
         Ok(Self {
+            errors: ctx.watch_errors(),
             ctx,
             engine,
             model,
@@ -390,11 +393,11 @@ impl Backend {
             cache_min: args.prompt_cache_min_tokens,
             ids: IdGenerator::new(name.to_owned()),
             timeout: Duration::from_secs(args.request_timeout),
-            failed: None,
+            refused: None,
         })
     }
 
-    /// Answers one request. After a reply that failed the model is loaded anew, because its
+    /// Answers one request. When the GPU refused work for it the model is loaded anew, because its
     /// states, expert slots and buffers may hold part of a step. A lost device is an error.
     async fn serve_one(mut self, args: &ServeArgs, input: &Qwen4Input, job: Job) -> Result<Self> {
         let Some(why) = self.answer(job) else {
@@ -409,18 +412,17 @@ impl Backend {
     }
 
     /// Answers one request on its connection, closes the connection, then
-    /// runs the closing tokens of the reply into the model state. Returns why it failed.
+    /// runs the closing tokens of the reply into the model state. Returns why the GPU
+    /// refused work for it.
     fn answer(&mut self, job: Job) -> Option<String> {
-        let ctx = Arc::clone(&self.ctx);
-        let errors = ctx.watch_errors();
         if let Some(mut socket) = JobSocket::accept(job.stream) {
             if let Err(e) = self.reply(&job.request, socket.stream_mut()) {
                 log::debug!("the client did not take the reply: {e}");
             }
         }
         self.close_turn();
-        let fault = errors.finish().err();
-        self.failed.take().or(fault.map(|fault| fault.message))
+        let fault = self.errors.read().err();
+        self.refused.take().or(fault.map(|fault| fault.message))
     }
 
     /// The model state after an error: empty.
@@ -560,8 +562,6 @@ impl Backend {
             request.top_p,
             request.seed,
         );
-        let ctx = Arc::clone(&self.ctx);
-        let mut errors = ctx.watch_errors();
         let mut run = Generated {
             prompt_tokens: ids.len(),
             reused: 0,
@@ -626,7 +626,7 @@ impl Backend {
             self.watcher
                 .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
             // Before the state goes into a file and a token of it to the client.
-            errors.read()?;
+            self.errors.read()?;
             if Some(at) == save_at {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);
@@ -685,7 +685,7 @@ impl Backend {
             logits = self.model.step(&self.ctx, &self.engine, next)?;
             self.history.push(next);
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
-            errors.read()?;
+            self.errors.read()?;
         }
         let text = self.decode_reply(&reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
@@ -711,7 +711,10 @@ impl Backend {
         let run = match self.generate(&ids, max_new, deadline, &mut out) {
             Ok(run) => run,
             Err(e) => {
-                self.failed = Some(e.to_string());
+                let refused = e.is::<GpuFault>() || self.errors.read().is_err();
+                if refused || !super::many::device_alive(&self.ctx) {
+                    self.refused = Some(e.to_string());
+                }
                 self.reset_state();
                 return out.fail(e.as_ref());
             }
