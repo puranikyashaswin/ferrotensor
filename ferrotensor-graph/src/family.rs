@@ -29,7 +29,8 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "gpt2", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2", "qwen3", "smollm3",
+    "gpt2", "gpt_neo", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2", "qwen3",
+    "smollm3",
 ];
 
 /// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
@@ -37,6 +38,15 @@ pub const OPT_POSITION_OFFSET: usize = 2;
 
 /// Default `max_position_embeddings` of `OPTConfig` in `transformers` 5.27.1.
 pub const OPT_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `max_position_embeddings` of `GPTNeoConfig` in `transformers` 5.27.1.
+pub const GPT_NEO_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
+const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
+
+/// Default repetition count of `[[["global", "local"], 12]]` in `GPTNeoConfig`.
+const GPT_NEO_DEFAULT_REPEATS: usize = 12;
 
 /// Checks whether `raw` is an accepted `model_type` value.
 ///
@@ -67,6 +77,11 @@ pub enum Architecture {
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
     /// splits it into three projections.
     Gpt2,
+    /// GPT-Neo naming: LayerNorm with a bias, learned position embeddings, no
+    /// RoPE, unscaled attention scores (`1.0`), per-layer global or local
+    /// causal attention, separate q/k/v/out projections and a plain two-matrix
+    /// MLP (`c_fc`, `c_proj`).
+    GptNeo,
     /// OPT naming: LayerNorm with a bias, learned position embeddings with
     /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
     /// two-matrix MLP (`fc1`, `fc2`).
@@ -81,6 +96,7 @@ impl Architecture {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
+            Self::GptNeo => &GPT_NEO_NAMES,
             Self::Opt => &OPT_NAMES,
         }
     }
@@ -214,6 +230,20 @@ pub(crate) const GPT2_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// GPT-Neo names, relative to the optional `transformer.` prefix. The empty
+/// gate name says the MLP has no gate.
+pub(crate) const GPT_NEO_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "ln_1",
+    ffn_norm: "ln_2",
+    attn: "attn.attention",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "out_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "c_fc", "c_proj"],
+    final_norms: &["ln_f"],
+};
+
 /// OPT names, relative to the optional `model.` prefix (`model.decoder.*` for
 /// `OPTForCausalLM`, `decoder.*` for base `OPTModel`). The empty `mlp` name
 /// says `fc1` and `fc2` sit directly on the layer, and the empty gate name
@@ -297,6 +327,13 @@ impl FamilySpec {
                     ))),
                 }
             }
+            Architecture::GptNeo => match layer_type {
+                None | Some("global" | "full_attention") => Ok(LayerKind::Attention),
+                Some("local") if self.window(index).is_some() => Ok(LayerKind::Attention),
+                Some(t) => Err(BuildError::Other(format!(
+                    "layer {index} is {t:?}; only global and local attention are supported"
+                ))),
+            },
             Architecture::Lfm2 => match layer_type.unwrap_or("full_attention") {
                 "conv" => Ok(LayerKind::Conv),
                 "full_attention" | "attention" => Ok(LayerKind::Attention),
@@ -338,16 +375,19 @@ impl FamilySpec {
     }
 
     /// How many positions the model can run when it has a learned position
-    /// table (GPT-2: `n_positions`, OPT: `max_position_embeddings`, default
-    /// 2048); `None` for a family that rotates q and k with RoPE, which has
-    /// no hard limit.
+    /// table (GPT-2: `n_positions`, GPT-Neo and OPT: `max_position_embeddings`,
+    /// default 2048); `None` for a family that rotates q and k with RoPE, which
+    /// has no hard limit.
     pub fn position_limit(&self, config: &Lfm2Config) -> Option<usize> {
         if self.positions != Positions::Learned {
             return None;
         }
-        config
-            .max_position_embeddings
-            .or((self.architecture == Architecture::Opt).then_some(OPT_DEFAULT_MAX_POSITIONS))
+        let default = match self.architecture {
+            Architecture::GptNeo => Some(GPT_NEO_DEFAULT_MAX_POSITIONS),
+            Architecture::Opt => Some(OPT_DEFAULT_MAX_POSITIONS),
+            _ => None,
+        };
+        config.max_position_embeddings.or(default)
     }
 
     /// Checks that `tokens` positions fit the learned position table, so that
@@ -365,10 +405,9 @@ impl FamilySpec {
     ) -> Result<(), BuildError> {
         match self.position_limit(config) {
             Some(limit) if tokens > limit => {
-                let key = if self.architecture == Architecture::Opt {
-                    "max_position_embeddings"
-                } else {
-                    "n_positions"
+                let key = match self.architecture {
+                    Architecture::GptNeo | Architecture::Opt => "max_position_embeddings",
+                    _ => "n_positions",
                 };
                 Err(BuildError::Other(format!(
                     "{what} {tokens} is longer than the {limit} learned position embeddings of the model ({key})"
@@ -586,14 +625,18 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
 
     let gpt2 = model_type == Some("gpt2");
+    let gpt_neo = model_type == Some("gpt_neo");
     let opt = model_type == Some("opt");
     let lfm2 = !gpt2
+        && !gpt_neo
         && !opt
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
     let (architecture, names) = if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
+    } else if gpt_neo {
+        (Architecture::GptNeo, GPT_NEO_NAMES)
     } else if opt {
         (Architecture::Opt, OPT_NAMES)
     } else if lfm2 {
@@ -602,7 +645,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Llama, LLAMA_NAMES)
     };
 
-    let act = if gpt2 {
+    let act = if gpt2 || gpt_neo {
         parse_act(
             config.hidden_act.as_deref(),
             Act::GeluTanh,
@@ -640,13 +683,20 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Vec::new()
     };
 
-    // Mistral, Phi-3, Qwen2 and SmolLM3 get their windows here. Another
-    // family that asks for one is refused, since it would otherwise attend
-    // to the whole sequence.
-    let windows = if lfm2 {
-        Vec::new()
+    // Mistral, Phi-3, Qwen2, SmolLM3 and GPT-Neo get their windows here.
+    // Another family that asks for `use_sliding_window` is refused, since it
+    // would otherwise attend to the whole sequence.
+    let (layer_types, windows) = if gpt_neo {
+        let layers = gpt_neo_attention_layers(config)?;
+        let windows = gpt_neo_windows(config, &layers)?;
+        (layers, windows)
+    } else if lfm2 {
+        (config.layer_types.clone(), Vec::new())
     } else {
-        layer_windows(config, &rope_layers)?
+        (
+            config.layer_types.clone(),
+            layer_windows(config, &rope_layers)?,
+        )
     };
     let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2" | "smollm3"));
     if config.use_sliding_window == Some(true) && !reads_window {
@@ -680,12 +730,16 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
                 attention_scale,
                 logits_scale,
             )
+        } else if gpt_neo {
+            (1.0, 1.0, Some(1.0), 1.0)
         } else {
             (1.0, 1.0, None, 1.0)
         };
 
     let (norm, positions, gated_mlp) = match architecture {
-        Architecture::Gpt2 | Architecture::Opt => (NormKind::Layer, Positions::Learned, false),
+        Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
+            (NormKind::Layer, Positions::Learned, false)
+        }
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
     };
 
@@ -703,10 +757,127 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         residual_scale,
         attention_scale,
         logits_scale,
-        layer_types: config.layer_types.clone(),
+        layer_types,
         windows,
         rope_layers,
     })
+}
+
+/// Expands `attention_types` as `GPTNeoConfig` in `transformers` 5.27.1 does.
+/// `attention_types` always wins over `attention_layers`, defaulting to
+/// `[[["global", "local"], 12]]` when omitted or null.
+fn gpt_neo_attention_layers(config: &Lfm2Config) -> Result<Vec<String>, BuildError> {
+    // Validate shapes and count the expanded length before allocating.
+    let mut groups: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut total = 0usize;
+    let items = match config.attention_types.as_ref().filter(|v| !v.is_null()) {
+        Some(value) => value.as_array().map(Vec::as_slice).ok_or_else(|| {
+            BuildError::Other(
+                "attention_types must be a list of [types, repeats] entries".to_string(),
+            )
+        })?,
+        None => {
+            let pair = ["global", "local"].map(String::from).to_vec();
+            total = pair.len() * GPT_NEO_DEFAULT_REPEATS;
+            groups.push((pair, GPT_NEO_DEFAULT_REPEATS));
+            &[]
+        }
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let pair = item.as_array().ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_types[{idx}] must be a [types, repeats] pair"
+            ))
+        })?;
+        if pair.len() != 2 {
+            return Err(BuildError::Other(format!(
+                "attention_types[{idx}] must have 2 elements, got {}",
+                pair.len()
+            )));
+        }
+        let names = pair[0].as_array().ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_types[{idx}][0] must be a list of \"global\" or \"local\""
+            ))
+        })?;
+        let mut group = Vec::with_capacity(names.len());
+        for (j, entry) in names.iter().enumerate() {
+            let kind = entry.as_str().ok_or_else(|| {
+                BuildError::Other(format!(
+                    "attention_types[{idx}][0][{j}] must be a string, got {entry}"
+                ))
+            })?;
+            match kind {
+                "global" | "local" => group.push(kind.to_string()),
+                other => {
+                    return Err(BuildError::Other(format!(
+                        "attention_layers contains unsupported attention type {other:?}; \
+                         expected \"global\" or \"local\""
+                    )))
+                }
+            }
+        }
+        let repeats = pair[1]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                BuildError::Other(format!(
+                    "attention_types[{idx}][1] must be a non-negative integer, got {}",
+                    pair[1]
+                ))
+            })?;
+        let added = group.len().checked_mul(repeats);
+        total = added.and_then(|n| total.checked_add(n)).ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_layers length overflows usize for num_layers = {}",
+                config.num_hidden_layers
+            ))
+        })?;
+        groups.push((group, repeats));
+    }
+
+    if total != config.num_hidden_layers {
+        return Err(BuildError::Other(format!(
+            "attention_layers has {total} entries for num_layers {} \
+             (derived from attention_types)",
+            config.num_hidden_layers
+        )));
+    }
+    let mut expanded = Vec::with_capacity(total);
+    for (group, repeats) in groups {
+        if group.is_empty() {
+            continue;
+        }
+        for _ in 0..repeats {
+            expanded.extend(group.iter().cloned());
+        }
+    }
+    Ok(expanded)
+}
+
+/// Computes per-layer attention windows for GPT-Neo. `window_size` is only
+/// checked when at least one layer is `"local"`.
+fn gpt_neo_windows(
+    config: &Lfm2Config,
+    attention_layers: &[String],
+) -> Result<Vec<Option<u32>>, BuildError> {
+    if !attention_layers.iter().any(|t| t == "local") {
+        return Ok(Vec::new());
+    }
+    let raw = config.window_size.unwrap_or(GPT_NEO_DEFAULT_WINDOW_SIZE);
+    let window = match u32::try_from(raw) {
+        Ok(window) if window > 0 => window,
+        _ => {
+            return Err(BuildError::Other(format!(
+                "window_size {raw} is not supported: it must be between 1 and {}",
+                u32::MAX
+            )))
+        }
+    };
+    Ok(attention_layers
+        .iter()
+        .map(|t| (t == "local").then_some(window))
+        .collect())
 }
 
 /// Validates a Granite scale field, returning `default` when absent.
@@ -808,7 +979,11 @@ mod tests {
     use super::*;
 
     fn config(json: serde_json::Value) -> Lfm2Config {
-        serde_json::from_value(json).expect("config")
+        ferrotensor_loader::ModelLoader::config_from_bytes(
+            std::path::Path::new("config.json"),
+            json.to_string().as_bytes(),
+        )
+        .expect("config")
     }
 
     fn spec_of(json: serde_json::Value) -> FamilySpec {
@@ -1936,6 +2111,7 @@ mod tests {
         for &kind in SUPPORTED_MODEL_TYPES {
             let json = match kind {
                 "gpt2" => gpt2_config(),
+                "gpt_neo" => gpt_neo_config(),
                 "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
@@ -2153,6 +2329,165 @@ mod tests {
             "layerdrop": 0.5
         }))
         .expect("qwen2 ignores OPT keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+    }
+
+    fn gpt_neo_config() -> serde_json::Value {
+        serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPTNeoForCausalLM"],
+            "attention_dropout": 0.0,
+            "attention_layers": ["global", "local"],
+            "attention_types": [[["global", "local"], 1]],
+            "bos_token_id": 50256,
+            "eos_token_id": 50256,
+            "hidden_size": 64,
+            "intermediate_size": null,
+            "layer_norm_epsilon": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neo",
+            "num_heads": 4,
+            "num_layers": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 96,
+            "window_size": 4
+        })
+    }
+
+    #[test]
+    fn gpt_neo_spec_reads_keys_defaults_and_scale() {
+        let cfg = config(gpt_neo_config());
+        let spec = family_spec(&cfg).expect("gpt_neo spec");
+        assert_eq!(spec.architecture, Architecture::GptNeo);
+        assert_eq!(spec.names, GPT_NEO_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Learned);
+        assert_eq!(spec.position_offset(), 0);
+        assert!(!spec.gated_mlp);
+        assert_eq!(spec.rope, None);
+        assert_eq!(spec.attention_scale, Some(1.0));
+        assert_eq!(spec.embedding_scale, 1.0);
+        assert_eq!(spec.residual_scale, 1.0);
+        assert_eq!(spec.logits_scale, 1.0);
+        assert!(spec.has_window());
+        assert_eq!(spec.window(0), None);
+        assert_eq!(spec.window(1), Some(4));
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.layer(1), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), Some(128));
+        assert_eq!(spec.check_positions(&cfg, 128, "--seq-len"), Ok(()));
+        assert_eq!(
+            spec.check_positions(&cfg, 129, "--seq-len"),
+            Err(BuildError::Other(
+                "--seq-len 129 is longer than the 128 learned position embeddings of the model (max_position_embeddings)"
+                    .to_string()
+            ))
+        );
+
+        let mut omitted = gpt_neo_config();
+        let obj = omitted.as_object_mut().expect("object");
+        obj.insert("num_layers".into(), serde_json::json!(24));
+        for key in [
+            "activation_function",
+            "attention_layers",
+            "attention_types",
+            "max_position_embeddings",
+            "window_size",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_cfg = config(omitted);
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted gpt_neo spec");
+        assert_eq!(omitted_spec.act, Act::GeluTanh);
+        assert_eq!(omitted_spec.position_limit(&omitted_cfg), Some(2048));
+        assert_eq!(omitted_spec.attention_scale, Some(1.0));
+        for layer in 0..24 {
+            let expected = if layer % 2 == 0 { None } else { Some(256) };
+            assert_eq!(omitted_spec.window(layer), expected, "layer {layer}");
+        }
+    }
+
+    #[test]
+    fn gpt_neo_attention_types_and_windows() {
+        // `attention_types` always wins over a disagreeing `attention_layers`.
+        let override_spec = spec_of(with(
+            gpt_neo_config(),
+            serde_json::json!({
+                "attention_types": [[["local", "global"], 1]],
+                "attention_layers": ["global", "global"]
+            }),
+        ));
+        assert_eq!(override_spec.window(0), Some(4));
+        assert_eq!(override_spec.window(1), None);
+
+        // An all-global config accepts window_size 0 because no layer reads it.
+        let global_spec = spec_of(with(
+            gpt_neo_config(),
+            serde_json::json!({
+                "attention_types": [[["global"], 2]],
+                "window_size": 0
+            }),
+        ));
+        assert!(!global_spec.has_window());
+        assert_eq!(global_spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(global_spec.layer(1), Ok(LayerKind::Attention));
+    }
+
+    #[test]
+    fn gpt_neo_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"attention_types": [[["global", "local"], 2]]}),
+                "attention_layers has 4 entries for num_layers 2 (derived from attention_types)",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global", "sparse"], 1]]}),
+                "attention_layers contains unsupported attention type \"sparse\"; expected \"global\" or \"local\"",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global"]]]}),
+                "attention_types[0] must have 2 elements, got 1",
+            ),
+            (
+                serde_json::json!({"attention_types": "global"}),
+                "attention_types must be a list of [types, repeats] entries",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global"], -1]]}),
+                "attention_types[0][1] must be a non-negative integer, got -1",
+            ),
+            (
+                serde_json::json!({"window_size": 0}),
+                "window_size 0 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"window_size": 4294967296u64}),
+                "window_size 4294967296 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"activation_function": "quick_gelu"}),
+                "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"gpt_neo\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(gpt_neo_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn gpt_neo_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "window_size": 0,
+            "attention_types": "invalid",
+            "attention_layers": ["sparse"]
+        }))
+        .expect("qwen2 ignores GPT-Neo keys");
         assert_eq!(spec.architecture, Architecture::Llama);
     }
 }

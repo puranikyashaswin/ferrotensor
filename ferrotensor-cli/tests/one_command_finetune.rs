@@ -11,7 +11,7 @@ mod common;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -1888,6 +1888,73 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
             add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
         }
+        "gpt_neo" => {
+            let positions = 128;
+            let cfg = json!({
+                "model_type": "gpt_neo",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_heads": common::HEADS,
+                "num_layers": common::LAYERS,
+                "max_position_embeddings": positions,
+                "vocab_size": common::VOCAB,
+                "layer_norm_epsilon": 1e-5,
+                "activation_function": "gelu_new",
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 16,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "transformer.wte.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            add(
+                "transformer.wpe.weight",
+                vec![positions, common::HIDDEN],
+                0.05,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("transformer.h.{l}");
+                add(&format!("{p}.ln_1.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_1.bias"), vec![common::HIDDEN], -1.0);
+                for proj in ["q_proj", "k_proj", "v_proj"] {
+                    add(
+                        &format!("{p}.attn.attention.{proj}.weight"),
+                        vec![common::HIDDEN, common::HIDDEN],
+                        0.2,
+                    );
+                }
+                add(
+                    &format!("{p}.attn.attention.out_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attn.attention.out_proj.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(&format!("{p}.ln_2.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_2.bias"), vec![common::HIDDEN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_fc.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_fc.bias"), vec![common::FFN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_proj.bias"), vec![common::HIDDEN], -1.0);
+            }
+            add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
+            add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
+        }
         "opt" => {
             let positions = 128;
             let cfg = json!({
@@ -1986,14 +2053,15 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
-/// A family that `plan` does not model (`opt`) is refused by `finetune` before
-/// it writes anything, and trains with `train`.
+/// A family that `plan` does not model (`gpt_neo`, `opt`) is refused by
+/// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
     let hub = Hub::new("finetune-families");
     let cases = [
         ("gpt2", false),
+        ("gpt_neo", false),
         ("granite", true),
         ("lfm2", true),
         ("llama", true),
@@ -2007,7 +2075,7 @@ fn every_supported_family_trains_merges_and_reloads() {
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
 
-    let unplanned = ["opt"];
+    let unplanned = ["gpt_neo", "opt"];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -2147,6 +2215,85 @@ fn every_supported_family_trains_merges_and_reloads() {
                 "--json",
             ]));
             assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
+        }
+    }
+}
+
+/// Ends the server when a test is done with it or fails.
+struct Serving(std::process::Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            eprintln!("cannot stop the server: {e}");
+        }
+    }
+}
+
+/// `serve` answers a chat with the text and the token counts of `generate`.
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_gives_gpt_neo_and_opt_models_the_reply_of_generate() {
+    for family in ["gpt_neo", "opt"] {
+        let dir = common::TempDir::new(&format!("serve-{family}"));
+        write_tiny_family(dir.path(), family);
+        let greedy = [
+            "--temperature",
+            "0",
+            "--max-new-tokens",
+            "4",
+            "--f32-kv-cache",
+        ];
+        let command = |name: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+            command
+                .arg(name)
+                .arg("--model")
+                .arg(dir.path())
+                .args(greedy);
+            command
+        };
+        let (generated, _) = json_of(command("generate").args(["--prompt", "w5 w6", "--json"]));
+
+        let mut server = Serving(
+            command("serve")
+                .args(["--port", "0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("run serve"),
+        );
+        let mut log = BufReader::new(server.0.stderr.take().expect("piped stderr"));
+        let mut line = String::new();
+        let addr = loop {
+            line.clear();
+            let read = log.read_line(&mut line).expect("read the server log");
+            assert_ne!(read, 0, "{family}: the server ended before it listened");
+            if let Some(addr) = line.trim_end().strip_prefix("listening on http://") {
+                break addr.to_owned();
+            }
+        };
+        let body = json!({"messages": [{"role": "user", "content": "w5 w6"}]}).to_string();
+        let mut stream = std::net::TcpStream::connect(&addr).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send the request");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("read the answer");
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a header");
+        assert!(head.starts_with("HTTP/1.1 200"), "{family}: {answer}");
+        let reply: Value = serde_json::from_str(body).expect("a JSON body");
+        for (got, want) in [
+            (&reply["choices"][0]["message"]["content"], "text"),
+            (&reply["usage"]["prompt_tokens"], "prompt_tokens"),
+            (&reply["usage"]["completion_tokens"], "new_tokens"),
+        ] {
+            assert!(!got.is_null(), "{family}: {reply}");
+            assert_eq!(got, &generated[want], "{family}: {reply} {generated}");
         }
     }
 }
