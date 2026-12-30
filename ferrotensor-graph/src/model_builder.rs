@@ -953,14 +953,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let rope = spec.positions == Positions::Rope;
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(if rope {
                 format!(
-                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
                 )
             } else {
                 format!(
-                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
                 )
             }));
         }
@@ -1108,9 +1108,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let head_dim = hidden / n_heads;
-        if head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
             )));
         }
 
@@ -1235,14 +1235,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let head_dim = self.config.head_dim.unwrap_or(hidden / n_heads);
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(if rope {
                 format!(
-                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
                 )
             } else {
                 format!(
-                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 256)"
                 )
             }));
         }

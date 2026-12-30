@@ -3003,6 +3003,649 @@ fn flash_attention_v2_saved_stats_keep_mask_dropout_and_window() {
     assert_close("dv mask dropout window", &read(&gv), &read(&rv), 1e-5, 1e-4);
 }
 
+const WIDE_HEAD_DIMS: [usize; 4] = [128, 132, 192, 256];
+
+/// Checks all elements of `got` against `want`, and for `head_dim > 128` also
+/// checks dimensions `128..head_dim` of every row on their own so a broken or
+/// zeroed second half fails with its own message.
+#[track_caller]
+fn assert_attn_and_tail_close(
+    name: &str,
+    got: &[f32],
+    want: &[f32],
+    head_dim: usize,
+    atol: f32,
+    rtol: f32,
+) {
+    assert_close(name, got, want, atol, rtol);
+    if head_dim <= 128 {
+        return;
+    }
+    let tail_len = head_dim - 128;
+    let mut tail_got = Vec::with_capacity(got.len() / head_dim * tail_len);
+    let mut tail_want = Vec::with_capacity(want.len() / head_dim * tail_len);
+    for (g_row, w_row) in got.chunks_exact(head_dim).zip(want.chunks_exact(head_dim)) {
+        tail_got.extend_from_slice(&g_row[128..]);
+        tail_want.extend_from_slice(&w_row[128..]);
+    }
+    assert_close(
+        &format!("{name} dims 128..{head_dim}"),
+        &tail_got,
+        &tail_want,
+        atol,
+        rtol,
+    );
+    assert!(
+        tail_want.iter().any(|&v| v.abs() > 1e-4),
+        "{name} dims 128..{head_dim}: reference is all near zero"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_wide_odd_seq_gqa_and_window_match_cpu() {
+    let (_lock, g) = gpu();
+    // (batch, seq_q, seq_k, heads, kv_heads, causal, window)
+    let shapes = [
+        (1usize, 19usize, 19usize, 4usize, 2usize, true, 0u32),
+        (1, 17, 23, 4, 1, false, 0),
+        (1, 21, 21, 4, 2, true, 7),
+        (1, 21, 21, 4, 1, false, 7),
+    ];
+    for &d in &WIDE_HEAD_DIMS {
+        for (i, &(b, sq, sk, h, hkv, causal, window)) in shapes.iter().enumerate() {
+            let seed = 4000 + (d * 32 + i * 4) as u64;
+            let dims = (b, sq, sk, h, hkv, d);
+            let q = rand_vec(b * sq * h * d, seed);
+            let k = rand_vec(b * sk * hkv * d, seed + 1);
+            let v = rand_vec(b * sk * hkv * d, seed + 2);
+            let dout = rand_vec(b * sq * h * d, seed + 3);
+            let visible = |qi: usize, kj: usize| {
+                (!causal || kj <= qi) && (window == 0 || qi.abs_diff(kj) < window as usize)
+            };
+            let (want, probs) = cpu_attention(&q, &k, &v, None, dims, visible);
+            let (want_dq, want_dk, want_dv) =
+                cpu_attention_backward(&q, &k, &v, &dout, &probs, dims);
+
+            let (tq, tk, tv, tdo) = (
+                upload(&q, &[b, sq, h, d]),
+                upload(&k, &[b, sk, hkv, d]),
+                upload(&v, &[b, sk, hkv, d]),
+                upload(&dout, &[b, sq, h, d]),
+            );
+            let opts = AttentionOptions {
+                causal,
+                window,
+                ..AttentionOptions::default()
+            };
+            let out = zeros(&[b, sq, h, d]);
+            g.engine
+                .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, None);
+            let name = format!("wide q{sq} k{sk} h{h}/{hkv} d{d} causal={causal} win={window}");
+            assert_attn_and_tail_close(&format!("fwd {name}"), &read(&out), &want, d, 1e-5, 1e-3);
+
+            let (gq, gk, gv) = (
+                zeros(&[b, sq, h, d]),
+                zeros(&[b, sk, hkv, d]),
+                zeros(&[b, sk, hkv, d]),
+            );
+            g.engine.flash_attention_v2_backward_with(
+                &g.ctx, &tq, &tk, &tv, &out, &tdo, &gq, &gk, &gv, &opts, None,
+            );
+            assert_attn_and_tail_close(&format!("dq {name}"), &read(&gq), &want_dq, d, 1e-4, 1e-3);
+            assert_attn_and_tail_close(&format!("dk {name}"), &read(&gk), &want_dk, d, 1e-4, 1e-3);
+            assert_attn_and_tail_close(&format!("dv {name}"), &read(&gv), &want_dv, d, 1e-4, 1e-3);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_wide_broadcast_masks_match_cpu() {
+    let (_lock, g) = gpu();
+    for &d in &WIDE_HEAD_DIMS {
+        // Padding mask [batch, 1, 1, seq_k], non-causal, GQA 4/2.
+        let (b, sq, sk, h, hkv) = (2usize, 19usize, 23usize, 4usize, 2usize);
+        let seed = 4500 + (d * 16) as u64;
+        let q = rand_vec(b * sq * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let dout = rand_vec(b * sq * h * d, seed + 3);
+        let mask: Vec<f32> = (0..b * sk)
+            .map(|i| {
+                if i / sk == 1 && i % sk >= 17 {
+                    -1e9
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mask_full: Vec<f32> = (0..b * h * sq * sk)
+            .map(|i| mask[(i / (h * sq * sk)) * sk + i % sk])
+            .collect();
+        let dims = (b, sq, sk, h, hkv, d);
+        let (want, probs) = cpu_attention(&q, &k, &v, Some(&mask_full), dims, causal_rule(false));
+        let (want_dq, want_dk, want_dv) = cpu_attention_backward(&q, &k, &v, &dout, &probs, dims);
+        let (tq, tk, tv, tdo, tmask) = (
+            upload(&q, &[b, sq, h, d]),
+            upload(&k, &[b, sk, hkv, d]),
+            upload(&v, &[b, sk, hkv, d]),
+            upload(&dout, &[b, sq, h, d]),
+            upload(&mask, &[b, 1, 1, sk]),
+        );
+        let opts = AttentionOptions::default();
+        let out = zeros(&[b, sq, h, d]);
+        g.engine
+            .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, Some(&tmask));
+        let name = format!("wide pad mask d{d}");
+        assert_attn_and_tail_close(&format!("fwd {name}"), &read(&out), &want, d, 1e-5, 1e-3);
+        let (gq, gk, gv) = (
+            zeros(&[b, sq, h, d]),
+            zeros(&[b, sk, hkv, d]),
+            zeros(&[b, sk, hkv, d]),
+        );
+        g.engine.flash_attention_v2_backward_with(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            &gq,
+            &gk,
+            &gv,
+            &opts,
+            Some(&tmask),
+        );
+        assert_attn_and_tail_close(&format!("dq {name}"), &read(&gq), &want_dq, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dk {name}"), &read(&gk), &want_dk, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dv {name}"), &read(&gv), &want_dv, d, 1e-4, 1e-3);
+
+        // ALiBi-style bias [1, heads, seq_q, seq_k], causal, GQA 4/1.
+        let (b, sq, sk, h, hkv) = (2usize, 17usize, 17usize, 4usize, 1usize);
+        let seed = seed + 8;
+        let q = rand_vec(b * sq * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let dout = rand_vec(b * sq * h * d, seed + 3);
+        let mut alibi = vec![0.0f32; h * sq * sk];
+        for hi in 0..h {
+            let slope = 0.05 * (hi + 1) as f32;
+            for i in 0..sq {
+                for j in 0..=i {
+                    alibi[(hi * sq + i) * sk + j] = -slope * (i - j) as f32;
+                }
+            }
+        }
+        let alibi_full: Vec<f32> = (0..b * h * sq * sk)
+            .map(|i| alibi[i % (h * sq * sk)])
+            .collect();
+        let dims = (b, sq, sk, h, hkv, d);
+        let (want, probs) = cpu_attention(&q, &k, &v, Some(&alibi_full), dims, causal_rule(true));
+        let (want_dq, want_dk, want_dv) = cpu_attention_backward(&q, &k, &v, &dout, &probs, dims);
+        let (tq, tk, tv, tdo, talibi) = (
+            upload(&q, &[b, sq, h, d]),
+            upload(&k, &[b, sk, hkv, d]),
+            upload(&v, &[b, sk, hkv, d]),
+            upload(&dout, &[b, sq, h, d]),
+            upload(&alibi, &[1, h, sq, sk]),
+        );
+        let opts = AttentionOptions {
+            causal: true,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, sq, h, d]);
+        g.engine
+            .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, Some(&talibi));
+        let name = format!("wide alibi mask d{d}");
+        assert_attn_and_tail_close(&format!("fwd {name}"), &read(&out), &want, d, 1e-5, 1e-3);
+        let (gq, gk, gv) = (
+            zeros(&[b, sq, h, d]),
+            zeros(&[b, sk, hkv, d]),
+            zeros(&[b, sk, hkv, d]),
+        );
+        g.engine.flash_attention_v2_backward_with(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            &gq,
+            &gk,
+            &gv,
+            &opts,
+            Some(&talibi),
+        );
+        assert_attn_and_tail_close(&format!("dq {name}"), &read(&gq), &want_dq, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dk {name}"), &read(&gk), &want_dk, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dv {name}"), &read(&gv), &want_dv, d, 1e-4, 1e-3);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_wide_dropout_and_rope_saved_stats_match_cpu() {
+    let (_lock, g) = gpu();
+    for &d in &WIDE_HEAD_DIMS {
+        // Dropout (prob 0.2, 64-bit seed) with saved stats and padding mask.
+        let (b, sq, sk, h, hkv) = (2usize, 19usize, 19usize, 4usize, 2usize);
+        let (prob, drop_seed) = (0.2f32, 0x9E37_79B9_0000_004Du64);
+        let seed = 5000 + (d * 16) as u64;
+        let q = rand_vec(b * sq * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let dout = rand_vec(b * sq * h * d, seed + 3);
+        let mask: Vec<f32> = (0..b * sk)
+            .map(|i| {
+                if i / sk == 1 && i % sk >= 15 {
+                    -1e9
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mask_full: Vec<f32> = (0..b * h * sq * sk)
+            .map(|i| mask[(i / (h * sq * sk)) * sk + i % sk])
+            .collect();
+        let dims = (b, sq, sk, h, hkv, d);
+        let (_, probs) = cpu_attention(&q, &k, &v, Some(&mask_full), dims, causal_rule(true));
+        let want_lse = cpu_attention_lse(&q, &k, Some(&mask_full), dims, causal_rule(true));
+        let scale = 1.0 / (d as f32).sqrt();
+        let keep = |bh: usize, i: usize, j: usize| {
+            if dropout_keep(prob, drop_seed, bh as u32, i as u32, j as u32) {
+                1.0 / (1.0 - prob)
+            } else {
+                0.0
+            }
+        };
+        let mut want_out = vec![0.0f32; q.len()];
+        let (mut want_dq, mut want_dk, mut want_dv) = (
+            vec![0.0f32; q.len()],
+            vec![0.0f32; k.len()],
+            vec![0.0f32; v.len()],
+        );
+        let mut row = 0;
+        for bi in 0..b {
+            for hi in 0..h {
+                let kh = hi / (h / hkv);
+                for i in 0..sq {
+                    let p = &probs[row];
+                    row += 1;
+                    let qo = ((bi * sq + i) * h + hi) * d;
+                    let kvo = |j: usize| ((bi * sk + j) * hkv + kh) * d;
+                    for (j, pj) in p.iter().enumerate() {
+                        let m = keep(bi * h + hi, i, j);
+                        for x in 0..d {
+                            want_out[qo + x] += pj * m * v[kvo(j) + x];
+                        }
+                    }
+                    let delta: f32 = (0..d).map(|x| dout[qo + x] * want_out[qo + x]).sum();
+                    for (j, pj) in p.iter().enumerate() {
+                        let m = keep(bi * h + hi, i, j);
+                        let dov: f32 = (0..d).map(|x| dout[qo + x] * v[kvo(j) + x]).sum();
+                        let ds = pj * (m * dov - delta) * scale;
+                        for x in 0..d {
+                            want_dv[kvo(j) + x] += pj * m * dout[qo + x];
+                            want_dq[qo + x] += ds * k[kvo(j) + x];
+                            want_dk[kvo(j) + x] += ds * q[qo + x];
+                        }
+                    }
+                }
+            }
+        }
+        let (tq, tk, tv, tdo, tmask) = (
+            upload(&q, &[b, sq, h, d]),
+            upload(&k, &[b, sk, hkv, d]),
+            upload(&v, &[b, sk, hkv, d]),
+            upload(&dout, &[b, sq, h, d]),
+            upload(&mask, &[b, 1, 1, sk]),
+        );
+        let opts = AttentionOptions {
+            causal: true,
+            dropout_prob: prob,
+            seed: drop_seed,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, sq, h, d]);
+        let stats = zeros(&[b, h, sq, 2]);
+        g.engine.flash_attention_v2_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &stats,
+            &opts,
+            Some(&tmask),
+        );
+        let name = format!("wide dropout d{d}");
+        assert_attn_and_tail_close(
+            &format!("fwd {name}"),
+            &read(&out),
+            &want_out,
+            d,
+            1e-5,
+            1e-3,
+        );
+        let lse: Vec<f32> = read(&stats).iter().skip(1).step_by(2).copied().collect();
+        assert_close(&format!("lse {name}"), &lse, &want_lse, 1e-5, 1e-5);
+        let (gq, gk, gv) = (
+            zeros(&[b, sq, h, d]),
+            zeros(&[b, sk, hkv, d]),
+            zeros(&[b, sk, hkv, d]),
+        );
+        g.engine.flash_attention_v2_backward_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            &gq,
+            &gk,
+            &gv,
+            &stats,
+            &opts,
+            Some(&tmask),
+        );
+        let (rq, rk, rv) = (
+            zeros(&[b, sq, h, d]),
+            zeros(&[b, sk, hkv, d]),
+            zeros(&[b, sk, hkv, d]),
+        );
+        g.engine.flash_attention_v2_backward_with(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            &rq,
+            &rk,
+            &rv,
+            &opts,
+            Some(&tmask),
+        );
+        let (gq, gk, gv) = (read(&gq), read(&gk), read(&gv));
+        assert_attn_and_tail_close(&format!("dq {name}"), &gq, &want_dq, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dk {name}"), &gk, &want_dk, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dv {name}"), &gv, &want_dv, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(
+            &format!("dq vs recompute {name}"),
+            &gq,
+            &read(&rq),
+            d,
+            1e-5,
+            1e-4,
+        );
+        assert_attn_and_tail_close(
+            &format!("dk vs recompute {name}"),
+            &gk,
+            &read(&rk),
+            d,
+            1e-5,
+            1e-4,
+        );
+        assert_attn_and_tail_close(
+            &format!("dv vs recompute {name}"),
+            &gv,
+            &read(&rv),
+            d,
+            1e-5,
+            1e-4,
+        );
+
+        // RoPE fallback with saved stats (causal, GQA 4/2).
+        let (b, sq, sk, h, hkv, pos) = (1usize, 19usize, 19usize, 4usize, 2usize, 5u32);
+        let theta = 10_000.0f32;
+        let seed = seed + 8;
+        let q = rand_vec(b * sq * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let dout = rand_vec(b * sq * h * d, seed + 3);
+        let q_rot = cpu_rope_dir(&q, b, sq, h, d, pos as usize, 1.0);
+        let k_rot = cpu_rope_dir(&k, b, sk, hkv, d, pos as usize, 1.0);
+        let dims = (b, sq, sk, h, hkv, d);
+        let (want_out, probs) = cpu_attention(&q_rot, &k_rot, &v, None, dims, causal_rule(true));
+        let want_lse = cpu_attention_lse(&q_rot, &k_rot, None, dims, causal_rule(true));
+        let (dq_rot, dk_rot, want_dv) =
+            cpu_attention_backward(&q_rot, &k_rot, &v, &dout, &probs, dims);
+        let want_dq = cpu_rope_dir(&dq_rot, b, sq, h, d, pos as usize, -1.0);
+        let want_dk = cpu_rope_dir(&dk_rot, b, sk, hkv, d, pos as usize, -1.0);
+
+        let (tq, tk, tv, tdo) = (
+            upload(&q, &[b, sq, h, d]),
+            upload(&k, &[b, sk, hkv, d]),
+            upload(&v, &[b, sk, hkv, d]),
+            upload(&dout, &[b, sq, h, d]),
+        );
+        let opts = AttentionOptions {
+            causal: true,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, sq, h, d]);
+        let stats = zeros(&[b, h, sq, 2]);
+        g.engine.flash_attention_v2_rope_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            Some(&stats),
+            &opts,
+            (theta, pos, None),
+        );
+        let name = format!("wide rope saved stats d{d}");
+        assert_attn_and_tail_close(
+            &format!("fwd {name}"),
+            &read(&out),
+            &want_out,
+            d,
+            1e-5,
+            1e-3,
+        );
+        let lse: Vec<f32> = read(&stats).iter().skip(1).step_by(2).copied().collect();
+        assert_close(&format!("lse {name}"), &lse, &want_lse, 1e-5, 1e-5);
+        let (gq, gk, gv) = (
+            zeros(&[b, sq, h, d]),
+            zeros(&[b, sk, hkv, d]),
+            zeros(&[b, sk, hkv, d]),
+        );
+        g.engine.flash_attention_v2_rope_backward_with_stats(
+            &g.ctx,
+            &tq,
+            &tk,
+            &tv,
+            &out,
+            &tdo,
+            [&gq, &gk, &gv],
+            &stats,
+            &opts,
+            (theta, pos, None),
+        );
+        assert_attn_and_tail_close(&format!("dq {name}"), &read(&gq), &want_dq, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dk {name}"), &read(&gk), &want_dk, d, 1e-4, 1e-3);
+        assert_attn_and_tail_close(&format!("dv {name}"), &read(&gv), &want_dv, d, 1e-4, 1e-3);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn flash_attention_wide_decode_and_f16_fallback_match_cpu() {
+    let (_lock, g) = gpu();
+    for &d in &WIDE_HEAD_DIMS {
+        // One cached token (seq_k = 1, causal_offset = 0, causal, GQA 4/1).
+        let (b, sk, pos, h, hkv) = (2usize, 1usize, 0usize, 4usize, 1usize);
+        let seed = 5500 + (d * 16) as u64;
+        let q = rand_vec(b * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: pos as u32,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, 1, h, d]);
+        g.engine.flash_attention_v2_with(
+            &g.ctx,
+            &upload(&q, &[b, 1, h, d]),
+            &upload(&k, &[b, sk, hkv, d]),
+            &upload(&v, &[b, sk, hkv, d]),
+            &out,
+            &opts,
+            None,
+        );
+        let (want, _) = cpu_attention(&q, &k, &v, None, (b, 1, sk, h, hkv, d), |_, j| j <= pos);
+        assert_attn_and_tail_close(
+            &format!("wide decode 1-token d{d}"),
+            &read(&out),
+            &want,
+            d,
+            1e-5,
+            1e-3,
+        );
+
+        // Multi-token cache (seq_k = 37, causal_offset = 36) with window and mask.
+        let (b, sk, pos, h, hkv, window) = (2usize, 37usize, 36usize, 4usize, 2usize, 15usize);
+        let seed = seed + 4;
+        let q = rand_vec(b * h * d, seed);
+        let k = rand_vec(b * sk * hkv * d, seed + 1);
+        let v = rand_vec(b * sk * hkv * d, seed + 2);
+        let mut mask = vec![0.0f32; b * h * sk];
+        for (i, m) in mask.iter_mut().enumerate() {
+            let (batch, j) = (i / (h * sk), i % sk);
+            *m = if batch == 1 && j % 7 == 0 {
+                -1e9
+            } else {
+                0.1 * (j % 3) as f32
+            };
+        }
+        let (tq, tk, tv, tmask) = (
+            upload(&q, &[b, 1, h, d]),
+            upload(&k, &[b, sk, hkv, d]),
+            upload(&v, &[b, sk, hkv, d]),
+            upload(&mask, &[b, h, 1, sk]),
+        );
+        for causal in [true, false] {
+            let opts = AttentionOptions {
+                causal,
+                causal_offset: pos as u32,
+                window: window as u32,
+                ..AttentionOptions::default()
+            };
+            let out = zeros(&[b, 1, h, d]);
+            g.engine
+                .flash_attention_v2_with(&g.ctx, &tq, &tk, &tv, &out, &opts, Some(&tmask));
+            let visible = |_: usize, j: usize| (!causal || j <= pos) && pos.abs_diff(j) < window;
+            let (want, _) = cpu_attention(&q, &k, &v, Some(&mask), (b, 1, sk, h, hkv, d), visible);
+            assert_attn_and_tail_close(
+                &format!("wide decode win+mask d{d} causal={causal}"),
+                &read(&out),
+                &want,
+                d,
+                1e-5,
+                1e-3,
+            );
+        }
+
+        // A cache of three key tiles whose scores rise, so that every later
+        // tile scales down what the earlier ones summed.
+        let long = 300usize;
+        let q = rand_vec(b * h * d, seed + 3);
+        let k = rand_vec(b * long * hkv * d, seed + 4);
+        let v = rand_vec(b * long * hkv * d, seed + 5);
+        let rising: Vec<f32> = (0..long).map(|j| 0.01 * j as f32).collect();
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: long as u32 - 1,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, 1, h, d]);
+        g.engine.flash_attention_v2_with(
+            &g.ctx,
+            &upload(&q, &[b, 1, h, d]),
+            &upload(&k, &[b, long, hkv, d]),
+            &upload(&v, &[b, long, hkv, d]),
+            &out,
+            &opts,
+            Some(&upload(&rising, &[1, 1, 1, long])),
+        );
+        let full_mask: Vec<f32> = (0..b * h).flat_map(|_| rising.iter().copied()).collect();
+        let (want, _) = cpu_attention(
+            &q,
+            &k,
+            &v,
+            Some(&full_mask),
+            (b, 1, long, h, hkv, d),
+            |_, _| true,
+        );
+        assert_attn_and_tail_close(
+            &format!("wide decode over three key tiles d{d}"),
+            &read(&out),
+            &want,
+            d,
+            1e-5,
+            1e-3,
+        );
+
+        // Split decode and f16 cache readiness decline head_dim > 128.
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: pos as u32,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, 1, h, d]);
+        let split_ran = g
+            .engine
+            .flash_attention_decode_split(&g.ctx, [&tq, &tk, &tv, &out], &opts, (128, u32::MAX, 1))
+            .unwrap();
+        let f16_ready = g.engine.kv_cache_f16_ready(&g.ctx, (h, hkv, d));
+        if d > 128 {
+            assert!(!split_ran, "decode_split ran at head_dim {d}");
+            assert!(!f16_ready, "kv_cache_f16_ready was true at head_dim {d}");
+        }
+    }
+
+    // Explicit f16 cache at head_dim = 256 widens and matches CPU on rounded K/V.
+    let (b, sk, h, hkv, d) = (2usize, 37usize, 4usize, 2usize, 256usize);
+    let k = rand_vec(b * sk * hkv * d, 5900);
+    let v = rand_vec(b * sk * hkv * d, 5901);
+    let k_f16 = UnifiedTensor::from_f32_as_f16(&g.ctx, &k, &[b, sk, hkv, d]);
+    let v_f16 = UnifiedTensor::from_f32_as_f16(&g.ctx, &v, &[b, sk, hkv, d]);
+    let k_ref = f16_round(&k);
+    let v_ref = f16_round(&v);
+    for (sq, pos, label) in [(1usize, 36usize, "decode"), (17, 0, "prefill")] {
+        let q = rand_vec(b * sq * h * d, 5910 + sq as u64);
+        let opts = AttentionOptions {
+            causal: true,
+            causal_offset: pos as u32,
+            ..AttentionOptions::default()
+        };
+        let out = zeros(&[b, sq, h, d]);
+        g.engine.flash_attention_v2_with(
+            &g.ctx,
+            &upload(&q, &[b, sq, h, d]),
+            &k_f16,
+            &v_f16,
+            &out,
+            &opts,
+            None,
+        );
+        let (want, _) = cpu_attention(&q, &k_ref, &v_ref, None, (b, sq, sk, h, hkv, d), |i, j| {
+            j <= i + pos
+        });
+        assert_attn_and_tail_close(
+            &format!("wide f16 widen {label} d{d}"),
+            &read(&out),
+            &want,
+            d,
+            1e-5,
+            1e-3,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Quantisation
 // ---------------------------------------------------------------------------
