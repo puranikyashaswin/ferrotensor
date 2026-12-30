@@ -4110,6 +4110,9 @@ async fn train_with_options(
         args.resume.is_some(),
         resumed_state_step,
     )?;
+    if is_root && args.resume.is_none() && args.memory_report.is_none() {
+        memory_report::remove_old(&args.out)?;
+    }
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {

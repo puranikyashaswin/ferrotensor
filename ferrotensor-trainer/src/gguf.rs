@@ -2187,9 +2187,11 @@ mod tests {
         let arch_of = |model_type: &str| {
             let mut cfg = tiny_config();
             cfg["model_type"] = model_type.into();
-            let parsed =
-                ModelLoader::config_from_bytes(Path::new("config.json"), cfg.to_string().as_bytes())
-                    .unwrap();
+            let parsed = ModelLoader::config_from_bytes(
+                Path::new("config.json"),
+                cfg.to_string().as_bytes(),
+            )
+            .unwrap();
             Arch::of(&parsed, Path::new("config.json"))
         };
         assert!(arch_of("gpt_neo").is_err());

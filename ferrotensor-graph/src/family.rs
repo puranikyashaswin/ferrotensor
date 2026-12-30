@@ -2326,10 +2326,11 @@ mod tests {
 
     #[test]
     fn phi3_partial_rotary_factor_other_than_one_is_refused() {
-        let bad = config(with(
+        let bad: Lfm2Config = serde_json::from_value(with(
             llama_config(),
             serde_json::json!({"model_type": "phi3", "partial_rotary_factor": 0.5}),
-        ));
+        ))
+        .expect("config");
         let err = family_spec(&bad)
             .expect_err("phi3 partial_rotary_factor != 1 must be refused")
             .to_string();
@@ -2338,13 +2339,14 @@ mod tests {
             "{err}"
         );
 
-        let bad_params = config(with(
+        let bad_params: Lfm2Config = serde_json::from_value(with(
             llama_config(),
             serde_json::json!({
                 "model_type": "phi3",
                 "rope_parameters": {"partial_rotary_factor": 0.25}
             }),
-        ));
+        ))
+        .expect("config");
         let err = family_spec(&bad_params)
             .expect_err("phi3 rope_parameters.partial_rotary_factor != 1 must be refused")
             .to_string();

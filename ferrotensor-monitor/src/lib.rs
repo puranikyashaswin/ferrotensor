@@ -259,7 +259,8 @@ impl App {
 
     /// Refreshes measured tracked GPU peak memory from `memory_report.json`.
     /// A sibling report beside `training_state.json` is shown only when a state
-    /// is loaded and the report is not older than that state file.
+    /// is loaded. It is older than that state in a normal run, which reports
+    /// its first steps and saves its state later.
     fn refresh_memory_report(&mut self, state_loaded: bool) {
         self.gpu_usage = None;
         self.gpu_memory_gib = None;
@@ -268,21 +269,8 @@ impl App {
         let Some((path, is_explicit)) = self.effective_memory_report_path() else {
             return;
         };
-        if !is_explicit {
-            if !state_loaded {
-                return;
-            }
-            let state_mtime = match std::fs::metadata(&self.state_path).and_then(|m| m.modified()) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-            let report_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-            if report_mtime < state_mtime {
-                return;
-            }
+        if !is_explicit && !state_loaded {
+            return;
         }
         if let Some(report) = memory_report::load_memory_report(&path) {
             let peak_mib = report.peak_bytes as f64 / (1024.0 * 1024.0);
@@ -1670,11 +1658,17 @@ mod tests {
         assert!(app.gpu_memory_peak_mib.is_none());
         assert!(app.gpu_memory_gib.is_none());
 
-        // Write training_state.json, then refresh report so report mtime >= state mtime.
+        // A run reports its first steps and saves its state after them, so
+        // the report is the older file.
+        let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&report_path)
+            .and_then(|f| f.set_modified(an_hour_ago))
+            .expect("date the report back");
         let mut state = TrainingState::new(10);
         state.step = 2;
         state.save(&state_path).expect("save training state");
-        std::fs::write(&report_path, report_json).expect("rewrite memory_report.json");
         app.on_tick();
 
         assert!(app.gpu_usage.is_none());
