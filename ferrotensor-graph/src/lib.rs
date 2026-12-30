@@ -829,11 +829,30 @@ impl Attention {
 
     /// What the layer needs from a cache in pages.
     pub(crate) fn shape(&self) -> paged::LayerShape {
+        // Every field by name: a new one does not compile until `forward_paged` applies
+        // it or this refuses it.
+        let Self {
+            q_proj: _,
+            k_proj: _,
+            v_proj: _,
+            o_proj: _,
+            n_heads,
+            head_dim,
+            num_kv_heads,
+            dropout_prob: _,
+            rope_theta: _,
+            rope_inv_freq: _,
+            q_norm: _,
+            k_norm: _,
+            window,
+            rope: _,
+            fused: _,
+        } = self;
         paged::LayerShape {
-            heads: self.n_heads,
-            kv_heads: self.num_kv_heads,
-            head_dim: self.head_dim,
-            window: self.window,
+            heads: *n_heads,
+            kv_heads: *num_kv_heads,
+            head_dim: *head_dim,
+            window: *window,
             device: 0,
             draft: false,
             page_aux_f32: 0,

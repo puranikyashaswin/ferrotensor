@@ -1805,12 +1805,33 @@ impl PagedModel for Lfm2Model {
     }
 
     fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
-        self.layers
+        // Every field by name: a new one does not compile until `forward_step` applies it
+        // or this refuses it.
+        let Self {
+            embed_tokens: _,
+            embedding_norm: _,
+            embed_positions: _,
+            layers,
+            norm_f: _,
+            lm_head: _,
+            embed_host: _,
+            architecture: _,
+            checkpoint_blocks: _,
+        } = self;
+        layers
             .iter()
-            .map(|l| match &l.op {
-                Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
-                Lfm2LayerOp::Conv(_) => {
-                    Err("the model has convolution blocks, which keep no cache".to_string())
+            .map(|block| {
+                let Lfm2Block {
+                    operator_norm: _,
+                    op,
+                    ffn_norm: _,
+                    mlp: _,
+                } = block;
+                match op {
+                    Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
+                    Lfm2LayerOp::Conv(_) => {
+                        Err("the model has convolution blocks, which keep no cache".to_string())
+                    }
                 }
             })
             .collect()
