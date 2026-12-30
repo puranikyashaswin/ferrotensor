@@ -10,10 +10,11 @@
 mod prompt_cache;
 mod template;
 
+use super::tools::{self, ReplyTools};
 use super::{
     model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Defaults,
-    IdGenerator, Job, JobSocket, ReplyIds, ReplyTransport, ServeArgs, Template,
-    CLIENT_CHECK_TOKENS,
+    IdGenerator, Job, JobSocket, ReplyTransport, ServeArgs, Template, CLIENT_CHECK_TOKENS,
+    KEEP_ALIVE,
 };
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::reply_text::stable_tail;
@@ -21,19 +22,18 @@ use crate::{unmet, Result};
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::chat_template::{
-    CallSyntax, ReplyPiece, ReplyReader, ToolForm, Value, CALL_CLOSE, CALL_OPEN,
+    CallSyntax, OfferedTools, ToolForm, Value, CALL_CLOSE, CALL_OPEN,
 };
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
+use serde_json::{Map, Value as JsonValue};
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use template::Json;
-
-pub(super) use ferrotensor_loader::chat_template::OfferedTools as Schemas;
 
 /// How the model writes a tool call.
 const CALL_FORM: ToolForm = ToolForm {
@@ -47,19 +47,12 @@ const CALL_FORM: ToolForm = ToolForm {
 /// `chat`. Above 1 the slice is one chunk.
 const PREFILL_SLICE: usize = 8;
 
-/// How long a streamed reply may stay silent while the prompt runs before
-/// the server sends an SSE comment, which clients ignore and proxies and
-/// timeouts see as life.
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
-
 /// The fields of a request body whose order matters to the template.
 #[derive(Deserialize)]
 struct Body {
     messages: Vec<Json>,
     #[serde(default)]
     tools: Option<Vec<Json>>,
-    #[serde(default)]
-    tool_choice: Option<Json>,
 }
 
 /// The tools of a request body as the reader of the reply takes them.
@@ -68,41 +61,21 @@ struct Offered {
     tools: Value,
 }
 
-/// The prompt of a request in the Qwen4 template, and the types its tools
-/// declare for their parameters.
-pub(super) fn prompt(body: &[u8]) -> ApiResult<(String, Schemas)> {
+/// The prompt of a request in the Qwen4 template, and what reads its reply.
+pub(super) fn prompt(obj: &Map<String, JsonValue>, body: &[u8]) -> ApiResult<(String, ReplyTools)> {
     let parsed: Body = serde_json::from_slice(body)
         .map_err(|e| ApiError::invalid(format!("the messages or tools are not valid: {e}")))?;
-    let choice = match &parsed.tool_choice {
-        None | Some(Json::Null) => "auto",
-        Some(Json::String(choice)) => choice.as_str(),
-        Some(Json::Object(_)) => {
-            return Err(ApiError::invalid(
-                "tool_choice object is not supported: the model cannot be held to a call; use \"auto\" or \"none\"",
-            ));
-        }
-        Some(_) => {
-            return Err(ApiError::invalid(
-                "tool_choice must be \"auto\" or \"none\"",
-            ));
-        }
-    };
-    let tools = match choice {
-        "none" => Vec::new(),
-        "auto" => parsed.tools.unwrap_or_default(),
-        other => {
-            return Err(ApiError::invalid(format!(
-                "tool_choice {other:?} is not supported: the model cannot be held to a call; use \"auto\" or \"none\""
-            )));
-        }
-    };
+    let may_call = tools::may_call(obj)?;
+    let tools = parsed.tools.filter(|_| may_call).unwrap_or_default();
     let text = template::render(&parsed.messages, &tools).map_err(ApiError::invalid)?;
-    if tools.is_empty() {
-        return Ok((text, Schemas::default()));
-    }
-    let offered: Offered = serde_json::from_slice(body)
-        .map_err(|e| ApiError::invalid(format!("the tools are not valid: {e}")))?;
-    Ok((text, Schemas::new(&offered.tools)))
+    let offered = if tools.is_empty() {
+        OfferedTools::default()
+    } else {
+        let body: Offered = serde_json::from_slice(body)
+            .map_err(|e| ApiError::invalid(format!("the tools are not valid: {e}")))?;
+        OfferedTools::new(&body.tools)
+    };
+    Ok((text, ReplyTools::new(obj, CALL_FORM, offered)?))
 }
 
 /// What a file of the prompt cache belongs to: the model files and the flags
@@ -336,80 +309,6 @@ struct Generated {
     client_gone: bool,
 }
 
-/// Adapts the reader of tool calls onto the shared OpenAI reply transport.
-struct Output<'a> {
-    transport: ReplyTransport<'a>,
-    parser: ReplyReader,
-}
-
-impl<'a> Output<'a> {
-    fn open(
-        stream: &'a mut TcpStream,
-        request: &'a ChatRequest,
-        ids: ReplyIds,
-    ) -> io::Result<Self> {
-        Ok(Self {
-            transport: ReplyTransport::open(stream, request, ids)?,
-            parser: ReplyReader::new(
-                CALL_FORM,
-                request.schemas.clone().unwrap_or_default(),
-                &request.prompt,
-            ),
-        })
-    }
-
-    fn request(&self) -> &ChatRequest {
-        self.transport.request
-    }
-
-    /// Takes the next text of the reply.
-    fn feed(&mut self, delta: &str) {
-        let pieces = self.parser.push(delta);
-        self.deliver(pieces);
-    }
-
-    fn deliver(&mut self, pieces: Vec<ReplyPiece>) {
-        for piece in pieces {
-            match piece {
-                ReplyPiece::Text(text) => {
-                    self.transport.push_text(&text);
-                }
-                ReplyPiece::Call(call) => {
-                    self.transport.push_tool_call(call.name, call.arguments);
-                }
-            }
-        }
-    }
-
-    fn stopped(&self) -> bool {
-        self.transport.stopped()
-    }
-
-    fn has_write_error(&self) -> bool {
-        self.transport.has_write_error()
-    }
-
-    fn gone(&self) -> bool {
-        self.transport.client_gone()
-    }
-
-    fn keep_alive(&mut self) {
-        self.transport.keep_alive();
-    }
-
-    fn fail(self, err: &(dyn std::error::Error + 'static)) -> io::Result<()> {
-        self.transport.fail(err, false, true)
-    }
-
-    /// Ends the reply: what the parser held back, the finish reason, usage.
-    fn finish(mut self, run: &Generated, max_new: usize) -> io::Result<()> {
-        let pieces = self.parser.finish();
-        self.deliver(pieces);
-        self.transport
-            .finish(run.timed_out, run.prompt_tokens, run.reply_tokens, max_new)
-    }
-}
-
 impl Backend {
     /// Answers one request on its connection, closes the connection, then
     /// runs the closing tokens of the reply into the model state.
@@ -550,9 +449,9 @@ impl Backend {
         ids: &[u32],
         max_new: usize,
         deadline: Option<Instant>,
-        out: &mut Output<'_>,
+        out: &mut ReplyTransport<'_>,
     ) -> Result<Generated> {
-        let request = out.request();
+        let request = out.request;
         let mut sampler = Sampler::new(
             request.temperature,
             request.top_k,
@@ -575,7 +474,7 @@ impl Backend {
                 0
             }
         };
-        let boundary = self.cache_boundary(out.request(), ids);
+        let boundary = self.cache_boundary(out.request, ids);
         if let (0, Some(end)) = (from, boundary) {
             from = self.load_prefix(&ids[..end]);
         }
@@ -633,7 +532,7 @@ impl Backend {
                 out.keep_alive();
                 last_sent = Instant::now();
             }
-            if out.gone() {
+            if out.client_gone() {
                 run.client_gone = true;
                 break;
             }
@@ -656,7 +555,7 @@ impl Backend {
             reply.push(next);
             let text = self.decode_reply(&reply)?;
             if let Some(fresh) = stable_tail(&text, emitted) {
-                out.feed(fresh);
+                out.push_text(fresh);
                 emitted += fresh.len();
             }
             if out.stopped() {
@@ -664,7 +563,7 @@ impl Backend {
             } else if deadline.is_some_and(|at| Instant::now() >= at) {
                 run.timed_out = true;
             } else if out.has_write_error()
-                || (reply.len().is_multiple_of(CLIENT_CHECK_TOKENS) && out.gone())
+                || (reply.len().is_multiple_of(CLIENT_CHECK_TOKENS) && out.client_gone())
             {
                 run.client_gone = true;
             }
@@ -679,7 +578,7 @@ impl Backend {
         }
         let text = self.decode_reply(&reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
-            out.feed(rest);
+            out.push_text(rest);
         }
         run.reply_tokens = reply.len();
         run.decode = decode_start.elapsed();
@@ -697,12 +596,12 @@ impl Backend {
         let room = self.positions - ids.len() - CLOSING_TOKENS;
         let max_new = request.max_tokens.min(room);
         let deadline = Instant::now().checked_add(self.timeout);
-        let mut out = Output::open(stream, request, self.ids.next())?;
+        let mut out = ReplyTransport::open(stream, request, self.ids.next())?;
         let run = match self.generate(&ids, max_new, deadline, &mut out) {
             Ok(run) => run,
             Err(e) => {
                 self.reset_state();
-                return out.fail(e.as_ref());
+                return out.fail(e.as_ref(), false, true);
             }
         };
         let tokens_per_second = (run.reply_tokens > 0)
@@ -721,7 +620,7 @@ impl Backend {
         if run.client_gone {
             return Ok(());
         }
-        out.finish(&run, max_new)
+        out.finish(run.timed_out, run.prompt_tokens, run.reply_tokens, max_new)
     }
 }
 
@@ -785,7 +684,7 @@ mod tests {
             request.prompt,
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
-        assert_eq!(request.schemas, Some(Schemas::default()));
+        assert_eq!(request.tools.unwrap().offered, OfferedTools::default());
     }
 
     #[test]
@@ -798,11 +697,11 @@ mod tests {
         assert!(request
             .prompt
             .contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\""));
-        assert_ne!(request.schemas, Some(Schemas::default()));
+        assert_ne!(request.tools.unwrap().offered, OfferedTools::default());
         let none =
             ChatRequest::parse(with(r#","tool_choice":"none""#).as_bytes(), &defaults()).unwrap();
         assert!(!none.prompt.contains("# Tools"));
-        assert_eq!(none.schemas, Some(Schemas::default()));
+        assert_eq!(none.tools.unwrap().offered, OfferedTools::default());
     }
 
     #[test]

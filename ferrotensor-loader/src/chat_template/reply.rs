@@ -207,6 +207,12 @@ impl ReplyReader {
         self.ended
     }
 
+    /// Whether the text so far ends inside a call.
+    #[must_use]
+    pub fn in_call(&self) -> bool {
+        matches!(self.place, Place::Tagged(_) | Place::Untagged { .. })
+    }
+
     /// Takes the next text of the reply and returns what is ready.
     pub fn push(&mut self, text: &str) -> Vec<ReplyPiece> {
         let mut pieces = Vec::new();

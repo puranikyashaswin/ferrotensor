@@ -16,6 +16,7 @@ use clap::Args;
 use ferrotensor_backend::KernelTiming;
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::KvCacheDtype;
+use ferrotensor_loader::chat_template::{ReplyPiece, ReplyReader};
 use ferrotensor_loader::{ChatTemplate, Sampler};
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, Read, Write};
@@ -26,6 +27,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tools::{ModelTemplate, ReplyTools};
 
 /// Chat requests that may wait in one-at-a-time mode; one more gets a 503.
 const QUEUE_DEPTH: usize = 16;
@@ -50,11 +52,16 @@ const DRAIN_BYTES: usize = 64 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// The fewest KV cache positions a new cache holds.
 const MIN_CACHE_POSITIONS: usize = 512;
+/// How long a stream may stay silent while the prompt runs or a tool call is held back
+/// before the server sends an SSE comment, which clients ignore and proxies and timeouts
+/// see as life.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
 
 mod many;
 mod qwen4;
+mod tools;
 
 /// Options for `ferrotensor serve`.
 #[derive(Args, Debug)]
@@ -121,8 +128,8 @@ pub struct ServeArgs {
 enum Template {
     /// Auto-detected chat template (ChatML, Llama 3, Zephyr or Mistral).
     Chat(ChatTemplate),
-    /// The model's own released Jinja chat template, held by its tokenizer.
-    Model(Arc<ferrotensor_loader::Tokenizer>),
+    /// The model's own released Jinja chat template.
+    Model(Arc<ModelTemplate>),
     /// The chat template of Qwen4, with tools.
     Qwen4,
 }
@@ -226,7 +233,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         (
             None,
             "model",
-            Template::Model(Arc::new(base.tokenizer.clone())),
+            Template::Model(Arc::new(ModelTemplate::new(base.tokenizer.clone()))),
         )
     } else if let Some(t) = base.tokenizer.chat_template() {
         (Some(t), t.name(), Template::Chat(t))
@@ -243,6 +250,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     defaults.template = serve_template;
     let (name, template) = (model_name(&args.model.model), chat_template);
     eprintln!("chat template: {template_label}");
+    if let Template::Model(model) = &defaults.template {
+        eprintln!("{}", model.tools_line());
+    }
     let fallback = many::try_run(&args, &base, &model, template, &name, defaults, listener)?;
     let Some((listener, defaults, reason)) = fallback else {
         return Ok(());
@@ -596,8 +606,8 @@ struct ChatRequest {
     stop: Vec<String>,
     stream: bool,
     include_usage: bool,
-    /// The types the tools of the request declare, for a Qwen4 reply.
-    schemas: Option<qwen4::Schemas>,
+    /// How to read the tool calls of the reply; `None` when it can have none.
+    tools: Option<ReplyTools>,
 }
 
 /// A field of `obj` that is present and not `null`.
@@ -806,13 +816,17 @@ fn check_common_unsupported_fields(obj: &Map<String, Value>) -> ApiResult<Option
     }
 }
 
-/// Rejects `tools` and `tool_choice` on models whose prompt template cannot
-/// carry tool definitions.
+/// Rejects `tools` and `tool_choice` on models without a chat template of their own:
+/// the built-in ones cannot carry tool definitions.
 fn check_chat_without_tools(obj: &Map<String, Value>) -> ApiResult<()> {
     if let Some(tools) = field(obj, "tools") {
         match tools.as_array() {
             Some(items) if items.is_empty() => {}
-            Some(_) => return Err(ApiError::invalid("tools is not supported by this model")),
+            Some(_) => {
+                return Err(ApiError::invalid(
+                    "tools is not supported by this model: it has no chat template of its own",
+                ))
+            }
             None => return Err(ApiError::invalid("tools must be an array")),
         }
     }
@@ -848,21 +862,23 @@ impl ChatRequest {
             .filter(|messages| !messages.is_empty())
             .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
         let response_format_type = check_common_unsupported_fields(obj)?;
-        let (prompt, schemas) = match &defaults.template {
+        let (prompt, tools) = match &defaults.template {
             Template::Chat(t) => {
                 check_chat_without_tools(obj)?;
                 reject_non_text_response_format(response_format_type)?;
                 (format_chat_prompt(*t, messages)?, None)
             }
-            Template::Model(tok) => {
-                check_chat_without_tools(obj)?;
+            Template::Model(model) => {
                 reject_non_text_response_format(response_format_type)?;
-                (format_model_prompt(tok, messages)?, None)
+                match tools::prompt(model, obj, messages, body)? {
+                    Some(prompt_and_tools) => prompt_and_tools,
+                    None => (format_model_prompt(&model.tokenizer, messages)?, None),
+                }
             }
             Template::Qwen4 => {
                 reject_non_text_response_format(response_format_type)?;
-                let (prompt, schemas) = qwen4::prompt(body)?;
-                (prompt, Some(schemas))
+                let (prompt, tools) = qwen4::prompt(obj, body)?;
+                (prompt, Some(tools))
             }
         };
         let max_tokens = match (
@@ -904,7 +920,7 @@ impl ChatRequest {
             stop: stop_strings(field(obj, "stop"))?,
             stream,
             include_usage,
-            schemas,
+            tools,
         })
     }
 }
@@ -1341,9 +1357,13 @@ struct ReplyTransport<'a> {
     request: &'a ChatRequest,
     ids: ReplyIds,
     filter: StopFilter,
+    reader: Option<ReplyReader>,
     text: String,
     calls: Vec<ToolCallRecord>,
     stream_started: bool,
+    /// When the client last got something, and how long it may then wait.
+    last_sent: Instant,
+    keep_alive_after: Duration,
     write_error: Option<io::Error>,
 }
 
@@ -1365,9 +1385,12 @@ impl<'a> ReplyTransport<'a> {
             request,
             ids,
             filter: StopFilter::new(&request.stop),
+            reader: request.tools.as_ref().map(|t| t.reader(&request.prompt)),
             text: String::new(),
             calls: Vec::new(),
             stream_started: false,
+            last_sent: Instant::now(),
+            keep_alive_after: KEEP_ALIVE,
             write_error: None,
         }
     }
@@ -1393,13 +1416,39 @@ impl<'a> ReplyTransport<'a> {
                 self.write_error = Some(e);
                 return true;
             }
+            self.last_sent = Instant::now();
         }
         false
     }
 
+    /// Takes the next text of the model: the answer goes out as it comes, a tool call
+    /// once it is whole. Returns `true` if a socket write failed.
+    fn push_text(&mut self, delta: &str) -> bool {
+        let Some(reader) = &mut self.reader else {
+            return self.push_answer(delta);
+        };
+        let pieces = reader.push(delta);
+        self.push_pieces(pieces);
+        if self.last_sent.elapsed() >= self.keep_alive_after {
+            self.keep_alive();
+        }
+        self.has_write_error()
+    }
+
+    fn push_pieces(&mut self, pieces: Vec<ReplyPiece>) {
+        for piece in pieces {
+            match piece {
+                ReplyPiece::Text(text) => {
+                    self.push_answer(&text);
+                }
+                ReplyPiece::Call(call) => self.push_tool_call(call.name, call.arguments),
+            }
+        }
+    }
+
     /// Feeds text through the stop filter and emits or buffers the safe piece.
     /// Returns `true` if a socket write failed on this call.
-    fn push_text(&mut self, delta: &str) -> bool {
+    fn push_answer(&mut self, delta: &str) -> bool {
         let piece = self.filter.push(delta);
         if piece.is_empty() {
             return false;
@@ -1413,7 +1462,8 @@ impl<'a> ReplyTransport<'a> {
         }
     }
 
-    /// Records a parsed tool call and streams its delta when streaming.
+    /// Records a tool call. A stream gets its name first and then its arguments, as
+    /// clients of the API expect.
     fn push_tool_call(&mut self, name: String, arguments: String) {
         if self.filter.stopped {
             return;
@@ -1421,14 +1471,17 @@ impl<'a> ReplyTransport<'a> {
         let index = self.calls.len();
         let id = format!("{}_{index}", self.ids.id.replacen("chatcmpl-", "call_", 1));
         if self.request.stream {
-            let delta = json!({"tool_calls": [{
+            let begun = json!({
                 "index": index,
                 "id": id,
                 "type": "function",
-                "function": {"name": name, "arguments": arguments},
-            }]});
-            let event = chunk_json(&self.ids, &delta, None);
-            self.send_event(&event);
+                "function": {"name": name, "arguments": ""},
+            });
+            let filled = json!({"index": index, "function": {"arguments": arguments}});
+            for piece in [begun, filled] {
+                let event = chunk_json(&self.ids, &json!({"tool_calls": [piece]}), None);
+                self.send_event(&event);
+            }
         }
         self.calls.push(ToolCallRecord {
             id,
@@ -1437,8 +1490,10 @@ impl<'a> ReplyTransport<'a> {
         });
     }
 
+    /// Whether the reply is over for the client: a stop string came, or the one call
+    /// that was allowed.
     fn stopped(&self) -> bool {
-        self.filter.stopped
+        self.filter.stopped || self.reader.as_ref().is_some_and(ReplyReader::ended)
     }
 
     fn has_write_error(&self) -> bool {
@@ -1464,6 +1519,7 @@ impl<'a> ReplyTransport<'a> {
             if let Err(e) = sent {
                 self.write_error = Some(e);
             }
+            self.last_sent = Instant::now();
         }
     }
 
@@ -1503,12 +1559,20 @@ impl<'a> ReplyTransport<'a> {
         completion_tokens: usize,
         max_new: usize,
     ) -> io::Result<()> {
+        let mut cut_call = false;
+        if let Some(mut reader) = self.reader.take() {
+            let in_call = reader.in_call();
+            let pieces = reader.finish();
+            cut_call = in_call && !matches!(pieces.last(), Some(ReplyPiece::Call(_)));
+            self.push_pieces(pieces);
+        }
         let tail = self.filter.finish();
         if let Some(io_error) = self.write_error.take() {
             return Err(io_error);
         }
-        let reason = if self.calls.is_empty() {
-            finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new)
+        let plain = finish_reason(self.filter.stopped, timed_out, completion_tokens, max_new);
+        let reason = if self.calls.is_empty() || (cut_call && plain == "length") {
+            plain
         } else {
             "tool_calls"
         };
@@ -1643,7 +1707,9 @@ impl Engine<'_> {
             Ok(prepared) => prepared,
             Err(error) => return send_api_error(stream, &error),
         };
-        prompt.stop_text.clone_from(&request.stop);
+        if request.tools.is_none() {
+            prompt.stop_text.clone_from(&request.stop);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         prompt.cancel = Some(Arc::clone(&cancel));
         let mut transport = ReplyTransport::open(stream, request, self.ids.next())?;
@@ -1735,7 +1801,8 @@ impl ReplyTokenGuard {
         if !self.client_gone
             && !transport.has_write_error()
             && !delta.is_empty()
-            && transport.push_text(delta)
+            // The generation knows the stop strings itself, but not where a call ends.
+            && (transport.push_text(delta) || (transport.reader.is_some() && transport.stopped()))
         {
             self.cancel.store(true, Ordering::Relaxed);
         }
@@ -1877,7 +1944,7 @@ mod tests {
                 stop: Vec::new(),
                 stream: false,
                 include_usage: false,
-                schemas: None,
+                tools: None,
             }
         );
     }
@@ -2928,7 +2995,7 @@ mod tests {
             Some(&cfg.to_string()),
         )?;
         let mut defs = defaults();
-        defs.template = Template::Model(Arc::new(tok));
+        defs.template = Template::Model(Arc::new(ModelTemplate::new(tok)));
         let body = r#"{"messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
         let req = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
         assert_eq!(req.prompt, "[SYS]Be brief.[/SYS][USR]Hi[/USR][AST]");
@@ -2942,7 +3009,7 @@ mod tests {
             tok_json,
             Some(&dev_cfg.to_string()),
         )?;
-        defs.template = Template::Model(Arc::new(tok_dev));
+        defs.template = Template::Model(Arc::new(ModelTemplate::new(tok_dev)));
         let req_dev = ChatRequest::parse(body.as_bytes(), &defs).map_err(|e| e.message)?;
         assert_eq!(req_dev.prompt, "[DEV]Be brief.[/DEV][USR]Hi[/USR][AST]");
         Ok(())

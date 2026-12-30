@@ -427,10 +427,11 @@ fn order_tool_results(messages: &[Json]) -> Vec<&Json> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::super::{Schemas, CALL_FORM};
+    use super::super::CALL_FORM;
     use super::*;
     use ferrotensor_loader::chat_template::{
-        ReplyPiece as Piece, ReplyReader, ToolCall, Value, CALL_CLOSE, CALL_OPEN,
+        OfferedTools as Schemas, ReplyPiece as Piece, ReplyReader, ToolCall, Value, CALL_CLOSE,
+        CALL_OPEN,
     };
 
     fn list(text: &str) -> Vec<Json> {
