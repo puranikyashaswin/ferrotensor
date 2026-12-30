@@ -2607,6 +2607,7 @@ fn earliest_stop_text(text: &str, stops: &[String]) -> Option<usize> {
 }
 
 /// What [`generate_tokens`] did.
+#[derive(Default)]
 struct Decoded {
     new_tokens: usize,
     /// Prompt tokens taken from the cache rather than run.
@@ -2691,9 +2692,8 @@ async fn generate_tokens_with(
                 cb = coop_overflows_before(base).await?;
             }
             loop {
-                drop(no_grad(|| {
-                    c.feed(base, model, &prompt.ids[from..from + chunk])
-                }));
+                let ids = &prompt.ids[from..from + chunk];
+                drop(no_grad(|| c.feed(base, model, ids)));
                 base.ctx.try_synchronize()?;
                 let Some(g) = coop_overflow_fallback(base, cb).await? else {
                     break;
@@ -2703,15 +2703,11 @@ async fn generate_tokens_with(
             }
             if on_step.as_deref_mut().is_some_and(|f| !f(None)) {
                 return Ok(Decoded {
-                    new_tokens: 0,
                     cached_tokens,
                     prefill: start.elapsed(),
                     after_prefill: profile_report::GpuMark::now(&base.ctx),
-                    decode_steps: 0,
-                    decode: Duration::ZERO,
-                    draft_proposed: 0,
-                    draft_accepted: 0,
                     f16_overflows,
+                    ..Default::default()
                 });
             }
         }

@@ -1772,7 +1772,7 @@ mod tests {
 
     // --- flags -------------------------------------------------------------
 
-    fn serve_args(flags: &[&str]) -> ServeArgs {
+    pub(super) fn serve_args(flags: &[&str]) -> ServeArgs {
         use clap::Parser;
         let args = ["ferrotensor", "serve", "--model", "m"].into_iter();
         let cli = crate::Cli::try_parse_from(args.chain(flags.iter().copied())).expect("parse");

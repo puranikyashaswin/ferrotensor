@@ -804,11 +804,9 @@ pub(crate) fn parse_nvidia_smi_for(
             hits.push(card);
         }
     }
-    if all.is_empty() {
-        return Err("nvidia-smi listed no GPU".into());
-    }
     let g = if hits.is_empty() { &all } else { &hits };
-    let tot = g.iter().map(|c| c.1).min().unwrap_or(0);
+    let min = g.iter().map(|c| c.1).min();
+    let tot = min.ok_or("nvidia-smi listed no GPU")?;
     Ok((tot, (g.len() == 1).then_some(g[0].0)))
 }
 

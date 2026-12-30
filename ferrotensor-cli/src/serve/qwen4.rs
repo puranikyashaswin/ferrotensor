@@ -247,6 +247,7 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     let addr = listener.local_addr()?;
     let (shared, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
+    eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
     let mut backend = Backend {
         ctx,

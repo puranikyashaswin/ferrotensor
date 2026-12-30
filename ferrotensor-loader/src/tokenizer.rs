@@ -3689,10 +3689,8 @@ mod tests {
             };
             let mut a = Sampler::new(t, k, p, Some(7));
             let mut b = Sampler::new(t, k, p, Some(7));
-            for _ in 0..8 {
-                let got = a.sample_top(&row, 6).unwrap_or_else(|| a.sample(&l));
-                assert_eq!(got, b.sample(&l));
-            }
+            let top = |s: &mut Sampler| s.sample_top(&row, 6).unwrap_or_else(|| s.sample(&l));
+            assert!((0..8).all(|_| top(&mut a) == b.sample(&l)));
         }
     }
 }

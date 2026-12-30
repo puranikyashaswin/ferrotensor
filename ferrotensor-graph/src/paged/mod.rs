@@ -20,7 +20,7 @@ use crate::KVCacheLayer;
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, PagedRows, UnifiedTensor, WgpuContext, PAGE};
 #[cfg(test)]
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// What the attention of a layer needs from its cache.
@@ -180,7 +180,7 @@ struct PagedCache {
     /// Optional auxiliary per-page `f32` tensor for each pool, by column.
     aux_pools: Vec<Vec<Option<UnifiedTensor>>>,
     #[cfg(test)]
-    fail_next: AtomicU8,
+    fail_copy: AtomicBool,
 }
 
 impl PagedCache {
@@ -193,7 +193,7 @@ impl PagedCache {
             pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             aux_pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             #[cfg(test)]
-            fail_next: AtomicU8::new(0),
+            fail_copy: AtomicBool::new(false),
             layout,
         }
     }
@@ -217,16 +217,6 @@ impl PagedCache {
             usize::try_from(most / page).unwrap_or(usize::MAX)
         };
         self.layout.pools.iter().map(of).collect()
-    }
-
-    #[cfg(test)]
-    fn fail_with_oom(ctx: &WgpuContext, fail_next: &AtomicU8, code: u8) -> bool {
-        let hit = fail_next.compare_exchange(code, 0, Relaxed, Relaxed);
-        if hit.is_ok() {
-            let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
-            drop(UnifiedTensor::empty(ctx, &[n]));
-        }
-        hit.is_ok()
     }
 
     /// Gives every pool `pages` pages where that is more than it has, leaving
@@ -262,9 +252,7 @@ impl PagedCache {
                 if pool.get(column).is_some_and(|l| l.key.shape[0] >= pages) {
                     continue;
                 }
-                let make_pair = || {
-                    #[cfg(test)]
-                    Self::fail_with_oom(ctx, &self.fail_next, 1);
+                let pair = || {
                     (
                         KVCacheLayer {
                             key: make(),
@@ -273,7 +261,7 @@ impl PagedCache {
                         make_aux(),
                     )
                 };
-                let (new, new_aux) = ctx.catch_errors(make_pair).inspect_err(|_| {
+                let (new, new_aux) = ctx.catch_errors(pair).inspect_err(|_| {
                     if was_empty {
                         pool.clear();
                         aux_pool.clear();
@@ -305,7 +293,9 @@ impl PagedCache {
     fn copy(&self, engine: &ComputeEngine, copies: &[PageCopy]) {
         let ctx = &self.ctx;
         #[cfg(test)]
-        if Self::fail_with_oom(ctx, &self.fail_next, 2) {
+        if self.fail_copy.swap(false, Relaxed) {
+            let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
+            drop(UnifiedTensor::empty(ctx, &[n]));
             return;
         }
         for copy in copies {
@@ -1189,23 +1179,25 @@ mod tests {
         assert!(big_cache.advance(&mut big_seq, &prompt).is_err());
         big_cache.finish(big_seq);
 
-        // Failed growth/copy clear the pool and clamp caps; release_pages drops GPU buffers.
+        // Real wgpu grow/copy errors clear pool and clamp caps; release_pages drops GPU buffers.
         let mut lim = *big_cache.limits();
         lim.context = PAGE * 4;
         let mut gc = Conversations::new(&model, &engine, lim).expect("cache");
-        let mut s1 = Some(gc.begin(&engine, &prompt, PAGE).expect("b1").sequence);
+        let s1 = gc.begin(&engine, &prompt, PAGE).expect("b1").sequence;
         let q = [5u32, 6, 7, 8];
-        for code in [1u8, 2] {
-            drop(UnifiedTensor::empty(&ctx, &[64]));
-            assert!(ctx.pool.pooled_bytes() > 0);
-            gc.cache.fail_next.store(code, super::Relaxed);
-            let r = gc.begin(&engine, &q, PAGE);
-            assert!(matches!(r, Err(super::Refused::Later)));
-            assert_eq!((gc.caps.as_slice(), ctx.pool.pooled_bytes()), (&[1][..], 0));
-            if let Some(s) = s1.take() {
-                gc.finish(s);
-            }
-        }
+        let over =
+            (ctx.device.limits().max_buffer_size / (gc.cache.page_bytes()[0] / 2) + 2) as usize;
+        (gc.caps, gc.limits.context) = (vec![over], over * PAGE);
+        drop(UnifiedTensor::empty(&ctx, &[64]));
+        assert!(ctx.pool.pooled_bytes() > 0);
+        let r = gc.begin(&engine, &q, (over - 1) * PAGE);
+        assert!(matches!(r, Err(super::Refused::TooLong(_))));
+        assert_eq!((gc.caps.as_slice(), ctx.pool.pooled_bytes()), (&[1][..], 0));
+        gc.finish(s1);
+        drop(UnifiedTensor::empty(&ctx, &[64]));
+        gc.cache.fail_copy.store(true, super::Relaxed);
+        let r2 = gc.begin(&engine, &q, PAGE);
+        assert!(matches!(r2, Err(super::Refused::Later)) && ctx.pool.pooled_bytes() == 0);
         let s2 = gc.begin(&engine, &q, PAGE).expect("b2").sequence;
         assert!(!gc.release_pages());
         gc.finish(s2);
