@@ -605,6 +605,8 @@ impl Backend {
                 PREFILL_SLICE
             };
             let chunk = &ids[at..(at + width).min(stop)];
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx, &self.engine);
             // Only the end of the prompt needs logits; the chunks before it
             // run for their state.
             if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
@@ -622,8 +624,6 @@ impl Backend {
             at += chunk.len();
             self.watcher
                 .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
-            #[cfg(test)]
-            super::refuse_when_due(&self.ctx);
             // Before the state goes into a file and a token of it to the client.
             errors.read()?;
             if Some(at) == save_at {
@@ -677,13 +677,13 @@ impl Backend {
             if cancelled || run.timed_out || run.client_gone {
                 break;
             }
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx, &self.engine);
             // Every token is stepped, the last one too, so that the state
             // holds the whole reply when the turn ends.
             logits = self.model.step(&self.ctx, &self.engine, next)?;
             self.history.push(next);
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
-            #[cfg(test)]
-            super::refuse_when_due(&self.ctx);
             errors.read()?;
         }
         let text = self.decode_reply(&reply)?;
@@ -762,7 +762,15 @@ mod tests {
         };
         let states = std::env::temp_dir().join(format!("ft-states-{}", std::process::id()));
         let files = || std::fs::read_dir(&states).map_or(0, Iterator::count);
-        let mut args = super::super::tests::serve_args(&["--prompt-cache-min-tokens", "1"]);
+        let flags = [
+            "--prompt-cache-min-tokens",
+            "1",
+            "--expert-slots",
+            "4",
+            "--prefill-chunk",
+            "64",
+        ];
+        let mut args = super::super::tests::serve_args(&flags);
         (args.model.model, args.qwen4.context) = (model.into(), 256);
         args.prompt_cache = Some(states.clone());
         let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
@@ -778,7 +786,8 @@ mod tests {
         let good = hello(0);
         assert!(good.0 == 200 && !good.1.is_empty());
         std::fs::remove_dir_all(&states).unwrap();
-        // At the first piece of the prompt, before its state is saved, then at the first word.
+        // In the piece of the prompt whose state is saved, then in the step after the first word,
+        // which has one piece of the prompt in front of it.
         assert_eq!((hello(1).0, files()), (500, 0));
         assert_eq!((hello(0), files()), (good.clone(), 1));
         assert_eq!((hello(2).0, hello(0)), (500, good));

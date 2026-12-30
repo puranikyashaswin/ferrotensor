@@ -14,6 +14,8 @@ use crate::{
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
+#[cfg(test)]
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::KvCacheDtype;
 use ferrotensor_loader::{ChatTemplate, Sampler};
@@ -1545,13 +1547,14 @@ thread_local! {
     static REFUSE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts a step of a test, and asks for more than the device gives at the one that shall fail.
+/// Counts a step of a test. The one that shall fail gets a buffer that the device refuses among
+/// its commands, which wgpu then drops as a whole.
 #[cfg(test)]
-fn refuse_when_due(ctx: &ferrotensor_backend::WgpuContext) {
-    let steps = REFUSE_AT.replace(REFUSE_AT.get().saturating_sub(1));
-    if steps == 1 {
+fn refuse_when_due(ctx: &ferrotensor_backend::WgpuContext, engine: &ComputeEngine) {
+    if REFUSE_AT.replace(REFUSE_AT.get().saturating_sub(1)) == 1 {
         let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
-        drop(ferrotensor_backend::UnifiedTensor::empty(ctx, &[too_large]));
+        let [refused, given] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
+        engine.copy_tensor_slice(ctx, &refused, 0, &given, 0, 4);
     }
 }
 
@@ -1672,6 +1675,8 @@ impl Engine<'_> {
         let base = self.base;
         let (mut errors, mut fault) = (base.ctx.watch_errors(), None);
         self.ensure_cache(prompt.ids.len().saturating_add(max_new));
+        #[cfg(test)]
+        refuse_when_due(&base.ctx, &base.engine);
         let mut sampler = Sampler::new(
             request.temperature,
             request.top_k,
@@ -1693,7 +1698,7 @@ impl Engine<'_> {
             0,
             |delta| {
                 #[cfg(test)]
-                refuse_when_due(&base.ctx);
+                refuse_when_due(&base.ctx, &base.engine);
                 // The text of a step that failed must not go out.
                 fault = fault.take().or_else(|| errors.read().err());
                 if fault.is_some() {
@@ -2740,11 +2745,10 @@ mod tests {
             ask(step, request, |job| pollster::block_on(engine.answer(job)))
         };
         let good = hello(0, false);
-        assert_eq!(
-            (good.0, hello(3, false).0, hello(0, false)),
-            (200, 500, good.clone())
-        );
-        let (_, streamed) = hello(3, true);
+        assert_eq!(good.0, 200);
+        // While the prompt is read, then in the middle of the reply.
+        assert_eq!((hello(1, false).0, hello(0, false)), (500, good.clone()));
+        let (_, streamed) = hello(4, true);
         assert!(streamed.contains("\"error\"") && streamed.matches("\"content\":").count() < 3);
         assert_eq!(hello(0, false), good);
     }
