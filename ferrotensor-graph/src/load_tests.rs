@@ -1679,3 +1679,34 @@ fn head_counts_that_do_not_fit_the_weights_are_refused() {
         assert!(error.contains(tensor) && error.contains(key), "{error}");
     }
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn alibi_table_for_longer_sequence_grows_and_is_shared() {
+    let gpu = gpu();
+    for heads in [4usize, 6] {
+        let alibi = crate::Alibi::new(&gpu.ctx, heads, crate::ALIBI_DEFAULT_POSITIONS);
+        let cloned = alibi.clone();
+
+        let short = alibi.table_for(&gpu.ctx, 2);
+        let exact = alibi.table_for(&gpu.ctx, 2048);
+        assert_eq!(short.shape, [1, heads, 1, 2048]);
+        assert_eq!(exact.shape, [1, heads, 1, 2048]);
+        assert!(std::ptr::eq(short.buffer(), exact.buffer()));
+
+        let grown = alibi.table_for(&gpu.ctx, 2049);
+        assert_eq!(grown.shape, [1, heads, 1, 4096]);
+        assert!(!std::ptr::eq(grown.buffer(), exact.buffer()));
+        let vals = pollster::block_on(grown.to_vec(&gpu.ctx)).expect("readback");
+        assert_eq!(vals.len(), heads * 4096);
+        for (h, &slope) in alibi.slopes().iter().enumerate() {
+            for k in 0..4096 {
+                assert_eq!(vals[h * 4096 + k], slope * k as f32, "head {h}, key {k}");
+            }
+        }
+
+        let reused = cloned.table_for(&gpu.ctx, 2050);
+        assert_eq!(reused.shape, [1, heads, 1, 4096]);
+        assert!(std::ptr::eq(grown.buffer(), reused.buffer()));
+    }
+}

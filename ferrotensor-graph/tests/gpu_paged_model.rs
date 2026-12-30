@@ -26,7 +26,7 @@ use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::paged::{
     CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Step, Wanted,
 };
-use ferrotensor_graph::{Attention, Linear, RMSNorm};
+use ferrotensor_graph::{Alibi, Attention, Linear, RMSNorm, ALIBI_DEFAULT_POSITIONS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -580,6 +580,12 @@ fn a_model_that_the_page_path_does_not_model_is_refused_by_name() {
     attentions(&mut partial)
         .skip(LAYERS - 1)
         .for_each(|a| a.rotary_dim = a.head_dim / 2);
+    let mut alibi = build();
+    let table = Alibi::new(&gpu.ctx, HEADS, ALIBI_DEFAULT_POSITIONS);
+    attentions(&mut alibi).for_each(|a| {
+        a.rope = false;
+        a.alibi = Some(table.clone());
+    });
     for (name, model) in [
         ("embedding_multiplier", build().with_embedding_scale(12.0)),
         ("logits_scaling", build().with_logits_scale(0.125)),
@@ -587,6 +593,7 @@ fn a_model_that_the_page_path_does_not_model_is_refused_by_name() {
         ("attention_multiplier", attention),
         ("use_parallel_residual", parallel),
         ("rotary_pct", partial),
+        ("ALiBi position biases", alibi),
     ] {
         let limits = CacheLimits {
             bytes: 1 << 20,

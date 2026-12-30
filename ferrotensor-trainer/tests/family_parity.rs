@@ -11,8 +11,12 @@
 //! attention buffers), GPT-NeoX (LayerNorm, partial RoPE, parallel and
 //! sequential residuals, head-interleaved `query_key_value`, `attention.dense`,
 //! a plain GELU MLP, untied `embed_out.weight` and the three unread attention
-//! buffers) and OPT (LayerNorm, learned positions with fixed offset 2, no
-//! RoPE, a plain ReLU MLP).
+//! buffers), BLOOM (LayerNorm including
+//! `word_embeddings_layernorm`, ALiBi position biases with power-of-two and
+//! non-power-of-two head counts, head-interleaved `query_key_value`,
+//! `self_attention.dense`, a plain GELU MLP and a tied head) and OPT
+//! (LayerNorm, learned positions with fixed offset 2, no RoPE, a plain ReLU
+//! MLP).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -93,6 +97,18 @@ const GPT_NEO_LINEARS: &[&str] = &[
 /// projections `dense_h_to_4h` and `dense_4h_to_h`; the model keeps
 /// `query_key_value` as three projections.
 const GPT_NEOX_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.dense",
+    "mlp.dense_h_to_4h",
+    "mlp.dense_4h_to_h",
+];
+
+/// BLOOM names its attention output projection `dense` and its plain MLP
+/// projections `dense_h_to_4h` and `dense_4h_to_h`; the model keeps
+/// `query_key_value` as three projections.
+const BLOOM_LINEARS: &[&str] = &[
     "self_attn.q_proj",
     "self_attn.k_proj",
     "self_attn.v_proj",
@@ -207,6 +223,14 @@ fn disable_parallel_residual(model: &mut Lfm2Model) {
 fn enable_parallel_residual(model: &mut Lfm2Model) {
     for layer in &mut model.layers {
         layer.parallel_residual = true;
+    }
+}
+
+fn drop_alibi(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+            attn.alibi = None;
+        }
     }
 }
 
@@ -419,6 +443,44 @@ const GPT_NEOX_SEQUENTIAL: Family = Family {
     ..GPT_NEOX
 };
 
+/// BLOOM: LayerNorm with bias (including `word_embeddings_layernorm`), ALiBi
+/// position biases with 4 heads (power of two), biases on every projection, a
+/// plain GELU MLP and a tied head. The control removes the ALiBi table.
+const BLOOM: Family = Family {
+    name: "bloom",
+    linears: BLOOM_LINEARS,
+    // `dense` matches all three dense projections; `self_attention.dense`
+    // selects the output projection only.
+    lora_targets: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "self_attention.dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    vocab: 96,
+    biased: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_alibi,
+    unread: &[],
+};
+
+/// BLOOM with 6 heads (`hidden_size = 96`, `head_dim = 16`), which takes the
+/// non-power-of-two ALiBi slope formula.
+const BLOOM_SIX_HEADS: Family = Family {
+    name: "bloom_six_heads",
+    ..BLOOM
+};
+
 /// OPT: biases on every projection, learned positions with fixed offset 2
 /// instead of RoPE, and a plain ReLU MLP. The control drops the offset.
 const OPT: Family = Family {
@@ -579,9 +641,10 @@ fn logits_match_transformers(family: &Family) {
     }
     assert_eq!(windows, family.windows, "attention window of each layer");
     // The output head, tied to the embeddings or a checkpoint tensor of its own.
+    let config = ModelLoader::load_config(fixture.dir.join("model/config.json")).expect("config");
     assert_eq!(
         (model.lm_head.in_features(), model.lm_head.out_features()),
-        (64, family.vocab)
+        (config.hidden_size, family.vocab)
     );
 
     let (shape, expected) = fixture.expected("logits");
@@ -810,6 +873,8 @@ family!(gpt2, GPT2);
 family!(gpt_neo, GPT_NEO);
 family!(gpt_neox, GPT_NEOX);
 family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
+family!(bloom, BLOOM);
+family!(bloom_six_heads, BLOOM_SIX_HEADS);
 family!(opt, OPT);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -1397,4 +1462,109 @@ fn gpt_neox_takes_no_fused_projections_or_fused_decode_path() {
         REFERENCE_TOL,
         "GPT-NeoX cached decoding",
     );
+}
+
+/// BLOOM uses ALiBi position biases, no RoPE, biases on every projection and
+/// no gate projection, so neither `enable_fused_projections` nor
+/// `enable_fused_decode` builds any group: forcing the fused mode builds none,
+/// the training forward still matches transformers, and cached decoding
+/// without a gradient still matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn bloom_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(BLOOM.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    assert!(
+        model.embedding_norm.is_some(),
+        "BLOOM must load word_embeddings_layernorm"
+    );
+    for layer in &model.layers {
+        let Lfm2LayerOp::Attention(attn) = &layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert!(attn.alibi.is_some(), "BLOOM must load ALiBi biases");
+    }
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "BLOOM has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "BLOOM training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "BLOOM has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "BLOOM cached decoding");
+}
+
+/// Cached BLOOM decoding past `ALIBI_DEFAULT_POSITIONS` (2048) matches a full
+/// pass over the same sequence for both power-of-two (4 heads) and
+/// non-power-of-two (6 heads) ALiBi slopes, so growing the stored table keeps
+/// the same logits.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn bloom_decodes_past_the_stored_alibi_table() {
+    for name in [BLOOM.name, BLOOM_SIX_HEADS.name] {
+        let Some(fixture) = Fixture::load(name) else {
+            return;
+        };
+        let gpu = gpu();
+        let model = fixture.build(&gpu, None, false);
+        let prompt = ferrotensor_graph::ALIBI_DEFAULT_POSITIONS - 2;
+        let total = ferrotensor_graph::ALIBI_DEFAULT_POSITIONS + 3;
+        let ids: Vec<u32> = fixture
+            .case
+            .ids
+            .iter()
+            .copied()
+            .cycle()
+            .take(total)
+            .collect();
+        let decoded = no_grad(|| {
+            let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+            let _prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+            let mut decoded = Vec::new();
+            for pos in prompt..ids.len() {
+                let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+                decoded.extend(host(&gpu, &step));
+            }
+            decoded
+        });
+
+        let full_model = fixture.build(&gpu, None, false);
+        let full = host(&gpu, &full_model.forward(&gpu.engine, &ids, 0, None, None));
+        let vocab = full_model.lm_head.out_features();
+        assert_close(
+            &decoded,
+            &full[prompt * vocab..],
+            REFERENCE_TOL,
+            "BLOOM decoding past 2048 positions",
+        );
+    }
 }
