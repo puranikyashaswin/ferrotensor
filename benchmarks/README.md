@@ -66,13 +66,15 @@ longest gap inside a reply, the wait for the first text by prompt size, cached
 tokens, peak memory, the seconds of checks and searches and the number of tickets
 solved.
 
+The checks run code that the model wrote. Give a command that shuts them in
+(`--sandbox`), or `--no-sandbox` on a machine that may be thrown away.
+
 ```bash
+# --no-sandbox: only on a machine that may be thrown away.
 python3 benchmarks/agent_jobs.py --url http://127.0.0.1:8080 --agents 8 --minutes 30 --no-sandbox --out jobs.json
 python3 benchmarks/agent_jobs.py --url http://127.0.0.1:8080 --one-at-a-time --jobs 8 --no-sandbox
 ```
 
-The checks run code that the model wrote. Give a command that shuts them in
-(`--sandbox`), or `--no-sandbox` on a machine that may be thrown away.
 `--tools text` is for servers that take no `tools` field, `--history dropped`
 leaves the reasoning out of earlier turns.
 
