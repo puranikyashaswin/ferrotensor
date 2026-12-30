@@ -872,6 +872,9 @@ mod tests {
         let bloom_err = err(&checkpoint(false), Architecture::Bloom);
         assert!(bloom_err.contains("Bloom"), "{bloom_err}");
 
+        let starcoder2_err = err(&checkpoint(false), Architecture::Starcoder2);
+        assert!(starcoder2_err.contains("Starcoder2"), "{starcoder2_err}");
+
         let mut conv = checkpoint(false);
         conv.tensors.insert(
             "model.layers.0.conv.in_proj.lora_A.weight".into(),

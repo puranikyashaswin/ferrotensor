@@ -29,8 +29,20 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "bloom", "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3",
-    "qwen2", "qwen3", "smollm3",
+    "bloom",
+    "gpt2",
+    "gpt_neo",
+    "gpt_neox",
+    "granite",
+    "lfm2",
+    "llama",
+    "mistral",
+    "opt",
+    "phi3",
+    "qwen2",
+    "qwen3",
+    "smollm3",
+    "starcoder2",
 ];
 
 /// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
@@ -105,6 +117,10 @@ pub enum Architecture {
     /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
     /// two-matrix MLP (`fc1`, `fc2`).
     Opt,
+    /// StarCoder2 naming: LayerNorm with a bias, GQA, full RoPE, optional
+    /// sliding window on every layer, separate `self_attn.{q,k,v,o}_proj`, and
+    /// a plain two-matrix MLP (`mlp.{c_fc,c_proj}`).
+    Starcoder2,
 }
 
 impl Architecture {
@@ -119,6 +135,7 @@ impl Architecture {
             Self::GptNeo => &GPT_NEO_NAMES,
             Self::GptNeoX => &GPT_NEOX_NAMES,
             Self::Opt => &OPT_NAMES,
+            Self::Starcoder2 => &STARCODER2_NAMES,
         }
     }
 }
@@ -326,6 +343,20 @@ pub(crate) const OPT_NAMES: Names = Names {
     final_norms: &["decoder.final_layer_norm"],
 };
 
+/// StarCoder2 names, matching the checkpoint layout directly. The empty gate
+/// name says the MLP has no gate.
+pub(crate) const STARCODER2_NAMES: Names = Names {
+    layers: "model.layers",
+    operator_norm: "input_layernorm",
+    ffn_norm: "post_attention_layernorm",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "o_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "c_fc", "c_proj"],
+    final_norms: &["model.norm"],
+};
+
 /// Everything the model builder takes from a `config.json` besides sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FamilySpec {
@@ -388,7 +419,8 @@ impl FamilySpec {
             | Architecture::Bloom
             | Architecture::Gpt2
             | Architecture::GptNeoX
-            | Architecture::Opt => {
+            | Architecture::Opt
+            | Architecture::Starcoder2 => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
                     // Only a family that reads the window gets here with a window
@@ -518,7 +550,9 @@ fn layer_windows(
     rope_layers: &[bool],
 ) -> Result<Vec<Option<u32>>, BuildError> {
     let (window, sliding) = match config.model_type.as_deref() {
-        Some("mistral" | "phi3") => (config.sliding_window, vec![true; config.num_hidden_layers]),
+        Some("mistral" | "phi3" | "starcoder2") => {
+            (config.sliding_window, vec![true; config.num_hidden_layers])
+        }
         Some("qwen2") => qwen2_sliding_layers(config)?,
         Some("smollm3") => smollm3_sliding_layers(config, rope_layers)?,
         _ => return Ok(Vec::new()),
@@ -714,11 +748,13 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let gpt_neo = model_type == Some("gpt_neo");
     let gpt_neox = model_type == Some("gpt_neox");
     let opt = model_type == Some("opt");
+    let starcoder2 = model_type == Some("starcoder2");
     let lfm2 = !bloom
         && !gpt2
         && !gpt_neo
         && !gpt_neox
         && !opt
+        && !starcoder2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
@@ -732,6 +768,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::GptNeoX, GPT_NEOX_NAMES)
     } else if opt {
         (Architecture::Opt, OPT_NAMES)
+    } else if starcoder2 {
+        (Architecture::Starcoder2, STARCODER2_NAMES)
     } else if lfm2 {
         (Architecture::Lfm2, LFM2_NAMES)
     } else {
@@ -755,6 +793,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             Act::Relu,
             "activation_function",
         )?
+    } else if starcoder2 {
+        parse_act(config.hidden_act.as_deref(), Act::GeluTanh, "hidden_act")?
     } else {
         parse_act(config.hidden_act.as_deref(), Act::Silu, "hidden_act")?
     };
@@ -766,6 +806,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
     if opt {
         refuse_opt_options(config)?;
+    }
+    if starcoder2 {
+        refuse_starcoder2_options(config)?;
     }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
@@ -888,7 +931,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
-        Architecture::GptNeoX => (NormKind::Layer, Positions::Rope, false),
+        Architecture::GptNeoX | Architecture::Starcoder2 => {
+            (NormKind::Layer, Positions::Rope, false)
+        }
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
     };
 
@@ -1139,6 +1184,46 @@ fn refuse_opt_options(config: &Lfm2Config) -> Result<(), BuildError> {
         return Err(BuildError::Other(format!(
             "layerdrop ({p}) is not supported: only 0.0 is supported"
         )));
+    }
+    Ok(())
+}
+
+/// Refuses the StarCoder2 config options that the forward pass does not compute.
+fn refuse_starcoder2_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if let Some(norm_type) = config.norm_type.as_deref().filter(|&t| t != "layer_norm") {
+        return Err(BuildError::Other(format!(
+            "norm_type {norm_type:?} is not supported: only \"layer_norm\" is supported"
+        )));
+    }
+    if let Some(mlp_type) = config.mlp_type.as_deref().filter(|&t| t != "default") {
+        return Err(BuildError::Other(format!(
+            "mlp_type {mlp_type:?} is not supported: only \"default\" is supported"
+        )));
+    }
+    if !config.layer_types.is_empty() {
+        if config.layer_types.len() != config.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "layer_types has {} entries for {} layers",
+                config.layer_types.len(),
+                config.num_hidden_layers
+            )));
+        }
+        for (index, layer_type) in config.layer_types.iter().enumerate() {
+            match layer_type.as_str() {
+                "full_attention" => {}
+                "sliding_attention" if config.sliding_window.is_some() => {}
+                "sliding_attention" => {
+                    return Err(BuildError::Other(format!(
+                        "layer {index} is \"sliding_attention\" but sliding_window is null"
+                    )));
+                }
+                other => {
+                    return Err(BuildError::Other(format!(
+                        "layer {index} is {other:?}; only full and sliding attention are supported"
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2291,6 +2376,7 @@ mod tests {
                 "qwen2" => qwen2_5_config(),
                 "qwen3" => qwen3_config(),
                 "smollm3" => smollm3_config(),
+                "starcoder2" => starcoder2_config(),
                 _ => with(llama_config(), serde_json::json!({"model_type": kind})),
             };
             let result = family_spec(&config(json));
@@ -2904,5 +2990,139 @@ mod tests {
         }))
         .expect("qwen2 ignores BLOOM keys");
         assert_eq!(spec.architecture, Architecture::Llama);
+    }
+
+    fn starcoder2_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["Starcoder2ForCausalLM"],
+            "attention_dropout": 0.0,
+            "embedding_dropout": 0.0,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "max_position_embeddings": 64,
+            "mlp_type": "default",
+            "model_type": "starcoder2",
+            "norm_epsilon": 1e-5,
+            "norm_type": "layer_norm",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "residual_dropout": 0.0,
+            "rope_theta": 100000.0,
+            "sliding_window": 4,
+            "tie_word_embeddings": true,
+            "use_bias": true,
+            "vocab_size": 64
+        })
+    }
+
+    #[test]
+    fn starcoder2_spec_reads_keys_and_defaults() {
+        let cfg = config(starcoder2_config());
+        let spec = family_spec(&cfg).expect("starcoder2 spec");
+        assert_eq!(spec.architecture, Architecture::Starcoder2);
+        assert_eq!(spec.names, STARCODER2_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(!spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert_eq!(spec.rotary_dim(8), 8);
+        assert!(spec.has_rope(0));
+        assert_eq!(spec.rope_theta, 100_000.0);
+        assert!(spec.has_window());
+        assert_eq!(spec.window(0), Some(4));
+        assert_eq!(spec.window(1), Some(4));
+        assert_eq!(spec.window(2), None);
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        let omitted_cfg = config(serde_json::json!({"model_type": "starcoder2"}));
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted starcoder2 spec");
+        assert_eq!(omitted_cfg.num_key_value_heads, Some(2));
+        assert_eq!(omitted_cfg.sliding_window, None);
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(true));
+        assert_eq!(omitted_spec.act, Act::GeluTanh);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(!omitted_spec.has_window());
+        assert_eq!(omitted_spec.window(0), None);
+    }
+
+    #[test]
+    fn starcoder2_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"norm_type": "rms_norm"}),
+                "norm_type \"rms_norm\" is not supported: only \"layer_norm\" is supported",
+            ),
+            (
+                serde_json::json!({"mlp_type": "swiglu"}),
+                "mlp_type \"swiglu\" is not supported: only \"default\" is supported",
+            ),
+            (
+                serde_json::json!({"sliding_window": 0}),
+                "sliding_window 0 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"sliding_window": 4_294_967_296u64}),
+                "sliding_window 4294967296 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"starcoder2\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "chunked"]}),
+                "layer 1 is \"chunked\"; only full and sliding attention are supported",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "conv"]}),
+                "layer 1 is \"conv\"; only full and sliding attention are supported",
+            ),
+            (
+                serde_json::json!({"sliding_window": null, "layer_types": ["full_attention", "sliding_attention"]}),
+                "layer 1 is \"sliding_attention\" but sliding_window is null",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(starcoder2_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn starcoder2_layer_types_and_options_stay_scoped() {
+        let with_types = spec_of(with(
+            starcoder2_config(),
+            serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+        ));
+        assert_eq!(with_types.window(0), Some(4));
+        assert_eq!(with_types.window(1), Some(4));
+        assert_eq!(with_types.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(with_types.layer(1), Ok(LayerKind::Attention));
+
+        let other = refused(serde_json::json!({
+            "norm_type": "rms_norm",
+            "mlp_type": "swiglu",
+            "use_bias": false
+        }))
+        .expect("qwen2 ignores StarCoder2 keys");
+        assert_eq!(other.architecture, Architecture::Llama);
     }
 }
