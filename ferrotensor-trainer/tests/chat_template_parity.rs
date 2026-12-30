@@ -10,7 +10,7 @@ use ferrotensor_loader::tokenizer::{
 use ferrotensor_loader::{ChatTemplate, Tokenizer};
 use ferrotensor_trainer::data::{
     append_chat_row, build_preference_pair, render_sft_row, ChatLoss, ChatRow, Dataset, SftRecord,
-    TextDataset,
+    TemplatePolicy::Auto, TextDataset,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -334,10 +334,8 @@ fn assistant_trim_context_dependence_errors_and_newline_stop_are_honored() {
     );
     let trim_path = std::env::temp_dir().join(format!("ft-trim-{}.jsonl", std::process::id()));
     std::fs::write(&trim_path, "{\"prompt\":\"hi\",\"response\":\" yo \"}\n").unwrap();
-    let (ds_trim, shipped_trim, warn_trim) = ferrotensor_trainer::data::TextDataset::from_sft_file(
-        &trim_path, false, &tok_trim, true, true, 128,
-    )
-    .unwrap();
+    let (ds_trim, shipped_trim, warn_trim) =
+        TextDataset::from_sft_file(&trim_path, false, &tok_trim, true, Auto, 128).unwrap();
     let _ = std::fs::remove_file(&trim_path);
     assert!(shipped_trim && warn_trim.is_none());
     let trim_reply: Vec<u32> = ds_trim.examples()[0]
@@ -765,10 +763,8 @@ fn all_28_published_templates_train_cleanly() {
                 serde_json::json!({"prompt": "2+2?", "response": think_resp}).to_string(),
             )
             .unwrap();
-            let (ds, used_shipped, _) = ferrotensor_trainer::data::TextDataset::from_sft_file(
-                &path, false, &tok, true, true, 1024,
-            )
-            .unwrap();
+            let (ds, used_shipped, _) =
+                TextDataset::from_sft_file(&path, false, &tok, true, Auto, 1024).unwrap();
             let _ = std::fs::remove_file(&path);
             assert!(!used_shipped, "{}", entry.name);
             assert_eq!(ds.len(), 1, "{}", entry.name);
@@ -979,9 +975,7 @@ fn c4_template_without_generation_prompt_strips_header_and_trains() {
 
 #[test]
 fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
-    use ferrotensor_trainer::data::{
-        build_preference_pairs_with_format, PreferenceRecord, TextDataset,
-    };
+    use ferrotensor_trainer::data::{build_preference_pairs_sets, PreferenceRecord, TextDataset};
     let tmp = std::env::temp_dir().join(format!("ft-run-fallback-{}", std::process::id()));
     let write = |name: &str, body: &str| {
         let p = tmp.join(name);
@@ -1003,7 +997,7 @@ fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
         "{\"prompt\":\"hi\",\"response\":\"yo\"}\n{\"prompt\":\"2+2?\",\"response\":\"A\\n</think>\\n\\n4\"}\n",
     );
     let (ds_clean, shipped_clean, warn_clean) =
-        TextDataset::from_sft_file(&clean_p, false, &qwen3, true, true, 1024).unwrap();
+        TextDataset::from_sft_file(&clean_p, false, &qwen3, true, Auto, 1024).unwrap();
     assert!(shipped_clean && warn_clean.is_none() && ds_clean.len() == 2);
 
     let mixed_p = write(
@@ -1011,7 +1005,7 @@ fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
         "{\"prompt\":\"hi\",\"response\":\"yo\"}\n{\"prompt\":\"2+2?\",\"response\":\"A\\n</think>\\n\\n4\"}\n{\"prompt\":\"2+2?\",\"response\":\"Let me check.\\n<think>\\nA\\n</think>\\n\\n4\"}\n",
     );
     let (ds_mixed, shipped_mixed, warn_mixed) =
-        TextDataset::from_sft_file(&mixed_p, false, &qwen3, true, true, 1024).unwrap();
+        TextDataset::from_sft_file(&mixed_p, false, &qwen3, true, Auto, 1024).unwrap();
     assert!(!shipped_mixed && ds_mixed.len() == 3);
     assert!(warn_mixed.unwrap().contains("1 of 3 rows"));
     assert_eq!(
@@ -1028,7 +1022,7 @@ fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
         "{\"prompt\":\"2+2?\",\"response\":\"<thought>secret</thought>4\"}\n",
     );
     let (ds_p, shipped_p, _) =
-        TextDataset::from_sft_file(&partial_p, false, &partial, true, true, 1024).unwrap();
+        TextDataset::from_sft_file(&partial_p, false, &partial, true, Auto, 1024).unwrap();
     assert!(!shipped_p);
     assert_eq!(
         partial.decode(&reply_ids(&ds_p.examples()[0])).unwrap(),
@@ -1049,9 +1043,9 @@ fn run_wide_fallback_preserves_whole_dataset_without_mixing_formats() {
             system: None,
         },
     ];
-    let (pairs, shipped_dpo, warn_dpo) =
-        build_preference_pairs_with_format(&dpo_recs, &qwen3, true, true, 1024).unwrap();
-    assert!(!shipped_dpo && pairs.len() == 2 && warn_dpo.unwrap().contains("record 2"));
+    let (sets_dpo, shipped_dpo, warn_dpo) =
+        build_preference_pairs_sets(&[("record", &dpo_recs)], &qwen3, true, Auto, 1024).unwrap();
+    assert!(!shipped_dpo && sets_dpo[0].len() == 2 && warn_dpo.unwrap().contains("record 2"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1128,7 +1122,7 @@ fn trailing_whitespace_and_spaces_only_keep_model_template_format() {
     let path = std::env::temp_dir().join(format!("ft-trailing-ws-{}.jsonl", std::process::id()));
     std::fs::write(&path, body).unwrap();
     let (ds, used_shipped, warn) =
-        TextDataset::from_sft_file(&path, false, &llama, true, true, 1024).unwrap();
+        TextDataset::from_sft_file(&path, false, &llama, true, Auto, 1024).unwrap();
     let _ = std::fs::remove_file(&path);
     assert!(
         used_shipped,
@@ -1155,4 +1149,22 @@ fn trailing_whitespace_and_spaces_only_keep_model_template_format() {
         let (p, r) = render_sft_row(&minimal_trim, "hi", ans, None).unwrap();
         assert!(!p.is_empty() && !r.is_empty());
     }
+}
+
+#[test]
+fn leading_whitespace_before_think_tag_keeps_model_format() {
+    let r1 = load_published_tokenizer("deepseek-ai_DeepSeek-R1-Distill-Qwen-7B", false);
+    let path = std::env::temp_dir().join(format!("ft-lead-think-{}.jsonl", std::process::id()));
+    std::fs::write(
+        &path,
+        "{\"prompt\":\"2+2?\",\"response\":\"\\n<think>\\ncheck\\n</think>\\n\\n4\"}\n",
+    )
+    .unwrap();
+    let (ds, used_shipped, warn) =
+        TextDataset::from_sft_file(&path, false, &r1, true, Auto, 1024).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        used_shipped && warn.is_none() && ds.len() == 1,
+        "warn={warn:?}"
+    );
 }

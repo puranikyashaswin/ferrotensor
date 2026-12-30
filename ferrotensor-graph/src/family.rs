@@ -28,8 +28,34 @@ use ferrotensor_loader::Lfm2Config;
 /// Any other explicit `model_type` in `config.json` is refused before any
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
-pub const SUPPORTED_MODEL_TYPES: &[&str] =
-    &["gpt2", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3"];
+pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
+    "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3", "qwen2",
+    "qwen3", "smollm3",
+];
+
+/// Fixed positional-embedding offset of OPT (`OPTLearnedPositionalEmbedding`).
+pub const OPT_POSITION_OFFSET: usize = 2;
+
+/// Default `max_position_embeddings` of `OPTConfig` in `transformers` 5.27.1.
+pub const OPT_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `max_position_embeddings` of `GPTNeoConfig` in `transformers` 5.27.1.
+pub const GPT_NEO_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `max_position_embeddings` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_MAX_POSITIONS: usize = 2048;
+
+/// Default `rotary_pct` / `partial_rotary_factor` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_ROTARY_PCT: f64 = 0.25;
+
+/// Default `rotary_emb_base` / `rope_theta` of `GPTNeoXConfig` in `transformers` 5.27.1.
+pub const GPT_NEOX_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
+const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
+
+/// Default repetition count of `[[["global", "local"], 12]]` in `GPTNeoConfig`.
+const GPT_NEO_DEFAULT_REPEATS: usize = 12;
 
 /// Checks whether `raw` is an accepted `model_type` value.
 ///
@@ -51,7 +77,7 @@ pub fn validate_model_type(raw: &str) -> Result<(), BuildError> {
 /// Weight-naming family of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Architecture {
-    /// Llama / Mistral / SmolLM2 / Qwen2 / Qwen3 naming; every block is attention.
+    /// Llama / Mistral / SmolLM2 / SmolLM3 / Qwen2 / Qwen3 naming; every block is attention.
     Llama,
     /// Liquid LFM2 naming; conv and attention blocks per `layer_types`.
     Lfm2,
@@ -60,6 +86,20 @@ pub enum Architecture {
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
     /// splits it into three projections.
     Gpt2,
+    /// GPT-Neo naming: LayerNorm with a bias, learned position embeddings, no
+    /// RoPE, unscaled attention scores (`1.0`), per-layer global or local
+    /// causal attention, separate q/k/v/out projections and a plain two-matrix
+    /// MLP (`c_fc`, `c_proj`).
+    GptNeo,
+    /// GPT-NeoX naming: LayerNorm with a bias, partial RoPE, optional parallel
+    /// attention and MLP residuals, fused head-interleaved `query_key_value`,
+    /// `attention.dense`, and a plain two-matrix MLP (`dense_h_to_4h`,
+    /// `dense_4h_to_h`).
+    GptNeoX,
+    /// OPT naming: LayerNorm with a bias, learned position embeddings with
+    /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
+    /// two-matrix MLP (`fc1`, `fc2`).
+    Opt,
 }
 
 impl Architecture {
@@ -70,6 +110,9 @@ impl Architecture {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
+            Self::GptNeo => &GPT_NEO_NAMES,
+            Self::GptNeoX => &GPT_NEOX_NAMES,
+            Self::Opt => &OPT_NAMES,
         }
     }
 }
@@ -155,7 +198,7 @@ pub struct Names {
     pub final_norms: &'static [&'static str],
 }
 
-/// Llama, Mistral, SmolLM2, Qwen2 and Qwen3 names.
+/// Llama, Mistral, SmolLM2, SmolLM3, Qwen2 and Qwen3 names.
 pub(crate) const LLAMA_NAMES: Names = Names {
     layers: "model.layers",
     operator_norm: "input_layernorm",
@@ -202,6 +245,57 @@ pub(crate) const GPT2_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// GPT-Neo names, relative to the optional `transformer.` prefix. The empty
+/// gate name says the MLP has no gate.
+pub(crate) const GPT_NEO_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "ln_1",
+    ffn_norm: "ln_2",
+    attn: "attn.attention",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "out_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "c_fc", "c_proj"],
+    final_norms: &["ln_f"],
+};
+
+/// GPT-NeoX names, relative to the optional `gpt_neox.` prefix. The
+/// checkpoint's `query_key_value` is head-interleaved and split into `q_proj`,
+/// `k_proj` and `v_proj` at load time (`lfm::attn_names`). The empty gate name
+/// says the MLP has no gate.
+pub(crate) const GPT_NEOX_NAMES: Names = Names {
+    layers: "layers",
+    operator_norm: "input_layernorm",
+    ffn_norm: "post_attention_layernorm",
+    attn: "attention",
+    attn_proj: [
+        "query_key_value",
+        "query_key_value",
+        "query_key_value",
+        "dense",
+    ],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "dense_h_to_4h", "dense_4h_to_h"],
+    final_norms: &["final_layer_norm"],
+};
+
+/// OPT names, relative to the optional `model.` prefix (`model.decoder.*` for
+/// `OPTForCausalLM`, `decoder.*` for base `OPTModel`). The empty `mlp` name
+/// says `fc1` and `fc2` sit directly on the layer, and the empty gate name
+/// says the MLP has no gate.
+pub(crate) const OPT_NAMES: Names = Names {
+    layers: "decoder.layers",
+    operator_norm: "self_attn_layer_norm",
+    ffn_norm: "final_layer_norm",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "out_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "",
+    mlp_proj: ["", "fc1", "fc2"],
+    final_norms: &["decoder.final_layer_norm"],
+};
+
 /// Everything the model builder takes from a `config.json` besides sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FamilySpec {
@@ -222,14 +316,31 @@ pub struct FamilySpec {
     pub rope: Option<Llama3Scaling>,
     /// RoPE base frequency.
     pub rope_theta: f64,
+    /// Fraction of each head rotated by RoPE (`1.0` for full RoPE).
+    pub partial_rotary_factor: f64,
+    /// Whether attention and MLP run in parallel from the same input residual.
+    pub parallel_residual: bool,
     /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
     /// `"llama"`), or `None` when `model_type` was explicitly set.
     pub assumed_model_type: Option<&'static str>,
+    /// Multiplier applied to token embeddings (`1.0` skips the op).
+    pub embedding_scale: f32,
+    /// Multiplier applied to attention and MLP deltas before each residual add
+    /// (`1.0` skips the op).
+    pub residual_scale: f32,
+    /// Explicit attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    pub attention_scale: Option<f32>,
+    /// Multiplier applied to `lm_head` logits (`1.0 / logits_scaling`; `1.0`
+    /// skips the op).
+    pub logits_scale: f32,
     /// The `layer_types` of the config, one per layer, or empty.
     layer_types: Vec<String>,
     /// The attention window of each layer, in tokens; empty when no layer has
     /// one. A layer past the end of the list has none.
     windows: Vec<Option<u32>>,
+    /// Whether each layer rotates queries and keys with RoPE; empty means
+    /// every layer follows `positions`.
+    rope_layers: Vec<bool>,
 }
 
 impl FamilySpec {
@@ -243,7 +354,10 @@ impl FamilySpec {
     pub fn layer(&self, index: usize) -> Result<LayerKind, BuildError> {
         let layer_type = self.layer_types.get(index).map(String::as_str);
         match self.architecture {
-            Architecture::Llama | Architecture::Gpt2 => {
+            Architecture::Llama
+            | Architecture::Gpt2
+            | Architecture::GptNeoX
+            | Architecture::Opt => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
                     // Only a family that reads the window gets here with a window
@@ -256,6 +370,13 @@ impl FamilySpec {
                     ))),
                 }
             }
+            Architecture::GptNeo => match layer_type {
+                None | Some("global" | "full_attention") => Ok(LayerKind::Attention),
+                Some("local") if self.window(index).is_some() => Ok(LayerKind::Attention),
+                Some(t) => Err(BuildError::Other(format!(
+                    "layer {index} is {t:?}; only global and local attention are supported"
+                ))),
+            },
             Architecture::Lfm2 => match layer_type.unwrap_or("full_attention") {
                 "conv" => Ok(LayerKind::Conv),
                 "full_attention" | "attention" => Ok(LayerKind::Attention),
@@ -273,13 +394,53 @@ impl FamilySpec {
         self.windows.get(index).copied().flatten()
     }
 
+    /// Whether any layer has an attention window.
+    pub fn has_window(&self) -> bool {
+        self.windows.iter().any(Option::is_some)
+    }
+
+    /// Whether layer `index` rotates queries and keys with RoPE.
+    pub fn has_rope(&self, index: usize) -> bool {
+        self.rope_layers
+            .get(index)
+            .copied()
+            .unwrap_or(self.positions == Positions::Rope)
+    }
+
+    /// Leading dimensions of each head rotated by RoPE
+    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX, `head_dim` otherwise).
+    #[must_use]
+    pub fn rotary_dim(&self, head_dim: usize) -> usize {
+        if self.architecture == Architecture::GptNeoX {
+            (head_dim as f64 * self.partial_rotary_factor) as usize
+        } else {
+            head_dim
+        }
+    }
+
+    /// Offset added to a token's position when indexing a learned position
+    /// table (2 for OPT, 0 otherwise).
+    #[must_use]
+    pub fn position_offset(&self) -> usize {
+        match self.architecture {
+            Architecture::Opt => OPT_POSITION_OFFSET,
+            _ => 0,
+        }
+    }
     /// How many positions the model can run when it has a learned position
-    /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
-    /// with RoPE, which has no hard limit.
+    /// table (GPT-2: `n_positions`, GPT-Neo and OPT: `max_position_embeddings`,
+    /// default 2048); `None` for a family that rotates q and k with RoPE, which
+    /// has no hard limit.
     pub fn position_limit(&self, config: &Lfm2Config) -> Option<usize> {
-        (self.positions == Positions::Learned)
-            .then_some(config.max_position_embeddings)
-            .flatten()
+        if self.positions != Positions::Learned {
+            return None;
+        }
+        let default = match self.architecture {
+            Architecture::GptNeo => Some(GPT_NEO_DEFAULT_MAX_POSITIONS),
+            Architecture::Opt => Some(OPT_DEFAULT_MAX_POSITIONS),
+            _ => None,
+        };
+        config.max_position_embeddings.or(default)
     }
 
     /// Checks that `tokens` positions fit the learned position table, so that
@@ -296,27 +457,38 @@ impl FamilySpec {
         what: &str,
     ) -> Result<(), BuildError> {
         match self.position_limit(config) {
-            Some(limit) if tokens > limit => Err(BuildError::Other(format!(
-                "{what} {tokens} is longer than the {limit} learned position embeddings of the model (n_positions)"
-            ))),
+            Some(limit) if tokens > limit => {
+                let key = match self.architecture {
+                    Architecture::GptNeo | Architecture::Opt => "max_position_embeddings",
+                    _ => "n_positions",
+                };
+                Err(BuildError::Other(format!(
+                    "{what} {tokens} is longer than the {limit} learned position embeddings of the model ({key})"
+                )))
+            }
             _ => Ok(()),
         }
     }
 }
 
-/// The window of each layer, as `transformers` 5.20.2 decides it, for the
-/// families that apply one: Mistral, Phi-3 and Qwen2. Other families get an
+/// The window of each layer, as `transformers` decides it, for the families
+/// that apply one: Mistral, Phi-3, Qwen2 and SmolLM3. Other families get an
 /// empty list, and `family_spec` refuses their `use_sliding_window: true`.
 ///
 /// Mistral and Phi-3 window every layer whenever `sliding_window` is set; they
-/// have no `use_sliding_window` and ignore `layer_types`. Qwen2 has the window
-/// only when `use_sliding_window` is true, and then on the layers its
-/// `layer_types` call `sliding_attention`; without `layer_types` these are the
-/// layers from `max_window_layers` on.
-fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
+/// have no `use_sliding_window` and ignore `layer_types`. Qwen2 and SmolLM3
+/// have the window only when `use_sliding_window` is true, and then on the
+/// layers their `layer_types` call `sliding_attention`; without `layer_types`,
+/// Qwen2 uses the layers from `max_window_layers` on and SmolLM3 uses its
+/// NoPE layers.
+fn layer_windows(
+    config: &Lfm2Config,
+    rope_layers: &[bool],
+) -> Result<Vec<Option<u32>>, BuildError> {
     let (window, sliding) = match config.model_type.as_deref() {
         Some("mistral" | "phi3") => (config.sliding_window, vec![true; config.num_hidden_layers]),
         Some("qwen2") => qwen2_sliding_layers(config)?,
+        Some("smollm3") => smollm3_sliding_layers(config, rope_layers)?,
         _ => return Ok(Vec::new()),
     };
     let Some(window) = window else {
@@ -332,6 +504,39 @@ fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
         }
     };
     Ok(sliding.into_iter().map(|s| s.then_some(window)).collect())
+}
+
+/// Validates explicit `layer_types` entries against `layers` and `window`.
+fn sliding_layer_types(
+    layer_types: &[String],
+    layers: usize,
+    window: Option<usize>,
+) -> Result<Vec<bool>, BuildError> {
+    if layer_types.len() != layers {
+        return Err(BuildError::Other(format!(
+            "layer_types has {} entries for {layers} layers",
+            layer_types.len()
+        )));
+    }
+    let mut sliding = Vec::with_capacity(layers);
+    for (index, layer_type) in layer_types.iter().enumerate() {
+        sliding.push(match layer_type.as_str() {
+            "full_attention" => false,
+            "sliding_attention" if window.is_some() => true,
+            "sliding_attention" => {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is \"sliding_attention\" but the config has no window: \
+                     use_sliding_window is not true or sliding_window is null"
+                )))
+            }
+            other => {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {other:?}; only full and sliding attention are supported"
+                )))
+            }
+        });
+    }
+    Ok(sliding)
 }
 
 /// The window of a Qwen2 config, and which of its layers use it.
@@ -350,35 +555,84 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
         let first = config.max_window_layers.unwrap_or(QWEN2_MAX_WINDOW_LAYERS);
         return Ok((window, (0..layers).map(|i| i >= first).collect()));
     }
-    if config.layer_types.len() != layers {
-        return Err(BuildError::Other(format!(
-            "layer_types has {} entries for {layers} layers",
-            config.layer_types.len()
-        )));
+    Ok((
+        window,
+        sliding_layer_types(&config.layer_types, layers, window)?,
+    ))
+}
+
+/// The window of a SmolLM3 config, and which of its layers use it.
+///
+/// Without `layer_types`, `transformers` 5.27.1 marks a layer
+/// `"sliding_attention"` when `use_sliding_window` is true, `sliding_window`
+/// is set, and the layer has no RoPE.
+fn smollm3_sliding_layers(
+    config: &Lfm2Config,
+    rope_layers: &[bool],
+) -> Result<(Option<usize>, Vec<bool>), BuildError> {
+    let layers = config.num_hidden_layers;
+    let window = config
+        .sliding_window
+        .filter(|_| config.use_sliding_window == Some(true));
+    if config.layer_types.is_empty() {
+        let sliding = if window.is_some() {
+            rope_layers.iter().map(|&has_rope| !has_rope).collect()
+        } else {
+            vec![false; layers]
+        };
+        return Ok((window, sliding));
     }
-    let mut sliding = Vec::with_capacity(layers);
-    for (index, layer_type) in config.layer_types.iter().enumerate() {
-        sliding.push(match layer_type.as_str() {
-            "full_attention" => false,
-            "sliding_attention" if window.is_some() => true,
-            "sliding_attention" => {
-                return Err(BuildError::Other(format!(
-                    "layer {index} is \"sliding_attention\" but the config has no window: \
-                     use_sliding_window is not true or sliding_window is null"
-                )))
-            }
-            other => {
-                return Err(BuildError::Other(format!(
-                    "layer {index} is {other:?}; only full and sliding attention are supported"
-                )))
-            }
-        });
+    Ok((
+        window,
+        sliding_layer_types(&config.layer_types, layers, window)?,
+    ))
+}
+
+/// Per-layer RoPE flags of a SmolLM3 config (`true` = RoPE, `false` = NoPE).
+fn smollm3_rope_layers(config: &Lfm2Config) -> Result<Vec<bool>, BuildError> {
+    if config.no_rope_layer_interval == Some(0) {
+        return Err(BuildError::Other(
+            "no_rope_layer_interval 0 is not supported: it must be positive".into(),
+        ));
     }
-    Ok((window, sliding))
+    let layers = config.num_hidden_layers;
+    match &config.no_rope_layers {
+        Some(flags) => {
+            if flags.len() != layers {
+                return Err(BuildError::Other(format!(
+                    "no_rope_layers has {} entries for {layers} layers",
+                    flags.len()
+                )));
+            }
+            let mut rope = Vec::with_capacity(layers);
+            for (index, &flag) in flags.iter().enumerate() {
+                match flag {
+                    0 => rope.push(false),
+                    1 => rope.push(true),
+                    other => {
+                        return Err(BuildError::Other(format!(
+                            "no_rope_layers[{index}] is {other}; expected 0 or 1"
+                        )))
+                    }
+                }
+            }
+            Ok(rope)
+        }
+        None => {
+            let interval = config
+                .no_rope_layer_interval
+                .unwrap_or(SMOLLM3_NO_ROPE_LAYER_INTERVAL);
+            Ok((0..layers).map(|i| (i + 1) % interval != 0).collect())
+        }
+    }
 }
 
 /// `max_window_layers` of a Qwen2 config that does not set it.
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
+/// Default `no_rope_layer_interval` of `SmolLM3Config` in `transformers` 5.27.1.
+const SMOLLM3_NO_ROPE_LAYER_INTERVAL: usize = 4;
+/// Default `rope_theta` of `SmolLM3Config` in `transformers` 5.27.1.
+const SMOLLM3_DEFAULT_ROPE_THETA: f64 = 2_000_000.0;
 
 /// Returns the fallback `model_type` (`"lfm2"` or `"llama"`) when `config`
 /// omits `model_type`, or `None` when `config.model_type` is explicitly set.
@@ -424,22 +678,42 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
 
     let gpt2 = model_type == Some("gpt2");
+    let gpt_neo = model_type == Some("gpt_neo");
+    let gpt_neox = model_type == Some("gpt_neox");
+    let opt = model_type == Some("opt");
     let lfm2 = !gpt2
+        && !gpt_neo
+        && !gpt_neox
+        && !opt
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
     let (architecture, names) = if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
+    } else if gpt_neo {
+        (Architecture::GptNeo, GPT_NEO_NAMES)
+    } else if gpt_neox {
+        (Architecture::GptNeoX, GPT_NEOX_NAMES)
+    } else if opt {
+        (Architecture::Opt, OPT_NAMES)
     } else if lfm2 {
         (Architecture::Lfm2, LFM2_NAMES)
     } else {
         (Architecture::Llama, LLAMA_NAMES)
     };
 
-    let act = if gpt2 {
+    let act = if gpt2 || gpt_neo {
         parse_act(
             config.hidden_act.as_deref(),
             Act::GeluTanh,
+            "activation_function",
+        )?
+    } else if gpt_neox {
+        parse_act(config.hidden_act.as_deref(), Act::GeluErf, "hidden_act")?
+    } else if opt {
+        parse_act(
+            config.hidden_act.as_deref(),
+            Act::Relu,
             "activation_function",
         )?
     } else {
@@ -454,47 +728,281 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
              only 1.0 is supported"
         )));
     }
+    if opt {
+        refuse_opt_options(config)?;
+    }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
-    let rope_theta = config
-        .rope_theta
-        .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
-        .unwrap_or(10000.0);
-
-    // Mistral, Phi-3 and Qwen2 get their windows here. Another family that
-    // asks for one is refused, since it would otherwise attend to the whole
-    // sequence.
-    let windows = if lfm2 {
-        Vec::new()
+    let default_theta = if model_type == Some("smollm3") {
+        SMOLLM3_DEFAULT_ROPE_THETA
     } else {
-        layer_windows(config)?
+        GPT_NEOX_DEFAULT_ROPE_THETA
     };
-    let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2"));
+    let (rope_theta, partial_rotary_factor) = if gpt_neox {
+        // transformers 5.27.1 convert_rope_params_to_dict:
+        // rope_parameters = rope_scaling or rope_parameters or {}, then
+        // setdefault from rotary_emb_base / rotary_pct.
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .or(config.rotary_emb_base)
+            .unwrap_or(GPT_NEOX_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rotary_emb_base/rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let factor = rope_obj
+            .and_then(|r| r.partial_rotary_factor)
+            .or(config.rotary_pct)
+            .unwrap_or(GPT_NEOX_DEFAULT_ROTARY_PCT);
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            return Err(BuildError::Other(format!(
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got {factor}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        let rotary_dim = (head_dim as f64 * factor) as usize;
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "rotary_pct/partial_rotary_factor ({factor}) yields rotary_dim {rotary_dim} for head_dim {head_dim}; rotary_dim must be positive and even"
+            )));
+        }
+        (theta, factor)
+    } else {
+        let theta = config
+            .rope_theta
+            .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
+            .unwrap_or(default_theta);
+        (theta, 1.0)
+    };
+    let parallel_residual = gpt_neox && config.use_parallel_residual.unwrap_or(true);
+    let rope_layers = if model_type == Some("smollm3") {
+        smollm3_rope_layers(config)?
+    } else {
+        Vec::new()
+    };
+
+    // Mistral, Phi-3, Qwen2, SmolLM3 and GPT-Neo get their windows here.
+    // Another family that asks for `use_sliding_window` is refused, since it
+    // would otherwise attend to the whole sequence.
+    let (layer_types, windows) = if gpt_neo {
+        let layers = gpt_neo_attention_layers(config)?;
+        let windows = gpt_neo_windows(config, &layers)?;
+        (layers, windows)
+    } else if lfm2 {
+        (config.layer_types.clone(), Vec::new())
+    } else {
+        (
+            config.layer_types.clone(),
+            layer_windows(config, &rope_layers)?,
+        )
+    };
+    let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2" | "smollm3"));
     if config.use_sliding_window == Some(true) && !reads_window {
         let family = model_type.map_or_else(|| "(none)".to_owned(), |t| format!("{t:?}"));
         return Err(BuildError::Other(format!(
             "use_sliding_window is not supported for model_type {family}: \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         )));
     }
+
+    let (embedding_scale, residual_scale, attention_scale, logits_scale) =
+        if model_type == Some("granite") {
+            let embedding_scale =
+                positive_scale("embedding_multiplier", config.embedding_multiplier, 1.0)?;
+            let residual_scale =
+                positive_scale("residual_multiplier", config.residual_multiplier, 1.0)?;
+            let attention_scale = Some(positive_scale(
+                "attention_multiplier",
+                config.attention_multiplier,
+                1.0,
+            )?);
+            let logits_div = positive_scale("logits_scaling", config.logits_scaling, 1.0)?;
+            let logits_scale = if logits_div == 1.0 {
+                1.0
+            } else {
+                1.0 / logits_div
+            };
+            (
+                embedding_scale,
+                residual_scale,
+                attention_scale,
+                logits_scale,
+            )
+        } else if gpt_neo {
+            (1.0, 1.0, Some(1.0), 1.0)
+        } else {
+            (1.0, 1.0, None, 1.0)
+        };
+
+    let (norm, positions, gated_mlp) = match architecture {
+        Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
+            (NormKind::Layer, Positions::Learned, false)
+        }
+        Architecture::GptNeoX => (NormKind::Layer, Positions::Rope, false),
+        Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
+    };
 
     Ok(FamilySpec {
         architecture,
         names,
         act,
-        norm: if gpt2 { NormKind::Layer } else { NormKind::Rms },
-        positions: if gpt2 {
-            Positions::Learned
-        } else {
-            Positions::Rope
-        },
-        gated_mlp: !gpt2,
+        norm,
+        positions,
+        gated_mlp,
         rope,
         rope_theta,
+        partial_rotary_factor,
+        parallel_residual,
         assumed_model_type: assumed_model_type(config),
-        layer_types: config.layer_types.clone(),
+        embedding_scale,
+        residual_scale,
+        attention_scale,
+        logits_scale,
+        layer_types,
         windows,
+        rope_layers,
     })
+}
+
+/// Expands `attention_types` as `GPTNeoConfig` in `transformers` 5.27.1 does.
+/// `attention_types` always wins over `attention_layers`, defaulting to
+/// `[[["global", "local"], 12]]` when omitted or null.
+fn gpt_neo_attention_layers(config: &Lfm2Config) -> Result<Vec<String>, BuildError> {
+    // Validate shapes and count the expanded length before allocating.
+    let mut groups: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut total = 0usize;
+    let items = match config.attention_types.as_ref().filter(|v| !v.is_null()) {
+        Some(value) => value.as_array().map(Vec::as_slice).ok_or_else(|| {
+            BuildError::Other(
+                "attention_types must be a list of [types, repeats] entries".to_string(),
+            )
+        })?,
+        None => {
+            let pair = ["global", "local"].map(String::from).to_vec();
+            total = pair.len() * GPT_NEO_DEFAULT_REPEATS;
+            groups.push((pair, GPT_NEO_DEFAULT_REPEATS));
+            &[]
+        }
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let pair = item.as_array().ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_types[{idx}] must be a [types, repeats] pair"
+            ))
+        })?;
+        if pair.len() != 2 {
+            return Err(BuildError::Other(format!(
+                "attention_types[{idx}] must have 2 elements, got {}",
+                pair.len()
+            )));
+        }
+        let names = pair[0].as_array().ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_types[{idx}][0] must be a list of \"global\" or \"local\""
+            ))
+        })?;
+        let mut group = Vec::with_capacity(names.len());
+        for (j, entry) in names.iter().enumerate() {
+            let kind = entry.as_str().ok_or_else(|| {
+                BuildError::Other(format!(
+                    "attention_types[{idx}][0][{j}] must be a string, got {entry}"
+                ))
+            })?;
+            match kind {
+                "global" | "local" => group.push(kind.to_string()),
+                other => {
+                    return Err(BuildError::Other(format!(
+                        "attention_layers contains unsupported attention type {other:?}; \
+                         expected \"global\" or \"local\""
+                    )))
+                }
+            }
+        }
+        let repeats = pair[1]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                BuildError::Other(format!(
+                    "attention_types[{idx}][1] must be a non-negative integer, got {}",
+                    pair[1]
+                ))
+            })?;
+        let added = group.len().checked_mul(repeats);
+        total = added.and_then(|n| total.checked_add(n)).ok_or_else(|| {
+            BuildError::Other(format!(
+                "attention_layers length overflows usize for num_layers = {}",
+                config.num_hidden_layers
+            ))
+        })?;
+        groups.push((group, repeats));
+    }
+
+    if total != config.num_hidden_layers {
+        return Err(BuildError::Other(format!(
+            "attention_layers has {total} entries for num_layers {} \
+             (derived from attention_types)",
+            config.num_hidden_layers
+        )));
+    }
+    let mut expanded = Vec::with_capacity(total);
+    for (group, repeats) in groups {
+        if group.is_empty() {
+            continue;
+        }
+        for _ in 0..repeats {
+            expanded.extend(group.iter().cloned());
+        }
+    }
+    Ok(expanded)
+}
+
+/// Computes per-layer attention windows for GPT-Neo. `window_size` is only
+/// checked when at least one layer is `"local"`.
+fn gpt_neo_windows(
+    config: &Lfm2Config,
+    attention_layers: &[String],
+) -> Result<Vec<Option<u32>>, BuildError> {
+    if !attention_layers.iter().any(|t| t == "local") {
+        return Ok(Vec::new());
+    }
+    let raw = config.window_size.unwrap_or(GPT_NEO_DEFAULT_WINDOW_SIZE);
+    let window = match u32::try_from(raw) {
+        Ok(window) if window > 0 => window,
+        _ => {
+            return Err(BuildError::Other(format!(
+                "window_size {raw} is not supported: it must be between 1 and {}",
+                u32::MAX
+            )))
+        }
+    };
+    Ok(attention_layers
+        .iter()
+        .map(|t| (t == "local").then_some(window))
+        .collect())
+}
+
+/// Validates a Granite scale field, returning `default` when absent.
+fn positive_scale(field: &str, value: Option<f32>, default: f32) -> Result<f32, BuildError> {
+    let v = value.unwrap_or(default);
+    if !v.is_finite() || v <= 0.0 {
+        return Err(BuildError::Other(format!(
+            "{field} must be a positive finite number, got {v}"
+        )));
+    }
+    Ok(v)
 }
 
 /// Parses an MLP activation name (`hidden_act` or `activation_function`) into
@@ -540,13 +1048,56 @@ fn refuse_gpt2_attention_options(config: &Lfm2Config) -> Result<(), BuildError> 
     Ok(())
 }
 
+/// Refuses the OPT config options that the forward pass does not compute.
+fn refuse_opt_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.do_layer_norm_before == Some(false) {
+        return Err(BuildError::Other(
+            "do_layer_norm_before false is not supported: post-LN OPT layers are not computed"
+                .into(),
+        ));
+    }
+    if config.remove_final_layer_norm == Some(true) {
+        return Err(BuildError::Other(
+            "_remove_final_layer_norm true is not supported: \
+             the model always applies the final LayerNorm"
+                .into(),
+        ));
+    }
+    if let Some(proj_dim) = config.word_embed_proj_dim {
+        if proj_dim != config.hidden_size {
+            return Err(BuildError::Other(format!(
+                "word_embed_proj_dim ({proj_dim}) != hidden_size ({}) is not supported: \
+                 project_in and project_out projections are not computed",
+                config.hidden_size
+            )));
+        }
+    }
+    if config.layer_norm_elementwise_affine == Some(false) {
+        return Err(BuildError::Other(
+            "layer_norm_elementwise_affine false is not supported: \
+             LayerNorm always uses weight and bias"
+                .into(),
+        ));
+    }
+    if let Some(p) = config.layerdrop.filter(|&p| p != 0.0) {
+        return Err(BuildError::Other(format!(
+            "layerdrop ({p}) is not supported: only 0.0 is supported"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
     fn config(json: serde_json::Value) -> Lfm2Config {
-        serde_json::from_value(json).expect("config")
+        ferrotensor_loader::ModelLoader::config_from_bytes(
+            std::path::Path::new("config.json"),
+            json.to_string().as_bytes(),
+        )
+        .expect("config")
     }
 
     fn spec_of(json: serde_json::Value) -> FamilySpec {
@@ -1142,7 +1693,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true, "sliding_window": 128})
             )),
             "use_sliding_window is not supported for model_type \"llama\": \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1150,7 +1701,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type \"qwen3\": \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1158,7 +1709,7 @@ mod tests {
                 serde_json::json!({"model_type": null, "use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type (none): \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         // Phi-3 applies sliding_window across every layer when set, and none when null.
         let phi3 = spec_of(with(
@@ -1343,6 +1894,329 @@ mod tests {
         assert!(spec.gated_mlp);
     }
 
+    /// A Granite config (Llama-style with the four scaling fields).
+    fn granite_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["GraniteForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "attention_multiplier": 0.015625,
+            "bos_token_id": 0,
+            "embedding_multiplier": 12.0,
+            "eos_token_id": 0,
+            "hidden_act": "silu",
+            "hidden_size": 1536,
+            "intermediate_size": 4096,
+            "logits_scaling": 16.0,
+            "max_position_embeddings": 4096,
+            "mlp_bias": false,
+            "model_type": "granite",
+            "num_attention_heads": 24,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 8,
+            "residual_multiplier": 0.22,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 49152
+        })
+    }
+
+    #[test]
+    fn granite_spec_reads_multipliers_and_defaults() {
+        let spec = spec_of(granite_config());
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.names, LLAMA_NAMES);
+        assert_eq!(spec.norm, NormKind::Rms);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(spec.gated_mlp);
+        assert_eq!(spec.act, Act::Silu);
+        assert_eq!(spec.embedding_scale, 12.0);
+        assert_eq!(spec.residual_scale, 0.22);
+        assert_eq!(spec.attention_scale, Some(0.015625));
+        assert_eq!(spec.logits_scale, 1.0 / 16.0);
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+
+        let mut bare = granite_config();
+        let obj = bare.as_object_mut().expect("object");
+        for key in [
+            "embedding_multiplier",
+            "residual_multiplier",
+            "attention_multiplier",
+            "logits_scaling",
+        ] {
+            obj.remove(key);
+        }
+        let defaults = spec_of(bare);
+        assert_eq!(defaults.embedding_scale, 1.0);
+        assert_eq!(defaults.residual_scale, 1.0);
+        assert_eq!(defaults.attention_scale, Some(1.0));
+        assert_eq!(defaults.logits_scale, 1.0);
+    }
+
+    #[test]
+    fn granite_rejects_bad_multipliers_and_sliding_window() {
+        type Setter = fn(&mut Lfm2Config, f32);
+        for field in [
+            "embedding_multiplier",
+            "residual_multiplier",
+            "attention_multiplier",
+            "logits_scaling",
+        ] {
+            for bad in [0.0f32, -1.0] {
+                let err = family_spec(&config(with(
+                    granite_config(),
+                    serde_json::json!({field: bad}),
+                )))
+                .expect_err("non-positive multiplier must fail");
+                assert_eq!(
+                    err,
+                    BuildError::Other(format!(
+                        "{field} must be a positive finite number, got {bad}"
+                    ))
+                );
+            }
+        }
+        let setters: [(Setter, &str); 4] = [
+            (
+                |c, v| c.embedding_multiplier = Some(v),
+                "embedding_multiplier",
+            ),
+            (
+                |c, v| c.residual_multiplier = Some(v),
+                "residual_multiplier",
+            ),
+            (
+                |c, v| c.attention_multiplier = Some(v),
+                "attention_multiplier",
+            ),
+            (|c, v| c.logits_scaling = Some(v), "logits_scaling"),
+        ];
+        for (set, field) in setters {
+            for bad in [f32::NAN, f32::INFINITY] {
+                let mut cfg = config(granite_config());
+                set(&mut cfg, bad);
+                let err = family_spec(&cfg).expect_err("non-finite multiplier must fail");
+                assert_eq!(
+                    err,
+                    BuildError::Other(format!(
+                        "{field} must be a positive finite number, got {bad}"
+                    ))
+                );
+            }
+        }
+        let err = family_spec(&config(with(
+            granite_config(),
+            serde_json::json!({"use_sliding_window": true, "sliding_window": 128}),
+        )))
+        .expect_err("sliding window must fail on granite");
+        assert_eq!(
+            err.to_string(),
+            "use_sliding_window is not supported for model_type \"granite\": \
+             only mistral, phi3, qwen2 and smollm3 apply a window"
+        );
+    }
+
+    #[test]
+    fn other_families_ignore_granite_multipliers() {
+        let spec = spec_of(with(
+            llama_config(),
+            serde_json::json!({
+                "embedding_multiplier": 12.0,
+                "residual_multiplier": 0.22,
+                "attention_multiplier": 0.5,
+                "logits_scaling": 16.0
+            }),
+        ));
+        assert_eq!(spec.embedding_scale, 1.0);
+        assert_eq!(spec.residual_scale, 1.0);
+        assert_eq!(spec.attention_scale, None);
+        assert_eq!(spec.logits_scale, 1.0);
+    }
+
+    /// Minimal SmolLM3 config with SmolLM3-specific keys omitted so defaults
+    /// are tested directly.
+    fn smollm3_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["SmolLM3ForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "max_position_embeddings": 128,
+            "mlp_bias": false,
+            "model_type": "smollm3",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 8,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn smollm3_spec_defaults_and_rope_layers() {
+        let spec = spec_of(smollm3_config());
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.names, LLAMA_NAMES);
+        assert_eq!(spec.rope_theta, 2_000_000.0);
+        assert!(!spec.has_window());
+        let default_rope: Vec<bool> = (0..8).map(|i| spec.has_rope(i)).collect();
+        assert_eq!(
+            default_rope,
+            [true, true, true, false, true, true, true, false]
+        );
+
+        // `rope_parameters` without `rope_theta` keeps SmolLM3's 2e6 default.
+        let params_no_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_parameters": {"rope_type": "default"}}),
+        ));
+        assert_eq!(params_no_theta.rope_theta, 2_000_000.0);
+
+        // Explicit top-level or `rope_parameters` theta wins.
+        let top_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_theta": 500_000.0}),
+        ));
+        assert_eq!(top_theta.rope_theta, 500_000.0);
+        let param_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0}}),
+        ));
+        assert_eq!(param_theta.rope_theta, 500_000.0);
+
+        // Custom interval and explicit `no_rope_layers`.
+        let interval_2 = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"num_hidden_layers": 4, "no_rope_layer_interval": 2}),
+        ));
+        let got: Vec<bool> = (0..4).map(|i| interval_2.has_rope(i)).collect();
+        assert_eq!(got, [true, false, true, false]);
+
+        let explicit = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "no_rope_layers": [0, 1, 1, 0]
+            }),
+        ));
+        let got: Vec<bool> = (0..4).map(|i| explicit.has_rope(i)).collect();
+        assert_eq!(got, [false, true, true, false]);
+
+        // Existing families keep `has_rope` aligned with `positions`.
+        assert!(spec_of(llama_config()).has_rope(0));
+        assert!(!spec_of(gpt2_config()).has_rope(0));
+    }
+
+    #[test]
+    fn smollm3_sliding_window_and_layer_types() {
+        let derived = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "use_sliding_window": true,
+                "sliding_window": 8
+            }),
+        ));
+        let windows: Vec<_> = (0..4).map(|i| derived.window(i)).collect();
+        assert_eq!(windows, [None, Some(8), None, Some(8)]);
+
+        let explicit = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "use_sliding_window": true,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
+            }),
+        ));
+        let windows: Vec<_> = (0..4).map(|i| explicit.window(i)).collect();
+        assert_eq!(windows, [Some(8), None, None, Some(8)]);
+
+        let null_window = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"use_sliding_window": true, "sliding_window": null}),
+        ));
+        assert!(!null_window.has_window());
+    }
+
+    #[test]
+    fn smollm3_invalid_configs_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"no_rope_layer_interval": 0}),
+                "no_rope_layer_interval 0 is not supported: it must be positive",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [1]}),
+                "no_rope_layers has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [1, 2]}),
+                "no_rope_layers[1] is 2; expected 0 or 1",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [-1, 0]}),
+                "no_rope_layers[0] is -1; expected 0 or 1",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "layer_types": ["full_attention", "chunked"]}),
+                "layer 1 is \"chunked\"; only full and sliding attention are supported",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": false,
+                    "sliding_window": 8,
+                    "layer_types": ["full_attention", "sliding_attention"]
+                }),
+                "layer 1 is \"sliding_attention\" but the config has no window: use_sliding_window is not true or sliding_window is null",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": true,
+                    "sliding_window": null,
+                    "layer_types": ["full_attention", "sliding_attention"]
+                }),
+                "layer 1 is \"sliding_attention\" but the config has no window: use_sliding_window is not true or sliding_window is null",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": true,
+                    "sliding_window": 0
+                }),
+                "sliding_window 0 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 2000000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+        ];
+        for (changes, message) in cases {
+            assert_eq!(
+                family_spec(&config(with(smollm3_config(), changes.clone()))),
+                Err(BuildError::Other(message.into())),
+                "{changes}"
+            );
+        }
+    }
+
     #[test]
     fn supported_model_types_are_sorted_and_accepted() {
         for pair in SUPPORTED_MODEL_TYPES.windows(2) {
@@ -1351,10 +2225,15 @@ mod tests {
         for &kind in SUPPORTED_MODEL_TYPES {
             let json = match kind {
                 "gpt2" => gpt2_config(),
+                "gpt_neo" => gpt_neo_config(),
+                "gpt_neox" => gpt_neox_config(),
+                "granite" => granite_config(),
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
+                "opt" => opt_config(),
                 "qwen2" => qwen2_5_config(),
                 "qwen3" => qwen3_config(),
+                "smollm3" => smollm3_config(),
                 _ => with(llama_config(), serde_json::json!({"model_type": kind})),
             };
             let result = family_spec(&config(json));
@@ -1383,9 +2262,7 @@ mod tests {
             "deepseek_v4",
             "glm_loop",
             "gemma",
-            "smollm3",
             "olmo",
-            "granite",
             "LLAMA",
             "Qwen2",
             "",
@@ -1481,5 +2358,441 @@ mod tests {
             serde_json::json!({"model_type": "phi3", "partial_rotary_factor": 1.0}),
         ));
         assert!(family_spec(&ok).is_ok());
+    }
+
+    fn opt_config() -> serde_json::Value {
+        serde_json::json!({
+            "_remove_final_layer_norm": false,
+            "activation_function": "relu",
+            "architectures": ["OPTForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 2,
+            "do_layer_norm_before": true,
+            "dropout": 0.1,
+            "enable_bias": true,
+            "eos_token_id": 2,
+            "ffn_dim": 3072,
+            "hidden_size": 768,
+            "layer_norm_elementwise_affine": true,
+            "layerdrop": 0.0,
+            "max_position_embeddings": 2048,
+            "model_type": "opt",
+            "num_attention_heads": 12,
+            "num_hidden_layers": 12,
+            "pad_token_id": 1,
+            "tie_word_embeddings": true,
+            "vocab_size": 50272,
+            "word_embed_proj_dim": 768
+        })
+    }
+
+    #[test]
+    fn opt_spec_reads_keys_and_defaults() {
+        let cfg = config(opt_config());
+        let spec = family_spec(&cfg).expect("opt spec");
+        assert_eq!(spec.architecture, Architecture::Opt);
+        assert_eq!(spec.names, OPT_NAMES);
+        assert_eq!(spec.act, Act::Relu);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Learned);
+        assert_eq!(spec.position_offset(), 2);
+        assert!(!spec.gated_mlp);
+        assert_eq!(spec.rope, None);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.layer(11), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), Some(2048));
+        assert_eq!(spec.check_positions(&cfg, 2048, "--seq-len"), Ok(()));
+        assert_eq!(
+            spec.check_positions(&cfg, 2049, "--seq-len"),
+            Err(BuildError::Other(
+                "--seq-len 2049 is longer than the 2048 learned position embeddings of the model (max_position_embeddings)"
+                    .to_string()
+            ))
+        );
+
+        let mut omitted = opt_config();
+        let obj = omitted.as_object_mut().expect("object");
+        for key in [
+            "activation_function",
+            "do_layer_norm_before",
+            "enable_bias",
+            "layer_norm_elementwise_affine",
+            "_remove_final_layer_norm",
+            "word_embed_proj_dim",
+            "layerdrop",
+            "max_position_embeddings",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_cfg = config(omitted);
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted opt spec");
+        assert_eq!(omitted_spec.act, Act::Relu);
+        assert_eq!(omitted_spec.position_limit(&omitted_cfg), Some(2048));
+        assert_eq!(omitted_spec.position_offset(), 2);
+    }
+
+    #[test]
+    fn opt_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"do_layer_norm_before": false}),
+                "do_layer_norm_before false is not supported: post-LN OPT layers are not computed",
+            ),
+            (
+                serde_json::json!({"_remove_final_layer_norm": true}),
+                "_remove_final_layer_norm true is not supported: the model always applies the final LayerNorm",
+            ),
+            (
+                serde_json::json!({"word_embed_proj_dim": 512}),
+                "word_embed_proj_dim (512) != hidden_size (768) is not supported: project_in and project_out projections are not computed",
+            ),
+            (
+                serde_json::json!({"layer_norm_elementwise_affine": false}),
+                "layer_norm_elementwise_affine false is not supported: LayerNorm always uses weight and bias",
+            ),
+            (
+                serde_json::json!({"layerdrop": 0.1}),
+                "layerdrop (0.1) is not supported: only 0.0 is supported",
+            ),
+            (
+                serde_json::json!({"activation_function": "quick_gelu"}),
+                "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"opt\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(opt_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn opt_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "do_layer_norm_before": false,
+            "_remove_final_layer_norm": true,
+            "word_embed_proj_dim": 16,
+            "layer_norm_elementwise_affine": false,
+            "layerdrop": 0.5
+        }))
+        .expect("qwen2 ignores OPT keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+    }
+
+    fn gpt_neo_config() -> serde_json::Value {
+        serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPTNeoForCausalLM"],
+            "attention_dropout": 0.0,
+            "attention_layers": ["global", "local"],
+            "attention_types": [[["global", "local"], 1]],
+            "bos_token_id": 50256,
+            "eos_token_id": 50256,
+            "hidden_size": 64,
+            "intermediate_size": null,
+            "layer_norm_epsilon": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neo",
+            "num_heads": 4,
+            "num_layers": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 96,
+            "window_size": 4
+        })
+    }
+
+    #[test]
+    fn gpt_neo_spec_reads_keys_defaults_and_scale() {
+        let cfg = config(gpt_neo_config());
+        let spec = family_spec(&cfg).expect("gpt_neo spec");
+        assert_eq!(spec.architecture, Architecture::GptNeo);
+        assert_eq!(spec.names, GPT_NEO_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Learned);
+        assert_eq!(spec.position_offset(), 0);
+        assert!(!spec.gated_mlp);
+        assert_eq!(spec.rope, None);
+        assert_eq!(spec.attention_scale, Some(1.0));
+        assert_eq!(spec.embedding_scale, 1.0);
+        assert_eq!(spec.residual_scale, 1.0);
+        assert_eq!(spec.logits_scale, 1.0);
+        assert!(spec.has_window());
+        assert_eq!(spec.window(0), None);
+        assert_eq!(spec.window(1), Some(4));
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.layer(1), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), Some(128));
+        assert_eq!(spec.check_positions(&cfg, 128, "--seq-len"), Ok(()));
+        assert_eq!(
+            spec.check_positions(&cfg, 129, "--seq-len"),
+            Err(BuildError::Other(
+                "--seq-len 129 is longer than the 128 learned position embeddings of the model (max_position_embeddings)"
+                    .to_string()
+            ))
+        );
+
+        let mut omitted = gpt_neo_config();
+        let obj = omitted.as_object_mut().expect("object");
+        obj.insert("num_layers".into(), serde_json::json!(24));
+        for key in [
+            "activation_function",
+            "attention_layers",
+            "attention_types",
+            "max_position_embeddings",
+            "window_size",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_cfg = config(omitted);
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted gpt_neo spec");
+        assert_eq!(omitted_spec.act, Act::GeluTanh);
+        assert_eq!(omitted_spec.position_limit(&omitted_cfg), Some(2048));
+        assert_eq!(omitted_spec.attention_scale, Some(1.0));
+        for layer in 0..24 {
+            let expected = if layer % 2 == 0 { None } else { Some(256) };
+            assert_eq!(omitted_spec.window(layer), expected, "layer {layer}");
+        }
+    }
+
+    #[test]
+    fn gpt_neo_attention_types_and_windows() {
+        // `attention_types` always wins over a disagreeing `attention_layers`.
+        let override_spec = spec_of(with(
+            gpt_neo_config(),
+            serde_json::json!({
+                "attention_types": [[["local", "global"], 1]],
+                "attention_layers": ["global", "global"]
+            }),
+        ));
+        assert_eq!(override_spec.window(0), Some(4));
+        assert_eq!(override_spec.window(1), None);
+
+        // An all-global config accepts window_size 0 because no layer reads it.
+        let global_spec = spec_of(with(
+            gpt_neo_config(),
+            serde_json::json!({
+                "attention_types": [[["global"], 2]],
+                "window_size": 0
+            }),
+        ));
+        assert!(!global_spec.has_window());
+        assert_eq!(global_spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(global_spec.layer(1), Ok(LayerKind::Attention));
+    }
+
+    #[test]
+    fn gpt_neo_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"attention_types": [[["global", "local"], 2]]}),
+                "attention_layers has 4 entries for num_layers 2 (derived from attention_types)",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global", "sparse"], 1]]}),
+                "attention_layers contains unsupported attention type \"sparse\"; expected \"global\" or \"local\"",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global"]]]}),
+                "attention_types[0] must have 2 elements, got 1",
+            ),
+            (
+                serde_json::json!({"attention_types": "global"}),
+                "attention_types must be a list of [types, repeats] entries",
+            ),
+            (
+                serde_json::json!({"attention_types": [[["global"], -1]]}),
+                "attention_types[0][1] must be a non-negative integer, got -1",
+            ),
+            (
+                serde_json::json!({"window_size": 0}),
+                "window_size 0 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"window_size": 4294967296u64}),
+                "window_size 4294967296 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"activation_function": "quick_gelu"}),
+                "activation_function \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"gpt_neo\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(gpt_neo_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn gpt_neo_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "window_size": 0,
+            "attention_types": "invalid",
+            "attention_layers": ["sparse"]
+        }))
+        .expect("qwen2 ignores GPT-Neo keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+    }
+
+    fn gpt_neox_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["GPTNeoXForCausalLM"],
+            "attention_bias": true,
+            "attention_dropout": 0.0,
+            "bos_token_id": 0,
+            "eos_token_id": 2,
+            "hidden_act": "gelu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neox",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "rotary_emb_base": 10000.0,
+            "rotary_pct": 0.5,
+            "tie_word_embeddings": false,
+            "use_parallel_residual": true,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn gpt_neox_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(gpt_neox_config());
+        let spec = family_spec(&cfg).expect("gpt_neox spec");
+        assert_eq!(spec.architecture, Architecture::GptNeoX);
+        assert_eq!(spec.names, GPT_NEOX_NAMES);
+        assert_eq!(spec.act, Act::GeluErf);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 0.5);
+        assert_eq!(spec.rotary_dim(16), 8);
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert_eq!(spec.rope, None);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        // Omitted optional keys take transformers 5.27.1 defaults.
+        let mut omitted = gpt_neox_config();
+        let obj = omitted.as_object_mut().expect("object");
+        for key in [
+            "hidden_act",
+            "rotary_pct",
+            "rotary_emb_base",
+            "use_parallel_residual",
+            "attention_bias",
+            "max_position_embeddings",
+        ] {
+            obj.remove(key);
+        }
+        let omitted_spec = spec_of(omitted);
+        assert_eq!(omitted_spec.act, Act::GeluErf);
+        assert_eq!(omitted_spec.partial_rotary_factor, 0.25);
+        assert_eq!(omitted_spec.rotary_dim(16), 4);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(omitted_spec.parallel_residual);
+
+        // rope_parameters wins over rotary_pct and rotary_emb_base.
+        let new_rope = spec_of(with(
+            gpt_neox_config(),
+            serde_json::json!({
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 50000.0,
+                    "partial_rotary_factor": 0.25
+                }
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 50_000.0);
+        assert_eq!(new_rope.partial_rotary_factor, 0.25);
+        assert_eq!(new_rope.rotary_dim(16), 4);
+
+        // Sequential residual when use_parallel_residual is false.
+        let seq = spec_of(with(
+            gpt_neox_config(),
+            serde_json::json!({"use_parallel_residual": false}),
+        ));
+        assert!(!seq.parallel_residual);
+    }
+
+    #[test]
+    fn gpt_neox_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"rotary_pct": 0.0}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got 0",
+            ),
+            (
+                serde_json::json!({"rotary_pct": -0.5}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got -0.5",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 1.5}),
+                "rotary_pct/partial_rotary_factor must be in (0.0, 1.0], got 1.5",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 0.1}),
+                "rotary_pct/partial_rotary_factor (0.1) yields rotary_dim 1 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rotary_pct": 0.2}),
+                "rotary_pct/partial_rotary_factor (0.2) yields rotary_dim 3 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rotary_emb_base": 0.0}),
+                "rotary_emb_base/rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"gpt_neox\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(gpt_neox_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn gpt_neox_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "rotary_pct": 0.0,
+            "rotary_emb_base": -1.0,
+            "use_parallel_residual": true,
+            "attention_bias": true
+        }))
+        .expect("qwen2 ignores GPT-NeoX keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert!(!spec.parallel_residual);
     }
 }

@@ -19,6 +19,7 @@ pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
+pub mod paged;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
 /// Host-side RoPE frequency tables.
@@ -583,6 +584,8 @@ pub struct Attention {
     pub n_heads: usize,
     /// Dimension of each head (at most 128).
     pub head_dim: usize,
+    /// Leading dimensions of each head rotated by RoPE (`head_dim` for full RoPE).
+    pub rotary_dim: usize,
     /// Number of key/value heads; divides `n_heads`.
     pub num_kv_heads: usize,
     /// Attention dropout probability.
@@ -601,6 +604,8 @@ pub struct Attention {
     /// How many positions a token attends to, itself included (Mistral and
     /// Qwen2 sliding-window layers); `None` attends to the whole sequence.
     pub window: Option<u32>,
+    /// Attention score scale (`None` keeps `1 / sqrt(head_dim)`).
+    pub attention_scale: Option<f32>,
     /// Whether q and k are rotated by RoPE. `false` for a family with learned
     /// position embeddings (GPT-2): the fused path, which rotates inside its
     /// kernel, refuses such a layer.
@@ -716,10 +721,11 @@ impl Attention {
         let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, pos, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, pos, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, pos, freqs, engine),
             )
         } else {
             (q, k)
@@ -739,12 +745,12 @@ impl Attention {
                 Some(seed) => (self.dropout_prob, seed),
                 None => (0.0, 0),
             };
-            let out = Tensor::flash_attention_windowed(
+            let out = Tensor::flash_attention_windowed_scaled(
                 &q_4d,
                 &k_4d,
                 &v_4d,
                 mask.as_ref(),
-                (true, self.window.unwrap_or(0)),
+                (true, self.window.unwrap_or(0), self.attention_scale),
                 dropout_prob,
                 seed,
                 engine,
@@ -796,10 +802,11 @@ impl Attention {
         };
         let (q, k, v) = (padded(&q)?, padded(&k)?, padded(&v)?);
         let (q, k) = if self.rope {
+            let dims = (self.head_dim, self.rotary_dim);
             let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
             (
-                Tensor::rope_freqs(&q, self.head_dim, 0, freqs, engine),
-                Tensor::rope_freqs(&k, self.head_dim, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&q, dims, 0, freqs, engine),
+                Tensor::rope_freqs_partial(&k, dims, 0, freqs, engine),
             )
         } else {
             (q, k)
@@ -811,12 +818,12 @@ impl Attention {
             Some(seed) => (self.dropout_prob, seed),
             None => (0.0, 0),
         };
-        let out = Tensor::flash_attention_windowed(
+        let out = Tensor::flash_attention_windowed_scaled(
             &q_4d,
             &k_4d,
             &v_4d,
             None,
-            (true, self.window.unwrap_or(0)),
+            (true, self.window.unwrap_or(0), self.attention_scale),
             dropout_prob,
             seed,
             engine,
@@ -824,6 +831,98 @@ impl Attention {
         let out = Tensor::reshape(&out, &[batch * seq, self.n_heads * self.head_dim]);
         let out = Tensor::gather_rows(&out, rows, engine)?;
         Some(self.o_proj.forward(engine, &out))
+    }
+
+    /// What the layer needs from a cache in pages.
+    pub(crate) fn shape(&self) -> paged::LayerShape {
+        // Every field by name: a new one does not compile until `forward_paged` applies
+        // it or this refuses it.
+        let Self {
+            q_proj: _,
+            k_proj: _,
+            v_proj: _,
+            o_proj: _,
+            n_heads,
+            head_dim,
+            num_kv_heads,
+            dropout_prob: _,
+            rope_theta: _,
+            rope_inv_freq: _,
+            q_norm: _,
+            k_norm: _,
+            window,
+            // `Lfm2Model::layer_shapes` refuses a layer that sets one of these two.
+            attention_scale: _,
+            rotary_dim: _,
+            rope: _,
+            fused: _,
+        } = self;
+        paged::LayerShape {
+            heads: *n_heads,
+            kv_heads: *num_kv_heads,
+            head_dim: *head_dim,
+            window: *window,
+            device: 0,
+            draft: false,
+            page_aux_f32: 0,
+            aux_group_tokens: 0,
+        }
+    }
+
+    /// Attention of the rows `x` (`[1, rows, hidden]`) of a step over a cache in
+    /// pages, whose keys and values join the cache first. For inference: the result
+    /// carries no gradient, and there is no dropout.
+    ///
+    /// # Errors
+    /// Returns an error if paged RoPE, store, or attention fails on the GPU backend.
+    pub(crate) fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let ctx = &x.ctx;
+        let restored = self
+            .unfused_qkv(ctx)
+            .or_else(|| self.decode_unfused_qkv(ctx));
+        let [q_proj, k_proj, v_proj] = match &restored {
+            Some([q, k, v]) => [q, k, v],
+            None => [&self.q_proj, &self.k_proj, &self.v_proj],
+        };
+        let q = per_head_norm(
+            self.q_norm.as_ref(),
+            engine,
+            q_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let k = per_head_norm(
+            self.k_norm.as_ref(),
+            engine,
+            k_proj.forward(engine, x),
+            self.head_dim,
+        );
+        let v = v_proj.forward(engine, x);
+        let turned = |t: Tensor| -> Result<Tensor, String> {
+            if !self.rope {
+                return Ok(t);
+            }
+            let out = UnifiedTensor::empty(ctx, &t.data.shape);
+            let freqs = (self.rope_theta, self.rope_inv_freq.as_ref());
+            engine
+                .paged_rope(ctx, rows, (&t.data, &out), freqs)
+                .map_err(|e| format!("the rotation of a step's rows: {e}"))?;
+            Ok(Tensor::frozen(ctx.clone(), out))
+        };
+        let (q, k) = (turned(q)?, turned(k)?);
+        let layer = (&cache.key, &cache.value, self.num_kv_heads);
+        let out = UnifiedTensor::empty(ctx, &q.data.shape);
+        engine
+            .paged_store(ctx, rows, (&k.data, &v.data), layer)
+            .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
+            .map_err(|e| format!("the attention over pages: {e}"))?;
+        Ok(self
+            .o_proj
+            .forward(engine, &Tensor::frozen(ctx.clone(), out)))
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,
@@ -877,7 +976,8 @@ impl Attention {
             true, // causal
             0.0,  // no dropout at inference
         )
-        .with_window(self.window.unwrap_or(0));
+        .with_window(self.window.unwrap_or(0))
+        .with_scale(self.attention_scale);
 
         let cache_shape = &c.key.shape;
         let kv_shape = [
@@ -1083,6 +1183,26 @@ impl MLP {
         map.extend(self.up_proj.named_params(&format!("{}.{up}", prefix)));
         map.extend(self.down_proj.named_params(&format!("{}.{down}", prefix)));
         map
+    }
+
+    /// Widest per-row `f32` activation tensor bound in a single storage buffer
+    /// during [`forward`](Self::forward) or [`forward_residual`](Self::forward_residual).
+    pub(crate) fn widest_row(&self) -> usize {
+        let mut width = self
+            .up_proj
+            .out_features()
+            .max(self.down_proj.in_features())
+            .max(self.down_proj.out_features());
+        if let Some(gate) = &self.gate_proj {
+            width = width.max(gate.out_features());
+        }
+        if let Some(group) = self.fused.decode.get() {
+            width = width.max(group.widths.iter().sum());
+        }
+        if let Some(group) = self.fused.get() {
+            width = width.max(group.widths().iter().sum());
+        }
+        width
     }
 
     /// Only the LoRA adapter tensors (what LoRA fine-tuning updates).

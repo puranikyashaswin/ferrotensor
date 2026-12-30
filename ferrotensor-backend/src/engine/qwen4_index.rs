@@ -262,6 +262,7 @@ impl ComputeEngine {
             ],
             (1, 1, 1),
         );
+        args.selected.mark_u32();
         Ok(Some(shape.budget_groups * shape.group + tail))
     }
 }

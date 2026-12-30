@@ -293,31 +293,33 @@ impl TextDataset {
         )
     }
 
-    /// Create from rows that are read already, each with its 1-based line or row
-    /// number, with one run-wide chat template decision returning
-    /// `(dataset, used_shipped_template, optional_fallback_warning)`.
-    /// A row whose prompt does not fit `max_len` or whose prompt or response is
-    /// empty is left out and counted.
+    /// Create from one or more `(row_label, rows)` slices with one shared run-wide
+    /// chat template decision, returning `(datasets, used_shipped_template, optional_warning)`.
+    /// A row whose prompt does not fit `max_len`, or whose encoded prompt or response
+    /// has no tokens (for instance an empty response when `use_chat` is false; with
+    /// `use_chat` a stop token is still trained) or fewer than two tokens in all, is
+    /// left out and counted.
     ///
     /// # Errors
-    ///
-    /// If the tokenizer fails on a row even under the legacy path; the message
-    /// names its position.
-    pub fn from_sft_rows_with_format(
-        rows: &[(usize, SftRow)],
-        row_label: &str,
+    /// If a row fails under `TemplatePolicy::RequireShipped` or under the legacy path;
+    /// the message names its position.
+    pub fn from_sft_slices(
+        sets: &[(&str, &[(usize, SftRow)])],
         tokenizer: &Tokenizer,
         use_chat: bool,
-        allow_shipped: bool,
+        policy: TemplatePolicy,
         max_len: usize,
-    ) -> Result<(Self, bool, Option<String>), String> {
+    ) -> Result<(Vec<Self>, bool, Option<String>), String> {
+        let all: Vec<(&str, usize, &SftRow)> = sets
+            .iter()
+            .flat_map(|&(label, rows)| rows.iter().map(move |(n, row)| (label, *n, row)))
+            .collect();
         let (built, shipped, warning) = encode_run_with_template_decision(
-            rows,
-            |_, (n, _)| *n,
-            row_label,
+            &all,
+            |_, (label, n, _)| format!("{label} {n}"),
             tokenizer,
-            use_chat && allow_shipped,
-            |(_, row)| {
+            policy.for_chat(use_chat),
+            |(_, _, row)| {
                 encode_sft_row(
                     tokenizer,
                     &row.prompt,
@@ -327,7 +329,7 @@ impl TextDataset {
                     max_len,
                 )
             },
-            |(_, row)| {
+            |(_, _, row)| {
                 let (p, r) = render_legacy_sft_row(
                     tokenizer,
                     &row.prompt,
@@ -338,58 +340,54 @@ impl TextDataset {
                 Ok(sft_example_outcome_from_tokens(p, r, max_len))
             },
         )?;
-        let mut samples = Vec::with_capacity(built.len());
-        let mut dropped_long = 0;
-        let mut dropped_empty = 0;
-        for outcome in built {
-            match outcome {
-                SftRowOutcome::Keep(example) => samples.push(example),
-                SftRowOutcome::TooLong => dropped_long += 1,
-                SftRowOutcome::Empty => dropped_empty += 1,
-            }
-        }
-        Ok((
-            Self {
-                samples: Samples::Owned(samples),
-                dropped_long,
-                dropped_empty,
-                truncated_rows: 0,
-            },
-            shipped,
-            warning,
-        ))
+        let mut iter = built.into_iter();
+        let datasets = sets
+            .iter()
+            .map(|&(_, rows)| {
+                let mut samples = Vec::with_capacity(rows.len());
+                let (mut dropped_long, mut dropped_empty) = (0, 0);
+                for outcome in iter.by_ref().take(rows.len()) {
+                    match outcome {
+                        SftRowOutcome::Keep(example) => samples.push(example),
+                        SftRowOutcome::TooLong => dropped_long += 1,
+                        SftRowOutcome::Empty => dropped_empty += 1,
+                    }
+                }
+                Self {
+                    samples: Samples::Owned(samples),
+                    dropped_long,
+                    dropped_empty,
+                    truncated_rows: 0,
+                }
+            })
+            .collect();
+        Ok((datasets, shipped, warning))
     }
 
-    /// Reads an SFT `.jsonl` or `.json` file of [`SftRow`] objects with one
-    /// run-wide chat template decision, returning
-    /// `(dataset, used_shipped_template, optional_fallback_warning)`.
+    /// Reads an SFT `.jsonl` or `.json` file into numbered [`SftRow`]s and their label (`"line"` / `"row"`).
     ///
     /// # Errors
-    /// On I/O failure, malformed JSON/JSONL (`InvalidData`), or a row that fails legacy encoding.
-    pub fn from_sft_file<P: AsRef<Path>>(
+    /// On I/O failure or malformed JSON/JSONL (`InvalidData`).
+    pub fn read_sft_file<P: AsRef<Path>>(
         path: P,
         json_array: bool,
-        tokenizer: &Tokenizer,
-        use_chat: bool,
-        allow_shipped: bool,
-        max_len: usize,
-    ) -> Result<(Self, bool, Option<String>), std::io::Error> {
+    ) -> Result<SftFileRows, std::io::Error> {
         let content = fs::read_to_string(path)?;
-        let (rows, label): (Vec<(usize, SftRow)>, &str) = if json_array {
+        if json_array {
             let samples: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("expected a JSON array of {SFT_ROW_SHAPE} objects: {e}"),
                 )
             })?;
-            (
+            Ok((
                 samples
                     .into_iter()
                     .enumerate()
                     .map(|(i, s)| (i + 1, s))
                     .collect(),
                 "row",
-            )
+            ))
         } else {
             let lines: Vec<(usize, &str)> = content
                 .lines()
@@ -410,10 +408,27 @@ impl TextDataset {
                         )
                     })
             })?;
-            (parsed, "line")
-        };
-        Self::from_sft_rows_with_format(&rows, label, tokenizer, use_chat, allow_shipped, max_len)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            Ok((parsed, "line"))
+        }
+    }
+
+    /// Reads an SFT `.jsonl` or `.json` file with one run-wide chat template decision.
+    ///
+    /// # Errors
+    /// On I/O failure, malformed JSON/JSONL (`InvalidData`), or row encoding failure.
+    pub fn from_sft_file<P: AsRef<Path>>(
+        path: P,
+        json_array: bool,
+        tokenizer: &Tokenizer,
+        use_chat: bool,
+        policy: TemplatePolicy,
+        max_len: usize,
+    ) -> Result<(Self, bool, Option<String>), std::io::Error> {
+        let (rows, label) = Self::read_sft_file(path, json_array)?;
+        let (mut sets, shipped, warning) =
+            Self::from_sft_slices(&[(label, &rows)], tokenizer, use_chat, policy, max_len)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok((sets.remove(0), shipped, warning))
     }
 
     /// Create from a JSONL instruction dataset of [`SftRow`] objects.
@@ -424,39 +439,25 @@ impl TextDataset {
         use_chat_template: bool,
         max_len: usize,
     ) -> Result<Self, std::io::Error> {
-        let (ds, _, warning) =
-            Self::from_sft_file(path, false, tokenizer, use_chat_template, true, max_len)?;
-        if let Some(w) = warning {
-            eprintln!("{w}");
-        }
-        Ok(ds)
-    }
-
-    /// Create from rows that are read already, each with the line of its file.
-    /// A row whose prompt does not fit `max_len` or whose prompt or response is
-    /// empty is left out and counted.
-    ///
-    /// # Errors
-    ///
-    /// If the tokenizer fails on a row; the message names its line.
-    pub fn from_sft_rows(
-        rows: Vec<(usize, SftRow)>,
-        tokenizer: &Tokenizer,
-        use_chat_template: bool,
-        max_len: usize,
-    ) -> Result<Self, String> {
-        let (ds, _, warning) = Self::from_sft_rows_with_format(
-            &rows,
-            "line",
+        let (ds, _, warning) = Self::from_sft_file(
+            path,
+            false,
             tokenizer,
             use_chat_template,
-            true,
+            TemplatePolicy::Auto,
             max_len,
         )?;
         if let Some(w) = warning {
             eprintln!("{w}");
         }
         Ok(ds)
+    }
+
+    /// Records rows omitted before encoding (such as rows behind `--max-samples`).
+    #[must_use]
+    pub fn with_truncated_rows(mut self, n: usize) -> Self {
+        self.truncated_rows += n;
+        self
     }
 
     /// Create from a JSONL instruction dataset with `{prompt,response}` objects.
@@ -900,25 +901,58 @@ fn render_legacy_sft_row(
     }
 }
 
+/// Numbered SFT rows and their position label (`"line"` or `"row"`).
+pub type SftFileRows = (Vec<(usize, SftRow)>, &'static str);
+/// Preference pair sets built under one shared run-wide chat template decision.
+pub type PreferencePairSets = (Vec<Vec<PreferencePair>>, bool, Option<String>);
+
+/// How a run chooses between the model's shipped chat template and the legacy path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplatePolicy {
+    /// Use the shipped template if every used row fits, else fall back with one warning.
+    Auto,
+    /// Use the legacy path (`encode_chat` + `encode_reply`) with no warning.
+    ForceLegacy,
+    /// Require the shipped template; error on the first unfitting row.
+    RequireShipped,
+}
+
+impl TemplatePolicy {
+    fn for_chat(self, use_chat: bool) -> Self {
+        if use_chat {
+            self
+        } else {
+            Self::ForceLegacy
+        }
+    }
+}
+
 /// One run-wide decision across an SFT or DPO dataset: uses the shipped template
-/// if every row fits whole, else falls back the whole run to the legacy path and
-/// returns one warning message.
+/// if every row fits whole, else falls back (under `Auto`) or errors (under `RequireShipped`).
 fn encode_run_with_template_decision<T: Sync, R: Send>(
     rows: &[T],
-    line_of: impl Fn(usize, &T) -> usize + Sync,
-    row_label: &str,
+    row_ref: impl Fn(usize, &T) -> String + Sync,
     tokenizer: &Tokenizer,
-    try_shipped: bool,
+    policy: TemplatePolicy,
     encode_new: impl Fn(&T) -> Result<R, String> + Sync,
     encode_legacy: impl Fn(&T) -> Result<R, String> + Sync,
 ) -> Result<(Vec<R>, bool, Option<String>), String> {
     let run_legacy = || {
         try_map(rows.iter().enumerate().collect(), |(i, r)| {
-            encode_legacy(r).map_err(|e| format!("{row_label} {}: {e}", line_of(i, r)))
+            encode_legacy(r).map_err(|e| format!("{}: {e}", row_ref(i, r)))
         })
     };
-    if !try_shipped || !tokenizer.has_released_chat_template() {
-        return Ok((run_legacy()?, false, None));
+    match (policy, tokenizer.has_released_chat_template()) {
+        (TemplatePolicy::ForceLegacy, _) | (TemplatePolicy::Auto, false) => {
+            return Ok((run_legacy()?, false, None));
+        }
+        (TemplatePolicy::RequireShipped, false) => {
+            return Err(
+                "adapter was trained with the model's chat template, but this tokenizer has none"
+                    .into(),
+            );
+        }
+        _ => {}
     }
     let Ok(attempted) = try_map(rows.iter().collect(), |r| {
         Ok::<_, std::convert::Infallible>(encode_new(r))
@@ -927,12 +961,15 @@ fn encode_run_with_template_decision<T: Sync, R: Send>(
     for ((i, r), res) in rows.iter().enumerate().zip(&attempted) {
         if let Err(reason) = res {
             mismatched += 1;
-            first_fail.get_or_insert((line_of(i, r), reason.as_str()));
+            first_fail.get_or_insert((row_ref(i, r), reason.as_str()));
         }
     }
-    if let Some((first_line, reason)) = first_fail {
+    if let Some((first_loc, reason)) = first_fail {
+        if policy == TemplatePolicy::RequireShipped {
+            return Err(format!("{first_loc}: {reason}"));
+        }
         let warn = format!(
-            "warning: {mismatched} of {} rows did not fit the model's chat template (first at {row_label} {first_line}: {reason}); formatting the whole run with {} instead",
+            "warning: {mismatched} of {} rows did not fit the model's chat template (first at {first_loc}: {reason}); formatting the whole run with {} instead",
             rows.len(),
             tokenizer.chat_template_or_chatml().name()
         );
@@ -1501,24 +1538,29 @@ pub fn read_preference_records<P: AsRef<Path>>(path: P) -> Result<Vec<Preference
     parse_preference_records(&content, json_array).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Tokenize `records` with one run-wide chat template decision, returning `(pairs, used_shipped, warning)`.
+/// Tokenize one or more `(label, records)` preference sets with one shared run-wide
+/// chat template decision, returning `(pair_sets, used_shipped, warning)`.
 ///
 /// # Errors
-/// If a record fails even under the legacy path; the message names its position.
-pub fn build_preference_pairs_with_format(
-    records: &[PreferenceRecord],
+/// If a record fails under `TemplatePolicy::RequireShipped` or under the legacy path;
+/// the message names its position.
+pub fn build_preference_pairs_sets(
+    sets: &[(&str, &[PreferenceRecord])],
     tokenizer: &Tokenizer,
     use_chat: bool,
-    allow_shipped: bool,
+    policy: TemplatePolicy,
     max_len: usize,
-) -> Result<(Vec<PreferencePair>, bool, Option<String>), String> {
+) -> Result<PreferencePairSets, String> {
+    let all: Vec<(&str, usize, &PreferenceRecord)> = sets
+        .iter()
+        .flat_map(|&(label, recs)| recs.iter().enumerate().map(move |(i, r)| (label, i + 1, r)))
+        .collect();
     let (built, shipped, warning) = encode_run_with_template_decision(
-        records,
-        |i, _| i + 1,
-        "record",
+        &all,
+        |_, (label, n, _)| format!("{label} {n}"),
         tokenizer,
-        use_chat && allow_shipped,
-        |r| {
+        policy.for_chat(use_chat),
+        |(_, _, r)| {
             build_preference_pair(
                 tokenizer,
                 &r.prompt,
@@ -1529,7 +1571,7 @@ pub fn build_preference_pairs_with_format(
                 max_len,
             )
         },
-        |r| {
+        |(_, _, r)| {
             let (p, c) = render_legacy_sft_row(
                 tokenizer,
                 &r.prompt,
@@ -1547,7 +1589,12 @@ pub fn build_preference_pairs_with_format(
             Ok(PreferencePair::from_tokens(&p, &c, &rj, max_len))
         },
     )?;
-    Ok((built.into_iter().flatten().collect(), shipped, warning))
+    let mut iter = built.into_iter();
+    let out = sets
+        .iter()
+        .map(|&(_, recs)| iter.by_ref().take(recs.len()).flatten().collect())
+        .collect();
+    Ok((out, shipped, warning))
 }
 
 /// Tokenize `records` with [`build_preference_pair`]. Pairs where either
@@ -1562,12 +1609,17 @@ pub fn build_preference_pairs(
     use_chat_template: bool,
     max_len: usize,
 ) -> Result<Vec<PreferencePair>, String> {
-    let (pairs, _, warning) =
-        build_preference_pairs_with_format(records, tokenizer, use_chat_template, true, max_len)?;
+    let (mut sets, _, warning) = build_preference_pairs_sets(
+        &[("record", records)],
+        tokenizer,
+        use_chat_template,
+        TemplatePolicy::Auto,
+        max_len,
+    )?;
     if let Some(w) = warning {
         eprintln!("{w}");
     }
-    Ok(pairs)
+    Ok(sets.remove(0))
 }
 
 impl Default for TextDataset {
@@ -3094,7 +3146,10 @@ mod tests {
                 },
             ),
         ];
-        let ds = TextDataset::from_sft_rows(rows, &tok, false, 8).expect("from_sft_rows");
+        let (mut sets, _, _) =
+            TextDataset::from_sft_slices(&[("line", &rows)], &tok, false, TemplatePolicy::Auto, 8)
+                .expect("from_sft_slices");
+        let ds = sets.remove(0);
         assert_eq!(ds.len(), 1);
         assert_eq!(ds.dropped_long(), 1);
         assert_eq!(ds.dropped_empty(), 3);

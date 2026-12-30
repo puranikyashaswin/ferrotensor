@@ -251,6 +251,8 @@ impl ComputeEngine {
             size_class: if m <= 256 { "m<=256" } else { "m>256" },
         };
         let (gx, gy) = tile.groups(m, n);
+        coop.dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if split == 1 {
             let kernel = self.fused_kernel(ctx, coop, key(r.epilogue), (m, tune));
             let words = r.params_words(kps, params_vec4s(r.loader, r.epilogue));

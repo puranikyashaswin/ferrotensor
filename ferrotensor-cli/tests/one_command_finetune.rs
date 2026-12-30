@@ -11,7 +11,7 @@ mod common;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -383,6 +383,17 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
         &mut hub.finetune(&["--json", "--eval-data", &hub.text("bad.jsonl")]),
     );
     assert!(error.contains("bad.jsonl: line 1"), "{error}");
+}
+
+#[test]
+fn the_choices_task_is_refused_before_anything_is_downloaded() {
+    let hub = Hub::new("finetune-choices");
+    let error = refused(&hub, &mut hub.finetune(&["--json", "--task", "choices"]));
+    assert!(
+        error.contains("--task choices scores answers and is for eval only"),
+        "{error}"
+    );
+    assert!(hub.calls().is_empty(), "hf was called: {:?}", hub.calls());
 }
 
 #[test]
@@ -1571,7 +1582,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
     };
 
     match family {
-        "llama" | "mistral" | "qwen2" | "qwen3" => {
+        "granite" | "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" => {
             let mut cfg = json!({
                 "model_type": family,
                 "hidden_size": common::HIDDEN,
@@ -1584,6 +1595,15 @@ fn write_tiny_family(dir: &Path, family: &str) {
                 "rope_theta": 10000.0,
                 "tie_word_embeddings": true,
             });
+            if family == "granite" {
+                cfg["embedding_multiplier"] = json!(12.0);
+                cfg["residual_multiplier"] = json!(0.22);
+                cfg["attention_multiplier"] = json!(0.25);
+                cfg["logits_scaling"] = json!(2.0);
+            }
+            if family == "smollm3" {
+                cfg["no_rope_layers"] = json!([1, 0]);
+            }
             if family == "mistral" {
                 cfg["sliding_window"] = json!(16);
             }
@@ -1868,6 +1888,255 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
             add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
         }
+        "gpt_neo" => {
+            let positions = 128;
+            let cfg = json!({
+                "model_type": "gpt_neo",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_heads": common::HEADS,
+                "num_layers": common::LAYERS,
+                "max_position_embeddings": positions,
+                "vocab_size": common::VOCAB,
+                "layer_norm_epsilon": 1e-5,
+                "activation_function": "gelu_new",
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 16,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "transformer.wte.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            add(
+                "transformer.wpe.weight",
+                vec![positions, common::HIDDEN],
+                0.05,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("transformer.h.{l}");
+                add(&format!("{p}.ln_1.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_1.bias"), vec![common::HIDDEN], -1.0);
+                for proj in ["q_proj", "k_proj", "v_proj"] {
+                    add(
+                        &format!("{p}.attn.attention.{proj}.weight"),
+                        vec![common::HIDDEN, common::HIDDEN],
+                        0.2,
+                    );
+                }
+                add(
+                    &format!("{p}.attn.attention.out_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attn.attention.out_proj.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(&format!("{p}.ln_2.weight"), vec![common::HIDDEN], 0.0);
+                add(&format!("{p}.ln_2.bias"), vec![common::HIDDEN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_fc.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_fc.bias"), vec![common::FFN], -1.0);
+                add(
+                    &format!("{p}.mlp.c_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.c_proj.bias"), vec![common::HIDDEN], -1.0);
+            }
+            add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
+            add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
+        }
+        "gpt_neox" => {
+            let cfg = json!({
+                "model_type": "gpt_neox",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "layer_norm_eps": 1e-5,
+                "hidden_act": "gelu",
+                "rotary_pct": 0.5,
+                "rotary_emb_base": 10000.0,
+                "use_parallel_residual": true,
+                "attention_bias": true,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "gpt_neox.embed_in.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("gpt_neox.layers.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.attention.query_key_value.weight"),
+                    vec![3 * common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attention.query_key_value.bias"),
+                    vec![3 * common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.attention.dense.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.attention.dense.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.dense_h_to_4h.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_h_to_4h.bias"),
+                    vec![common::FFN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.dense_4h_to_h.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_4h_to_h.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+            }
+            add(
+                "gpt_neox.final_layer_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add("gpt_neox.final_layer_norm.bias", vec![common::HIDDEN], -1.0);
+            add("embed_out.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+        }
+        "opt" => {
+            let positions = 128;
+            let cfg = json!({
+                "model_type": "opt",
+                "hidden_size": common::HIDDEN,
+                "ffn_dim": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": positions,
+                "vocab_size": common::VOCAB,
+                "word_embed_proj_dim": common::HIDDEN,
+                "activation_function": "relu",
+                "do_layer_norm_before": true,
+                "enable_bias": true,
+                "layer_norm_elementwise_affine": true,
+                "_remove_final_layer_norm": false,
+                "layerdrop": 0.0,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.decoder.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            add(
+                "model.decoder.embed_positions.weight",
+                vec![positions + 2, common::HIDDEN],
+                0.05,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.decoder.layers.{l}");
+                add(
+                    &format!("{p}.self_attn_layer_norm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.self_attn_layer_norm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![common::HIDDEN, common::HIDDEN],
+                        0.2,
+                    );
+                    add(
+                        &format!("{p}.self_attn.{proj}.bias"),
+                        vec![common::HIDDEN],
+                        -1.0,
+                    );
+                }
+                add(
+                    &format!("{p}.final_layer_norm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.final_layer_norm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.fc1.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.fc1.bias"), vec![common::FFN], -1.0);
+                add(
+                    &format!("{p}.fc2.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.fc2.bias"), vec![common::HIDDEN], -1.0);
+            }
+            add(
+                "model.decoder.final_layer_norm.weight",
+                vec![common::HIDDEN],
+                0.0,
+            );
+            add(
+                "model.decoder.final_layer_norm.bias",
+                vec![common::HIDDEN],
+                -1.0,
+            );
+        }
         other => panic!("unexpected model family: {other}"),
     }
     write_tensors(dir, tensors);
@@ -1878,21 +2147,30 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
+/// A family that `plan` does not model (`gpt_neo`, `gpt_neox`, `opt`) is refused by
+/// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
     let hub = Hub::new("finetune-families");
     let cases = [
         ("gpt2", false),
+        ("gpt_neo", false),
+        ("gpt_neox", false),
+        ("granite", true),
         ("lfm2", true),
         ("llama", true),
         ("mistral", true),
+        ("opt", false),
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
+        ("smollm3", true),
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
+
+    let unplanned = ["gpt_neo", "gpt_neox", "opt"];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -1911,12 +2189,12 @@ fn every_supported_family_trains_merges_and_reloads() {
             .expect("write old card");
             std::fs::write(old_merged.join("model.safetensors"), b"keep").expect("write marker");
         }
-        let (json, stderr) = json_of(&mut hub.command(&[
-            "finetune",
+        let rows = hub.text("rows.jsonl");
+        let flags = [
             "--model",
             model_dir.to_str().expect("utf-8"),
             "--data",
-            &hub.text("rows.jsonl"),
+            &rows,
             "--out",
             &out_name,
             "--seq-len",
@@ -1927,10 +2205,22 @@ fn every_supported_family_trains_merges_and_reloads() {
             "3",
             "--lr",
             "1e-2",
-            "--memory-mib",
-            "100000",
             "--json",
-        ]));
+        ];
+        let mut finetune = hub.command(&["finetune", "--memory-mib", "100000"]);
+        finetune.args(flags);
+        let finetuned = if unplanned.contains(&family) {
+            let error = refused(&hub, &mut finetune);
+            assert!(
+                error.contains(&format!("do not support {family} models yet")),
+                "{family}: {error}"
+            );
+            assert_eq!(names(&hub.path(&out_name)), ["merged"], "{family}");
+            json_of(hub.command(&["train"]).args(flags));
+            None
+        } else {
+            Some(json_of(&mut finetune))
+        };
         let adapter_path = format!("{out_name}/lora_adapters.safetensors");
         assert!(hub.path(&adapter_path).is_file(), "{family}: no adapter");
 
@@ -1958,6 +2248,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         );
 
         if merges {
+            let (json, _) = finetuned.as_ref().expect("a merged model is finetuned");
             let merged_dir = format!("{out_name}/merged");
             assert_eq!(json["merged"], json!(merged_dir), "{family}: {json}");
             assert_eq!(json["not_merged"], Value::Null, "{family}: {json}");
@@ -1985,17 +2276,19 @@ fn every_supported_family_trains_merges_and_reloads() {
             ]));
             assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
         } else {
-            assert_eq!(json["merged"], Value::Null, "{family}: {json}");
-            assert!(
-                json["not_merged"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("cannot be merged")),
-                "{family}: {json}"
-            );
-            assert!(
-                stderr.contains("no merged model will be written"),
-                "{family}: {stderr}"
-            );
+            if let Some((json, stderr)) = &finetuned {
+                assert_eq!(json["merged"], Value::Null, "{family}: {json}");
+                assert!(
+                    json["not_merged"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("cannot be merged")),
+                    "{family}: {json}"
+                );
+                assert!(
+                    stderr.contains("no merged model will be written"),
+                    "{family}: {stderr}"
+                );
+            }
             assert_eq!(
                 std::fs::read(old_merged.join("model.safetensors")).expect("marker kept"),
                 b"keep",
@@ -2017,6 +2310,85 @@ fn every_supported_family_trains_merges_and_reloads() {
                 "--json",
             ]));
             assert_eq!(gen["new_tokens"], json!(2), "{family}: {gen}");
+        }
+    }
+}
+
+/// Ends the server when a test is done with it or fails.
+struct Serving(std::process::Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            eprintln!("cannot stop the server: {e}");
+        }
+    }
+}
+
+/// `serve` answers a chat with the text and the token counts of `generate`.
+#[test]
+#[ignore = "needs a GPU"]
+fn serve_gives_gpt_neo_gpt_neox_and_opt_models_the_reply_of_generate() {
+    for family in ["gpt_neo", "gpt_neox", "opt"] {
+        let dir = common::TempDir::new(&format!("serve-{family}"));
+        write_tiny_family(dir.path(), family);
+        let greedy = [
+            "--temperature",
+            "0",
+            "--max-new-tokens",
+            "4",
+            "--f32-kv-cache",
+        ];
+        let command = |name: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
+            command
+                .arg(name)
+                .arg("--model")
+                .arg(dir.path())
+                .args(greedy);
+            command
+        };
+        let (generated, _) = json_of(command("generate").args(["--prompt", "w5 w6", "--json"]));
+
+        let mut server = Serving(
+            command("serve")
+                .args(["--port", "0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("run serve"),
+        );
+        let mut log = BufReader::new(server.0.stderr.take().expect("piped stderr"));
+        let mut line = String::new();
+        let addr = loop {
+            line.clear();
+            let read = log.read_line(&mut line).expect("read the server log");
+            assert_ne!(read, 0, "{family}: the server ended before it listened");
+            if let Some(addr) = line.trim_end().strip_prefix("listening on http://") {
+                break addr.to_owned();
+            }
+        };
+        let body = json!({"messages": [{"role": "user", "content": "w5 w6"}]}).to_string();
+        let mut stream = std::net::TcpStream::connect(&addr).expect("connect");
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send the request");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("read the answer");
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a header");
+        assert!(head.starts_with("HTTP/1.1 200"), "{family}: {answer}");
+        let reply: Value = serde_json::from_str(body).expect("a JSON body");
+        for (got, want) in [
+            (&reply["choices"][0]["message"]["content"], "text"),
+            (&reply["usage"]["prompt_tokens"], "prompt_tokens"),
+            (&reply["usage"]["completion_tokens"], "new_tokens"),
+        ] {
+            assert!(!got.is_null(), "{family}: {reply}");
+            assert_eq!(got, &generated[want], "{family}: {reply} {generated}");
         }
     }
 }

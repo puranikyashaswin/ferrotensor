@@ -91,15 +91,17 @@ pub(crate) fn resolve_training_chat_template(
 }
 
 /// Whether `model_dir` already ships a chat template in any form, including
-/// `chat_template.jinja` (even empty or non-UTF-8), `chat_template.json` (even
+/// non-blank (or non-UTF-8) `chat_template.jinja`, `chat_template.json` (even
 /// broken JSON or named-only), an unreadable/broken `tokenizer_config.json`, or
 /// a non-null `"chat_template"` key in `tokenizer_config.json` (including a
-/// `tool_use`-only list, object, or empty string).
+/// `tool_use`-only list, object, or empty string). A blank `chat_template.jinja`
+/// counts as no file.
 ///
 /// When this returns `true`, `merge_adapter` preserves every base template file
 /// byte-for-byte.
 pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
-    if model_dir.join("chat_template.jinja").exists()
+    let jinja = model_dir.join("chat_template.jinja");
+    if (jinja.exists() && !std::fs::read_to_string(&jinja).is_ok_and(|s| s.trim().is_empty()))
         || model_dir.join("chat_template.json").exists()
     {
         return true;
@@ -1005,6 +1007,36 @@ pub fn merge_adapter(
         }
     }
     validate_config_model_type(&config, &config_path)?;
+    match config.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("gpt_neo") => {
+            return Err(format!(
+                "{}: merge does not support GPT-Neo checkpoints: their tensor names \
+                 (transformer.h.N.attn.attention.*) differ from the model's internal names \
+                 (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("gpt_neox") => {
+            return Err(format!(
+                "{}: merge does not support GPT-NeoX checkpoints: their tensor names \
+                 (gpt_neox.layers.N.attention.query_key_value.*) differ from the model's internal \
+                 names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("opt") => {
+            return Err(format!(
+                "{}: merge does not support OPT checkpoints: their tensor names \
+                 (model.decoder.layers.N.*) differ from the model's internal names \
+                 (model.layers.N.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        _ => {}
+    }
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -1130,6 +1162,8 @@ pub fn merge_adapter(
                 }
             }
             std::fs::write(out_dir.join(name), serde_json::to_string_pretty(&tok_cfg)?)?;
+        } else if name == "chat_template.jinja" && override_jinja.is_some() {
+            continue;
         } else if from.is_file() {
             std::fs::copy(&from, out_dir.join(name))?;
         }
@@ -1799,6 +1833,111 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("quantization_config"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_opt_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_opt_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "opt",
+                "hidden_size": 16,
+                "ffn_dim": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("OPT"), "{err}");
+        assert!(err.contains("model.decoder.layers.N.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neo_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neo_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neo",
+                "hidden_size": 16,
+                "intermediate_size": null,
+                "num_heads": 4,
+                "num_layers": 2,
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 4,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-Neo"), "{err}");
+        assert!(err.contains("transformer.h.N.attn.attention.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neox_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neox_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neox",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-NeoX"), "{err}");
+        assert!(
+            err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

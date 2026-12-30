@@ -2183,6 +2183,26 @@ mod tests {
     }
 
     #[test]
+    fn gpt_neo_gpt_neox_and_opt_are_refused_by_gguf_arch_lookup() {
+        let arch_of = |model_type: &str| {
+            let mut cfg = tiny_config();
+            cfg["model_type"] = model_type.into();
+            let parsed =
+                ModelLoader::config_from_bytes(Path::new("config.json"), cfg.to_string().as_bytes())
+                    .unwrap();
+            Arch::of(&parsed, Path::new("config.json"))
+        };
+        assert!(arch_of("gpt_neo").is_err());
+        assert!(arch_of("gpt_neox").is_err());
+        assert!(arch_of("opt").is_err());
+        assert!(arch_of("granite").is_err());
+        assert!(arch_of("smollm3").is_err());
+        assert!(arch_of("lfm2").is_err());
+        assert_eq!(arch_of("gpt2").unwrap(), Arch::Gpt2);
+        assert_eq!(arch_of("llama").unwrap(), Arch::Llama);
+    }
+
+    #[test]
     fn f16_export_has_every_key_tensor_and_byte() {
         let dir = write_tiny_model("f16");
         let out = dir.join("tiny.gguf");
@@ -2748,6 +2768,30 @@ mod tests {
             err.ends_with(
                 "has model_type lfm2: llama.cpp's lfm2 norms each query and key head, and the LFM2 \
                  models that load here have no such norms, so it cannot run them"
+            ),
+            "{err}"
+        );
+
+        let err = refusal("granite", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "granite".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type granite; export-gguf writes gpt2, llama, mistral, phi3, qwen2 and qwen3 models only"
+            ),
+            "{err}"
+        );
+
+        let err = refusal("smollm3", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "smollm3".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type smollm3; export-gguf writes gpt2, llama, mistral, phi3, qwen2 and qwen3 models only"
             ),
             "{err}"
         );
