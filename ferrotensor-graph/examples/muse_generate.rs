@@ -130,6 +130,22 @@ impl Until<'_> {
         let last = tokens.last();
         tokens.len() >= self.new_tokens || last.is_some_and(|last| self.eos.contains(last))
     }
+
+    /// Adds what a step picked after the last of `tokens` and after each of the tokens
+    /// `proposed` behind it, up to the first wrong proposal or the end of the text.
+    /// Returns how many proposals stand in the text now.
+    fn add(&self, tokens: &mut Vec<u32>, proposed: &[u32], picked: &[u32]) -> usize {
+        let mut kept = 0;
+        for (i, &token) in picked.iter().enumerate() {
+            tokens.push(token);
+            let right = proposed.get(i) == Some(&token);
+            kept += usize::from(right);
+            if !right || self.ended(tokens) {
+                break;
+            }
+        }
+        kept
+    }
 }
 
 /// Muse alone, one token after the other.
@@ -219,20 +235,11 @@ fn decode_drafted(
         };
         let logits = cache.run(model, engine, &mut [part])?;
         let picked = gpu.argmax(&logits.ok_or("the step gave no logits")?)?;
-        let kept = proposed
-            .iter()
-            .zip(&picked)
-            .take_while(|(a, b)| a == b)
-            .count();
-        cache.advance(&mut sequence, &ids[..=kept])?;
+        let before = run.tokens.len();
         run.proposed += proposed.len();
-        run.kept += kept;
-        for &token in &picked[..=kept] {
-            run.tokens.push(token);
-            if until.ended(&run.tokens) {
-                break;
-            }
-        }
+        run.kept += until.add(&mut run.tokens, &proposed, &picked);
+        // The last of them has not gone through a step yet.
+        cache.advance(&mut sequence, &ids[..run.tokens.len() - before])?;
     }
     run.decode_s = started.elapsed().as_secs_f64();
     cache.finish(sequence);
@@ -342,4 +349,38 @@ fn main() -> Result<()> {
     }
     eprintln!("the two texts are the same");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Until;
+
+    #[test]
+    fn a_proposal_counts_as_kept_only_when_it_stands_in_the_text() {
+        let until = |new_tokens| Until {
+            new_tokens,
+            eos: &[9],
+        };
+        // What the text is after a step, and how many proposals it kept.
+        let after = |until: Until<'_>, proposed: &[u32], picked: &[u32]| {
+            let mut tokens = vec![1];
+            let kept = until.add(&mut tokens, proposed, picked);
+            (tokens, kept)
+        };
+        // The second proposal is wrong, and the pick in its place ends the step.
+        assert_eq!(
+            after(until(32), &[2, 3, 4], &[2, 5, 4, 6]),
+            (vec![1, 2, 5], 1)
+        );
+        // All are right, and the step gives a token more.
+        assert_eq!(after(until(32), &[2, 3], &[2, 3, 4]), (vec![1, 2, 3, 4], 2));
+        // Right ones behind the end of the text, by its last token and by its length.
+        assert_eq!(
+            after(until(32), &[2, 9, 4], &[2, 9, 4, 6]),
+            (vec![1, 2, 9], 2)
+        );
+        assert_eq!(after(until(2), &[2, 3, 4], &[2, 3, 4, 6]), (vec![1, 2], 1));
+        // No proposal.
+        assert_eq!(after(until(32), &[], &[7]), (vec![1, 7], 0));
+    }
 }
