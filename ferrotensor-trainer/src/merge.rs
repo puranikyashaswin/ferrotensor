@@ -128,7 +128,7 @@ pub(crate) fn base_dir_has_chat_template(model_dir: &Path) -> bool {
 pub const MERGED_WEIGHTS_FILE: &str = "model.safetensors";
 
 /// Files copied from the base model directory when they exist.
-const COPIED_FILES: [&str; 11] = [
+pub const COPIED_FILES: [&str; 11] = [
     "config.json",
     "generation_config.json",
     "tokenizer.json",
@@ -640,7 +640,7 @@ pub fn merge_adapter(
     let mut config: serde_json::Value = serde_json::from_str(&config_text)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     for key in ["quantization", "quantization_config"] {
-        if config.get(key).is_some() {
+        if config.get(key).is_some_and(|v| !v.is_null()) {
             return Err(format!(
                 "{} has {key}: the base is quantized; merge needs an F32, F16 or BF16 checkpoint",
                 config_path.display()
@@ -649,6 +649,45 @@ pub fn merge_adapter(
         }
     }
     validate_config_model_type(&config, &config_path)?;
+    match config.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("bloom") => {
+            return Err(format!(
+                "{}: merge does not support BLOOM checkpoints: their tensor names \
+                 (transformer.h.N.self_attention.query_key_value.*) differ from the model's \
+                 internal names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("gpt_neo") => {
+            return Err(format!(
+                "{}: merge does not support GPT-Neo checkpoints: their tensor names \
+                 (transformer.h.N.attn.attention.*) differ from the model's internal names \
+                 (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("gpt_neox") => {
+            return Err(format!(
+                "{}: merge does not support GPT-NeoX checkpoints: their tensor names \
+                 (gpt_neox.layers.N.attention.query_key_value.*) differ from the model's internal \
+                 names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("opt") => {
+            return Err(format!(
+                "{}: merge does not support OPT checkpoints: their tensor names \
+                 (model.decoder.layers.N.*) differ from the model's internal names \
+                 (model.layers.N.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        _ => {}
+    }
 
     let mut weights = WeightsContext::new();
     weights.load_model_dir(model_dir)?;
@@ -986,6 +1025,213 @@ mod tests {
         let left = dir.join("model.gguf.tmp.1.0");
         std::fs::write(&left, b"half").unwrap();
         assert_eq!(temp_files_of(&out), vec![left]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_quantization_config_counts_as_unquantized_while_non_null_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_null_quant_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let weight = [1.0f32, 2.0, 3.0, 4.0];
+        let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view =
+            safetensors::tensor::TensorView::new(Dtype::F32, vec![2, 2], &weight_bytes).unwrap();
+        let data = safetensors::tensor::serialize(
+            HashMap::from([("model.layers.0.self_attn.q_proj.weight", view)]),
+            &None,
+        )
+        .unwrap();
+        std::fs::write(base.join("model.safetensors"), data).unwrap();
+
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::from([
+                (
+                    "model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                    (vec![2, 1], vec![1.0, 0.0]),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+                    (vec![1, 2], vec![0.5, 0.25]),
+                ),
+            ]),
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: vec!["q_proj".to_string()],
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        };
+
+        // Null quantization_config and quantization must merge cleanly.
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"model_type":"llama","quantization":null,"quantization_config":null}"#,
+        )
+        .unwrap();
+        let out_ok = dir.join("merged-ok");
+        let report = merge_adapter(&base, &adapter, &out_ok).unwrap();
+        assert_eq!(report.merged, 1);
+        assert!(out_ok.join("model.safetensors").is_file());
+
+        // Non-null quantization_config is still refused.
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"model_type":"llama","quantization_config":{"quant_method":"gptq"}}"#,
+        )
+        .unwrap();
+        let out_err = dir.join("merged-err");
+        let err = merge_adapter(&base, &adapter, &out_err)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quantization_config"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_opt_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_opt_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "opt",
+                "hidden_size": 16,
+                "ffn_dim": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("OPT"), "{err}");
+        assert!(err.contains("model.decoder.layers.N.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neo_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neo_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neo",
+                "hidden_size": 16,
+                "intermediate_size": null,
+                "num_heads": 4,
+                "num_layers": 2,
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 4,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-Neo"), "{err}");
+        assert!(err.contains("transformer.h.N.attn.attention.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neox_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neox_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neox",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-NeoX"), "{err}");
+        assert!(
+            err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_bloom_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_bloom_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "bloom",
+                "n_embed": 16,
+                "n_head": 4,
+                "n_layer": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("BLOOM"), "{err}");
+        assert!(
+            err.contains("transformer.h.N.self_attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

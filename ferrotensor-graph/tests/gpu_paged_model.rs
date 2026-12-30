@@ -21,14 +21,15 @@ use common::{
     pseudo_random, Gpu, Weights, EPS, FFN, HEADS, HEAD_DIM, HIDDEN, KV_HEADS, LAYERS, THETA, VOCAB,
 };
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{DType, UnifiedTensor, PAGE};
+use ferrotensor_backend::{ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext, PAGE};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::paged::{
-    CacheLimits, Conversations, PagedModel, Part, Refused, Sequence, Wanted,
+    CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Step, Wanted,
 };
-use ferrotensor_graph::{Attention, RMSNorm};
-use std::cell::RefCell;
+use ferrotensor_graph::{Alibi, Attention, Linear, RMSNorm, ALIBI_DEFAULT_POSITIONS};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The logits of the last of some ids, from one pass without a cache.
 type Whole<'a> = &'a dyn Fn(&[u32]) -> Vec<f32>;
@@ -121,7 +122,7 @@ fn side_by_side(
             let chat = &mut chats[i];
             worst = worst.max(rel_err(row, &whole(&chat.ids)));
             if chat.ids.len() == chat.prompt {
-                cache.keep(&gpu.engine, &chat.sequence);
+                cache.keep(&chat.sequence);
             }
             chat.ids.push(best(row));
         }
@@ -129,7 +130,7 @@ fn side_by_side(
     let ids = chats
         .into_iter()
         .map(|chat| {
-            cache.keep(&gpu.engine, &chat.sequence);
+            cache.keep(&chat.sequence);
             cache.finish(chat.sequence);
             chat.ids
         })
@@ -187,6 +188,12 @@ fn check_with(
             max_states: None,
         };
         let mut cache = Conversations::new(model, &gpu.engine, limits).unwrap();
+        assert_eq!(
+            cache.limits().dtype,
+            dtype,
+            "{what}: requested {dtype:?} cache fell back to {:?}",
+            cache.limits().dtype
+        );
         let on = (gpu, model, &whole as Whole<'_>);
         let (one, kept, a) = side_by_side(on, &mut cache, &prompts, chunk);
         assert_eq!(kept, 0, "nothing is kept yet");
@@ -442,17 +449,29 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         .for_each(|a| a.window = Some(130));
     let mut qwen3 = build();
     attentions(&mut qwen3).for_each(|a| (a.q_norm, a.k_norm) = (Some(norm(3)), Some(norm(4))));
+    let mut smollm3 = build();
+    attentions(&mut smollm3)
+        .skip(1)
+        .for_each(|a| a.rope = false);
     let mut gpt2 = build();
     attentions(&mut gpt2).for_each(|a| a.rope = false);
     let table = pseudo_random(700 * HIDDEN, 5, 0.5);
     let table = UnifiedTensor::new(&gpu.ctx, &table, &[700, HIDDEN]);
     let gpt2 = gpt2.with_learned_positions(Tensor::frozen(gpu.ctx.clone(), table));
+    let mut opt = build();
+    attentions(&mut opt).for_each(|a| a.rope = false);
+    let table = pseudo_random(702 * HIDDEN, 6, 0.5);
+    let table = UnifiedTensor::new(&gpu.ctx, &table, &[702, HIDDEN]);
+    let opt = opt.with_learned_positions_offset(Tensor::frozen(gpu.ctx.clone(), table), 2);
+    assert_eq!(opt.max_positions(), Some(700));
     for (what, model) in [
         ("Llama", &llama),
         ("a window on every layer, as Mistral", &mistral),
         ("a window on some layers, as Qwen2", &qwen2),
         ("norms of the heads, as Qwen3", &qwen3),
+        ("no RoPE in some layers, as SmolLM3", &smollm3),
         ("learned positions, as GPT-2", &gpt2),
+        ("learned positions from the third row on, as OPT", &opt),
     ] {
         let whole = |ids: &[u32]| read(&gpu, &model.forward_last_row(&gpu.engine, ids, 0, None));
         check(what, &gpu, model, &whole, VOCAB);
@@ -537,6 +556,56 @@ fn sequences_side_by_side_get_the_logits_they_get_alone() {
         eprintln!(
             "note: cooperative matmul inactive on this adapter; skipping duplicate f16 cooperative routing check"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_model_that_the_page_path_does_not_model_is_refused_by_name() {
+    let dir = common::TempDir::new("paged_multipliers");
+    common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
+    let gpu = common::gpu();
+    let build = || common::build_model(&gpu, dir.path(), None, false);
+    assert_eq!(build().layer_shapes().unwrap().len(), LAYERS);
+
+    let mut residual = build();
+    residual.layers[LAYERS - 1].residual_scale = 0.22;
+    let mut attention = build();
+    attentions(&mut attention)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.attention_scale = Some(0.015625));
+    let mut parallel = build();
+    parallel.layers[LAYERS - 1].parallel_residual = true;
+    let mut partial = build();
+    attentions(&mut partial)
+        .skip(LAYERS - 1)
+        .for_each(|a| a.rotary_dim = a.head_dim / 2);
+    let mut alibi = build();
+    let table = Alibi::new(&gpu.ctx, HEADS, ALIBI_DEFAULT_POSITIONS);
+    attentions(&mut alibi).for_each(|a| {
+        a.rope = false;
+        a.alibi = Some(table.clone());
+    });
+    for (name, model) in [
+        ("embedding_multiplier", build().with_embedding_scale(12.0)),
+        ("logits_scaling", build().with_logits_scale(0.125)),
+        ("residual_multiplier", residual),
+        ("attention_multiplier", attention),
+        ("use_parallel_residual", parallel),
+        ("rotary_pct", partial),
+        ("ALiBi position biases", alibi),
+    ] {
+        let limits = CacheLimits {
+            bytes: 1 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let error = Conversations::new(&model, &gpu.engine, limits)
+            .err()
+            .expect("the model must be refused");
+        assert!(error.contains(name), "{name}: {error}");
     }
 }
 
@@ -718,7 +787,7 @@ fn conversations_enforces_limits_ownership_growth_full_cache_and_overflow_isolat
         .unwrap()
         .unwrap();
     full_cache.advance(&mut s1, &p100).unwrap();
-    full_cache.keep(&gpu.engine, &s1);
+    full_cache.keep(&s1);
     full_cache.finish(s1);
 
     let b2 = full_cache
@@ -1002,4 +1071,578 @@ fn conversations_enforces_limits_ownership_growth_full_cache_and_overflow_isolat
     gpu.engine.set_coop_routed(coop_was_active);
     gpu.engine.set_flash_coop(flash_was_active);
     nan_cache.finish(s_next);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn ffn_widest_row_binding_limit_errors_before_wgpu_panic() {
+    let dir = common::TempDir::new("paged_ffn_limit");
+    common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
+    let gpu = common::gpu();
+    let mut wide_model = common::build_model(&gpu, dir.path(), None, false);
+    wide_model.layers.truncate(1);
+    const WIDE_FFN: usize = 65_536;
+    wide_model.layers[0].mlp.gate_proj = Some(Linear::new(Tensor::frozen(
+        gpu.ctx.clone(),
+        UnifiedTensor::zeros(&gpu.ctx, &[HIDDEN, WIDE_FFN]),
+    )));
+    wide_model.layers[0].mlp.up_proj = Linear::new(Tensor::frozen(
+        gpu.ctx.clone(),
+        UnifiedTensor::zeros(&gpu.ctx, &[HIDDEN, WIDE_FFN]),
+    ));
+    wide_model.layers[0].mlp.down_proj = Linear::new(Tensor::frozen(
+        gpu.ctx.clone(),
+        UnifiedTensor::zeros(&gpu.ctx, &[WIDE_FFN, HIDDEN]),
+    ));
+    assert_eq!(wide_model.widest_row(), Some(WIDE_FFN));
+
+    let limit = ComputeEngine::storage_binding_limit(&gpu.ctx);
+    let max_fit = (limit / (WIDE_FFN as u64 * 4)) as usize;
+    let rows = max_fit + 1;
+    if limit == (128u64 << 20) {
+        assert_eq!(
+            rows, 513,
+            "128 MiB limit with inner width 65,536 fits 512 rows"
+        );
+    }
+    let mut cache = Conversations::new(
+        &wide_model,
+        &gpu.engine,
+        CacheLimits {
+            bytes: 32 << 20,
+            context: rows,
+            chunk: rows,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .expect("cache");
+    let prompt = vec![1u32; rows];
+    let mut seq = cache
+        .begin(&gpu.engine, &prompt, rows)
+        .expect("begin")
+        .sequence;
+    let err = cache
+        .run(
+            &wide_model,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut seq,
+                ids: &prompt,
+                logits: Wanted::Last,
+            }],
+        )
+        .expect_err(
+            "FFN rows exceeding storage binding limit must return Err instead of panicking",
+        );
+    let expected = format!("at most {max_fit} rows fit");
+    assert!(
+        err.contains(&expected),
+        "error must name how many rows fit ({expected}), got: {err}"
+    );
+    cache.finish(seq);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn paged_run_guards_vocab_drop_chunk_precheck_and_wanted_all() {
+    let dir = common::TempDir::new("paged_l4_guards");
+    common::write_tiny_llama(dir.path(), &common::tiny_llama_weights());
+    let gpu = common::gpu();
+    let llama = common::build_model(&gpu, dir.path(), None, false);
+    let one_page_bytes = {
+        let shapes = llama.layer_shapes().unwrap();
+        let per_layer = 2 * PAGE * shapes[0].kv_heads * shapes[0].head_dim * 4;
+        (per_layer * shapes.len()) as u64
+    };
+
+    // 1. chunk == 0 is refused where the cache is constructed.
+    assert!(
+        Conversations::new(
+            &llama,
+            &gpu.engine,
+            CacheLimits {
+                bytes: one_page_bytes * 2,
+                context: PAGE,
+                chunk: 0,
+                dtype: DType::FP32,
+                max_states: None,
+            },
+        )
+        .is_err(),
+        "Conversations::new must refuse chunk == 0"
+    );
+
+    // 2. Dropping a Sequence without finish returns its reserved and held pages.
+    let mut one_page_cache = Conversations::new(
+        &llama,
+        &gpu.engine,
+        CacheLimits {
+            bytes: one_page_bytes,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+    let p_drop = ids(6, 31, VOCAB);
+    let mut s_drop = one_page_cache
+        .begin(&gpu.engine, &p_drop, PAGE)
+        .expect("first begin")
+        .sequence;
+    assert_eq!(
+        one_page_cache
+            .begin(&gpu.engine, &p_drop, PAGE)
+            .unwrap_err(),
+        Refused::Later
+    );
+    let _ = one_page_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s_drop,
+                ids: &p_drop,
+                logits: Wanted::Last,
+            }],
+        )
+        .unwrap();
+    one_page_cache.advance(&mut s_drop, &p_drop).unwrap();
+    // Drop without calling finish (simulating `?` or client disconnect).
+    drop(s_drop);
+    let p_after = ids(5, 32, VOCAB);
+    let mut s_after = one_page_cache
+        .begin(&gpu.engine, &p_after, PAGE)
+        .expect("begin after dropping sequence must succeed")
+        .sequence;
+    let out_after = one_page_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s_after,
+                ids: &p_after,
+                logits: Wanted::Last,
+            }],
+        )
+        .unwrap()
+        .unwrap();
+    let want_after = read(
+        &gpu,
+        &llama.forward_last_row(&gpu.engine, &p_after, 0, None),
+    );
+    assert!(rel_err(&read(&gpu, &out_after), &want_after) < 2e-5);
+    one_page_cache.finish(s_after);
+
+    // 3. Out-of-vocab token ids are refused naming token id and place, and a second
+    //    part failing pre-checks never drops kept states for the first part.
+    let mut two_page_cache = Conversations::new(
+        &llama,
+        &gpu.engine,
+        CacheLimits {
+            bytes: one_page_bytes * 2,
+            context: PAGE * 2,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+    let kept1: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let kept2: Vec<u32> = vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+    for prompt in [&kept1, &kept2] {
+        let mut s = two_page_cache
+            .begin(&gpu.engine, prompt, PAGE)
+            .expect("begin kept")
+            .sequence;
+        let _ = two_page_cache
+            .run(
+                &llama,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut s,
+                    ids: prompt,
+                    logits: Wanted::None,
+                }],
+            )
+            .unwrap();
+        two_page_cache.advance(&mut s, prompt).unwrap();
+        two_page_cache.keep(&s);
+        two_page_cache.finish(s);
+    }
+    // Both pages are now held by kept1 and kept2; zero pages are free.
+    // Begin two fresh sequences (no pages allocated yet, only reserved).
+    let mut sa = two_page_cache
+        .begin(&gpu.engine, &[21, 22], PAGE)
+        .expect("begin sa")
+        .sequence;
+    let mut sb = two_page_cache
+        .begin(&gpu.engine, &[23, 24], 4)
+        .expect("begin sb")
+        .sequence;
+    // Out-of-vocab id in part 1 index 2 must be refused naming token id and place.
+    let bad_id = VOCAB as u32 + 5;
+    let vocab_err = two_page_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [
+                Part {
+                    sequence: &mut sa,
+                    ids: &[21, 22],
+                    logits: Wanted::None,
+                },
+                Part {
+                    sequence: &mut sb,
+                    ids: &[23, 24, bad_id],
+                    logits: Wanted::Last,
+                },
+            ],
+        )
+        .expect_err("token id outside vocab must return Err");
+    assert!(
+        vocab_err.contains(&bad_id.to_string())
+            && vocab_err.contains("part 1")
+            && vocab_err.contains("index 2"),
+        "vocab error must name token id and place, got: {vocab_err}"
+    );
+    // Part 0 is valid and would evict a kept state if extend ran first; part 1 exceeds
+    // its reserved total of 4, so the pre-check loop must refuse before extend drops kept states.
+    let precheck_err = two_page_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [
+                Part {
+                    sequence: &mut sa,
+                    ids: &[21, 22],
+                    logits: Wanted::None,
+                },
+                Part {
+                    sequence: &mut sb,
+                    ids: &[23, 24, 25, 26, 27],
+                    logits: Wanted::Last,
+                },
+            ],
+        )
+        .expect_err("part 1 past reserved total must return Err");
+    assert!(
+        precheck_err.contains("cannot go on"),
+        "unexpected pre-check error: {precheck_err}"
+    );
+    two_page_cache.finish(sa);
+    two_page_cache.finish(sb);
+    // Both kept states must still be intact (2 pages held by kept1 and kept2),
+    // and the oldest kept state (kept1, which extend(sa) would have evicted first)
+    // must still reuse its prefix.
+    assert_eq!(
+        two_page_cache.book().held(),
+        vec![2],
+        "refused step must not have evicted any kept state"
+    );
+    let b1 = two_page_cache
+        .begin(&gpu.engine, &kept1, PAGE)
+        .expect("re-begin kept1");
+    assert_eq!(
+        b1.sequence.len(),
+        kept1.len() - 1,
+        "refused step must not have evicted the oldest kept state"
+    );
+    two_page_cache.finish(b1.sequence);
+
+    // 4. Wanted::All runs on GPU both alone ([1, n, vocab]) and alongside a Wanted::None
+    //    part ([n, vocab]), matching exact single-pass logits on every row.
+    let mut all_cache = Conversations::new(
+        &llama,
+        &gpu.engine,
+        CacheLimits {
+            bytes: 16 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+    let p_all = ids(5, 41, VOCAB);
+    let mut s_all = all_cache
+        .begin(&gpu.engine, &p_all, 16)
+        .expect("begin all")
+        .sequence;
+    let all_logits = all_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s_all,
+                ids: &p_all,
+                logits: Wanted::All,
+            }],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(all_logits.data.shape, [1, p_all.len(), VOCAB]);
+    let all_vec = read(&gpu, &all_logits);
+    for (r, row) in all_vec.chunks(VOCAB).enumerate() {
+        let want = read(
+            &gpu,
+            &llama.forward_last_row(&gpu.engine, &p_all[..=r], 0, None),
+        );
+        assert!(
+            rel_err(row, &want) < 2e-5,
+            "Wanted::All solo row {r} drifted from single-pass reference"
+        );
+    }
+    all_cache.advance(&mut s_all, &p_all).unwrap();
+    all_cache.finish(s_all);
+
+    let p_other = ids(3, 42, VOCAB);
+    let mut s1 = all_cache
+        .begin(&gpu.engine, &p_all, 16)
+        .expect("begin s1")
+        .sequence;
+    let mut s2 = all_cache
+        .begin(&gpu.engine, &p_other, 16)
+        .expect("begin s2")
+        .sequence;
+    let mixed_logits = all_cache
+        .run(
+            &llama,
+            &gpu.engine,
+            &mut [
+                Part {
+                    sequence: &mut s1,
+                    ids: &p_all,
+                    logits: Wanted::All,
+                },
+                Part {
+                    sequence: &mut s2,
+                    ids: &p_other,
+                    logits: Wanted::None,
+                },
+            ],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(mixed_logits.data.shape, [p_all.len(), VOCAB]);
+    let mixed_vec = read(&gpu, &mixed_logits);
+    for (r, row) in mixed_vec.chunks(VOCAB).enumerate() {
+        let want = read(
+            &gpu,
+            &llama.forward_last_row(&gpu.engine, &p_all[..=r], 0, None),
+        );
+        assert!(
+            rel_err(row, &want) < 2e-5,
+            "Wanted::All mixed row {r} drifted from single-pass reference"
+        );
+    }
+    all_cache.finish(s1);
+    all_cache.finish(s2);
+
+    // 5. Embedding table with more rows (64) than lm_head (32): token id 40 must
+    //    run cleanly and match forward_last_row while token id 64 is refused.
+    let mut wide_embed = common::build_model(&gpu, dir.path(), None, false);
+    let extra_emb = UnifiedTensor::new(
+        &gpu.ctx,
+        &pseudo_random(64 * HIDDEN, 71, 0.5),
+        &[64, HIDDEN],
+    );
+    wide_embed.embed_tokens = Tensor::frozen(gpu.ctx.clone(), extra_emb);
+    wide_embed.clear_host_embeddings();
+    assert_eq!(wide_embed.vocab_size(), Some(64));
+    assert_eq!(wide_embed.logits_width(), Some(VOCAB));
+    let mut we_cache = Conversations::new(
+        &wide_embed,
+        &gpu.engine,
+        CacheLimits {
+            bytes: one_page_bytes * 2,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+    let extra_ids = [1u32, 40, 63];
+    let mut s_extra = we_cache
+        .begin(&gpu.engine, &extra_ids, 16)
+        .expect("begin extra")
+        .sequence;
+    let out_extra = we_cache
+        .run(
+            &wide_embed,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s_extra,
+                ids: &extra_ids,
+                logits: Wanted::Last,
+            }],
+        )
+        .expect("token id 40 inside 64-row embed_tokens must succeed")
+        .unwrap();
+    assert_eq!(out_extra.data.shape, [1, VOCAB]);
+    let want_extra = read(
+        &gpu,
+        &wide_embed.forward_last_row(&gpu.engine, &extra_ids, 0, None),
+    );
+    assert!(rel_err(&read(&gpu, &out_extra), &want_extra) < 2e-5);
+    assert!(
+        we_cache
+            .run(
+                &wide_embed,
+                &gpu.engine,
+                &mut [Part {
+                    sequence: &mut s_extra,
+                    ids: &[64],
+                    logits: Wanted::Last,
+                }],
+            )
+            .is_err(),
+        "token id 64 outside 64-row embed_tokens must be refused"
+    );
+    we_cache.finish(s_extra);
+}
+
+struct CountingModel<'a> {
+    inner: &'a Lfm2Model,
+    calls: Cell<usize>,
+}
+
+impl PagedModel for CountingModel<'_> {
+    fn device(&self) -> &Arc<WgpuContext> {
+        self.inner.device()
+    }
+
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+        self.inner.layer_shapes()
+    }
+
+    fn max_positions(&self) -> Option<usize> {
+        self.inner.max_positions()
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        self.inner.vocab_size()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
+        self.inner.logits_width()
+    }
+
+    fn widest_row(&self) -> Option<usize> {
+        self.inner.widest_row()
+    }
+
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Result<Tensor, String> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.forward_step(engine, ids, step, outputs)
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn external_engine_coop_overflow_does_not_taint_next_paged_step() {
+    let dir = common::TempDir::new("paged_coop_scope");
+    let weights = common::tiny_llama_weights();
+    common::write_tiny_llama(dir.path(), &weights);
+    let gpu = common::gpu();
+    if !gpu.engine.coop_matmul_active() {
+        eprintln!("skipped: adapter does not support cooperative matrices");
+        return;
+    }
+    let llama_f16 = common::build_model(&gpu, dir.path(), None, true);
+    let model = CountingModel {
+        inner: &llama_f16,
+        calls: Cell::new(0),
+    };
+    let mut cache = Conversations::new(
+        &model,
+        &gpu.engine,
+        CacheLimits {
+            bytes: 16 << 20,
+            context: PAGE,
+            chunk: PAGE,
+            dtype: DType::FP32,
+            max_states: None,
+        },
+    )
+    .unwrap();
+
+    // Step 1: clean 16-token paged step (M=16 >= COOP_MIN_ROWS so cooperative matmuls run).
+    let p1 = ids(16, 51, VOCAB);
+    let mut s1 = cache
+        .begin(&gpu.engine, &p1, 32)
+        .expect("begin s1")
+        .sequence;
+    let _ = cache
+        .run(
+            &model,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s1,
+                ids: &p1,
+                logits: Wanted::Last,
+            }],
+        )
+        .unwrap()
+        .unwrap();
+    cache.advance(&mut s1, &p1).unwrap();
+    assert_eq!(model.calls.get(), 1);
+    assert!(gpu.engine.coop_matmul_active());
+
+    // External job on the same engine overflows f16 between two paged steps.
+    let ov_before = pollster::block_on(gpu.engine.coop_f16_overflows(&gpu.ctx)).unwrap();
+    let a = UnifiedTensor::new(&gpu.ctx, &vec![100_000.0f32; 16 * 16], &[16, 16]);
+    let b = UnifiedTensor::from_f32_as_f16(&gpu.ctx, &vec![1.0f32; 16 * 16], &[16, 16]);
+    let c = UnifiedTensor::zeros(&gpu.ctx, &[16, 16]);
+    gpu.engine
+        .matmul_coop_into(&gpu.ctx, false, [&a, &b, &c], Epilogue::STORE)
+        .expect("external cooperative matmul");
+    let ov_after = pollster::block_on(gpu.engine.coop_f16_overflows(&gpu.ctx)).unwrap();
+    assert!(
+        ov_after > ov_before,
+        "external cooperative job must trigger an f16 overflow (before={ov_before}, after={ov_after})"
+    );
+    assert!(gpu.engine.coop_matmul_active());
+
+    // Step 2: clean 16-token paged step must answer only for itself (1 forward_step call,
+    // no spurious warning/retry, cooperative kernels stay active).
+    let p2 = ids(16, 52, VOCAB);
+    let mut s2 = cache
+        .begin(&gpu.engine, &p2, 32)
+        .expect("begin s2")
+        .sequence;
+    let out2 = cache
+        .run(
+            &model,
+            &gpu.engine,
+            &mut [Part {
+                sequence: &mut s2,
+                ids: &p2,
+                logits: Wanted::Last,
+            }],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        model.calls.get(),
+        2,
+        "clean paged step after external overflow must not rerun forward_step"
+    );
+    assert!(
+        gpu.engine.coop_matmul_active(),
+        "clean paged step after external overflow must not disable cooperative kernels"
+    );
+    let f16_embed = llama_f16.embed_tokens.data.dtype == DType::FP16;
+    let want2 = llama_f64_last_logits(&weights, &p2, true, f16_embed);
+    assert!(rel_err(&read(&gpu, &out2), &want2) < 5e-3);
+    cache.finish(s1);
+    cache.finish(s2);
 }

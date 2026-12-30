@@ -31,7 +31,7 @@ impl Gpu {
     fn new() -> Self {
         let ctx = pollster::block_on(WgpuContext::new());
         let engine = ComputeEngine::new(&ctx);
-        assert!(engine.muse_layer_ready(&ctx), "{}", ctx.adapter_info());
+        engine.muse_layer_ready(&ctx, 1024).unwrap();
         Self { ctx, engine }
     }
 
@@ -108,15 +108,13 @@ fn the_joined_row_splits_into_normed_and_rotated_heads_and_fills_the_cache() {
         for theta in [Some(500_000.0f32), None] {
             let heads = MuseHeads {
                 pos: 9,
-                cache_row: 2,
                 theta,
                 q_scale: 3.87,
-                k_scale: 1.0,
                 eps: 1e-5,
             };
             let kv_width = shape.kv_width();
-            let cache_shape = [1, rows + 5, kv_width];
-            let before = values((rows + 5) * kv_width, 77);
+            let cache_shape = [1, rows + 12, kv_width];
+            let before = values((rows + 12) * kv_width, 77);
             let (key, value) = (
                 g.upload(&before, &cache_shape),
                 g.upload(&before, &cache_shape),
@@ -142,9 +140,9 @@ fn the_joined_row_splits_into_normed_and_rotated_heads_and_fills_the_cache() {
                     want_q.extend(head(row, h * head_dim, heads.q_scale));
                 }
                 let k_first = shape.q_width();
-                let to = (heads.cache_row + row) * kv_width;
+                let to = (heads.pos + row) * kv_width;
                 for h in 0..kv_heads {
-                    let k = head(row, k_first + h * head_dim, heads.k_scale);
+                    let k = head(row, k_first + h * head_dim, 1.0);
                     want_k[to + h * head_dim..to + (h + 1) * head_dim].copy_from_slice(&k);
                 }
                 let v_first = row * shape.width() + k_first + kv_width;
@@ -299,10 +297,8 @@ fn wrong_sizes_are_refused_before_anything_runs() {
     };
     let heads = MuseHeads {
         pos: 0,
-        cache_row: 0,
         theta: Some(10_000.0),
         q_scale: 1.0,
-        k_scale: 1.0,
         eps: 1e-5,
     };
     let t = |n: usize| UnifiedTensor::zeros(&g.ctx, &[n]);
@@ -316,10 +312,7 @@ fn wrong_sizes_are_refused_before_anything_runs() {
     // A short row, a short query output, and a third row past the cache's end.
     assert!(split(&q, &rows, &heads, &q, (&key, &value)).is_err());
     assert!(split(&joined, &rows, &heads, &key, (&key, &value)).is_err());
-    let late = MuseHeads {
-        cache_row: 2,
-        ..heads
-    };
+    let late = MuseHeads { pos: 2, ..heads };
     assert!(split(&joined, &rows, &late, &q, (&key, &value)).is_err());
     // An f16 cache, and heads that are not whole vec4s.
     let half = UnifiedTensor::empty_fp16(&g.ctx, &[3 * rows.kv_width()]);
@@ -380,10 +373,8 @@ fn muse_layer_kernels_propagate_nan_and_infinities() {
     let value = UnifiedTensor::zeros(&g.ctx, &[1, shape.rows, shape.kv_width()]);
     let heads = MuseHeads {
         pos: 0,
-        cache_row: 0,
         theta: None,
         q_scale: 1.0,
-        k_scale: 1.0,
         eps: 1e-5,
     };
     g.engine

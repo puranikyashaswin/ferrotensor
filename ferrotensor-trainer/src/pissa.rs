@@ -411,19 +411,48 @@ pub fn seed_for(module: &str) -> u64 {
 /// Refuses a model whose layout PiSSA does not handle.
 ///
 /// # Errors
-/// When `config` is not a supported family, or is GPT-2: it stores a
-/// projection as `[in, out]` and splits `c_attn` into three modules, so the
-/// rows of a checkpoint weight are not the outputs of the module.
+/// When `config` is not a supported family, is BLOOM (fused
+/// `query_key_value` and `transformer.h.N.self_attention.*` differ from
+/// internal names), is GPT-2 (it stores a projection as `[in, out]` and splits
+/// `c_attn` into three modules), is GPT-Neo (checkpoint names
+/// `transformer.h.N.attn.attention.*` differ from internal
+/// `model.layers.N.self_attn.*`), is GPT-NeoX (fused `query_key_value` and
+/// `gpt_neox.layers.N.attention.*` differ from internal names), or is OPT
+/// (checkpoint names `model.decoder.layers.N.*` differ from internal
+/// `model.layers.N.*`).
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
-    if spec.architecture == Architecture::Gpt2 {
-        return Err(
+    match spec.architecture {
+        Architecture::Bloom => Err(
+            "--lora-init pissa does not support BLOOM checkpoints: their fused \
+             query_key_value weight and tensor names (transformer.h.N.self_attention.*) differ \
+             from the model's internal names (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
+        Architecture::Gpt2 => Err(
             "--lora-init pissa does not support GPT-2 checkpoints: they store a projection as \
              [in, out] and one c_attn for q, k and v"
                 .to_string(),
-        );
+        ),
+        Architecture::GptNeo => Err(
+            "--lora-init pissa does not support GPT-Neo checkpoints: their tensor names \
+             (transformer.h.N.attn.attention.*) differ from the model's internal names \
+             (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
+        Architecture::GptNeoX => Err(
+            "--lora-init pissa does not support GPT-NeoX checkpoints: their fused \
+             query_key_value weight and tensor names (gpt_neox.layers.N.attention.*) differ from \
+             the model's internal names (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
+        Architecture::Opt => Err(
+            "--lora-init pissa does not support OPT checkpoints: their tensor names \
+             (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)"
+                .to_string(),
+        ),
+        Architecture::Llama | Architecture::Lfm2 => Ok(()),
     }
-    Ok(())
 }
 
 /// Adapter tensors by name: the shape and the values of each.
@@ -1217,7 +1246,11 @@ mod tests {
     }
 
     fn config(json: serde_json::Value) -> Lfm2Config {
-        serde_json::from_value(json).expect("config")
+        ferrotensor_loader::ModelLoader::config_from_bytes(
+            Path::new("config.json"),
+            json.to_string().as_bytes(),
+        )
+        .expect("config")
     }
 
     #[test]
@@ -1254,6 +1287,78 @@ mod tests {
         }));
         let e = check_family(&gpt2).expect_err("gpt2");
         assert!(e.contains("GPT-2"), "{e}");
+        let opt = config(serde_json::json!({
+            "activation_function": "relu",
+            "architectures": ["OPTForCausalLM"],
+            "do_layer_norm_before": true,
+            "enable_bias": true,
+            "ffn_dim": 3072,
+            "hidden_size": 768,
+            "layer_norm_elementwise_affine": true,
+            "max_position_embeddings": 2048,
+            "model_type": "opt",
+            "num_attention_heads": 12,
+            "num_hidden_layers": 12,
+            "vocab_size": 50272,
+            "word_embed_proj_dim": 768
+        }));
+        let e = check_family(&opt).expect_err("opt");
+        assert!(e.contains("OPT"), "{e}");
+        let gpt_neo = config(serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPTNeoForCausalLM"],
+            "attention_layers": ["global", "local"],
+            "attention_types": [[["global", "local"], 1]],
+            "hidden_size": 64,
+            "intermediate_size": null,
+            "layer_norm_epsilon": 1e-05,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neo",
+            "num_heads": 4,
+            "num_layers": 2,
+            "vocab_size": 96,
+            "window_size": 4
+        }));
+        let e = check_family(&gpt_neo).expect_err("gpt_neo");
+        assert!(e.contains("GPT-Neo"), "{e}");
+        let gpt_neox = ferrotensor_loader::ModelLoader::config_from_bytes(
+            Path::new("config.json"),
+            serde_json::json!({
+                "architectures": ["GPTNeoXForCausalLM"],
+                "hidden_act": "gelu",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "layer_norm_eps": 1e-05,
+                "max_position_embeddings": 128,
+                "model_type": "gpt_neox",
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "rotary_emb_base": 10000.0,
+                "rotary_pct": 0.5,
+                "tie_word_embeddings": false,
+                "use_parallel_residual": true,
+                "vocab_size": 96
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("gpt_neox config");
+        let e = check_family(&gpt_neox).expect_err("gpt_neox");
+        assert!(e.contains("GPT-NeoX"), "{e}");
+        let bloom = config(serde_json::json!({
+            "architectures": ["BloomForCausalLM"],
+            "apply_residual_connection_post_layernorm": false,
+            "layer_norm_epsilon": 1e-05,
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_inner": null,
+            "n_layer": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 96
+        }));
+        let e = check_family(&bloom).expect_err("bloom");
+        assert!(e.contains("BLOOM"), "{e}");
     }
 
     #[test]

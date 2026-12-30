@@ -13,8 +13,8 @@ mod shaders;
 pub use shaders::PAGE;
 
 use super::{
-    check_storage_binding_bytes, check_tensor_binding, grid, groups64, immediate_params,
-    storage_binding_limit, uniform, Arg, ComputeEngine, Kernel, RopeFreqs,
+    check_storage_binding_bytes, check_tensor_binding, grid, groups64, immediate_params, uniform,
+    Arg, ComputeEngine, Kernel, RopeFreqs,
 };
 use crate::{DType, UnifiedTensor, WgpuContext};
 use shaders::{rows_source, selected_source, Variant};
@@ -285,7 +285,7 @@ impl PagedRows {
         (heads, head_dim): (usize, usize),
         slots: usize,
     ) -> Result<Self, String> {
-        let max_bind = storage_binding_limit(ctx);
+        let max_bind = ComputeEngine::storage_binding_limit(ctx);
         let max_entries = usize::try_from(max_bind / 16).unwrap_or(usize::MAX);
         let table = table(spans, window.unwrap_or(0) as usize, slots, max_entries)?;
         let rows = table.rows.len();
@@ -359,28 +359,16 @@ impl PagedRows {
         &self.spans
     }
 
-    /// Whether the cache tensors `k` and `v` of `kv_heads` heads hold every page of
-    /// the rows, and whether they are f16.
+    /// Whether the cache tensors `k` and `v` have shape
+    /// `[pages, kv_heads, PAGE, head_dim]` with enough pages for these rows, and
+    /// whether they are f16.
     fn check(&self, k: &UnifiedTensor, v: &UnifiedTensor, kv_heads: usize) -> Result<bool, String> {
         let half = match (k.dtype, v.dtype) {
             (DType::FP32, DType::FP32) => false,
             (DType::FP16, DType::FP16) => true,
             other => return Err(format!("the cache is {other:?}, not f32 or f16")),
         };
-        let need = self
-            .pages
-            .checked_mul(PAGE)
-            .and_then(|v| v.checked_mul(kv_heads))
-            .and_then(|v| v.checked_mul(self.head_dim))
-            .ok_or_else(|| "paged cache element count overflows".to_string())?;
-        for t in [k, v] {
-            let has: usize = t.shape.iter().product();
-            if has < need {
-                return Err(format!(
-                    "the cache holds {has} values and the rows need {need}"
-                ));
-            }
-        }
+        validate_paged_kv_shapes(&k.shape, &v.shape, kv_heads, self.head_dim, self.pages)?;
         Ok(half)
     }
 
@@ -757,7 +745,7 @@ impl ComputeEngine {
         let scale = (head_dim as f32).sqrt().recip();
         let limits = ctx.device.limits();
         let max_wg = limits.max_compute_workgroups_per_dimension;
-        let max_bind = storage_binding_limit(ctx);
+        let max_bind = ComputeEngine::storage_binding_limit(ctx);
         check_tensor_binding(ctx, "selected paged attention keys", k)?;
         check_tensor_binding(ctx, "selected paged attention values", v)?;
         check_tensor_binding(ctx, "selected paged attention query", q)?;
@@ -1021,20 +1009,38 @@ impl ComputeEngine {
     }
 }
 
+fn validate_paged_kv_shapes(
+    k_shape: &[usize],
+    v_shape: &[usize],
+    kv_heads: usize,
+    head_dim: usize,
+    min_pages: usize,
+) -> Result<usize, String> {
+    if kv_heads == 0 {
+        return Err("paged cache expects a nonzero kv_heads".to_string());
+    }
+    let pool_pages = k_shape.first().copied().unwrap_or(0);
+    let expected = [pool_pages, kv_heads, PAGE, head_dim];
+    if pool_pages == 0 || k_shape != expected || v_shape != expected {
+        return Err(format!(
+            "paged cache expects matching non-empty KV shapes [pages, {kv_heads}, {PAGE}, {head_dim}], got {k_shape:?} and {v_shape:?}"
+        ));
+    }
+    if pool_pages < min_pages {
+        return Err(format!(
+            "the cache has {pool_pages} page(s) and the rows need {min_pages}"
+        ));
+    }
+    Ok(pool_pages)
+}
+
 fn validate_selected_kv_shapes(
     k_shape: &[usize],
     v_shape: &[usize],
     kv_heads: usize,
     head_dim: usize,
 ) -> Result<usize, String> {
-    let pool_pages = k_shape.first().copied().unwrap_or(0);
-    let expected = [pool_pages, kv_heads, PAGE, head_dim];
-    if pool_pages == 0 || k_shape != expected || v_shape != expected {
-        return Err(format!(
-            "selected paged attention expects matching non-empty KV shapes [pages, {kv_heads}, {PAGE}, {head_dim}], got {k_shape:?} and {v_shape:?}"
-        ));
-    }
-    Ok(pool_pages)
+    validate_paged_kv_shapes(k_shape, v_shape, kv_heads, head_dim, 1)
 }
 
 fn check_workgroups(x: u32, y: u32, z: u32, max_wg: u32) -> Result<(u32, u32, u32), String> {
@@ -1072,8 +1078,8 @@ fn check_selected_scratch_bytes(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        check_selected_scratch_bytes, check_workgroups, table, validate_selected_kv_shapes,
-        PagedSpan, Pass, PAGE,
+        check_selected_scratch_bytes, check_workgroups, table, validate_paged_kv_shapes,
+        validate_selected_kv_shapes, PagedSpan, Pass, PAGE,
     };
 
     fn span(position: usize, rows: usize, first_page: usize, pages: &[u32]) -> PagedSpan<'_> {
@@ -1236,5 +1242,23 @@ mod tests {
         // 65536 workgroups exceeds a 65535 per-dimension limit.
         assert!(check_workgroups(65_536, 1, 1, 65_535).is_err());
         assert!(check_workgroups(2, 8_192, 1, 65_535).is_ok());
+    }
+
+    #[test]
+    fn paged_kv_shape_check_rejects_wrong_kv_heads_and_flat_tensors() {
+        assert_eq!(
+            validate_paged_kv_shapes(&[4, 2, PAGE, 32], &[4, 2, PAGE, 32], 2, 32, 3),
+            Ok(4)
+        );
+        // Same or larger element count with wrong kv_heads must fail.
+        assert!(validate_paged_kv_shapes(&[4, 2, PAGE, 32], &[4, 2, PAGE, 32], 1, 32, 1).is_err());
+        assert!(validate_paged_kv_shapes(&[4, 2, PAGE, 32], &[4, 2, PAGE, 32], 4, 32, 1).is_err());
+        assert!(validate_paged_kv_shapes(&[4, 2, PAGE, 32], &[4, 2, PAGE, 32], 0, 32, 1).is_err());
+        // Flat tensor with identical element count must fail.
+        assert!(
+            validate_paged_kv_shapes(&[4 * 2 * PAGE * 32], &[4 * 2 * PAGE * 32], 2, 32, 1).is_err()
+        );
+        // Fewer pages than rows require must fail.
+        assert!(validate_paged_kv_shapes(&[2, 2, PAGE, 32], &[2, 2, PAGE, 32], 2, 32, 3).is_err());
     }
 }

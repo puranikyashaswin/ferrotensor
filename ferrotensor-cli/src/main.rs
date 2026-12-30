@@ -23,16 +23,23 @@ mod chat;
 mod chat_tui;
 mod checkpointing;
 mod classify;
+mod csv_rows;
+mod disk_room;
 mod dpo;
+mod eval_generate;
+mod eval_tasks;
 mod export_gguf;
 mod finetune;
 mod fused_optim;
+mod hold_out;
 mod http;
+mod hub_download;
 mod info;
 mod keep_best;
 mod lora_variants;
 mod memory_report;
 mod merge;
+mod model_card;
 mod model_id;
 mod pack;
 mod plan;
@@ -45,6 +52,7 @@ mod qwen4_fast;
 mod qwen4_run;
 mod reply_text;
 mod serve;
+mod sha256;
 mod speculate;
 mod tune;
 
@@ -73,8 +81,8 @@ use ferrotensor_trainer::peft::{export_peft_adapter, is_peft_adapter_dir, load_p
 use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
-    build_sft_example, default_head_memory_limit, supervised_head_loss, DataLoader, Dataset,
-    FileGradSyncConfig, GradScaler, PreferencePair, TextDataset, Trainer,
+    default_head_memory_limit, supervised_head_loss, DataLoader, Dataset, FileGradSyncConfig,
+    GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -269,9 +277,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// `train` with the batch size, sequence length, gradient accumulation
-    /// and block checkpointing that `plan` picks for this machine, except
-    /// those given on the command line.
+    /// From a model id and a data file to a fine-tuned model, in one command.
+    ///
+    /// Downloads the model with the `hf` program when the Hugging Face cache
+    /// does not have it, checks model and data, trains a LoRA adapter with the
+    /// batch size, sequence length, gradient accumulation and block
+    /// checkpointing that `plan` picks for this machine (except those given on
+    /// the command line), merges the adapter into OUT/merged and writes a model
+    /// card there as README.md. A second run downloads nothing.
+    #[command(mut_arg("model", |model| model.help(finetune::MODEL_HELP).long_help(None)))]
     Finetune(Box<finetune::FinetuneArgs>),
     /// LoRA fine-tuning (SFT with response-only loss) or LM pretraining.
     Train(Box<TrainArgs>),
@@ -345,6 +359,14 @@ enum Task {
     /// `{prompt, chosen, rejected[, system]}`; the reference is the base
     /// model with the adapter off.
     Dpo,
+    /// `eval` only: score given answers. JSONL `{id, context, choices}`; per
+    /// choice, its log probability after the context and whether it is the
+    /// greedy one. No chat template; --seq-len is not used.
+    Choices,
+    /// `eval` only: write a greedy answer to each prompt. JSONL
+    /// `{id, context, until, max_new_tokens}`. No chat template; --seq-len is
+    /// not used.
+    Generate,
 }
 
 impl Task {
@@ -353,6 +375,8 @@ impl Task {
             Self::Sft => "sft",
             Self::Pretrain => "pretrain",
             Self::Dpo => "dpo",
+            Self::Choices => "choices",
+            Self::Generate => "generate",
         }
     }
 }
@@ -478,7 +502,7 @@ fn parse_q4_group(value: &str) -> std::result::Result<Q4Group, String> {
 
 impl ModelArgs {
     /// The 4-bit selection `--q4-weights` asks for, if it is given.
-    fn q4_selection(&self) -> Option<Q4Selection> {
+    pub(crate) fn q4_selection(&self) -> Option<Q4Selection> {
         self.q4_weights.then(|| {
             let default = Q4Selection::default();
             Q4Selection {
@@ -684,6 +708,12 @@ struct TrainArgs {
     /// --eval-every steps).
     #[arg(long, value_name = "FILE")]
     eval_data: Option<PathBuf>,
+    /// Take this many rows out of --data, spread evenly over the file, do not
+    /// train on them, and use them as --eval-data, all of them. Without this and
+    /// --eval-data every usable row (up to --max-samples) is trained on and no
+    /// held-out loss is measured.
+    #[arg(long, value_name = "ROWS", conflicts_with_all = ["eval_data", "eval_samples"])]
+    hold_out: Option<std::num::NonZeroUsize>,
     /// Evaluate on --eval-data every N optimizer steps (0 = start and end only).
     #[arg(long, default_value_t = 0)]
     eval_every: usize,
@@ -1231,7 +1261,17 @@ pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
-    load_base_opts(args, timing, quiet, !quiet).await
+    let base = load_base_opts(args, timing, quiet, !quiet).await?;
+    // wgpu panics at the first token otherwise.
+    let limits = base.ctx.device.limits();
+    finetune::check_frozen_binding(args, &base.config, limits.max_storage_buffer_binding_size)?;
+    Ok(base)
+}
+
+/// [`load_base`] for a classifier, which never multiplies by `lm_head` and so
+/// runs where that weight is too large to bind.
+pub(crate) async fn load_classifier_base(args: &ModelArgs) -> Result<Loaded> {
+    load_base_opts(args, KernelTiming::Off, false, true).await
 }
 
 /// [`load_base_with`], with separate control over the omitted-`model_type`
@@ -1245,12 +1285,7 @@ async fn load_base_opts(
     let source = open_model(&args.model)?;
     let is_pack = matches!(source, model_id::ModelSource::Pack(_));
     let config = source.config()?;
-    if let Some(desc) = config.pre_quantized_description() {
-        return Err(unmet(format!(
-            "{}: this model is already quantized (pre-quantized {desc}); pre-quantized checkpoints are not supported. Load an F16 or BF16 checkpoint (and pass --q4-weights or --q8-weights if you want quantized base weights)",
-            source.config_label().display()
-        )));
-    }
+    source.check_not_pre_quantized(&config)?;
     let family = family_spec(&config)
         .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     note_assumed_model_type(&family, quiet || !note_model_type);
@@ -1839,9 +1874,10 @@ fn load_dataset_with_family(
     let seq = args.seq_len;
     let ds = match (args.task, ext.as_str()) {
         (Task::Sft, "json") => load_json_sft(path, tokenizer, chat, seq)?,
+        (Task::Sft, "csv") => csv_rows::load(path, tokenizer, chat, seq)?,
         (Task::Sft, "txt" | "bin") => {
             return Err(unmet(
-                "SFT expects .json/.jsonl with {\"prompt\", \"response\"}; use --task pretrain for .txt/.bin",
+                "SFT expects .jsonl, .json or .csv with prompt and response; use --task pretrain for .txt/.bin",
             ))
         }
         (Task::Sft, _) => {
@@ -1860,6 +1896,12 @@ fn load_dataset_with_family(
             return Err(unmet(
                 "--task dpo reads preference pairs, not text examples",
             ))
+        }
+        (Task::Choices, _) => {
+            return Err(unmet(CHOICES_IS_EVAL_ONLY))
+        }
+        (Task::Generate, _) => {
+            return Err(unmet(GENERATE_IS_EVAL_ONLY))
         }
         (Task::Pretrain, "bin") => match &args.loss_mask {
             Some(mask_path) => {
@@ -1903,13 +1945,24 @@ fn load_dataset_with_family(
         None => ds,
     };
     if ds.is_empty() {
+        let why = if ds.dropped_empty() > 0 && ds.dropped_long() == 0 {
+            "every row was empty, or only one token".to_string()
+        } else {
+            format!("empty, or every prompt is longer than --seq-len {seq}")
+        };
         return Err(unmet(format!(
-            "{} produced no usable examples (empty, or every prompt is longer than --seq-len {seq})",
+            "{} produced no usable examples ({why})",
             path.display()
         )));
     }
     Ok(ds)
 }
+
+/// Why `train` and `finetune` refuse `--task choices`.
+const CHOICES_IS_EVAL_ONLY: &str = "--task choices scores answers and is for eval only";
+
+/// Why `train` and `finetune` refuse `--task generate`.
+const GENERATE_IS_EVAL_ONLY: &str = "--task generate writes answers and is for eval only";
 
 fn load_json_sft(
     path: &Path,
@@ -1917,34 +1970,20 @@ fn load_json_sft(
     chat: bool,
     seq: usize,
 ) -> Result<TextDataset> {
-    #[derive(serde::Deserialize)]
-    struct Sample {
-        prompt: String,
-        response: String,
-        #[serde(default)]
-        system: Option<String>,
-    }
     let content = fs::read_to_string(path)?;
-    let samples: Vec<Sample> = serde_json::from_str(&content).map_err(|e| {
+    let rows: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
         unmet(format!(
-            "{}: expected a JSON array of {{\"prompt\", \"response\"}} objects: {e}",
+            "{}: expected a JSON array of {SFT_ROW_SHAPE} objects: {e}",
             path.display()
         ))
     })?;
-    let mut ds = TextDataset::new();
-    for s in samples {
-        if let Some(ex) = build_sft_example(
-            tokenizer,
-            &s.prompt,
-            &s.response,
-            s.system.as_deref(),
-            chat,
-            seq,
-        )? {
-            ds.add_example(ex);
-        }
-    }
-    Ok(ds)
+    let numbered: Vec<(usize, SftRow)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| (i + 1, row))
+        .collect();
+    TextDataset::from_sft_rows(numbered, tokenizer, chat, seq)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,27 +2128,35 @@ fn dpo_eval_line(
     limit: usize,
     step: usize,
     when: &str,
-    metrics: &mut fs::File,
+    metrics: Option<&mut fs::File>,
 ) -> Result<f32> {
     let (means, tokens) = dpo::eval_means(base, model, pairs, beta, limit)?;
     eprintln!(
         "eval {when}: dpo loss {:.4} accuracy {:.3} rewards {:+.4} / {:+.4} ({tokens} tokens)",
         means.loss, means.reward_accuracy, means.rewards_chosen, means.rewards_rejected
     );
-    writeln!(
-        metrics,
-        "{}",
-        serde_json::json!({
-            "step": step, "eval_loss": means.loss,
-            "eval_rewards_chosen": means.rewards_chosen,
-            "eval_rewards_rejected": means.rewards_rejected,
-            "eval_reward_accuracy": means.reward_accuracy,
-        })
-    )?;
+    if let Some(metrics) = metrics {
+        writeln!(
+            metrics,
+            "{}",
+            serde_json::json!({
+                "step": step, "eval_loss": means.loss,
+                "eval_rewards_chosen": means.rewards_chosen,
+                "eval_rewards_rejected": means.rewards_rejected,
+                "eval_reward_accuracy": means.reward_accuracy,
+            })
+        )?;
+    }
     Ok(means.loss as f32)
 }
 
 async fn eval(args: EvalArgs) -> Result<()> {
+    if args.data.task == Task::Generate {
+        return eval_generate::eval(&args).await;
+    }
+    if args.data.task == Task::Choices {
+        return eval_tasks::eval(&args).await;
+    }
     // A preference file is read before the model loads, so a bad one fails
     // without a GPU.
     let preferences = if args.data.task == Task::Dpo {
@@ -2986,6 +3033,9 @@ struct TrainSummary {
     /// out without `--keep-best`.
     #[serde(flatten)]
     keep_best: Option<keep_best::Record>,
+    /// What the run used, for the model card of `finetune`.
+    #[serde(skip)]
+    used: model_card::RunUsed,
 }
 
 /// What the cooperative-matrix autotuner did during a run.
@@ -3178,7 +3228,20 @@ pub(crate) fn configure_trainer(
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    train_with_options(args, &interrupted, true, &Preemption::default(), true).await
+    let summary =
+        train_with_options(args, &interrupted, true, &Preemption::default(), true).await?;
+    print_next(&summary.used.next);
+    Ok(summary)
+}
+
+/// Prints the commands a run ends with, none for a run that has no advice.
+pub(crate) fn print_next(commands: &[String]) {
+    if !commands.is_empty() {
+        eprintln!("next:");
+    }
+    for command in commands {
+        eprintln!("  {command}");
+    }
 }
 
 /// Runs `train` after the caller (`finetune`) has already emitted any
@@ -3212,10 +3275,14 @@ async fn train_with_options(
     note_model_type: bool,
 ) -> Result<TrainSummary> {
     args.apply_lite();
+    hold_out::validate(args.hold_out, args.data.task)?;
+    if let Some(rows) = args.hold_out {
+        args.eval_samples = rows.get();
+    }
     keep_best::validate(
         args.keep_best,
         args.patience,
-        args.eval_data.is_some(),
+        args.eval_data.is_some() || args.hold_out.is_some(),
         args.eval_every,
         args.world_size,
     )?;
@@ -3223,6 +3290,12 @@ async fn train_with_options(
         return Err(unmet(
             "--batch-size, --grad-accum and --lora-rank must be positive",
         ));
+    }
+    if args.data.task == Task::Choices {
+        return Err(unmet(CHOICES_IS_EVAL_ONLY));
+    }
+    if args.data.task == Task::Generate {
+        return Err(unmet(GENERATE_IS_EVAL_ONLY));
     }
     pretrain::check_adam_beta2(args.adam_beta2)?;
     pretrain::check_muon(args.optimizer, &args.muon, args.lr)?;
@@ -3297,7 +3370,9 @@ async fn train_with_options(
     )
     .await?;
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
-    let (mut dataset, pairs, eval_ds, eval_pairs) = if dpo_task {
+    let limits = base.ctx.device.limits();
+    finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
+    let (mut dataset, dropped_long, dropped_empty, pairs, eval_ds, eval_pairs) = if dpo_task {
         let pairs = match &dpo_records {
             Some(records) => dpo::build_pairs(
                 records,
@@ -3325,25 +3400,74 @@ async fn train_with_options(
             }
             None => None,
         };
-        (TextDataset::new(), pairs, None, eval_pairs)
+        (TextDataset::new(), 0, 0, pairs, None, eval_pairs)
     } else {
         let dataset =
             load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
+        let dropped_long = dataset.dropped_long();
+        let dropped_empty = dataset.dropped_empty();
+        if dropped_long > 0 {
+            let noun = if dropped_long == 1 { "row" } else { "rows" };
+            eprintln!(
+                "note:   skipped {dropped_long} {noun} from {} whose prompt did not fit --seq-len {}",
+                args.data.data.display(),
+                args.data.seq_len
+            );
+        }
+        if dropped_empty > 0 {
+            let noun = if dropped_empty == 1 { "row" } else { "rows" };
+            eprintln!(
+                "note:   skipped {dropped_empty} {noun} from {} (empty, or only one token)",
+                args.data.data.display()
+            );
+        }
         let eval_ds = match &args.eval_data {
             Some(path) => {
                 let mut eval_args = args.data.clone();
                 eval_args.data = path.clone();
                 eval_args.max_samples = Some(args.eval_samples);
-                Some(load_dataset_with_family(
+                let ds = load_dataset_with_family(
                     &eval_args,
                     &base.tokenizer,
                     &base.config,
                     &base.family,
-                )?)
+                )?;
+                let eval_dropped = ds.dropped_long();
+                if eval_dropped > 0 {
+                    let noun = if eval_dropped == 1 { "row" } else { "rows" };
+                    eprintln!(
+                        "note:   skipped {eval_dropped} {noun} from {} whose prompt did not fit --seq-len {}",
+                        path.display(),
+                        eval_args.seq_len
+                    );
+                }
+                let eval_empty = ds.dropped_empty();
+                if eval_empty > 0 {
+                    let noun = if eval_empty == 1 { "row" } else { "rows" };
+                    eprintln!(
+                        "note:   skipped {eval_empty} {noun} from {} (empty, or only one token)",
+                        path.display()
+                    );
+                }
+                Some(ds)
             }
             None => None,
         };
-        (dataset, Vec::new(), eval_ds, None)
+        let (dataset, eval_ds) = match args.hold_out {
+            Some(rows) => {
+                let (rest, held_out) = hold_out::split(&dataset, rows)?;
+                (rest, Some(held_out))
+            }
+            None => (dataset, eval_ds),
+        };
+        (
+            dataset,
+            dropped_long,
+            dropped_empty,
+            Vec::new(),
+            eval_ds,
+            None,
+        )
     };
     // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
     let examples = if dpo_task { pairs.len() } else { dataset.len() };
@@ -3678,6 +3802,14 @@ async fn train_with_options(
     } else {
         dataset.digest(&mut data_digest);
     }
+    let hold_out_rows = args.hold_out.map(std::num::NonZeroUsize::get);
+    let hold_out_digest = hold_out_rows.and_then(|_| {
+        eval_ds.as_ref().map(|ds| {
+            let mut digest = Digest::default();
+            ds.digest(&mut digest);
+            digest.finish()
+        })
+    });
     let shape = RunShape {
         task: args.data.task.as_str().to_string(),
         batch_size: args.batch_size,
@@ -3753,10 +3885,20 @@ async fn train_with_options(
                     )));
                 }
             }
-            lora_variants::check_resume_ratio(ckpt.training_state.lora_plus_ratio, args.lora_plus_ratio)
-                .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
+            lora_variants::check_resume_ratio(
+                ckpt.training_state.lora_plus_ratio,
+                args.lora_plus_ratio,
+            )
+            .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             pretrain::check_resume_precision(&ckpt.training_state.precision, args.precision)
                 .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
+            hold_out::check_resume(
+                ckpt.training_state.hold_out,
+                ckpt.training_state.hold_out_digest,
+                hold_out_rows,
+                hold_out_digest,
+            )
+            .map_err(|e| unmet(format!("{}: {e}", resume_state.display())))?;
             if let Some(mut opt) = ckpt.optimizer_state.clone() {
                 upgrade_optimizer_names(&mut opt, &named_params);
                 let _tag = base.ctx.memory().scope(MemoryCategory::OptimizerState);
@@ -3800,16 +3942,20 @@ async fn train_with_options(
                     resume.display()
                 ),
             }
-        } else if trainer.model.layers.iter().any(|l| {
-            matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
-        }) {
-            eprintln!(
-                "warning: no training state at {}, so the step counter is not restored: \
-                 attention-dropout masks restart from step 0 (seeded by --seed {}) \
-                 instead of continuing the original run's sequence",
-                resume_state.display(),
-                args.seed
-            );
+        } else {
+            hold_out::check_resume(None, None, hold_out_rows, hold_out_digest)
+                .map_err(|e| unmet(format!("{}: {e}", resume.display())))?;
+            if trainer.model.layers.iter().any(|l| {
+                matches!(&l.op, ferrotensor_graph::lfm::Lfm2LayerOp::Attention(a) if a.dropout_prob > 0.0)
+            }) {
+                eprintln!(
+                    "warning: no training state at {}, so the step counter is not restored: \
+                     attention-dropout masks restart from step 0 (seeded by --seed {}) \
+                     instead of continuing the original run's sequence",
+                    resume_state.display(),
+                    args.seed
+                );
+            }
         }
         eprintln!(
             "resume: {} ({n} tensors), continuing at step {start_step}",
@@ -3840,8 +3986,15 @@ async fn train_with_options(
     );
 
     let metrics_path = args.out.join("metrics.jsonl");
-    let mut metrics =
-        open_training_metrics(&metrics_path, args.resume.is_some(), resumed_state_step)?;
+    let mut metrics = open_training_metrics(
+        &metrics_path,
+        is_root,
+        args.resume.is_some(),
+        resumed_state_step,
+    )?;
+    if is_root && args.resume.is_none() && args.memory_report.is_none() {
+        memory_report::remove_old(&args.out)?;
+    }
 
     let eval_loss_before = match (&eval_ds, &eval_pairs) {
         (Some(ds), _) => {
@@ -3850,11 +4003,13 @@ async fn train_with_options(
                 "eval before: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
                 loss.exp()
             );
-            writeln!(
-                metrics,
-                "{}",
-                serde_json::json!({"step": start_step, "eval_loss": loss})
-            )?;
+            if let Some(metrics) = metrics.as_mut() {
+                writeln!(
+                    metrics,
+                    "{}",
+                    serde_json::json!({"step": start_step, "eval_loss": loss})
+                )?;
+            }
             Some(loss)
         }
         (None, Some(held_out)) => Some(dpo_eval_line(
@@ -3865,7 +4020,7 @@ async fn train_with_options(
             args.eval_samples,
             start_step,
             "before",
-            &mut metrics,
+            metrics.as_mut(),
         )?),
         (None, None) => None,
     };
@@ -3889,6 +4044,8 @@ async fn train_with_options(
         q4_weights: q4_weights.clone(),
         lora_plus_ratio: args.lora_plus_ratio.unwrap_or(1.0),
         precision: args.precision.as_str().to_string(),
+        hold_out: hold_out_rows,
+        hold_out_digest,
     };
     // The files of one checkpoint: the adapter (or trained weights) at
     // `adapter` with its state files, and the progress record.
@@ -4088,7 +4245,9 @@ async fn train_with_options(
                         dpo::add_metrics(&mut row, m, dpo_beta);
                         last_dpo = Some(dpo::DpoRecord::new(m, dpo_beta));
                     }
-                    writeln!(metrics, "{row}")?;
+                    if let Some(metrics) = metrics.as_mut() {
+                        writeln!(metrics, "{row}")?;
+                    }
                     first_loss.get_or_insert(loss);
                     last_loss = loss;
                     best = Some(best.map_or(loss, |b: f32| b.min(loss)));
@@ -4104,11 +4263,13 @@ async fn train_with_options(
                         let (loss, _) =
                             evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
                         eprintln!("eval @ {step}: loss {loss:.4} ppl {:.3}", loss.exp());
-                        writeln!(
-                            metrics,
-                            "{}",
-                            serde_json::json!({"step": step, "eval_loss": loss})
-                        )?;
+                        if let Some(metrics) = metrics.as_mut() {
+                            writeln!(
+                                metrics,
+                                "{}",
+                                serde_json::json!({"step": step, "eval_loss": loss})
+                            )?;
+                        }
                         eval_now = Some(loss);
                     }
                 }
@@ -4125,7 +4286,7 @@ async fn train_with_options(
                             args.eval_samples,
                             step,
                             &format!("@ {step}"),
-                            &mut metrics,
+                            metrics.as_mut(),
                         )?);
                     }
                 }
@@ -4251,7 +4412,7 @@ async fn train_with_options(
                     dpo_beta,
                     args.eval_samples,
                     step,
-                    &mut metrics,
+                    metrics.as_mut(),
                 )
                 .await?;
                 if let Some(loss) = loss {
@@ -4317,7 +4478,7 @@ async fn train_with_options(
                 dpo_beta,
                 args.eval_samples,
                 step,
-                &mut metrics,
+                metrics.as_mut(),
             )
             .await?
         }
@@ -4379,19 +4540,39 @@ async fn train_with_options(
         }
         stream_text("\n", args.json)?;
     }
-    if is_root && lora_on && !args.json {
-        let hints = next_hints(
-            &args.model.model,
-            &adapter_path,
-            &args.out,
-            base.is_pack,
-            base.tokenizer.chat_template().is_some(),
-        );
-        eprintln!("next:");
-        for line in hints {
-            eprintln!("  {line}");
-        }
-    }
+    let chat = base.tokenizer.chat_template().is_some();
+    let hint_model = model_id::hint_model(&args.model.model);
+    let next = if is_root && lora_on && !args.json {
+        next_hints(hint_model, &adapter_path, &args.out, base.is_pack, chat)
+    } else {
+        Vec::new()
+    };
+    let used = model_card::RunUsed {
+        gpu: base.ctx.adapter_info(),
+        examples,
+        held_out_examples: match (&eval_ds, &eval_pairs) {
+            (Some(ds), _) => Some(ds.len()),
+            (None, Some(pairs)) => Some(pairs.len()),
+            (None, None) => None,
+        },
+        dropped_long,
+        dropped_empty,
+        settings: model_card::RunUsed::settings_of(
+            &args,
+            &training_state(step, best),
+            &meta,
+            warmup,
+            examples,
+            &model_card::Steps {
+                taken: step,
+                skipped: trainer.stall_guard.skipped(),
+                planned: total_steps,
+                stopped_early,
+            },
+        ),
+        chat,
+        next,
+    };
     let mut loss_scaler = None;
     if let Some(scaler) = trainer.scaler.as_ref() {
         loss_scaler = Some(LossScalerRecord {
@@ -4428,6 +4609,7 @@ async fn train_with_options(
         autotune,
         dpo: last_dpo,
         keep_best: keep.as_ref().map(|t| t.record(stopped_early)),
+        used,
     })
 }
 
@@ -4440,7 +4622,7 @@ async fn eval_after(
     dpo_beta: f32,
     limit: usize,
     step: usize,
-    metrics: &mut fs::File,
+    metrics: Option<&mut fs::File>,
 ) -> Result<Option<f32>> {
     match held_out {
         (Some(ds), _) => {
@@ -4449,11 +4631,13 @@ async fn eval_after(
                 "eval after: loss {loss:.4} ppl {:.3} ({tokens} tokens)",
                 loss.exp()
             );
-            writeln!(
-                metrics,
-                "{}",
-                serde_json::json!({"step": step, "eval_loss": loss})
-            )?;
+            if let Some(metrics) = metrics {
+                writeln!(
+                    metrics,
+                    "{}",
+                    serde_json::json!({"step": step, "eval_loss": loss})
+                )?;
+            }
             Ok(Some(loss))
         }
         (None, Some(pairs)) => Ok(Some(dpo_eval_line(
@@ -4463,63 +4647,66 @@ async fn eval_after(
     }
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+/// Resolves `path` to a clean absolute path with `.`/`..` collapsed and its
+/// deepest existing ancestor canonicalized, so both existing and non-existent
+/// paths can be compared across symlinks and relative forms.
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
     let base = if path.is_absolute() {
         PathBuf::new()
     } else {
-        std::env::current_dir().unwrap_or_default()
+        match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(_) => PathBuf::new(),
+        }
     };
-    let mut out = PathBuf::new();
+    let mut clean = PathBuf::new();
     let mut normal_depth = 0usize;
     for comp in base.join(path).components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 if normal_depth > 0 {
-                    out.pop();
+                    clean.pop();
                     normal_depth -= 1;
-                } else if !out.has_root() {
-                    out.push(comp.as_os_str());
+                } else if !clean.has_root() {
+                    clean.push(comp.as_os_str());
                 }
             }
             std::path::Component::Normal(part) => {
-                out.push(part);
+                clean.push(part);
                 normal_depth += 1;
             }
             other => {
-                out.push(other.as_os_str());
+                clean.push(other.as_os_str());
                 normal_depth = 0;
             }
         }
     }
-    out
+    let mut cur = clean.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        let Some(name) = cur.file_name() else {
+            return clean;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return clean;
+        };
+        cur = parent;
+    }
 }
 
 fn same_checkpoint_path(a: &Path, b: &Path) -> bool {
-    fn non_empty_parent(p: &Path) -> Option<&Path> {
-        match p.parent() {
-            Some(dir) if dir.as_os_str().is_empty() => Some(Path::new(".")),
-            other => other,
-        }
-    }
-
-    if a == b {
-        return true;
-    }
-    match (
-        non_empty_parent(a),
-        non_empty_parent(b),
-        a.file_name(),
-        b.file_name(),
-    ) {
-        (Some(pa), Some(pb), Some(fa), Some(fb)) if fa == fb => {
-            if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb)) {
-                return ca == cb;
-            }
-            normalize_lexical_path(a) == normalize_lexical_path(b)
-        }
-        _ => normalize_lexical_path(a) == normalize_lexical_path(b),
-    }
+    a == b || normalize_path(a) == normalize_path(b)
 }
 
 fn replace_metrics_jsonl(path: &Path, kept: &[u8]) -> Result<()> {
@@ -4571,7 +4758,9 @@ fn trim_partial_last_line_jsonl(path: &Path) -> Result<()> {
     replace_metrics_jsonl(path, &bytes[..keep_len])
 }
 
-/// Prepares and opens `metrics_path` for a training run.
+/// Prepares and opens `metrics_path` for a training run on rank 0; non-root
+/// ranks return `Ok(None)` without touching the file so distributed runs sharing
+/// `--out` do not truncate or interleave each other's `metrics.jsonl`.
 ///
 /// A fresh run (`!resuming`) truncates `metrics_path`. When resuming, rows are
 /// rolled back to `start_step` only if a `.state.json` file was loaded
@@ -4579,9 +4768,13 @@ fn trim_partial_last_line_jsonl(path: &Path) -> Result<()> {
 /// only a trailing partial line without `\n` is trimmed.
 fn open_training_metrics(
     metrics_path: &Path,
+    is_root: bool,
     resuming: bool,
     resumed_state_step: Option<usize>,
-) -> Result<fs::File> {
+) -> Result<Option<fs::File>> {
+    if !is_root {
+        return Ok(None);
+    }
     if resuming {
         if metrics_path.is_file() {
             match resumed_state_step {
@@ -4589,16 +4782,20 @@ fn open_training_metrics(
                 None => trim_partial_last_line_jsonl(metrics_path)?,
             }
         }
-        Ok(fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(metrics_path)?)
+        Ok(Some(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(metrics_path)?,
+        ))
     } else {
-        Ok(fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(metrics_path)?)
+        Ok(Some(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(metrics_path)?,
+        ))
     }
 }
 
@@ -4864,7 +5061,9 @@ mod tests {
         );
         fs::write(&metrics_path, initial).unwrap();
         {
-            let mut f = open_training_metrics(&metrics_path, true, loaded_state_step).unwrap();
+            let mut f = open_training_metrics(&metrics_path, true, true, loaded_state_step)
+                .unwrap()
+                .unwrap();
             writeln!(f, "{{\"step\":1,\"loss\":2.9}}").unwrap();
         }
         assert_eq!(
@@ -4887,7 +5086,9 @@ mod tests {
         let clean = "{\"step\":1,\"loss\":3.8}\n{\"step\":2,\"loss\":3.4}\n";
         fs::write(&metrics_path, clean).unwrap();
         {
-            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            let mut f = open_training_metrics(&metrics_path, true, true, None)
+                .unwrap()
+                .unwrap();
             writeln!(f, "{{\"step\":1,\"loss\":3.0}}").unwrap();
         }
         assert_eq!(
@@ -4902,7 +5103,9 @@ mod tests {
         // Case 3: a single partial line with no `\n` is trimmed to empty before appending.
         fs::write(&metrics_path, "{\"step\":1,\"partial").unwrap();
         {
-            let mut f = open_training_metrics(&metrics_path, true, None).unwrap();
+            let mut f = open_training_metrics(&metrics_path, true, true, None)
+                .unwrap()
+                .unwrap();
             writeln!(f, "{{\"step\":1,\"loss\":2.5}}").unwrap();
         }
         assert_eq!(
@@ -4917,7 +5120,9 @@ mod tests {
         )
         .unwrap();
         {
-            let mut f = open_training_metrics(&metrics_path, true, Some(2)).unwrap();
+            let mut f = open_training_metrics(&metrics_path, true, true, Some(2))
+                .unwrap()
+                .unwrap();
             writeln!(f, "{{\"step\":3,\"loss\":2.7}}").unwrap();
         }
         assert_eq!(
@@ -4928,6 +5133,13 @@ mod tests {
                 "{\"step\":3,\"loss\":2.7}\n",
             )
         );
+
+        // Non-root ranks must not open, truncate, or modify metrics.jsonl.
+        let before_non_root = fs::read_to_string(&metrics_path).unwrap();
+        assert!(open_training_metrics(&metrics_path, false, false, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read_to_string(&metrics_path).unwrap(), before_non_root);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -4946,10 +5158,7 @@ mod tests {
             Path::new("parts/sub/../lora_adapters.safetensors"),
             Path::new("parts/lora_adapters.safetensors"),
         ));
-        assert_eq!(
-            normalize_lexical_path(Path::new("/../foo")),
-            Path::new("/foo")
-        );
+        assert_eq!(normalize_path(Path::new("/../foo")), Path::new("/foo"));
         assert!(!same_checkpoint_path(
             Path::new("other/lora_adapters.safetensors"),
             Path::new("parts/lora_adapters.safetensors"),
@@ -5810,6 +6019,7 @@ mod tests {
             autotune: None,
             dpo: None,
             keep_best: None,
+            used: model_card::RunUsed::default(),
         };
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),

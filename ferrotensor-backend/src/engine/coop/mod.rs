@@ -41,7 +41,7 @@ mod autotune;
 pub(crate) mod autotune_cache;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
-mod emulate;
+pub(in crate::engine) mod emulate;
 mod epilogue;
 mod fused;
 mod loader;
@@ -77,9 +77,17 @@ pub use tiles::{CoopConfig, CoopTile};
 /// November 2026).
 pub const MIN_ROWS: u32 = 2;
 
-/// Environment variable that sends products against 4-bit and 8-bit weights
-/// to the cooperative-matrix kernels too: `1` turns it on, anything else leaves
-/// it off (the default). Read once, when the engine is built.
+/// Environment variable that controls cooperative-matrix routing for 4-bit and
+/// 8-bit weights:
+///
+/// - Unset or empty: off on a bare engine (training, eval, tests). Callers that
+///   pair execution with an `f32` overflow-retry guard may opt in on measured
+///   `16x16` adapters (`Frag::Sixteen`) via
+///   [`ComputeEngine::enable_inference_coop_quant`]. Stays off on `8x8`
+///   adapters (Apple Metal) when unset.
+/// - `1`: forced on everywhere (training included).
+/// - Any other non-empty value (such as `0`): forced off everywhere, even if
+///   [`ComputeEngine::enable_inference_coop_quant`] is called.
 ///
 /// Off, such a product runs on the kernels that decode the weight in f32. On,
 /// an output differs from the exact product by the rounding below.
@@ -95,14 +103,28 @@ pub const MIN_ROWS: u32 = 2;
 ///   `u = 2^-24`. This assumes that the f16 conversions round to nearest
 ///   (WGSL leaves the direction open) and that the hardware adds with at least
 ///   f32 precision.
-/// - A decoded weight or a value of `a` beyond 65504 (or NaN) is clamped, the
-///   first element of the overflowing row in its output tile is set to NaN, and
-///   it is counted in [`ComputeEngine::coop_f16_overflows`].
+/// - A value of `a` beyond 65504 (or NaN) is clamped, sets the first element
+///   of its overflowing row in the output tile to NaN, and is counted in
+///   [`ComputeEngine::coop_f16_overflows`]. A decoded weight beyond 65504 (or
+///   NaN) is clamped, sets the first element of every row in its output tile to
+///   NaN, and is counted in [`ComputeEngine::coop_f16_overflows`].
 const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
 
-/// Whether a value of [`COOP_QUANT_ENV`] (`None`: unset) turns it on.
-fn coop_quant_from_env(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+/// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (caller chooses: off
+/// for training, on when inference calls [`ComputeEngine::enable_inference_coop_quant`]),
+/// `Some(true)` for `"1"`, and `Some(false)` for any other non-empty value.
+fn coop_quant_policy_from_env(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        None | Some("") => None,
+        Some("1") => Some(true),
+        Some(_) => Some(false),
+    }
+}
+
+/// Whether `enable_inference_coop_quant` turns quantized cooperative routing on:
+/// requires `FERROTENSOR_COOP_QUANT` to be unset and measured `16x16` fragments.
+fn inference_coop_quant_allows(frag: Frag, quant_env: Option<bool>) -> bool {
+    quant_env.is_none() && frag == Frag::Sixteen
 }
 
 /// Whether the router takes a product to the kernel on a device that runs it:
@@ -207,6 +229,19 @@ pub(super) struct CoopKey {
     grouped: bool,
 }
 
+/// Captures a GPU-side snapshot of the engine's cooperative f16 overflow
+/// counter without waiting for the GPU, so
+/// [`ComputeEngine::finish_coop_overflow_scope`] reports only the overflows
+/// produced between begin and finish.
+pub struct CoopOverflowScope {
+    dispatches_before: u64,
+    snapshot: Option<UnifiedTensor>,
+}
+
+fn overflow_scope_delta(before: u32, after: u32) -> u64 {
+    u64::from(after.wrapping_sub(before))
+}
+
 /// The cooperative-matrix kernels of a device that has them.
 pub(super) struct Coop {
     /// By key and whether the module was compiled without bounds checks.
@@ -231,8 +266,19 @@ pub(super) struct Coop {
     forced: bool,
     /// Whether the first-use check failed, here or in an earlier run.
     refused: AtomicBool,
-    /// Whether 4-bit and 8-bit weights route here ([`COOP_QUANT_ENV`]).
-    quant: bool,
+    /// Explicit override from [`COOP_QUANT_ENV`], or `None` when unset/empty.
+    quant_env: Option<bool>,
+    /// Whether 4-bit, 8-bit, and 4-bit MoE weights route here. One switch covers
+    /// all three because they share the same f16-staged quantized cooperative path.
+    quant: AtomicBool,
+    /// Whether optional quantized/MoE self-checks failed (keeps `quant` off
+    /// without disabling core f16 matmul/attention).
+    quant_refused: AtomicBool,
+    /// Whether the optional quantized/MoE self-check (or its cached verdict)
+    /// has already been applied on this engine.
+    quant_checked: AtomicBool,
+    /// Serializes the first lazy quantized/MoE self-check across threads.
+    quant_check_lock: Mutex<()>,
     /// Workgroups a grid aims for, as for the small-M kernel.
     target: u32,
     /// Whether the `TUNED` table of `plan` applies: it was measured on a discrete GPU.
@@ -383,7 +429,7 @@ fn coop_key(
 
 /// `src` with its parameters moved to immediates. The `enable` directives
 /// must stay first in the module, so only the text after them is rewritten.
-pub(super) fn immediate_source(src: &str) -> String {
+pub(in crate::engine) fn immediate_source(src: &str) -> String {
     const LAST_ENABLE: &str = "enable wgpu_cooperative_matrix;\n";
     let split = src.find(LAST_ENABLE).map_or(0, |at| at + LAST_ENABLE.len());
     let (directives, body) = src.split_at(split);
@@ -450,6 +496,7 @@ impl Coop {
         let calibrated = calibration.map(calibrated_coop_buckets).unwrap_or_default();
         let seed_without_tuner =
             crate::calibrate::CalibrateMode::current() == crate::calibrate::CalibrateMode::On;
+        let quant_env = coop_quant_policy_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref());
         Self {
             kernels: Mutex::new(HashMap::new()),
             fused_reduce: Mutex::new(HashMap::new()),
@@ -460,7 +507,11 @@ impl Coop {
             routed: AtomicBool::new(true),
             forced,
             refused: AtomicBool::new(false),
-            quant: coop_quant_from_env(std::env::var(COOP_QUANT_ENV).ok().as_deref()),
+            quant_env,
+            quant: AtomicBool::new(quant_env.unwrap_or(false)),
+            quant_refused: AtomicBool::new(false),
+            quant_checked: AtomicBool::new(forced),
+            quant_check_lock: Mutex::new(()),
             target,
             tuned: profile.is_discrete(),
             max_bytes: profile.max_workgroup_storage_bytes,
@@ -609,6 +660,12 @@ impl Coop {
         tile.threads() <= self.max_threads && tile.workgroup_bytes(transposed_b) <= self.max_bytes
     }
 
+    #[cfg(test)]
+    pub(in crate::engine) fn set_quant_policy_for_test(&mut self, quant_env: Option<bool>) {
+        self.quant_env = quant_env;
+        self.quant.store(quant_env.unwrap_or(false), Relaxed);
+    }
+
     /// The compiled kernel for `key`, for a product of `rows` output rows.
     fn kernel(&self, ctx: &WgpuContext, key: CoopKey, rows: u32) -> Arc<Kernel> {
         // From UNCHECKED_MIN_ROWS rows up, and while FERROTENSOR_SHADER_CHECKS is
@@ -696,11 +753,51 @@ impl ComputeEngine {
     }
 
     /// Whether products against 4-bit and 8-bit weights run on cooperative
-    /// matrices too: they are active and `FERROTENSOR_COOP_QUANT=1` was set.
+    /// matrices too: cooperative matmuls are active and either
+    /// `FERROTENSOR_COOP_QUANT=1` was set or inference enabled them via
+    /// [`enable_inference_coop_quant`](Self::enable_inference_coop_quant) while
+    /// `FERROTENSOR_COOP_QUANT` was unset.
     #[doc(hidden)]
     #[must_use]
     pub fn coop_quant_active(&self) -> bool {
-        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.quant)
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.quant.load(Relaxed))
+    }
+
+    /// Enables cooperative-matrix routing for 4-bit and 8-bit weights when
+    /// `FERROTENSOR_COOP_QUANT` is unset and the device uses measured `16x16`
+    /// fragments (`Frag::Sixteen`). Callers must pair this with an `f32`
+    /// overflow-retry guard; an explicit `FERROTENSOR_COOP_QUANT=0` keeps them
+    /// off, `8x8` Metal adapters stay off when unset, and training never calls it.
+    pub fn enable_inference_coop_quant(&self) {
+        if let Some(coop) = self.coop.as_ref() {
+            if !coop.quant_refused.load(Relaxed)
+                && inference_coop_quant_allows(coop.frag, coop.quant_env)
+            {
+                coop.quant.store(true, Relaxed);
+            }
+        }
+    }
+
+    /// Whether cooperative-matrix matmuls are running on real hardware
+    /// fragments rather than software emulation.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::engine) fn coop_hardware_active(&self) -> bool {
+        self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| !c.emulated)
+    }
+
+    /// Creates an engine with real `16x16` cooperative matrices when the adapter
+    /// provides them, or emulated `16x16` cooperative matrices on an `f16`
+    /// adapter without hardware support (for unit tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn new_coop_sixteen_or_emulated(ctx: &WgpuContext) -> Option<Self> {
+        let mut engine = Self::build(ctx);
+        if engine.coop_sixteen() {
+            return Some(engine);
+        }
+        engine.coop = Coop::emulating_with(ctx, Frag::Sixteen, None);
+        engine.coop.is_some().then_some(engine)
     }
 
     /// Whether [`matmul_at_mixed_into`](Self::matmul_at_mixed_into) runs on the cooperative-matrix
@@ -711,6 +808,15 @@ impl ComputeEngine {
     #[must_use]
     pub fn coop_weight_gradient_active(&self) -> bool {
         self.coop_matmul_active() && self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
+    /// Whether the first-use self-check refused quantized/MoE cooperative
+    /// routing on this engine.
+    #[must_use]
+    pub(crate) fn coop_quant_refused(&self) -> bool {
+        self.coop
+            .as_ref()
+            .is_some_and(|c| c.quant_refused.load(Relaxed))
     }
 
     /// Whether the first-use self-check refused the cooperative-matrix kernels
@@ -783,12 +889,88 @@ impl ComputeEngine {
         })
     }
 
+    /// Records a GPU-side snapshot of the cooperative f16 overflow counter
+    /// without waiting for the GPU, paired with
+    /// [`finish_coop_overflow_scope`](Self::finish_coop_overflow_scope).
+    #[must_use]
+    pub fn begin_coop_overflow_scope(&self, ctx: &WgpuContext) -> CoopOverflowScope {
+        let Some(coop) = self.coop.as_ref() else {
+            return CoopOverflowScope {
+                dispatches_before: 0,
+                snapshot: None,
+            };
+        };
+        let dispatches_before = coop.dispatches.load(Relaxed);
+        let snapshot = (dispatches_before > 0).then(|| {
+            let buf = UnifiedTensor::empty(ctx, &[2]);
+            self.copy_tensor_slice(ctx, &coop.overflows, 0, &buf, 0, 4);
+            buf
+        });
+        CoopOverflowScope {
+            dispatches_before,
+            snapshot,
+        }
+    }
+
+    /// Returns the number of cooperative f16 overflow events recorded between
+    /// [`begin_coop_overflow_scope`](Self::begin_coop_overflow_scope) and this
+    /// call. Does not wait for the GPU when no cooperative dispatch ran in the
+    /// scope; otherwise performs one readback.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadbackError`] when wgpu cannot map the counter for reading.
+    pub async fn finish_coop_overflow_scope(
+        &self,
+        ctx: &WgpuContext,
+        scope: CoopOverflowScope,
+    ) -> Result<u64, ReadbackError> {
+        let Some(coop) = self.coop.as_ref() else {
+            return Ok(0);
+        };
+        if coop.dispatches.load(Relaxed) == scope.dispatches_before {
+            return Ok(0);
+        }
+        let Some(snapshot) = scope.snapshot else {
+            return self.coop_f16_overflows(ctx).await;
+        };
+        self.copy_tensor_slice(ctx, &coop.overflows, 0, &snapshot, 4, 4);
+        let words = snapshot.to_vec(ctx).await?;
+        let before = words.first().map_or(0, |v| v.to_bits());
+        let after = words.get(1).map_or(0, |v| v.to_bits());
+        Ok(overflow_scope_delta(before, after))
+    }
+
+    /// The one-value counter behind [`coop_f16_overflows`](Self::coop_f16_overflows), a
+    /// `u32` read as f32 bits, for a caller that reads it back together with other
+    /// tensors; `None` without cooperative matrices.
+    pub fn coop_overflow_counter(&self) -> Option<&UnifiedTensor> {
+        self.coop.as_ref().map(|coop| &coop.overflows)
+    }
+
+    /// Whether the cooperative matrices are those of 16x16 that a kernel of
+    /// [`coop_text`](Self::coop_text) needs.
+    pub(super) fn coop_sixteen(&self) -> bool {
+        self.coop.as_ref().is_some_and(|c| c.frag == Frag::Sixteen)
+    }
+
+    /// The text of a kernel on 16x16 matrices outside this module as this device takes it.
+    pub(super) fn coop_text(&self, mut src: String) -> String {
+        if self.immediates {
+            src = immediate_source(&src);
+        }
+        #[cfg(test)]
+        if self.coop.as_ref().is_some_and(|c| c.emulated) {
+            src = emulate::emulated(&src);
+        }
+        src
+    }
     /// Whether [`matmul_run`](Self::matmul_run) sends an `m x k x n` product
     /// against a `dtype` weight to the cooperative-matrix kernel.
     pub(super) fn coop_routes(&self, dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
         self.coop_matmul_active()
             && weight_routes(
-                self.coop.as_ref().is_some_and(|c| c.quant),
+                self.coop.as_ref().is_some_and(|c| c.quant.load(Relaxed)),
                 dtype,
                 (m, k, n),
             )
@@ -904,6 +1086,12 @@ impl ComputeEngine {
         let Some(weight) = weight_kind(tensors[1].dtype) else {
             return false;
         };
+        if matches!(weight, WeightKind::Q4 { .. } | WeightKind::Q8) && self.coop_quant_active() {
+            self.coop_quant_first_use_check(ctx);
+            if !self.coop_quant_active() {
+                return false;
+            }
+        }
         let sb_t = sb_transposed(weight, transposed_b);
         let fits = |t: CoopTile| coop.fits(t, sb_t);
         let planned = if loader == LoaderKind::TransposedA {
@@ -2067,17 +2255,29 @@ mod tests {
 
     #[test]
     fn the_quant_switch_is_on_only_for_1() {
-        assert!(super::coop_quant_from_env(Some("1")));
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("yes"),
-            Some("11"),
-            Some("on"),
-        ] {
-            assert!(!super::coop_quant_from_env(value), "{value:?}");
+        assert_eq!(super::coop_quant_policy_from_env(Some("1")), Some(true));
+        for value in [None, Some("")] {
+            assert_eq!(super::coop_quant_policy_from_env(value), None, "{value:?}");
         }
+        for value in [Some("0"), Some("yes"), Some("11"), Some("on")] {
+            assert_eq!(
+                super::coop_quant_policy_from_env(value),
+                Some(false),
+                "{value:?}"
+            );
+        }
+        assert!(super::inference_coop_quant_allows(
+            super::Frag::Sixteen,
+            None
+        ));
+        assert!(!super::inference_coop_quant_allows(
+            super::Frag::Eight,
+            None
+        ));
+        assert!(!super::inference_coop_quant_allows(
+            super::Frag::Sixteen,
+            Some(false)
+        ));
     }
 
     #[test]
@@ -2369,5 +2569,13 @@ mod tests {
             static_cfg,
             "M=64 won by built-in auto_f16 must not borrow M=1024's tile"
         );
+    }
+
+    #[test]
+    fn overflow_scope_delta_ignores_prior_count_and_handles_wrap() {
+        assert_eq!(super::overflow_scope_delta(0, 0), 0);
+        assert_eq!(super::overflow_scope_delta(7, 7), 0);
+        assert_eq!(super::overflow_scope_delta(7, 10), 3);
+        assert_eq!(super::overflow_scope_delta(u32::MAX, 2), 3);
     }
 }

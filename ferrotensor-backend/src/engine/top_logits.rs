@@ -51,6 +51,16 @@ pub(super) fn source() -> String {
         .replace("%TL_ENTRIES%", &ENTRIES.to_string())
 }
 
+/// Validates an optional logit softcap: when present, it must be finite and positive.
+fn validate_cap(cap: Option<f32>) -> Result<(), String> {
+    if let Some(c) = cap {
+        if !c.is_finite() || c <= 0.0 {
+            return Err(format!("top_logits cap must be finite and > 0, got {c}"));
+        }
+    }
+    Ok(())
+}
+
 impl ComputeEngine {
     /// The kernels, compiled on the first call, or `None` when this device cannot
     /// build them.
@@ -75,12 +85,15 @@ impl ComputeEngine {
 
     /// Records the search for the largest values of every row of `logits`
     /// (`[asks.len(), size]`, f32), each put through the softcap `cap * tanh(x /
-    /// cap)` first when there is one. The result is read back as it is and given to
-    /// [`TopRow::parse`]. A NaN is left out.
+    /// cap)` first when `cap` is `Some` (finite and positive). The result is read
+    /// back as it is and given to [`TopRow::parse`]. `NaN` and `-inf` are omitted,
+    /// while any `+inf` makes [`TopRow::parse`] and [`TopRow::parse_best`] return
+    /// `None`.
     ///
     /// # Errors
-    /// When `logits` has another type or another number of rows, and when this device
-    /// cannot run the kernel. Nothing is recorded then.
+    /// When `logits` has another type or another number of rows, when `cap` is
+    /// not a finite positive number, when a temperature is negative or non-finite,
+    /// or when this device cannot run the kernel. Nothing is recorded then.
     pub fn top_logits(
         &self,
         ctx: &WgpuContext,
@@ -88,6 +101,7 @@ impl ComputeEngine {
         asks: &[TopAsk],
         cap: Option<f32>,
     ) -> Result<UnifiedTensor, String> {
+        validate_cap(cap)?;
         let size = logits.shape.last().copied().unwrap_or(0);
         let values: usize = logits.shape.iter().product();
         if asks.is_empty()
@@ -153,10 +167,11 @@ impl ComputeEngine {
 
 impl TopRow {
     /// The rows in `words`, read back from [`ComputeEngine::top_logits`]. `None` stands
-    /// for a row that had no allowed values (all `NaN` / `-inf`) or had more values in
-    /// the selected bins than the kernel writes (`ENTRIES`): that row has to be read
-    /// whole. Every returned `Some(row)` has non-empty `entries` containing at least
-    /// `min(asked.values, allowed_count)` values (excluding `NaN` and `-inf`).
+    /// for a row that contained `+inf`, had no allowed finite values (all `NaN` / `-inf`),
+    /// or had more values in the selected bins than the kernel writes (`ENTRIES`): that
+    /// row has to be read whole. Every returned `Some(row)` has non-empty `entries`
+    /// containing at least `min(asked.values, allowed_count)` values (excluding `NaN`
+    /// and `-inf`).
     #[must_use]
     pub fn parse(words: &[f32]) -> Vec<Option<TopRow>> {
         let (rows, _) = words.as_chunks::<ROW>();
@@ -179,9 +194,9 @@ impl TopRow {
     }
 
     /// Parses the greedy winner `(id, value, total)` of each row from `words` written
-    /// by [`ComputeEngine::top_logits`]. Returns `None` when `found == 0` or when
-    /// `found > ENTRIES` (more values landed in the selected bins than the kernel
-    /// writes, so the row must be read whole).
+    /// by [`ComputeEngine::top_logits`]. Returns `None` when the row contained `+inf`,
+    /// had no allowed finite values (`found == 0`), or had more values in the selected
+    /// bins than the kernel writes (`found > ENTRIES`), so the row must be read whole.
     #[must_use]
     pub fn parse_best(words: &[f32]) -> Vec<Option<(u32, f32, f32)>> {
         let (rows, _) = words.as_chunks::<ROW>();
@@ -199,5 +214,23 @@ impl TopRow {
                 Some((best.0, best.1, row[1]))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cap;
+
+    #[test]
+    fn cap_validation_requires_finite_positive_number() {
+        assert!(validate_cap(None).is_ok());
+        assert!(validate_cap(Some(30.0)).is_ok());
+        assert!(validate_cap(Some(f32::MIN_POSITIVE)).is_ok());
+        assert!(validate_cap(Some(0.0)).is_err());
+        assert!(validate_cap(Some(-0.0)).is_err());
+        assert!(validate_cap(Some(-1.0)).is_err());
+        assert!(validate_cap(Some(f32::NAN)).is_err());
+        assert!(validate_cap(Some(f32::INFINITY)).is_err());
+        assert!(validate_cap(Some(f32::NEG_INFINITY)).is_err());
     }
 }
