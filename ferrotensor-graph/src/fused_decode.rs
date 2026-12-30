@@ -756,6 +756,7 @@ impl MLP {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -774,7 +775,7 @@ mod tests {
     fn weights_joined_on_the_device_keep_every_bit() {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let bits = |t: &UnifiedTensor| -> Vec<u32> {
-            let words = read_words(&ctx, t).unwrap();
+            let words = read_words(&ctx, t).expect("the weight reads back");
             words.into_iter().map(f32::to_bits).collect()
         };
         // An odd f16 width cannot be copied in whole words, so the host joins.
@@ -815,7 +816,7 @@ mod tests {
                 let parts: Vec<&Tensor> = parts.iter().collect();
                 let joined = join_on_device(&ctx, &parts, rows, &widths);
                 assert_eq!(joined.is_some(), copied);
-                let whole = concat_matrices(&ctx, &parts, rows, &widths).unwrap();
+                let whole = concat_matrices(&ctx, &parts, rows, &widths).expect("the parts join");
                 for got in joined.iter().chain([&whole]) {
                     assert_eq!((&got.shape, got.dtype), (&want.shape, want.dtype));
                     assert_eq!(bits(got), bits(&want), "{rows} rows of {widths:?}");
