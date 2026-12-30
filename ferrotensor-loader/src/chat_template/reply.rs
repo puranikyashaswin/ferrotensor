@@ -119,6 +119,11 @@ pub enum ReplyPiece {
 /// it stands on a line of its own or in a code block, names a function that the
 /// request offers and has nothing but the parts of a call, in any order. A list
 /// of such objects is as many calls.
+///
+/// Some models open a thought and call a tool without closing it. Tagged calls
+/// in an open thought are calls when the reply ends with them, and the thought
+/// is closed before them, as the templates do. When anything else follows, the
+/// model only thought of them.
 #[derive(Debug)]
 pub struct ReplyReader {
     syntax: CallSyntax,
@@ -132,6 +137,9 @@ pub struct ReplyReader {
     space: String,
     /// Nothing but white space came since the last call.
     after_call: bool,
+    /// The tagged calls that were read in an open thought, while nothing else
+    /// has followed them.
+    in_thought: Option<ThoughtCalls>,
     /// A thought can only open the reply.
     may_think: bool,
     /// Only white space stands before the buffer on its line.
@@ -147,12 +155,21 @@ enum Place {
     Thought,
     /// The body of a call, after `<tool_call>`.
     Tagged(ObjectScan),
+    /// What follows a tagged call in an open thought.
+    AfterThoughtCall,
     /// JSON that has begun like a call; `before` is the line that opened its
     /// code block, or the tag before it.
     Untagged {
         scan: ObjectScan,
         before: String,
     },
+}
+
+/// Tagged calls in an open thought, and the text that they are if they are none.
+#[derive(Debug, Default)]
+struct ThoughtCalls {
+    calls: Vec<ToolCall>,
+    text: String,
 }
 
 /// The code block that the text is in.
@@ -182,24 +199,25 @@ impl ReplyReader {
     /// A reader for the reply to `prompt`, in which `tools` were offered.
     ///
     /// The prompt tells whether the reply is inside a thought already, may open
-    /// one or cannot. Calls are not looked for inside a thought.
+    /// one or cannot.
     #[must_use]
     pub fn new(form: ToolForm, tools: OfferedTools, prompt: &str) -> Self {
         let turn = prompt.trim_end();
-        let in_thought = turn.ends_with(THOUGHT_OPEN);
+        let starts_in_thought = turn.ends_with(THOUGHT_OPEN);
         Self {
             syntax: form.syntax,
             one_call: form.one_call,
             tools,
             buffer: String::new(),
-            place: if in_thought {
+            place: if starts_in_thought {
                 Place::Thought
             } else {
                 Place::Text
             },
             space: String::new(),
             after_call: false,
-            may_think: !in_thought && !turn.ends_with(THOUGHT_CLOSE),
+            in_thought: None,
+            may_think: !starts_in_thought && !turn.ends_with(THOUGHT_CLOSE),
             line_start: true,
             block: CodeBlock::None,
             ended: false,
@@ -236,10 +254,26 @@ impl ReplyReader {
                 Place::Untagged { before, .. } => {
                     self.not_a_call(&mut pieces, &format!("{before}{rest}"));
                 }
+                Place::AfterThoughtCall => {
+                    let ThoughtCalls { calls, text } = self.in_thought.take().unwrap_or_default();
+                    if !cut_off && rest.trim_start().is_empty() {
+                        self.close_thought(&mut pieces);
+                        self.add_calls(&mut pieces, calls, 0);
+                    } else {
+                        self.not_a_call(&mut pieces, &format!("{text}{rest}"));
+                    }
+                }
                 Place::Tagged(scan) => {
+                    let thought = self.in_thought.take();
+                    let is_thought = thought.is_some();
+                    let ThoughtCalls { mut calls, text } = thought.unwrap_or_default();
                     if let Scan::End(end) = scan.found {
                         if !cut_off && CALL_CLOSE.starts_with(rest[end..].trim()) {
-                            if let Some(calls) = json_calls(&rest[..end]) {
+                            if let Some(last) = json_calls(&rest[..end]) {
+                                calls.extend(last);
+                                if is_thought {
+                                    self.close_thought(&mut pieces);
+                                }
                                 self.add_calls(&mut pieces, calls, 0);
                                 continue;
                             }
@@ -249,8 +283,11 @@ impl ReplyReader {
                         // More calls may follow the one that is broken.
                         at + CALL_CLOSE.len()
                     });
-                    self.not_a_call(&mut pieces, &format!("{CALL_OPEN}{}", &rest[..end]));
+                    self.not_a_call(&mut pieces, &format!("{text}{CALL_OPEN}{}", &rest[..end]));
                     self.buffer = rest[end..].to_owned();
+                    if is_thought {
+                        self.place = Place::Thought;
+                    }
                     while self.step(&mut pieces) {}
                 }
             }
@@ -264,6 +301,7 @@ impl ReplyReader {
             Place::Text => self.step_text(pieces),
             Place::Thought => self.step_thought(pieces),
             Place::Tagged(_) => self.step_tagged(pieces),
+            Place::AfterThoughtCall => self.step_after_thought_call(pieces),
             Place::Untagged { .. } => self.step_untagged(pieces),
         }
     }
@@ -327,6 +365,14 @@ impl ReplyReader {
         let text = self.buffer[..end].trim_end().len();
         self.release(pieces, text);
         self.space = self.buffer.drain(..end - text).collect();
+    }
+
+    /// Ends the thought before its calls. An open one would stay in the prompt
+    /// for good: the templates leave out earlier thoughts by their closing tag.
+    fn close_thought(&mut self, pieces: &mut Vec<ReplyPiece>) {
+        let space = std::mem::take(&mut self.space);
+        let space = if space.is_empty() { "\n" } else { &space };
+        add_text(pieces, &format!("{space}{THOUGHT_CLOSE}"));
     }
 
     /// Gives back what was held, since it is no call.
@@ -474,7 +520,17 @@ impl ReplyReader {
     }
 
     fn step_thought(&mut self, pieces: &mut Vec<ReplyPiece>) -> bool {
-        if let Some(at) = self.buffer.find(THOUGHT_CLOSE) {
+        let tags = self.syntax != CallSyntax::BareJson;
+        let close = self.buffer.find(THOUGHT_CLOSE);
+        let call = self.buffer.find(CALL_OPEN).filter(|_| tags);
+        if let Some(at) = call.filter(|at| close.is_none_or(|close| *at < close)) {
+            self.hold_space(pieces, at);
+            self.buffer.drain(..CALL_OPEN.len());
+            self.in_thought = Some(ThoughtCalls::default());
+            self.place = Place::Tagged(ObjectScan::default());
+            return true;
+        }
+        if let Some(at) = close {
             let end = at + THOUGHT_CLOSE.len();
             add_text(pieces, &self.buffer[..end]);
             self.buffer.drain(..end);
@@ -482,57 +538,105 @@ impl ReplyReader {
             self.line_start = true;
             return true;
         }
-        let end = self.buffer.len() - started(&self.buffer, THOUGHT_CLOSE);
-        add_text(pieces, &self.buffer[..end]);
-        self.buffer.drain(..end);
+        let mut end = self.buffer.len() - started(&self.buffer, THOUGHT_CLOSE);
+        if tags {
+            end = end.min(self.buffer.len() - started(&self.buffer, CALL_OPEN));
+            end = self.buffer[..end].trim_end().len();
+        }
+        self.release(pieces, end);
         false
     }
 
+    /// Looks whether the thought goes on after a call in it.
+    fn step_after_thought_call(&mut self, pieces: &mut Vec<ReplyPiece>) -> bool {
+        let next = self.buffer.trim_start();
+        let space = self.buffer.len() - next.len();
+        if !next.starts_with(CALL_OPEN) && CALL_OPEN.starts_with(next) {
+            return false;
+        }
+        let mut thought = self.in_thought.take().unwrap_or_default();
+        if next.starts_with(CALL_OPEN) {
+            thought.text.push_str(&self.buffer[..space]);
+            self.buffer.drain(..space + CALL_OPEN.len());
+            self.in_thought = Some(thought);
+            self.place = Place::Tagged(ObjectScan::default());
+        } else {
+            self.not_a_call(pieces, &thought.text);
+            self.place = Place::Thought;
+        }
+        true
+    }
+
     fn step_tagged(&mut self, pieces: &mut Vec<ReplyPiece>) -> bool {
-        let Place::Tagged(scan) = &mut self.place else {
+        let whole = self.tagged_calls();
+        let thought = self.in_thought.as_ref();
+        let close = thought.and_then(|_| self.buffer.find(THOUGHT_CLOSE));
+        if let Some(close) = close {
+            // The thought was closed in the middle of a call.
+            if whole.as_ref().is_none_or(|(_, end)| close < *end) {
+                let thought = self.in_thought.take().unwrap_or_default();
+                self.not_a_call(pieces, &format!("{}{CALL_OPEN}", thought.text));
+                self.place = Place::Thought;
+                return true;
+            }
+        }
+        let Some((calls, end)) = whole else {
             return false;
         };
-        let (calls, end) = if self.syntax == CallSyntax::TaggedFunction {
-            let Some(at) = scan.find_after(&self.buffer, CALL_CLOSE) else {
-                return false;
-            };
-            let call = function_call(&self.buffer[..at], &self.tools);
-            (call.map(|call| vec![call]), at)
-        } else {
-            match scan.object(&self.buffer) {
-                Scan::Open => return false,
-                Scan::End(end) => {
-                    let after = self.buffer[end..].trim_start();
-                    let at = self.buffer.len() - after.len();
-                    if after.starts_with(CALL_CLOSE) {
-                        (json_calls(&self.buffer[..end]), at)
-                    } else if CALL_CLOSE.starts_with(after) {
-                        return false;
-                    } else {
-                        scan.found = Scan::Broken(end);
-                        return true;
-                    }
-                }
-                Scan::Broken(_) => {
-                    let Some(at) = scan.find_after(&self.buffer, CALL_CLOSE) else {
-                        return false;
-                    };
-                    (None, at)
-                }
-            }
-        };
         let end = end + CALL_CLOSE.len();
-        match calls {
-            Some(calls) => self.add_calls(pieces, calls, end),
-            None => {
-                // A call that cannot be read stays visible as text.
+        match (calls, self.in_thought.take()) {
+            (Some(calls), None) => self.add_calls(pieces, calls, end),
+            (Some(calls), Some(mut thought)) => {
+                thought.calls.extend(calls);
+                thought.text.push_str(CALL_OPEN);
+                thought.text.extend(self.buffer.drain(..end));
+                self.in_thought = Some(thought);
+                self.place = Place::AfterThoughtCall;
+            }
+            // A call that cannot be read stays visible as text.
+            (None, thought) => {
+                self.place = match thought {
+                    Some(_) => Place::Thought,
+                    None => Place::Text,
+                };
+                let before = thought.map_or_else(String::new, |thought| thought.text);
                 let body: String = self.buffer.drain(..end).collect();
-                self.not_a_call(pieces, &format!("{CALL_OPEN}{body}"));
-                self.place = Place::Text;
+                self.not_a_call(pieces, &format!("{before}{CALL_OPEN}{body}"));
                 self.line_start = true;
             }
         }
         true
+    }
+
+    /// The calls of the body in the buffer, `None` when it cannot be read, and
+    /// where its closing tag begins. Nothing while that tag may still come.
+    fn tagged_calls(&mut self) -> Option<(Option<Vec<ToolCall>>, usize)> {
+        let Place::Tagged(scan) = &mut self.place else {
+            return None;
+        };
+        if self.syntax == CallSyntax::TaggedFunction {
+            let at = scan.find_after(&self.buffer, CALL_CLOSE)?;
+            let call = function_call(&self.buffer[..at], &self.tools);
+            return Some((call.map(|call| vec![call]), at));
+        }
+        if let Scan::End(end) = scan.object(&self.buffer) {
+            let after = self.buffer[end..].trim_start();
+            if after.starts_with(CALL_CLOSE) {
+                let at = self.buffer.len() - after.len();
+                return Some((json_calls(&self.buffer[..end]), at));
+            }
+            if CALL_CLOSE.starts_with(after) {
+                return None;
+            }
+            scan.found = Scan::Broken(end);
+        }
+        match scan.found {
+            Scan::Broken(_) => {
+                let at = scan.find_after(&self.buffer, CALL_CLOSE)?;
+                Some((None, at))
+            }
+            _ => None,
+        }
     }
 
     fn step_untagged(&mut self, pieces: &mut Vec<ReplyPiece>) -> bool {
@@ -964,6 +1068,112 @@ mod tests {
                 "\n\t\n",
             ],
         );
+    }
+
+    #[test]
+    fn a_reply_that_ends_with_a_call_in_an_open_thought_makes_the_call() {
+        // Qwen3-8B, later turns of an agent.
+        let call = "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>";
+        let time = ("get_time", "{}");
+        check(
+            QWEN,
+            &format!("<think>\n{call}"),
+            "<think>\n</think>",
+            &[time],
+        );
+        check(
+            QWEN,
+            &format!("<think>\nI look.\n\n{call}\n{call}\n"),
+            "<think>\nI look.\n\n</think>",
+            &[time; 2],
+        );
+        let open = call.trim_end_matches("\n</tool_call>");
+        check(
+            QWEN,
+            &format!("<think>\n{call}\n{open}"),
+            "<think>\n</think>",
+            &[time; 2],
+        );
+        let edit = "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+        check(
+            FUNCTION,
+            &format!("<think>\n{edit}"),
+            "<think>\n</think>",
+            &[("edit", r#"{"path": "a"}"#)],
+        );
+
+        // The prompt opened the thought.
+        let parts = ["Now.\n", call];
+        let calls = vec![("get_time".to_owned(), "{}".to_owned())];
+        assert_eq!(
+            read_parts(QWEN, "<go><think>\n", parts),
+            ("Now.\n</think>".to_owned(), calls)
+        );
+
+        // Two calls, where one is allowed.
+        let one = ToolForm {
+            one_call: true,
+            ..QWEN
+        };
+        check(
+            one,
+            &format!("<think>\n{call}\n{call}"),
+            "<think>\n</think>",
+            &[time],
+        );
+    }
+
+    #[test]
+    fn a_call_that_the_model_only_thinks_of_is_text() {
+        let call = "<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call>";
+        check_broken_off(
+            QWEN,
+            &[
+                &format!("<think>\n{call}\n</think>\n"),
+                &format!("<think>\n {call}\n{call} or not?"),
+                &format!("<think>\n{call} <tool"),
+                &format!("<think>\n{call} <tool_call>{{\"name\": 1}}</tool_call>\n"),
+                &format!("<think>\n{call} <tool_call>\n{{\"name\": \"get"),
+            ],
+        );
+        // Drafts that break off, and the call after the thought.
+        let get_time = [("get_time", "{}")];
+        for draft in [
+            "<tool_call>{\"name\": \"get",
+            "<tool_call>\n{\"name\": \"edit\", \"arguments\": {",
+        ] {
+            let thought = format!("<think>\n{call}\n{draft}\n</think>");
+            check(QWEN, &format!("{thought}\n\n{call}"), &thought, &get_time);
+        }
+        let thought = "<think>\n<tool_call>\n<function=edit>\n</think>";
+        let function = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>";
+        check(
+            FUNCTION,
+            &format!("{thought}{function}"),
+            thought,
+            &get_time,
+        );
+
+        let thought = format!("<think>\n{call} is it.\n</think>");
+        check(
+            QWEN,
+            &format!("{thought}\n\n{call}"),
+            &thought,
+            &[("get_time", "{}")],
+        );
+        // A limit ended the reply, so the thought may have gone on.
+        let reply = format!("<think>\n{call}");
+        let mut reader = ReplyReader::new(QWEN, tools(), "");
+        let mut pieces = reader.push(&reply);
+        pieces.extend(reader.finish(true));
+        let text: String = pieces
+            .iter()
+            .map(|piece| match piece {
+                ReplyPiece::Text(text) => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(text, reply);
     }
 
     #[test]

@@ -2105,6 +2105,9 @@ without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
   such objects is as many calls. Qwen2.5-Coder writes its calls that way. So a
   reply that only shows how a call would look is read as a call, and a call in
   the middle of a line stays text.
+- A `<tool_call>` in a thought is text, unless the reply ends with it and the
+  thought was never closed, as Qwen3 writes in later turns. Then it is a call,
+  it goes out at the end of the reply, and `</think>` is written before it.
 - A stream sends text at once and a call when it is whole: first a piece with
   `index`, `id` and the name, then one with the arguments. While a call is held
   back, a comment goes out every 5 seconds. After a `<tool_call>` that is never
