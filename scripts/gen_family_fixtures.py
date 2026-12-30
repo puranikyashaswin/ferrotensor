@@ -106,6 +106,7 @@ BASE_CONFIG = {
 
 QWEN2_THETA = 1_000_000.0
 QWEN2_EPS = 1e-6
+SMOLLM3_THETA = 2_000_000.0
 
 # A window of 4 tokens over the 12 of IDS: from the 5th token on, a token
 # cannot see the whole sequence.
@@ -294,6 +295,27 @@ def check_granite(model, config):
         assert moved > 0.05, f"granite {name} does not change the logits ({moved})"
 
 
+def check_smollm3(model, config):
+    """Layer 0 uses RoPE, layer 1 is NoPE, base theta is 2e6, and turning
+    RoPE on for layer 1 moves the logits."""
+    attn0 = model.model.layers[0].self_attn
+    attn1 = model.model.layers[1].self_attn
+    assert attn0.q_proj.bias is None and attn0.o_proj.bias is None
+    assert attn0.use_rope == 1, attn0.use_rope
+    assert attn1.use_rope == 0, attn1.use_rope
+    expected_inv_freq = 1.0 / SMOLLM3_THETA ** (
+        torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM)
+    torch.testing.assert_close(model.model.rotary_emb.inv_freq, expected_inv_freq)
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        with_nope = model(input_ids=ids).logits
+        all_rope = copy.deepcopy(model)
+        all_rope.model.layers[1].self_attn.use_rope = 1
+        with_all_rope = all_rope(input_ids=ids).logits
+    moved = (with_nope - with_all_rope).abs().max().item()
+    assert moved > 0.05, f"NoPE on layer 1 does not change the logits ({moved})"
+
+
 def check_gpt2(model, config):
     """GELU tanh, LayerNorm with epsilon 1e-5 and biases, a fused `c_attn`
     and learned positions that move the logits."""
@@ -464,6 +486,29 @@ FAMILIES = {
         },
         check=check_granite,
         seed=6,
+    ),
+    # SmolLM3: Llama layout with per-layer NoPE (layer 0 RoPE, layer 1 NoPE),
+    # default RoPE base of 2e6, rms_norm_eps 1e-6 and tied embeddings.
+    "smollm3": Row(
+        cls="SmolLM3ForCausalLM",
+        config={
+            **BASE_CONFIG,
+            "architectures": ["SmolLM3ForCausalLM"],
+            "attention_bias": False,
+            "max_position_embeddings": 128,
+            "mlp_bias": False,
+            "model_type": "smollm3",
+            "no_rope_layer_interval": 2,
+            "no_rope_layers": [1, 0],
+            "pad_token_id": 0,
+            "rms_norm_eps": QWEN2_EPS,
+            "rope_theta": SMOLLM3_THETA,
+            "sliding_window": None,
+            "tie_word_embeddings": True,
+            "use_sliding_window": False,
+        },
+        check=check_smollm3,
+        seed=7,
     ),
     # GPT-2 as in openai-community/gpt2, small: LayerNorm with a bias,
     # learned positions, no RoPE, biases on every projection, a fused

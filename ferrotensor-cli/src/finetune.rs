@@ -533,7 +533,7 @@ pub(crate) fn check_binding(args: &TrainArgs, config: &Lfm2Config, limit: u64) -
     }
     // A run that trains base weights holds all of them in f32.
     let to_f16 = "train an adapter (--train-modules lora)";
-    refuse_too_large(&args.model, config, Precision::F32, false, limit, to_f16)
+    refuse_too_large(&args.model, config, Precision::F32, None, limit, to_f16)
 }
 
 /// [`check_binding`] for a model whose weights stay as `model` stores them, as
@@ -558,7 +558,7 @@ fn refuse_too_large(
     model: &ModelArgs,
     config: &Lfm2Config,
     precision: Precision,
-    q4_head: bool,
+    q4_head: Option<ferrotensor_backend::q4::Q4Group>,
     limit: u64,
     to_f16: &str,
 ) -> Result<()> {
@@ -569,11 +569,13 @@ fn refuse_too_large(
     }
 }
 
-/// Whether `--q4-weights` with its selection stores `lm_head` at 4 bits.
-fn q4_head(model: &ModelArgs) -> bool {
+/// The group size when `--q4-weights` with its selection stores `lm_head` at
+/// 4 bits.
+fn q4_head(model: &ModelArgs) -> Option<ferrotensor_backend::q4::Q4Group> {
     model
         .q4_selection()
-        .is_some_and(|selection| selection.selects("lm_head.weight"))
+        .filter(|selection| selection.selects("lm_head.weight"))
+        .map(|selection| selection.group)
 }
 
 /// The precision of the frozen weights, and whether the user chose it.
@@ -721,6 +723,9 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.eval_every,
         train_args.world_size,
     )?;
+    if train_args.data.task == crate::Task::Choices {
+        return Err(unmet(crate::CHOICES_IS_EVAL_ONLY));
+    }
     crate::hold_out::validate(train_args.hold_out, train_args.data.task)?;
     if train_args.data.task == crate::Task::Dpo {
         return Err(unmet(
@@ -1190,7 +1195,7 @@ mod tests {
                 grad_accum: None,
                 checkpointing: None,
                 head_bytes: None,
-                q4_head: false,
+                q4_head: None,
             }
         );
         let (args_ga, user_set_ga) = parse(&["--grad-accum", "2"]);

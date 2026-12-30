@@ -220,6 +220,13 @@ pub struct Lfm2Config {
     /// Granite: divisor applied to `lm_head` logits (`1.0` when absent).
     #[serde(default)]
     pub logits_scaling: Option<f32>,
+    /// SmolLM3: per-layer RoPE flags (`1` = RoPE, `0` = NoPE).
+    #[serde(default)]
+    pub no_rope_layers: Option<Vec<i64>>,
+    /// SmolLM3: interval used to derive `no_rope_layers` when omitted (`4` in
+    /// `transformers`).
+    #[serde(default)]
+    pub no_rope_layer_interval: Option<usize>,
 }
 
 impl Lfm2Config {
@@ -501,8 +508,15 @@ impl ModelLoader {
     /// or inconsistent sizes. Error messages name the file and the field.
     pub fn load_config<P: AsRef<Path>>(path: P) -> Result<LlamaConfig, LoaderError> {
         let path = path.as_ref();
-        let config: LlamaConfig = read_json(path)?;
-        finish_config(path, config)
+        let mut file = open_regular_file(path, Some(MAX_JSON_FILE_BYTES))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| {
+            LoaderError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        Self::config_from_bytes(path, &bytes)
     }
 
     /// Parses and checks the bytes of a `config.json` that `origin` names,
@@ -513,8 +527,17 @@ impl ModelLoader {
     /// If the bytes are not a config or a size is zero, absurdly large or
     /// inconsistent; the message names `origin`.
     pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
-        let config: LlamaConfig =
+        let mut config: LlamaConfig =
             serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+        // `sliding_window` defaults to 4096 for Mistral and Qwen2, but SmolLM3
+        // defaults it to None when the key is absent.
+        if config.model_type.as_deref() == Some("smollm3") {
+            let raw: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+            if raw.get("sliding_window").is_none() {
+                config.sliding_window = None;
+            }
+        }
         finish_config(origin, config)
     }
 
@@ -1377,5 +1400,38 @@ mod tests {
         assert_eq!(cfg.residual_multiplier, Some(0.22));
         assert_eq!(cfg.attention_multiplier, Some(0.015625));
         assert_eq!(cfg.logits_scaling, Some(16.0));
+    }
+
+    #[test]
+    fn smollm3_omitted_sliding_window_is_none_while_other_families_keep_4096() {
+        let base = r#""hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 2, "vocab_size": 32"#;
+        let parse = |extra: &str| {
+            let text = format!("{{{base}, {extra}}}");
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap()
+        };
+        assert_eq!(parse(r#""model_type": "smollm3""#).sliding_window, None);
+        assert_eq!(
+            parse(r#""model_type": "smollm3", "sliding_window": null"#).sliding_window,
+            None
+        );
+        assert_eq!(
+            parse(r#""model_type": "smollm3", "sliding_window": 4096"#).sliding_window,
+            Some(4096)
+        );
+        assert_eq!(
+            parse(r#""model_type": "smollm3", "sliding_window": 128"#).sliding_window,
+            Some(128)
+        );
+        assert_eq!(
+            parse(r#""model_type": "mistral""#).sliding_window,
+            Some(4096)
+        );
+        assert_eq!(parse(r#""model_type": "llama""#).sliding_window, Some(4096));
+        let smol = parse(
+            r#""model_type": "smollm3", "no_rope_layers": [1, -1], "no_rope_layer_interval": 0"#,
+        );
+        assert_eq!(smol.no_rope_layers, Some(vec![1, -1]));
+        assert_eq!(smol.no_rope_layer_interval, Some(0));
     }
 }

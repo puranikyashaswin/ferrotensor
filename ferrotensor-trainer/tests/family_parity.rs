@@ -4,7 +4,7 @@
 //! every layer), Qwen3 (per-head q/k norms and a different head size), Llama 3
 //! (scaled RoPE), Phi-3 (fused qkv and gate_up weights, a sliding window on
 //! every layer), Granite (embedding, residual, attention and logits scaling
-//! multipliers) and GPT-2 (LayerNorm, learned positions, no RoPE, a fused
+//! multipliers), SmolLM3 (a layer without RoPE) and GPT-2 (LayerNorm, learned positions, no RoPE, a fused
 //! `c_attn`, a plain GELU MLP, an odd vocabulary of 97).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
@@ -31,7 +31,7 @@ use common::{gpu, host, Gpu};
 use ferrotensor_autograd::{no_grad, AdamW};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
-use ferrotensor_graph::{FusedMode, Linear};
+use ferrotensor_graph::{FuseChoice, FusedMode, Linear};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::{masked_cross_entropy, supervised_head_loss, Trainer};
 use serde::Deserialize;
@@ -145,6 +145,14 @@ fn drop_granite_scales(model: &mut Lfm2Model) {
     }
 }
 
+fn enable_all_rope(model: &mut Lfm2Model) {
+    for layer in &mut model.layers {
+        if let Lfm2LayerOp::Attention(attn) = &mut layer.op {
+            attn.rope = true;
+        }
+    }
+}
+
 const LLAMA_TARGETS: &[&str] = &[
     "q_proj",
     "k_proj",
@@ -249,6 +257,20 @@ const GRANITE: Family = Family {
     rope_table: None,
     windows: &[None, None],
     control: drop_granite_scales,
+    unread: &[],
+};
+
+/// SmolLM3: Llama layout with RoPE on layer 0 and NoPE on layer 1, RoPE base
+/// 2e6 and tied embeddings. The control enables RoPE on every layer.
+const SMOLLM3: Family = Family {
+    name: "smollm3",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: enable_all_rope,
     unread: &[],
 };
 
@@ -650,6 +672,7 @@ family!(llama3, LLAMA3);
 family!(qwen3, QWEN3);
 family!(phi3, PHI3);
 family!(granite, GRANITE);
+family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -924,4 +947,101 @@ fn gpt2_decoding_takes_no_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "GPT-2 cached decoding");
+}
+
+/// SmolLM3 uses RoPE on layer 0 and NoPE on layer 1: forcing fused training
+/// projections fuses QKV on layer 0 only (and both GateUp MLPs), training
+/// logits and loss stay with transformers, and turning RoPE on for layer 1
+/// moves the logits.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn smollm3_fused_skips_nope_layer() {
+    let Some(fixture) = Fixture::load(SMOLLM3.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), true);
+    let (qkv, gate_up) = model
+        .enable_fused_projections_with(&gpu.engine, FusedMode::Force, FuseChoice::ON, 0)
+        .expect("enable");
+    assert_eq!((qkv, gate_up), (1, 2), "only layer 0 QKV fuses");
+    let Lfm2LayerOp::Attention(attn0) = &model.layers[0].op else {
+        panic!("layer 0 should be attention");
+    };
+    let Lfm2LayerOp::Attention(attn1) = &model.layers[1].op else {
+        panic!("layer 1 should be attention");
+    };
+    assert!(attn0.rope && attn0.fused.get().is_some());
+    assert!(!attn1.rope && attn1.fused.get().is_none());
+
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        2e-2,
+        "smollm3 fused logits vs transformers",
+    );
+    let mask = vec![1u8; ids.len()];
+    let loss = masked_cross_entropy(&logits, &fixture.case.targets, &mask, &gpu.engine)
+        .expect("supervised positions");
+    assert!(
+        (loss.value - fixture.case.loss).abs() <= 1e-2,
+        "smollm3 fused loss {} vs transformers {}",
+        loss.value,
+        fixture.case.loss
+    );
+
+    enable_all_rope(&mut model);
+    let with_all_rope = host(
+        &gpu,
+        &model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None),
+    );
+    assert!(
+        max_abs_diff(&with_all_rope, expected) > 0.05,
+        "enabling RoPE on the NoPE layer barely changes the fused logits"
+    );
+}
+
+/// SmolLM3 fused decode fuses QKV on the RoPE layer only (and both GateUp
+/// MLPs), and cached decoding matches transformers.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn smollm3_fused_decode_takes_rope_layer_only() {
+    let Some(fixture) = Fixture::load(SMOLLM3.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    let groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(groups, (1, 2), "only layer 0 QKV fuses for decode");
+    let Lfm2LayerOp::Attention(attn0) = &model.layers[0].op else {
+        panic!("layer 0 should be attention");
+    };
+    let Lfm2LayerOp::Attention(attn1) = &model.layers[1].op else {
+        panic!("layer 1 should be attention");
+    };
+    assert!(attn0.rope);
+    assert!(!attn1.rope);
+
+    let ids = &fixture.case.ids;
+    let (_, expected) = fixture.expected("logits");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "smollm3 cached decoding");
 }

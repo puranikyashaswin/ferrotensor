@@ -386,6 +386,17 @@ fn data_that_cannot_be_trained_on_is_refused_before_the_weights_are_fetched() {
 }
 
 #[test]
+fn the_choices_task_is_refused_before_anything_is_downloaded() {
+    let hub = Hub::new("finetune-choices");
+    let error = refused(&hub, &mut hub.finetune(&["--json", "--task", "choices"]));
+    assert!(
+        error.contains("--task choices scores answers and is for eval only"),
+        "{error}"
+    );
+    assert!(hub.calls().is_empty(), "hf was called: {:?}", hub.calls());
+}
+
+#[test]
 fn inputs_inside_merged_and_foreign_files_are_refused() {
     let hub = Hub::new("finetune-merged-guards");
     let merged = hub.path("run/merged");
@@ -1571,7 +1582,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
     };
 
     match family {
-        "granite" | "llama" | "mistral" | "qwen2" | "qwen3" => {
+        "granite" | "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" => {
             let mut cfg = json!({
                 "model_type": family,
                 "hidden_size": common::HIDDEN,
@@ -1589,6 +1600,9 @@ fn write_tiny_family(dir: &Path, family: &str) {
                 cfg["residual_multiplier"] = json!(0.22);
                 cfg["attention_multiplier"] = json!(0.25);
                 cfg["logits_scaling"] = json!(2.0);
+            }
+            if family == "smollm3" {
+                cfg["no_rope_layers"] = json!([1, 0]);
             }
             if family == "mistral" {
                 cfg["sliding_window"] = json!(16);
@@ -1897,6 +1911,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
+        ("smollm3", true),
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);

@@ -29,7 +29,7 @@ use ferrotensor_loader::Lfm2Config;
 /// weight tensor is read, rather than silently loaded as Llama-style.
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "gpt2", "granite", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3",
+    "gpt2", "granite", "lfm2", "llama", "mistral", "phi3", "qwen2", "qwen3", "smollm3",
 ];
 
 /// Checks whether `raw` is an accepted `model_type` value.
@@ -52,7 +52,7 @@ pub fn validate_model_type(raw: &str) -> Result<(), BuildError> {
 /// Weight-naming family of a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Architecture {
-    /// Llama / Mistral / SmolLM2 / Qwen2 / Qwen3 naming; every block is attention.
+    /// Llama / Mistral / SmolLM2 / SmolLM3 / Qwen2 / Qwen3 naming; every block is attention.
     Llama,
     /// Liquid LFM2 naming; conv and attention blocks per `layer_types`.
     Lfm2,
@@ -156,7 +156,7 @@ pub struct Names {
     pub final_norms: &'static [&'static str],
 }
 
-/// Llama, Mistral, SmolLM2, Qwen2 and Qwen3 names.
+/// Llama, Mistral, SmolLM2, SmolLM3, Qwen2 and Qwen3 names.
 pub(crate) const LLAMA_NAMES: Names = Names {
     layers: "model.layers",
     operator_norm: "input_layernorm",
@@ -241,6 +241,9 @@ pub struct FamilySpec {
     /// The attention window of each layer, in tokens; empty when no layer has
     /// one. A layer past the end of the list has none.
     windows: Vec<Option<u32>>,
+    /// Whether each layer rotates queries and keys with RoPE; empty means
+    /// every layer follows `positions`.
+    rope_layers: Vec<bool>,
 }
 
 impl FamilySpec {
@@ -289,6 +292,14 @@ impl FamilySpec {
         self.windows.iter().any(Option::is_some)
     }
 
+    /// Whether layer `index` rotates queries and keys with RoPE.
+    pub fn has_rope(&self, index: usize) -> bool {
+        self.rope_layers
+            .get(index)
+            .copied()
+            .unwrap_or(self.positions == Positions::Rope)
+    }
+
     /// How many positions the model can run when it has a learned position
     /// table (GPT-2: `n_positions`); `None` for a family that rotates q and k
     /// with RoPE, which has no hard limit.
@@ -320,19 +331,24 @@ impl FamilySpec {
     }
 }
 
-/// The window of each layer, as `transformers` 5.20.2 decides it, for the
-/// families that apply one: Mistral, Phi-3 and Qwen2. Other families get an
+/// The window of each layer, as `transformers` decides it, for the families
+/// that apply one: Mistral, Phi-3, Qwen2 and SmolLM3. Other families get an
 /// empty list, and `family_spec` refuses their `use_sliding_window: true`.
 ///
 /// Mistral and Phi-3 window every layer whenever `sliding_window` is set; they
-/// have no `use_sliding_window` and ignore `layer_types`. Qwen2 has the window
-/// only when `use_sliding_window` is true, and then on the layers its
-/// `layer_types` call `sliding_attention`; without `layer_types` these are the
-/// layers from `max_window_layers` on.
-fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
+/// have no `use_sliding_window` and ignore `layer_types`. Qwen2 and SmolLM3
+/// have the window only when `use_sliding_window` is true, and then on the
+/// layers their `layer_types` call `sliding_attention`; without `layer_types`,
+/// Qwen2 uses the layers from `max_window_layers` on and SmolLM3 uses its
+/// NoPE layers.
+fn layer_windows(
+    config: &Lfm2Config,
+    rope_layers: &[bool],
+) -> Result<Vec<Option<u32>>, BuildError> {
     let (window, sliding) = match config.model_type.as_deref() {
         Some("mistral" | "phi3") => (config.sliding_window, vec![true; config.num_hidden_layers]),
         Some("qwen2") => qwen2_sliding_layers(config)?,
+        Some("smollm3") => smollm3_sliding_layers(config, rope_layers)?,
         _ => return Ok(Vec::new()),
     };
     let Some(window) = window else {
@@ -348,6 +364,39 @@ fn layer_windows(config: &Lfm2Config) -> Result<Vec<Option<u32>>, BuildError> {
         }
     };
     Ok(sliding.into_iter().map(|s| s.then_some(window)).collect())
+}
+
+/// Validates explicit `layer_types` entries against `layers` and `window`.
+fn sliding_layer_types(
+    layer_types: &[String],
+    layers: usize,
+    window: Option<usize>,
+) -> Result<Vec<bool>, BuildError> {
+    if layer_types.len() != layers {
+        return Err(BuildError::Other(format!(
+            "layer_types has {} entries for {layers} layers",
+            layer_types.len()
+        )));
+    }
+    let mut sliding = Vec::with_capacity(layers);
+    for (index, layer_type) in layer_types.iter().enumerate() {
+        sliding.push(match layer_type.as_str() {
+            "full_attention" => false,
+            "sliding_attention" if window.is_some() => true,
+            "sliding_attention" => {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is \"sliding_attention\" but the config has no window: \
+                     use_sliding_window is not true or sliding_window is null"
+                )))
+            }
+            other => {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {other:?}; only full and sliding attention are supported"
+                )))
+            }
+        });
+    }
+    Ok(sliding)
 }
 
 /// The window of a Qwen2 config, and which of its layers use it.
@@ -366,35 +415,84 @@ fn qwen2_sliding_layers(config: &Lfm2Config) -> Result<(Option<usize>, Vec<bool>
         let first = config.max_window_layers.unwrap_or(QWEN2_MAX_WINDOW_LAYERS);
         return Ok((window, (0..layers).map(|i| i >= first).collect()));
     }
-    if config.layer_types.len() != layers {
-        return Err(BuildError::Other(format!(
-            "layer_types has {} entries for {layers} layers",
-            config.layer_types.len()
-        )));
+    Ok((
+        window,
+        sliding_layer_types(&config.layer_types, layers, window)?,
+    ))
+}
+
+/// The window of a SmolLM3 config, and which of its layers use it.
+///
+/// Without `layer_types`, `transformers` 5.27.1 marks a layer
+/// `"sliding_attention"` when `use_sliding_window` is true, `sliding_window`
+/// is set, and the layer has no RoPE.
+fn smollm3_sliding_layers(
+    config: &Lfm2Config,
+    rope_layers: &[bool],
+) -> Result<(Option<usize>, Vec<bool>), BuildError> {
+    let layers = config.num_hidden_layers;
+    let window = config
+        .sliding_window
+        .filter(|_| config.use_sliding_window == Some(true));
+    if config.layer_types.is_empty() {
+        let sliding = if window.is_some() {
+            rope_layers.iter().map(|&has_rope| !has_rope).collect()
+        } else {
+            vec![false; layers]
+        };
+        return Ok((window, sliding));
     }
-    let mut sliding = Vec::with_capacity(layers);
-    for (index, layer_type) in config.layer_types.iter().enumerate() {
-        sliding.push(match layer_type.as_str() {
-            "full_attention" => false,
-            "sliding_attention" if window.is_some() => true,
-            "sliding_attention" => {
-                return Err(BuildError::Other(format!(
-                    "layer {index} is \"sliding_attention\" but the config has no window: \
-                     use_sliding_window is not true or sliding_window is null"
-                )))
-            }
-            other => {
-                return Err(BuildError::Other(format!(
-                    "layer {index} is {other:?}; only full and sliding attention are supported"
-                )))
-            }
-        });
+    Ok((
+        window,
+        sliding_layer_types(&config.layer_types, layers, window)?,
+    ))
+}
+
+/// Per-layer RoPE flags of a SmolLM3 config (`true` = RoPE, `false` = NoPE).
+fn smollm3_rope_layers(config: &Lfm2Config) -> Result<Vec<bool>, BuildError> {
+    if config.no_rope_layer_interval == Some(0) {
+        return Err(BuildError::Other(
+            "no_rope_layer_interval 0 is not supported: it must be positive".into(),
+        ));
     }
-    Ok((window, sliding))
+    let layers = config.num_hidden_layers;
+    match &config.no_rope_layers {
+        Some(flags) => {
+            if flags.len() != layers {
+                return Err(BuildError::Other(format!(
+                    "no_rope_layers has {} entries for {layers} layers",
+                    flags.len()
+                )));
+            }
+            let mut rope = Vec::with_capacity(layers);
+            for (index, &flag) in flags.iter().enumerate() {
+                match flag {
+                    0 => rope.push(false),
+                    1 => rope.push(true),
+                    other => {
+                        return Err(BuildError::Other(format!(
+                            "no_rope_layers[{index}] is {other}; expected 0 or 1"
+                        )))
+                    }
+                }
+            }
+            Ok(rope)
+        }
+        None => {
+            let interval = config
+                .no_rope_layer_interval
+                .unwrap_or(SMOLLM3_NO_ROPE_LAYER_INTERVAL);
+            Ok((0..layers).map(|i| (i + 1) % interval != 0).collect())
+        }
+    }
 }
 
 /// `max_window_layers` of a Qwen2 config that does not set it.
 const QWEN2_MAX_WINDOW_LAYERS: usize = 28;
+/// Default `no_rope_layer_interval` of `SmolLM3Config` in `transformers` 5.27.1.
+const SMOLLM3_NO_ROPE_LAYER_INTERVAL: usize = 4;
+/// Default `rope_theta` of `SmolLM3Config` in `transformers` 5.27.1.
+const SMOLLM3_DEFAULT_ROPE_THETA: f64 = 2_000_000.0;
 
 /// Returns the fallback `model_type` (`"lfm2"` or `"llama"`) when `config`
 /// omits `model_type`, or `None` when `config.model_type` is explicitly set.
@@ -466,25 +564,35 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
 
     let rope = rope_scaling(config).map_err(BuildError::Other)?;
+    let default_theta = if model_type == Some("smollm3") {
+        SMOLLM3_DEFAULT_ROPE_THETA
+    } else {
+        10_000.0
+    };
     let rope_theta = config
         .rope_theta
         .or_else(|| config.rope_parameters.as_ref()?.rope_theta)
-        .unwrap_or(10000.0);
+        .unwrap_or(default_theta);
+    let rope_layers = if model_type == Some("smollm3") {
+        smollm3_rope_layers(config)?
+    } else {
+        Vec::new()
+    };
 
-    // Mistral, Phi-3 and Qwen2 get their windows here. Another family that
-    // asks for one is refused, since it would otherwise attend to the whole
-    // sequence.
+    // Mistral, Phi-3, Qwen2 and SmolLM3 get their windows here. Another
+    // family that asks for one is refused, since it would otherwise attend
+    // to the whole sequence.
     let windows = if lfm2 {
         Vec::new()
     } else {
-        layer_windows(config)?
+        layer_windows(config, &rope_layers)?
     };
-    let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2"));
+    let reads_window = matches!(model_type, Some("mistral" | "phi3" | "qwen2" | "smollm3"));
     if config.use_sliding_window == Some(true) && !reads_window {
         let family = model_type.map_or_else(|| "(none)".to_owned(), |t| format!("{t:?}"));
         return Err(BuildError::Other(format!(
             "use_sliding_window is not supported for model_type {family}: \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         )));
     }
 
@@ -535,6 +643,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         logits_scale,
         layer_types: config.layer_types.clone(),
         windows,
+        rope_layers,
     })
 }
 
@@ -1194,7 +1303,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true, "sliding_window": 128})
             )),
             "use_sliding_window is not supported for model_type \"llama\": \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1202,7 +1311,7 @@ mod tests {
                 serde_json::json!({"use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type \"qwen3\": \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         assert_eq!(
             message(with(
@@ -1210,7 +1319,7 @@ mod tests {
                 serde_json::json!({"model_type": null, "use_sliding_window": true})
             )),
             "use_sliding_window is not supported for model_type (none): \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
         // Phi-3 applies sliding_window across every layer when set, and none when null.
         let phi3 = spec_of(with(
@@ -1514,7 +1623,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "use_sliding_window is not supported for model_type \"granite\": \
-             only mistral, phi3 and qwen2 apply a window"
+             only mistral, phi3, qwen2 and smollm3 apply a window"
         );
     }
 
@@ -1535,6 +1644,189 @@ mod tests {
         assert_eq!(spec.logits_scale, 1.0);
     }
 
+    /// Minimal SmolLM3 config with SmolLM3-specific keys omitted so defaults
+    /// are tested directly.
+    fn smollm3_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["SmolLM3ForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "max_position_embeddings": 128,
+            "mlp_bias": false,
+            "model_type": "smollm3",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 8,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn smollm3_spec_defaults_and_rope_layers() {
+        let spec = spec_of(smollm3_config());
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.names, LLAMA_NAMES);
+        assert_eq!(spec.rope_theta, 2_000_000.0);
+        assert!(!spec.has_window());
+        let default_rope: Vec<bool> = (0..8).map(|i| spec.has_rope(i)).collect();
+        assert_eq!(
+            default_rope,
+            [true, true, true, false, true, true, true, false]
+        );
+
+        // `rope_parameters` without `rope_theta` keeps SmolLM3's 2e6 default.
+        let params_no_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_parameters": {"rope_type": "default"}}),
+        ));
+        assert_eq!(params_no_theta.rope_theta, 2_000_000.0);
+
+        // Explicit top-level or `rope_parameters` theta wins.
+        let top_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_theta": 500_000.0}),
+        ));
+        assert_eq!(top_theta.rope_theta, 500_000.0);
+        let param_theta = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0}}),
+        ));
+        assert_eq!(param_theta.rope_theta, 500_000.0);
+
+        // Custom interval and explicit `no_rope_layers`.
+        let interval_2 = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"num_hidden_layers": 4, "no_rope_layer_interval": 2}),
+        ));
+        let got: Vec<bool> = (0..4).map(|i| interval_2.has_rope(i)).collect();
+        assert_eq!(got, [true, false, true, false]);
+
+        let explicit = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "no_rope_layers": [0, 1, 1, 0]
+            }),
+        ));
+        let got: Vec<bool> = (0..4).map(|i| explicit.has_rope(i)).collect();
+        assert_eq!(got, [false, true, true, false]);
+
+        // Existing families keep `has_rope` aligned with `positions`.
+        assert!(spec_of(llama_config()).has_rope(0));
+        assert!(!spec_of(gpt2_config()).has_rope(0));
+    }
+
+    #[test]
+    fn smollm3_sliding_window_and_layer_types() {
+        let derived = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "use_sliding_window": true,
+                "sliding_window": 8
+            }),
+        ));
+        let windows: Vec<_> = (0..4).map(|i| derived.window(i)).collect();
+        assert_eq!(windows, [None, Some(8), None, Some(8)]);
+
+        let explicit = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({
+                "num_hidden_layers": 4,
+                "no_rope_layer_interval": 2,
+                "use_sliding_window": true,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
+            }),
+        ));
+        let windows: Vec<_> = (0..4).map(|i| explicit.window(i)).collect();
+        assert_eq!(windows, [Some(8), None, None, Some(8)]);
+
+        let null_window = spec_of(with(
+            smollm3_config(),
+            serde_json::json!({"use_sliding_window": true, "sliding_window": null}),
+        ));
+        assert!(!null_window.has_window());
+    }
+
+    #[test]
+    fn smollm3_invalid_configs_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"no_rope_layer_interval": 0}),
+                "no_rope_layer_interval 0 is not supported: it must be positive",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [1]}),
+                "no_rope_layers has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [1, 2]}),
+                "no_rope_layers[1] is 2; expected 0 or 1",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "no_rope_layers": [-1, 0]}),
+                "no_rope_layers[0] is -1; expected 0 or 1",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"num_hidden_layers": 2, "layer_types": ["full_attention", "chunked"]}),
+                "layer 1 is \"chunked\"; only full and sliding attention are supported",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": false,
+                    "sliding_window": 8,
+                    "layer_types": ["full_attention", "sliding_attention"]
+                }),
+                "layer 1 is \"sliding_attention\" but the config has no window: use_sliding_window is not true or sliding_window is null",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": true,
+                    "sliding_window": null,
+                    "layer_types": ["full_attention", "sliding_attention"]
+                }),
+                "layer 1 is \"sliding_attention\" but the config has no window: use_sliding_window is not true or sliding_window is null",
+            ),
+            (
+                serde_json::json!({
+                    "num_hidden_layers": 2,
+                    "use_sliding_window": true,
+                    "sliding_window": 0
+                }),
+                "sliding_window 0 is not supported: it must be between 1 and 4294967295",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 2000000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+        ];
+        for (changes, message) in cases {
+            assert_eq!(
+                family_spec(&config(with(smollm3_config(), changes.clone()))),
+                Err(BuildError::Other(message.into())),
+                "{changes}"
+            );
+        }
+    }
+
     #[test]
     fn supported_model_types_are_sorted_and_accepted() {
         for pair in SUPPORTED_MODEL_TYPES.windows(2) {
@@ -1548,6 +1840,7 @@ mod tests {
                 "mistral" => mistral_config(),
                 "qwen2" => qwen2_5_config(),
                 "qwen3" => qwen3_config(),
+                "smollm3" => smollm3_config(),
                 _ => with(llama_config(), serde_json::json!({"model_type": kind})),
             };
             let result = family_spec(&config(json));
@@ -1576,7 +1869,6 @@ mod tests {
             "deepseek_v4",
             "glm_loop",
             "gemma",
-            "smollm3",
             "olmo",
             "LLAMA",
             "Qwen2",

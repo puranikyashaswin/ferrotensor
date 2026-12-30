@@ -589,8 +589,14 @@ fn coop_matmul_counts_f16_overflow_and_poisons_its_tile() {
         pollster::block_on(g.engine.coop_f16_overflows(&g.ctx)).unwrap(),
         before + 1
     );
-    assert!(got[0].is_nan(), "the tile's first element is poisoned");
-    assert!(got.iter().any(|v| v.is_nan()));
+    assert!(
+        got[0].is_finite(),
+        "row 0 did not overflow and must remain clean"
+    );
+    assert!(
+        got[3 * n].is_nan(),
+        "overflowing row 3 must be poisoned with NaN"
+    );
 }
 
 #[test]
@@ -1421,8 +1427,13 @@ fn pipelined_tiles_apply_alpha_beta_and_count_overflow() {
             tile.name()
         );
         assert!(
-            got[0].is_nan(),
-            "{}: the tile's first element is poisoned",
+            got[0].is_finite(),
+            "{}: row 0 did not overflow and must remain clean",
+            tile.name()
+        );
+        assert!(
+            got[3 * n].is_nan(),
+            "{}: overflowing row 3 must be poisoned with NaN",
             tile.name()
         );
     }

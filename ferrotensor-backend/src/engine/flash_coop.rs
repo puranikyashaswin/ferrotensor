@@ -216,6 +216,9 @@ pub(super) struct FlashCoop {
     frag: Frag,
     /// Kernels for 64 rows, then for 32.
     kernels: [Kernels; 2],
+    /// Initial policy from [`FLASH_COOP_ENV`] and calibration before any
+    /// runtime self-check refusal turns `enabled` off.
+    configured_enabled: bool,
     enabled: AtomicBool,
     /// Rows per workgroup forced by the environment or a test; 0 picks per call.
     rows: AtomicU32,
@@ -240,19 +243,26 @@ impl FlashCoop {
     ) -> Self {
         let value = std::env::var(FLASH_COOP_ENV).ok();
         let rows = std::env::var(FLASH_ROWS_ENV).ok();
+        Self::new_with_env(value.as_deref(), rows.as_deref(), frag, calibration)
+    }
+
+    /// Same as [`new`](Self::new) with explicit environment values.
+    pub(super) fn new_with_env(
+        value: Option<&str>,
+        rows: Option<&str>,
+        frag: Frag,
+        calibration: Option<&crate::calibrate::HardwareCalibration>,
+    ) -> Self {
+        // The engine builds this only on a device the policy let have
+        // cooperative matrices, so the kernels are on unless the variable says no.
+        let configured_enabled =
+            resolve_flash_coop_enabled_for_frag(value, rows, true, frag, calibration);
         Self {
             frag,
             kernels: [Kernels::new(), Kernels::new()],
-            // The engine builds this only on a device the policy let have
-            // cooperative matrices, so the kernels are on unless the variable says no.
-            enabled: AtomicBool::new(resolve_flash_coop_enabled_for_frag(
-                value.as_deref(),
-                rows.as_deref(),
-                true,
-                frag,
-                calibration,
-            )),
-            rows: AtomicU32::new(rows_from_env(rows.as_deref())),
+            configured_enabled,
+            enabled: AtomicBool::new(configured_enabled),
+            rows: AtomicU32::new(rows_from_env(rows)),
             calibrated: Mutex::new(calibration.map(|c| c.attention_fusion.clone())),
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -445,6 +455,16 @@ impl ComputeEngine {
             .map_or(0, |f| if f.frag == Frag::Eight { 8 } else { 16 })
     }
 
+    /// Whether cooperative flash attention was enabled by policy/env at engine
+    /// creation (false when `FERROTENSOR_FLASH_COOP=0` or calibration turned it off).
+    #[must_use]
+    pub(super) fn flash_coop_configured_enabled(&self) -> bool {
+        self.coop
+            .as_ref()
+            .and_then(|c| c.flash.as_ref())
+            .is_some_and(|f| f.configured_enabled)
+    }
+
     /// Whether attention calls that fit the kernels run on cooperative
     /// matrices: the device has them and [`FLASH_COOP_ENV`] allows them.
     #[must_use]
@@ -593,6 +613,7 @@ impl ComputeEngine {
             return;
         };
         flash.runs.0.fetch_add(1, Relaxed);
+        coop.dispatches.fetch_add(1, Relaxed);
         let rows = flash.rows(shape);
         if rows == NARROW {
             flash.narrow_runs.0.fetch_add(1, Relaxed);
@@ -633,6 +654,7 @@ impl ComputeEngine {
             return;
         };
         flash.runs.1.fetch_add(1, Relaxed);
+        coop.dispatches.fetch_add(1, Relaxed);
         let rows = flash.rows(shape);
         if rows == NARROW {
             flash.narrow_runs.1.fetch_add(1, Relaxed);
@@ -677,6 +699,7 @@ impl ComputeEngine {
             return;
         };
         let rows = flash.rows(shape);
+        coop.dispatches.fetch_add(1, Relaxed);
         let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
         self.run(
             ctx,

@@ -1,4 +1,5 @@
 use crate::model_builder::Architecture;
+use crate::paged::{LayerShape, LayerStep, PagedModel, Step};
 use crate::{Attention, FuseChoice, FusedMode, KVCacheLayer, Linear, RMSNorm, Tensor, MLP};
 use ferrotensor_backend::{ComputeEngine, DType, MemoryCategory, UnifiedTensor};
 use std::cell::RefCell;
@@ -216,6 +217,23 @@ impl Lfm2Block {
             && x.data.dtype == DType::FP32
             && matches!(x.data.shape.as_slice(), [1, 1, _]);
         self.forward_residuals(engine, &x, (pos, cache, mask), None, in_place)
+    }
+
+    /// The block on the rows of a step over a cache in pages (see
+    /// [`Attention::forward_paged`]).
+    fn forward_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
+        step: LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let Lfm2LayerOp::Attention(attn) = &self.op else {
+            return Err("a conv block has no key-value cache".to_string());
+        };
+        let normed = self.operator_norm.forward(engine, x);
+        let h = Tensor::add(x, &attn.forward_paged(engine, &normed, step)?, engine);
+        let m = self.ffn_norm.forward(engine, &h);
+        Ok(self.mlp.forward_residual(engine, (&m, &h), false))
     }
 
     /// The block, with the residual adds folded into the output projections
@@ -1520,19 +1538,30 @@ impl Lfm2Model {
         rows: &[&[u32]],
         pos: usize,
     ) -> Tensor {
+        let seq_len = rows.first().map_or(0, |r| r.len());
+        let ids: Vec<u32> = (pos..pos + seq_len).map(|p| p as u32).collect();
+        self.embed_at(engine, ctx, rows, &vec![ids.as_slice(); rows.len()])
+    }
+
+    /// [`embed`](Self::embed) with the position of every id, shaped like `rows`.
+    fn embed_at(
+        &self,
+        engine: &ComputeEngine,
+        ctx: &Arc<ferrotensor_backend::WgpuContext>,
+        rows: &[&[u32]],
+        at: &[&[u32]],
+    ) -> Tensor {
         let mut x = self.lookup_embeddings(engine, ctx, rows);
         x = maybe_scale(engine, x, self.embedding_scale);
         if let Some(table) = &self.embed_positions {
-            let seq_len = rows.first().map_or(0, |r| r.len());
             let positions = table.data.shape.first().copied().unwrap_or(0);
+            let last = at.iter().flat_map(|row| row.iter()).max();
             assert!(
-                pos + seq_len <= positions,
-                "positions {pos}..{} run past the {positions} learned position embeddings of the model",
-                pos + seq_len
+                last.is_none_or(|&last| (last as usize) < positions),
+                "position {} runs past the {positions} learned position embeddings of the model",
+                last.copied().unwrap_or(0)
             );
-            let ids: Vec<u32> = (pos..pos + seq_len).map(|p| p as u32).collect();
-            let position_rows = vec![ids.as_slice(); rows.len()];
-            let learned = Tensor::embedding_gpu(table, &position_rows, engine);
+            let learned = Tensor::embedding_gpu(table, at, engine);
             x = Tensor::add(&x, &learned, engine);
         }
         if let Some(norm) = &self.embedding_norm {
@@ -1845,6 +1874,124 @@ impl Lfm2Model {
                 .filter(|(name, _)| name.contains("lora_")),
         );
         map
+    }
+}
+
+impl PagedModel for Lfm2Model {
+    fn device(&self) -> &Arc<ferrotensor_backend::WgpuContext> {
+        &self.embed_tokens.ctx
+    }
+
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+        // Every field by name: a new one does not compile until `forward_step` applies it
+        // or this refuses it.
+        let Self {
+            embed_tokens: _,
+            embedding_norm: _,
+            embed_positions: _,
+            layers,
+            norm_f: _,
+            lm_head: _,
+            embedding_scale,
+            logits_scale,
+            embed_host: _,
+            architecture: _,
+            checkpoint_blocks: _,
+        } = self;
+        // `forward_step` leaves out some multipliers of a Granite config, so a model
+        // with any of them is refused.
+        let refused = |name: &str| format!("the cache in pages does not support {name}");
+        if *embedding_scale != 1.0 {
+            return Err(refused("embedding_multiplier"));
+        }
+        if *logits_scale != 1.0 {
+            return Err(refused("logits_scaling"));
+        }
+        layers
+            .iter()
+            .map(|block| {
+                let Lfm2Block {
+                    operator_norm: _,
+                    op,
+                    ffn_norm: _,
+                    mlp: _,
+                    residual_scale,
+                } = block;
+                if *residual_scale != 1.0 {
+                    return Err(refused("residual_multiplier"));
+                }
+                match op {
+                    Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => {
+                        Err(refused("attention_multiplier"))
+                    }
+                    Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
+                    Lfm2LayerOp::Conv(_) => {
+                        Err("the model has convolution blocks, which keep no cache".to_string())
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn max_positions(&self) -> Option<usize> {
+        self.embed_positions
+            .as_ref()
+            .and_then(|t| t.data.shape.first().copied())
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        self.embed_tokens.data.shape.first().copied()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
+        Some(self.lm_head.out_features())
+    }
+
+    fn widest_row(&self) -> Option<usize> {
+        let mut width = self
+            .embed_tokens
+            .data
+            .shape
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(self.lm_head.in_features());
+        for layer in &self.layers {
+            if let Lfm2LayerOp::Attention(attn) = &layer.op {
+                width = width
+                    .max(attn.n_heads * attn.head_dim)
+                    .max(attn.num_kv_heads * attn.head_dim)
+                    .max(attn.q_proj.out_features())
+                    .max(attn.k_proj.out_features())
+                    .max(attn.v_proj.out_features())
+                    .max(attn.o_proj.in_features())
+                    .max(attn.o_proj.out_features());
+            }
+            width = width.max(layer.mlp.widest_row());
+        }
+        Some(width)
+    }
+
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Result<Tensor, String> {
+        let ctx = self.embed_tokens.ctx.clone();
+        let mut x = self.embed_at(engine, &ctx, &[ids], &[step.positions]);
+        for (i, layer) in self.layers.iter().enumerate() {
+            x = layer.forward_paged(engine, &x, step.layer(i)?)?;
+        }
+        Ok(if outputs.is_empty() {
+            x
+        } else if outputs.len() == ids.len() {
+            let normed = self.norm_f.forward(engine, &x);
+            self.lm_head.forward(engine, &normed)
+        } else {
+            self.head_on_rows(engine, x, outputs)
+        })
     }
 }
 

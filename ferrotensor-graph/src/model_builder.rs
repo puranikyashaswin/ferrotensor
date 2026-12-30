@@ -4,7 +4,7 @@
 //! decoder structure, with optional LoRA adapters:
 //!
 //! * **Llama-style** (`model_type` `granite`, `llama`, `mistral`, `phi3`, `qwen2`,
-//!   `qwen3`, such as SmolLM2, TinyLlama, Qwen2.5, Qwen3, Granite): every block
+//!   `qwen3`, `smollm3`, such as SmolLM2, SmolLM3, TinyLlama, Qwen2.5, Qwen3, Granite): every block
 //!   is RoPE grouped-query attention plus a SwiGLU MLP; weights named
 //!   `self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, `input_layernorm`,
 //!   `post_attention_layernorm` and `model.norm`. A projection with a
@@ -13,7 +13,8 @@
 //!   per-head query/key norms ([`Attention::q_norm`]). Mistral, Phi-3 and
 //!   Qwen2 sliding-window attention is applied per layer
 //!   ([`Attention::window`]). Granite applies `embedding_multiplier`,
-//!   `residual_multiplier`, `attention_multiplier` and `logits_scaling`. Config
+//!   `residual_multiplier`, `attention_multiplier` and `logits_scaling`. SmolLM3
+//!   has layers without RoPE ([`Attention::rope`]). Config
 //!   features the forward pass lacks are refused ([`family_spec`]).
 //! * **LFM2** (see [`family_spec`]): blocks are short convolutions or
 //!   attention, named `operator_norm`, `ffn_norm`, `feed_forward.w{1,2,3}`,
@@ -866,10 +867,12 @@ impl<'a> Lfm2ModelBuilder<'a> {
         let [q_name, k_name, v_name, o_name] = spec.names.attn_proj;
         let [q_norm, k_norm] = spec.names.head_norms;
 
+        let has_rope = spec.has_rope(layer_idx);
         let rope_theta = spec.rope_theta;
         // The table is built once per layer; it is `head_dim / 2` floats.
         let rope_inv_freq = spec
             .rope
+            .filter(|_| has_rope)
             .map(|scaling| {
                 RopeFreqs::new(&self.ctx, &scaling.inv_freq(head_dim, rope_theta), head_dim)
             })
@@ -911,7 +914,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             k_norm: self.build_head_norm(&format!("{prefix}.{k_norm}"), head_dim)?,
             window: spec.window(layer_idx),
             attention_scale: spec.attention_scale,
-            rope: true,
+            rope: has_rope,
             fused: FusedSlot::default(),
         })
     }

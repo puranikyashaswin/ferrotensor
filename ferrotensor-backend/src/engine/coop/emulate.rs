@@ -80,6 +80,8 @@ pub(super) fn emulated(src: &str) -> String {
             // The accumulators start as the zeros of `cs`.
             let name = between(trimmed, "var ", " = coopLoadT");
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
+        } else if trimmed.starts_with("let zero = coopLoad<") {
+            out.push_str("  var zero = array<f32, 256>();\n");
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
             let fragment = Fragment::at(
@@ -95,7 +97,7 @@ pub(super) fn emulated(src: &str) -> String {
             let mut next = || &fragments[names.next().unwrap_or_default()];
             let (a, b) = (next(), next());
             out.push_str(&format!(
-                "      if (lane == 0u) {{
+                "      if (li % 32u == 0u) {{
         for (var er = 0u; er < 16u; er++) {{
           for (var ec = 0u; ec < 16u; ec++) {{
             var sum = {acc}[er * 16u + ec];
@@ -114,7 +116,7 @@ pub(super) fn emulated(src: &str) -> String {
             let to = Fragment::at(src, at, between(trimmed, "], ", ");"), rows);
             let sum = format!("{acc}[er * 16u + ec]");
             out.push_str(&format!(
-                "    if (lane == 0u) {{
+                "    if (li % 32u == 0u) {{
       for (var er = 0u; er < 16u; er++) {{
         for (var ec = 0u; ec < 16u; ec++) {{ {} = {sum}; }}
       }}
@@ -136,13 +138,27 @@ pub(super) fn emulated(src: &str) -> String {
 impl Coop {
     /// The kernels for `ctx` with emulated fragments, when it has f16 in
     /// shaders and no cooperative matrices of its own.
-    fn emulating(ctx: &WgpuContext) -> Option<Self> {
+    #[cfg(test)]
+    pub(in crate::engine) fn emulating(ctx: &WgpuContext) -> Option<Self> {
+        Self::emulating_with(ctx, Frag::Sixteen, Some(true))
+    }
+
+    /// Like [`emulating`](Self::emulating), selecting the hardware fragment
+    /// geometry and explicit `FERROTENSOR_COOP_QUANT` override (`None` = unset).
+    pub(in crate::engine) fn emulating_with(
+        ctx: &WgpuContext,
+        frag: Frag,
+        quant_env: Option<bool>,
+    ) -> Option<Self> {
         if !ctx.profile().has_f16 || device_supports(ctx).is_some() {
             return None;
         }
-        let mut coop = Self::with(ctx, 160, Frag::Sixteen, false, None);
+        let mut coop = Self::with(ctx, 160, frag, false, None);
         coop.emulated = true;
-        coop.quant = true;
+        coop.quant_env = quant_env;
+        coop.quant = std::sync::atomic::AtomicBool::new(quant_env.unwrap_or(false));
+        // Emulated test engines skip the on-disk self-check cache.
+        coop.quant_checked = std::sync::atomic::AtomicBool::new(true);
         // The attention kernels have no emulation.
         coop.flash = None;
         // The plans of a discrete GPU are the ones to check.
@@ -151,7 +167,8 @@ impl Coop {
     }
 }
 
-mod tests {
+#[cfg(test)]
+pub(in crate::engine) mod tests {
     use super::*;
     use crate::engine::{ComputeEngine, CoopConfig, CoopTile, Epilogue};
     use crate::q4::{self, Q4Group};
@@ -173,14 +190,14 @@ mod tests {
     /// How an f32 becomes an f16 in a shader. WGSL lets the device take either
     /// neighbour.
     #[derive(Clone, Copy, Debug)]
-    enum Rounding {
+    pub(in crate::engine) enum Rounding {
         NearestEven,
         TowardZero,
         /// The conversion is compiled away.
         Unchanged,
     }
 
-    fn half(v: f32, rounding: Rounding) -> f64 {
+    pub(in crate::engine) fn half(v: f32, rounding: Rounding) -> f64 {
         let near = half::f16::from_f32(v);
         f64::from(match rounding {
             // One step back when the nearest is farther from zero.
@@ -194,7 +211,7 @@ mod tests {
 
     /// The rounding of `ctx`, converted as the kernels stage their operands:
     /// `f16()` of a scalar and of a vec4, stored in workgroup memory.
-    fn rounding_of(ctx: &WgpuContext) -> Rounding {
+    pub(in crate::engine) fn rounding_of(ctx: &WgpuContext) -> Rounding {
         // The step of f16 above 1. Halfway cases go down to even and up to even.
         const U: f32 = 1.0 / 1024.0;
         let x = [0.25, 0.5, 0.75, 1.5].map(|s| 1.0 + s * U);
@@ -495,7 +512,8 @@ fn main() {
                 "{past} must increment coop_f16_overflows (before {before}, after {overflows})"
             );
             before = overflows;
-            assert!(got[0].is_nan(), "{past}: {}", got[0]);
+            assert!(got[5 * n].is_nan(), "{past}: row 5 got {}", got[5 * n]);
+            assert!(got[0].is_finite(), "{past}: clean row 0 got {}", got[0]);
         }
     }
 
