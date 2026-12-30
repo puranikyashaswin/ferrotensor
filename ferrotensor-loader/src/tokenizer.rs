@@ -447,10 +447,10 @@ impl Tokenizer {
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            has_bos: None,
             hf_tokenizer: None,
             released_template: None,
             add_bos_token: None,
-            has_bos: None,
         })
     }
 
@@ -502,10 +502,10 @@ impl Tokenizer {
             bos_token_id,
             eos_token_id,
             pad_token_id,
+            has_bos: None,
             hf_tokenizer: Some(Arc::new(hf_tokenizer)),
             released_template: None,
             add_bos_token: None,
-            has_bos: None,
         })
     }
 
@@ -1921,10 +1921,10 @@ mod tests {
             bos_token_id: 1,
             eos_token_id: 2,
             pad_token_id: 0,
+            has_bos: None,
             hf_tokenizer: Some(Arc::new(hf)),
             released_template: None,
             add_bos_token: None,
-            has_bos: None,
         })
     }
 
