@@ -80,9 +80,22 @@ impl Lfm2ModelBuilder<'_> {
         check_packing(self.config.quantization_config.as_ref()).map_err(BuildError::Other)
     }
 
+    /// Refuses weights under `prefix` of more or fewer layers than the settings give.
+    pub(super) fn check_stored_layers(&self, prefix: &str) -> Result<()> {
+        let names = self.weights.tensor_names();
+        let stored = stored_layers(names.filter(|name| name.starts_with(prefix)));
+        let layers = self.config.num_hidden_layers;
+        if stored != layers {
+            return Err(BuildError::Other(format!(
+                "the weights hold {stored} layers, but config.json gives num_hidden_layers {layers}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Refuses a checkpoint with weights that begin with one of `prefixes` and that the
     /// model did not read: `what` would compute something else than the checkpoint says.
-    fn check_all_read(&self, what: &str, prefixes: &[&str]) -> Result<()> {
+    pub(super) fn check_all_read(&self, what: &str, prefixes: &[&str]) -> Result<()> {
         let read: HashSet<String> = self.weights.tensors_read().into_iter().collect();
         let mut unread: Vec<&str> = self
             .weights
@@ -395,14 +408,7 @@ impl Lfm2ModelBuilder<'_> {
         self.check_muse_settings(&format!("{p}.embed_tokens"))?;
         let c = &self.config;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
-        let names = self.weights.tensor_names();
-        let stored = stored_layers(names.filter(|name| name.starts_with(p)));
-        if stored != c.num_hidden_layers {
-            return Err(BuildError::Other(format!(
-                "the weights hold {stored} layers, but config.json gives num_hidden_layers {}",
-                c.num_hidden_layers
-            )));
-        }
+        self.check_stored_layers(p)?;
         let attention = self.muse_attention()?;
         self.engine
             .muse_layer_ready(&self.ctx, hidden)

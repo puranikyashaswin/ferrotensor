@@ -664,10 +664,10 @@ warning.
   `scripts/muse_draft_reference.py` makes for the INT4 one). They skip with a
   message when these are unset and fail with `FERROTENSOR_REQUIRE_FIXTURES=1`; CI
   sets all three in `gpu-muse`.
-  The Qwen3.5 tests (`ferrotensor-graph/tests/gpu_qwen35.rs` and one test of
-  `gpu_paged_model.rs`) read `FERROTENSOR_QWEN35_TINY_FIXTURE`, the reduced
-  checkpoints that `scripts/qwen35_reference.py` makes with transformers, in the
-  same way; CI sets it in `gpu-qwen35`.
+  The Qwen3.5 tests (`ferrotensor-graph/tests/gpu_qwen35.rs`) read
+  `FERROTENSOR_QWEN35_TINY_FIXTURE`, the reduced checkpoints that
+  `scripts/qwen35_reference.py` makes with transformers, in the same way; CI sets
+  it in `gpu-qwen35`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
   No `let _ =`, `.ok()` or `unwrap_or_default()` to silence a `Result`.
 - In library code a lint is suppressed with `#[expect(lint, reason = "...")]`.

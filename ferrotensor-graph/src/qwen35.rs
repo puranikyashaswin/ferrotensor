@@ -190,6 +190,18 @@ impl Qwen35Model {
         };
         self.layers.iter().any(in_layer) || self.lm_head.iter().any(q4)
     }
+
+    /// Refuses `rows` rows of logits that one buffer cannot hold.
+    fn check_logits_fit(&self, rows: usize) -> Result<(), String> {
+        let limit = self.device().device.limits().max_buffer_size;
+        let row = 4 * self.lm_head.iter().map(Linear::out_features).sum::<usize>() as u64;
+        if (rows as u64).saturating_mul(row) > limit {
+            return Err(format!(
+                "the logits of {rows} tokens take {row} bytes each, and one buffer of this device holds {limit}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PagedModel for Qwen35Model {
@@ -220,6 +232,7 @@ impl PagedModel for Qwen35Model {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
+        self.check_logits_fit(outputs.len())?;
         let mut x = self.embed_tokens.forward(ids)?;
         // Layers with keys and values, and layers with a state, are counted apart.
         let (mut attentions, mut states) = (0, 0);
@@ -261,7 +274,7 @@ impl PagedModel for Qwen35Model {
         if outputs.is_empty() {
             return Ok(x);
         }
-        if !outputs.iter().copied().eq(0..ids.len() as u32) {
+        if outputs.len() < ids.len() {
             x = Tensor::gather_rows(&x, outputs, engine)
                 .ok_or("the rows whose logits are wanted cannot be gathered")?;
         }
@@ -279,7 +292,8 @@ impl PagedModel for Qwen35Model {
     }
 
     fn logits_width(&self) -> Option<usize> {
-        Some(self.lm_head.iter().map(Linear::out_features).sum())
+        // The parts of a head are joined by copies, so only the widest has to fit a binding.
+        self.lm_head.iter().map(Linear::out_features).max()
     }
 
     fn widest_row(&self) -> Option<usize> {

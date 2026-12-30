@@ -9,8 +9,7 @@
 //! The models are the small Llama of the other tests, made into the variants of the
 //! other families (sliding window on all or some layers, per-head QK norms, learned
 //! positions). The logits to match are those of one pass over the whole sequence
-//! without a cache. With `FERROTENSOR_QWEN35_TINY_FIXTURE` the reduced models of
-//! `gpu_qwen35.rs` run too.
+//! without a cache.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,16 +23,12 @@ use common::{
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext, PAGE};
 use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
-use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::paged::{
     CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Step, Wanted,
 };
 use ferrotensor_graph::{Alibi, Attention, Linear, RMSNorm, ALIBI_DEFAULT_POSITIONS};
-use ferrotensor_loader::qwen35_config::load_qwen35_config;
-use ferrotensor_loader::WeightsContext;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 /// The logits of the last of some ids, from one pass without a cache.
@@ -1650,91 +1645,4 @@ fn external_engine_coop_overflow_does_not_taint_next_paged_step() {
     assert!(rel_err(&read(&gpu, &out2), &want2) < 5e-3);
     cache.finish(s1);
     cache.finish(s2);
-}
-
-#[test]
-#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
-fn conversations_with_qwen35_side_by_side_get_the_logits_they_get_alone() {
-    let Some(dirs) = support::fixture_dirs("FERROTENSOR_QWEN35_TINY_FIXTURE") else {
-        return;
-    };
-    let gpu = common::gpu();
-    for dir in dirs {
-        qwen35_side_by_side(&gpu, &dir);
-    }
-}
-
-fn qwen35_side_by_side(gpu: &Gpu, dir: &Path) {
-    let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
-    let mut weights = WeightsContext::new();
-    weights.load_model_dir(dir).unwrap();
-    let model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
-        .build_qwen35(&text)
-        .unwrap();
-    let limits = |bytes: u64| CacheLimits {
-        bytes,
-        context: 600,
-        chunk: 1000,
-        dtype: DType::FP32,
-        max_states: None,
-    };
-    let whole = |ids: &[u32]| {
-        let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
-        let begin = cache.begin(&gpu.engine, ids, ids.len()).unwrap();
-        let mut sequence = begin.sequence;
-        let mut parts = [Part {
-            sequence: &mut sequence,
-            ids,
-            logits: Wanted::Last,
-        }];
-        let logits = cache.run(&model, &gpu.engine, &mut parts).unwrap();
-        read(gpu, &logits.unwrap())
-    };
-    check(&dir.display().to_string(), gpu, &model, &whole, 300);
-    if model.state_shapes().is_empty() {
-        return;
-    }
-
-    // A state cannot go back: a prompt that parts from the turn before it starts at the
-    // state where they part, or anew.
-    let mut cache = Conversations::new(&model, &gpu.engine, limits(64 << 20)).unwrap();
-    let start = ids(300, 40, 300);
-    let prompt = |seed: u64| [&start[..], &ids(20, seed, 300)[..]].concat();
-    let on = (gpu, &model as &dyn PagedModel, &whole as Whole<'_>);
-    let (_, kept, _) = side_by_side(on, &mut cache, &[prompt(41)], 1000);
-    assert_eq!(kept, 0);
-    // The first prompt that parts from it runs whole, and says where.
-    let begin = cache.begin(&gpu.engine, &prompt(42), 400).unwrap();
-    assert_eq!((begin.sequence.len(), begin.branch), (0, Some(300)));
-    let mut sequence = begin.sequence;
-    let mut parts = [Part {
-        sequence: &mut sequence,
-        ids: &start,
-        logits: Wanted::None,
-    }];
-    cache.run(&model, &gpu.engine, &mut parts).unwrap();
-    cache.advance(&mut sequence, &start).unwrap();
-    cache.keep_branch(&gpu.engine, &sequence);
-    // A step can run again, but when it is not taken as it ran none can follow.
-    let more = ids(5, 43, 300);
-    let mut parts = [Part {
-        sequence: &mut sequence,
-        ids: &more,
-        logits: Wanted::None,
-    }];
-    cache.run(&model, &gpu.engine, &mut parts).unwrap();
-    cache.run(&model, &gpu.engine, &mut parts).unwrap();
-    cache.advance(&mut sequence, &more[..3]).unwrap();
-    let mut parts = [Part {
-        sequence: &mut sequence,
-        ids: &more[3..],
-        logits: Wanted::None,
-    }];
-    assert!(cache.run(&model, &gpu.engine, &mut parts).is_err());
-    cache.finish(sequence);
-    // The next ones go on from the state that was kept there.
-    let next = [prompt(44), prompt(45)];
-    let (_, kept, worst) = side_by_side(on, &mut cache, &next, 1000);
-    assert_eq!(kept, 600);
-    assert!(worst < 2e-5, "{worst}");
 }

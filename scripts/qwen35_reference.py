@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """What `transformers` computes for the text models of Qwen3.5 and for Qwen3 with experts, as a
-fixture for tests/gpu_qwen35.rs and tests/gpu_paged_model.rs of ferrotensor-graph.
+fixture for tests/gpu_qwen35.rs of ferrotensor-graph.
 
 Usage: python3 qwen35_reference.py OUT_DIR [qwen3_5 | qwen3_5_moe | qwen3_moe]
 
 Writes a small random model of that kind in the layout of the released checkpoints (for Qwen3.5 the
 text model under `text_config` and `model.language_model.`): config.json, model.safetensors, and
-expected.safetensors with `ids` and the logits of every position in `logits`. It runs in float64, apart
-from the steps that the library itself takes in float32 (norms, the delta rule, the softmax of a
-router). `logits_q4` are the logits with the projections of the layers rounded to 4 bits as Ferrotensor
-rounds them, and `q4_f32_rel` is how far a float32 run of the library is from those.
+expected.safetensors with three texts in `ids` and the logits of all their positions in `logits`. The
+second text has nothing in common with the first; the third starts like the first. `logits_f16_cache`
+are the same with every key and value rounded to f16, as in an f16 cache. It runs in float64,
+apart from the steps that the library itself takes in float32 (norms, the delta rule, the softmax of a
+router). Every weight is an f16 value, so that a model with f16 weights has the same logits.
+`logits_q4` are those of the first text with the projections of the layers rounded to 4 bits as
+Ferrotensor rounds them, and `q4_f32_rel` is how far a float32 run of the library is from those.
 
 Needs torch, transformers (run with 5.24.1) and safetensors.
 """
@@ -49,10 +52,14 @@ KINDS = {
     "qwen3_moe": (Qwen3MoeConfig, Qwen3MoeForCausalLM,
                   {"model_type": "qwen3_moe", **DECODER, **EXPERTS, "num_hidden_layers": 3, "intermediate_size": 128,
                    "norm_topk_prob": True, "decoder_sparse_step": 1, "mlp_only_layers": [], "rope_theta": 10000.0,
-                   "rope_scaling": None, "use_sliding_window": False, "sliding_window": None}),
+                   "rope_scaling": None, "use_sliding_window": False, "sliding_window": None,
+                   # One of the three has the token table for its head.
+                   "tie_word_embeddings": True}),
 }
 # Spans 3 KV pages (PAGE = 128) so automatic CI checks exercise multi-page attention and chunking.
 TOKENS = 300
+# The tokens that the third text shares with the first: more than a page and not a whole number of them.
+SHARED = 140
 
 
 def model_of(kind, text):
@@ -67,6 +74,27 @@ def model_of(kind, text):
 def logits_of(model, ids):
     with torch.no_grad():
         return model(input_ids=torch.tensor([ids]), use_cache=False).logits[0]
+
+
+def with_f16_cache(model, run):
+    """What `run` gives while the attention of `model` sees keys and values rounded to f16."""
+    module = sys.modules[type(model).__module__]
+    plain = module.eager_attention_forward
+
+    def rounded(layer, query, key, value, *args, **kwargs):
+        return plain(layer, query, key.half().to(key), value.half().to(value), *args, **kwargs)
+
+    module.eager_attention_forward = rounded
+    try:
+        return run()
+    finally:
+        module.eager_attention_forward = plain
+
+
+def set_weights(model, weights):
+    """Sets every parameter by its name; a tied head has none of its own."""
+    for name, p in model.named_parameters():
+        p.data = weights[name].to(p.dtype)
 
 
 def stored(kind, name, w):
@@ -121,8 +149,7 @@ def tiny(out, kind):
             w = torch.randn_like(p)
         else:
             w = 0.15 * torch.randn_like(p)
-        # The reference computes with the values that the file holds. Experts are stored as f16 on the GPU.
-        w = w.half().float() if "expert" in name else w.float()
+        w = w.half().float()
         p.data = w.double()
         state.update(stored(kind, name, w))
         kept = w.ndim < 2 or any(part in name for part in steers)
@@ -130,26 +157,29 @@ def tiny(out, kind):
     save_file({k: v.contiguous() for k, v in state.items()}, out / "model.safetensors")
     released = text if kind == "qwen3_moe" else {"model_type": kind, "tie_word_embeddings": False, "text_config": text}
     (out / "config.json").write_text(json.dumps(released, indent=1))
-    ids = torch.randint(0, text["vocab_size"], (TOKENS,)).tolist()
-    logits = logits_of(model, ids)
-    model.load_state_dict(q4_params, strict=True)
-    logits_q4 = logits_of(model, ids)
+    ids = torch.randint(0, text["vocab_size"], (3, TOKENS))
+    ids[2, :SHARED] = ids[0, :SHARED]
+    texts = lambda: torch.stack([logits_of(model, row.tolist()) for row in ids])
+    logits, logits_f16_cache = texts(), with_f16_cache(model, texts)
+    set_weights(model, q4_params)
+    logits_q4 = logits_of(model, ids[0].tolist())
     model_f32 = model_of(kind, text).float()
-    model_f32.load_state_dict({k: v.float() for k, v in q4_params.items()}, strict=True)
-    logits_q4_f32 = logits_of(model_f32, ids).double()
+    set_weights(model_f32, q4_params)
+    logits_q4_f32 = logits_of(model_f32, ids[0].tolist()).double()
     denom = max(float(logits_q4.abs().max().item()), 1e-12)
     q4_f32_rel = float((logits_q4_f32 - logits_q4).abs().max().item()) / denom
     save_file(
         {
-            "ids": torch.tensor(ids),
+            "ids": ids.contiguous(),
             "logits": logits.contiguous(),
+            "logits_f16_cache": logits_f16_cache.contiguous(),
             "logits_q4": logits_q4.contiguous(),
             "q4_f32_rel": torch.tensor([q4_f32_rel], dtype=torch.float64),
         },
         out / "expected.safetensors",
     )
     print(
-        f"{kind}: {len(state)} tensors, {TOKENS} tokens, largest logit {logits.abs().max():.2f}, "
+        f"{kind}: {len(state)} tensors, 3 texts of {TOKENS} tokens, largest logit {logits.abs().max():.2f}, "
         f"q4 f32-vs-f64 {q4_f32_rel:.2e}"
     )
 

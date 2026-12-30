@@ -398,10 +398,6 @@ jobs:
         run: >
           cargo test --release -p ferrotensor-graph --test gpu_qwen35
           -- --ignored --test-threads=1
-      - name: Conversations side by side over the cache in pages
-        run: >
-          cargo test --release -p ferrotensor-graph --test gpu_paged_model
-          -- --ignored --test-threads=1 conversations_with_qwen35
 
   # The same GPU suites through the other two wgpu backends. macOS arm64
   # runners expose Metal on a paravirtualised Apple GPU; Windows runners have

@@ -147,7 +147,7 @@ for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
   python scripts/qwen35_reference.py /tmp/$kind $kind
 done
 FERROTENSOR_QWEN35_TINY_FIXTURE=/tmp/qwen3_5:/tmp/qwen3_5_moe:/tmp/qwen3_moe \
-  cargo test --release -p ferrotensor-graph --test gpu_qwen35 --test gpu_paged_model -- --ignored --test-threads=1
+  cargo test --release -p ferrotensor-graph --test gpu_qwen35 -- --ignored --test-threads=1
 ```
 
 Without the variable they skip as those of Muse Glimmer do.

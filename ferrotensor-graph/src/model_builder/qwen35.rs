@@ -79,12 +79,27 @@ impl Lfm2ModelBuilder<'_> {
             let ready = self.engine.delta_rows_ready(&self.ctx, dims, taps);
             ready.map_err(BuildError::Other)?;
         }
+        let heads = self.heads();
+        if text.recurrent.contains(&false)
+            && !self.engine.paged_attention_ready(&self.ctx, heads, false)
+        {
+            let (heads, kv_heads, head_dim) = heads;
+            return Err(BuildError::Other(format!(
+                "this device cannot run attention over pages for {heads} heads and {kv_heads} key-value heads of {head_dim} values"
+            )));
+        }
         let nested = self.has("model.language_model.embed_tokens.weight")?;
         let prefix = if nested {
             "model.language_model"
         } else {
             "model"
         };
+        self.check_stored_layers(prefix)?;
+        if let Some(experts) = &text.experts {
+            // Room for the experts of one layer, given back at once: experts that this
+            // device does not take are refused before a weight is read.
+            self.expert_slots(&format!("{prefix}.layers.0.mlp"), experts)?;
+        }
         // The tables of tokens first: a vocabulary that does not fit them is refused before
         // the layers are loaded.
         let table = format!("{prefix}.embed_tokens");
@@ -133,6 +148,7 @@ impl Lfm2ModelBuilder<'_> {
             norm: self.norm_of(&format!("{prefix}.norm"), text.gated, None)?,
             lm_head,
         };
+        self.check_all_read("The text model", &[prefix, "lm_head"])?;
         self.check_q4_selection(model.has_q4_weights())?;
         Ok(model)
     }
@@ -153,7 +169,28 @@ impl Lfm2ModelBuilder<'_> {
             }
         }
         self.check_quantized_storage()?;
+        // The token table and the head are read as Muse's are, which can be packed.
+        if let Some(packed) = self
+            .weights
+            .tensor_names()
+            .find(|name| name.ends_with(".weight_packed"))
+        {
+            return Err(BuildError::Other(format!(
+                "{packed}: a checkpoint of this family with packed weights is not supported"
+            )));
+        }
         self.check_not_pre_quantized()
+    }
+
+    /// The query heads, the key-value heads and the values of a head.
+    fn heads(&self) -> (usize, usize, usize) {
+        let c = &self.config;
+        let heads = c.num_attention_heads;
+        (
+            heads,
+            c.num_key_value_heads.unwrap_or(heads),
+            c.head_dim.unwrap_or(c.hidden_size / heads.max(1)),
+        )
     }
 
     /// The projection `prefix`, `[outputs, inputs]` in the file and without a bias.
@@ -185,10 +222,8 @@ impl Lfm2ModelBuilder<'_> {
     /// Grouped-query attention with a norm on each query and key head. The query projection
     /// of Qwen3.5 also gives the gate of the output, head by head.
     fn headed(&self, prefix: &str, text: &Qwen35TextConfig) -> Result<Mixer> {
-        let c = &self.config;
-        let (hidden, n_heads) = (c.hidden_size, c.num_attention_heads);
-        let num_kv_heads = c.num_key_value_heads.unwrap_or(n_heads);
-        let head_dim = c.head_dim.unwrap_or(hidden / n_heads.max(1));
+        let hidden = self.config.hidden_size;
+        let (n_heads, num_kv_heads, head_dim) = self.heads();
         let order = paired(head_dim, text.rotary_dim);
         let at = |name: &str| format!("{prefix}.{name}");
         let read = |name: &str, rows: usize| {
@@ -252,12 +287,15 @@ impl Lfm2ModelBuilder<'_> {
         })
     }
 
-    /// The experts of the layer `prefix`, with their router. The released files of Qwen3.5
-    /// have those of a layer in two tensors, and those of Qwen3 each on its own.
-    fn experts(&self, prefix: &str, e: &ExpertsConfig) -> Result<Experts> {
+    /// Empty room for the experts of the layer `prefix` on the device, how the router picks
+    /// among them, and the weights to a scale where they are in 4 bits.
+    fn expert_slots(
+        &self,
+        prefix: &str,
+        e: &ExpertsConfig,
+    ) -> Result<(ExpertSlots, RowPicks, Option<Q4Group>)> {
         let hidden = self.config.hidden_size;
-        let name = |part: &str| format!("{prefix}.{part}");
-        let q4 = self.q4_for(&name("experts.weight"), &[hidden, e.inter]);
+        let q4 = self.q4_for(&format!("{prefix}.experts.weight"), &[hidden, e.inter]);
         let q4 = q4.map(|q4| q4.group);
         let encoding = q4.map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 {
             group: group.size() as u32,
@@ -272,6 +310,15 @@ impl Lfm2ModelBuilder<'_> {
         let slots = slots.map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let ready = self.engine.moe_routed_rows_ready(&self.ctx, &slots, picks);
         ready.map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
+        Ok((slots, picks, q4))
+    }
+
+    /// The experts of the layer `prefix`, with their router. The released files of Qwen3.5
+    /// have those of a layer in two tensors, and those of Qwen3 each on its own.
+    fn experts(&self, prefix: &str, e: &ExpertsConfig) -> Result<Experts> {
+        let hidden = self.config.hidden_size;
+        let name = |part: &str| format!("{prefix}.{part}");
+        let (slots, picks, q4) = self.expert_slots(prefix, e)?;
         let (gate_up, down) = (name("experts.gate_up_proj"), name("experts.down_proj"));
         // An expert on its own, or the shared one.
         let one = |slot: usize, which: String| {
@@ -304,7 +351,7 @@ impl Lfm2ModelBuilder<'_> {
             one(e.count, "shared_expert".to_string())?;
             router.extend(self.exact_values(&name("shared_expert_gate.weight"), &[1, hidden])?);
         }
-        let dtype = self.linear_dtype();
+        let (all, dtype) = (e.count + usize::from(e.shared), self.linear_dtype());
         let router = UnifiedTensor::from_f32_transposed(&self.ctx, &router, all, hidden, dtype);
         Ok(Experts {
             router: Linear::new(self.wrap(router)),

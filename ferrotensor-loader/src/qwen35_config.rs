@@ -79,6 +79,7 @@ struct Released {
     model_type: Option<String>,
     text_config: Option<serde_json::Value>,
     tie_word_embeddings: Option<bool>,
+    quantization_config: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +109,9 @@ struct Fields {
 #[derive(Default, Deserialize)]
 struct Rope {
     rope_type: Option<String>,
+    /// The older name of the same.
+    #[serde(rename = "type")]
+    kind: Option<String>,
     rope_theta: Option<f64>,
     partial_rotary_factor: Option<f64>,
 }
@@ -178,7 +182,8 @@ impl Fields {
     fn rope(&self, gated: bool) -> Result<(f64, f64), String> {
         let none = Rope::default();
         let rope = self.rope_parameters.as_ref().unwrap_or(&none);
-        let kind = rope.rope_type.as_deref().unwrap_or("default");
+        let kind = rope.rope_type.as_deref().or(rope.kind.as_deref());
+        let kind = kind.unwrap_or("default");
         if kind != "default" || self.rope_scaling.as_ref().is_some_and(|s| !s.is_null()) {
             return Err(format!("scaled RoPE ({kind}) is not supported"));
         }
@@ -222,6 +227,8 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<(Lfm2Config, Qwen35TextConfig), Lo
     }
     let mut decoder = Lfm2Config::deserialize(&text).map_err(unread)?;
     decoder.tie_word_embeddings = decoder.tie_word_embeddings.or(released.tie_word_embeddings);
+    // It stands beside the text model, and the builder refuses what is quantized already.
+    decoder.quantization_config = decoder.quantization_config.or(released.quantization_config);
     let decoder = crate::finish_config(path, decoder)?;
     if let Some(act) = fields.hidden_act.as_deref().filter(|act| *act != "silu") {
         return Err(bad(format!("hidden_act {act:?} is not supported")));
@@ -401,6 +408,17 @@ mod tests {
                 json!(["full_attention"]),
                 "1 entries for 4 layers",
             ),
+            (
+                text(),
+                "layer_types",
+                json!([
+                    "linear_attention",
+                    "linear_attention",
+                    "sliding_attention",
+                    "full_attention"
+                ]),
+                "layer 2 has layer type \"sliding_attention\"",
+            ),
             (text(), "num_experts", json!(256), "num_experts_per_tok"),
             (text(), "hidden_act", json!("gelu"), "gelu"),
             (text(), "attention_bias", json!(true), "attention_bias"),
@@ -417,6 +435,12 @@ mod tests {
                 "rope_parameters",
                 json!({"rope_type": "yarn", "rope_theta": 1e4}),
                 "yarn",
+            ),
+            (
+                text(),
+                "rope_parameters",
+                json!({"type": "linear", "factor": 2.0, "rope_theta": 1e4}),
+                "linear",
             ),
             (
                 qwen3_with_experts(),
