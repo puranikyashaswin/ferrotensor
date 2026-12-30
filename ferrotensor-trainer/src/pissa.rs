@@ -412,15 +412,22 @@ pub fn seed_for(module: &str) -> u64 {
 ///
 /// # Errors
 /// When `config` is not a supported family, is GPT-2 (it stores a projection
-/// as `[in, out]` and splits `c_attn` into three modules), or is OPT
-/// (checkpoint names `model.decoder.layers.N.*` differ from internal
-/// `model.layers.N.*`).
+/// as `[in, out]` and splits `c_attn` into three modules), is GPT-Neo
+/// (checkpoint names `transformer.h.N.attn.attention.*` differ from internal
+/// `model.layers.N.self_attn.*`), or is OPT (checkpoint names
+/// `model.decoder.layers.N.*` differ from internal `model.layers.N.*`).
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
     match spec.architecture {
         Architecture::Gpt2 => Err(
             "--lora-init pissa does not support GPT-2 checkpoints: they store a projection as \
              [in, out] and one c_attn for q, k and v"
+                .to_string(),
+        ),
+        Architecture::GptNeo => Err(
+            "--lora-init pissa does not support GPT-Neo checkpoints: their tensor names \
+             (transformer.h.N.attn.attention.*) differ from the model's internal names \
+             (model.layers.N.self_attn.*)"
                 .to_string(),
         ),
         Architecture::Opt => Err(
@@ -1223,7 +1230,11 @@ mod tests {
     }
 
     fn config(json: serde_json::Value) -> Lfm2Config {
-        serde_json::from_value(json).expect("config")
+        ferrotensor_loader::ModelLoader::config_from_bytes(
+            Path::new("config.json"),
+            json.to_string().as_bytes(),
+        )
+        .expect("config")
     }
 
     #[test]
@@ -1277,6 +1288,23 @@ mod tests {
         }));
         let e = check_family(&opt).expect_err("opt");
         assert!(e.contains("OPT"), "{e}");
+        let gpt_neo = config(serde_json::json!({
+            "activation_function": "gelu_new",
+            "architectures": ["GPTNeoForCausalLM"],
+            "attention_layers": ["global", "local"],
+            "attention_types": [[["global", "local"], 1]],
+            "hidden_size": 64,
+            "intermediate_size": null,
+            "layer_norm_epsilon": 1e-05,
+            "max_position_embeddings": 128,
+            "model_type": "gpt_neo",
+            "num_heads": 4,
+            "num_layers": 2,
+            "vocab_size": 96,
+            "window_size": 4
+        }));
+        let e = check_family(&gpt_neo).expect_err("gpt_neo");
+        assert!(e.contains("GPT-Neo"), "{e}");
     }
 
     #[test]

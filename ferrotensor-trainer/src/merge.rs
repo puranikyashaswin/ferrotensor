@@ -649,13 +649,26 @@ pub fn merge_adapter(
         }
     }
     validate_config_model_type(&config, &config_path)?;
-    if config.get("model_type").and_then(serde_json::Value::as_str) == Some("opt") {
-        return Err(format!(
-            "{}: merge does not support OPT checkpoints: their tensor names \
-             (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)",
-            config_path.display()
-        )
-        .into());
+    match config.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("gpt_neo") => {
+            return Err(format!(
+                "{}: merge does not support GPT-Neo checkpoints: their tensor names \
+                 (transformer.h.N.attn.attention.*) differ from the model's internal names \
+                 (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("opt") => {
+            return Err(format!(
+                "{}: merge does not support OPT checkpoints: their tensor names \
+                 (model.decoder.layers.N.*) differ from the model's internal names \
+                 (model.layers.N.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        _ => {}
     }
 
     let mut weights = WeightsContext::new();
@@ -1093,6 +1106,42 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("OPT"), "{err}");
         assert!(err.contains("model.decoder.layers.N.*"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_gpt_neo_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_gpt_neo_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "gpt_neo",
+                "hidden_size": 16,
+                "intermediate_size": null,
+                "num_heads": 4,
+                "num_layers": 2,
+                "attention_types": [[["global", "local"], 1]],
+                "attention_layers": ["global", "local"],
+                "window_size": 4,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("GPT-Neo"), "{err}");
+        assert!(err.contains("transformer.h.N.attn.attention.*"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

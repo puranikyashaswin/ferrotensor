@@ -489,18 +489,18 @@ fn mlp_prefix(prefix: &str, mlp: &str) -> String {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
-        Architecture::Opt => arch.names().attn_proj,
+        Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
 }
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for GPT-2 and OPT, whose gate name is empty and
-/// unused.
+/// names of the family table for GPT-2, GPT-Neo and OPT, whose gate name is
+/// empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
-        Architecture::Gpt2 | Architecture::Opt => arch.names().mlp_proj,
+        Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => arch.names().mlp_proj,
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
 }
@@ -1931,8 +1931,8 @@ impl PagedModel for Lfm2Model {
             architecture: _,
             checkpoint_blocks: _,
         } = self;
-        // `forward_step` leaves out some multipliers of a Granite config, so a model
-        // with any of them is refused.
+        // `forward_step` leaves out some multipliers of a Granite config and the
+        // attention scale of GPT-Neo, so a model with any of them is refused.
         let refused = |name: &str| format!("the cache in pages does not support {name}");
         if *embedding_scale != 1.0 {
             return Err(refused("embedding_multiplier"));
@@ -1954,9 +1954,9 @@ impl PagedModel for Lfm2Model {
                     return Err(refused("residual_multiplier"));
                 }
                 match op {
-                    Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => {
-                        Err(refused("attention_multiplier"))
-                    }
+                    Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => Err(refused(
+                        "an attention scale of its own (attention_multiplier, or GPT-Neo)",
+                    )),
                     Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
                     Lfm2LayerOp::Conv(_) => {
                         Err("the model has convolution blocks, which keep no cache".to_string())
@@ -2136,5 +2136,24 @@ mod tests {
         assert_eq!(mlp_names(Architecture::Opt), ["", "fc1", "fc2"]);
         assert_eq!(mlp_prefix("model.layers.0", ""), "model.layers.0");
         assert_eq!(mlp_prefix("model.layers.0", "mlp"), "model.layers.0.mlp");
+    }
+
+    #[test]
+    fn gpt_neo_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::GPT_NEO_NAMES;
+        assert_eq!(
+            block_names(Architecture::GptNeo),
+            [
+                GPT_NEO_NAMES.operator_norm,
+                GPT_NEO_NAMES.ffn_norm,
+                GPT_NEO_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::GptNeo),
+            ["q_proj", "k_proj", "v_proj", "out_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::GptNeo), ["", "c_fc", "c_proj"]);
     }
 }

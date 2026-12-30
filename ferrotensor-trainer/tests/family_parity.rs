@@ -6,8 +6,10 @@
 //! every layer), Granite (embedding, residual, attention and logits scaling
 //! multipliers), SmolLM3 (a layer without RoPE), GPT-2 (LayerNorm, learned
 //! positions, no RoPE, a fused `c_attn`, a plain GELU MLP, an odd vocabulary
-//! of 97) and OPT (LayerNorm, learned positions with fixed offset 2, no RoPE, a
-//! plain ReLU MLP).
+//! of 97), GPT-Neo (LayerNorm, learned positions, no RoPE, unscaled attention
+//! scores, global and local layers, a plain GELU MLP and the two unread
+//! attention buffers) and OPT (LayerNorm, learned positions with fixed offset
+//! 2, no RoPE, a plain ReLU MLP).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -69,6 +71,17 @@ const GPT2_LINEARS: &[&str] = &[
     "self_attn.k_proj",
     "self_attn.v_proj",
     "self_attn.c_proj",
+    "mlp.c_fc",
+    "mlp.c_proj",
+];
+
+/// GPT-Neo names its attention output projection `out_proj` and its plain MLP
+/// projections `c_fc` and `c_proj`.
+const GPT_NEO_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.out_proj",
     "mlp.c_fc",
     "mlp.c_proj",
 ];
@@ -315,6 +328,23 @@ const GPT2: Family = Family {
     control: drop_positions,
     // With the dot: "attn.bias" alone would also match `c_attn.bias`.
     unread: &[".attn.bias", ".attn.masked_bias"],
+};
+
+/// GPT-Neo: learned positions instead of RoPE, unscaled attention scores
+/// (`1.0`), layer 0 global and layer 1 local with window 4, biases on
+/// `out_proj`, `c_fc` and `c_proj` only, a plain GELU MLP, and the two
+/// attention buffers of old checkpoints, which nothing reads. The control
+/// drops the local window; a separate test checks the attention scale.
+const GPT_NEO: Family = Family {
+    name: "gpt_neo",
+    linears: GPT_NEO_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "out_proj", "c_fc", "c_proj"],
+    vocab: 96,
+    biased: &["out_proj", "c_fc", "c_proj"],
+    rope_table: None,
+    windows: &[None, Some(4)],
+    control: drop_windows,
+    unread: &[".attn.attention.bias", ".attn.attention.masked_bias"],
 };
 
 /// OPT: biases on every projection, learned positions with fixed offset 2
@@ -705,6 +735,7 @@ family!(phi3, PHI3);
 family!(granite, GRANITE);
 family!(smollm3, SMOLLM3);
 family!(gpt2, GPT2);
+family!(gpt_neo, GPT_NEO);
 family!(opt, OPT);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -1124,4 +1155,86 @@ fn opt_takes_no_fused_projections_or_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "OPT cached decoding");
+}
+
+/// GPT-Neo leaves attention scores unscaled (`attention_scale = Some(1.0)`).
+/// Resetting it to `None` (the default `1 / sqrt(head_dim)`) must move the
+/// logits by more than 0.05.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neo_attention_scale_moves_the_logits() {
+    let Some(fixture) = Fixture::load(GPT_NEO.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    for layer in &mut model.layers {
+        let Lfm2LayerOp::Attention(attn) = &mut layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.attention_scale, Some(1.0), "GPT-Neo attention scale");
+        attn.attention_scale = None;
+    }
+    let (_, expected) = fixture.expected("logits");
+    let moved = max_abs_diff(
+        &host(
+            &gpu,
+            &model.forward(&gpu.engine, &fixture.case.ids, 0, None, None),
+        ),
+        expected,
+    );
+    assert!(
+        moved > 0.05,
+        "resetting gpt_neo attention_scale barely changes the logits ({moved})"
+    );
+}
+
+/// GPT-Neo has no RoPE and no gate projection, so neither
+/// `enable_fused_projections` nor `enable_fused_decode` builds any group:
+/// forcing the fused mode builds none, the training forward still matches
+/// transformers, and cached decoding without a gradient still matches past
+/// the window of layer 1.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn gpt_neo_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(GPT_NEO.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "GPT-Neo has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    assert!(ids.len() > 4, "input must extend past the window of 4");
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "GPT-Neo training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "GPT-Neo has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "GPT-Neo cached decoding");
 }

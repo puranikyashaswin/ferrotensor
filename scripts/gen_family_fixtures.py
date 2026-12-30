@@ -9,10 +9,12 @@ and norm scales, is random and of order 0.1 to 1, so a dropped bias or a
 missing RoPE scaling moves the logits visibly. The config is written in the
 layout of the configs on the Hugging Face hub and read back by transformers,
 so both sides load the same file. A row has its own generator, so adding a row
-does not change the others. The gpt2 and opt rows have their own writers too:
-GPT-2 names, fused `c_attn` and Conv1D weights stored as [in, out] differ from
-the Llama layout of the other rows, and OPT uses `model.decoder.*` names with
-a fixed `+2` offset on `embed_positions.weight`.
+does not change the others. The gpt2, gpt_neo and opt rows have their own
+writers too: GPT-2 names, fused `c_attn` and Conv1D weights stored as
+[in, out] differ from the Llama layout of the other rows, GPT-Neo uses
+`transformer.h.N.attn.attention.*` and `transformer.h.N.mlp.*` with unscaled
+attention scores and per-layer global or local attention, and OPT uses
+`model.decoder.*` names with a fixed `+2` offset on `embed_positions.weight`.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -32,17 +34,21 @@ Output, for each family NAME:
                                            names of the hub checkpoint, with no
                                            `transformer.` prefix, and the
                                            `attn.bias` and `attn.masked_bias`
-                                           buffers; opt: the `model.decoder.*`
-                                           names of OPTForCausalLM)
+                                           buffers; gpt_neo: the
+                                           `transformer.h.N.*` names and the
+                                           `attn.attention.bias` and
+                                           `attn.attention.masked_bias` buffers;
+                                           opt: the `model.decoder.*` names of
+                                           OPTForCausalLM)
     OUT_DIR/NAME/expected.safetensors      `logits` [1, seq, vocab] and
                                            `grad.<name>` [out, in] of the
                                            loss below for every decoder-block
                                            linear weight (gpt2: in the
                                            Ferrotensor names, with `c_attn`
                                            split into q, k and v and every
-                                           Conv1D weight transposed; opt: in
-                                           the Ferrotensor `model.layers.N.*`
-                                           names)
+                                           Conv1D weight transposed; gpt_neo
+                                           and opt: in the Ferrotensor
+                                           `model.layers.N.*` names)
     OUT_DIR/NAME/cases.json                input ids, targets, loss, versions
 
 `--real` records transformers' float32 logits of a real checkpoint on 8
@@ -86,6 +92,14 @@ GPT2_POSITIONS = 128
 GPT2_EPS = 1e-5
 GPT2_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.c_proj",
                 "mlp.c_fc", "mlp.c_proj"]
+
+# GPT-Neo: learned positions, LayerNorm epsilon 1e-5, unscaled attention
+# scores, alternating global/local attention layers and an MLP of 4 * HIDDEN,
+# which is what `intermediate_size: null` means.
+GPT_NEO_POSITIONS = 128
+GPT_NEO_EPS = 1e-5
+GPT_NEO_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                   "self_attn.out_proj", "mlp.c_fc", "mlp.c_proj"]
 
 # OPT: learned positions with fixed offset 2, LayerNorm epsilon 1e-5 and a
 # plain ReLU MLP.
@@ -351,6 +365,62 @@ def check_gpt2(model, config):
     assert moved > 0.05, f"the position table does not change the logits ({moved})"
 
 
+def check_gpt_neo(model, config):
+    """GPT-Neo: LayerNorm with bias, learned positions, unscaled attention,
+    global layer 0 and local layer 1 with window 4, no q/k/v biases, biased
+    out_proj and MLP, and 4 * HIDDEN intermediate size."""
+    decoder = model.transformer
+    block0 = decoder.h[0]
+    block1 = decoder.h[1]
+    attn0 = block0.attn.attention
+    attn1 = block1.attn.attention
+    assert list(config.attention_layers) == ["global", "local"], config.attention_layers
+    assert config.window_size == WINDOW, config.window_size
+    assert config.activation_function == "gelu_new" and config.intermediate_size is None
+    assert type(block0.mlp.act).__name__ == "NewGELUActivation", type(block0.mlp.act)
+    assert block0.ln_1.eps == GPT_NEO_EPS and decoder.ln_f.eps == GPT_NEO_EPS
+    assert block0.ln_1.bias is not None and block0.ln_1.bias.abs().max() > 0.1
+    assert attn0.attention_type == "global", attn0.attention_type
+    assert attn1.attention_type == "local", attn1.attention_type
+    assert getattr(attn1, "window_size", config.window_size) == WINDOW
+    assert attn0.q_proj.bias is None and attn0.k_proj.bias is None and attn0.v_proj.bias is None
+    assert attn0.out_proj.bias is not None and attn0.out_proj.bias.abs().max() > 0.1
+    assert block0.mlp.c_fc.bias is not None and block0.mlp.c_proj.bias is not None
+    assert block0.mlp.c_fc.weight.shape == (4 * HIDDEN, HIDDEN)
+    assert block0.mlp.c_proj.weight.shape == (HIDDEN, 4 * HIDDEN)
+    assert decoder.wpe.weight.shape == (GPT_NEO_POSITIONS, HIDDEN)
+    assert len(IDS) > WINDOW
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        no_window = copy.deepcopy(model)
+        for layer in no_window.transformer.h:
+            bias = layer.attn.attention.bias
+            layer.attn.attention.bias = torch.tril(torch.ones_like(bias))
+        without_window = no_window(input_ids=ids).logits
+
+        # q_proj has no bias, so scaling q_proj.weight scales attention scores
+        # by 1 / sqrt(HEAD_DIM) without relying on internal scaling fields.
+        scaled = copy.deepcopy(model)
+        factor = HEAD_DIM ** -0.5
+        for layer in scaled.transformer.h:
+            layer.attn.attention.q_proj.weight.mul_(factor)
+        with_scaled_scores = scaled(input_ids=ids).logits
+
+    moved_window = (base - without_window).abs().max().item()
+    assert moved_window > 0.05, (
+        f"the local window of {WINDOW} does not change the logits ({moved_window})"
+    )
+    torch.testing.assert_close(base[0, :WINDOW], without_window[0, :WINDOW])
+
+    moved_scale = (base - with_scaled_scores).abs().max().item()
+    assert moved_scale > 0.05, (
+        f"scaling attention scores does not change the logits ({moved_scale})"
+    )
+
+
 def check_opt(model, config):
     """OPT: learned positions with offset 2, ReLU, pre-LN and biases."""
     decoder = model.model.decoder
@@ -588,6 +658,40 @@ FAMILIES = {
         seed=3,
         kind="gpt2",
     ),
+    # GPT-Neo: LayerNorm with bias, learned positions, no RoPE, unscaled
+    # attention scores, global layer 0 and local layer 1 with window 4, no
+    # bias on q/k/v, biases on out_proj and MLP, and an MLP of 4 * HIDDEN.
+    "gpt_neo": Row(
+        cls="GPTNeoForCausalLM",
+        config={
+            "activation_function": "gelu_new",
+            "architectures": ["GPTNeoForCausalLM"],
+            "attention_dropout": 0.0,
+            "attention_layers": ["global", "local"],
+            "attention_types": [[["global", "local"], 1]],
+            "bos_token_id": 62,
+            "embed_dropout": 0.0,
+            "eos_token_id": 63,
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": None,
+            "layer_norm_epsilon": GPT_NEO_EPS,
+            "max_position_embeddings": GPT_NEO_POSITIONS,
+            "model_type": "gpt_neo",
+            "num_heads": HEADS,
+            "num_layers": LAYERS,
+            "pad_token_id": 64,
+            "resid_dropout": 0.0,
+            "tie_word_embeddings": True,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+            "window_size": WINDOW,
+        },
+        check=check_gpt_neo,
+        seed=9,
+        kind="gpt_neo",
+    ),
     # OPT: pre-LN LayerNorm with bias, learned positions with fixed offset 2,
     # no RoPE, biases on every projection, a plain ReLU MLP and a tied head.
     # `pad_token_id` 1 is not in IDS, so padding_idx does not mask an input.
@@ -628,6 +732,9 @@ FAMILIES = {
 def write_family(name, row, out):
     if row.kind == "gpt2":
         write_gpt2(name, row, out)
+        return
+    if row.kind == "gpt_neo":
+        write_gpt_neo(name, row, out)
         return
     if row.kind == "opt":
         write_opt(name, row, out)
@@ -792,6 +899,83 @@ def write_gpt2(name, row, out):
     for layer in range(LAYERS):
         weights[f"h.{layer}.attn.bias"] = causal.clone()
         weights[f"h.{layer}.attn.masked_bias"] = torch.tensor(-1e4)
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_gpt_neo(name, row, out):
+    """The GPT-Neo fixture: same files as `write_family`, GPT-Neo layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and both embedding tables wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith((".ln_1.weight", ".ln_2.weight", "ln_f.weight")):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith(("wte.weight", "wpe.weight")):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        val = getattr(config, key)
+        assert val is not None and 0 <= val < VOCAB, f"{name}: {key}={val} outside vocab {VOCAB}"
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.transformer.wte.weight.data_ptr()
+    assert tied == row.config["tie_word_embeddings"], f"{name}: tying is not as declared"
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # Checkpoint weights are under `transformer.h.N.attn.attention.*` and
+    # `transformer.h.N.mlp.*`, stored [out, in]; Ferrotensor names them
+    # `model.layers.N.self_attn.*` and `model.layers.N.mlp.*`.
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in GPT_NEO_LINEARS:
+            ckpt_linear = linear.replace("self_attn.", "attn.attention.")
+            ckpt_name = f"transformer.h.{layer}.{ckpt_linear}.weight"
+            grad = model.get_parameter(ckpt_name).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {ckpt_name}"
+            expected[f"grad.model.layers.{layer}.{linear}.weight"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    if tied:
+        assert "lm_head.weight" not in weights, "tied lm_head is listed once, as wte"
+    # Old checkpoints store these two buffers, which the model does not read;
+    # transformers 5 marks them non-persistent, so write them explicitly.
+    causal = torch.tril(torch.ones(GPT_NEO_POSITIONS, GPT_NEO_POSITIONS)).view(
+        1, 1, GPT_NEO_POSITIONS, GPT_NEO_POSITIONS)
+    for layer in range(LAYERS):
+        weights[f"transformer.h.{layer}.attn.attention.bias"] = causal.clone()
+        weights[f"transformer.h.{layer}.attn.attention.masked_bias"] = torch.tensor(
+            -1e9, dtype=torch.float32)
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {
