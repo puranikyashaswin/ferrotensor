@@ -1637,6 +1637,30 @@ fn rows_routed_on_the_device_get_what_the_host_routes() {
             .is_err());
     }
 
+    // An expert so wide that one product takes more workgroups than the device counts.
+    let most = g.ctx.device.limits().max_compute_workgroups_per_dimension as usize;
+    if most > 1 << 20 {
+        eprintln!("skipped: this device counts {most} workgroups, more than an expert here has");
+    } else {
+        let picks = RowPicks {
+            experts: 1,
+            top_k: 1,
+            shared: false,
+        };
+        // A workgroup makes 8 values.
+        for (inter, fits) in [(8 * most, true), (8 * most + 8, false)] {
+            let slots = ExpertSlots::new(&g.ctx, 1, 4, inter).unwrap();
+            let ready = g.engine.moe_routed_rows_ready(&g.ctx, &slots, picks);
+            assert_eq!(ready.is_ok(), fits, "{inter} values: {ready:?}");
+            let one = |n: usize| UnifiedTensor::zeros(&g.ctx, &[1, n]);
+            let (logits, x, out) = (one(1), one(4), one(4));
+            let ran = g
+                .engine
+                .moe_routed_rows(&g.ctx, &slots, picks, (&logits, &x), &out);
+            assert_eq!(ran, ready, "{inter} values");
+        }
+    }
+
     // Raw IEEE-754 logit ranking must select [1.0, 2^-26] over 0.0 when top_k=2
     // even though 1.0f32 - 2^-26f32 rounds to 1.0f32 in f32 subtraction.
     let (h, inter, experts) = (64usize, 32usize, 3usize);
