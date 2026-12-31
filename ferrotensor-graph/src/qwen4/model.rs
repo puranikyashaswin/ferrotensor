@@ -624,6 +624,7 @@ impl IndexLayer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
