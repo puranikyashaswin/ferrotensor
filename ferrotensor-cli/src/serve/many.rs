@@ -32,9 +32,10 @@ const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
-/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (Qwen3-8B, f16, H100
-/// NVL) or 3,066 (4-bit, A10G).
-const SINGLE_PIECES: usize = 3;
+/// for the slower words of a reply of 500 tokens from 3,574 missing tokens on with Qwen3-8B on an
+/// L40S, and from about 4,000 where the single cache need not grow for them; from 3,069 on an H100
+/// NVL and, with 4-bit weights, from 3,066 on an A10G.
+const SINGLE_PIECES: usize = 4;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
@@ -1432,33 +1433,32 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn a_client_alone_misses_at_most_three_pieces_in_the_single_cache() {
-        // Three pieces are 96 tokens here. The template takes 50, 33 of them after the message.
+    fn a_client_alone_misses_at_most_four_pieces_in_the_single_cache() {
+        // Four pieces are 128 tokens here. The template takes 50, 33 of them after the message.
         let ask = |s: &TestServer, n| {
-            s.counters.slow.store(n != 174, Relaxed);
-            let said = content(&exchange(s.addr, &"za".repeat(140)[..n], 12).1);
+            s.counters.slow.store(n != 270, Relaxed);
+            let said = content(&exchange(s.addr, &"za".repeat(190)[..n], 12).1);
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
         let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
         let (turns, near, jump) = (start("turns"), start("near"), start("jump"));
-        // At most three are missing: nothing is there yet, all of it, and three turns on.
-        let alone = [46, 46, 109, 172, 173].map(|n| ask(&turns, n));
+        // At most four are missing: nothing is there yet, all of it, and three turns on.
+        let alone = [78, 78, 173, 268, 269].map(|n| ask(&turns, n));
         assert!(alone.iter().all(|(_, on_pages)| !on_pages));
-        // Far into the conversation too: 97 are missing, but the pages would read 226 again.
-        let far = [209, 273].map(|n| ask(&turns, n));
-        assert!(far.iter().all(|(_, on_pages)| !on_pages));
-        // Three and a token of a new prompt are missing: on the pages.
-        assert!(ask(&start("long"), 47).1);
-        // The pages would read 63 kept ones again, so 159 may be missing: three pieces and 63.
-        assert!(!ask(&near, 46).1 && !ask(&near, 172).1 && !ask(&jump, 46).1);
+        // Far into the conversation too: 129 are missing, but the pages would read 286 again.
+        assert!(!ask(&turns, 365).1);
+        // Four and a token of a new prompt are missing: on the pages.
+        assert!(ask(&start("long"), 79).1);
+        // The pages would read 95 kept ones again, so 223 may be missing: four pieces and 95.
+        assert!(!ask(&near, 78).1 && !ask(&near, 268).1 && !ask(&jump, 78).1);
         // One more: on the pages, with the same words.
-        assert_eq!(ask(&jump, 173), (alone[4].0.clone(), true));
+        assert_eq!(ask(&jump, 269), (alone[4].0.clone(), true));
         assert_ne!(alone[4].0, alone[0].0);
-        // Now the pages hold more of it, but where three pieces are missing it stays there.
+        // Now the pages hold more of it, but where four pieces are missing it stays there.
         jump.counters.paged_bytes.store(0, Relaxed);
-        assert!(!ask(&jump, 109).1);
-        // 174 is asked as on any other card, where nothing changes.
-        assert!(!ask(&start("other"), 174).1);
+        assert!(!ask(&jump, 173).1);
+        // 270 is asked as on any other card, where nothing changes.
+        assert!(!ask(&start("other"), 270).1);
     }
 
     #[test]
