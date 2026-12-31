@@ -116,6 +116,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tokenizer ignores a truncation length saved in `tokenizer.json`. Before, longer prompts and training texts were cut to it without a message.
 - A damaged, truncated or empty safetensors file is reported with its path and the advice to download it again. Before, the error did not name the file.
 - A `.gguf` model file that is missing or cannot be opened is reported as such by `generate`, `chat` and `serve`. Before, a `qwen4_moe` flag could be reported as the problem, and a missing file was called a missing model directory or a model that is not in the Hugging Face cache.
+- `ferrotensor-backend`: `ComputeEngine::delta_rule` keeps the digits of the decay of a head that forgets slowly. Before, on an NVIDIA GPU such a head was off by up to 1e-4 after 2,000 tokens, and on every device by a rounding that each token repeated.
 - A cached Hugging Face model with a one-part id, such as `gpt2`, is found by `--model gpt2` when no local directory has that name.
 - `export-gguf` and `pack` name the missing parent directory of the output file.
 - The `next:` lines after LoRA training leave out `merge` for a `.ft.gguf` model, and suggest `generate --raw` in place of `chat` when the tokenizer has no chat template.
