@@ -9,6 +9,7 @@
 
 use crate::WgpuContext;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Environment variable read when a context is created, for the size of the
 /// allocator's blocks: `memory-usage` (the default: 8 to 64 MiB),
@@ -25,7 +26,7 @@ pub const LISTED_LABELS: usize = 8;
 
 const MIB: u64 = 1 << 20;
 
-/// The memory hint for a [`MEMORY_HINT_ENV`] value; unset, empty or invalid
+/// The first and the largest block for a [`MEMORY_HINT_ENV`] value; unset, empty or invalid
 /// keeps the default.
 ///
 /// The default is small blocks, since the unfilled end of a large block stays
@@ -34,14 +35,14 @@ const MIB: u64 = 1 << 20;
 /// lower pool cap ([`crate::pool::DEFAULT_MAX_POOLED_BYTES`]) paid only with
 /// them. The price in the LoRA runs: more blocks made during the steps, with
 /// no difference in step time, and up to 0.3 s more before the first step.
-fn memory_hint_from_env_value(value: Option<&str>) -> wgpu::MemoryHints {
-    let default = wgpu::MemoryHints::MemoryUsage;
+fn block_sizes_from_env_value(value: Option<&str>) -> Range<u64> {
+    let default = 8 * MIB..64 * MIB;
     let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return default;
     };
     match text {
-        "performance" => wgpu::MemoryHints::Performance,
-        "memory-usage" => wgpu::MemoryHints::MemoryUsage,
+        "performance" => 128 * MIB..256 * MIB,
+        "memory-usage" => default,
         _ => {
             let range = text.split_once('-').and_then(|(min, max)| {
                 let min: u64 = min.trim().parse().ok()?;
@@ -49,9 +50,7 @@ fn memory_hint_from_env_value(value: Option<&str>) -> wgpu::MemoryHints {
                 (min > 0 && min <= max).then(|| min.saturating_mul(MIB)..max.saturating_mul(MIB))
             });
             match range {
-                Some(sizes) => wgpu::MemoryHints::Manual {
-                    suballocated_device_memory_block_size: sizes,
-                },
+                Some(sizes) => sizes,
                 None => {
                     log::warn!(
                         "{MEMORY_HINT_ENV}={text}: not performance, memory-usage \
@@ -64,10 +63,10 @@ fn memory_hint_from_env_value(value: Option<&str>) -> wgpu::MemoryHints {
     }
 }
 
-/// The memory hint [`MEMORY_HINT_ENV`] asks for.
-pub(crate) fn memory_hint_from_env() -> wgpu::MemoryHints {
+/// The block sizes [`MEMORY_HINT_ENV`] asks for, which a context gives to wgpu.
+pub(crate) fn block_sizes_from_env() -> Range<u64> {
     let value = std::env::var(MEMORY_HINT_ENV).ok();
-    memory_hint_from_env_value(value.as_deref())
+    block_sizes_from_env_value(value.as_deref())
 }
 
 /// One block of device memory the allocator holds.
@@ -200,6 +199,13 @@ impl WgpuContext {
             .generate_allocator_report()
             .map(|report| AllocatorView::from_report(&report))
     }
+
+    /// The largest block the allocator makes, now or later; memory the host can see gets half
+    /// of it. 0 where every buffer is by itself (Metal).
+    pub fn largest_block(&self) -> u64 {
+        let report = self.device.generate_allocator_report();
+        report.map_or(0, |_| block_sizes_from_env().end.clamp(4 * MIB, 256 * MIB))
+    }
 }
 
 #[cfg(test)]
@@ -262,29 +268,14 @@ mod tests {
 
     #[test]
     fn the_environment_value_picks_the_memory_hint() {
-        use wgpu::MemoryHints;
-        let hint = memory_hint_from_env_value;
-        for unset in [None, Some(""), Some("  "), Some("fast"), Some("64-8")] {
-            assert!(matches!(hint(unset), MemoryHints::MemoryUsage), "{unset:?}");
+        let sizes = |value| block_sizes_from_env_value(Some(value));
+        for unset in ["", "  ", "fast", "64-8", " memory-usage ", "0-64", "64"] {
+            assert_eq!(sizes(unset), 8 * MIB..64 * MIB, "{unset:?}");
         }
-        assert!(matches!(
-            hint(Some("performance")),
-            MemoryHints::Performance
-        ));
-        assert!(matches!(
-            hint(Some(" memory-usage ")),
-            MemoryHints::MemoryUsage
-        ));
-        let range = |value| match hint(Some(value)) {
-            MemoryHints::Manual {
-                suballocated_device_memory_block_size: sizes,
-            } => Some((sizes.start / MIB, sizes.end / MIB)),
-            _ => None,
-        };
-        assert_eq!(range("16-128"), Some((16, 128)));
-        assert_eq!(range("64 - 64"), Some((64, 64)));
-        assert_eq!(range("0-64"), None);
-        assert_eq!(range("64"), None);
+        assert_eq!(block_sizes_from_env_value(None), 8 * MIB..64 * MIB);
+        assert_eq!(sizes("performance"), 128 * MIB..256 * MIB);
+        assert_eq!(sizes("16-128"), 16 * MIB..128 * MIB);
+        assert_eq!(sizes("64 - 64"), 64 * MIB..64 * MIB);
     }
 
     /// A device whose allocator makes blocks of 4 MiB at most.

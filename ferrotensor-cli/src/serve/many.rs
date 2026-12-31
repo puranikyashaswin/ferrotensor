@@ -31,6 +31,8 @@ const PROMPT_CHUNK: usize = 1024;
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
+/// More than a driver was seen to add to the size of a buffer (16 bytes).
+const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +80,18 @@ impl MemPlan {
     }
 }
 
+/// Bytes the allocator takes for a cache of `n` positions, of so many bytes in each layer. As many
+/// whole buffers as fit share a `block`, or the half that memory the host can see gets.
+fn solo_held(layers: &[u64], block: u64, n: usize) -> u64 {
+    let share = |one: u64, block: u64| match block / (one + ADDED_BY_DRIVER) {
+        0 => one.max(block),
+        fit => block.div_ceil(fit),
+    };
+    let buffers = layers.iter().filter(|_| n > 0).map(|l| l / 2 * n as u64);
+    let held = buffers.map(|one| 2 * share(one, block).max(share(one, block / 2)));
+    held.sum()
+}
+
 /// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
 #[expect(clippy::too_many_arguments, reason = "memory budget inputs")]
 fn plan_memory(
@@ -85,12 +99,14 @@ fn plan_memory(
     weights: u64,
     copies: u64,
     want: Option<u64>,
-    kv_tok: u64,
+    held: &dyn Fn(usize) -> u64,
     ctx: usize,
     shared: bool,
     assumed: bool,
 ) -> MemPlan {
-    let max_solo = (ctx as u64).saturating_mul(kv_tok);
+    let max_solo = held(ctx);
+    let sizes = || (0..=ctx).step_by(PAGE);
+    let fits = |bytes| sizes().take_while(|&n| held(n) <= bytes).last();
     let rem = free.saturating_sub(weights + copies);
     let reserve = (768 * MIB).min(rem / 4);
     let usable = rem - reserve;
@@ -99,8 +115,8 @@ fn plan_memory(
     let kv = usable - pool;
     let p_cap = want.map_or_else(|| kv - (kv / 3).min(max_solo), |w| w.min(kv));
     let s_cap = (kv - p_cap).min(max_solo);
-    let solo_pos = s_cap.checked_div(kv_tok).unwrap_or(0) as usize;
-    let solo = (solo_pos as u64).saturating_mul(kv_tok);
+    let solo_pos = fits(s_cap).unwrap_or(0);
+    let solo = held(solo_pos);
     let pages = p_cap + u64::from(want.is_none()) * (s_cap - solo);
     MemPlan {
         weights,
@@ -110,7 +126,7 @@ fn plan_memory(
         pool,
         reserve,
         solo_pos,
-        solo_pos_without_pages: (pages + solo).checked_div(kv_tok).unwrap_or(0) as usize,
+        solo_pos_without_pages: fits(pages + solo).unwrap_or(0),
     }
 }
 
@@ -138,8 +154,10 @@ fn open_cache(
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
     let (eng, g) = (&base.engine, &base.ctx);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
-    let (copies, kv_tok) = (model.paged_split_copy_bytes(), solo_tok(&sh, f16, ok));
-    let plan = plan_memory(free, weights, copies, want, kv_tok, ctx, shared, assumed);
+    let layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
+    let (copies, block) = (model.paged_split_copy_bytes(), g.largest_block());
+    let held = |n| solo_held(&layers, block, n);
+    let plan = plan_memory(free, weights, copies, want, &held, ctx, shared, assumed);
     let (mr, mo) = step_row_limits(model, &sh, g);
     let lim = CacheLimits {
         bytes: plan.pages,
@@ -1163,9 +1181,45 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_counts_the_blocks_of_a_single_cache() {
+        // Qwen3-8B: 36 layers of 4,096 bytes a position in f16.
+        let held = |n| solo_held(&[4096; 36], 64 * MIB, n);
+        let plan = |want| plan_memory(40 << 30, 0, 0, want, &held, 40_960, false, false);
+        let caches = plan(None).pages + plan(None).solo;
+        let (half, whole) = ((16_256, 2304 * MIB), (32_768, 4608 * MIB));
+        let sizes = [16_384, 16_385, 23_275, 32_768, 32_769];
+        for (n, planned) in sizes.into_iter().zip([half, half, half, whole, whole]) {
+            let p = plan(Some(caches - n * 147_456));
+            assert_eq!((p.solo_pos, p.solo), planned, "{n}");
+            assert!(p.total() <= 40 << 30 && p.solo <= n * 147_456);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_single_cache_takes_no_more_than_its_plan() {
+        let (base, model) = tiny_model("blocks");
+        let tok = solo_tok(&model.layer_shapes().unwrap(), false, |_| false);
+        let taken = || {
+            base.ctx.synchronize();
+            let view = base.ctx.allocator_view().unwrap_or_default();
+            view.reserved_bytes - view.empty_block_bytes
+        };
+        // First while the few weights leave the blocks small, then after they have grown.
+        for fill in [0, 24] {
+            let small = |_| UnifiedTensor::empty_unpooled(&base.ctx, &[3 << 18], DType::FP32);
+            let (_small, before) = ((0..fill).map(small).collect::<Vec<_>>(), taken());
+            let n = (34 * MIB / tok) as usize;
+            let _cache = DecodeCache::new(&base, &model, n, KvCacheDtype::F32).unwrap();
+            assert!(taken() - before <= solo_held(&[tok], base.ctx.largest_block(), n));
+        }
+    }
+
+    #[test]
     fn memory_plan_fits_budget() {
         let (g, m) = (1u64 << 30, MIB);
-        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, 192 << 10, 8192, sh, a);
+        let held = |n| n as u64 * (192 << 10);
+        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, &held, 8192, sh, a);
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
             let p = pm(f, 3260 * m, None, sh != 0, false);
             assert!(p.total() <= f && p.pages > 0 && p.pool > 0 && p.reserve > 0);
@@ -1191,7 +1245,8 @@ mod tests {
     #[test]
     fn startup_notes_reflect_budget_source() {
         let g = 1_000_000_000u64;
-        let p = plan_memory(8 * g, 3 * g, 0, Some(g), 192 << 10, 4096, false, false);
+        let held = |n| n as u64 * (192 << 10);
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
         let na = p.notes(Some(8 * g), 1024, 4096, true);
         let np = p.notes(Some(8 * g), 1024, 4096, false);
         assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
