@@ -98,6 +98,12 @@ pub trait PagedModel {
         Vec::new()
     }
 
+    /// The token that stands in [`StateSpan::prev_tokens`] for those before the first of a
+    /// sequence, for a model whose layers hash the tokens before a step.
+    fn pad_token(&self) -> u32 {
+        0
+    }
+
     /// The logits of the rows `outputs` of a step whose tokens are `ids`
     /// (`[outputs.len(), vocab]` or `[1, outputs.len(), vocab]`; ignored when
     /// `outputs` is empty). The keys and values of every row join the cache.
@@ -465,6 +471,8 @@ pub struct CacheLimits {
 /// Many conversations with one model, whose keys and values share a cache.
 pub struct Conversations {
     cache: PagedCache,
+    /// [`PagedModel::pad_token`] of its model.
+    pad_token: u32,
     book: PageBook,
     limits: CacheLimits,
     /// The most pages of each pool.
@@ -615,6 +623,7 @@ impl Conversations {
         let limits = CacheLimits { context, ..limits };
         Ok(Self {
             cache,
+            pad_token: model.pad_token(),
             book,
             limits,
             caps,
@@ -718,12 +727,15 @@ impl Conversations {
             let [from, to] = sequence
                 .states()
                 .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
+            let before = |n: usize| {
+                let at = sequence.len().checked_sub(n);
+                at.map_or(self.pad_token, |at| sequence.ids()[at])
+            };
             Ok(StateSpan {
                 rows,
                 from: (!sequence.is_empty()).then_some(from),
                 to,
-                // For layers that hash the tokens before a step; no model here has one.
-                prev_tokens: [0; 2],
+                prev_tokens: [before(2), before(1)],
             })
         };
         let spans = parts.iter().map(span).collect::<Result<Vec<_>, _>>()?;
@@ -998,7 +1010,7 @@ impl Conversations {
 mod tests {
     use super::{
         check_row_binding, resolve_paged_cache_dtype, CacheLimits, Conversations, LayerShape,
-        PagedModel, Part, Step, Wanted,
+        PagedModel, Part, Sequence, StateShape, Step, Wanted,
     };
     use ferrotensor_autograd::Tensor;
     use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
@@ -1319,5 +1331,106 @@ mod tests {
         );
         assert!(big_cache.advance(&mut big_seq, &prompt).is_err());
         big_cache.finish(big_seq);
+    }
+
+    /// Keeps a state and notes what each step says of the tokens before its rows.
+    struct HashingModel {
+        ctx: Arc<WgpuContext>,
+        seen: std::sync::Mutex<Vec<[u32; 2]>>,
+    }
+
+    impl PagedModel for HashingModel {
+        fn device(&self) -> &Arc<WgpuContext> {
+            &self.ctx
+        }
+
+        fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+            Ok(vec![LayerShape {
+                heads: 1,
+                kv_heads: 1,
+                head_dim: 8,
+                window: None,
+                device: 0,
+                draft: false,
+                page_aux_f32: 0,
+                aux_group_tokens: 0,
+            }])
+        }
+
+        fn state_shapes(&self) -> Vec<StateShape> {
+            vec![StateShape { values: [4, 4] }]
+        }
+
+        fn pad_token(&self) -> u32 {
+            99
+        }
+
+        fn forward_step(
+            &self,
+            _: &ComputeEngine,
+            ids: &[u32],
+            step: Step<'_>,
+            _: &[u32],
+        ) -> Result<Tensor, String> {
+            let spans = step.state(0)?.rows.spans();
+            let mut seen = self.seen.lock().unwrap();
+            seen.extend(spans.iter().map(|span| span.prev_tokens));
+            let out = UnifiedTensor::zeros(&self.ctx, &[ids.len(), 1]);
+            Ok(Tensor::frozen(self.ctx.clone(), out))
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_names_the_two_tokens_before_the_rows_of_each_sequence() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let model = HashingModel {
+            ctx,
+            seen: std::sync::Mutex::default(),
+        };
+        let limits = CacheLimits {
+            bytes: 1 << 20,
+            context: 64,
+            chunk: 64,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let mut cache = Conversations::new(&model, &engine, limits).unwrap();
+        let prompts = [[1, 2, 3, 4, 5], [11, 12, 13, 14, 15]];
+        let [mut a, mut b] = prompts.map(|p| cache.begin(&engine, &p, 8).unwrap().sequence);
+        let step = |cache: &mut Conversations, parts: &mut [(&mut Sequence, &[u32])]| {
+            let mut run: Vec<Part<'_>> = parts
+                .iter_mut()
+                .map(|(sequence, ids)| Part {
+                    sequence,
+                    ids,
+                    logits: Wanted::Last,
+                })
+                .collect();
+            cache.run(&model, &engine, &mut run).unwrap();
+            for (sequence, ids) in parts {
+                cache.advance(sequence, ids).unwrap();
+            }
+            std::mem::take(&mut *model.seen.lock().unwrap())
+        };
+        // Before the first token, after one, and after more, in either order.
+        assert_eq!(
+            step(&mut cache, &mut [(&mut a, &[1]), (&mut b, &[11, 12, 13])]),
+            [[99, 99], [99, 99]]
+        );
+        assert_eq!(
+            step(&mut cache, &mut [(&mut b, &[14]), (&mut a, &[2, 3])]),
+            [[12, 13], [99, 1]]
+        );
+        // The next turn of a kept sequence goes on after the tokens that it has.
+        cache.keep(&engine, &a);
+        cache.finish(a);
+        let mut a = cache.begin(&engine, &prompts[0], 8).unwrap().sequence;
+        assert_eq!(a.len(), 3);
+        assert_eq!(
+            step(&mut cache, &mut [(&mut a, &[4, 5]), (&mut b, &[15])]),
+            [[2, 3], [13, 14]]
+        );
     }
 }
