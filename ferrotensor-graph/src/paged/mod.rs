@@ -52,9 +52,6 @@ pub struct LayerShape {
     /// Optional auxiliary `f32` values stored per 128-token page alongside K and V;
     /// `0` when unused.
     pub page_aux_f32: usize,
-    /// Number of tokens represented by one auxiliary group inside a page;
-    /// `0` when `page_aux_f32 == 0`.
-    pub aux_group_tokens: usize,
 }
 
 impl LayerShape {
@@ -1156,7 +1153,6 @@ mod tests {
                 device: 0,
                 draft: false,
                 page_aux_f32: 0,
-                aux_group_tokens: 0,
             }])
         }
 
@@ -1341,7 +1337,6 @@ mod tests {
                 device: 0,
                 draft: false,
                 page_aux_f32: 0,
-                aux_group_tokens: 0,
             }])
         }
 

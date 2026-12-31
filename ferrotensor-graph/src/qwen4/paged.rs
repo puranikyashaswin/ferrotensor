@@ -510,7 +510,6 @@ impl GatedAttention {
         let mut shape = self.attention.shape();
         if let Some(Indexer { shape: ix, .. }) = &self.indexer {
             shape.page_aux_f32 = PAGE / ix.group * ix.head_dim;
-            shape.aux_group_tokens = ix.group;
         }
         shape
     }
