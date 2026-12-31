@@ -2052,6 +2052,10 @@ client left while it waited in the queue is skipped. A client that closes only
 its sending side after the request counts as gone too, so keep the connection
 open until the answer arrives (`curl` does).
 
+A client that is alone writes a little faster on the contiguous cache. A prompt
+that lacks more than 1,024 tokens there can run on the pages, which take long
+ones in faster.
+
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.
 `--max-context N` (default 4096) is the context length of a model whose
