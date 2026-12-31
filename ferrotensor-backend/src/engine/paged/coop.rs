@@ -149,11 +149,6 @@ mod tests {
         engine
     }
 
-    fn named(ctx: &mut WgpuContext, name: &str) {
-        ctx.profile.name = name.to_owned();
-        ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
-    }
-
     #[test]
     #[ignore = "needs a GPU"]
     fn long_spans_get_what_the_kernel_of_a_page_and_a_row_gives() {
@@ -177,11 +172,11 @@ mod tests {
                     block: false,
                 }
             });
-            let mut table = |card| {
-                named(&mut ctx, card);
+            let mut table = |matrices| {
+                ctx.profile.coop_geometry = matrices;
                 PagedRows::in_passes(&ctx, &spans, window, (4, d), 150).unwrap()
             };
-            let (others, rows) = (table("another card"), table("NVIDIA H100 NVL"));
+            let (others, rows) = (table(CoopGeometry::None), table(CoopGeometry::Tile16x16));
             assert!(others.long_pages.is_none() && others.passes.len() < rows.passes.len());
             let shape = [9, kv_heads, PAGE, d];
             let size = shape.iter().product();
@@ -242,7 +237,7 @@ mod tests {
     fn a_refused_kernel_is_no_failed_check() {
         let mut ctx = pollster::block_on(WgpuContext::new());
         let engine = engine(&ctx);
-        named(&mut ctx, "NVIDIA H100 NVL");
+        ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
         let check = |d| pollster::block_on(engine.coop_paged_check(&ctx, d)).unwrap();
         for d in [64, 128] {
             let got = check(d).unwrap();

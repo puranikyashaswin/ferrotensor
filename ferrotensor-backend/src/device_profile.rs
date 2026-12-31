@@ -184,11 +184,12 @@ impl DeviceProfile {
         matches!(self.device_type, wgpu::DeviceType::DiscreteGpu)
     }
 
-    /// Whether attention of 32 rows and more over the pages of a cache runs on cooperative
-    /// matrices (paged_coop.wgsl): only on a card where that was timed.
+    /// Whether attention of 32 rows and more over the pages of a cache can run on cooperative
+    /// matrices (paged_coop.wgsl). It took 9 to 61 percent of the time on an H100 NVL, an L40S and
+    /// an A10G.
     #[must_use]
     pub fn attends_long_spans_on_matrices(&self) -> bool {
-        self.coop_geometry == CoopGeometry::Tile16x16 && self.name == "NVIDIA H100 NVL"
+        self.coop_geometry == CoopGeometry::Tile16x16
     }
 
     /// Workgroup count used by split-K heuristics to saturate this device class.
@@ -299,8 +300,8 @@ mod tests {
         assert_eq!(p.fill_target_workgroups(), 160);
         assert_eq!(p.recommended_kv_dtype(), DType::FP16);
         assert!(p.attends_long_spans_on_matrices());
-        let name = "NVIDIA A10G".to_owned();
-        assert!(!DeviceProfile { name, ..p }.attends_long_spans_on_matrices());
+        let coop_geometry = CoopGeometry::Tile8x8;
+        assert!(!DeviceProfile { coop_geometry, ..p }.attends_long_spans_on_matrices());
     }
 
     #[test]

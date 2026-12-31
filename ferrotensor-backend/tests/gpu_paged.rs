@@ -240,7 +240,7 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
         ((6, 2, 20), 5, 16, None),
     ] {
         // Long spans once on the kernel of a page and a row, then on cooperative matrices, on a
-        // card that has them for this.
+        // card that has them.
         for (f16, coop) in [(false, false), (true, false), (true, true)] {
             if coop && !has_coop {
                 continue;

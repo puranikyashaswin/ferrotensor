@@ -106,7 +106,7 @@ pub struct PagedRows {
     /// The rows and then the pages they see (see paged_attention.wgsl).
     table: UnifiedTensor,
     passes: Vec<Pass>,
-    /// The pages of the long spans, on a card that attends them on cooperative matrices.
+    /// The pages of the long spans, on a card with 16x16 cooperative matrices.
     long_pages: Option<UnifiedTensor>,
     /// Per-sequence spans as passed to [`Self::new`].
     spans: Vec<PagedRowSpan>,

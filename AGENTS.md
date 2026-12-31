@@ -542,11 +542,11 @@ short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
 On a GPU whose adapter offers 16x16x16 f16 cooperative matrices with f32
 accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
-attention of head size 64 with at least 32 query rows runs on them too. On an
-H100 NVL, the only card where it was timed, so does attention over the pages of
-the cache that `serve` keeps for many clients: 32 rows and more of one
-conversation, heads of 64 or 128 and an f16 cache, with its queries and softmax
-weights as the sum of two f16 values. LoRA's thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
+attention of head size 64 with at least 32 query rows runs on them too. So does
+attention over the pages of the cache that `serve` keeps for many clients: 32
+rows and more of one conversation, heads of 64 or 128 and an f16 cache, with its
+queries and softmax weights as the sum of two f16 values. LoRA's thin matmuls
+stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
 vendor 0x10de) and off on every other adapter: Metal, DX12, software
 rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
