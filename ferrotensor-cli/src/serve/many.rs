@@ -31,9 +31,10 @@ const PROMPT_CHUNK: usize = 1024;
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
-/// How many times longer than the pages the single cache takes for a token of a long prompt: 4.2
-/// measured with Qwen3-8B on an H100, 1,500 tokens added to 10,000.
-const SINGLE_COSTS: usize = 4;
+/// The pages take a prompt of which they lack at most this many times what the single cache lacks.
+/// They read a token of a long one 4.2 times faster (Qwen3-8B on an H100, 1,500 tokens added to
+/// 10,000); what is left of that pays for the slower words of the reply.
+const SINGLE_COSTS: usize = 3;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
 /// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (same model and GPU).
 const SINGLE_PIECES: usize = 3;
@@ -1438,7 +1439,7 @@ mod tests {
         // Three pieces are 96 tokens here. The template takes 50, 33 of them after the message.
         let ask = |s: &TestServer, n| {
             s.counters.slow.store(n != 174, Relaxed);
-            let said = content(&exchange(s.addr, &"za".repeat(190)[..n], 12).1);
+            let said = content(&exchange(s.addr, &"za".repeat(140)[..n], 12).1);
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
         let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
@@ -1446,8 +1447,8 @@ mod tests {
         // At most three are missing: nothing is there yet, all of it, and three turns on.
         let alone = [46, 46, 109, 172, 173].map(|n| ask(&turns, n));
         assert!(alone.iter().all(|(_, on_pages)| !on_pages));
-        // Far into the conversation too when 97 tokens are missing there and 413 on the pages.
-        let far = [236, 299, 363].map(|n| ask(&turns, n));
+        // Far into the conversation too when 97 tokens are missing there and 323 on the pages.
+        let far = [209, 273].map(|n| ask(&turns, n));
         assert!(far.iter().all(|(_, on_pages)| !on_pages));
         // Three and a token are missing: on the pages, with the same words.
         assert!(ask(&start("long"), 47).1 && !ask(&jump, 46).1 && !ask(&jump, 109).1);
