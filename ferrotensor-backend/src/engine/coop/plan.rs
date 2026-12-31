@@ -677,9 +677,9 @@ pub(super) fn plan_fused(
 /// [`first_start`](super::first_start)).
 // Sums of a step's products of SmolLM2 135M and 1.7B, Qwen2.5 0.5B and Qwen3 8B against
 // `plan` (31 December 2026): 2 to 16 rows 1 to 15% less on an A10G and an L40S; 17 to 32
-// rows 7 to 37% less on an H100 NVL, and up to 9% more on the other two. More than 256 rows on
+// rows 6 to 37% less on an H100 NVL, and up to 9% more on the other two. More than 256 rows on
 // an H100 NVL: Qwen3 8B 21 to 47% less, SmolLM2 1.7B 23 to 32%; the weights of the other two are
-// narrower, and up to 69% slower on that tile.
+// narrower, and up to 69% slower on that tile. An A10G takes up to 49% longer with it.
 pub(super) fn plan_timed(
     dims: (u32, u32, u32),
     target: u32,

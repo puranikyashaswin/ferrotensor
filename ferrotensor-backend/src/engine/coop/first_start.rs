@@ -38,8 +38,8 @@ const WARM_UP: Duration = Duration::from_millis(500);
 
 /// The card needs many workgroups when they take less than this share of the
 /// time of few.
-// At rest an H100 NVL took 0.46 to 0.50 of it, an A10G 1.40 and an L40S 1.20; beside
-// another program 0.46 to 0.70, 1.22 and more, 1.09 and more (31 December 2026).
+// At rest an H100 NVL took 0.45 to 0.49 of it, an A10G 1.41 and an L40S 1.20; beside
+// another program at most 0.65, at least 1.17 and at least 1.09 (31 December 2026).
 const MANY_BELOW: f64 = 0.8;
 
 /// How far the middle round of a kernel may lie above its fastest one.
