@@ -14,13 +14,19 @@ mod support;
 mod texts;
 
 use common::Gpu;
-use ferrotensor_backend::PAGE;
-use ferrotensor_graph::qwen4::{DirSource, Qwen4Error, Qwen4PagedModel, Qwen4PagedOptions};
+use ferrotensor_backend::q4::{self, Q4Group};
+use ferrotensor_backend::{q8, DType, ExpertEncoding, PAGE};
+use ferrotensor_graph::paged::{PagedModel, Part, Wanted};
+use ferrotensor_graph::qwen4::{
+    DirSource, Qwen4Error, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source, RawExperts,
+};
+use ferrotensor_loader::q4pack::Q4Rows;
+use ferrotensor_loader::q8side::Q8Rows;
 use ferrotensor_loader::qwen4_config::Qwen4Config;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use texts::{
-    assert_near, expected, logits, on_each_product, side_by_side_and_from_kept_places,
+    assert_near, cache, expected, logits, on_each_product, side_by_side_and_from_kept_places,
     the_last_row_or_none_as_asked, F32_BOUND, TOKENS, VOCAB,
 };
 
@@ -37,6 +43,131 @@ fn config(dir: &Path) -> Qwen4Config {
 fn load(gpu: &Gpu, dir: &Path, options: Qwen4PagedOptions) -> Result<Qwen4PagedModel, Qwen4Error> {
     let source = Arc::new(DirSource::open(dir).unwrap());
     Qwen4PagedModel::load(gpu.ctx.clone(), &gpu.engine, config(dir), source, options)
+}
+
+type Change = Box<dyn Fn(&str, &mut Vec<f32>) + Send + Sync>;
+
+/// The checkpoint of the reduced model, handed out in another way.
+struct Changed {
+    base: DirSource,
+    /// Bits of the weights that a pack or a sidecar has in 4 or 8 of them, or 0.
+    bits: usize,
+    /// What becomes of the values of a tensor, by its name.
+    change: Change,
+    /// What becomes of the name that is asked for.
+    rename: fn(&str) -> &str,
+}
+
+impl Changed {
+    fn new(dir: &Path) -> Self {
+        Self {
+            base: DirSource::open(dir).unwrap(),
+            bits: 0,
+            change: Box::new(|_, _| ()),
+            rename: |name| name,
+        }
+    }
+
+    /// The model with the weights in f32 that are not in fewer bits.
+    fn load(self, gpu: &Gpu, config: Qwen4Config) -> Qwen4PagedModel {
+        let options = whole(false);
+        Qwen4PagedModel::load(
+            gpu.ctx.clone(),
+            &gpu.engine,
+            config,
+            Arc::new(self),
+            options,
+        )
+        .unwrap()
+    }
+
+    /// Whether a pack has `name` in 4 bits, as `KEPT` of the script says.
+    fn is_packed(name: &str) -> bool {
+        let kept = [
+            "mlp.gate.",
+            "shared_expert_gate.",
+            "hyper_connection",
+            "in_proj_a.",
+            "in_proj_b.",
+            "indexer.",
+            "conv1d.",
+            "ngram_embedding.",
+        ];
+        name.contains(".layers.") && !kept.iter().any(|part| name.contains(part))
+    }
+}
+
+/// The largest group that divides a row, as the writer of a pack takes it.
+fn group_of(cols: usize) -> Q4Group {
+    let size = [64, 32, 16].into_iter().find(|g| cols.is_multiple_of(*g));
+    Q4Group::new(size.unwrap()).unwrap()
+}
+
+impl Qwen4Source for Changed {
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.base.shape((self.rename)(name))
+    }
+
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+        let mut values = self.base.tensor((self.rename)(name))?;
+        (self.change)(name, &mut values);
+        Ok(values)
+    }
+
+    fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+        let cols = self.shape(name).unwrap()[1];
+        Ok(self.tensor(name)?[first * cols..(first + count) * cols].to_vec())
+    }
+
+    fn q4_rows(&self, name: &str, first: usize, rows: usize) -> Result<Option<Q4Rows>, Qwen4Error> {
+        let shape = self.shape(name).unwrap();
+        if self.bits != 4 || shape.len() != 2 || !Self::is_packed(name) {
+            return Ok(None);
+        }
+        let (cols, group) = (shape[1], group_of(shape[1]));
+        let words = q4::quantize_rows(&self.rows(name, first, rows)?, rows, cols, group).unwrap();
+        let group = group.size();
+        Ok(Some(Q4Rows {
+            words,
+            rows,
+            cols,
+            group,
+        }))
+    }
+
+    fn q8_rows(&self, name: &str, first: usize, rows: usize) -> Result<Option<Q8Rows>, Qwen4Error> {
+        let shape = self.shape(name).unwrap();
+        if self.bits != 8 || shape.len() != 2 || !Self::is_packed(name) {
+            return Ok(None);
+        }
+        let cols = shape[1];
+        let words = q8::quantize_rows(&self.rows(name, first, rows)?, rows, cols).unwrap();
+        Ok(Some(Q8Rows { words, rows, cols }))
+    }
+
+    fn expert(&self, layer: usize, expert: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+        self.base.expert(layer, expert)
+    }
+
+    fn raw_experts(&self) -> Option<RawExperts> {
+        let entry_bytes = ExpertEncoding::Q4 { group: 64 }.slot_bytes(64, 64);
+        (self.bits == 4).then_some(RawExperts {
+            group: 64,
+            entry_bytes,
+        })
+    }
+
+    fn expert_raw(&self, layer: usize, expert: usize, buf: &mut [u8]) -> Result<(), Qwen4Error> {
+        let (gate_up, down) = self.expert(layer, expert)?;
+        let (gate, up) = gate_up.split_at(gate_up.len() / 2);
+        let section = ExpertEncoding::q4_section_bytes(64, 64, 64);
+        for (out, part) in buf.chunks_mut(section).zip([gate, up, &down]) {
+            let words = q4::quantize_rows(part, 64, 64, group_of(64)).unwrap();
+            let bytes: &[u8] = bytemuck::cast_slice(&words);
+            out[..bytes.len()].copy_from_slice(bytes);
+        }
+        Ok(())
+    }
 }
 
 /// Room for the whole texts, with weights in f32 or f16.
@@ -105,6 +236,10 @@ fn a_model_for_short_texts_has_no_indexer_and_gives_the_same() {
         positions,
     };
     let (want, model) = (expected(&dir), load(&gpu, &dir, options).unwrap());
+    let shapes = model.layer_shapes().unwrap();
+    assert!(shapes.iter().all(|shape| shape.page_aux_f32 == 0));
+    // The cache takes no longer sequence than the model was loaded for.
+    assert_eq!(cache(&gpu, &model, DType::FP32).limits().context, positions);
     let got = logits(&gpu, &model, &want.ids[0][..positions], 20);
     let label = format!("{positions} tokens without an indexer");
     assert_near(
@@ -113,4 +248,260 @@ fn a_model_for_short_texts_has_no_indexer_and_gives_the_same() {
         &want.logits[0][..positions * VOCAB],
         F32_BOUND,
     );
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn weights_in_4_bits_give_what_the_reference_gives_for_the_decoded_ones() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let (gpu, want) = (common::gpu(), expected(&dir));
+    let packed = Changed {
+        bits: 4,
+        ..Changed::new(&dir)
+    };
+    let model = packed.load(&gpu, config(&dir));
+    on_each_product(&gpu, |products, bound| {
+        let got = logits(&gpu, &model, &want.ids[0], 40);
+        assert_near(&format!("4 bits, {products}"), &got, &want.logits_q4, bound);
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn weights_in_8_bits_give_what_the_decoded_ones_give() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    if !gpu.engine.q8_available(&gpu.ctx) {
+        eprintln!("skipped: this device has no 8-bit kernel");
+        return;
+    }
+    gpu.engine.set_coop_routed(false);
+    // A sidecar gives the decoded values where it is asked for values.
+    let source = |bits: usize| {
+        let shapes = DirSource::open(&dir).unwrap();
+        let change = move |name: &str, values: &mut Vec<f32>| {
+            let shape = shapes.shape(name).unwrap();
+            let (&[rows, cols], true) = (&shape[..], Changed::is_packed(name)) else {
+                return;
+            };
+            let words = q8::quantize_rows(values, rows, cols).unwrap();
+            let by_input = q8::dequantize(&words, cols, rows);
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = by_input[(i % cols) * rows + i / cols];
+            }
+        };
+        let change = Box::new(change);
+        Changed {
+            bits,
+            change,
+            ..Changed::new(&dir)
+        }
+    };
+    let ids = &expected(&dir).ids[0][..90];
+    let want = logits(&gpu, &source(0).load(&gpu, config(&dir)), ids, 90);
+    let want: Vec<f64> = want.into_iter().map(f64::from).collect();
+    let got = logits(&gpu, &source(8).load(&gpu, config(&dir)), ids, 90);
+    assert_near("8 bits", &got, &want, F32_BOUND);
+}
+
+/// The reference has n-grams of up to 3 tokens. The same table serves those of 2 with twice
+/// the heads; a step then looks back at one token, not two.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn n_grams_of_two_tokens_go_on_from_one_step_to_the_next() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let config = Qwen4Config {
+        ngram_size: 2,
+        heads_per_ngram: 16,
+        ..config(&dir)
+    };
+    let model = Changed::new(&dir).load(&gpu, config);
+    let ids = &expected(&dir).ids[0][..40];
+    let whole = logits(&gpu, &model, ids, 40).into_iter().map(f64::from);
+    let whole: Vec<f64> = whole.collect();
+    assert_near(
+        "n-grams of 2",
+        &logits(&gpu, &model, ids, 1),
+        &whole,
+        F32_BOUND,
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_token_outside_the_vocabulary_is_refused() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let model = load(&gpu, &dir, whole(true)).unwrap();
+    let mut cache = cache(&gpu, &model, DType::FP32);
+    let ids = [1, VOCAB as u32];
+    let mut sequence = cache.begin(&gpu.engine, &ids, 2).unwrap().sequence;
+    let mut parts = [Part {
+        sequence: &mut sequence,
+        ids: &ids,
+        logits: Wanted::Last,
+    }];
+    let refused = cache.run(&model, &gpu.engine, &mut parts);
+    let err = refused.expect_err("there is no token 300");
+    assert!(err.contains("outside vocabulary"), "{err}");
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_tied_head_is_the_token_table() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let tied = Qwen4Config {
+        tie_word_embeddings: true,
+        ..config(&dir)
+    };
+    let named = Changed {
+        rename: |name| match name {
+            "lm_head.weight" => "model.embed_tokens.weight",
+            name => name,
+        },
+        ..Changed::new(&dir)
+    };
+    let ids = [5, 6, 7, 8];
+    let want = logits(&gpu, &named.load(&gpu, config(&dir)), &ids, 4);
+    let got = logits(&gpu, &Changed::new(&dir).load(&gpu, tied), &ids, 4);
+    assert_eq!(got, want);
+}
+
+/// A token whose hidden state is not a number spoils its own logits and those of every
+/// later token, also where the indexer chooses: it does not leave the keys of that token
+/// out and go on as if nothing had happened.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_value_that_is_no_number_reaches_the_logits() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let mut ids = expected(&dir).ids[1].clone();
+    ids.iter_mut().filter(|id| **id == 7).for_each(|id| *id = 8);
+    ids[90] = 7;
+    let spoiled = Changed {
+        change: Box::new(|name, values| {
+            if name == "model.embed_tokens.weight" {
+                values[7 * 64..8 * 64].fill(f32::NAN);
+            }
+        }),
+        ..Changed::new(&dir)
+    };
+    let got = logits(&gpu, &spoiled.load(&gpu, config(&dir)), &ids, 50);
+    for (place, row) in got.chunks(VOCAB).enumerate() {
+        let spoiled = row.iter().filter(|v| v.is_nan()).count();
+        let want = if place < 90 { 0 } else { VOCAB };
+        assert_eq!(spoiled, want, "place {place}");
+    }
+}
+
+/// A checkpoint whose tensors can be named and measured but not read.
+struct Sealed(DirSource, fn(&str, Vec<usize>) -> Option<Vec<usize>>, usize);
+
+impl Qwen4Source for Sealed {
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.1(name, self.0.shape(name)?)
+    }
+
+    fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+        Err(Qwen4Error(format!("{name} was read")))
+    }
+
+    fn rows(&self, name: &str, _: usize, _: usize) -> Result<Vec<f32>, Qwen4Error> {
+        self.tensor(name)
+    }
+
+    fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+        Err(Qwen4Error("an expert was read".to_string()))
+    }
+
+    fn raw_experts(&self) -> Option<RawExperts> {
+        let entry_bytes = self.2;
+        (entry_bytes > 0).then_some(RawExperts {
+            group: 64,
+            entry_bytes,
+        })
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn what_a_step_does_not_do_is_refused_before_a_weight_is_read() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    type Shapes = fn(&str, Vec<usize>) -> Option<Vec<usize>>;
+    let refusal = |set: fn(&mut Qwen4Config), positions: usize, shapes: Shapes, entry: usize| {
+        let mut config = config(&dir);
+        set(&mut config);
+        let source = Arc::new(Sealed(DirSource::open(&dir).unwrap(), shapes, entry));
+        let options = Qwen4PagedOptions {
+            f16_weights: true,
+            positions,
+        };
+        let (ctx, engine) = (gpu.ctx.clone(), &gpu.engine);
+        let model = Qwen4PagedModel::load(ctx, engine, config, source, options);
+        model.err().expect("nothing can be read").0
+    };
+    let all: Shapes = |_, shape| Some(shape);
+    let says = |error: String, what: &str| assert!(error.contains(what), "{what}: {error}");
+    // Nothing to refuse: the first weight is read.
+    says(refusal(|_| (), 300, all, 0), "was read");
+    says(refusal(|_| (), 0, all, 0), "sequences of 0 positions");
+    says(refusal(|_| (), 4097, all, 0), "made for 1 to 4096");
+    says(refusal(|c| c.ngram_size = 4, 300, all, 0), "ngram_size 4");
+    says(
+        refusal(|c| c.ple_conv_taps = 99, 300, all, 0),
+        "convolution",
+    );
+    says(refusal(|c| c.linear_key_dim = 7, 300, all, 0), "key");
+    says(
+        refusal(|c| c.head_dim = 1024, 300, all, 0),
+        "attention over pages",
+    );
+    says(refusal(|c| c.top_k = 0, 300, all, 0), "experts");
+    says(
+        refusal(|c| c.indexer.group = 3, 300, all, 0),
+        "whole groups",
+    );
+    says(refusal(|_| (), 300, all, 5), "takes 5 bytes");
+    let gone: Shapes = |name, shape| (name != "model.layers.4.mlp.gate.weight").then_some(shape);
+    says(
+        refusal(|_| (), 300, gone, 0),
+        "model.layers.4.mlp.gate.weight is missing",
+    );
+    let turned: Shapes = |name, mut shape| {
+        if name == "model.layers.0.linear_attn.out_proj.weight" {
+            shape[0] += 1;
+        }
+        Some(shape)
+    };
+    says(
+        refusal(|_| (), 300, turned, 0),
+        "out_proj.weight is [65, 64], not [64, 64]",
+    );
+    let index: Shapes = |name, shape| (!name.contains("indexer.q_layernorm")).then_some(shape);
+    says(
+        refusal(|_| (), 300, index, 0),
+        "indexer.q_layernorm.weight is missing",
+    );
+    // A model for short texts needs no indexer.
+    says(refusal(|_| (), 67, index, 0), "was read");
 }

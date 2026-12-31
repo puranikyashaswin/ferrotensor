@@ -329,8 +329,8 @@ impl Loader<'_> {
         load_hc(self.ctx, source, self.config, name, inject, (false, false))
     }
 
-    /// The projection to the vocabulary, in parts of whole tokens that one binding holds.
-    fn head(&self) -> Result<Vec<Linear>, Qwen4Error> {
+    /// The projection to the vocabulary, in parts of whole tokens of at most `most` bytes.
+    fn head(&self, most: u64) -> Result<Vec<Linear>, Qwen4Error> {
         let (vocab, hidden) = (self.config.vocab, self.config.hidden);
         let name = if self.config.tie_word_embeddings {
             "model.embed_tokens.weight"
@@ -343,12 +343,11 @@ impl Loader<'_> {
         } else {
             4 * hidden
         };
-        let binding = ComputeEngine::storage_binding_limit(self.ctx);
-        let most = usize::try_from(binding).unwrap_or(usize::MAX) / each;
+        let tokens = (usize::try_from(most).unwrap_or(usize::MAX) / each).max(1);
         (0..vocab)
-            .step_by(most.max(1))
+            .step_by(tokens)
             .map(|first| {
-                let part = first..vocab.min(first + most.max(1));
+                let part = first..vocab.min(first.saturating_add(tokens));
                 self.linear_part(name, part, hidden, None)
             })
             .collect()
@@ -691,7 +690,7 @@ impl Qwen4PagedModel {
             });
         }
         let last_streams = load.hyper_connection("model.hyper_connection_mixer", false)?;
-        let head = load.head()?;
+        let head = load.head(ComputeEngine::storage_binding_limit(&ctx))?;
         Ok(Self {
             positions: options.positions,
             embedding: Mutex::default(),
@@ -916,5 +915,154 @@ impl Loader<'_> {
         engine
             .moe_routed_rows_ready(ctx, &self.expert_slots()?, picks)
             .map_err(Qwen4Error)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::paged::{CacheLimits, Conversations, Part, Wanted};
+
+    /// A model with one layer of each kind.
+    const SMALL: &str = r#"{"model_type": "qwen4_moe_text", "vocab_size": 300, "hidden_size": 64,
+        "num_hidden_layers": 2, "layer_types": ["linear_attention", "indexed_attention"],
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32, "eos_token_id": 2,
+        "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16, "linear_value_head_dim": 16,
+        "linear_num_key_heads": 2, "linear_num_value_heads": 2, "num_experts": 4,
+        "num_experts_per_tok": 2, "moe_intermediate_size": 64, "shared_expert_intermediate_size": 64,
+        "hc_count": 4, "hc_lowrank": 16, "indexer_n_heads": 2, "indexer_head_dim": 32,
+        "indexer_budget": 64, "max_position_embeddings": 4096,
+        "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.25}}"#;
+
+    /// The tensors of [`SMALL`]; value `i` of each is `i % 97`.
+    struct Counted(Vec<super::super::TensorSpec>);
+
+    impl Qwen4Source for Counted {
+        fn shape(&self, name: &str) -> Option<Vec<usize>> {
+            let tensor = self.0.iter().find(|t| t.name == name)?;
+            Some(tensor.shape.clone())
+        }
+
+        fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
+            let shape = self.shape(name).ok_or(Qwen4Error(name.to_string()))?;
+            let len = shape.iter().product::<usize>();
+            Ok((0..len).map(|i| (i % 97) as f32).collect())
+        }
+
+        fn rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>, Qwen4Error> {
+            let cols = self.shape(name).unwrap()[1];
+            Ok(self.tensor(name)?[first * cols..(first + count) * cols].to_vec())
+        }
+
+        fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
+            Ok((vec![0.5; 2 * 64 * 64], vec![0.5; 64 * 64]))
+        }
+    }
+
+    fn small() -> (
+        Arc<WgpuContext>,
+        ComputeEngine,
+        Qwen4Config,
+        Arc<dyn Qwen4Source>,
+    ) {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let config = Qwen4Config::from_json(SMALL).unwrap();
+        let mut tensors = required_tensors(&config).unwrap();
+        tensors.extend(indexer_tensors(&config));
+        (ctx, engine, config, Arc::new(Counted(tensors)))
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn what_chooses_stays_in_f32() {
+        let (ctx, engine, config, source) = small();
+        let options = Qwen4PagedOptions {
+            f16_weights: true,
+            positions: 100,
+        };
+        let model = Qwen4PagedModel::load(ctx, &engine, config, source, options).unwrap();
+        let [Layer {
+            mixer: Mixer::Delta(delta),
+            experts,
+            ..
+        }, Layer {
+            mixer: Mixer::Attention(attention),
+            ..
+        }] = &model.layers[..]
+        else {
+            unreachable!("one layer of each kind");
+        };
+        let index = attention.indexer.as_ref().unwrap();
+        for steers in [&delta.in_ba, &index.proj] {
+            assert_eq!(steers.weight.data.dtype, DType::FP32);
+        }
+        assert_eq!(experts.router.dtype, DType::FP32);
+        // The others are in f16, as asked.
+        for wide in [&delta.in_qkv, &attention.gate, &model.head[0]] {
+            assert_eq!(wide.weight.data.dtype, DType::FP16);
+        }
+        assert_eq!(model.widest_row(), Some(4 * 64));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_head_in_parts_has_the_tokens_in_their_order() {
+        let (ctx, engine, config, source) = small();
+        let load = Loader {
+            ctx: &ctx,
+            config: &config,
+            source: &source,
+            f16: false,
+        };
+        let x = UnifiedTensor::new(&ctx, &[0.01; 64], &[1, 1, 64]);
+        let x = Tensor::frozen(ctx.clone(), x);
+        let logits = |most: u64, parts: usize| {
+            let head = load.head(most).unwrap();
+            assert_eq!(head.len(), parts);
+            let out = head_logits(&engine, &head, &x);
+            pollster::block_on(out.data.to_vec(&ctx)).unwrap()
+        };
+        // Room for 128 of the 300 rows of 64 values.
+        assert_eq!(logits(128 * 64 * 4, 3), logits(u64::MAX, 1));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn logits_that_no_buffer_holds_are_refused() {
+        let (ctx, engine, config, source) = small();
+        let options = Qwen4PagedOptions::default();
+        let mut model = Qwen4PagedModel::load(ctx, &engine, config, source, options).unwrap();
+        // As many parts as one buffer holds for the rows of a step, and one more.
+        let rows = 256;
+        let most = model.ctx.device.limits().max_buffer_size as usize / (rows * 300 * 4);
+        if most > 1 << 20 {
+            eprintln!("skipped: a buffer of this device holds {most} times the logits of a step");
+            return;
+        }
+        let part = model.head.remove(0);
+        let copy = |_| Linear::new(part.weight.clone());
+        model.head = (0..=most).map(copy).collect();
+        // Each part is one binding, not the whole.
+        assert_eq!(model.logits_width(), Some(300));
+        let limits = CacheLimits {
+            bytes: 64 << 20,
+            context: rows,
+            chunk: rows,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let mut cache = Conversations::new(&model, &engine, limits).unwrap();
+        let ids = vec![1; rows];
+        let mut sequence = cache.begin(&engine, &ids, rows).unwrap().sequence;
+        let mut parts = [Part {
+            sequence: &mut sequence,
+            ids: &ids,
+            logits: Wanted::All,
+        }];
+        let refused = cache.run(&model, &engine, &mut parts);
+        let err = refused.err().unwrap();
+        assert!(err.contains("one buffer of this device"), "{err}");
     }
 }
