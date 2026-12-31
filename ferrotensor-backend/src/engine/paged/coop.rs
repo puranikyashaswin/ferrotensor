@@ -9,6 +9,9 @@ use std::sync::{Arc, PoisonError};
 /// Rows of a span from which on the cooperative kernel takes them.
 pub(super) const MIN_ROWS: usize = 32;
 
+/// Workgroup memory of the kernel. wgpu does not hold a kernel against the device's limit.
+const WORKGROUP_BYTES: u32 = 2 * 4608 + 4 * (4352 + 128 + 256);
+
 /// The kernel for heads of `d` values, 64 or 128.
 pub(super) fn source(d: usize) -> String {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| -> String {
@@ -53,7 +56,8 @@ impl ComputeEngine {
     /// the cooperative attention of a cache in one piece is: the same environment variable,
     /// self-check and guard against overflow switch both.
     pub(super) fn paged_coop_kernel(&self, ctx: &WgpuContext, d: usize) -> Option<Arc<Kernel>> {
-        if !matches!(d, 64 | 128) || !self.coop_sixteen() || !self.flash_coop_active() {
+        let fits = WORKGROUP_BYTES <= self.small_m_max_bytes;
+        if !fits || !matches!(d, 64 | 128) || !self.coop_sixteen() || !self.flash_coop_active() {
             return None;
         }
         let build = || {
@@ -181,5 +185,7 @@ mod tests {
             let worst = off.fold(0.0, f32::max);
             assert!(worst > 0.0 && worst < 1e-3, "{d} {window:?}: {worst}");
         }
+        engine.small_m_max_bytes = 16 << 10;
+        assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
     }
 }
