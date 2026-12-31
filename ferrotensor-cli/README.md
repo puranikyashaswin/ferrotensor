@@ -2053,7 +2053,7 @@ its sending side after the request counts as gone too, so keep the connection
 open until the answer arrives (`curl` does).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
-on the pages when more than 3,072 of its tokens are missing in the contiguous
+on the pages when more than 4,096 of its tokens are missing in the contiguous
 cache and the model's heads do not have 64 values. What the pages would read again
 of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
 18,000 tokens then take 8.5 s to the first word in place of 40.7, and each token
