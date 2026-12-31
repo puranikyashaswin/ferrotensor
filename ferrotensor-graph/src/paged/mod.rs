@@ -702,9 +702,10 @@ impl Conversations {
         }
     }
 
-    /// Which rows of a step belong to which state, for a model whose layers keep one.
+    /// Which rows of a step belong to which state, for a model whose layers keep one;
+    /// `None` also for a step without rows.
     fn state_rows(&self, parts: &[(&Sequence, usize)]) -> Result<Option<StateRows>, String> {
-        if !self.cache.has_states() {
+        if !self.cache.has_states() || parts.iter().all(|(_, rows)| *rows == 0) {
             return Ok(None);
         }
         let span = |&(sequence, rows): &(&Sequence, usize)| {

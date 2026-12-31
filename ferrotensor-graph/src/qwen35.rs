@@ -163,6 +163,8 @@ pub struct Qwen35Model {
     pub norm: RMSNorm,
     /// The projection to the vocabulary, in parts of whole columns.
     pub lm_head: Vec<Linear>,
+    /// The longest sequence that the checkpoint was made for, if it says.
+    pub max_positions: Option<usize>,
 }
 
 impl Qwen35Model {
@@ -298,6 +300,10 @@ impl PagedModel for Qwen35Model {
         self.step_logits(engine, x, (ids.len(), outputs))
     }
 
+    fn max_positions(&self) -> Option<usize> {
+        self.max_positions
+    }
+
     fn vocab_size(&self) -> Option<usize> {
         Some(self.embed_tokens.vocab)
     }
@@ -350,6 +356,7 @@ mod tests {
             layers: Vec::new(),
             norm: RMSNorm::new(tensor(&[1.0; 2], &[2]), 1e-6),
             lm_head: vec![Linear::new(tensor(&[1.0, 0.0, 0.0, 1.0], &[2, 2]))],
+            max_positions: None,
         };
         // The norm leaves both rows as they are.
         let x = tensor(&[1.0, -1.0, -1.0, 1.0], &[1, 2, 2]);

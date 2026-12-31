@@ -518,6 +518,71 @@ fn logits_that_no_buffer_holds_are_refused() {
     assert!(err.contains("one buffer of this device"), "{err}");
 }
 
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn a_step_gives_the_last_row_or_none_as_its_parts_ask() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    for dir in dirs {
+        let (want, model) = (expected(&dir), load(&gpu, &dir, DType::FP32));
+        let mut cache = cache(&gpu, &model, DType::FP32);
+        let [mut a, mut b] = [0, 1].map(|text| {
+            let begin = cache.begin(&gpu.engine, &want.ids[text], TOKENS);
+            begin.unwrap().sequence
+        });
+        // The tokens of each text in a step, and whether it asks for its last row. A step
+        // without any gives nothing, before the first token and between two others.
+        for [of_a, of_b] in [
+            [(0, true), (0, false)],
+            [(50, false), (20, false)],
+            [(1, false), (30, true)],
+            [(0, true), (0, true)],
+            [(0, true), (7, true)],
+            [(40, true), (1, true)],
+        ] {
+            let (mut parts, mut last) = (Vec::new(), Vec::new());
+            for (text, sequence, (rows, asks)) in [(0, &mut a, of_a), (1, &mut b, of_b)] {
+                let end = sequence.len() + rows;
+                if asks && rows > 0 {
+                    last.extend_from_slice(&want.logits[text][(end - 1) * VOCAB..end * VOCAB]);
+                }
+                parts.push(Part {
+                    ids: &want.ids[text][sequence.len()..end],
+                    sequence,
+                    logits: if asks { Wanted::Last } else { Wanted::None },
+                });
+            }
+            let out = cache.run(&model, &gpu.engine, &mut parts).unwrap();
+            for part in parts {
+                cache.advance(part.sequence, part.ids).unwrap();
+            }
+            assert_eq!(out.is_some(), !last.is_empty());
+            if let Some(out) = out {
+                let got = pollster::block_on(out.data.to_vec(&gpu.ctx)).unwrap();
+                let label = format!("{}, {of_a:?} and {of_b:?}", dir.display());
+                assert_near(&label, &got, &last, F32_BOUND);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn a_conversation_is_not_longer_than_the_checkpoint_allows() {
+    let Some(dir) = dense() else {
+        return;
+    };
+    let short = changed(&dir, |config, _| {
+        config["text_config"]["max_position_embeddings"] = 200.into();
+    });
+    let gpu = common::gpu();
+    let model = load(&gpu, short.path(), DType::FP32);
+    assert_eq!(cache(&gpu, &model, DType::FP32).limits().context, 200);
+}
+
 /// Why the reduced Qwen3.5 is refused with the settings and weights that `change` leaves.
 fn assert_refused(says: &str, change: impl Fn(&mut Value, &mut Vec<Stored>)) {
     let Some(dir) = dense() else {
@@ -607,6 +672,10 @@ fn layers_that_the_kernels_do_not_take_are_refused_before_the_weights_are_read()
         heads.num_key_value_heads = Some(3);
         let err = refusal(&heads, &text);
         assert!(err.contains("3 key-value heads"), "{err}");
+        let mut turned = text.clone();
+        turned.rotary_dim = 34;
+        let err = refusal(&config, &turned);
+        assert!(err.contains("turn 34 of the 32 values"), "{err}");
         if let Some(experts) = text.experts {
             let mut text = text.clone();
             text.experts = Some(ExpertsConfig {

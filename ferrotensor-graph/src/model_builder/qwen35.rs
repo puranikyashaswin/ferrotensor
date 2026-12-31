@@ -150,6 +150,7 @@ impl Lfm2ModelBuilder<'_> {
             layers,
             norm: self.norm_of(&format!("{prefix}.norm"), text.gated, None)?,
             lm_head,
+            max_positions: c.max_position_embeddings,
         };
         self.check_all_read("The text model", &[prefix, "lm_head"])?;
         self.check_q4_selection(model.has_q4_weights())?;
@@ -170,6 +171,13 @@ impl Lfm2ModelBuilder<'_> {
                     "Qwen3.5 and Qwen3 with experts run for inference: {what} is not supported"
                 )));
             }
+        }
+        let (_, _, head_dim) = self.heads();
+        if text.rotary_dim > head_dim || !text.rotary_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "RoPE cannot turn {} of the {head_dim} values of a head",
+                text.rotary_dim
+            )));
         }
         self.check_quantized_storage()?;
         // The token table and the head are read as Muse's are, which can be packed.
