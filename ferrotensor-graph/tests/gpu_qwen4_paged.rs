@@ -19,11 +19,12 @@ use ferrotensor_backend::q4::{self, Q4Group};
 use ferrotensor_backend::{q8, ComputeEngine, DType, ExpertEncoding, WgpuContext, PAGE};
 use ferrotensor_graph::paged::{LayerShape, PagedModel, Part, StateShape, Step, Wanted};
 use ferrotensor_graph::qwen4::{
-    DirSource, Qwen4Error, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source, RawExperts,
+    DirSource, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4PagedModel, Qwen4PagedOptions,
+    Qwen4Source, RawExperts,
 };
 use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::q8side::Q8Rows;
-use ferrotensor_loader::qwen4_config::Qwen4Config;
+use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use texts::{
@@ -56,7 +57,7 @@ struct Changed {
     /// What becomes of the values of a tensor, by its name.
     change: Change,
     /// What becomes of the name that is asked for.
-    rename: fn(&str) -> &str,
+    rename: fn(&str) -> String,
 }
 
 impl Changed {
@@ -65,7 +66,7 @@ impl Changed {
             base: DirSource::open(dir).unwrap(),
             bits: 0,
             change: Box::new(|_, _| ()),
-            rename: |name| name,
+            rename: str::to_string,
         }
     }
 
@@ -106,11 +107,11 @@ fn group_of(cols: usize) -> Q4Group {
 
 impl Qwen4Source for Changed {
     fn shape(&self, name: &str) -> Option<Vec<usize>> {
-        self.base.shape((self.rename)(name))
+        self.base.shape(&(self.rename)(name))
     }
 
     fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
-        let mut values = self.base.tensor((self.rename)(name))?;
+        let mut values = self.base.tensor(&(self.rename)(name))?;
         (self.change)(name, &mut values);
         Ok(values)
     }
@@ -370,10 +371,7 @@ fn a_tied_head_is_the_token_table() {
         ..config(&dir)
     };
     let named = Changed {
-        rename: |name| match name {
-            "lm_head.weight" => "model.embed_tokens.weight",
-            name => name,
-        },
+        rename: |name| name.replace("lm_head", "model.embed_tokens"),
         ..Changed::new(&dir)
     };
     let ids = [5, 6, 7, 8];
@@ -382,12 +380,12 @@ fn a_tied_head_is_the_token_table() {
     assert_eq!(got, want);
 }
 
-/// A token whose hidden state is not a number spoils its own logits and those of every
-/// later token, also where the indexer chooses: it does not leave the keys of that token
-/// out and go on as if nothing had happened.
+/// A token whose hidden state is not a number spoils the logits of every later token also
+/// where only the indexer decides whether they see it: the model is one attention layer,
+/// so nothing else hands the value on. One conversation by itself ends at that token.
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
-fn a_value_that_is_no_number_reaches_the_logits() {
+fn a_value_that_is_no_number_is_chosen_by_the_indexer() {
     let Some(dir) = fixture() else {
         return;
     };
@@ -396,12 +394,13 @@ fn a_value_that_is_no_number_reaches_the_logits() {
     let mut ids = expected(&dir).ids[1].clone();
     ids.iter_mut().filter(|id| **id == 7).for_each(|id| *id = 8);
     ids[90] = 7;
-    let spoiled = Changed {
+    let spoiled = || Changed {
         change: Box::new(|name, values| {
             if name == "model.embed_tokens.weight" {
                 values[7 * 64..8 * 64].fill(f32::NAN);
             }
         }),
+        rename: |name| name.replace("layers.0.", "layers.2."),
         ..Changed::new(&dir)
     };
     let one_layer = Qwen4Config {
@@ -410,13 +409,26 @@ fn a_value_that_is_no_number_reaches_the_logits() {
         ple_layer_ids: Vec::new(),
         ..config(&dir)
     };
-    let got = logits(&gpu, &spoiled.load(&gpu, one_layer), &ids, 50);
-    let spoiled = |row: &[f32]| row.iter().filter(|v| v.is_nan()).count();
-    let got: Vec<usize> = got.chunks(VOCAB).map(spoiled).collect();
+    let model = spoiled().load(&gpu, one_layer.clone());
+    let got = logits(&gpu, &model, &ids, 50);
+    let spoiled_values = |row: &[f32]| row.iter().filter(|v| v.is_nan()).count();
+    let got: Vec<usize> = got.chunks(VOCAB).map(spoiled_values).collect();
     let want: Vec<usize> = (0..TOKENS)
         .map(|place| if place < 90 { 0 } else { VOCAB })
         .collect();
     assert_eq!(got, want);
+
+    let options = Qwen4Options {
+        f16_weights: false,
+        positions: TOKENS,
+        ..Qwen4Options::default()
+    };
+    let mut model = Qwen4Model::build(&gpu.ctx, one_layer, Arc::new(spoiled()), options).unwrap();
+    let refused = ids.iter().enumerate().find_map(|(place, &id)| {
+        let error = model.step(&gpu.ctx, &gpu.engine, id).err()?;
+        Some((place, error.0))
+    });
+    assert_eq!(refused, Some((90, "a router logit is NaN".to_string())));
 }
 
 /// A model around another that hands on what every model must say, and the states.
@@ -426,6 +438,38 @@ impl PagedModel for Wrapped {
     fn device(&self) -> &Arc<WgpuContext> {
         self.0.device()
     }
+
+    fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+        self.0.layer_shapes()
+    }
+
+    fn state_shapes(&self) -> Vec<StateShape> {
+        self.0.state_shapes()
+    }
+
+    fn forward_step(
+        &self,
+        engine: &ComputeEngine,
+        ids: &[u32],
+        step: Step<'_>,
+        outputs: &[u32],
+    ) -> Result<Tensor, String> {
+        self.0.forward_step(engine, ids, step, outputs)
+    }
+}
+
+/// The words before a text are the n-gram layer's own affair: no wrapper can forget them.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_wrapper_that_says_no_more_than_it_must_gives_the_same() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let (gpu, want) = (common::gpu(), expected(&dir));
+    gpu.engine.set_coop_routed(false);
+    let model = Wrapped(load(&gpu, &dir, whole(false)).unwrap());
+    let got = logits(&gpu, &model, &want.ids[0], 33);
+    assert_near("wrapped", &got, &want.logits[0], F32_BOUND);
 }
 
 /// A checkpoint whose tensors can be named and measured but not read.

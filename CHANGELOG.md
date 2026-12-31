@@ -103,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The crates of this workspace ask for each other with an exact version (`=0.7.7` in 0.7.7). Before, `0.7.6` also accepted every later 0.7 release, so `cargo install` of an older `ferrotensor-cli` without `--locked` took newer library crates and could fail to compile. Crates of 0.7.6 and earlier keep the open range: install such a version with `--locked`.
 
 ### Fixed
+- `ferrotensor-backend`: `ComputeEngine::qwen4_index` keeps a group whose key is no number before all others, as `topk` of the reference does. Before, the group scored 0 and was mostly left out. `Qwen4Model` ends with an error at such a token, as before.
 - A model whose `num_attention_heads`, `num_key_value_heads` or `head_dim` does not fit its attention weights is refused with exit code 2 and the name of the weight. Before, a one-token prompt could give wrong text with exit code 0, and longer prompts panicked.
 - A model whose `vocab_size` differs from the rows of its token table or of its `lm_head` is refused with exit code 2 and both numbers, as `transformers` refuses it. Before, a larger `vocab_size` panicked with exit code 101, and a smaller one could give wrong text with exit code 0. This was so in 0.7.6 too.
 - A `num_hidden_layers` smaller than the layers in the weights now prints a warning that names both counts. The model still loads with the layers the config gives, as in `transformers`, and the exit code does not change.

@@ -443,6 +443,40 @@ fn the_selection_matches_the_f64_rule_on_a_small_shape() {
     );
 }
 
+/// A group with a value that is no number is kept before all others, in the loop that
+/// scores up to 32 heads and in the one for more.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_key_that_is_no_number_is_kept() {
+    let (_lock, g) = gpu();
+    for heads in [3, 40] {
+        let shape = Qwen4IndexShape {
+            heads,
+            head_dim: 4,
+            rot_dim: 2,
+            group: 2,
+            budget_groups: 2,
+        };
+        let mut rng = Rng(5);
+        let ix = Indexer::new(g, shape, 12, &[0.0; 4], &[0.0; 4]);
+        for pos in 0..12 {
+            // The queries like the first two groups best.
+            let mut tokens = vec![1.0; (heads + 1) * 4];
+            if pos >= 4 {
+                tokens[heads * 4..].copy_from_slice(&rng.vec(4, 0.5));
+            }
+            if pos == 7 {
+                tokens[heads * 4 + 1] = f32::NAN;
+            }
+            let count = ix.step(g, &tokens, &IDENTITY_ROPE, pos, 0.0);
+            if let Some(count) = count.filter(|_| pos >= 7) {
+                let kept = ix.kept(g, count);
+                assert_eq!(kept[..4], [0, 1, 6, 7], "{heads} heads, token {pos}");
+            }
+        }
+    }
+}
+
 /// The attention over a list of keys.
 const ATTN: Qwen4AttnShape = Qwen4AttnShape {
     heads: 2,
