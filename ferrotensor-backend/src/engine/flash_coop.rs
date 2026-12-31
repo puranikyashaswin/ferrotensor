@@ -271,10 +271,10 @@ impl FlashCoop {
         }
     }
 
-    /// Whether the kernels run, but not for heads of `head_dim` values.
+    /// Whether the kernels run on 16x16 matrices, but not for heads of `head_dim` values.
     fn lacks_heads_of(&self, head_dim: usize) -> bool {
         let on = self.enabled.load(Relaxed) && !self.all_wrong_in_calibration();
-        on && head_dim != HEAD_DIM as usize
+        on && self.frag == Frag::Sixteen && head_dim != HEAD_DIM as usize
     }
 
     /// Whether every cooperative flash row size on this fragment was found wrong.
@@ -574,7 +574,8 @@ impl ComputeEngine {
             })
     }
 
-    /// Whether attention is cooperative here, but not for heads of `head_dim` values.
+    /// Whether attention runs on 16x16 cooperative matrices here, but not for heads of `head_dim`
+    /// values. No on an Apple GPU, whose matrices are 8x8: nobody has timed the pages there.
     pub fn lacks_coop_attention(&self, head_dim: usize) -> bool {
         let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
         flash.is_some_and(|flash| flash.lacks_heads_of(head_dim))
@@ -763,6 +764,8 @@ mod tests {
         assert!(flash.lacks_heads_of(128) && !flash.lacks_heads_of(64));
         let off = FlashCoop::new_with_env(Some("0"), None, Frag::Sixteen, None);
         assert!(!off.lacks_heads_of(128));
+        let apple = FlashCoop::new_with_env(None, None, Frag::Eight, None);
+        assert!(apple.configured_enabled && !apple.lacks_heads_of(128));
     }
 
     #[test]

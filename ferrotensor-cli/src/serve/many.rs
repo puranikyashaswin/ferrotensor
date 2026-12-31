@@ -640,9 +640,9 @@ impl<'a> Floor<'a> {
         }
     }
 
-    /// Whether the prompt of a client that is alone runs on the single cache. Where attention is
-    /// cooperative, but not for the model's heads, the pages take a prompt of more than a piece in
-    /// faster, unless they lack much more of it.
+    /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
+    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a prompt of
+    /// more than a piece in faster, unless they lack much more of it.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
         let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
         let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
