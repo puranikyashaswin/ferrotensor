@@ -2054,7 +2054,8 @@ open until the answer arrives (`curl` does).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 3,072 of its tokens are missing in the contiguous
-cache and the model's heads do not have 64 values. With Qwen3-8B on an H100 NVL,
+cache and the model's heads do not have 64 values. What the pages would read again
+of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
 18,000 tokens then take 15.7 s to the first word in place of 38.4, and the reply
 is written 8 percent slower.
 

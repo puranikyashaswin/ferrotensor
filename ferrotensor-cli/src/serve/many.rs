@@ -31,12 +31,8 @@ const PROMPT_CHUNK: usize = 1024;
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
-/// The pages take a prompt of which they lack at most this many times what the single cache lacks.
-/// They read a token of a long one 4.2 times faster (Qwen3-8B on an H100, 1,500 tokens added to
-/// 10,000); what is left of that pays for the slower words of the reply.
-const SINGLE_COSTS: usize = 3;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
-/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (same model and GPU).
+/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (Qwen3-8B, H100).
 const SINGLE_PIECES: usize = 3;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
@@ -646,16 +642,16 @@ impl<'a> Floor<'a> {
 
     /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
     /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a long
-    /// prompt in faster, unless they lack much more of it.
+    /// prompt in faster. What they would read again of it counts against that.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
         let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
         let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
         #[cfg(test)]
         let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
         let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
-        !slow
-            || here <= SINGLE_PIECES * self.cache.limits().chunk
-            || SINGLE_COSTS * here < prompt.len() - self.cache.book().kept_tokens(prompt)
+        let lacks = prompt.len() - self.cache.book().kept_tokens(prompt);
+        let border = SINGLE_PIECES * self.cache.limits().chunk;
+        !slow || here <= border || 2 * here <= border + lacks
     }
 
     fn run_solo(
@@ -1443,17 +1439,23 @@ mod tests {
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
         let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
-        let (turns, jump) = (start("turns"), start("jump"));
+        let (turns, near, jump) = (start("turns"), start("near"), start("jump"));
         // At most three are missing: nothing is there yet, all of it, and three turns on.
         let alone = [46, 46, 109, 172, 173].map(|n| ask(&turns, n));
         assert!(alone.iter().all(|(_, on_pages)| !on_pages));
-        // Far into the conversation too when 97 tokens are missing there and 323 on the pages.
+        // Far into the conversation too: 97 are missing, but the pages would read 226 again.
         let far = [209, 273].map(|n| ask(&turns, n));
         assert!(far.iter().all(|(_, on_pages)| !on_pages));
-        // Three and a token are missing: on the pages, with the same words.
-        assert!(ask(&start("long"), 47).1 && !ask(&jump, 46).1 && !ask(&jump, 109).1);
+        // Three and a token of a new prompt are missing: on the pages.
+        assert!(ask(&start("long"), 47).1);
+        // The pages would read 63 kept ones again, so 159 may be missing: three pieces and 63.
+        assert!(!ask(&near, 46).1 && !ask(&near, 172).1 && !ask(&jump, 46).1);
+        // One more: on the pages, with the same words.
         assert_eq!(ask(&jump, 173), (alone[4].0.clone(), true));
         assert_ne!(alone[4].0, alone[0].0);
+        // Now the pages hold more of it, but where three pieces are missing it stays there.
+        jump.counters.paged_bytes.store(0, Relaxed);
+        assert!(!ask(&jump, 109).1);
         // 174 is asked as on any other card, where nothing changes.
         assert!(!ask(&start("other"), 174).1);
     }
