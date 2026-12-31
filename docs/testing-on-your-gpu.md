@@ -152,6 +152,19 @@ FERROTENSOR_QWEN35_TINY_FIXTURE=/tmp/qwen3_5:/tmp/qwen3_5_moe:/tmp/qwen3_moe \
 
 Without the variable they skip as those of Muse Glimmer do.
 
+### The Qwen4 fixture
+
+The tests of Qwen4 with many conversations in one step compare a reduced checkpoint
+with what transformers computes for it (`pip install torch transformers==5.26.0`):
+
+```bash
+python scripts/qwen4_reference.py /tmp/qwen4
+FERROTENSOR_QWEN4_PAGED_FIXTURE=/tmp/qwen4 \
+  cargo test --release -p ferrotensor-graph --test gpu_qwen4_paged -- --ignored --test-threads=1
+```
+
+Without the variable they skip in the same way.
+
 ## 4. Or measure everything in one go
 
 From a checkout of the repository:
