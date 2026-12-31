@@ -2056,7 +2056,7 @@ On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone run
 on the pages when more than 3,072 of its tokens are missing in the contiguous
 cache and the model's heads do not have 64 values. What the pages would read again
 of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
-18,000 tokens then take 15.7 s to the first word in place of 40.7, and each token
+18,000 tokens then take 8.5 s to the first word in place of 40.7, and each token
 of the reply takes 1.3 ms more.
 
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and

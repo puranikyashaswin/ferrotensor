@@ -33,7 +33,8 @@ const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
 /// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (Qwen3-8B, f16, H100
-/// NVL) or 3,066 (4-bit, A10G).
+/// NVL) or 3,066 (4-bit, A10G). That was before long prompts had attention on cooperative matrices
+/// there; with it, from 2,655 on (f16, H100 NVL).
 const SINGLE_PIECES: usize = 3;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
