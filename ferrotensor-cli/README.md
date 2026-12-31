@@ -2052,6 +2052,12 @@ client left while it waited in the queue is skipped. A client that closes only
 its sending side after the request counts as gone too, so keep the connection
 open until the answer arrives (`curl` does).
 
+On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
+on the pages when more than 1,024 of its tokens are missing in the contiguous
+cache and the model's heads do not have 64 values. With Qwen3-8B on an H100 NVL,
+18,000 tokens then take 15.7 s to the first word in place of 38.4, and the reply
+is written 8 percent slower.
+
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.
 `--max-context N` (default 4096) is the context length of a model whose

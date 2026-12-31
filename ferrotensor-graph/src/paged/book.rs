@@ -473,6 +473,14 @@ impl PageBook {
         (shared, there && state)
     }
 
+    /// How many tokens of `prompt` a kept state has, which [`begin`](Self::begin) starts with.
+    #[must_use]
+    pub fn kept_tokens(&self, prompt: &[u32]) -> usize {
+        let states = self.kept.iter().map(|kept| self.covers(kept, prompt));
+        let there = states.filter(|&(_, there)| there).map(|(shared, _)| shared);
+        there.max().unwrap_or(0)
+    }
+
     /// Starts a sequence for `prompt` that may grow to `total` positions, with as
     /// much of the prompt as a kept state has.
     ///
@@ -1298,11 +1306,13 @@ mod tests {
     /// of the prompt were there.
     fn turn(book: &mut PageBook, mirror: &mut Mirror, prompt: &[u32], reply: &[u32]) -> usize {
         let total = prompt.len() + reply.len();
+        let kept = book.kept_tokens(prompt);
         let begin = book.begin(prompt, total).expect("room for the turn");
         mirror.copy(&begin.copies);
         mirror.copy_state(begin.state);
         let mut sequence = begin.sequence;
         let reused = sequence.len();
+        assert_eq!(kept, reused);
         if let Some(branch) = begin.branch {
             mirror.run(book, &mut sequence, &prompt[reused..branch]);
             mirror.copy_state(book.keep_branch(&sequence));
