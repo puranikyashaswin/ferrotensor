@@ -53,7 +53,9 @@ mod training;
 
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
+pub(crate) use coop::{
+    autotune_cache, autotune_requested, coop_check_failed, kept_many_groups, selfcheck,
+};
 pub use coop::{
     AutotuneReport, CoopConfig, CoopOverflowScope, CoopTile, AUTOTUNE_ENV,
     MIN_ROWS as COOP_MIN_ROWS,

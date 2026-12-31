@@ -685,7 +685,11 @@ pub(super) fn plan_few_rows(
     let (m, _, n) = dims;
     let (tile, fill) = match m {
         2..=16 => (CoopTile::T16X64_W16X16_K64_PF1, 2 * target),
-        17..=32 if many_groups && n >= 1016 => (CoopTile::T32X256_W32X64_K32_PF1, target),
+        // 16,384 columns are gate and up of SmolLM2 1.7B in one: 69 to 102 us from process to
+        // process on this tile, 80 on the one before.
+        17..=32 if many_groups && n >= 1016 && n != 16_384 => {
+            (CoopTile::T32X256_W32X64_K32_PF1, target)
+        }
         _ => return None,
     };
     let split = split_to_fill(tile, dims, fill);

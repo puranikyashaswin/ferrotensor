@@ -9,10 +9,10 @@
 //! verdict (see [`selfcheck`](super::selfcheck)) and stands before the first
 //! product: a kernel that changed while a server runs would change its words.
 
-use super::{selfcheck, Frag};
+use super::selfcheck;
 use crate::engine::decode_matvec_wide::Tile;
 use crate::engine::{ComputeEngine, Epilogue};
-use crate::{ReadbackError, UnifiedTensor, WgpuContext};
+use crate::{DeviceProfile, ReadbackError, UnifiedTensor, WgpuContext};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -89,13 +89,17 @@ impl ComputeEngine {
         self.many_groups.load(Relaxed)
     }
 
-    /// Settles [`needs_many_groups`](Self::needs_many_groups) for an engine that
-    /// runs 16x16 cooperative matrices on a discrete GPU.
-    pub(super) fn settle_many_groups(&self, ctx: &WgpuContext, path: Option<&Path>, header: &str) {
-        let asked = self.coop.as_ref().is_some_and(|coop| {
-            coop.tuned && coop.frag == Frag::Sixteen && coop.routed.load(Relaxed)
-        });
-        if !asked {
+    /// Settles [`needs_many_groups`](Self::needs_many_groups) where `profile` asks for it:
+    /// also with the cooperative matrices off, for one row and the multi-row matvec do
+    /// without them.
+    pub(super) fn settle_many_groups(
+        &self,
+        ctx: &WgpuContext,
+        profile: &DeviceProfile,
+        path: Option<&Path>,
+        header: &str,
+    ) {
+        if !profile.times_few_rows {
             return;
         }
         let answer = once(header, || {
@@ -180,7 +184,7 @@ mod tests {
     use super::super::loader::WeightKind;
     use super::super::plan::{plan, plan_few_rows};
     use super::super::selfcheck::{compare, keep, kept_answer, load, values, Verdict};
-    use super::{judge, once, settle};
+    use super::{judge, once, settle, Relaxed};
     use crate::engine::multirow::MultirowMode;
     use crate::{ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext};
 
@@ -263,7 +267,7 @@ mod tests {
         check(none, &otherwise);
         // From 1,016 columns on, and only where the tile fits the device.
         let wide = |n| plan_few_rows((17, 896, n), 160, true, |_| true).is_some();
-        assert_eq!([1008, 1016].map(wide), [false, true]);
+        assert_eq!([1008, 1016, 16_384].map(wide), [false, true, false]);
         assert_eq!(plan_few_rows((2, 896, 896), 160, true, |_| false), None);
     }
 
@@ -346,16 +350,40 @@ mod tests {
     /// The timing itself, on small weights.
     #[test]
     #[ignore = "needs a GPU"]
-    fn the_first_start_times_the_card_and_settles_nothing_by_itself() {
+    fn the_timing_has_an_answer_only_where_the_kernel_fits() {
         let ctx = pollster::block_on(WgpuContext::new());
         let mut engine = ComputeEngine::build(&ctx);
         let answer = engine.time_few_and_many(&ctx, 512).expect("the times");
         eprintln!("the first start on 512 x 512: {answer:?}");
-        assert!(!engine.needs_many_groups(), "only a first start settles it");
         // A device without room for the kernel has no answer.
         engine.small_m_max_threads = 1;
         let none = engine.time_few_and_many(&ctx, 512).expect("no times");
         assert_eq!(none, None);
+    }
+
+    /// The kept answer reaches the engine on a card that is asked, and on no other.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_start_takes_the_kept_answer_on_the_cards_that_are_asked() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::build(&ctx);
+        let dir = std::env::temp_dir().join(format!("ferrotensor-settle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the test directory");
+        for (name, asked, kept, want) in [
+            ("many", true, true, true),
+            ("few", true, false, false),
+            ("not asked", false, true, false),
+        ] {
+            let mut profile = ctx.profile().clone();
+            profile.times_few_rows = asked;
+            let (path, header) = (dir.join(name), header(name));
+            keep(&path, &header, None, Some(kept));
+            // Without an answer the engine has the opposite, or a no where nothing is asked.
+            engine.many_groups.store(asked && !kept, Relaxed);
+            engine.settle_many_groups(&ctx, &profile, Some(&path), &header);
+            assert_eq!(engine.needs_many_groups(), want, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the test directory");
     }
 
     #[test]

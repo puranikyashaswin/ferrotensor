@@ -645,6 +645,11 @@ fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
   environment variables always win over cached calibration.
 - `ferrotensor info` and `ferrotensor info --json` also report host
   `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
+- The first run on a discrete NVIDIA GPU times whether products of few rows need
+  many workgroups there, and keeps the answer. `info --json` shows it as
+  `needs_many_workgroups` (null when there is none). To have it asked again,
+  delete `coop-check.txt` in `~/.cache/ferrotensor` (on Windows
+  `%LOCALAPPDATA%\ferrotensor`).
 
 ## Keep the best adapter: `--keep-best` and `--patience`
 

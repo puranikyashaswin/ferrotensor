@@ -165,6 +165,7 @@ pub fn run(args: InfoArgs) -> Result<Exit, Box<dyn std::error::Error>> {
             "gpu_clock_mhz": machine.gpu_clock_mhz,
             "adapters": adapters.iter().map(adapter_json).collect::<Vec<_>>(),
             "coop_default": coop_default.as_str(),
+            "needs_many_workgroups": ctx.as_ref().and_then(adapters::needs_many_workgroups),
             "checks": checks.as_ref().map(|c| c.iter().map(check_json).collect::<Vec<_>>()),
             "status": status,
             "hidden_adapters": hidden.iter().map(hidden_json).collect::<Vec<_>>(),

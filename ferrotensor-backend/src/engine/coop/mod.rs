@@ -399,6 +399,13 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
     .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
+/// The answer of the [first start](first_start) kept for `ctx`'s adapter and driver.
+pub(crate) fn kept_many_groups(ctx: &WgpuContext) -> Option<bool> {
+    let get = |name: &str| std::env::var(name).ok();
+    let path = selfcheck::check_path(&get, autotune_cache::Platform::current())?;
+    selfcheck::kept_answer(&path, &adapter_header(ctx))
+}
+
 /// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
 /// groups of `q4_group` codes) and staged with `sb` orientation `sb_t`, `a` read
 /// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.

@@ -619,7 +619,8 @@ impl ComputeEngine {
         let core_path = check_path(&|name| std::env::var(name).ok(), Platform::current());
         let quant_path = quant_check_path(&|name| std::env::var(name).ok(), Platform::current());
         self.coop_first_use_check_with_paths(ctx, core_path.as_deref(), quant_path.as_deref());
-        self.settle_many_groups(ctx, core_path.as_deref(), &adapter_header(ctx));
+        let header = adapter_header(ctx);
+        self.settle_many_groups(ctx, ctx.profile(), core_path.as_deref(), &header);
     }
 
     fn coop_first_use_check_with_paths(
