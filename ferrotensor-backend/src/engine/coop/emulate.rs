@@ -68,7 +68,7 @@ fn between<'a>(line: &'a str, open: &str, close: &str) -> &'a str {
 }
 
 /// `src`, a kernel of [`Frag::Sixteen`], without cooperative matrices.
-pub(in crate::engine) fn emulated(src: &str) -> String {
+pub(super) fn emulated(src: &str) -> String {
     let mut fragments: HashMap<&str, Fragment<'_>> = HashMap::new();
     let mut out = String::with_capacity(src.len() * 2);
     for line in src.lines() {

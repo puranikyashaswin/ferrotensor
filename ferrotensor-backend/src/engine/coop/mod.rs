@@ -297,7 +297,7 @@ pub(super) struct Coop {
     seed_without_tuner: bool,
     /// Whether loops stand in for the cooperative matrices (see `emulate`).
     #[cfg(test)]
-    pub(super) emulated: bool,
+    emulated: bool,
 }
 
 /// Whether a matmul falls inside Probe 2's measured regime: `f16` weight,

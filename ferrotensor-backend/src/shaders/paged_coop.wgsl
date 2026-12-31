@@ -103,23 +103,29 @@ fn paged_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
             pc_b[r * 72u + 2u * e + side] = f16(p - high);
         }
         workgroupBarrier();
-        if (t * 64u < pc_table[first].x || t * 64u + 64u > written) {
-            // Outside of what the rows see a page can hold what an earlier conversation left, also
-            // values that are no numbers, and no weight of 0 takes those out of a product.
-            for (var e = 0u; e < %D%u / 2u; e++) {
-                o[e] *= less;
-                for (var at = max(t * 64u, sees.x); at < min(t * 64u + 64u, sees.y); at++) {
-                    let n = at % 64u;
-                    let p = f32(pc_a[r * 72u + n]) + f32(pc_b[r * 72u + n]);
-                    o[e] += p * f32(pc_v[tile + n * %D%u + 2u * e + side]);
-                }
-            }
-            workgroupBarrier();
-            continue;
-        }
 %WEIGHTS%
+        // Outside of what the rows see a page can hold what an earlier conversation left, also
+        // values that are no numbers, and no weight of 0 takes those out of a product. Such a
+        // tile goes through the memory of the weights, with zeros in their place.
+        let begins = pc_table[first].x;
+        let apart = t * 64u < begins || t * 64u + 64u > written;
         for (var col = 0u; col < %D%u; col += 64u) {
-            for (var n = 0u; n < 64u; n += 16u) {
+            if (apart) {
+                workgroupBarrier();
+                for (var i = li; i < 4096u; i += 128u) {
+                    let at = t * 64u + i / 64u;
+                    let x = pc_v[tile + i / 64u * %D%u + col + i % 64u];
+                    pc_a[i / 64u * 72u + i % 64u] = select(0.0h, x, at >= begins && at < written);
+                }
+                workgroupBarrier();
+            }
+            // One of the two loops runs; naga takes no branch around a load of a matrix.
+            for (var n = select(64u, 0u, apart); n < 64u; n += 16u) {
+                var acc0 = coopLoadT<coop_mat16x16<f32, C>>(&pc_zero[0], 16u);
+%APART%
+                coopStoreT(acc0, &pc_c[rb * 68u + n], 68u);
+            }
+            for (var n = select(0u, 64u, apart); n < 64u; n += 16u) {
                 var acc0 = coopLoadT<coop_mat16x16<f32, C>>(&pc_zero[0], 16u);
 %OUTPUTS%
                 coopStoreT(acc0, &pc_c[rb * 68u + n], 68u);

@@ -1,6 +1,5 @@
 //! Attention of long spans against their pages on cooperative matrices (paged_coop.wgsl).
 
-use super::super::coop::immediate_source;
 use super::{to_u32, uniform, Arg, ComputeEngine, Kernel, PagedRows};
 use crate::{UnifiedTensor, WgpuContext};
 use std::sync::atomic::Ordering::Relaxed;
@@ -36,40 +35,40 @@ pub(super) fn source(d: usize) -> String {
     }) + &lines(d / 8, &|c| {
         format!("acc0 = coopMultiplyAdd(fq{c}, fb{}, acc0);", c % (d / 16))
     });
-    let outputs = lines(4, &|c| {
-        let at = format!("tile + {}u + col + n", c * 16 * d);
-        format!("let fb{c} = coopLoadT<coop_mat16x16<f16, B>>(&pc_v[{at}], {d}u);")
-    }) + &lines(8, &|c| {
-        format!("acc0 = coopMultiplyAdd(fa{c}, fb{}, acc0);", c % 4)
-    });
-    let weights = lines(8, &|c| load_a("fa", c, ["pc_a", "pc_b"][c / 4]));
+    let outputs = |values: &str, stride: usize| {
+        lines(4, &|c| {
+            let at = format!("{values}{}u + n", c * 16 * stride);
+            format!("let fb{c} = coopLoadT<coop_mat16x16<f16, B>>(&{at}], {stride}u);")
+        }) + &lines(8, &|c| {
+            format!("acc0 = coopMultiplyAdd(fqw{c}, fb{}, acc0);", c % 4)
+        })
+    };
+    let weights = lines(8, &|c| load_a("fqw", c, ["pc_a", "pc_b"][c / 4]));
     include_str!("../../shaders/paged_coop.wgsl")
         .replace("\r\n", "\n")
         .replace("%QUERIES%\n", &queries)
         .replace("%SCORES%\n", &scores)
         .replace("%WEIGHTS%\n", &weights)
-        .replace("%OUTPUTS%\n", &outputs)
+        .replace("%APART%\n", &outputs("pc_a[", 72))
+        .replace("%OUTPUTS%\n", &outputs("pc_v[tile + col + ", d))
         .replace("%D%", &d.to_string())
 }
 
 impl ComputeEngine {
-    /// The kernel for long spans with heads of `d` values against an f16 cache. It is on where
-    /// the cooperative attention of a cache in one piece is: the same environment variable,
-    /// self-check and guard against overflow switch both.
-    pub(super) fn paged_coop_kernel(&self, ctx: &WgpuContext, d: usize) -> Option<Arc<Kernel>> {
+    /// The kernel for the long spans of [`PagedRows`] with heads of `d` values against an f16
+    /// cache. It is on where the cooperative attention of a cache in one piece is: the same
+    /// environment variable, self-check and guard against overflow switch both.
+    pub(in crate::engine) fn paged_coop_kernel(
+        &self,
+        ctx: &WgpuContext,
+        d: usize,
+    ) -> Option<Arc<Kernel>> {
         let fits = WORKGROUP_BYTES <= self.small_m_max_bytes;
-        if !fits || !matches!(d, 64 | 128) || !self.coop_sixteen() || !self.flash_coop_active() {
+        if !fits || !self.coop_sixteen() || !self.flash_coop_active() {
             return None;
         }
         let build = || {
-            let mut src = source(d);
-            if self.immediates {
-                src = immediate_source(&src);
-            }
-            #[cfg(test)]
-            if self.coop.as_ref()?.emulated {
-                src = super::super::coop::emulate::emulated(&src);
-            }
+            let src = self.coop_text(source(d));
             let made = ctx.catch_errors(|| {
                 let module = ctx.shader_checks().module(&ctx.device, "paged_coop", src);
                 Arc::new(Kernel::new(ctx, &module, "paged_coop"))
@@ -131,68 +130,120 @@ impl ComputeEngine {
 mod tests {
     use super::super::{PagedSpan, PAGE};
     use crate::engine::{coop::Coop, coop::Frag, flash_coop::FlashCoop};
-    use crate::{ComputeEngine, PagedRows, UnifiedTensor, WgpuContext};
+    use crate::{ComputeEngine, CoopGeometry, PagedRows, UnifiedTensor, WgpuContext};
 
     fn waves(n: usize, step: f32, spread: f32) -> Vec<f32> {
         (0..n).map(|i| spread * (i as f32 * step).sin()).collect()
     }
 
-    #[test]
-    #[ignore = "needs a GPU"]
-    fn long_spans_get_what_the_kernel_of_a_page_and_a_row_gives() {
-        let ctx = pollster::block_on(WgpuContext::new());
-        let mut engine = ComputeEngine::new(&ctx);
+    /// An engine that runs the kernel, with loops for the matrices where the device has none.
+    /// They take more workgroup memory than software Vulkan allows, and run there all the same.
+    fn engine(ctx: &WgpuContext) -> ComputeEngine {
+        let mut engine = ComputeEngine::new(ctx);
         if engine.coop.is_none() {
-            engine.coop = Coop::emulating(&ctx);
+            engine.coop = Coop::emulating(ctx);
             let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
             engine.coop.as_mut().unwrap().flash = Some(flash);
         }
-        // More than software Vulkan allows, and it runs there all the same.
         engine.small_m_max_bytes = 48 << 10;
+        engine
+    }
+
+    fn named(ctx: &mut WgpuContext, name: &str) {
+        ctx.profile.name = name.to_owned();
+        ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn long_spans_get_what_the_kernel_of_a_page_and_a_row_gives() {
+        let mut ctx = pollster::block_on(WgpuContext::new());
+        let mut engine = engine(&ctx);
         for (kv_heads, d, window) in [(2, 128, None), (4, 64, None), (1, 128, Some(200))] {
             // Long spans, one of them past a workgroup, between and beside short ones.
             let sizes = [(5, 1, 1), (300, 70, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
             let places: Vec<u32> = (1..9).rev().collect();
-            let spans = sizes.map(|(position, rows, pages)| {
+            let mut left = &places[..];
+            let spans = sizes.map(|(position, rows, count)| {
+                let (pages, others) = left.split_at(count);
+                left = others;
                 // Behind a window the first pages of a sequence are gone.
                 let first_page = window.filter(|_| rows == 70).map_or(0, |_| 2);
                 PagedSpan {
                     position: position + first_page * PAGE,
                     rows,
                     first_page,
-                    pages: &places[position % 5..][..pages],
+                    pages,
                     block: false,
                 }
             });
-            let rows = PagedRows::in_passes(&ctx, &spans, window, (4, d), 150).unwrap();
+            let mut table = |card| {
+                named(&mut ctx, card);
+                PagedRows::in_passes(&ctx, &spans, window, (4, d), 150).unwrap()
+            };
+            let (others, rows) = (table("another card"), table("NVIDIA H100 NVL"));
+            assert!(others.long_pages.is_none() && others.passes.len() < rows.passes.len());
             let shape = [9, kv_heads, PAGE, d];
             let size = shape.iter().product();
             let half = |step| {
                 let mut data = waves(size, step, 2.0);
-                // What no row sees behind the span of 70 rows, in its last page.
-                let stale = |i: usize| i / (kv_heads * PAGE * d) == 6 && i / d % PAGE >= 370 - 256;
+                // What no row sees of the first and the last page of the 70 rows.
+                let stale = |i: usize| match (i / (kv_heads * PAGE * d), i / d % PAGE) {
+                    (7, at) => window.is_some() && at < 556 - 199 - 256,
+                    (5, at) => at >= 370 - 256,
+                    _ => false,
+                };
                 let left = data.iter_mut().enumerate().filter(|(i, _)| stale(*i));
                 left.for_each(|(_, x)| *x = f32::NAN);
                 UnifiedTensor::from_f32_as_f16(&ctx, &data, &shape)
             };
             let (k, v) = (half(1.7), half(2.3));
-            // Large scores, which a query rounded to f16 would move.
-            let q = UnifiedTensor::new(&ctx, &waves(136 * 4 * d, 0.9, 9.0), &[136, 4, d]);
-            let attend = |on: bool| {
-                engine.set_flash_coop(on);
+            let attend = |rows: &PagedRows, q: &[f32]| {
+                let q = UnifiedTensor::new(&ctx, q, &[136, 4, d]);
                 let out = UnifiedTensor::zeros(&ctx, &q.shape);
-                let done = engine.paged_attention(&ctx, &rows, &q, (&k, &v, kv_heads), &out);
+                let before = engine.coop_dispatches();
+                let done = engine.paged_attention(&ctx, rows, &q, (&k, &v, kv_heads), &out);
                 done.unwrap();
-                pollster::block_on(out.to_vec(&ctx)).unwrap()
+                let out = pollster::block_on(out.to_vec(&ctx)).unwrap();
+                (out, engine.coop_dispatches() - before)
             };
-            let (want, before) = (attend(false), engine.coop_dispatches());
-            let got = attend(true);
-            assert_eq!(engine.coop_dispatches() - before, 2);
+            // Large scores, which a query rounded to f16 would move.
+            let mut q = waves(136 * 4 * d, 0.9, 9.0);
+            let ((want, none), (got, ran)) = (attend(&others, &q), attend(&rows, &q));
+            assert_eq!((none, ran), (0, 2));
+            assert!(want.iter().chain(&got).all(|x| x.is_finite()));
             let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
             let worst = off.fold(0.0, f32::max);
             assert!(worst > 0.0 && worst < 1e-5, "{d} {window:?}: {worst}");
+
+            // A query outside of f16, in the third of the 70 rows, is counted and leaves a mark.
+            // The step again, without the cooperative kernels, gives what other cards get.
+            q[3 * 4 * d + 9] = 70_000.0;
+            let overflows = || pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap();
+            let before = overflows();
+            assert!(attend(&rows, &q).0[4 * d].is_nan() && overflows() == before + 1);
+            engine.disable_coop();
+            let (again, ran) = attend(&rows, &q);
+            assert!(ran == 0 && again.iter().all(|x| x.is_finite()));
+            assert_eq!(again, attend(&others, &q).0);
+            engine.set_flash_coop(true);
         }
-        engine.small_m_max_bytes = 16 << 10;
+        engine.small_m_max_bytes = 32 << 10;
         assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_kernel_is_no_failed_check() {
+        let mut ctx = pollster::block_on(WgpuContext::new());
+        let engine = engine(&ctx);
+        named(&mut ctx, "NVIDIA H100 NVL");
+        let check = |d| pollster::block_on(engine.coop_paged_check(&ctx, d)).unwrap();
+        for d in [64, 128] {
+            let got = check(d).unwrap();
+            assert!(got.passed() && got.max_abs_err > 0.0, "{got:?}");
+        }
+        engine.paged.coop.lock().unwrap().insert(128, None);
+        assert!(check(128).is_none() && check(64).is_some() && engine.flash_coop_active());
     }
 }

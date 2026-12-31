@@ -542,8 +542,11 @@ short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
 On a GPU whose adapter offers 16x16x16 f16 cooperative matrices with f32
 accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
-attention of head size 64 with at least 32 query rows runs on them too; LoRA's
-thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
+attention of head size 64 with at least 32 query rows runs on them too. On an
+H100 NVL, the only card where it was timed, so does attention over the pages of
+the cache that `serve` keeps for many clients: 32 rows and more of one
+conversation, heads of 64 or 128 and an f16 cache, with its queries and softmax
+weights as the sum of two f16 values. LoRA's thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
 vendor 0x10de) and off on every other adapter: Metal, DX12, software
 rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
@@ -557,7 +560,8 @@ overflow) and reports it as `loss_scaler`.
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
 splits K, and (when cooperative flash attention is on) the attention forward
-pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+pass and the attention over pages, on tiny shapes. A driver that refuses only
+the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset,

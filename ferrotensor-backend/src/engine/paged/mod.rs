@@ -106,7 +106,7 @@ pub struct PagedRows {
     /// The rows and then the pages they see (see paged_attention.wgsl).
     table: UnifiedTensor,
     passes: Vec<Pass>,
-    /// The pages of the long spans, on a device with cooperative matrices.
+    /// The pages of the long spans, on a card that attends them on cooperative matrices.
     long_pages: Option<UnifiedTensor>,
     /// Per-sequence spans as passed to [`Self::new`].
     spans: Vec<PagedRowSpan>,
@@ -298,7 +298,7 @@ impl PagedRows {
     ) -> Result<Self, String> {
         let max_bind = ComputeEngine::storage_binding_limit(ctx);
         let max_entries = usize::try_from(max_bind / 16).unwrap_or(usize::MAX);
-        let coop = cfg!(test) || ctx.profile().coop_geometry == crate::CoopGeometry::Tile16x16;
+        let coop = ctx.profile().attends_long_spans_on_matrices() && matches!(head_dim, 64 | 128);
         let long = if coop { coop::MIN_ROWS } else { usize::MAX };
         let table = table(
             spans,
@@ -617,9 +617,9 @@ impl ComputeEngine {
             .ok_or_else(|| format!("kv_heads {kv_heads} * parts {parts} overflows u32"))?;
         let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
         // Validate every pass before recording any pass so a failure records nothing.
-        let coop = self
-            .paged_coop_kernel(ctx, head_dim)
-            .filter(|_| half && most.is_none());
+        let coop = (half && most.is_none() && rows.long_pages.is_some())
+            .then(|| self.paged_coop_kernel(ctx, head_dim))
+            .flatten();
         let mut planned = Vec::with_capacity(rows.passes.len());
         for pass in rows.passes.iter().filter(|p| coop.is_none() || !p.long) {
             let slots = (pass.slots as usize).checked_mul(heads).ok_or_else(|| {
