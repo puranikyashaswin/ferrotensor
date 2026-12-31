@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 pub(super) const MANY_QUEUE_DEPTH: usize = 256;
 pub(super) const MANY_MAX_CONNECTIONS: usize = 512;
 const PROMPT_CHUNK: usize = 1024;
+/// Rows of a step that reads prompts beside replies, theirs included: whole tiles of 64 and 128.
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
@@ -1002,7 +1003,8 @@ fn device_alive(ctx: &WgpuContext) -> bool {
 
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
     let cap = chunk.min(max_rows.saturating_sub(replies));
-    if replies > 0 { BESIDE_REPLIES } else { cap }.min(cap)
+    let beside = BESIDE_REPLIES - replies.min(BESIDE_REPLIES / 2);
+    if replies > 0 { beside } else { cap }.min(cap)
 }
 
 /// Greedy waterfall prefill sharing in admission order; decoding rows take 1.
@@ -1204,7 +1206,9 @@ mod tests {
     #[test]
     fn waterfall_prefill_shares_budget() {
         assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
-        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), BESIDE_REPLIES);
+        // The rows of a step are 512 with those of the replies.
+        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), 508);
+        assert_eq!(prefill_budget(300, PROMPT_CHUNK, 4096), 256);
         assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
         let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
         assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
