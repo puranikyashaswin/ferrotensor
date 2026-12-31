@@ -628,10 +628,8 @@ the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
-
-`FERROTENSOR_MULTIROW` (`on` or `off`, read once when the engine is built) sends
-products of 2 to 16 rows to the kernel that reads each weight once for all of
-them, or never does. Unset, f16 weights on an NVIDIA GPU on Vulkan take it.
+`FERROTENSOR_MULTIROW` (`on` or `off`, read once likewise) picks the kernel that
+reads a weight once for 2 to 16 rows; unset, f16 on NVIDIA and Vulkan takes it.
 
 ## Working on the code
 

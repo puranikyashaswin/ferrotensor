@@ -2,8 +2,8 @@
 //! f16 or 8-bit weight stored `[K, N]`, with the weight read once for all the
 //! rows (see matvec_multirow.wgsl and matvec_multirow_q8.wgsl). It is the wide decode matvec
 //! ([`decode_matvec_wide`](super::decode_matvec_wide)) with `MR`
-//! accumulators of 8 columns per thread, for the steps of several
-//! conversations at once, short prompts and chat turns.
+//! accumulators of 8 columns per thread, for the prompts and chat turns of
+//! few rows and the steps of several conversations at once.
 
 use super::decode_matvec::{self, ROW_F16, ROW_F32};
 use super::decode_matvec_wide::{wide_tile, Tile, THREADS, TILE_COLS};
@@ -49,10 +49,8 @@ impl MultirowMode {
             Self::Timed => fill && dtype == DType::FP16,
             Self::Off => false,
             Self::On => true,
-        };
-        (takes && routes(dtype, dims))
-            .then(|| auto_tile(dtype, dims.2, fill))
-            .flatten()
+        } && routes(dtype, dims);
+        takes.then(|| auto_tile(dtype, dims.2, fill)).flatten()
     }
 
     /// The mode a value of [`MULTIROW_ENV`] asks for (`None`: unset), or the

@@ -379,10 +379,12 @@ fn products_of_2_to_31_rows_take_the_coop_kernel() {
     for (seed, m) in [2usize, 4, 8, 16, 17, 31].into_iter().enumerate() {
         let a = rand_vec(m * k, seed as u64);
         let b = rand_vec(k * n, 100 + seed as u64);
-        // The kernel rounds a and b to f16; a kernel that keeps a in f32 is off
-        // by about 1e-3 against this reference, far above the bound.
-        let want = cpu_matmul(&f16_round(&a), &f16_round(&b), (m, k, n));
         for transposed_b in [false, true] {
+            // The kernel rounds a and b to f16. The multi-row kernel, which goes first
+            // on an NVIDIA card, keeps a in f32; the two references are 1e-3 apart.
+            let multi_row = !transposed_b && m <= 16 && g.ctx.profile().fills_few_row_grids();
+            let read = if multi_row { a.clone() } else { f16_round(&a) };
+            let want = cpu_matmul(&read, &f16_round(&b), (m, k, n));
             let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);
             let b_t = if transposed_b {
                 UnifiedTensor::from_f32_as_f16(&g.ctx, &transpose(&b, k, n), &[n, k])

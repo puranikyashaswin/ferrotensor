@@ -180,7 +180,8 @@ impl DeviceProfile {
 
     /// True on an NVIDIA GPU on Vulkan whose 16x16 cooperative matrices are in
     /// use: the cards on which products of up to 16 rows start more workgroups.
-    pub(crate) const fn fills_few_row_grids(&self) -> bool {
+    #[doc(hidden)]
+    pub const fn fills_few_row_grids(&self) -> bool {
         matches!(self.backend, wgpu::Backend::Vulkan)
             && self.vendor_id == crate::adapters::NVIDIA
             && matches!(self.coop_geometry, CoopGeometry::Tile16x16)

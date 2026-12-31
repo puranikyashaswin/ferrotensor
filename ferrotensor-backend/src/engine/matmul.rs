@@ -133,8 +133,7 @@ pub enum MatmulPath {
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
     /// for f16 weights on an NVIDIA GPU on Vulkan with cooperative matrices, and
-    /// elsewhere only when `FERROTENSOR_MULTIROW=on` was set at engine
-    /// creation, see [`ComputeEngine::matmul`].
+    /// elsewhere when `FERROTENSOR_MULTIROW=on` was set at engine creation.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
         /// 64, or `None` for the router's choice. `None` for an 8-bit

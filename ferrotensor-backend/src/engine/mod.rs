@@ -737,7 +737,7 @@ pub struct ComputeEngine {
     /// The multi-row matvec kernels for 2 to 16 rows, compiled the first time
     /// a variant runs; `None` inside is a variant this device refused.
     multirow: multirow::MultiRow,
-    /// When `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
+    /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
     /// the engine is built.
     multirow_mode: multirow::MultirowMode,
     /// The decode kernels for a weight stored `[N, K]`, reached only by a

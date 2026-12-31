@@ -29,9 +29,8 @@ pub(super) const MAX_ROWS: u32 = 8;
 const MIN_GROUPS: u32 = 64;
 
 /// As [`MIN_GROUPS`], for f16 on a card that fills few-row grids.
-// On an H100 NVL (31 December 2026, 4096 x 4096) one row took 41 us with 64
-// workgroups of 64 columns, 26 with 128 of 32 and 20 with 256 of 16; six rows
-// on the multi-row kernel took 69, 43 and 29 us.
+// On an H100 NVL (31 December 2026) one row of 4096 x 4096 took 41, 26 and 20 us with
+// 64, 128 and 256 workgroups, and six rows on the multi-row kernel 69, 43 and 29 us.
 const FILL_GROUPS: u32 = 256;
 
 /// The shape of one variant of the kernel.
