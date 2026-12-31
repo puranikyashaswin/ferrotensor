@@ -118,6 +118,40 @@ Without `FERROTENSOR_FAMILY_FIXTURES` these tests print a skip message and
 pass, so the rest of the suite still runs. A path that is set but wrong makes
 them fail. CI generates the fixtures and sets the variable.
 
+### The Muse Glimmer fixtures
+
+The tests of Muse Glimmer 1.5 and of its draft head compare reduced checkpoints
+with references in float64. Two scripts write both, with NumPy alone
+(`pip install numpy`):
+
+```bash
+python scripts/muse_reference.py /tmp/muse-f32
+python scripts/muse_reference.py /tmp/muse-int4 --int4
+python scripts/muse_draft_reference.py /tmp/muse-draft --muse /tmp/muse-int4
+FERROTENSOR_MUSE_TINY_FIXTURE=/tmp/muse-f32:/tmp/muse-int4 \
+FERROTENSOR_MUSE_DRAFT_FIXTURE=/tmp/muse-draft \
+  cargo test --release -p ferrotensor-graph --test gpu_muse_tiny --test gpu_muse_draft -- --ignored --test-threads=1
+```
+
+On Windows the two directories are separated by `;`. Without the variables these
+tests print a skip message and pass, unless `FERROTENSOR_REQUIRE_FIXTURES=1` is
+set, as in CI.
+
+### The Qwen3.5 fixtures
+
+The tests of Qwen3.5 and of Qwen3 with experts compare reduced checkpoints with
+what transformers computes for them (`pip install torch transformers`):
+
+```bash
+for kind in qwen3_5 qwen3_5_moe qwen3_moe; do
+  python scripts/qwen35_reference.py /tmp/$kind $kind
+done
+FERROTENSOR_QWEN35_TINY_FIXTURE=/tmp/qwen3_5:/tmp/qwen3_5_moe:/tmp/qwen3_moe \
+  cargo test --release -p ferrotensor-graph --test gpu_qwen35 -- --ignored --test-threads=1
+```
+
+Without the variable they skip as those of Muse Glimmer do.
+
 ## 4. Or measure everything in one go
 
 From a checkout of the repository:

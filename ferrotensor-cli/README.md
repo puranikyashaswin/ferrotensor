@@ -44,7 +44,8 @@ cargo run -p ferrotensor-cli --release -- info --check
 cargo run -p ferrotensor-cli --release -- plan --model ./data/models/SmolLM2-135M
 
 # The short path: LoRA SFT with batch size, sequence length, gradient
-# accumulation and checkpointing picked to fit this machine (see below)
+# accumulation and checkpointing picked to fit this machine, then the merged
+# model and its card; it also takes a hub id and downloads it (see below)
 cargo run -p ferrotensor-cli --release -- finetune \
   --model ./data/models/SmolLM2-135M \
   --data ./data/alpaca/train.jsonl --out ./data/runs/sft
@@ -116,18 +117,31 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   without `config.json` exits with 2 and says the download looks incomplete.
 - An id that is not cached exits with 2 and names the cache directory and the
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
-  on older installs). Ferrotensor never runs it and never downloads.
-- A `config.json` whose `model_type` is not in the supported list (`gpt2`,
-  `lfm2`, `llama`, `mistral`, `phi3`, `qwen2`, `qwen3`, plus `qwen4_moe` on its
-  own path) or is not a string exits with 2 before weights load, naming the
-  rejected value and the supported list. A config that omits `model_type` keeps
-  loading (`lfm2` when `layer_types` is non-empty, otherwise `llama`) with one
-  stderr note (suppressed in the full-screen `chat` UI).
+  on older installs). `finetune` is the one command that runs it for you
+  ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
+- A `config.json` whose `model_type` is not in the supported list (`bloom`,
+  `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
+  `phi3`, `qwen2`, `qwen3`, `smollm3`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  load, naming the rejected value and the supported list. A config that omits
+  `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
+  `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
 - After a LoRA `train` or `finetune`, stderr ends with a `next:` block: the
-  `chat` and `merge` commands for this run, with `--model` as given.
+  `chat` and `merge` commands for this run, with `--model` as given (or the
+  snapshot directory when `finetune --revision` was passed), or after a
+  `finetune` that merged, the commands that use the merged model.
 
 - SFT data: `.jsonl` (one object per line) or a `.json` array of
-  `{"prompt": ..., "response": ...}` objects, optional `"system"`.
+  `{"prompt": ..., "response": ...}` objects, optional `"system"`, or of
+  `{"instruction": ..., "input": ..., "output": ...}` objects, where a non-empty
+  `input` follows the instruction after an empty line.
+- SFT data as `.csv`: the same names as columns, in any order, in the first
+  line: `prompt`, `response` and an optional `system`, or `instruction`, an
+  optional `input` and `output`. The form is RFC 4180: commas, a field with a
+  comma, a quote or a line break in double quotes, a quote inside it written
+  twice, LF or CRLF, UTF-8 with or without a byte order mark. Another column, a
+  row with too few or too many fields and an empty prompt or response exit with 2
+  and name the line; nothing is guessed, and rows whose prompt does not fit
+  `--seq-len` are skipped and counted.
 - Pretraining data (`--task pretrain`): `.txt` lines, a `.json` array of
   strings or token ids, or packed little-endian `u32` tokens in `.bin`
   (with `--loss-mask FILE`, one byte per token, 1 where the token is a loss
@@ -136,6 +150,10 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
 - Preference data (`--task dpo`): `.jsonl` or a `.json` array of
   `{"prompt": ..., "chosen": ..., "rejected": ...}` objects, optional
   `"system"`. See [Preference tuning](#preference-tuning---task-dpo).
+- Multiple choice data (`eval --task choices`): `.jsonl`. See
+  [Multiple choice](#multiple-choice-eval---task-choices).
+- Prompts to answer (`eval --task generate`): `.jsonl`. See
+  [Written answers](#written-answers-eval---task-generate).
 - Outputs in `--out`: `lora_adapters.safetensors` (+ `.state.json` and
   `.state.safetensors` for `--resume`; with `--train-modules` other than `lora` the file is
   `trained_weights.safetensors` and holds the f32 base weights that
@@ -242,8 +260,8 @@ lora`; `pretrain` has no such flag.
 `export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
-`{"error": "<message>"}`. `chat --json` is the exception: it prints one JSON
-object per reply, each on its own line. `classify-train`, `classify-predict`,
+`{"error": "<message>"}`. `chat --json` and `eval --json` with `--task choices` or `--task generate` are the
+exceptions: they print one JSON object per reply or item, each on its own line. `classify-train`, `classify-predict`,
 `export-adapter`, `monitor`, `demo` and `benchmark` take no `--json`. The keys
 of each object are listed in [AGENTS.md](../AGENTS.md#json-output).
 
@@ -402,17 +420,158 @@ DPO needs `--train-modules lora` and one process (`--world-size 1`).
 `finetune --task dpo` exits with 2, because the planner does not count the
 reference pass; set `--batch-size`, `--grad-accum` and `--seq-len` on `train`.
 
-## Fine-tune in one command: `finetune`
+## Multiple choice: `eval --task choices`
 
-`finetune` takes every `train` flag plus `--memory-mib`, `--vram-mib` and
-`--force`. It runs the `plan` below for the model, prints the plan to
-stderr, then trains in the same process.
+Scores given answers by the rules of lm-evaluation-harness for its
+`loglikelihood` requests, so a multiple choice test can run on this engine.
+Each line of the data file holds an id (any JSON value), a context and the
+answers:
 
-```bash
-ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl
-ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq-len 512
+```json
+{"id": "q1", "context": "Question: What is 2 + 2?\nAnswer:", "choices": [" 4", " 5"]}
 ```
 
+```bash
+ferrotensor eval --model DIR --task choices --data items.jsonl --json
+```
+
+With `--json`, stdout has one line per item:
+
+```json
+{"id":"q1","choices":[{"logprob":-1.2,"greedy":true,"tokens":2},{"logprob":-6.3,"greedy":false,"tokens":2}]}
+```
+
+`logprob` is the sum of the natural log probabilities of the answer's tokens,
+`greedy` says whether each of them is the most likely token at its position,
+and `tokens` is their number. Without `--json` a table is printed. The command
+picks no answer and computes no accuracy. Other keys on an input line are
+ignored.
+
+- No chat template is applied, and `--seq-len` is not used.
+- Whitespace at the end of the context moves to the front of each answer. The
+  answer's tokens are those of context plus answer past the number of tokens
+  of the context alone.
+- An empty context is the one token bos, or eos if the tokenizer has no bos.
+- A context that already starts with that token, as one from a chat template
+  may, gets no special tokens before it.
+- A context too long for the model is cut from the left, with a note on
+  stderr. The answer is never cut.
+- These exit with 2 and name the line, before anything is scored: a bad line,
+  an empty `choices` list, an id used twice, an answer with no tokens and an
+  answer longer than the model takes.
+- Only the positions that predict an answer reach the output head, within
+  `--head-memory-mib`. `--lora` scores with an adapter.
+- Each choice is one forward pass; choices are not batched.
+
+`scripts/choices.py` makes the requests of MMLU, HellaSwag and ARC (tasks
+`mmlu`, `hellaswag`, `arc_easy` and `arc_challenge` of the harness, no
+examples) from their data files and counts the right picks: `acc` takes the
+likeliest answer, `acc_norm` the likeliest per character. The harness reports
+only `acc` for MMLU. Parquet files need `pyarrow`:
+
+```bash
+python scripts/choices.py items --task arc_easy --data test.parquet --out items.jsonl
+ferrotensor eval --model DIR --task choices --data items.jsonl --json > answers.jsonl
+python scripts/choices.py score --items items.jsonl --answers answers.jsonl
+```
+
+`--limit` takes the first questions only, for MMLU the first of each subject.
+
+## Written answers: `eval --task generate`
+
+Writes a greedy answer to each prompt by the rules of lm-evaluation-harness
+for its `generate_until` requests, so a test with written answers, such as
+GSM8K, can run on this engine. Each line of the data file holds an id (any
+JSON value) and a prompt. The stop texts and the longest answer in tokens
+(256 when missing) are optional:
+
+```json
+{"id": "q1", "context": "The capital of France is", "until": ["."], "max_new_tokens": 64}
+```
+
+With `--json`, stdout has one line per item:
+
+```json
+{"id":"q1","text":" Paris","prompt_tokens":5,"new_tokens":2,"stopped":"text"}
+```
+
+`stopped` is `text` at a stop text, `token` at an end token of the model or at a
+stop text that is a special token such as `<|im_end|>`, and `length` at
+`max_new_tokens`. The text ends before the stop text, holds no special tokens
+and is not trimmed.
+
+- No chat template is applied, and `--seq-len` is not used. A prompt that
+  already starts with bos gets no second one.
+- A prompt longer than the model's positions minus `max_new_tokens` is cut from
+  the left, with a note on stderr.
+- These exit with 2 and name the line, before anything is written: a bad line,
+  an id used twice, a prompt with no tokens, and a `max_new_tokens` that is 0 or
+  leaves no room for the prompt.
+- The end tokens are those of `config.json` and the tokenizer.
+  `generation_config.json` is not read, so a model that names others only there
+  can write on where transformers stops.
+- A stop text of a special token and other text together never matches.
+- Prompts run one after another; they are not batched.
+
+`scripts/gsm8k.py` makes the prompts of GSM8K (version 3.0 of the harness's
+task, five examples) from its two data files and scores the answers with the
+harness's two filters:
+
+```bash
+python scripts/gsm8k.py prompts --train train.jsonl --test test.jsonl --out items.jsonl
+ferrotensor eval --model DIR --task generate --data items.jsonl --json > answers.jsonl
+python scripts/gsm8k.py score --test test.jsonl --answers answers.jsonl
+```
+
+## Fine-tune in one command: `finetune`
+
+```bash
+ferrotensor finetune --model HuggingFaceTB/SmolLM2-135M-Instruct --data rows.csv --hold-out 200 --out outputs/run
+ferrotensor chat --model outputs/run/merged
+```
+
+`finetune` goes from a model id and a data file to a merged model with its card,
+and says on stderr which of the six stages begins:
+
+1. `download`: a hub id (`org/name`) that is not in the Hugging Face cache is
+   fetched with the `hf` program: config, tokenizer, README and licence first,
+   then the safetensors weights of the same commit. Files are asked for by name,
+   so no pickle file and no code of the repository reaches the machine.
+   `--revision` takes a branch, a tag or a commit. A second run downloads
+   nothing; one that was killed goes on with the files that are missing.
+   Without `hf`, for a gated model this machine has no access to, and for an
+   unknown model or revision it exits with 2 and says what to do; without a
+   network it exits with 1.
+2. `check`: the model type, the data, whether the GPU can bind the largest
+   weight (`lm_head.weight`, 272 MB for Qwen2.5-0.5B in f16, where the software
+   Vulkan driver takes 134 MB), and the room on the disks for the download, the
+   adapter and the merged model. All of it runs before the weights are fetched.
+3. `plan`: the memory settings, as `plan` below.
+4. `train`: as `train`, whose flags work here except `--lite` and `--task dpo`
+   (both exit with 2).
+5. `merge`: the adapter folded into the base, in `OUT/merged`. It takes as much
+   disk as the base. The `merged` of an earlier run is replaced only once the
+   new one is whole, so a second run into the same `--out` needs room for both
+   (delete `OUT/merged` first or pass `--no-merge` when disk space is tight); a
+   folder with other files in it is refused before training.
+6. `card`: `OUT/merged/README.md` in the form the Hugging Face hub reads, with
+   the base model, its commit and licence, the name and SHA-256 of the data,
+   the settings as the run used them, the steps taken and skipped, the
+   Ferrotensor version, the GPU, and the losses. What was not measured says so.
+
+- `--hold-out ROWS` takes that many rows out of `--data`, spread evenly over the
+  file, does not train on them, and measures the loss on them before and after.
+  Without it (and without `--eval-data`) no rows are held out and every usable
+  row (up to `--max-samples`) is trained on.
+- `--no-merge` stops after training. A pack file, `--train-modules` other than
+  `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
+  before, and one line says why no merged model is written.
+- A BLOOM model, a GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
+  their MLP. `train` takes them.
+- A run that is stopped and continued with `--resume` ends with the same
+  adapter, merged model and card as one that never stopped.
+- The disk check reads `df`. Where there is none (Windows) one line says that
+  the room was not checked. macOS can count less as free there than Finder does.
 - The plan sets `--batch-size`, `--seq-len`, `--checkpoint-blocks` and
   `--grad-accum` (8 sequences per step), each only when it is not given.
   A given `--batch-size`, `--seq-len` or `--checkpoint-blocks` is kept and
@@ -429,6 +588,7 @@ ferrotensor finetune --model ./data/models/SmolLM2-360M --data train.jsonl --seq
 - After training it prints the estimated peak, the measured peak of the
   GPU buffers Ferrotensor tracks (without the driver context), and the
   difference in percent.
+- `--memory-mib`, `--vram-mib` and `--force` are its own flags for the plan.
 - `--lite` is refused; it sets memory flags itself.
 
 On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for

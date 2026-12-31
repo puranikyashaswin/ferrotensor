@@ -983,10 +983,6 @@ pub fn apply_rope_in_place(
 }
 
 /// [`apply_rope_in_place`] with base frequency `theta`.
-#[expect(
-    clippy::panic,
-    reason = "shape precondition of an op that returns no Result"
-)]
 pub fn apply_rope_theta_in_place(
     data: &mut [f32],
     shape: &[usize],
@@ -995,12 +991,35 @@ pub fn apply_rope_theta_in_place(
     theta: f32,
     inverse: bool,
 ) {
+    apply_rope_partial_in_place(data, shape, head_dim, head_dim, pos, theta, inverse);
+}
+
+/// [`apply_rope_theta_in_place`] rotating only the first `rotary_dim` values
+/// of each head, pairing `(d, d + rotary_dim / 2)` and leaving
+/// `[rotary_dim, head_dim)` unchanged.
+#[expect(
+    clippy::panic,
+    reason = "shape precondition of an op that returns no Result"
+)]
+pub fn apply_rope_partial_in_place(
+    data: &mut [f32],
+    shape: &[usize],
+    head_dim: usize,
+    rotary_dim: usize,
+    pos: usize,
+    theta: f32,
+    inverse: bool,
+) {
+    assert!(
+        rotary_dim > 0 && rotary_dim <= head_dim && rotary_dim.is_multiple_of(2),
+        "rotary_dim ({rotary_dim}) must be positive, even, and at most head_dim ({head_dim})"
+    );
     let (batch, seq_len, hidden) = match shape {
         [batch, seq_len, hidden] => (*batch, *seq_len, *hidden),
         [seq_len, hidden] => (1, *seq_len, *hidden),
         other => panic!("RoPE expects 2D or 3D tensor, got {other:?}"),
     };
-    let half_dim = head_dim / 2;
+    let rotary_half = rotary_dim / 2;
     let num_heads = hidden / head_dim;
     let sign = if inverse { -1.0 } else { 1.0 };
 
@@ -1010,13 +1029,13 @@ pub fn apply_rope_theta_in_place(
             let token_base = (batch_idx * seq_len + token_idx) * hidden;
             for head_idx in 0..num_heads {
                 let head_base = token_base + head_idx * head_dim;
-                for dim_idx in 0..half_dim {
-                    let freq_exp = -2.0 * dim_idx as f32 / head_dim as f32;
+                for dim_idx in 0..rotary_half {
+                    let freq_exp = -2.0 * dim_idx as f32 / rotary_dim as f32;
                     let angle = sign * token_pos * theta.powf(freq_exp);
                     let cos_a = angle.cos();
                     let sin_a = angle.sin();
                     let idx1 = head_base + dim_idx;
-                    let idx2 = head_base + dim_idx + half_dim;
+                    let idx2 = head_base + dim_idx + rotary_half;
                     let v1 = data[idx1];
                     let v2 = data[idx2];
                     data[idx1] = v1 * cos_a - v2 * sin_a;
@@ -1033,6 +1052,8 @@ pub struct RoPENode {
     pub input: Tensor,
     /// Size of each attention head.
     pub head_dim: usize,
+    /// Leading dimensions of each head rotated by RoPE (`head_dim` for full RoPE).
+    pub rotary_dim: usize,
     /// Position of the first token.
     pub pos: usize,
     /// RoPE base frequency.
@@ -1051,9 +1072,9 @@ impl AutogradNode for RoPENode {
         // to a new buffer so the upstream gradient is left untouched.
         let ctx = &self.input.ctx;
         let grad_in = UnifiedTensor::empty(ctx, &self.input.data.shape);
-        let (head_dim, pos) = (self.head_dim, self.pos);
+        let dims = (self.head_dim, self.rotary_dim);
         let freqs = (self.theta, self.inv_freq.as_ref());
-        engine.rope_freqs_inverse_to(ctx, (grad, &grad_in), head_dim, pos, freqs);
+        engine.rope_freqs_partial_inverse_to(ctx, (grad, &grad_in), dims, self.pos, freqs);
         vec![grad_in]
     }
 }
@@ -1976,12 +1997,33 @@ impl Tensor {
         (theta, inv_freq): (f32, Option<&RopeFreqs>),
         engine: &ComputeEngine,
     ) -> Tensor {
+        Tensor::rope_freqs_partial(input, (head_dim, head_dim), pos, (theta, inv_freq), engine)
+    }
+
+    /// [`rope_freqs`](Tensor::rope_freqs) rotating only the first `rotary_dim`
+    /// elements of each head, pairing `(d, d + rotary_dim / 2)` and passing
+    /// `[rotary_dim, head_dim)` through unchanged. When `inv_freq` is `Some`,
+    /// it holds `rotary_dim / 2` entries.
+    pub fn rope_freqs_partial(
+        input: &Tensor,
+        (head_dim, rotary_dim): (usize, usize),
+        pos: usize,
+        (theta, inv_freq): (f32, Option<&RopeFreqs>),
+        engine: &ComputeEngine,
+    ) -> Tensor {
         let out_data = UnifiedTensor::empty(&input.ctx, &input.data.shape);
         let io = (input.data.as_ref(), &out_data);
-        engine.rope_freqs_to(&input.ctx, io, head_dim, pos, (theta, inv_freq));
+        engine.rope_freqs_partial_to(
+            &input.ctx,
+            io,
+            (head_dim, rotary_dim),
+            pos,
+            (theta, inv_freq),
+        );
         let node = Arc::new(RoPENode {
             input: input.without_values(),
             head_dim,
+            rotary_dim,
             pos,
             theta,
             inv_freq: inv_freq.cloned(),
@@ -2324,6 +2366,34 @@ impl Tensor {
         seed: u64,
         engine: &ComputeEngine,
     ) -> Tensor {
+        Self::flash_attention_windowed_scaled(
+            q,
+            k,
+            v,
+            mask,
+            (causal, window, None),
+            dropout_prob,
+            seed,
+            engine,
+        )
+    }
+
+    /// [`flash_attention_windowed`](Self::flash_attention_windowed) with an
+    /// optional attention score `scale` (`None` keeps `1 / sqrt(head_dim)`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window and scale are extra inputs of the fused attention call"
+    )]
+    pub fn flash_attention_windowed_scaled(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        (causal, window, scale): (bool, u32, Option<f32>),
+        dropout_prob: f32,
+        seed: u64,
+        engine: &ComputeEngine,
+    ) -> Tensor {
         // Output shape same as Query
         let out_data = UnifiedTensor::empty(&q.ctx, &q.data.shape);
         let mask_data = mask.map(|m| &*m.data);
@@ -2332,6 +2402,7 @@ impl Tensor {
             window,
             dropout_prob,
             seed,
+            scale,
             ..Default::default()
         };
 
@@ -2360,6 +2431,7 @@ impl Tensor {
             mask: mask.cloned(),
             causal,
             window,
+            scale,
             dropout_prob,
             seed,
             out: out_data.clone(),
@@ -2384,6 +2456,8 @@ pub struct FlashAttentionNode {
     pub causal: bool,
     /// Sliding-window size in tokens; 0 means unlimited.
     pub window: u32,
+    /// Attention score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
     /// Attention dropout probability.
     pub dropout_prob: f32,
     /// Dropout RNG seed.
@@ -2418,6 +2492,7 @@ impl AutogradNode for FlashAttentionNode {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            scale: self.scale,
             ..Default::default()
         };
         let (q, k, v) = (&self.q.data, &self.k.data, &self.v.data);
@@ -3416,6 +3491,63 @@ mod tests {
         let mut first = vec![1.0, 2.0, 3.0, 4.0];
         apply_rope_in_place(&mut first, &[1, 4], 4, 0, false);
         assert_eq!(first, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn partial_rope_pairs_rotary_half_and_preserves_tail() {
+        let shape = [1, 2, 16]; // two heads of head_dim 8, rotary_dim 4
+        let original: Vec<f32> = (0..32).map(|i| i as f32 + 0.25).collect();
+        let mut partial = original.clone();
+        apply_rope_partial_in_place(&mut partial, &shape, 8, 4, 3, 10_000.0, false);
+
+        // The tail [4..8] of every head stays unchanged bit for bit.
+        for head in 0..4 {
+            let base = head * 8;
+            assert_eq!(partial[base + 4..base + 8], original[base + 4..base + 8]);
+        }
+
+        // The first 4 elements rotate identically to a full RoPE with head_dim 4.
+        let mut prefix_only: Vec<f32> = (0..4)
+            .flat_map(|head| original[head * 8..head * 8 + 4].iter().copied())
+            .collect();
+        apply_rope_theta_in_place(&mut prefix_only, &[1, 2, 8], 4, 3, 10_000.0, false);
+        for head in 0..4 {
+            assert_eq!(
+                partial[head * 8..head * 8 + 4],
+                prefix_only[head * 4..head * 4 + 4]
+            );
+        }
+
+        // rotary_dim == head_dim matches apply_rope_theta_in_place bit for bit.
+        let mut full_partial = original.clone();
+        let mut full_plain = original;
+        apply_rope_partial_in_place(&mut full_partial, &shape, 8, 8, 3, 10_000.0, false);
+        apply_rope_theta_in_place(&mut full_plain, &shape, 8, 3, 10_000.0, false);
+        assert_eq!(full_partial, full_plain);
+    }
+
+    #[test]
+    fn partial_rope_backward_matches_finite_differences() {
+        let shape = [2, 3, 16]; // batch 2, seq 3, two heads of 8 with rotary_dim 4
+        let (head_dim, rotary_dim, pos, theta) = (8, 4, 5, 10_000.0);
+        let x = pseudo_random(96, 11);
+        let g = pseudo_random(96, 13);
+        let loss = |x: &[f32]| -> f64 {
+            let mut y = x.to_vec();
+            apply_rope_partial_in_place(&mut y, &shape, head_dim, rotary_dim, pos, theta, false);
+            y.iter().zip(&g).map(|(a, b)| (*a * *b) as f64).sum()
+        };
+        let mut analytic = g.clone();
+        apply_rope_partial_in_place(
+            &mut analytic,
+            &shape,
+            head_dim,
+            rotary_dim,
+            pos,
+            theta,
+            true,
+        );
+        assert_close(&analytic, &numeric_grad(&x, loss), "partial rope grad");
     }
 
     #[test]

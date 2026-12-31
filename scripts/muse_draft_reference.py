@@ -21,10 +21,6 @@ Usage: python3 -I muse_draft_reference.py OUT_DIR --muse MUSE_DIR
   writes a reduced head for the reduced INT4 Muse that muse_reference.py wrote to MUSE_DIR: config.json and
   model.safetensors in the released INT4 layout (4-bit codes with F16 scales and zero points for fc and the layers'
   projections, BF16 for the rest), and expected.safetensors with the draft after some of its tokens.
-       python3 -I muse_draft_reference.py HEAD_DIR --muse MUSE_DIR --states FILE [LAST]
-  runs a released head on the layer outputs in FILE ("tokens", "prompt_and_first", "layers", "states") and prints how many
-  of the drafted tokens are the ones that Muse decoded next, for the first LAST new tokens (all by default). MUSE_DIR
-  needs the tensors of the embedding table and the output head only.
 """
 import json, os, struct, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -32,9 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
 import numpy as np
 
-STATES = "--states" in sys.argv
-REAL = np.float32 if STATES else np.float64  # a released head has 3e9 weights
-KIND = {"F32": "<f4", "F16": "<f2", "BF16": "<u2", "U8": "u1", "U32": "<u4"}
+KIND = {"F32": "<f4", "F16": "<f2", "BF16": "<u2", "U8": "u1"}
 
 
 def to_bf16(x):
@@ -68,9 +62,9 @@ class Checkpoint:
         once per group, and nothing else rounded."""
         if name in self.header or name + ".weight" in self.header:
             w, dtype = self.raw(name if name in self.header else name + ".weight")
-            return (from_bf16(w[pick]) if dtype == "BF16" else w[pick]).astype(REAL)
+            return (from_bf16(w[pick]) if dtype == "BF16" else w[pick]).astype(np.float64)
         codes = self.raw(name + ".weight_packed")[0][pick]
-        q = np.empty((codes.shape[0], 2 * codes.shape[1]), REAL)
+        q = np.empty((codes.shape[0], 2 * codes.shape[1]), np.float64)
         q[:, 0::2], q[:, 1::2] = codes & 15, codes >> 4
         scale, offset = (np.repeat(self.raw(name + part)[0][pick].astype(np.float32), 256, 1)
                          for part in (".weight_scale", ".weight_offset"))
@@ -83,7 +77,7 @@ class Checkpoint:
         q[:, 0::2], q[:, 1::2] = codes & 15, codes >> 4
         scale, offset = (np.repeat(self.raw(name + part)[0][ids].astype(np.float32), 256, 1)
                          for part in (".weight_scale", ".weight_offset"))
-        return from_bf16(to_bf16((q + offset) * scale)).astype(REAL)
+        return from_bf16(to_bf16((q + offset) * scale)).astype(np.float64)
 
     def linear(self, name, x):
         """x [.., K] times the transposed weight [N, K], a block of columns on each thread."""
@@ -124,7 +118,7 @@ class Head:
 
     def context(self, states):
         """Keys and values of every layer for `states` [targets, T, H], the first at position `first`."""
-        joined = np.concatenate(list(states), -1).astype(REAL)
+        joined = np.concatenate(list(states), -1).astype(np.float64)
         return self.norm("hidden_norm", self.ckpt.linear("fc", joined))
 
     def keys(self, layer, x, positions):
@@ -162,7 +156,7 @@ class Head:
         return self.ckpt.linear(p + "o_proj", out.reshape(P, B, -1))
 
     def draft(self, tokens, at, context, first):
-        """For each position in `at`, whose token is the last accepted one: the final norm's output for its block, the
+        """For each position in `at`, whose token is the last accepted one: the
         candidates of each mask row with their logits, and the drafted tokens. context: ``context`` of the tokens from
         position `first` on; those from `at` on are not looked at."""
         at = np.asarray(at)
@@ -193,7 +187,7 @@ class Head:
             for r in range(self.block - 1):
                 score = unary[i, r] + following[best[i, r]] @ (previous[token] * hidden[i, r])
                 token = drafted[i, r] = best[i, r][score.argmax()]
-        return x, best, unary, drafted
+        return best, unary, drafted
 
 
 def write_st(path, tensors):
@@ -212,7 +206,8 @@ def reduced(out_dir, muse_dir):
     text = json.load(open(os.path.join(muse_dir, "config.json")))["text_config"]
     H, V, D = text["hidden_size"], text["vocab_size"], 32
     I, layers, nq, nkv, groups, rank, targets = 2 * H, 2, 8, 2, H // 16, 16, [0, 2, 3]
-    rng, stored = np.random.default_rng(20261222), {}
+    # A seed whose drafted tokens differ along every block, so that a wrong token before one shows.
+    rng, stored = np.random.default_rng(20261248), {}
 
     def int4(name, rows, cols, exp):
         q = rng.integers(0, 16, (rows, cols)).astype(np.uint8)
@@ -239,7 +234,7 @@ def reduced(out_dir, muse_dir):
         for n in ("attention_conv", "mlp_conv"):
             stored[p + n + ".base_kernel"] = (to_bf16(np.array([[[1.0], [0.2]]] * 2) + rng.normal(0, 0.1, (2, 2, H))), "BF16")
             bf16(p + n + ".kernel_projection.weight", 0, 0.02, 4 * groups, H)
-    bf16("candidate_selector.hidden_projection.weight", 0, 0.06, rank, H)
+    bf16("candidate_selector.hidden_projection.weight", 0, 0.15, rank, H)
     for n in ("predecessor_codebook", "successor_codebook"):
         bf16("candidate_selector." + n, 0, 1.0, V, rank)
     config = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": H, "intermediate_size": I,
@@ -270,43 +265,19 @@ def read_st(path):
 
 POOL = ThreadPoolExecutor()
 out_dir, muse_dir = sys.argv[1], sys.argv[sys.argv.index("--muse") + 1]
-if not STATES:
-    reduced(out_dir, muse_dir)
-    head = Head(out_dir, Checkpoint(muse_dir))
-    given = read_st(os.path.join(muse_dir, "expected.safetensors"))
-    tokens = given["input_ids"].astype(np.int64)
-    layers = given["state_layers"].astype(int).tolist()
-    states = given["states"][[layers.index(t) for t in head.targets]].astype(np.float64)
-    # Blocks after one token, inside the window, and past it, up to one that starts at the last token.
-    at = [1, 4, 11, len(tokens) - 1]
-    context = head.context(states)
-    x, best, unary, drafted = head.draft(tokens, at, context, 0)
-    f32 = lambda a: (np.asarray(a, np.float32), "F32")
-    write_st(os.path.join(out_dir, "expected.safetensors"),
-             {"tokens": f32(tokens), "states": f32(states), "at": f32(at), "context": f32(context), "hidden": f32(x),
-              "candidates": f32(best), "logits": f32(unary), "drafted": f32(drafted)})
-    print(f"wrote {out_dir}: {head.layers} layers, blocks of {head.block} at {at}; drafted {drafted.tolist()}")
-else:
-    path = sys.argv[sys.argv.index("--states") + 1]
-    rest = sys.argv[sys.argv.index("--states") + 2:]
-    given = read_st(path)
-    head, tokens = Head(out_dir, Checkpoint(muse_dir)), given["tokens"].astype(np.int64)
-    prompt, first = (int(v) for v in given["prompt_and_first"])
-    assert given["layers"].tolist() == head.targets, "the file holds the outputs of other layers"
-    end = min(len(tokens), prompt + int(rest[0])) if rest else len(tokens)
-    # Every new token but the last can be the last accepted one.
-    at = np.arange(prompt, end - 1)
-    # Its context is the tokens before it: the outputs of a token's own row predict the next one.
-    drafted = head.draft(tokens, at, head.context(given["states"]), first)[3]
-    accepted = []
-    for p, row in zip(at, drafted):
-        ahead = tokens[p + 1: end][: len(row)]
-        same = row[: len(ahead)] == ahead
-        accepted.append(int(same.argmin()) if not same.all() else len(ahead))
-    rounds, p = [], 0
-    while p < len(at):
-        rounds.append(accepted[p] + 1)
-        p += accepted[p] + 1
-    print(f"{len(at)} positions: {np.mean(accepted):.2f} drafted tokens accepted on average, "
-          f"the first at {np.mean([a > 0 for a in accepted]):.0%} of them")
-    print(f"one round after the other: {len(rounds)} rounds for {sum(rounds)} tokens, {sum(rounds) / len(rounds):.2f} a round; {rounds}")
+reduced(out_dir, muse_dir)
+head = Head(out_dir, Checkpoint(muse_dir))
+given = read_st(os.path.join(muse_dir, "expected.safetensors"))
+tokens = given["input_ids"].astype(np.int64)
+layers = given["state_layers"].astype(int).tolist()
+states = given["states"][[layers.index(t) for t in head.targets]].astype(np.float64)
+# Blocks after one token, inside the window and past it, one across the end of a page of 128 tokens in the paged cache, and
+# one that starts at the last token.
+at = [1, 4, 11, 124, len(tokens) - 1]
+context = head.context(states)
+best, unary, drafted = head.draft(tokens, at, context, 0)
+f32 = lambda a: (np.asarray(a, np.float32), "F32")
+write_st(os.path.join(out_dir, "expected.safetensors"),
+         {"tokens": f32(tokens), "states": f32(states), "at": f32(at), "context": f32(context),
+          "candidates": f32(best), "logits": f32(unary), "drafted": f32(drafted)})
+print(f"wrote {out_dir}: {head.layers} layers, blocks of {head.block} at {at}; drafted {drafted.tolist()}")

@@ -28,6 +28,7 @@
 
 use ferrotensor_backend::{PagedSpan, PAGE};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 static NEXT_BOOK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -157,11 +158,23 @@ impl Pool {
     }
 }
 
+/// Resources of a [`Sequence`] dropped without calling [`PageBook::finish`],
+/// queued so the owning [`PageBook`] returns its reserved and held pages.
+#[derive(Debug)]
+struct Abandoned {
+    places: Vec<Places>,
+    states: Option<[u32; 2]>,
+    reserved: Vec<usize>,
+}
+
 /// A sequence that runs: its tokens in the cache and where they are.
 #[derive(Debug, Default)]
 pub struct Sequence {
     /// Owner [`PageBook`] identifier; `0` means unowned / never begun.
     book_id: u64,
+    /// Weak handle to the owning [`PageBook`]'s dropped-sequence queue; cleared
+    /// by [`PageBook::finish`] so normal cleanup does not queue twice.
+    abandoned: Option<Weak<Mutex<Vec<Abandoned>>>>,
     ids: Vec<u32>,
     places: Vec<Places>,
     /// The places of its state as a whole, for a model that has one: the state itself, and
@@ -169,9 +182,6 @@ pub struct Sequence {
     states: Option<[u32; 2]>,
     /// The tokens that the one has gone through, and the other.
     seen: [usize; 2],
-    /// Verification scratch generation saved by the most recent `run()` when this
-    /// sequence ran with `Wanted::All` and more than one token.
-    verify_gen: Option<u64>,
     /// The pages reserved for it in each pool.
     reserved: Vec<usize>,
     /// The most positions it was begun for.
@@ -187,6 +197,23 @@ pub struct Sequence {
     ran_ids: Option<Vec<u32>>,
 }
 
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        let Some(abandoned) = self.abandoned.take().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let entry = Abandoned {
+            places: std::mem::take(&mut self.places),
+            states: self.states.take(),
+            reserved: std::mem::take(&mut self.reserved),
+        };
+        abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+}
+
 impl Sequence {
     /// The tokens whose keys and values are in the cache.
     #[must_use]
@@ -198,6 +225,11 @@ impl Sequence {
     #[must_use]
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// How many more tokens it can take of those it was begun for.
+    pub(super) fn room(&self) -> usize {
+        self.total.saturating_sub(self.len())
     }
 
     /// Whether nothing is in the cache yet.
@@ -219,6 +251,7 @@ impl Sequence {
     }
 
     /// Takes note that a step with `rows` more tokens has made the state after them.
+    #[cfg(test)]
     pub(super) fn ran(&mut self, rows: usize) {
         self.seen[1] = self.len() + rows;
     }
@@ -229,20 +262,6 @@ impl Sequence {
         self.ran_ids = Some(ids.to_vec());
     }
 
-    /// Sequence length after the most recent step (`self.len() + ran_rows`).
-    pub(super) fn ran_end(&self) -> usize {
-        self.seen[1]
-    }
-
-    /// Records the verification scratch generation for the most recent step.
-    pub(super) fn set_verify_gen(&mut self, gen: Option<u64>) {
-        self.verify_gen = gen;
-    }
-
-    /// Verification scratch generation saved by the most recent step, if any.
-    pub(super) fn verify_gen(&self) -> Option<u64> {
-        self.verify_gen
-    }
     /// The state that the last step made is that of the sequence, if it is the one after
     /// all of its tokens.
     fn take_state(&mut self) {
@@ -315,6 +334,9 @@ pub struct PageBook {
     /// The pool of places for states of whole sequences: the last one, if the model has
     /// layers that keep such a state.
     states: Option<usize>,
+    /// Sequences dropped without calling [`finish`](Self::finish), waiting to
+    /// be reclaimed on the next operation.
+    abandoned: Arc<Mutex<Vec<Abandoned>>>,
 }
 
 fn common(a: &[u32], b: &[u32]) -> usize {
@@ -339,7 +361,38 @@ impl PageBook {
             clock: 0,
             chunk: chunk.max(1),
             states: None,
+            abandoned: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Reclaims pages and reservations from any [`Sequence`] dropped without
+    /// calling [`finish`](Self::finish).
+    pub(super) fn reclaim_dropped(&mut self) {
+        let dropped = {
+            let mut q = self
+                .abandoned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+        for entry in dropped {
+            self.release_sequence(&entry.reserved, &entry.places, entry.states);
+        }
+    }
+
+    fn release_sequence(
+        &mut self,
+        reserved: &[usize],
+        places: &[Places],
+        states: Option<[u32; 2]>,
+    ) {
+        for (pool, reserved) in self.pools.iter_mut().zip(reserved) {
+            pool.reserved -= reserved;
+        }
+        self.release(places, states.as_ref().map_or(&[], |s| &s[..]));
     }
 
     /// The same with the last pool, which no group takes pages from, as places for states
@@ -423,6 +476,7 @@ impl PageBook {
     /// # Errors
     /// [`Refused`] when the pages are not there.
     pub fn begin(&mut self, prompt: &[u32], total: usize) -> Result<Begin, Refused> {
+        self.reclaim_dropped();
         let total = total.max(prompt.len());
         let need = self.need(total);
         let lacks = |n: &dyn Fn(&Pool) -> usize| {
@@ -450,11 +504,11 @@ impl PageBook {
         self.clock += 1;
         let mut sequence = Sequence {
             book_id: self.id,
+            abandoned: Some(Arc::downgrade(&self.abandoned)),
             ids: Vec::new(),
             places: vec![Places::new(); self.groups.len()],
             states: None,
             seen: [0; 2],
-            verify_gen: None,
             reserved: need,
             total,
             prompt: prompt.len(),
@@ -669,6 +723,7 @@ impl PageBook {
     /// Returns an error if `sequence` does not belong to this book, if `rows`
     /// exceeds the sequence's reserved `total` limit, or if no page is free.
     pub fn extend(&mut self, sequence: &mut Sequence, rows: usize) -> Result<(), String> {
+        self.reclaim_dropped();
         self.goes_on(sequence, rows)?;
         sequence.pending_rows = 0;
         sequence.ran_ids = None;
@@ -700,94 +755,6 @@ impl PageBook {
         }
         sequence.pending_rows = rows;
         Ok(())
-    }
-
-    /// Whether `sequence` was created by this book.
-    pub(crate) fn check_owner(&self, sequence: &Sequence) -> Result<(), String> {
-        if sequence.book_id != self.id || sequence.places.len() != self.groups.len() {
-            return Err("a sequence was not begun in this cache".to_string());
-        }
-        Ok(())
-    }
-
-    /// Tries to give `sequence` temporary pages for a draft block of `rows` tokens across
-    /// the layer groups matching `runs`, taking free physical pages (evicting kept states
-    /// if needed) without blocking on reservations. Returns `Ok(true)` if every needed
-    /// page was acquired, or `Ok(false)` (with this call's allocations rolled back) when a
-    /// pool has no free physical page right now.
-    pub(crate) fn extend_draft(
-        &mut self,
-        sequence: &mut Sequence,
-        rows: usize,
-        runs: impl Fn(usize) -> bool,
-    ) -> Result<bool, String> {
-        self.check_owner(sequence)?;
-        let total = sequence
-            .len()
-            .checked_add(rows)
-            .ok_or_else(|| "sequence length overflows".to_string())?;
-        if rows > self.chunk
-            && self
-                .groups
-                .iter()
-                .enumerate()
-                .any(|(g, grp)| runs(g) && grp.window.is_some())
-        {
-            return Err(format!(
-                "a draft block of {rows} tokens is more than the {} of a step",
-                self.chunk
-            ));
-        }
-        let mut added: Vec<(usize, usize)> = Vec::new();
-        for g in 0..self.groups.len() {
-            if !runs(g) {
-                continue;
-            }
-            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
-            while sequence.places[g].len() < pages {
-                let Some(place) = self.try_take(g) else {
-                    for (ag, count) in added.into_iter().rev() {
-                        for _ in 0..count {
-                            if let Some(Some(p)) = sequence.places[ag].pop() {
-                                self.pools[self.groups[ag].pool].release(p);
-                            }
-                        }
-                    }
-                    return Ok(false);
-                };
-                sequence.places[g].push(Some(place));
-                if let Some(last) = added.last_mut().filter(|(ag, _)| *ag == g) {
-                    last.1 += 1;
-                } else {
-                    added.push((g, 1));
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// Additional physical pages per pool needed by `sequence` to hold `rows` draft tokens
-    /// across the layer groups matching `runs`.
-    pub(crate) fn draft_shortage(
-        &self,
-        sequence: &Sequence,
-        rows: usize,
-        runs: impl Fn(usize) -> bool,
-    ) -> Result<Vec<usize>, String> {
-        self.check_owner(sequence)?;
-        let total = sequence
-            .len()
-            .checked_add(rows)
-            .ok_or_else(|| "sequence length overflows".to_string())?;
-        let mut need = vec![0usize; self.pools.len()];
-        for (g, places) in sequence.places.iter().enumerate() {
-            if !runs(g) {
-                continue;
-            }
-            let pages = self.groups[g].filled_len(total).div_ceil(PAGE);
-            need[self.groups[g].pool] += pages.saturating_sub(places.len());
-        }
-        Ok(need)
     }
 
     /// Releases every page of `sequence` past its committed length (`sequence.len()`),
@@ -861,18 +828,20 @@ impl PageBook {
         self.rows_at(sequence, (group, position, span_rows, block), pages)
     }
 
-    /// Validates that `ids` can be committed to `sequence` without mutating state.
+    /// Takes note that a step has put `ids` into the cache for `sequence`, and
+    /// frees the pages that are behind the window now.
     ///
     /// # Errors
     /// Returns an error if `sequence` was not begun in this book, if `ids` exceeds
-    /// the uncommitted tokens extended for the preceding step, if `ids` does not
-    /// match a prefix of the tokens that ran in the preceding step, or if advancing
-    /// would exceed `sequence`'s reserved total.
-    pub fn validate_advance(&self, sequence: &Sequence, ids: &[u32]) -> Result<(), String> {
+    /// the uncommitted tokens extended for the preceding step, or if `ids` does not
+    /// match a prefix of the tokens that ran in the preceding step.
+    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
         if sequence.book_id != self.id {
             return Err("a sequence was not begun in this cache".to_string());
         }
         if ids.is_empty() {
+            sequence.pending_rows = 0;
+            sequence.ran_ids = None;
             return Ok(());
         }
         if ids.len() > sequence.pending_rows {
@@ -890,7 +859,7 @@ impl PageBook {
                 );
             }
         }
-        sequence
+        let new_len = sequence
             .ids
             .len()
             .checked_add(ids.len())
@@ -901,23 +870,7 @@ impl PageBook {
                     sequence.total
                 )
             })?;
-        Ok(())
-    }
-
-    /// Takes note that a step has put `ids` into the cache for `sequence`, and
-    /// frees the pages that are behind the window now.
-    ///
-    /// # Errors
-    /// Returns an error if `sequence` was not begun in this book, if `ids` exceeds
-    /// the uncommitted tokens extended for the preceding step, or if `ids` does not
-    /// match a prefix of the tokens that ran in the preceding step.
-    pub fn advance(&mut self, sequence: &mut Sequence, ids: &[u32]) -> Result<(), String> {
-        self.validate_advance(sequence, ids)?;
-        if ids.is_empty() {
-            sequence.pending_rows = 0;
-            sequence.ran_ids = None;
-            return Ok(());
-        }
+        debug_assert_eq!(new_len, sequence.ids.len() + ids.len());
         sequence.ids.extend_from_slice(ids);
         sequence.pending_rows = 0;
         sequence.ran_ids = None;
@@ -931,14 +884,6 @@ impl PageBook {
                 match place.take() {
                     Some(place) => pool.release(place),
                     None => break,
-                }
-            }
-            // Release any trailing temporary pages allocated past the committed length
-            // (for example from a draft pass or unaccepted speculative tokens).
-            let keep = filled.div_ceil(PAGE);
-            while places.len() > keep {
-                if let Some(Some(place)) = places.pop() {
-                    pool.release(place);
                 }
             }
         }
@@ -967,6 +912,7 @@ impl PageBook {
     }
 
     fn keep_as(&mut self, sequence: &Sequence, turn: Option<(u64, usize)>) -> Option<StateCopy> {
+        self.reclaim_dropped();
         if sequence.book_id != self.id || sequence.is_empty() || !sequence.in_step() {
             return None;
         }
@@ -1013,17 +959,12 @@ impl PageBook {
     }
 
     /// Ends `sequence` and frees the pages that nothing else holds.
-    pub fn finish(&mut self, sequence: Sequence) {
+    pub fn finish(&mut self, mut sequence: Sequence) {
         if sequence.book_id != self.id {
             return;
         }
-        for (pool, reserved) in self.pools.iter_mut().zip(&sequence.reserved) {
-            pool.reserved -= reserved;
-        }
-        self.release(
-            &sequence.places,
-            sequence.states.as_ref().map_or(&[], |s| &s[..]),
-        );
+        sequence.abandoned = None;
+        self.release_sequence(&sequence.reserved, &sequence.places, sequence.states);
     }
 
     /// Drops every kept state.
@@ -1043,7 +984,7 @@ pub struct SpanAt {
 }
 
 impl SpanAt {
-    /// Number of rows in this span.
+    /// Whether this span has no rows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows == 0
@@ -1457,11 +1398,12 @@ mod tests {
             book.begin(&ids(600, 0), 1281).err(),
             Some(Refused::TooLong(vec![11]))
         );
-        assert!(book.begin(&ids(300, 0), 384).is_ok());
+        let _first = book.begin(&ids(300, 0), 384).expect("fits beside one");
         book.finish(one.sequence);
-        assert!(book.begin(&ids(600, 0), 700).is_ok());
+        let _second = book.begin(&ids(600, 0), 700).expect("fits after finish");
+        assert_eq!(book.begin(&ids(600, 0), 700).err(), Some(Refused::Later));
         book.grow(&[20]);
-        assert!(book.begin(&ids(600, 0), 700).is_ok());
+        let _third = book.begin(&ids(600, 0), 700).expect("fits after grow");
         assert_eq!(book.pages(), [20]);
     }
 
@@ -1864,42 +1806,63 @@ mod tests {
     }
 
     #[test]
-    fn extend_draft_takes_free_page_even_when_reservations_are_full() {
-        let groups = [Group {
-            window: None,
-            pool: 0,
-            draft: false,
-        }];
-        // 8 pages total; two conversations each reserve 4 pages (reservations 100% full).
-        let mut book = PageBook::new(&groups, &[8], 16);
-        let mut a = book.begin(&[1], 4 * PAGE).expect("a").sequence;
-        let mut b = book.begin(&[2], 4 * PAGE).expect("b").sequence;
-        assert_eq!(book.reserved(), vec![8]);
-        // Advance `a` to 505 tokens (4 pages held) while `b` stays at 1 token (1 page held -> 3 free).
-        for chunk in vec![1u32; 4 * PAGE - 7].chunks(16) {
-            book.extend(&mut a, chunk.len()).expect("a within total");
-            book.advance(&mut a, chunk).expect("advance a");
-        }
-        book.extend(&mut b, 1).expect("b within total");
-        book.advance(&mut b, &[2]).expect("advance b");
-        // `a` needs a 5th temporary page for an 8-token draft block; free physical pages exist.
-        assert!(book.extend_draft(&mut a, 8, |_| true).expect("draft a"));
-        assert_eq!(a.places[0].len(), 5);
-        // Advancing `a` by 1 committed token releases the temporary 5th page.
-        book.extend(&mut a, 1).expect("a extend 1");
-        book.advance(&mut a, &[9]).expect("advance a 1");
-        assert_eq!(a.places[0].len(), 4);
-        // Now fill `b` to 4 pages too so 0 physical pages are free; `a` gets false while `b` fits.
-        for chunk in vec![2u32; 3 * PAGE + 1].chunks(16) {
-            book.extend(&mut b, chunk.len()).expect("b within total");
-            book.advance(&mut b, chunk).expect("advance b");
-        }
-        assert_eq!(book.held(), vec![8]);
-        assert!(!book.extend_draft(&mut a, 8, |_| true).expect("a short"));
-        assert_eq!(a.places[0].len(), 4);
-        assert!(book.extend_draft(&mut b, 8, |_| true).expect("b fits"));
-        book.finish(a);
-        book.finish(b);
+    fn dropped_sequence_returns_reserved_and_held_pages() {
+        // 1-page pool: dropping a sequence without finish must return both its
+        // reservation and its allocated page so the next begin and extend succeed.
+        let (mut book, _) = super::tests::book(&[(None, 0)], &[1], 128);
+        let mut seq = book.begin(&[1, 2, 3], PAGE).expect("first begin").sequence;
+        assert_eq!(
+            book.begin(&[4, 5], PAGE).expect_err("pool is full"),
+            Refused::Later
+        );
+        book.extend(&mut seq, 3).expect("extend");
+        book.advance(&mut seq, &[1, 2, 3]).expect("advance");
+        assert_eq!(book.reserved(), vec![1]);
+        assert_eq!(book.held(), vec![1]);
+        drop(seq);
+        let mut next = book
+            .begin(&[4, 5], PAGE)
+            .expect("begin after drop must succeed")
+            .sequence;
+        assert_eq!(book.reserved(), vec![1]);
         assert_eq!(book.held(), vec![0]);
+        book.extend(&mut next, 2).expect("extend after drop");
+        book.advance(&mut next, &[4, 5])
+            .expect("advance after drop");
+        check(&book, &[&next]);
+        book.finish(next);
+        assert_eq!(book.reserved(), vec![0]);
+        assert_eq!(book.held(), vec![0]);
+        check(&book, &[]);
+
+        // Stateful book: dropping without finish also returns both state places.
+        let (mut sbook, _) = super::tests::book(&[(None, 0)], &[1, 2], 128);
+        sbook = sbook.with_states();
+        let mut sseq = sbook
+            .begin(&[10, 20], PAGE)
+            .expect("stateful begin")
+            .sequence;
+        assert_eq!(
+            sbook
+                .begin(&[30, 40], PAGE)
+                .expect_err("state pool is full"),
+            Refused::Later
+        );
+        sbook.extend(&mut sseq, 2).expect("stateful extend");
+        sbook
+            .advance(&mut sseq, &[10, 20])
+            .expect("stateful advance");
+        drop(sseq);
+        let snext = sbook
+            .begin(&[30, 40], PAGE)
+            .expect("stateful begin after drop must succeed")
+            .sequence;
+        assert_eq!(sbook.reserved(), vec![1, 2]);
+        assert_eq!(sbook.held(), vec![0, 2]);
+        check(&sbook, &[&snext]);
+        sbook.finish(snext);
+        assert_eq!(sbook.reserved(), vec![0, 0]);
+        assert_eq!(sbook.held(), vec![0, 0]);
+        check(&sbook, &[]);
     }
 }

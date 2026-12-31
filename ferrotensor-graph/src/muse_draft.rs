@@ -12,15 +12,14 @@
 //! block's positions, are written over by the step that checks the block.
 //! `scripts/muse_draft_reference.py` holds the pass in float64.
 
-use crate::muse::{join_columns, MuseModel};
-use crate::paged::{Drafter, LayerShape, LayerStep, PagedModel, Proposal, Step};
+use crate::muse::{gated_up, join_columns, MuseModel};
+use crate::paged::{Drafter, LayerShape, LayerStep, PagedModel, Step};
 use crate::{Linear, RMSNorm};
 use ferrotensor_autograd::{no_grad, Tensor};
 use ferrotensor_backend::{
     ComputeEngine, DraftConvArgs, PagedHeads, TopAsk, TopRow, UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::draft_config::DraftConfig;
-use half::bf16;
 use std::sync::Arc;
 
 /// One of the two convolutions around a sublayer: row `r` of the block becomes
@@ -64,14 +63,21 @@ pub struct DraftBlock {
 pub struct DraftSelector {
     /// `[hidden, rank]`.
     pub hidden: Linear,
-    /// `[vocab, rank]`, on the host, where the choice is made.
-    pub previous: Vec<bf16>,
-    /// `[vocab, rank]`, on the host.
-    pub next: Vec<bf16>,
+    /// `[vocab, rank]`, on the host, where the choice is made: the bits of bf16
+    /// values, as the checkpoint stores them, for the released head's two tables of 52
+    /// million values.
+    pub previous: Vec<u16>,
+    /// `[vocab, rank]`, the same way.
+    pub next: Vec<u16>,
+}
+
+/// The value of the bf16 `bits`.
+fn from_bf16(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
 }
 
 impl DraftSelector {
-    /// The proposals after `last`, given the best candidates and the
+    /// The tokens proposed after `last`, given the best candidates and the
     /// [`hidden`](Self::hidden) values of each row. They end before a row whose
     /// candidates are not known.
     fn choose(
@@ -80,11 +86,11 @@ impl DraftSelector {
         candidates: usize,
         tops: &[Option<TopRow>],
         hidden: &[f32],
-    ) -> Vec<Proposal> {
+    ) -> Vec<u32> {
         let rank = hidden.len() / tops.len().max(1);
-        let row = |table: &[bf16], token: u32| {
-            let at = token as usize * rank;
-            table.get(at..at + rank).map(<[bf16]>::to_vec)
+        let row = |table: &[u16], token: u32| -> Option<Vec<f32>> {
+            let row = table.get(token as usize * rank..)?.get(..rank)?;
+            Some(row.iter().copied().map(from_bf16).collect())
         };
         let mut before = last;
         let mut out = Vec::with_capacity(tops.len());
@@ -92,35 +98,24 @@ impl DraftSelector {
             let (Some(top), Some(previous)) = (top, row(&self.previous, before)) else {
                 break;
             };
-            let wanted: Vec<f32> = previous
-                .iter()
-                .zip(hidden)
-                .map(|(p, h)| p.to_f32() * h)
-                .collect();
-            let scores: Vec<(u32, f32)> = top
+            let wanted: Vec<f32> = previous.iter().zip(hidden).map(|(p, h)| p * h).collect();
+            let best = top
                 .entries
                 .iter()
                 .take(candidates)
                 .map(|&(token, logit)| {
+                    // A head may know fewer tokens than Muse.
                     let next = row(&self.next, token).unwrap_or_default();
-                    let pair = next.iter().zip(&wanted).map(|(n, w)| n.to_f32() * w);
+                    let pair = next.iter().zip(&wanted).map(|(n, w)| n * w);
                     (token, logit + pair.sum::<f32>())
                 })
-                .collect();
-            // The first of equal scores, which has the larger logit.
-            let best = scores
-                .iter()
-                .copied()
+                // The first of equal scores, which has the larger logit.
                 .reduce(|a, b| if b.1 > a.1 { b } else { a });
-            let Some((id, score)) = best else {
+            let Some((token, _)) = best else {
                 break;
             };
-            let shares: f32 = scores.iter().map(|(_, s)| (s - score).exp()).sum();
-            out.push(Proposal {
-                id,
-                sure: 1.0 / shares,
-            });
-            before = id;
+            out.push(token);
+            before = token;
         }
         out
     }
@@ -151,17 +146,9 @@ pub struct MuseDraft {
 }
 
 impl MuseDraft {
-    /// Vocabulary size of the selector codebooks.
-    #[must_use]
-    pub fn vocab_size(&self) -> usize {
-        self.selector.previous.len() / self.config.selector_rank.max(1)
-    }
-
     /// What the head keeps of accepted tokens, `[1, seq, hidden]`: `states` are the
     /// outputs of Muse's layers `config.target_layer_ids` at those tokens, each
-    /// `[1, seq, hidden]` (see [`MuseModel::hidden_states`]).
-    ///
-    /// [`MuseModel::hidden_states`]: crate::muse::MuseModel::hidden_states
+    /// `[1, seq, hidden]`.
     ///
     /// # Errors
     /// A sentence when `states` does not match `config.target_layer_ids`.
@@ -253,32 +240,6 @@ impl MuseDraft {
         Ok(Tensor::frozen(x.ctx.clone(), out))
     }
 
-    /// The feed-forward of `layer` on `m`.
-    fn feed_forward(
-        &self,
-        engine: &ComputeEngine,
-        layer: &DraftBlock,
-        m: &Tensor,
-    ) -> Result<Tensor, String> {
-        let gated = match &layer.gate_up[..] {
-            [both] => {
-                let (rows, inter) = (m.data.shape[1], both.out_features() / 2);
-                let both = both.forward(engine, m);
-                let hidden = UnifiedTensor::empty(&m.ctx, &[1, rows, inter]);
-                engine
-                    .silu_gate_split(&m.ctx, &both.data, &hidden, (rows, inter))
-                    .map_err(|e| format!("the split of the feed-forward's gate: {e}"))?;
-                Tensor::frozen(m.ctx.clone(), hidden)
-            }
-            parts => {
-                let parts: Vec<Tensor> = parts.iter().map(|p| p.forward(engine, m)).collect();
-                let gate = Tensor::silu(&parts[0], engine);
-                Tensor::mul(&gate, &parts[1], engine)
-            }
-        };
-        Ok(layer.down_proj.forward(engine, &gated))
-    }
-
     /// The layers and the final norm on the rows `x` (`[1, rows, hidden]`) of whole
     /// blocks.
     fn run_blocks<'a>(
@@ -324,7 +285,8 @@ impl MuseDraft {
             let conv = &layer.mlp_conv;
             let share = conv.share.forward(engine, &normed);
             let mixed = self.convolve(engine, (conv, &share, 0), &normed, None)?;
-            let m = self.feed_forward(engine, layer, &mixed)?;
+            let m = gated_up(engine, &layer.gate_up, &mixed)?;
+            let m = layer.down_proj.forward(engine, &m);
             x = self.convolve(engine, (conv, &share, 1), &m, Some(&x))?;
         }
         Ok(self.norm.forward(engine, &x))
@@ -360,8 +322,8 @@ impl DraftedMuse {
                 draft.fc.out_features()
             ));
         }
-        let target_vocab = muse.vocab_size();
-        let draft_vocab = draft.vocab_size();
+        let target_vocab = muse.head_width();
+        let draft_vocab = draft.selector.previous.len() / draft.config.selector_rank.max(1);
         if draft_vocab > target_vocab {
             return Err(format!(
                 "the draft head has vocabulary {draft_vocab} larger than the model's {target_vocab}"
@@ -392,10 +354,8 @@ impl PagedModel for DraftedMuse {
         let reads = &self.draft.config.target_layer_ids;
         let (normed, states) = self.muse.step_states(engine, ids, step, reads)?;
         let first = self.muse.layers.len();
-        self.draft.keep_context(engine, &states, |l| {
-            step.try_layer(first + l)
-                .ok_or_else(|| format!("the step has no rows for draft layer {l}"))
-        })?;
+        self.draft
+            .keep_context(engine, &states, |l| step.layer(first + l))?;
         self.muse.step_logits(engine, normed, (ids.len(), outputs))
     }
 
@@ -403,8 +363,19 @@ impl PagedModel for DraftedMuse {
         self.muse.logit_cap()
     }
 
-    fn drafter(&self) -> Option<&dyn Drafter> {
-        Some(self)
+    fn vocab_size(&self) -> Option<usize> {
+        self.muse.vocab_size()
+    }
+
+    fn logits_width(&self) -> Option<usize> {
+        self.muse.logits_width()
+    }
+
+    fn widest_row(&self) -> Option<usize> {
+        // What the head reads of a row is the outputs of several layers side by side.
+        let read = self.draft.fc.in_features();
+        let kept = self.draft.context_kv.out_features();
+        self.muse.widest_row().map(|w| w.max(read).max(kept))
     }
 }
 
@@ -431,12 +402,11 @@ impl Drafter for DraftedMuse {
             block[0] = *last;
         }
         // The rows of the table as they are: only Muse puts them through a norm.
-        let x = self.muse.embed_tokens.forward(ctx, engine, &ids)?;
+        let x = self.muse.embed_tokens.forward(&ids)?;
         let first = self.muse.layers.len();
-        let x = self.draft.run_blocks(engine, x, |l| {
-            step.try_layer(first + l)
-                .ok_or_else(|| format!("the step has no rows for draft layer {l}"))
-        })?;
+        let x = self
+            .draft
+            .run_blocks(engine, x, |l| step.layer(first + l))?;
         let drafted: Vec<u32> = (0..ids.len() as u32)
             .filter(|row| row % block as u32 != 0)
             .collect();
@@ -453,7 +423,7 @@ impl Drafter for DraftedMuse {
         Ok(vec![top, (*hidden.data).clone()])
     }
 
-    fn choose(&self, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<Proposal>> {
+    fn choose(&self, last: &[u32], read: &[Vec<f32>]) -> Vec<Vec<u32>> {
         let [top, hidden] = read else {
             return vec![Vec::new(); last.len()];
         };

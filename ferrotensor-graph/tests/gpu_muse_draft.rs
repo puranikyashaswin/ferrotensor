@@ -1,8 +1,9 @@
-//! The draft head of Muse Glimmer 1.5 as the builder stores it, against its
+//! The draft head of Muse Glimmer 1.5. As the builder stores it, against its
 //! checkpoint: the product of every matrix with random inputs, every norm,
-//! convolution and table, the reference context, full draft proposal parity
-//! (`candidates`, `logits`, `drafted` from `scripts/muse_draft_reference.py`),
-//! end-to-end speculative decoding parity, and boundary/refusal tests. Run with:
+//! convolution and table. What it computes, against the float64 reference of
+//! `scripts/muse_draft_reference.py`: the context, the candidates with their logits
+//! and the drafted tokens. And the text of Muse with it, which is that of Muse
+//! alone. Run with:
 //!
 //! ```text
 //! FERROTENSOR_MUSE_TINY_FIXTURE=MUSE_DIR \
@@ -10,8 +11,9 @@
 //!   cargo test -p ferrotensor-graph --test gpu_muse_draft -- --ignored --test-threads=1
 //! ```
 //!
-//! Set `FERROTENSOR_REQUIRE_FIXTURES=1` to fail when fixtures are missing;
-//! otherwise missing fixtures print a skip line.
+//! where `MUSE_DIR` is an INT4 checkpoint of `scripts/muse_reference.py` and
+//! `DRAFT_DIR` the head made for it. Without them the tests print a skip line, or
+//! fail when `FERROTENSOR_REQUIRE_FIXTURES=1`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,11 +22,13 @@ mod common;
 mod support;
 
 use ferrotensor_autograd::Tensor;
-use ferrotensor_backend::{DType, TopRow, UnifiedTensor};
+use ferrotensor_backend::{DType, TopRow, UnifiedTensor, PAGE};
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_graph::muse::MuseModel;
 use ferrotensor_graph::muse_draft::{DraftedMuse, MuseDraft};
-use ferrotensor_graph::paged::{CacheLimits, Conversations, Drafter, Part, Proposal, Step, Wanted};
+use ferrotensor_graph::paged::{
+    CacheLimits, Conversations, Drafter, PagedModel, Part, Sequence, Step, Wanted,
+};
 use ferrotensor_graph::Linear;
 use ferrotensor_loader::draft_config::load_draft_config;
 use ferrotensor_loader::muse_config::load_muse_config;
@@ -32,47 +36,25 @@ use ferrotensor_loader::WeightsContext;
 use safetensors::{Dtype, SafeTensors};
 use std::path::{Path, PathBuf};
 
-fn draft_fixtures() -> Option<Vec<PathBuf>> {
-    let dirs = support::fixture_dirs("FERROTENSOR_MUSE_DRAFT_FIXTURE")?;
-    for dir in &dirs {
-        for file in ["config.json", "model.safetensors", "expected.safetensors"] {
-            assert!(
-                dir.join(file).is_file(),
-                "Muse draft {file} missing in {}",
-                dir.display()
-            );
-        }
-    }
-    Some(dirs)
-}
+const MUSE: &str = "FERROTENSOR_MUSE_TINY_FIXTURE";
+const DRAFT: &str = "FERROTENSOR_MUSE_DRAFT_FIXTURE";
 
+/// The INT4 one of the Muse fixtures. Without one the test is skipped, as without a
+/// fixture.
 fn int4_muse_dir() -> Option<PathBuf> {
-    let dirs = support::fixture_dirs("FERROTENSOR_MUSE_TINY_FIXTURE")?;
-    let found = dirs.into_iter().find(|d| {
-        let mut w = WeightsContext::new();
-        w.load_model_dir(d).is_ok()
-            && w.get_tensor_info("model.language_model.embed_tokens.weight_packed")
-                .ok()
-                .flatten()
-                .is_some()
+    let dirs = support::fixture_dirs(MUSE)?;
+    let int4 = dirs.into_iter().find(|dir| {
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(dir).unwrap();
+        let packed = "model.language_model.embed_tokens.weight_packed";
+        weights.get_tensor_info(packed).unwrap().is_some()
     });
-    if found.is_none() {
-        assert!(
-            std::env::var("FERROTENSOR_REQUIRE_FIXTURES").ok().as_deref() != Some("1"),
-            "need an INT4 Muse fixture in FERROTENSOR_MUSE_TINY_FIXTURE when FERROTENSOR_REQUIRE_FIXTURES=1"
-        );
-        eprintln!("skipped: FERROTENSOR_MUSE_TINY_FIXTURE has no INT4 fixture");
+    if int4.is_none() {
+        let required = std::env::var("FERROTENSOR_REQUIRE_FIXTURES").is_ok_and(|v| v == "1");
+        assert!(!required, "{MUSE} names no INT4 checkpoint");
+        eprintln!("skipped: {MUSE} names no INT4 checkpoint");
     }
-    found
-}
-
-fn assert_close_f64(label: &str, got: &[f32], want: &[f64], atol: f64, rtol: f64) {
-    let abs = support::max_abs_diff_f64(got, want);
-    let rel = support::max_rel_diff_f64(got, want, 1e-12);
-    assert!(
-        abs.is_finite() && (abs <= atol || rel <= rtol),
-        "{label}: max_abs={abs:.3e} (atol {atol:.3e}), max_rel={rel:.3e} (rtol {rtol:.3e})"
-    );
+    int4
 }
 
 fn pairs(bytes: &[u8]) -> impl Iterator<Item = [u8; 2]> + '_ {
@@ -275,8 +257,9 @@ fn check(gpu: &common::Gpu, dir: &Path, head: &MuseDraft) {
         (&head.selector.previous, "predecessor_codebook"),
         (&head.selector.next, "successor_codebook"),
     ] {
-        let want = bf16(&c.st, &format!("{selector}.{name}"));
-        assert!(table.iter().map(|v| v.to_f32()).eq(want), "{name}");
+        let stored = c.st.tensor(&format!("{selector}.{name}")).unwrap();
+        let want = pairs(stored.data()).map(u16::from_le_bytes);
+        assert!(table.iter().copied().eq(want), "{name}");
     }
     eprintln!(
         "{}: {} matrices within {:.2e} of the checkpoint's",
@@ -295,9 +278,7 @@ fn read_expected_f32(st: &SafeTensors<'_>, name: &str) -> (Vec<f32>, Vec<usize>)
 
 /// The first step of the head's pass on the reference's layer outputs.
 fn check_context(gpu: &common::Gpu, dir: &Path, head: &MuseDraft) {
-    let path = dir.join("expected.safetensors");
-    assert!(path.is_file(), "missing {}", path.display());
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
     let st = SafeTensors::deserialize(&bytes).unwrap();
     let ((states, shape), (want, _)) = (
         read_expected_f32(&st, "states"),
@@ -318,24 +299,26 @@ fn check_context(gpu: &common::Gpu, dir: &Path, head: &MuseDraft) {
     assert!(err.is_finite() && err < 1e-5, "{}: {err}", dir.display());
 }
 
-fn load_muse_and_draft(gpu: &common::Gpu) -> Option<(MuseModel, MuseDraft, PathBuf, PathBuf)> {
+fn load_draft(gpu: &common::Gpu, dir: &Path) -> MuseDraft {
+    let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(dir).unwrap();
+    Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_draft(&draft)
+        .unwrap()
+}
+
+/// Muse, its draft head and the directory of the head.
+fn load_muse_and_draft(gpu: &common::Gpu) -> Option<(MuseModel, MuseDraft, PathBuf)> {
     let muse_dir = int4_muse_dir()?;
-    let draft_dir = draft_fixtures()?.into_iter().next().unwrap();
-    let (m_cfg, muse_cfg) = load_muse_config(&muse_dir.join("config.json")).unwrap();
-    let mut m_weights = WeightsContext::new();
-    m_weights.load_model_dir(&muse_dir).unwrap();
-    let muse = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &m_weights, m_cfg)
-        .build_muse(&muse_cfg)
+    let draft_dir = support::fixture_dir(DRAFT)?;
+    let (config, muse) = load_muse_config(&muse_dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&muse_dir).unwrap();
+    let muse = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse(&muse)
         .unwrap();
-    let (d_cfg, draft_cfg) = load_draft_config(&draft_dir.join("config.json")).unwrap();
-    let mut d_weights = WeightsContext::new();
-    d_weights
-        .load_file(draft_dir.join("model.safetensors").to_str().unwrap())
-        .unwrap();
-    let draft = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &d_weights, d_cfg)
-        .build_muse_draft(&draft_cfg)
-        .unwrap();
-    Some((muse, draft, muse_dir, draft_dir))
+    Some((muse, load_draft(gpu, &draft_dir), draft_dir))
 }
 
 fn argmax_rows(gpu: &common::Gpu, logits: &Tensor) -> Vec<u32> {
@@ -350,650 +333,340 @@ fn argmax_rows(gpu: &common::Gpu, logits: &Tensor) -> Vec<u32> {
         .collect()
 }
 
-struct F32Products<'a> {
-    engine: &'a ferrotensor_backend::ComputeEngine,
-    restore: bool,
+fn cache(model: &dyn PagedModel, gpu: &common::Gpu, bytes: u64) -> Conversations {
+    let limits = CacheLimits {
+        bytes,
+        context: 1024,
+        chunk: 64,
+        dtype: DType::FP32,
+        max_states: None,
+    };
+    Conversations::new(model, &gpu.engine, limits).unwrap()
 }
 
-impl<'a> F32Products<'a> {
-    fn new(engine: &'a ferrotensor_backend::ComputeEngine) -> Self {
-        let restore = engine.coop_matmul_active();
-        engine.set_coop_routed(false);
-        Self { engine, restore }
-    }
+fn read_all(gpu: &common::Gpu, tensors: &[UnifiedTensor]) -> Vec<Vec<f32>> {
+    let read = |t: &UnifiedTensor| pollster::block_on(t.to_vec(&gpu.ctx)).unwrap();
+    tensors.iter().map(read).collect()
 }
 
-impl Drop for F32Products<'_> {
-    fn drop(&mut self) {
-        self.engine.set_coop_routed(self.restore);
-    }
+/// Runs `ids` in one step and returns the most likely token after each.
+fn run(
+    (gpu, model, convs): (&common::Gpu, &dyn PagedModel, &mut Conversations),
+    sequence: &mut Sequence,
+    ids: &[u32],
+) -> Vec<u32> {
+    let part = Part {
+        sequence,
+        ids,
+        logits: Wanted::All,
+    };
+    let logits = convs.run(model, &gpu.engine, &mut [part]).unwrap();
+    argmax_rows(gpu, &logits.unwrap())
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn the_stored_head_is_the_checkpoints() {
-    let Some(dirs) = draft_fixtures() else {
+    let Some(dir) = support::fixture_dir(DRAFT) else {
         return;
     };
     let gpu = common::gpu();
     // Products to f32 accuracy, on a device with cooperative matrices too.
-    let _f32 = F32Products::new(&gpu.engine);
-    for dir in dirs {
-        let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
-        let mut weights = WeightsContext::new();
-        weights
-            .load_file(dir.join("model.safetensors").to_str().unwrap())
-            .unwrap();
-        let head = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
-            .build_muse_draft(&draft)
-            .unwrap();
-        check(&gpu, &dir, &head);
-        check_context(&gpu, &dir, &head);
-    }
+    gpu.engine.set_coop_routed(false);
+    let head = load_draft(&gpu, &dir);
+    check(&gpu, &dir, &head);
+    check_context(&gpu, &dir, &head);
 }
 
 #[test]
 #[ignore = "needs a GPU"]
-fn drafted_muse_matches_reference_candidates_logits_and_proposals() {
+fn the_candidates_and_the_drafted_tokens_are_the_references() {
     let gpu = common::gpu();
-    let Some((muse, draft, _, draft_dir)) = load_muse_and_draft(&gpu) else {
+    let Some((muse, draft, dir)) = load_muse_and_draft(&gpu) else {
         return;
     };
-    let _f32 = F32Products::new(&gpu.engine);
-    let block_size = draft.config.block_size;
-    let top_k = draft.config.selector_top_k;
+    gpu.engine.set_coop_routed(false);
+    let (block, top_k) = (draft.config.block_size, draft.config.selector_top_k);
     let drafted = DraftedMuse::new(muse, draft).unwrap();
 
-    let expected_path = draft_dir.join("expected.safetensors");
-    assert!(
-        expected_path.is_file(),
-        "missing {}",
-        expected_path.display()
-    );
-    let bytes = std::fs::read(&expected_path).unwrap();
+    let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
     let st = SafeTensors::deserialize(&bytes).unwrap();
-    let tokens: Vec<u32> = read_expected_f32(&st, "tokens")
-        .0
-        .into_iter()
-        .map(|v| v as u32)
-        .collect();
-    let at: Vec<usize> = read_expected_f32(&st, "at")
-        .0
-        .into_iter()
-        .map(|v| v as usize)
-        .collect();
-    let (want_cands, cand_shape) = read_expected_f32(&st, "candidates");
-    let (want_logits, logit_shape) = read_expected_f32(&st, "logits");
-    let (want_drafted, draft_shape) = read_expected_f32(&st, "drafted");
-    assert_eq!(cand_shape, vec![at.len(), block_size - 1, top_k]);
-    assert_eq!(logit_shape, vec![at.len(), block_size - 1, top_k]);
-    assert_eq!(draft_shape, vec![at.len(), block_size - 1]);
-
-    let mut convs = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: 64 * 1024 * 1024,
-            context: tokens.len() + block_size + 16,
-            chunk: 32,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-
-    // Prepare one sequence per reference position in `at`, running `tokens[..p]` so the
-    // draft context matches positions `0..p`, then draft all 4 positions in one batch.
-    let mut seqs = Vec::with_capacity(at.len());
-    let mut last_tokens = Vec::with_capacity(at.len());
-    for &p in &at {
-        let mut seq = convs
-            .begin(&gpu.engine, &tokens[..p], tokens.len() + block_size)
-            .unwrap()
-            .sequence;
-        let _ = convs
-            .run(
-                &drafted,
-                &gpu.engine,
-                &mut [Part {
-                    sequence: &mut seq,
-                    ids: &tokens[..p],
-                    logits: Wanted::None,
-                }],
-            )
-            .unwrap();
-        convs.advance(&mut seq, &tokens[..p]).unwrap();
-        seqs.push(seq);
-        last_tokens.push(tokens[p]);
-    }
-    let pass = {
-        let mut blocks: Vec<(&mut _, u32)> = seqs
-            .iter_mut()
-            .zip(&last_tokens)
-            .map(|(s, &tok)| (s, tok))
-            .collect();
-        convs.draft(&drafted, &gpu.engine, &mut blocks).unwrap()
+    let ids = |name| -> Vec<u32> {
+        let (values, _) = read_expected_f32(&st, name);
+        values.into_iter().map(|v| v as u32).collect()
     };
-    assert_eq!(pass.included, (0..at.len()).collect::<Vec<_>>());
-    let read: Vec<Vec<f32>> = pass
-        .tensors
+    let (tokens, at) = (ids("tokens"), ids("at"));
+    let (candidates, want_drafted) = (ids("candidates"), ids("drafted"));
+    let (want_logits, shape) = read_expected_f32(&st, "logits");
+    assert_eq!(shape, [at.len(), block - 1, top_k]);
+
+    // A sequence for each position of the reference, and all their blocks in one pass.
+    let mut convs = cache(&drafted, &gpu, 64 << 20);
+    let mut sequences: Vec<Sequence> = at
         .iter()
-        .map(|t| pollster::block_on(t.to_vec(&gpu.ctx)).unwrap())
+        .map(|&p| {
+            let before = &tokens[..p as usize];
+            let begin = convs.begin(&gpu.engine, before, before.len() + block);
+            let mut sequence = begin.unwrap().sequence;
+            for ids in before.chunks(64) {
+                run((&gpu, &drafted, &mut convs), &mut sequence, ids);
+                convs.advance(&mut sequence, ids).unwrap();
+            }
+            sequence
+        })
         .collect();
+    // One of the blocks begins in a page and ends in the next.
+    let crosses = |p: usize| p / PAGE < (p + block - 1) / PAGE;
+    assert!(at.iter().any(|&p| crosses(p as usize)));
+    let last: Vec<u32> = at.iter().map(|&p| tokens[p as usize]).collect();
+    let mut blocks: Vec<(&mut Sequence, u32)> =
+        sequences.iter_mut().zip(last.iter().copied()).collect();
+    let pass = convs.draft(&drafted, &gpu.engine, &mut blocks).unwrap();
+    let read = read_all(&gpu, &pass.tensors);
 
-    // Check top-k candidates and unscaled logits against expected.safetensors.
-    let tops = TopRow::parse(&read[0]);
-    let rows_per_block = block_size - 1;
-    assert_eq!(tops.len(), at.len() * rows_per_block);
-    let mut got_logits = Vec::with_capacity(want_logits.len());
-    for (row_idx, top) in tops.iter().enumerate() {
-        let top = top
-            .as_ref()
-            .unwrap_or_else(|| panic!("row {row_idx} returned no top-k candidates"));
-        assert_eq!(top.entries.len(), top_k);
-        for (k, &(tok, logit)) in top.entries.iter().enumerate() {
-            let flat = row_idx * top_k + k;
-            let want_tok = want_cands[flat] as u32;
-            assert_eq!(
-                tok, want_tok,
-                "candidate mismatch at row {row_idx} rank {k} (got {tok}, want {want_tok})"
-            );
-            got_logits.push(logit);
-        }
-    }
-    let want_logits_f64: Vec<f64> = want_logits.iter().map(|&v| f64::from(v)).collect();
-    assert_close_f64(
-        "draft top-k logits vs reference",
-        &got_logits,
-        &want_logits_f64,
-        2e-3,
-        2e-4,
-    );
-
-    // Check chosen drafted token proposals against expected.safetensors["drafted"].
-    let proposals = pass.choose(&drafted, &last_tokens, &read);
-    assert_eq!(proposals.len(), at.len());
-    for (i, (got_block, want_block)) in proposals
+    // The kernel may give more of the largest values of a row than were asked for.
+    let entries: Vec<(u32, f32)> = TopRow::parse(&read[0])
         .iter()
-        .zip(want_drafted.chunks(rows_per_block))
-        .enumerate()
-    {
-        let got_ids: Vec<u32> = got_block.iter().map(|p| p.id).collect();
-        let want_ids: Vec<u32> = want_block.iter().map(|&v| v as u32).collect();
-        assert_eq!(
-            got_ids, want_ids,
-            "drafted tokens differ at position at[{i}]={}",
-            at[i]
-        );
-        for p in got_block {
-            assert!(
-                p.sure.is_finite() && p.sure > 0.0 && p.sure <= 1.0001,
-                "invalid confidence {}",
-                p.sure
-            );
-        }
-    }
-    for seq in seqs {
-        convs.finish(seq);
-    }
+        .flat_map(|top| top.as_ref().unwrap().entries[..top_k].to_vec())
+        .collect();
+    let (got, got_logits): (Vec<u32>, Vec<f32>) = entries.into_iter().unzip();
+    assert_eq!(got, candidates);
+    let want: Vec<f64> = want_logits.into_iter().map(f64::from).collect();
+    let err = rel_err(&got_logits, &want);
+    eprintln!("the candidates' logits within {err:.2e} of the largest");
+    assert!(err < 1e-4, "{err}");
+    assert_eq!(pass.choose(&drafted, &read).concat(), want_drafted);
 }
 
 #[test]
 #[ignore = "needs a GPU"]
-fn drafted_muse_speculative_decode_matches_greedy_muse() {
+fn muse_with_its_draft_head_writes_the_text_of_muse_alone() {
     let gpu = common::gpu();
-    let Some((muse, draft, _, draft_dir)) = load_muse_and_draft(&gpu) else {
+    let Some((muse, draft, dir)) = load_muse_and_draft(&gpu) else {
         return;
     };
-    let _f32 = F32Products::new(&gpu.engine);
-    let vocab = muse.vocab_size() as u32;
-
-    let bytes = std::fs::read(draft_dir.join("expected.safetensors")).unwrap();
+    // The most likely tokens of steps of one row and of several are the same on the f32
+    // kernels alone.
+    gpu.engine.set_coop_routed(false);
+    let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
     let st = SafeTensors::deserialize(&bytes).unwrap();
-    let prompt: Vec<u32> = read_expected_f32(&st, "tokens")
-        .0
-        .into_iter()
-        .take(6)
-        .map(|v| v as u32)
-        .collect();
-    const NEW_TOKENS: usize = 16;
+    let (tokens, _) = read_expected_f32(&st, "tokens");
+    let prompt: Vec<u32> = tokens.into_iter().take(6).map(|v| v as u32).collect();
+    const NEW: usize = 16;
 
-    // 1) Baseline greedy decoding on contiguous MuseModel.
-    let cache = muse.new_kv_cache(&gpu.ctx, prompt.len() + NEW_TOKENS + 1);
-    let first = argmax_rows(
-        &gpu,
-        &muse
-            .forward_last_row(&gpu.ctx, &gpu.engine, &prompt, 0, Some(&cache))
-            .unwrap(),
-    )[0];
-    let mut baseline = vec![first];
-    let mut next = first;
-    while baseline.len() < NEW_TOKENS {
-        let pos = prompt.len() + baseline.len() - 1;
-        next = argmax_rows(
-            &gpu,
-            &muse
-                .forward_last_row(&gpu.ctx, &gpu.engine, &[next], pos, Some(&cache))
-                .unwrap(),
-        )[0];
-        baseline.push(next);
+    let mut convs = cache(&muse, &gpu, 64 << 20);
+    let begin = convs.begin(&gpu.engine, &prompt, prompt.len() + NEW);
+    let mut sequence = begin.unwrap().sequence;
+    let mut alone: Vec<u32> = Vec::new();
+    while alone.len() < NEW {
+        let ids = match alone.last() {
+            None => prompt.clone(),
+            Some(&last) => vec![last],
+        };
+        let after = run((&gpu, &muse, &mut convs), &mut sequence, &ids);
+        convs.advance(&mut sequence, &ids).unwrap();
+        let next = *after.last().unwrap();
+        alone.push(next);
     }
-    drop(cache);
 
-    // 2) Speculative decoding through Conversations + DraftedMuse:
-    //    (a) Real DraftedMuse proposals (verify offered > 0 and exact match with baseline).
-    //    (b) Acceptance-exercising run where prefix proposals match target tokens
-    //        (verify multi-token accepted >= 3 through real draft_step + run + advance).
+    // The proposals of a head with random weights are hardly ever right, so the second
+    // round takes the first three of each block from the text above and a wrong fourth.
+    let vocab = muse.vocab_size().unwrap() as u32;
     let drafted = DraftedMuse::new(muse, draft).unwrap();
-    for force_accept in [false, true] {
-        let mut convs = Conversations::new(
-            &drafted,
-            &gpu.engine,
-            CacheLimits {
-                bytes: 64 * 1024 * 1024,
-                context: prompt.len() + NEW_TOKENS + drafted.block() + 8,
-                chunk: 32,
-                dtype: DType::FP32,
-                max_states: None,
-            },
-        )
-        .unwrap();
-        let mut seq = convs
-            .begin(
-                &gpu.engine,
-                &prompt,
-                prompt.len() + NEW_TOKENS + drafted.block(),
-            )
-            .unwrap()
-            .sequence;
-        let p_logits = convs
-            .run(
-                &drafted,
-                &gpu.engine,
-                &mut [Part {
-                    sequence: &mut seq,
-                    ids: &prompt,
-                    logits: Wanted::Last,
-                }],
-            )
-            .unwrap()
-            .unwrap();
-        convs.advance(&mut seq, &prompt).unwrap();
-        let mut next = argmax_rows(&gpu, &p_logits)[0];
-        let mut spec = vec![next];
-        let mut offered_total = 0usize;
-        let mut accepted_total = 0usize;
-        while spec.len() < NEW_TOKENS {
-            let remaining = NEW_TOKENS - spec.len();
+    for right in [0, 3] {
+        let mut convs = cache(&drafted, &gpu, 64 << 20);
+        let total = prompt.len() + NEW + drafted.block();
+        let mut sequence = convs.begin(&gpu.engine, &prompt, total).unwrap().sequence;
+        let after = run((&gpu, &drafted, &mut convs), &mut sequence, &prompt);
+        convs.advance(&mut sequence, &prompt).unwrap();
+        let mut text = vec![*after.last().unwrap()];
+        let mut accepted = 0;
+        while text.len() < NEW {
+            let last = *text.last().unwrap();
             let pass = convs
-                .draft(&drafted, &gpu.engine, &mut [(&mut seq, next)])
+                .draft(&drafted, &gpu.engine, &mut [(&mut sequence, last)])
                 .unwrap();
-            assert_eq!(pass.included, vec![0]);
-            let read: Vec<Vec<f32>> = pass
-                .tensors
-                .iter()
-                .map(|t| pollster::block_on(t.to_vec(&gpu.ctx)).unwrap())
-                .collect();
-            let mut props = pass
-                .choose(&drafted, &[next], &read)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            if force_accept {
-                let start = spec.len();
-                let take = 3.min(remaining).min(props.len());
-                for (i, p) in props.iter_mut().take(take).enumerate() {
-                    p.id = baseline[start + i];
-                }
-                if take < props.len() {
-                    let tok = baseline.get(start + take).copied().unwrap_or(0);
-                    props[take].id = (tok + 1) % vocab;
+            let read = read_all(&gpu, &pass.tensors);
+            let mut proposed = pass.choose(&drafted, &read).concat();
+            assert_eq!(proposed.len(), drafted.block() - 1);
+            if right > 0 {
+                let known = &alone[text.len()..];
+                for (i, token) in proposed.iter_mut().enumerate() {
+                    let known = known.get(i).copied().unwrap_or(0);
+                    *token = if i < right {
+                        known
+                    } else {
+                        (known + 1) % vocab
+                    };
                 }
             }
-            let mut verify = Vec::with_capacity(1 + props.len());
-            verify.push(next);
-            for p in props.iter().take(remaining) {
-                verify.push(p.id);
-            }
-            let k = verify.len() - 1;
-            offered_total += k;
-            let v_logits = convs
-                .run(
-                    &drafted,
-                    &gpu.engine,
-                    &mut [Part {
-                        sequence: &mut seq,
-                        ids: &verify,
-                        logits: Wanted::All,
-                    }],
-                )
-                .unwrap()
-                .unwrap();
-            let preds = argmax_rows(&gpu, &v_logits);
-            let mut accepted = 0;
-            while accepted < k && preds[accepted] == verify[accepted + 1] {
-                accepted += 1;
-            }
-            accepted_total += accepted;
-            convs.advance(&mut seq, &verify[..=accepted]).unwrap();
-            for &tok in &verify[1..=accepted] {
-                spec.push(tok);
-                if spec.len() >= NEW_TOKENS {
-                    break;
-                }
-            }
-            if spec.len() < NEW_TOKENS {
-                next = preds[accepted];
-                spec.push(next);
-            }
+            let ids = [&[last], &proposed[..]].concat();
+            let after = run((&gpu, &drafted, &mut convs), &mut sequence, &ids);
+            let same = proposed.iter().zip(&after).take_while(|(p, a)| p == a);
+            let same = same.count();
+            convs.advance(&mut sequence, &ids[..=same]).unwrap();
+            text.extend(&after[..=same]);
+            accepted += same;
         }
-        convs.finish(seq);
-        assert!(offered_total > 0, "draft head must offer tokens");
-        if force_accept {
-            assert!(
-                accepted_total >= 3,
-                "speculative multi-token acceptance must accept >= 3 tokens, got {accepted_total}"
-            );
-        }
-        assert_eq!(
-            spec, baseline,
-            "speculative decoding (force_accept={force_accept}) must match greedy Muse token for token"
-        );
+        text.truncate(NEW);
+        assert_eq!(text, alone, "{right} right proposals in a block");
+        assert!(accepted >= right, "{accepted} proposals accepted");
+        convs.finish(sequence);
     }
 }
 
 #[test]
 #[ignore = "needs a GPU"]
-fn drafted_muse_refuses_vocab_mismatch() {
+fn a_head_that_does_not_fit_the_model_is_refused() {
     let gpu = common::gpu();
-    let Some((muse, mut draft, _, _)) = load_muse_and_draft(&gpu) else {
+    let Some((mut muse, mut draft, _)) = load_muse_and_draft(&gpu) else {
         return;
     };
+    // A token more than Muse has.
     let rank = draft.config.selector_rank;
-    // Grow the draft vocabulary past Muse's vocab_size.
-    draft
-        .selector
-        .previous
-        .extend(vec![half::bf16::from_f32(0.0); rank]);
-    draft
-        .selector
-        .next
-        .extend(vec![half::bf16::from_f32(0.0); rank]);
-    let err = DraftedMuse::new(muse, draft)
+    draft.selector.previous.extend(vec![0; rank]);
+    let err = DraftedMuse::new(muse, draft).err().unwrap();
+    assert!(err.contains("vocabulary"), "{err}");
+
+    // A layer that Muse does not have.
+    (muse, draft, _) = load_muse_and_draft(&gpu).unwrap();
+    let reads = *draft.config.target_layer_ids.last().unwrap();
+    muse.layers.truncate(reads);
+    let err = DraftedMuse::new(muse, draft).err().unwrap();
+    assert!(err.contains(&format!("layer {reads}")), "{err}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_head_with_weights_that_it_does_not_read_is_refused() {
+    let (Some(muse), Some(dir)) = (int4_muse_dir(), support::fixture_dir(DRAFT)) else {
+        return;
+    };
+    let gpu = common::gpu();
+    // An output head of its own would give other proposals than Muse's.
+    let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_file(dir.join("model.safetensors")).unwrap();
+    let both = common::TempDir::new("muse-draft-and-head");
+    let other = both.path().join("other.safetensors");
+    std::fs::copy(muse.join("model.safetensors"), &other).unwrap();
+    weights.load_file(&other).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_draft(&draft)
         .err()
-        .expect("draft head with larger vocabulary than Muse must be refused");
-    assert!(err.contains("vocabulary"), "unexpected error: {err}");
+        .unwrap()
+        .to_string();
+    assert!(err.contains("does not read"), "{err}");
+    assert!(err.contains("lm_head.weight_packed"), "{err}");
 }
 
 #[test]
 #[ignore = "needs a GPU"]
-fn conversations_draft_near_page_limit_handles_free_pages_and_partial_batches() {
+fn a_device_that_cannot_build_the_convolution_is_refused_before_the_weights_are_read() {
+    let Some(dir) = support::fixture_dir(DRAFT) else {
+        return;
+    };
     let gpu = common::gpu();
-    let Some((muse, draft, _, _)) = load_muse_and_draft(&gpu) else {
+    gpu.engine.refuse_muse_kernels("no such shader");
+    let (config, draft) = load_draft_config(&dir.join("config.json")).unwrap();
+    let mut weights = WeightsContext::new();
+    weights.load_model_dir(&dir).unwrap();
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, config)
+        .build_muse_draft(&draft)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("convolution of a draft head"), "{err}");
+    assert!(err.contains("no such shader"), "{err}");
+    assert!(weights.tensors_read().is_empty());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_block_goes_into_the_reserved_pages_and_gives_them_back() {
+    let gpu = common::gpu();
+    let Some((muse, draft, _)) = load_muse_and_draft(&gpu) else {
         return;
     };
     let drafted = DraftedMuse::new(muse, draft).unwrap();
-    // Measure the exact byte footprint of a 2-conversation cache (each total = 512)
-    // so reservations fill 100% of every pool.
-    let mut probe = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: 64 * 1024 * 1024,
-            context: 1024,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let s1 = probe.begin(&gpu.engine, &[1], 512).unwrap().sequence;
-    let s2 = probe.begin(&gpu.engine, &[2], 512).unwrap().sequence;
-    let exact_bytes = probe.bytes();
-    probe.finish(s1);
-    probe.finish(s2);
-
-    // 1) Two conversations sharing a tightly capped cache whose reservations are 100% full:
-    //    - When conv B still leaves physical pages free, conv A takes a free page past its
-    //      page boundary so BOTH conversations draft.
-    let mut shared = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: exact_bytes,
-            context: 1024,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let mut seq_a = shared.begin(&gpu.engine, &[1], 512).unwrap().sequence;
-    let mut seq_b = shared.begin(&gpu.engine, &[2], 512).unwrap().sequence;
-    // Advance seq_a right to a page boundary (128 tokens) so drafting a block requires
-    // a fresh temporary page, while seq_b stays at 1 token leaving free physical pages.
-    shared.pretend(&mut seq_a, &[1u32; 128]).unwrap();
-    shared.pretend(&mut seq_b, &[2]).unwrap();
-    let both = shared
-        .draft(
-            &drafted,
-            &gpu.engine,
-            &mut [(&mut seq_a, 1), (&mut seq_b, 2)],
-        )
-        .unwrap();
-    assert_eq!(
-        both.included,
-        vec![0, 1],
-        "free physical pages must allow both conversations to draft even when reservations are full"
-    );
-    shared.finish(seq_a);
-    shared.finish(seq_b);
-
-    // 2) Full physical exhaustion in a pool: use a single-page-per-conversation tight cache
-    //    (each sequence holds its 1 draft page at 128 tokens vs 10 tokens) so 0 physical
-    //    pages remain free: ONLY the sequence needing a 2nd page is skipped while its sibling
-    //    (which fits inside its 1 page) STILL drafts!
-    let mut probe1 = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: 64 * 1024 * 1024,
-            context: 256,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let p1 = probe1.begin(&gpu.engine, &[1], 128).unwrap().sequence;
-    let p2 = probe1.begin(&gpu.engine, &[2], 128).unwrap().sequence;
-    let two_page_bytes = probe1.bytes();
-    probe1.finish(p1);
-    probe1.finish(p2);
-
-    let mut full = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: two_page_bytes,
-            context: 256,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let mut sa = full.begin(&gpu.engine, &[1], 128).unwrap().sequence;
-    let mut sb = full.begin(&gpu.engine, &[2], 128).unwrap().sequence;
-    // `sa` at 128 tokens holds 1 page and needs a 2nd page for drafting a block;
-    // `sb` at 10 tokens holds 1 page and fits a draft block inside that 1st page!
-    full.pretend(&mut sa, &[1u32; 128]).unwrap();
-    full.pretend(&mut sb, &[2u32; 10]).unwrap();
-    let partial = full
-        .draft(&drafted, &gpu.engine, &mut [(&mut sa, 1), (&mut sb, 2)])
-        .unwrap();
-    assert_eq!(
-        partial.included,
-        vec![1],
-        "only the sequence that cannot get a page goes without a draft; sibling still drafts"
-    );
-    let read: Vec<Vec<f32>> = partial
-        .tensors
-        .iter()
-        .map(|t| pollster::block_on(t.to_vec(&gpu.ctx)).unwrap())
-        .collect();
-    let props = partial.choose(&drafted, &[1, 2], &read);
-    assert!(props[0].is_empty(), "skipped conversation gets empty draft");
-    assert!(
-        !props[1].is_empty(),
-        "sibling conversation still receives proposals"
-    );
-    full.finish(sa);
-    full.finish(sb);
-
-    // 3) With headroom in cache bytes, drafting grows the cache cleanly and succeeds.
-    let mut roomy = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: two_page_bytes * 2,
-            context: 512,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let mut seq2 = roomy.begin(&gpu.engine, &[1], 128).unwrap().sequence;
-    roomy.pretend(&mut seq2, &[1u32; 128]).unwrap();
-    let grown = roomy
-        .draft(&drafted, &gpu.engine, &mut [(&mut seq2, 1)])
-        .unwrap();
-    assert_eq!(
-        grown.included,
-        vec![0],
-        "drafting past initial total should grow cache when within caps"
-    );
-    roomy.finish(seq2);
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn conversations_draft_out_of_range_layers_returns_err_without_panicking() {
-    struct TooDeepDrafter;
-    impl Drafter for TooDeepDrafter {
-        fn block(&self) -> usize {
-            8
-        }
-        fn layers(&self) -> std::ops::Range<usize> {
-            0..99
-        }
-        fn draft_step(
-            &self,
-            _engine: &ferrotensor_backend::ComputeEngine,
-            _last: &[u32],
-            _step: Step<'_>,
-        ) -> Result<Vec<UnifiedTensor>, String> {
-            Ok(Vec::new())
-        }
-        fn choose(&self, last: &[u32], _read: &[Vec<f32>]) -> Vec<Vec<Proposal>> {
-            vec![Vec::new(); last.len()]
-        }
-    }
-    let gpu = common::gpu();
-    let Some((muse, _, _, _)) = load_muse_and_draft(&gpu) else {
-        return;
+    let block = drafted.block();
+    let mut convs = cache(&drafted, &gpu, 64 << 20);
+    let mut begin = |filled: usize, total: usize| {
+        let mut sequence = convs.begin(&gpu.engine, &[1], total).unwrap().sequence;
+        convs.pretend(&mut sequence, &vec![1; filled]).unwrap();
+        sequence
     };
-    let mut convs = Conversations::new(
-        &muse,
-        &gpu.engine,
-        CacheLimits {
-            bytes: 32 * 1024 * 1024,
-            context: 256,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let mut seq = convs.begin(&gpu.engine, &[1], 64).unwrap().sequence;
-    convs.pretend(&mut seq, &[1]).unwrap();
-    let res = convs.draft(&TooDeepDrafter, &gpu.engine, &mut [(&mut seq, 1)]);
-    assert!(
-        res.is_err(),
-        "a drafter referencing layers outside the cache must return Err instead of panicking"
-    );
-    convs.finish(seq);
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn conversations_draft_releases_borrowed_pages_immediately_for_sibling_run() {
-    let gpu = common::gpu();
-    let Some((muse, draft, _, _)) = load_muse_and_draft(&gpu) else {
-        return;
-    };
-    let drafted = DraftedMuse::new(muse, draft).unwrap();
-    // Measure exact bytes for 2 conversations reserving 4 pages each (total = 512 each)
-    // so reservations fill 100% of every pool.
-    let mut probe = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: 64 * 1024 * 1024,
-            context: 1024,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let p1 = probe.begin(&gpu.engine, &[1], 512).unwrap().sequence;
-    let p2 = probe.begin(&gpu.engine, &[2], 512).unwrap().sequence;
-    let exact_bytes = probe.bytes();
-    probe.finish(p1);
-    probe.finish(p2);
-
-    let mut convs = Conversations::new(
-        &drafted,
-        &gpu.engine,
-        CacheLimits {
-            bytes: exact_bytes,
-            context: 1024,
-            chunk: 16,
-            dtype: DType::FP32,
-            max_states: None,
-        },
-    )
-    .unwrap();
-    let mut seq_a = convs.begin(&gpu.engine, &[1], 512).unwrap().sequence;
-    let mut seq_b = convs.begin(&gpu.engine, &[2], 512).unwrap().sequence;
-    // seq_a holds all 4 of its reserved pages (512 tokens); seq_b holds 3 of its 4 reserved
-    // pages (384 tokens), leaving exactly 1 physically free page in the pool (seq_b's 4th).
-    convs.pretend(&mut seq_a, &[1u32; 512]).unwrap();
-    convs.pretend(&mut seq_b, &[2u32; 384]).unwrap();
-
-    // Drafting seq_a borrows that last physically free page beyond seq_a's reservation and
-    // MUST release it on Ok before returning.
+    // At the end of a page: the one has room for the block, which starts a new page, and
+    // the other was begun for one token less.
+    let (mut room, mut full) = (begin(PAGE, PAGE + block), begin(PAGE, PAGE + block - 1));
+    let held = convs.book().held();
     let pass = convs
-        .draft(&drafted, &gpu.engine, &mut [(&mut seq_a, 1)])
+        .draft(&drafted, &gpu.engine, &mut [(&mut full, 1), (&mut room, 2)])
         .unwrap();
-    assert_eq!(pass.included, vec![0]);
+    assert_eq!(convs.book().held(), held);
+    let read = read_all(&gpu, &pass.tensors);
+    let proposed = pass.choose(&drafted, &read);
+    assert_eq!([proposed[0].len(), proposed[1].len()], [0, block - 1]);
 
-    // Sibling seq_b immediately extends into its 4th reserved page (384 -> 385); this would
-    // fail with "the pages of pool 0 are all in use" if draft() kept the borrowed page.
-    let _ = convs
-        .run(
-            &drafted,
-            &gpu.engine,
-            &mut [Part {
-                sequence: &mut seq_b,
-                ids: &[2],
-                logits: Wanted::None,
-            }],
-        )
-        .expect("sibling run into its reserved page must succeed immediately after Ok draft()");
-    convs.advance(&mut seq_b, &[2]).unwrap();
-    convs.finish(seq_a);
-    convs.finish(seq_b);
+    // Nobody has room: no pass, and no error.
+    let pass = convs
+        .draft(&drafted, &gpu.engine, &mut [(&mut full, 1)])
+        .unwrap();
+    assert!(pass.tensors.is_empty());
+    assert_eq!(pass.choose(&drafted, &[]), [[0u32; 0]]);
+
+    // A sequence of another cache.
+    let mut other = cache(&drafted, &gpu, 64 << 20);
+    let mut foreign = other.begin(&gpu.engine, &[1], 64).unwrap().sequence;
+    let refused = convs.draft(&drafted, &gpu.engine, &mut [(&mut foreign, 1)]);
+    assert!(refused.is_err());
+}
+
+/// A head whose pass fails.
+struct Broken(std::ops::Range<usize>);
+
+impl Drafter for Broken {
+    fn block(&self) -> usize {
+        8
+    }
+
+    fn layers(&self) -> std::ops::Range<usize> {
+        self.0.clone()
+    }
+
+    fn draft_step(
+        &self,
+        _engine: &ferrotensor_backend::ComputeEngine,
+        _last: &[u32],
+        _step: Step<'_>,
+    ) -> Result<Vec<UnifiedTensor>, String> {
+        Err("the pass broke".into())
+    }
+
+    fn choose(&self, last: &[u32], _read: &[Vec<f32>]) -> Vec<Vec<u32>> {
+        vec![Vec::new(); last.len()]
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_draft_pass_that_fails_returns_its_error_and_its_pages() {
+    let gpu = common::gpu();
+    let Some((muse, _, _)) = load_muse_and_draft(&gpu) else {
+        return;
+    };
+    let mut convs = cache(&muse, &gpu, 64 << 20);
+    let mut sequence = convs.begin(&gpu.engine, &[1], 2 * PAGE).unwrap().sequence;
+    convs.pretend(&mut sequence, &[1; PAGE]).unwrap();
+    let held = convs.book().held();
+    let mut draft = |head: Broken| {
+        let pass = convs.draft(&head, &gpu.engine, &mut [(&mut sequence, 1)]);
+        assert_eq!(convs.book().held(), held);
+        pass.err().unwrap()
+    };
+    let err = draft(Broken(0..1));
+    assert!(err.contains("the pass broke"), "{err}");
+    // Layers that the cache does not have.
+    let err = draft(Broken(0..99));
+    assert!(err.contains("0..99"), "{err}");
 }

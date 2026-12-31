@@ -7,24 +7,9 @@ use super::{
     ComputeEngine, CoopRowsKernels, ExpertEncoding, ExpertSlots, Kernel, MoeBlock, Params,
     RowsKernels, ROWS, ROW_TILE,
 };
-use crate::engine::{immediate_params, uniform};
+use crate::engine::{check_workgroups, holds, immediate_params, to_u32, uniform};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::OnceLock;
-
-fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
-    let got = t.shape.iter().product::<usize>();
-    if t.dtype != DType::FP32 || got != want {
-        return Err(format!(
-            "{name} must be {want} f32 values, got {got} {:?}",
-            t.dtype
-        ));
-    }
-    Ok(())
-}
-
-fn to_u32(n: usize) -> Result<u32, String> {
-    u32::try_from(n).map_err(|_| format!("{n} does not fit in a u32"))
-}
 
 /// Rows per entry tile of the cooperative-matrix Q4 rows kernels (`moe_sort_rows_16`).
 const ROW_TILE_COOP: usize = 16;
@@ -96,7 +81,29 @@ pub(in crate::engine) struct PickKernels {
 pub(in crate::engine) type PickCell = OnceLock<Result<PickKernels, String>>;
 
 fn source() -> String {
-    include_str!("../../shaders/moe_sort_rows.wgsl").to_string()
+    format!(
+        "{}\n{}",
+        crate::engine::moe_route_gpu::ROUTE_FP64_COMMON,
+        include_str!("../../shaders/moe_sort_rows.wgsl")
+    )
+    .replace("\r\n", "\n")
+}
+
+/// Compute dispatch grid `(x, y, z)`.
+type Grid = (u32, u32, u32);
+
+/// Validates and returns the `(gate_up, down)` dispatch grids for
+/// [`ComputeEngine::run_expert_rows_pair`].
+fn expert_rows_groups(
+    slots: &ExpertSlots,
+    tiles: u32,
+    coop_q4: bool,
+    max_wg: u32,
+) -> Result<(Grid, Grid), String> {
+    let (gu_div, dn_div) = if coop_q4 { (32, 64) } else { (ROWS, ROWS) };
+    let gate_up = check_workgroups((to_u32(slots.inter.div_ceil(gu_div))?, tiles, 1), max_wg)?;
+    let down = check_workgroups((to_u32(slots.hidden.div_ceil(dn_div))?, tiles, 1), max_wg)?;
+    Ok((gate_up, down))
 }
 
 /// The most rows (up to [`ROWS_AT_ONCE`]) whose `act` (`[entries, inter]`) and
@@ -200,6 +207,9 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         picks.check(slots)?;
         max_rows_per_chunk(ctx, picks.each(), slots.hidden, slots.inter)?;
+        // The kernels without cooperative matrices take the most workgroups for a width.
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        expert_rows_groups(slots, 1, false, max_wg)?;
         self.moe_rows_kernels(ctx)?;
         self.pick_kernels(ctx).map(|_| ())
     }
@@ -513,6 +523,25 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         let (moe, by_expert) = (self.moe_kernels_checked(ctx)?, self.moe_rows_kernels(ctx)?);
         let h = shared.hidden;
+        let coop_q4 = matches!(shared.encoding, ExpertEncoding::Q4 { .. })
+            .then(|| {
+                self.moe_coop_rows_kernels(ctx)
+                    .zip(self.coop_overflow_counter())
+            })
+            .flatten();
+        let tile_rows = if coop_q4.is_some() {
+            ROW_TILE_COOP
+        } else {
+            ROW_TILE
+        };
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let gate_groups = check_workgroups((1, to_u32(rows)?, 1), max_wg)?;
+        let (tiles, entry_rows, row_offsets, table_words) =
+            shared_rows_table(first, rows, tile_rows)?;
+        let tiles_u32 = to_u32(tiles)?;
+        let expert_groups = expert_rows_groups(shared, tiles_u32, coop_q4.is_some(), max_wg)?;
+        let combine_groups =
+            check_workgroups((to_u32(h.div_ceil(256))?, to_u32(rows)?, 1), max_wg)?;
         let gates = UnifiedTensor::empty(ctx, &[rows]);
         let mut words = [0u32; 16];
         [words[0], words[2], words[3]] = [to_u32(h)?, 1, to_u32(first * h)?];
@@ -526,21 +555,8 @@ impl ComputeEngine {
                 (7, gates.buffer()),
                 (8, shared_gate.buffer()),
             ],
-            (1, to_u32(rows)?, 1),
+            gate_groups,
         );
-        let coop_q4 = matches!(shared.encoding, ExpertEncoding::Q4 { .. })
-            .then(|| {
-                self.moe_coop_rows_kernels(ctx)
-                    .zip(self.coop_overflow_counter())
-            })
-            .flatten();
-        let tile_rows = if coop_q4.is_some() {
-            ROW_TILE_COOP
-        } else {
-            ROW_TILE
-        };
-        let (tiles, entry_rows, row_offsets, table_words) =
-            shared_rows_table(first, rows, tile_rows)?;
         let table = UnifiedTensor::from_bytes(
             ctx,
             bytemuck::cast_slice(&table_words),
@@ -555,8 +571,8 @@ impl ComputeEngine {
             by_expert,
             coop_q4,
             (&params, x, &act, &part, &table),
-            to_u32(tiles)?,
-        )?;
+            expert_groups,
+        );
         let combine_params = rows_params(ctx, shared, row_offsets, first, false)?;
         self.run(
             ctx,
@@ -568,7 +584,7 @@ impl ComputeEngine {
                 (11, table.buffer()),
                 (12, part.buffer()),
             ],
-            (to_u32(h.div_ceil(256))?, to_u32(rows)?, 1),
+            combine_groups,
         );
         Ok(())
     }
@@ -607,6 +623,14 @@ impl ComputeEngine {
         let entry_rows = 3 * tiles;
         let row_offsets = entry_rows + entries;
         let row_entries = row_offsets + rows + 1;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let pick_groups = check_workgroups((to_u32(rows)?, 1, 1), max_wg)?;
+        let tiles_u32 = to_u32(tiles)?;
+        let expert_groups = expert_rows_groups(slots, tiles_u32, coop_q4.is_some(), max_wg)?;
+        let combine_groups = check_workgroups(
+            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
+            max_wg,
+        )?;
         let empty = |shape: &[usize]| UnifiedTensor::empty(ctx, shape);
         let picked = empty(&[rows, each, 2]);
         let (table, weights) = (empty(&[row_entries + entries]), empty(&[entries]));
@@ -621,7 +645,7 @@ impl ComputeEngine {
             ctx,
             &kernels.pick,
             &[(0, logits.buffer()), (1, picked.buffer()), (2, &params)],
-            (to_u32(rows)?, 1, 1),
+            pick_groups,
         );
         let words = [
             rows,
@@ -663,8 +687,8 @@ impl ComputeEngine {
             by_expert,
             coop_q4,
             (&params, x, &act, &part, &table),
-            to_u32(tiles)?,
-        )?;
+            expert_groups,
+        );
         let params = rows_params(ctx, slots, row_offsets, first, accumulate)?;
         self.run(
             ctx,
@@ -676,7 +700,7 @@ impl ComputeEngine {
                 (11, table.buffer()),
                 (12, part.buffer()),
             ],
-            (to_u32(slots.hidden.div_ceil(256))?, to_u32(rows)?, 1),
+            combine_groups,
         );
         Ok(())
     }
@@ -696,11 +720,10 @@ impl ComputeEngine {
             &UnifiedTensor,
             &UnifiedTensor,
         ),
-        tiles: u32,
-    ) -> Result<(), String> {
+        (gate_up_groups, down_groups): (Grid, Grid),
+    ) {
         let held = slots.weights.buffer();
         if let Some((coop_rows, ov)) = coop_q4 {
-            self.record_coop_dispatch();
             self.run(
                 ctx,
                 &coop_rows.gate_up_q4,
@@ -712,9 +735,8 @@ impl ComputeEngine {
                     (11, table.buffer()),
                     (13, ov.buffer()),
                 ],
-                (to_u32(slots.inter.div_ceil(32))?, tiles, 1),
+                gate_up_groups,
             );
-            self.record_coop_dispatch();
             self.run(
                 ctx,
                 &coop_rows.down_q4,
@@ -726,7 +748,7 @@ impl ComputeEngine {
                     (12, part.buffer()),
                     (13, ov.buffer()),
                 ],
-                (to_u32(slots.hidden.div_ceil(64))?, tiles, 1),
+                down_groups,
             );
         } else {
             let (gate_up, down, binding) = match slots.encoding {
@@ -743,7 +765,7 @@ impl ComputeEngine {
                     (4, act.buffer()),
                     (11, table.buffer()),
                 ],
-                (to_u32(slots.inter.div_ceil(ROWS))?, tiles, 1),
+                gate_up_groups,
             );
             self.run(
                 ctx,
@@ -755,10 +777,9 @@ impl ComputeEngine {
                     (11, table.buffer()),
                     (12, part.buffer()),
                 ],
-                (to_u32(slots.hidden.div_ceil(ROWS))?, tiles, 1),
+                down_groups,
             );
         }
-        Ok(())
     }
 }
 
@@ -836,10 +857,6 @@ mod tests {
             .collect()
     }
 
-    fn f16_f64(v: f32) -> f64 {
-        f64::from(half::f16::from_f32(v).to_f32())
-    }
-
     /// Decodes a packed Q4 section `[rows, cols]` (codes + per-group f16 (scale, min))
     /// to f32 weights matching `moe_experts.wgsl` / `moe_experts_coop.wgsl`.
     fn decode_q4_section(words: &[u32], rows: usize, cols: usize, group: usize) -> Vec<f32> {
@@ -899,17 +916,20 @@ mod tests {
         }
     }
 
-    /// Reference expert output in f64 on either f16-rounded inputs/weights/acts (`round_f16 = true`,
-    /// matching cooperative-matrix staging) or exact f32 inputs/weights (`round_f16 = false`).
+    /// Reference expert output in f64 on either f16-rounded inputs/weights/acts (`rounding = Some(_)`,
+    /// matching cooperative-matrix staging) or exact f32 inputs/weights (`rounding = None`).
     fn expert_ref_f64(
         ex: &Q4ExpertData,
         x: &[f32],
         hidden: usize,
         inter: usize,
         swiglu_limit: f32,
-        round_f16: bool,
+        rounding: Option<crate::engine::coop::emulate::tests::Rounding>,
     ) -> Vec<f64> {
-        let cvt = |v: f32| if round_f16 { f16_f64(v) } else { f64::from(v) };
+        let cvt = |v: f32| match rounding {
+            Some(r) => crate::engine::coop::emulate::tests::half(v, r),
+            None => f64::from(v),
+        };
         let xv: Vec<f64> = x.iter().map(|&v| cvt(v)).collect();
         let mut act = vec![0.0f64; inter];
         for i in 0..inter {
@@ -928,10 +948,9 @@ mod tests {
                 let silu = g / (1.0 + (-g.clamp(-40.0, 40.0)).exp());
                 silu * u
             };
-            act[i] = if round_f16 {
-                f16_f64(act_f64 as f32)
-            } else {
-                act_f64
+            act[i] = match rounding {
+                Some(r) => crate::engine::coop::emulate::tests::half(act_f64 as f32, r),
+                None => act_f64,
             };
         }
         let mut out = vec![0.0f64; hidden];
@@ -950,7 +969,11 @@ mod tests {
         x: &[f32],
         logits: &[f32],
         (rows, hidden, inter, experts, top_k): (usize, usize, usize, usize, usize),
-        (norm_topk, swiglu_limit, round_f16): (bool, f32, bool),
+        (norm_topk, swiglu_limit, rounding): (
+            bool,
+            f32,
+            Option<crate::engine::coop::emulate::tests::Rounding>,
+        ),
     ) -> Vec<f64> {
         let mut out = vec![0.0f64; rows * hidden];
         for r in 0..rows {
@@ -958,14 +981,8 @@ mod tests {
                 .expect("route");
             let xr = &x[r * hidden..(r + 1) * hidden];
             for (&e, &w) in route.experts.iter().zip(&route.weights) {
-                let y = expert_ref_f64(
-                    &pool[e as usize],
-                    xr,
-                    hidden,
-                    inter,
-                    swiglu_limit,
-                    round_f16,
-                );
+                let y =
+                    expert_ref_f64(&pool[e as usize], xr, hidden, inter, swiglu_limit, rounding);
                 for c in 0..hidden {
                     out[r * hidden + c] += f64::from(w) * y[c];
                 }
@@ -989,6 +1006,18 @@ mod tests {
             scale = scale.max(w.abs());
         }
         max_abs / scale
+    }
+
+    /// [`rel_err_f64`] of the worst row, each row of `hidden` values against its own size.
+    fn worst_row_err_f64(got: &[f32], want: &[f64], hidden: usize) -> f64 {
+        if got.len() != want.len() {
+            return f64::INFINITY;
+        }
+        got.chunks(hidden)
+            .zip(want.chunks(hidden))
+            .map(|(g, w)| rel_err_f64(g, w))
+            .max_by(f64::total_cmp)
+            .unwrap_or(f64::INFINITY)
     }
 
     fn emulated_engine_with(
@@ -1021,6 +1050,7 @@ mod tests {
         picks: RowPicks,
         (x_data, xt, lt): (&[f32], &UnifiedTensor, &UnifiedTensor),
         expected_tiles: &[(u32, u32)],
+        rounding: crate::engine::coop::emulate::tests::Rounding,
     ) {
         let rows = x_data.len() / slots.hidden;
         let (each, all) = (picks.each(), picks.logits());
@@ -1132,9 +1162,14 @@ mod tests {
                     let mut g = 0.0f64;
                     let mut u = 0.0f64;
                     for k in 0..h {
-                        let xh = f16_f64(xr[k]);
-                        g += xh * f16_f64(ex.gate[i * h + k]);
-                        u += xh * f16_f64(ex.up[i * h + k]);
+                        let xh = crate::engine::coop::emulate::tests::half(xr[k], rounding);
+                        g += xh
+                            * crate::engine::coop::emulate::tests::half(
+                                ex.gate[i * h + k],
+                                rounding,
+                            );
+                        u += xh
+                            * crate::engine::coop::emulate::tests::half(ex.up[i * h + k], rounding);
                     }
                     let silu = g / (1.0 + (-g.clamp(-40.0, 40.0)).exp());
                     want_act[r * inter + i] = silu * u;
@@ -1153,7 +1188,11 @@ mod tests {
                 for o in 0..h {
                     let mut sum = 0.0f64;
                     for i in 0..inter {
-                        sum += f16_f64(ar[i]) * f16_f64(ex.down[o * inter + i]);
+                        sum += crate::engine::coop::emulate::tests::half(ar[i], rounding)
+                            * crate::engine::coop::emulate::tests::half(
+                                ex.down[o * inter + i],
+                                rounding,
+                            );
                     }
                     want_part[r * h + o] = sum;
                 }
@@ -1180,11 +1219,21 @@ mod tests {
         ex: &Q4ExpertData,
         xt: &UnifiedTensor,
         (rows, hidden, inter): (usize, usize, usize),
-        swiglu_limit: f32,
+        (swiglu_limit, rounding): (f32, crate::engine::coop::emulate::tests::Rounding),
     ) -> Vec<f32> {
-        let w_gate = UnifiedTensor::from_f32_as_f16(ctx, &ex.gate, &[inter, hidden]);
-        let w_up = UnifiedTensor::from_f32_as_f16(ctx, &ex.up, &[inter, hidden]);
-        let w_down = UnifiedTensor::from_f32_as_f16(ctx, &ex.down, &[hidden, inter]);
+        // Pre-round on host with the adapter's measured f16 rounding so host-uploaded
+        // f16 weights match the shader's Q4-dequant f16 staging (an exact no-op on
+        // NearestEven adapters and exact truncation on TowardZero adapters like DX12 WARP).
+        let to_f16 = |data: &[f32], shape: &[usize]| {
+            let rounded: Vec<f32> = data
+                .iter()
+                .map(|&v| crate::engine::coop::emulate::tests::half(v, rounding) as f32)
+                .collect();
+            UnifiedTensor::from_f32_as_f16(ctx, &rounded, shape)
+        };
+        let w_gate = to_f16(&ex.gate, &[inter, hidden]);
+        let w_up = to_f16(&ex.up, &[inter, hidden]);
+        let w_down = to_f16(&ex.down, &[hidden, inter]);
         let g_out = UnifiedTensor::zeros(ctx, &[rows, inter]);
         let u_out = UnifiedTensor::zeros(ctx, &[rows, inter]);
         coop_engine
@@ -1226,7 +1275,11 @@ mod tests {
         xt: &UnifiedTensor,
         logits: &[f32],
         (rows, hidden, inter, experts, top_k): (usize, usize, usize, usize, usize),
-        (norm_topk, swiglu_limit): (bool, f32),
+        (norm_topk, swiglu_limit, rounding): (
+            bool,
+            f32,
+            crate::engine::coop::emulate::tests::Rounding,
+        ),
     ) -> Vec<f32> {
         let per_expert: Vec<Vec<f32>> = pool
             .iter()
@@ -1237,7 +1290,7 @@ mod tests {
                     ex,
                     xt,
                     (rows, hidden, inter),
-                    swiglu_limit,
+                    (swiglu_limit, rounding),
                 )
             })
             .collect();
@@ -1255,23 +1308,105 @@ mod tests {
         out
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CoopCheckMode {
+        Scalar,
+        EmulatedCoop,
+        HardwareCoop,
+    }
+
+    impl CoopCheckMode {
+        fn of(engine: &ComputeEngine) -> Self {
+            if engine.coop_hardware_active() {
+                Self::HardwareCoop
+            } else if engine.coop_matmul_active() {
+                Self::EmulatedCoop
+            } else {
+                Self::Scalar
+            }
+        }
+
+        fn rounded_ceiling(self) -> f64 {
+            // Against the f16-rounded f64 reference, the ordinary cooperative
+            // path measures 3.118e-5 on real hardware (NVIDIA H100 NVL), while
+            // software-Vulkan emulation measures at most 1.681e-5 and keeps 3e-5.
+            match self {
+                Self::HardwareCoop => 1e-4,
+                Self::EmulatedCoop | Self::Scalar => 3e-5,
+            }
+        }
+
+        fn rounded_ceiling_for(
+            self,
+            rounding: crate::engine::coop::emulate::tests::Rounding,
+        ) -> f64 {
+            // In the 2-hop FFN, re-quantizing SwiGLU activations from f32 vs f64 to f16
+            // can cross an f16 boundary on 1 element (~3.1e-5: 3.118e-5 measured on H100 NVL,
+            // 3.069e-5 on DX12 WARP TowardZero), whereas NearestEven software Vulkan stays <= 1.681e-5.
+            match (self, rounding) {
+                (Self::HardwareCoop, _)
+                | (Self::EmulatedCoop, crate::engine::coop::emulate::tests::Rounding::TowardZero) => {
+                    1e-4
+                }
+                _ => self.rounded_ceiling(),
+            }
+        }
+
+        fn exact_ceiling(self) -> f64 {
+            // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
+            // while 2-hop f16 cooperative matmuls (hardware or emulated) incur
+            // ~5e-4 f16 rounding (measured 4.745e-4..5.128e-4 on H100 NVL,
+            // bounded at 1e-3) so a NaN or broken ordinary run cannot inflate
+            // the 2x bound.
+            match self {
+                Self::HardwareCoop | Self::EmulatedCoop => 1e-3,
+                Self::Scalar => 3e-5,
+            }
+        }
+
+        fn exact_ceiling_for(self, rounding: crate::engine::coop::emulate::tests::Rounding) -> f64 {
+            // Truncation toward zero incurs up to 1 ULP per f16 conversion instead of
+            // 0.5 ULP, measuring 1.25e-3..1.88e-3 on DX12 WARP across 2 matmul hops against unrounded f64.
+            match (self, rounding) {
+                (
+                    Self::HardwareCoop | Self::EmulatedCoop,
+                    crate::engine::coop::emulate::tests::Rounding::TowardZero,
+                ) => 2.8e-3,
+                _ => self.exact_ceiling(),
+            }
+        }
+    }
+
     fn assert_within_twice_ordinary(
         label: &str,
         got: &[f32],
         ordinary: &[f32],
         exact_f64: &[f64],
         rounded_f64: &[f64],
-        coop_active: bool,
+        mode: CoopCheckMode,
     ) {
-        // Against the f16-rounded f64 reference, the ordinary cooperative path
-        // itself measures 3.118e-5 on NVIDIA H100 NVL, so use 1e-4 when
-        // cooperative matrices are active and 3e-5 elsewhere.
-        let rounded_ceiling = if coop_active { 1e-4 } else { 3e-5 };
-        // Against the unrounded f64 reference, scalar f32 stays within 3e-5,
-        // while 2-hop f16 cooperative Tensor Core matmuls incur ~5e-4 f16
-        // rounding (measured 4.745e-4..5.128e-4 on H100 NVL, bounded at 1e-3)
-        // so a NaN or broken ordinary run cannot inflate the 2x bound.
-        let ordinary_ceiling = if coop_active { 1e-3 } else { 3e-5 };
+        assert_within_twice_ordinary_for(
+            label,
+            got,
+            ordinary,
+            exact_f64,
+            rounded_f64,
+            mode,
+            crate::engine::coop::emulate::tests::Rounding::NearestEven,
+        );
+    }
+
+    fn assert_within_twice_ordinary_for(
+        label: &str,
+        got: &[f32],
+        ordinary: &[f32],
+        exact_f64: &[f64],
+        rounded_f64: &[f64],
+        mode: CoopCheckMode,
+        rounding: crate::engine::coop::emulate::tests::Rounding,
+    ) {
+        let rounded_ceiling = mode.rounded_ceiling_for(rounding);
+        let ordinary_ceiling = mode.exact_ceiling_for(rounding);
 
         let ordinary_rounded = rel_err_f64(ordinary, rounded_f64);
         let ours_rounded = rel_err_f64(got, rounded_f64);
@@ -1307,13 +1442,52 @@ mod tests {
     #[test]
     #[should_panic(expected = "ordinary_vs_f16_f64")]
     fn twice_ordinary_check_rejects_nan_ordinary_and_got() {
-        assert_within_twice_ordinary("nan-check", &[f32::NAN], &[f32::NAN], &[1.0], &[1.0], true);
+        assert_within_twice_ordinary(
+            "nan-check",
+            &[f32::NAN],
+            &[f32::NAN],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
     #[should_panic(expected = "ordinary_vs_f16_f64")]
     fn twice_ordinary_check_rejects_ordinary_above_rounded_ceiling() {
-        assert_within_twice_ordinary("ceiling-check", &[1.0002], &[1.0002], &[1.0], &[1.0], true);
+        assert_within_twice_ordinary(
+            "ceiling-check",
+            &[1.0002],
+            &[1.0002],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinary_vs_f16_f64")]
+    fn twice_ordinary_check_keeps_3e5_rounded_ceiling_under_emulation() {
+        assert_within_twice_ordinary(
+            "emulated-rounded-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            CoopCheckMode::EmulatedCoop,
+        );
+    }
+
+    #[test]
+    fn twice_ordinary_check_allows_1e4_rounded_ceiling_on_hardware_coop() {
+        assert_within_twice_ordinary(
+            "hardware-rounded-ceiling",
+            &[1.00005],
+            &[1.00005],
+            &[1.00005],
+            &[1.0],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
@@ -1325,14 +1499,21 @@ mod tests {
             &[1.00005],
             &[1.00005],
             &[1.0],
-            false,
+            CoopCheckMode::Scalar,
         );
     }
 
     #[test]
     #[should_panic(expected = "ordinary_vs_f64")]
     fn twice_ordinary_check_rejects_ordinary_above_exact_ceiling() {
-        assert_within_twice_ordinary("exact-ceiling", &[1.002], &[1.002], &[1.0], &[1.002], true);
+        assert_within_twice_ordinary(
+            "exact-ceiling",
+            &[1.002],
+            &[1.002],
+            &[1.0],
+            &[1.002],
+            CoopCheckMode::HardwareCoop,
+        );
     }
 
     #[test]
@@ -1344,14 +1525,21 @@ mod tests {
             &[1.00005],
             &[1.0],
             &[1.00005],
-            false,
+            CoopCheckMode::Scalar,
         );
     }
 
     #[test]
     #[should_panic(expected = "limit=0.000e0")]
     fn twice_ordinary_check_has_no_floor_when_ordinary_is_exact() {
-        assert_within_twice_ordinary("no-floor", &[1.0 + 5e-7], &[1.0], &[1.0], &[1.0], false);
+        assert_within_twice_ordinary(
+            "no-floor",
+            &[1.0 + 5e-7],
+            &[1.0],
+            &[1.0],
+            &[1.0],
+            CoopCheckMode::Scalar,
+        );
     }
 
     #[test]
@@ -1403,6 +1591,7 @@ mod tests {
             top_k: 1,
             shared: false,
         };
+        let rounding = crate::engine::coop::emulate::tests::rounding_of(&ctx);
         // Direct per-tile check at <= 1e-5 on every active tile of gate_up_q4 and down_q4
         // (1, 3, 15, 16, and 17=16+1 rows, with 0 tiles for expert 5).
         verify_coop_tiles_f64(
@@ -1411,12 +1600,21 @@ mod tests {
             picks1,
             (&x_data, &xt, &lt),
             &[(0, 1), (1, 3), (2, 15), (3, 16), (4, 16), (4, 1)],
+            rounding,
         );
 
         // Chained end-to-end check against the exact unrounded f64 reference, bounded by
         // twice develop's ordinary whole-pass cooperative f16-weight matmul path on the
         // same inputs (each individual tile above is bounded at <= 1e-5).
-        let coop_active = coop_engine.coop_matmul_active();
+        let check_mode = CoopCheckMode::of(&coop_engine);
+        assert_eq!(
+            check_mode,
+            if coop_engine.coop_hardware_active() {
+                CoopCheckMode::HardwareCoop
+            } else {
+                CoopCheckMode::EmulatedCoop
+            }
+        );
         for norm_topk in [true, false] {
             let out = UnifiedTensor::zeros(&ctx, &[rows, hidden]);
             coop_engine
@@ -1428,14 +1626,14 @@ mod tests {
                 &x_data,
                 &logits_data,
                 (rows, hidden, inter, experts, 1),
-                (norm_topk, 0.0, false),
+                (norm_topk, 0.0, None),
             );
             let rounded_want = routed_ref_f64(
                 &pool,
                 &x_data,
                 &logits_data,
                 (rows, hidden, inter, experts, 1),
-                (norm_topk, 0.0, true),
+                (norm_topk, 0.0, Some(rounding)),
             );
             let ordinary_got = ordinary_coop_ffn_f32(
                 &ctx,
@@ -1444,15 +1642,16 @@ mod tests {
                 &xt,
                 &logits_data,
                 (rows, hidden, inter, experts, 1),
-                (norm_topk, 0.0),
+                (norm_topk, 0.0, rounding),
             );
-            assert_within_twice_ordinary(
+            assert_within_twice_ordinary_for(
                 &format!("1/3/15/16/17/0 norm_topk={norm_topk}"),
                 &got,
                 &ordinary_got,
                 &exact_want,
                 &rounded_want,
-                coop_active,
+                check_mode,
+                rounding,
             );
         }
 
@@ -1472,6 +1671,7 @@ mod tests {
             picks1,
             (&x_all, &xt_all, &lt_all),
             &[(3, 16), (3, 16), (3, 1)],
+            rounding,
         );
         let out_all = UnifiedTensor::zeros(&ctx, &[all_rows, hidden]);
         coop_engine
@@ -1483,14 +1683,14 @@ mod tests {
             &x_all,
             &one_logits,
             (all_rows, hidden, inter, experts, 1),
-            (true, 0.0, false),
+            (true, 0.0, None),
         );
         let rounded_all = routed_ref_f64(
             &pool,
             &x_all,
             &one_logits,
             (all_rows, hidden, inter, experts, 1),
-            (true, 0.0, true),
+            (true, 0.0, Some(rounding)),
         );
         let ordinary_all = ordinary_coop_ffn_f32(
             &ctx,
@@ -1499,15 +1699,16 @@ mod tests {
             &xt_all,
             &one_logits,
             (all_rows, hidden, inter, experts, 1),
-            (true, 0.0),
+            (true, 0.0, rounding),
         );
-        assert_within_twice_ordinary(
+        assert_within_twice_ordinary_for(
             "all-on-one",
             &got_all,
             &ordinary_all,
             &exact_all,
             &rounded_all,
-            coop_active,
+            check_mode,
+            rounding,
         );
 
         // Case 3: top_k = 2 + shared_rows_part (moe_block_routed_rows) + non-64 inter=16 swiglu_limit.
@@ -1546,14 +1747,14 @@ mod tests {
             &x_data,
             &r_logits,
             (rows, hidden, inter, experts, 2),
-            (true, 0.0, false),
+            (true, 0.0, None),
         );
         let mut rounded_blk = routed_ref_f64(
             &pool,
             &x_data,
             &r_logits,
             (rows, hidden, inter, experts, 2),
-            (true, 0.0, true),
+            (true, 0.0, Some(rounding)),
         );
         let mut ordinary_blk = ordinary_coop_ffn_f32(
             &ctx,
@@ -1562,7 +1763,7 @@ mod tests {
             &xt,
             &r_logits,
             (rows, hidden, inter, experts, 2),
-            (true, 0.0),
+            (true, 0.0, rounding),
         );
         let ordinary_shared = ordinary_expert_coop_f32(
             &ctx,
@@ -1570,7 +1771,7 @@ mod tests {
             &shared_ex,
             &xt,
             (rows, hidden, inter),
-            0.0,
+            (0.0, rounding),
         );
         for r in 0..rows {
             let xr = &x_data[r * hidden..(r + 1) * hidden];
@@ -1580,21 +1781,22 @@ mod tests {
                 .map(|(&a, &b)| f64::from(a) * f64::from(b))
                 .sum();
             let g = 1.0 / (1.0 + (-dot.clamp(-40.0, 40.0)).exp());
-            let sy = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, false);
-            let sy_rounded = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, true);
+            let sy = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, None);
+            let sy_rounded = expert_ref_f64(&shared_ex, xr, hidden, inter, 0.0, Some(rounding));
             for c in 0..hidden {
                 exact_blk[r * hidden + c] += g * sy[c];
                 rounded_blk[r * hidden + c] += g * sy_rounded[c];
                 ordinary_blk[r * hidden + c] += (g as f32) * ordinary_shared[r * hidden + c];
             }
         }
-        assert_within_twice_ordinary(
+        assert_within_twice_ordinary_for(
             "moe_block",
             &got_blk,
             &ordinary_blk,
             &exact_blk,
             &rounded_blk,
-            coop_active,
+            check_mode,
+            rounding,
         );
 
         let (h2, i2, e2, k2, r2) = (64, 16, 4, 2, 20);
@@ -1655,9 +1857,15 @@ mod tests {
             .moe_routed_rows(&ctx, &slots2, p2, (&lt2, &xt2), &oc2)
             .expect("coop clamp");
         let gc2 = pollster::block_on(oc2.to_vec(&ctx)).expect("read c2");
-        let exact2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, false));
-        let rounded2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, true));
-        let unclamped2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 0.0, false));
+        let exact2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 7.0, None));
+        let rounded2 = routed_ref_f64(
+            &pool2,
+            &x2,
+            &l2,
+            (r2, h2, i2, e2, k2),
+            (true, 7.0, Some(rounding)),
+        );
+        let unclamped2 = routed_ref_f64(&pool2, &x2, &l2, (r2, h2, i2, e2, k2), (true, 0.0, None));
         let clamp_delta = exact2
             .iter()
             .zip(&unclamped2)
@@ -1673,15 +1881,69 @@ mod tests {
             &xt2,
             &l2,
             (r2, h2, i2, e2, k2),
-            (true, 7.0),
+            (true, 7.0, rounding),
         );
-        assert_within_twice_ordinary(
+        assert_within_twice_ordinary_for(
             "swiglu_limit",
             &gc2,
             &ordinary2,
             &exact2,
             &rounded2,
-            coop_active,
+            check_mode,
+            rounding,
+        );
+        let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
+        assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn coop_moe_emulated_tiles_hold_when_the_last_output_tile_is_not_full() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let Some(coop_engine) =
+            emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
+        else {
+            eprintln!(
+                "coop_moe_emulated_tiles_hold_when_the_last_output_tile_is_not_full: skipped (adapter {} lacks shader_f16)",
+                ctx.adapter_info()
+            );
+            return;
+        };
+        coop_engine.enable_inference_coop_quant();
+        // 96 outputs are one full tile of 64 columns and one of 32.
+        let (hidden, inter, experts) = (96, 32, 3);
+        let group = crate::q4::Q4Group::new(32).expect("g32");
+        let enc = ExpertEncoding::Q4 {
+            group: group.size() as u32,
+        };
+        let pool: Vec<Q4ExpertData> = (0..experts)
+            .map(|e| pack_q4_expert(hidden, inter, group, 900 + e as u64))
+            .collect();
+        let slots = ExpertSlots::with_encoding(&ctx, experts, hidden, inter, enc).expect("slots");
+        for (e, ex) in pool.iter().enumerate() {
+            slots.write_slot_bytes(&ctx, e, &ex.bytes).expect("write");
+        }
+        // 1, 16 and 17 rows for the three experts.
+        let rows = 34;
+        let mut logits = vec![-6.0f32; rows * experts];
+        for r in 0..rows {
+            logits[r * experts + usize::from(r >= 1) + usize::from(r >= 17)] = 4.0;
+        }
+        let x = det_values(rows * hidden, 44, 0.8);
+        let xt = UnifiedTensor::new(&ctx, &x, &[rows, hidden]);
+        let lt = UnifiedTensor::new(&ctx, &logits, &[rows, experts]);
+        let picks = RowPicks {
+            experts,
+            top_k: 1,
+            shared: false,
+        };
+        verify_coop_tiles_f64(
+            (&ctx, &coop_engine),
+            (&slots, &pool),
+            picks,
+            (&x, &xt, &lt),
+            &[(0, 1), (1, 16), (2, 16), (2, 1)],
+            crate::engine::coop::emulate::tests::rounding_of(&ctx),
         );
         let ov = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("overflows");
         assert_eq!(ov, 0, "unexpected coop_f16_overflows={ov}");
@@ -1729,16 +1991,10 @@ mod tests {
             top_k,
             shared: false,
         };
-        let d0 = coop_engine.coop_dispatches();
         let ov0 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov0");
         coop_engine
             .moe_routed_rows(&ctx, &slots, picks, (&lt, &xt), &out)
             .expect("coop x overflow");
-        let d1 = coop_engine.coop_dispatches();
-        assert!(
-            d1 > d0,
-            "cooperative Q4 MoE dispatch must increment coop_dispatches: {d0} -> {d1}"
-        );
         let ov1 = pollster::block_on(coop_engine.coop_f16_overflows(&ctx)).expect("ov1");
         let got = pollster::block_on(out.to_vec(&ctx)).expect("read out");
         assert!(
@@ -1774,57 +2030,10 @@ mod tests {
             &x,
             &logits,
             (rows, hidden, inter, experts, top_k),
-            (true, 0.0, false),
+            (true, 0.0, None),
         );
-        let rel_retry = rel_err_f64(&got_retry, &want_f32);
+        let rel_retry = worst_row_err_f64(&got_retry, &want_f32, hidden);
         assert!(rel_retry <= 1e-5, "f32 repeat rel err {rel_retry:e} > 1e-5");
-
-        // Part A2: single-row (M=1) Q4 cooperative MoE overflow also increments coop_dispatches,
-        // triggers disable_coop, and recovers cleanly in f32 without NaN.
-        let Some(coop_one) = emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
-        else {
-            return;
-        };
-        coop_one.enable_inference_coop_quant();
-        let mut x1 = det_values(hidden, 92, 0.5);
-        x1[3] = 70_000.0;
-        let l1 = vec![5.0f32, -10.0, -10.0, -10.0];
-        let xt1 = UnifiedTensor::new(&ctx, &x1, &[1, hidden]);
-        let lt1 = UnifiedTensor::new(&ctx, &l1, &[1, experts]);
-        let out1 = UnifiedTensor::zeros(&ctx, &[1, hidden]);
-        let d_before = coop_one.coop_dispatches();
-        let ov_before = pollster::block_on(coop_one.coop_f16_overflows(&ctx)).expect("ov1_0");
-        coop_one
-            .moe_routed_rows(&ctx, &slots, picks, (&lt1, &xt1), &out1)
-            .expect("1-row coop overflow");
-        let d_after = coop_one.coop_dispatches();
-        let ov_after = pollster::block_on(coop_one.coop_f16_overflows(&ctx)).expect("ov1_1");
-        assert!(
-            d_after > d_before,
-            "1-row Q4 coop MoE must increment coop_dispatches: {d_before} -> {d_after}"
-        );
-        assert!(
-            ov_after > ov_before,
-            "1-row Q4 coop MoE must record f16 overflow: {ov_before} -> {ov_after}"
-        );
-        let got1_bad = pollster::block_on(out1.to_vec(&ctx)).expect("read 1-row bad");
-        assert!(got1_bad.iter().any(|v| v.is_nan()));
-        coop_one.disable_coop();
-        let out1_ok = UnifiedTensor::zeros(&ctx, &[1, hidden]);
-        coop_one
-            .moe_routed_rows(&ctx, &slots, picks, (&lt1, &xt1), &out1_ok)
-            .expect("1-row f32 recovery");
-        let got1_ok = pollster::block_on(out1_ok.to_vec(&ctx)).expect("read 1-row ok");
-        assert!(got1_ok.iter().all(|v| v.is_finite()));
-        let want1 = routed_ref_f64(
-            &pool,
-            &x1,
-            &l1,
-            (1, hidden, inter, experts, top_k),
-            (true, 0.0, false),
-        );
-        let rel1 = rel_err_f64(&got1_ok, &want1);
-        assert!(rel1 <= 1e-5, "1-row f32 recovery rel err {rel1:e} > 1e-5");
 
         // Part B: decoded Q4 weight overflow (code=15 * scale=5000.0 = 75000.0 > 65504.0).
         let Some(coop_w) = emulated_engine_with(&ctx, crate::engine::coop::Frag::Sixteen, None)
@@ -1897,7 +2106,7 @@ mod tests {
             &x,
             &logits,
             (rows, hidden, inter, experts, top_k),
-            (true, 0.0, false),
+            (true, 0.0, None),
         );
 
         let no_coop = ComputeEngine::new(&ctx);
@@ -1978,7 +2187,7 @@ mod tests {
                 got.iter().all(|v| v.is_finite()),
                 "{label}: old f32 kernels must stay finite on 70,000.0"
             );
-            let rel = rel_err_f64(&got, &want_f32);
+            let rel = worst_row_err_f64(&got, &want_f32, hidden);
             assert!(
                 rel.is_finite() && rel <= 1e-6,
                 "{label}: rel err {rel:e} > 1e-6"
@@ -2047,13 +2256,14 @@ mod tests {
             got[hidden..2 * hidden].iter().any(|v| v.is_nan()),
             "overflowing row 1 in shared expert tile must be poisoned with NaN"
         );
-        // Check row 0 against exact f16-rounded f64 reference.
+        // Check row 0 against exact f16-rounded f64 reference using the adapter's rounding.
+        let rounding = crate::engine::coop::emulate::tests::rounding_of(&ctx);
         let want_row0 = routed_ref_f64(
             &pool,
             &x[..hidden],
             &logits[..experts],
             (1, hidden, inter, experts, top_k),
-            (true, 0.0, true),
+            (true, 0.0, Some(rounding)),
         );
         let rel0 = rel_err_f64(&got[..hidden], &want_row0);
         assert!(

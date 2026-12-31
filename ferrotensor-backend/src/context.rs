@@ -720,6 +720,26 @@ impl WgpuContext {
         });
     }
 
+    /// Enqueues copies of `size` bytes each from `src` into `dst`, one for
+    /// every `(src_offset, dst_offset)` of `places` (all 4-byte aligned), as
+    /// one recorded operation and without a host sync.
+    pub fn copy_buffer_ranges(
+        &self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        size: u64,
+        places: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.record(|encoder| {
+            for (from, to) in places {
+                encoder.copy_buffer_to_buffer(src, from, dst, to, size);
+            }
+        });
+    }
+
     /// Records a kernel dispatch into the open compute pass; it runs after
     /// everything recorded before it. Submits once enough ops are pending.
     #[expect(

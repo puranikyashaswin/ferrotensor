@@ -532,7 +532,7 @@ impl ComputeEngine {
             self.decode_split_pass(
                 ctx,
                 &kernels,
-                (shape, plan, opts.window),
+                (shape, plan, opts.window, opts.resolve_scale(shape.head_dim)),
                 [q, k, values, out],
                 (query0, count, v.share),
             );
@@ -545,11 +545,10 @@ impl ComputeEngine {
         &self,
         ctx: &WgpuContext,
         kernels: &SplitKernels,
-        (shape, plan, window): (DecodeShape, SplitPlan, u32),
+        (shape, plan, window, scale): (DecodeShape, SplitPlan, u32, f32),
         [q, k, v, out]: [&UnifiedTensor; 4],
         (query0, count, share): (u32, u32, u32),
     ) {
-        let scale = 1.0 / (shape.head_dim as f32).sqrt();
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[

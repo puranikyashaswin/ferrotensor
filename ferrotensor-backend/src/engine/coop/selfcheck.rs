@@ -5,11 +5,15 @@
 //! [`coop_default_allowed`](crate::adapters::coop_default_allowed)), so a
 //! driver that computes them wrongly must not go unseen. The first engine on
 //! an adapter, driver and Ferrotensor version runs a coop matmul that takes
-//! the one-pass route, one that splits K and a coop flash forward pass on tiny
-//! shapes, compares each with the scalar kernels, and writes the verdict next
-//! to the autotune cache. A later run reads the verdict and runs nothing. A
-//! failed verdict keeps the kernels off for that adapter, driver and version.
-//! `FERROTENSOR_EXPERIMENTAL=1` skips the check.
+//! the one-pass route, one that splits K and (unless `FERROTENSOR_FLASH_COOP=0`
+//! switches it off) a coop flash forward pass on tiny shapes, compares each
+//! with the scalar kernels, and writes the verdict next to the autotune cache.
+//! A pass is cached only when every available core check ran, so with
+//! `FERROTENSOR_FLASH_COOP=0` on a flash-capable adapter a pass is not stored
+//! and each start checks again; otherwise a later run reads the stored verdict
+//! and runs nothing. A failed verdict is always stored and keeps the kernels
+//! off for that adapter, driver and version. `FERROTENSOR_EXPERIMENTAL=1`
+//! skips the check.
 
 use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
@@ -117,20 +121,23 @@ pub(crate) fn values(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-/// The largest |got - want|, infinite when the lengths differ or `got` holds
-/// a NaN, and the largest |want|.
+/// The largest |got - want|, infinite when the lengths differ or either side
+/// holds a non-finite value, and the largest |want|.
 pub(crate) fn compare(got: &[f32], want: &[f32]) -> (f32, f32) {
     if got.len() != want.len() {
         return (f32::INFINITY, 0.0);
     }
     let mut err = 0f32;
     let mut peak = 0f32;
-    for (g, w) in got.iter().zip(want) {
-        err = if g.is_finite() {
-            err.max((g - w).abs())
-        } else {
-            f32::INFINITY
-        };
+    for (&g, &w) in got.iter().zip(want) {
+        if !g.is_finite() || !w.is_finite() {
+            return (f32::INFINITY, 0.0);
+        }
+        let diff = (g - w).abs();
+        if !diff.is_finite() {
+            return (f32::INFINITY, 0.0);
+        }
+        err = err.max(diff);
         peak = peak.max(w.abs());
     }
     (err, peak)
@@ -717,6 +724,27 @@ mod tests {
     fn the_comparison_fails_on_nan_and_length() {
         assert_eq!(compare(&[1.0, 2.0], &[1.5, 2.0]), (0.5, 2.0));
         assert!(compare(&[1.0, f32::NAN], &[1.0, 2.0]).0.is_infinite());
+        for (got, want) in [
+            ([1.0, 2.0], [1.0, f32::NAN]),
+            ([1.0, f32::INFINITY], [1.0, 2.0]),
+            ([1.0, 2.0], [1.0, f32::INFINITY]),
+            ([1.0, f32::NEG_INFINITY], [1.0, f32::NEG_INFINITY]),
+        ] {
+            let (err, peak) = compare(&got, &want);
+            assert!(
+                err.is_infinite(),
+                "expected inf error for {got:?} vs {want:?}, got {err}"
+            );
+            let check = CheckResult {
+                name: "non-finite check".into(),
+                max_abs_err: err,
+                tolerance: MATMUL_TOLERANCE * peak.max(1e-3),
+            };
+            assert!(
+                !check.passed(),
+                "non-finite comparison must fail: {check:?}"
+            );
+        }
         assert!(compare(&[1.0], &[1.0, 2.0]).0.is_infinite());
     }
 
@@ -900,6 +928,11 @@ mod tests {
                     .iter()
                     .any(|r| r.name.contains("coop flash attention")),
                 "switched-off flash attention must not run in coop_check: {without_flash:?}"
+            );
+        } else {
+            eprintln!(
+                "coop_check_skips_flash_attention_when_flash_coop_is_switched_off: skipped native flash-on branch (adapter {} lacks native cooperative flash attention)",
+                ctx.adapter_info()
             );
         }
 

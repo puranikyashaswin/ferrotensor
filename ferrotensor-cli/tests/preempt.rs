@@ -1191,8 +1191,6 @@ fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
 
     let parts = fixture.dir.path().join("parts");
     let last_ckpt = parts.join("lora_adapters.last.safetensors");
-    let mut kills_done = 0usize;
-
     for k in 0..22usize {
         // Kills 0..=2 happen before any checkpoint exists (--save-every 4):
         // k=0 initial run, k=1 restart without --resume, k=2 restart with --resume .last.
@@ -1228,14 +1226,15 @@ fn twenty_two_hard_kills_leave_the_best_step_and_ordered_metrics() {
         }
         let _ = running.child.kill();
         let done = running.finish();
-        if done.status.signal() == Some(9) {
-            kills_done += 1;
-        }
+        assert_eq!(
+            done.status.signal(),
+            Some(9),
+            "run {k} ended before its kill ({}), {steps_seen} steps seen, {} of {max_steps} rows written: {}",
+            done.status,
+            rows(&parts).len(),
+            done.stderr
+        );
     }
-    assert_eq!(
-        kills_done, 22,
-        "expected all 22 SIGKILL interruptions to land"
-    );
 
     let mut finish_args = fixture.args("train", "parts", &extra_every1);
     set_flag(&mut finish_args, "--max-steps", &max_steps_s);

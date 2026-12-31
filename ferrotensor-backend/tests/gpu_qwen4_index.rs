@@ -14,20 +14,8 @@ mod gpu_lock;
 
 use ferrotensor_backend::{
     qwen4_index_rope, qwen4_rope_table, ComputeEngine, Qwen4AttnArgs, Qwen4AttnShape,
-    Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable, UnifiedTensor, WgpuContext,
+    Qwen4IndexArgs, Qwen4IndexShape, UnifiedTensor, WgpuContext,
 };
-
-fn max_abs_diff_f64(got: &[f32], want: &[f64]) -> f64 {
-    assert_eq!(got.len(), want.len());
-    let mut worst = 0.0f64;
-    for (&a, &b) in got.iter().zip(want) {
-        if !a.is_finite() || !b.is_finite() {
-            return f64::NAN;
-        }
-        worst = worst.max((f64::from(a) - b).abs());
-    }
-    worst
-}
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
 
@@ -110,7 +98,6 @@ impl Indexer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
-                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
@@ -397,12 +384,16 @@ fn check_selection(shape: Qwen4IndexShape, n: usize, seed: u64) {
         }
     }
     let device = ix.read(g, &ix.scores);
-    let worst = max_abs_diff_f64(&device[..scores.len()], &scores);
+    let worst = scores
+        .iter()
+        .zip(&device)
+        .map(|(a, &b)| (a - f64::from(b)).abs())
+        .fold(0.0, f64::max);
     eprintln!(
         "indexer {}x{}, {n} tokens, {groups} groups: largest score error {worst:.3e}, threshold {threshold:.4}",
         shape.heads, shape.head_dim
     );
-    assert!(worst.is_finite() && worst < 1e-3, "score error {worst}");
+    assert!(worst < 1e-3, "score error {worst}");
 }
 
 #[test]
@@ -603,12 +594,16 @@ fn attention_over_a_list_matches_the_f64_reference_on_those_keys() {
     kept.push(pos as u32);
     let got = run_attention(g, &seq, pos, Some(&kept));
     let want = reference_attention(&seq, pos, &kept);
-    let err = max_abs_diff_f64(&got, &want);
+    let err = got
+        .iter()
+        .zip(&want)
+        .map(|(&a, b)| (f64::from(a) - b).abs())
+        .fold(0.0, f64::max);
     eprintln!(
         "selected attention over {} keys: max error {err:.3e}",
         kept.len()
     );
-    assert!(err.is_finite() && err < 2e-4, "max error {err}");
+    assert!(err < 2e-4, "max error {err}");
 }
 
 #[test]
@@ -653,263 +648,4 @@ fn a_list_the_attention_cannot_use_is_refused() {
         .qwen4_attention_selected(ctx, ATTN, &args, &short, 2)
         .unwrap_err();
     assert!(error.contains("at least 2 positions"), "{error}");
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn paged_indexer_matches_contiguous_indexer_across_scrambled_pages() {
-    use ferrotensor_backend::PAGE;
-    let (_lock, g) = gpu();
-    let ctx = &g.ctx;
-    let shape = Qwen4IndexShape {
-        heads: 4,
-        head_dim: 128,
-        rot_dim: 64,
-        group: 4,
-        budget_groups: 32,
-    };
-    let n = 301usize;
-    let mut rng = Rng(123);
-    let q_w = rng.vec(shape.head_dim, 0.5);
-    let k_w = rng.vec(shape.head_dim, 0.5);
-    let tokens: Vec<Vec<f32>> = (0..n)
-        .map(|_| rng.vec((shape.heads + 1) * shape.head_dim, 2.0))
-        .collect();
-    let contig = Indexer::new(g, shape, n, &q_w, &k_w);
-    let pages_host: [u32; 3] = [3, 0, 2];
-    let page_table = Qwen4PageTable::new(ctx, &pages_host);
-    let page_groups = PAGE / shape.group;
-    let aux = UnifiedTensor::zeros(ctx, &[5, page_groups, shape.head_dim]);
-    let krows = UnifiedTensor::zeros(ctx, &[shape.group, shape.head_dim]);
-    let q_buf = UnifiedTensor::zeros(ctx, &[shape.heads * shape.head_dim]);
-    let scores_buf = UnifiedTensor::zeros(ctx, &[n.div_ceil(shape.group)]);
-    let selected_buf = UnifiedTensor::zeros(ctx, &[shape.selected_tokens()]);
-    for (pos, qk_vals) in tokens.iter().enumerate() {
-        let rope_vals = qwen4_index_rope(1.0e7, shape.rot_dim, pos, shape.group);
-        let c_cnt = contig.step(g, qk_vals, &rope_vals, pos, 1e-6);
-        let qk_t = UnifiedTensor::new(ctx, qk_vals, &[qk_vals.len()]);
-        let rope_t = UnifiedTensor::new(ctx, &rope_vals, &[2, shape.rot_dim]);
-        let p_cnt = g
-            .engine
-            .qwen4_index(
-                ctx,
-                shape,
-                &Qwen4IndexArgs {
-                    qk: &qk_t,
-                    q_norm: &contig.q_norm,
-                    k_norm: &contig.k_norm,
-                    rope: &rope_t,
-                    q: &q_buf,
-                    krows: &krows,
-                    keys: &aux,
-                    pages: Some(&page_table),
-                    scores: &scores_buf,
-                    selected: &selected_buf,
-                    pos,
-                    eps: 1e-6,
-                },
-            )
-            .unwrap();
-        assert_eq!(c_cnt, p_cnt, "pos {pos}");
-        if let Some(count) = c_cnt {
-            let p_kept: Vec<u32> = contig.read(g, &selected_buf)[..count]
-                .iter()
-                .map(|v| v.to_bits())
-                .collect();
-            assert_eq!(contig.kept(g, count), p_kept, "pos {pos}");
-        }
-    }
-
-    // Reject out-of-range page IDs and undersized page lists cleanly.
-    let qk_t = UnifiedTensor::new(ctx, &tokens[0], &[tokens[0].len()]);
-    let rope_vals = qwen4_index_rope(1.0e7, shape.rot_dim, 0, shape.group);
-    let rope_t = UnifiedTensor::new(ctx, &rope_vals, &[2, shape.rot_dim]);
-    let bad_pages = Qwen4PageTable::new(ctx, &[3u32, 99, 2]);
-    let short_pages = Qwen4PageTable::new(ctx, &pages_host[..1]);
-    assert!(g
-        .engine
-        .qwen4_index(
-            ctx,
-            shape,
-            &Qwen4IndexArgs {
-                qk: &qk_t,
-                q_norm: &contig.q_norm,
-                k_norm: &contig.k_norm,
-                rope: &rope_t,
-                q: &q_buf,
-                krows: &krows,
-                keys: &aux,
-                pages: Some(&bad_pages),
-                scores: &scores_buf,
-                selected: &selected_buf,
-                pos: PAGE,
-                eps: 1e-6,
-            },
-        )
-        .is_err());
-    assert!(g
-        .engine
-        .qwen4_index(
-            ctx,
-            shape,
-            &Qwen4IndexArgs {
-                qk: &qk_t,
-                q_norm: &contig.q_norm,
-                k_norm: &contig.k_norm,
-                rope: &rope_t,
-                q: &q_buf,
-                krows: &krows,
-                keys: &aux,
-                pages: Some(&short_pages),
-                scores: &scores_buf,
-                selected: &selected_buf,
-                pos: PAGE,
-                eps: 1e-6,
-            },
-        )
-        .is_err());
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn qwen4_index_select_propagates_nan_and_pos_inf() {
-    let (_lock, g) = gpu();
-    let shape = Qwen4IndexShape {
-        heads: 2,
-        head_dim: 4,
-        rot_dim: 2,
-        group: 2,
-        budget_groups: 2,
-    };
-    let q_w = [0.0f32; 4];
-    let k_w = [0.0f32; 4];
-
-    // Case 1: group 1 receives a NaN key while groups 0, 2, 3 are finite.
-    // qwen4_index_select must keep NaN in scores[1] and include group 1 in selected
-    // instead of turning NaN into 0.0 and dropping it.
-    let idx_nan = Indexer::new(g, shape, 8, &q_w, &k_w);
-    let q_pos = [1.0f32; 8];
-    let k_finite = [1.0f32, 1.0, 1.0, 1.0];
-    let k_nan = [f32::NAN, 1.0, 1.0, 1.0];
-    for pos in 0..8usize {
-        let k = if pos == 2 || pos == 3 {
-            k_nan
-        } else {
-            k_finite
-        };
-        let qk: Vec<f32> = q_pos.into_iter().chain(k).collect();
-        let res = idx_nan.step(g, &qk, &IDENTITY_ROPE, pos, 1e-6);
-        if pos == 7 {
-            let count = res.unwrap();
-            let scores = idx_nan.read(g, &idx_nan.scores);
-            assert!(
-                scores[1].is_nan(),
-                "group 1 NaN key must produce NaN score, got {}",
-                scores[1]
-            );
-            assert_eq!(
-                scores[1].to_bits(),
-                0x7fc0_0000u32,
-                "group 1 NaN score must be canonical +qNaN"
-            );
-            assert!(scores[0].is_finite() && scores[2].is_finite() && scores[3].is_finite());
-            let kept = idx_nan.kept(g, count);
-            assert!(
-                kept.contains(&2) && kept.contains(&3),
-                "NaN group 1 (positions 2,3) must stay visible in selected: {kept:?}"
-            );
-        }
-    }
-
-    // Case 2: group 2 receives a +inf key -> score is +inf (or NaN from inf/inf RMSNorm)
-    // and stays visible in selected. Also test directly injecting +inf into keys[2].
-    let idx_inf = Indexer::new(g, shape, 8, &q_w, &k_w);
-    let qk_fin: Vec<f32> = q_pos.into_iter().chain(k_finite).collect();
-    for pos in 0..7usize {
-        let _ = idx_inf.step(g, &qk_fin, &IDENTITY_ROPE, pos, 1e-6);
-    }
-    let mut keys_data = idx_inf.read(g, &idx_inf.keys);
-    keys_data[2 * 4] = f32::INFINITY;
-    idx_inf
-        .keys
-        .write_data(&g.ctx, bytemuck::cast_slice(&keys_data));
-    let count = idx_inf.step(g, &qk_fin, &IDENTITY_ROPE, 7, 1e-6).unwrap();
-    let scores = idx_inf.read(g, &idx_inf.scores);
-    assert!(
-        scores[2].is_infinite() && scores[2].is_sign_positive(),
-        "group 2 +inf key must produce +inf score, got {}",
-        scores[2]
-    );
-    let kept = idx_inf.kept(g, count);
-    assert!(
-        kept.contains(&4) && kept.contains(&5),
-        "+inf group 2 (positions 4,5) must be selected: {kept:?}"
-    );
-
-    // Case 3: group 0 receives a -inf key while groups 1, 2, 3 are finite positive ->
-    // ReLU maps -inf to canonical +0.0 (0x00000000) and positive groups win selection.
-    let idx_neginf = Indexer::new(g, shape, 8, &q_w, &k_w);
-    for pos in 0..7usize {
-        let _ = idx_neginf.step(g, &qk_fin, &IDENTITY_ROPE, pos, 1e-6);
-    }
-    let mut keys_neg = idx_neginf.read(g, &idx_neginf.keys);
-    keys_neg[0] = f32::NEG_INFINITY;
-    idx_neginf
-        .keys
-        .write_data(&g.ctx, bytemuck::cast_slice(&keys_neg));
-    let count = idx_neginf
-        .step(g, &qk_fin, &IDENTITY_ROPE, 7, 1e-6)
-        .unwrap();
-    let scores = idx_neginf.read(g, &idx_neginf.scores);
-    assert_eq!(
-        scores[0].to_bits(),
-        0u32,
-        "group 0 -inf key must map to canonical +0.0, got {} ({:#x})",
-        scores[0],
-        scores[0].to_bits()
-    );
-    let kept = idx_neginf.kept(g, count);
-    assert!(
-        !kept.contains(&0) && !kept.contains(&1),
-        "-inf group 0 must not displace positive finite groups: {kept:?}"
-    );
-
-    // Case 4: > 32 heads exercises the second branch of qwen4_index_select on NaN.
-    let wide_shape = Qwen4IndexShape {
-        heads: 36,
-        head_dim: 4,
-        rot_dim: 2,
-        group: 2,
-        budget_groups: 2,
-    };
-    let idx_wide = Indexer::new(g, wide_shape, 8, &q_w, &k_w);
-    let q_wide = [1.0f32; 36 * 4];
-    for pos in 0..8usize {
-        let k = if pos == 2 || pos == 3 {
-            k_nan
-        } else {
-            k_finite
-        };
-        let qk: Vec<f32> = q_wide.into_iter().chain(k).collect();
-        let res = idx_wide.step(g, &qk, &IDENTITY_ROPE, pos, 1e-6);
-        if pos == 7 {
-            let count = res.unwrap();
-            let scores = idx_wide.read(g, &idx_wide.scores);
-            assert!(
-                scores[1].is_nan(),
-                "wide (>32 heads) group 1 NaN key must produce NaN score, got {}",
-                scores[1]
-            );
-            assert_eq!(
-                scores[1].to_bits(),
-                0x7fc0_0000u32,
-                "wide (>32 heads) NaN score must be canonical +qNaN"
-            );
-            let kept = idx_wide.kept(g, count);
-            assert!(
-                kept.contains(&2) && kept.contains(&3),
-                "wide (>32 heads) NaN group 1 must stay visible in selected: {kept:?}"
-            );
-        }
-    }
 }

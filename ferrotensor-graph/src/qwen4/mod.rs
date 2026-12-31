@@ -12,7 +12,6 @@ mod expert_policy;
 mod hyper;
 mod model;
 mod ngram;
-mod paged;
 mod read_ahead;
 mod required;
 mod source;
@@ -24,14 +23,13 @@ pub use chat::{
 pub use delta_net::{GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetWeights};
 pub use hyper::{HyperConnection, HyperMixed};
 pub use model::{
-    reject_nan_logits, ChunkEvent, ChunkStep, ExpertStats, LateStats, MtpChainOptions, MtpTimes,
-    Qwen4Model, Qwen4Options, ReadAheadMode, ResidentOptions, ResidentToken, WIDE_ROWS,
+    ExpertStats, LateStats, MtpChainOptions, MtpTimes, Qwen4Model, Qwen4Options, ReadAheadMode,
+    ResidentOptions, ResidentToken, WIDE_ROWS,
 };
 pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
 };
-pub use paged::{Qwen4PagedModel, Qwen4PagedOptions};
 pub use required::{required_tensors, TensorSpec};
 pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SidecarSource, SourceRows};
 pub use trace::{

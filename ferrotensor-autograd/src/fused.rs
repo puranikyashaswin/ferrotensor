@@ -506,6 +506,8 @@ pub struct AttentionGeometry {
     pub pos: u32,
     /// Sliding-window size in tokens; 0 means unlimited.
     pub window: u32,
+    /// Attention score scale; `None` uses `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
     /// Attention dropout probability.
     pub dropout_prob: f32,
     /// Dropout seed.
@@ -519,6 +521,7 @@ impl AttentionGeometry {
             window: self.window,
             dropout_prob: self.dropout_prob,
             seed: self.seed,
+            scale: self.scale,
             ..Default::default()
         }
     }

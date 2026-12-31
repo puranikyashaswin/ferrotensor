@@ -1589,6 +1589,16 @@ mod tests {
     }
 
     #[test]
+    fn gpt_neo_gpt_neox_and_opt_are_refused_by_gguf_arch_lookup() {
+        assert_eq!(Arch::of(Some("bloom")), None);
+        assert_eq!(Arch::of(Some("gpt_neo")), None);
+        assert_eq!(Arch::of(Some("gpt_neox")), None);
+        assert_eq!(Arch::of(Some("opt")), None);
+        assert_eq!(Arch::of(Some("gpt2")), None);
+        assert_eq!(Arch::of(Some("llama")), Some(Arch::Llama));
+    }
+
+    #[test]
     fn f16_export_has_every_key_tensor_and_byte() {
         let dir = write_tiny_model("f16");
         let out = dir.join("tiny.gguf");
@@ -2053,6 +2063,30 @@ mod tests {
         assert!(
             err.ends_with(
                 "has model_type lfm2; export-gguf writes llama, qwen2 and qwen3 models only"
+            ),
+            "{err}"
+        );
+
+        let err = refusal("granite", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "granite".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type granite; export-gguf writes llama, qwen2 and qwen3 models only"
+            ),
+            "{err}"
+        );
+
+        let err = refusal("smollm3", |dir| {
+            let mut config = tiny_config();
+            config["model_type"] = "smollm3".into();
+            write_json(&dir.join("config.json"), &config);
+        });
+        assert!(
+            err.ends_with(
+                "has model_type smollm3; export-gguf writes llama, qwen2 and qwen3 models only"
             ),
             "{err}"
         );

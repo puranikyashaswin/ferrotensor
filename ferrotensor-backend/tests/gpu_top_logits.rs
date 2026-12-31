@@ -253,6 +253,32 @@ fn the_best_values_of_a_row_are_found_with_the_sum_of_the_row() {
         )
         .is_err());
 
+    // Non-finite or non-positive softcaps must be refused before dispatching.
+    for bad_cap in [
+        0.0f32,
+        -0.0,
+        -1.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let t = UnifiedTensor::new(&ctx, &[1.0f32; 64], &[1, 64]);
+        assert!(
+            engine
+                .top_logits(
+                    &ctx,
+                    &t,
+                    &[TopAsk {
+                        values: 4,
+                        temperature: 1.0,
+                    }],
+                    Some(bad_cap),
+                )
+                .is_err(),
+            "top_logits must reject invalid cap {bad_cap:?}"
+        );
+    }
+
     // A row containing +inf must return None from both parse and parse_best, both
     // uncapped and with a softcap (raw values checked before cap * tanh(x / cap)).
     for cap in [None, Some(30.0)] {

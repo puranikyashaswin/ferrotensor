@@ -11,7 +11,7 @@
 //! built on first use.
 
 use super::moe_rows::{RowBatch, ROW_TILE};
-use super::{immediate_params, uniform, ComputeEngine, Kernel, Params};
+use super::{check_workgroups, immediate_params, to_u32, uniform, ComputeEngine, Kernel, Params};
 use crate::q4::Q4Group;
 use crate::shader_checks::ShaderChecks;
 use crate::slot_memory::{Lent, SlotUses, SlotsInUse};
@@ -500,20 +500,45 @@ pub enum ExpertEncoding {
 const Q4_SECTION_ALIGN: usize = 256;
 
 impl ExpertEncoding {
-    /// Bytes of one expert of `hidden` by `inter` in this encoding.
-    pub fn slot_bytes(self, hidden: usize, inter: usize) -> usize {
+    /// Checked byte size of one expert of `hidden` by `inter` in this encoding,
+    /// returning `None` on `usize` overflow.
+    #[must_use]
+    pub fn checked_slot_bytes(self, hidden: usize, inter: usize) -> Option<usize> {
         match self {
-            Self::F16 => 6 * inter * hidden,
-            Self::Q4 { group } => 3 * Self::q4_section_bytes(hidden, inter, group as usize),
+            Self::F16 => hidden.checked_mul(inter)?.checked_mul(6),
+            Self::Q4 { group } => {
+                Self::checked_q4_section_bytes(hidden, inter, group as usize)?.checked_mul(3)
+            }
         }
+    }
+
+    /// Bytes of one expert of `hidden` by `inter` in this encoding.
+    /// Saturates on overflow; use [`checked_slot_bytes`](Self::checked_slot_bytes)
+    /// when validating untrusted dimensions.
+    pub fn slot_bytes(self, hidden: usize, inter: usize) -> usize {
+        self.checked_slot_bytes(hidden, inter).unwrap_or(usize::MAX)
+    }
+
+    /// Checked bytes from the start of one section of a q4 entry to the start
+    /// of the next, returning `None` on `usize` overflow.
+    #[must_use]
+    pub fn checked_q4_section_bytes(hidden: usize, inter: usize, group: usize) -> Option<usize> {
+        let numel = hidden.checked_mul(inter)?;
+        let code_bytes = (numel / 8).checked_mul(4)?;
+        let scale_bytes = (numel / group.max(1)).checked_mul(4)?;
+        code_bytes
+            .checked_add(scale_bytes)?
+            .checked_next_multiple_of(Q4_SECTION_ALIGN)
     }
 
     /// Bytes from the start of one section of a q4 entry to the start of the
     /// next: the codes (4 bits each) and the scale word of every group, padded.
     /// The three sections hold `inter * hidden` weights each.
+    /// Saturates on overflow; use
+    /// [`checked_q4_section_bytes`](Self::checked_q4_section_bytes) when
+    /// validating untrusted dimensions.
     pub fn q4_section_bytes(hidden: usize, inter: usize, group: usize) -> usize {
-        let numel = hidden * inter;
-        (numel / 8 * 4 + numel / group.max(1) * 4).next_multiple_of(Q4_SECTION_ALIGN)
+        Self::checked_q4_section_bytes(hidden, inter, group).unwrap_or(usize::MAX)
     }
 }
 
@@ -588,15 +613,21 @@ impl ExpertSlots {
                 ));
             }
         }
-        let bytes = (slots * encoding.slot_bytes(hidden, inter)) as u64;
+        let slot_bytes = encoding
+            .checked_slot_bytes(hidden, inter)
+            .ok_or_else(|| format!("slot byte size overflows for {hidden} x {inter}"))?;
+        let total_bytes = slots.checked_mul(slot_bytes).ok_or_else(|| {
+            format!("slot buffer byte size overflows for {slots} slots of {hidden} x {inter}")
+        })?;
+        let bytes = u64::try_from(total_bytes).map_err(|_| {
+            format!("slot buffer byte size overflows for {slots} slots of {hidden} x {inter}")
+        })?;
         ctx.check_storage_binding_bytes(bytes, &format!("{slots} slots of {hidden} x {inter}"))?;
         // A buffer of its own, not one of the pool: the pool keeps dropped
         // buffers for reuse, and a pool that shrinks must give its memory back.
         let (shape, dtype) = match encoding {
-            ExpertEncoding::F16 => ([slots, 3 * inter * hidden], DType::FP16),
-            ExpertEncoding::Q4 { .. } => {
-                ([slots, encoding.slot_bytes(hidden, inter) / 4], DType::FP32)
-            }
+            ExpertEncoding::F16 => ([slots, slot_bytes / 2], DType::FP16),
+            ExpertEncoding::Q4 { .. } => ([slots, slot_bytes / 4], DType::FP32),
         };
         let weights = UnifiedTensor::empty_shared(ctx, &shape, dtype);
         let uses = SlotUses::new(slots, ctx.memory().clone(), ctx.device.clone());
@@ -1186,7 +1217,6 @@ fn expert_params(
     accumulate: bool,
 ) -> Result<Params, String> {
     let (h, i) = (slots.hidden, slots.inter);
-    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
     let (group, section_words) = match slots.encoding {
         ExpertEncoding::F16 => (0, 0),
         ExpertEncoding::Q4 { group } => (
@@ -1254,12 +1284,14 @@ impl RowBuffers {
         if rows == 0 || entries == 0 {
             return Err("row buffers need rows and entries above 0".to_string());
         }
-        let table_words = RowBatch::max_table_words(rows, entries);
+        let table_words = RowBatch::max_table_words(rows, entries)
+            .ok_or_else(|| "row buffer table size overflows".to_string())?;
         let values = entries
             .checked_mul(slots.hidden.max(slots.inter))
             .ok_or_else(|| "row buffer size overflows".to_string())?;
-        let widest = (values.max(table_words) as u64)
-            .checked_mul(4)
+        let widest = u64::try_from(values.max(table_words))
+            .ok()
+            .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| "row buffer byte size overflows".to_string())?;
         ctx.check_storage_binding_bytes(
             widest,
@@ -1268,11 +1300,17 @@ impl RowBuffers {
                 slots.hidden.max(slots.inter)
             ),
         )?;
+        let act_elems = entries
+            .checked_mul(slots.inter)
+            .ok_or_else(|| "row buffer activation size overflows".to_string())?;
+        let part_elems = entries
+            .checked_mul(slots.hidden)
+            .ok_or_else(|| "row buffer output size overflows".to_string())?;
         Ok(Self {
             table: UnifiedTensor::empty_unpooled(ctx, &[table_words], DType::FP32),
             weights: UnifiedTensor::empty_unpooled(ctx, &[entries], DType::FP32),
-            act: UnifiedTensor::empty_unpooled(ctx, &[entries * slots.inter], DType::FP32),
-            part: UnifiedTensor::empty_unpooled(ctx, &[entries * slots.hidden], DType::FP32),
+            act: UnifiedTensor::empty_unpooled(ctx, &[act_elems], DType::FP32),
+            part: UnifiedTensor::empty_unpooled(ctx, &[part_elems], DType::FP32),
             entries,
             table_words,
             hidden: slots.hidden,
@@ -1379,7 +1417,6 @@ fn rows_params(
     accumulate: bool,
 ) -> Result<Params, String> {
     let (h, i) = (slots.hidden, slots.inter);
-    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
     let (group, section_words) = match slots.encoding {
         ExpertEncoding::F16 => (0, 0),
         ExpertEncoding::Q4 { group } => (
@@ -1491,6 +1528,9 @@ impl ComputeEngine {
             .checked_mul(4)
             .ok_or_else(|| "moe_experts activation bytes overflow".to_string())?;
         ctx.check_storage_binding_bytes(act_bytes, "moe_experts activations")?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        check_workgroups((to_u32(slots.inter.div_ceil(ROWS))?, to_u32(k)?, 1), max_wg)?;
+        check_workgroups((to_u32(slots.hidden.div_ceil(ROWS))?, 1, 1), max_wg)?;
         let _slots = slots.record_read(ctx, slot_ids.to_vec())?;
         let act = UnifiedTensor::empty(ctx, &[act_elems]);
         let rows: Vec<u32> = (0u32..).take(k).collect();
@@ -1555,10 +1595,13 @@ impl ComputeEngine {
         ctx.check_storage_buffer(ids.buffer(), "moe gate_up ids")?;
         ctx.check_storage_buffer(act.buffer(), "moe gate_up activations")?;
         let kernels = self.moe_kernels_checked(ctx)?;
-        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let groups = check_workgroups(
+            (to_u32(slots.inter.div_ceil(ROWS))?, to_u32(experts)?, 1),
+            max_wg,
+        )?;
         let params = expert_params(ctx, slots, experts, token, false)?;
         // The gate and up matrices are two of the three of a slot.
-        let groups = (to_u32(slots.inter.div_ceil(ROWS))?, to_u32(experts)?, 1);
         match slots.encoding {
             ExpertEncoding::F16 => self.run(
                 ctx,
@@ -1637,9 +1680,9 @@ impl ComputeEngine {
         ctx.check_storage_buffer(weights.buffer(), "moe down weights")?;
         ctx.check_storage_buffer(out.buffer(), "moe down output")?;
         let kernels = self.moe_kernels_checked(ctx)?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let (rows, _, _) = check_workgroups((to_u32(slots.hidden.div_ceil(ROWS))?, 1, 1), max_wg)?;
         let params = expert_params(ctx, slots, experts, token, accumulate)?;
-        let rows = u32::try_from(slots.hidden.div_ceil(ROWS))
-            .map_err(|_| format!("hidden {} does not fit in a u32", slots.hidden))?;
         match slots.encoding {
             ExpertEncoding::F16 => self.run(
                 ctx,
@@ -1800,14 +1843,15 @@ impl ComputeEngine {
         if tiles.is_empty() {
             return Ok(());
         }
+        let n = to_u32(tiles.len())?;
+        let inter_groups = to_u32(slots.inter.div_ceil(ROWS))?;
+        let hidden_groups = to_u32(slots.hidden.div_ceil(ROWS))?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let gate_up_groups = check_workgroups((inter_groups, n, 1), max_wg)?;
+        let down_groups = check_workgroups((hidden_groups, n, 1), max_wg)?;
         let slot_of = |tile| batch.tile_info(tile).map(|(slot, _, _)| slot);
         let _slots = slots.record(tiles.clone().filter_map(slot_of).collect())?;
         let params = rows_params(ctx, slots, batch.entry_row_at(), tiles.start, false)?;
-        let n = u32::try_from(tiles.len()).map_err(|_| "too many tiles".to_string())?;
-        let inter_groups = u32::try_from(slots.inter.div_ceil(ROWS))
-            .map_err(|_| format!("inter {} does not fit in a u32", slots.inter))?;
-        let hidden_groups = u32::try_from(slots.hidden.div_ceil(ROWS))
-            .map_err(|_| format!("hidden {} does not fit in a u32", slots.hidden))?;
         match slots.encoding {
             ExpertEncoding::F16 => {
                 self.run(
@@ -1820,7 +1864,7 @@ impl ComputeEngine {
                         (4, buffers.act.buffer()),
                         (11, buffers.table.buffer()),
                     ],
-                    (inter_groups, n, 1),
+                    gate_up_groups,
                 );
                 self.run(
                     ctx,
@@ -1832,7 +1876,7 @@ impl ComputeEngine {
                         (11, buffers.table.buffer()),
                         (12, buffers.part.buffer()),
                     ],
-                    (hidden_groups, n, 1),
+                    down_groups,
                 );
             }
             ExpertEncoding::Q4 { .. } => {
@@ -1846,7 +1890,7 @@ impl ComputeEngine {
                         (10, slots.weights.buffer()),
                         (11, buffers.table.buffer()),
                     ],
-                    (inter_groups, n, 1),
+                    gate_up_groups,
                 );
                 self.run(
                     ctx,
@@ -1858,7 +1902,7 @@ impl ComputeEngine {
                         (11, buffers.table.buffer()),
                         (12, buffers.part.buffer()),
                     ],
-                    (hidden_groups, n, 1),
+                    down_groups,
                 );
             }
         }
@@ -1908,12 +1952,11 @@ impl ComputeEngine {
         ctx.check_storage_buffer(buffers.table.buffer(), "moe_combine_rows table")?;
         ctx.check_storage_buffer(buffers.part.buffer(), "moe_combine_rows part")?;
         let kernels = self.moe_rows_kernels(ctx)?;
+        let rows = to_u32(batch.rows())?;
+        let columns = to_u32(h.div_ceil(256))?;
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        let groups = check_workgroups((columns, rows, 1), max_wg)?;
         let params = rows_params(ctx, slots, batch.row_off_at(), 0, accumulate)?;
-        let rows = u32::try_from(batch.rows()).map_err(|_| "too many rows".to_string())?;
-        if rows > 65535 {
-            return Err(format!("{rows} rows, above the 65535 of a grid"));
-        }
-        let columns = u32::try_from(h.div_ceil(256)).map_err(|_| "hidden too large".to_string())?;
         self.run(
             ctx,
             &kernels.combine,
@@ -1924,7 +1967,7 @@ impl ComputeEngine {
                 (11, buffers.table.buffer()),
                 (12, buffers.part.buffer()),
             ],
-            (columns, rows, 1),
+            groups,
         );
         Ok(())
     }
@@ -1983,7 +2026,6 @@ impl ComputeEngine {
         ctx.check_storage_buffer(shared_gate.buffer(), "moe_shared_expert shared_gate")?;
         ctx.check_storage_buffer(shared.weights.buffer(), "moe_shared_expert shared slots")?;
         let kernels = self.moe_kernels_checked(ctx)?;
-        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let gate = UnifiedTensor::empty(ctx, &[1]);
         let mut words = [0u32; 16];
         [words[0], words[2], words[3]] = [to_u32(h)?, 1, to_u32(token * h)?];
@@ -2401,5 +2443,45 @@ mod tests {
         for beta in [-0.1, 1.0, 2.0, f32::NAN] {
             assert!(moe_route_skipping(&[0.0, 1.0], 1, true, beta).is_err());
         }
+    }
+
+    #[test]
+    fn slot_bytes_and_q4_section_bytes_check_overflow() {
+        let half = 1usize << (usize::BITS / 2);
+        assert_eq!(half.wrapping_mul(half), 0);
+        assert_eq!(
+            super::ExpertEncoding::F16.checked_slot_bytes(half, half),
+            None
+        );
+        assert_eq!(
+            super::ExpertEncoding::F16.slot_bytes(half, half),
+            usize::MAX
+        );
+        assert_eq!(
+            super::ExpertEncoding::Q4 { group: 32 }.checked_slot_bytes(half, half),
+            None
+        );
+        assert_eq!(
+            super::ExpertEncoding::Q4 { group: 32 }.slot_bytes(half, half),
+            usize::MAX
+        );
+        assert_eq!(
+            super::ExpertEncoding::checked_q4_section_bytes(half, half, 32),
+            None
+        );
+        assert_eq!(
+            super::ExpertEncoding::checked_q4_section_bytes(usize::MAX / 4 + 1, 4, 32),
+            None
+        );
+        // Section fits in usize (~5/8 * usize::MAX), but 3 sections overflow slot_bytes.
+        assert!(super::ExpertEncoding::checked_q4_section_bytes(usize::MAX / 4, 4, 32).is_some());
+        assert_eq!(
+            super::ExpertEncoding::Q4 { group: 32 }.checked_slot_bytes(usize::MAX / 4, 4),
+            None
+        );
+        assert_eq!(
+            super::ExpertEncoding::checked_q4_section_bytes(usize::MAX / 2, 1, 1),
+            None
+        );
     }
 }

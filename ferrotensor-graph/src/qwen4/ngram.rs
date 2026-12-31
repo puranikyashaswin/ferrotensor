@@ -606,6 +606,7 @@ impl NgramPle {
             hidden,
             streams,
             conv_taps,
+            eps,
             ngram_size,
             ..
         } = self.config;
@@ -623,14 +624,49 @@ impl NgramPle {
             }
         }
         let embedding = vector(ctx, &embedding);
-        let (gated, gated_normed) = ple_gate_norm(
+
+        let key = self.key_proj.forward_rows(ctx, engine, &embedding, rows);
+        let key_normed = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_rms_norm(
             ctx,
-            engine,
-            &self.config,
-            (&self.key_proj, &self.value_proj),
-            (&self.norm_key, &self.norm_query, &self.norm_conv),
-            (&embedding, hidden_streams),
-            rows,
+            &key,
+            &self.norm_key,
+            &key_normed,
+            (hidden, streams),
+            eps,
+        )?;
+        let value = self.value_proj.forward_rows(ctx, engine, &embedding, rows);
+        let query_normed = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_rms_norm(
+            ctx,
+            hidden_streams,
+            &self.norm_query,
+            &query_normed,
+            (hidden, streams),
+            eps,
+        )?;
+
+        let gate = UnifiedTensor::empty(ctx, &[rows, streams]);
+        engine.ple_gate(
+            ctx,
+            (&key_normed, &query_normed),
+            &gate,
+            (hidden, streams),
+            (hidden as f32).sqrt(),
+        )?;
+        let gate_sigmoid = UnifiedTensor::empty(ctx, &[rows, streams]);
+        engine.sigmoid(ctx, &gate, &gate_sigmoid);
+        let gated = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_scale(ctx, (&value, &gate_sigmoid), &gated, (hidden, streams), 1.0)?;
+
+        let gated_normed = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_rms_norm(
+            ctx,
+            &gated,
+            &self.norm_conv,
+            &gated_normed,
+            (hidden, streams),
+            eps,
         )?;
         let conv = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.conv_step(
@@ -647,56 +683,6 @@ impl NgramPle {
         engine.add(ctx, hidden_streams, &layer_out, &out);
         Ok(out)
     }
-}
-
-/// Runs the shared PLE projection, group RMSNorms, sigmoid gate, scale, and pre-conv
-/// RMSNorm; returns `(gated, gated_normed)`.
-pub(crate) fn ple_gate_norm(
-    ctx: &WgpuContext,
-    engine: &ComputeEngine,
-    config: &NgramConfig,
-    (key_proj, value_proj): (&Proj, &Proj),
-    (norm_key, norm_query, norm_conv): (&UnifiedTensor, &UnifiedTensor, &UnifiedTensor),
-    (embedding, hidden_streams): (&UnifiedTensor, &UnifiedTensor),
-    rows: usize,
-) -> Result<(UnifiedTensor, UnifiedTensor), Qwen4Error> {
-    let (hidden, streams, eps) = (config.hidden, config.streams, config.eps);
-    let total = hidden * streams;
-    let key = key_proj.forward_rows(ctx, engine, embedding, rows);
-    let key_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-    engine.group_rms_norm(ctx, &key, norm_key, &key_normed, (hidden, streams), eps)?;
-    let value = value_proj.forward_rows(ctx, engine, embedding, rows);
-    let query_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-    engine.group_rms_norm(
-        ctx,
-        hidden_streams,
-        norm_query,
-        &query_normed,
-        (hidden, streams),
-        eps,
-    )?;
-    let gate = UnifiedTensor::empty(ctx, &[rows, streams]);
-    engine.ple_gate(
-        ctx,
-        (&key_normed, &query_normed),
-        &gate,
-        (hidden, streams),
-        (hidden as f32).sqrt(),
-    )?;
-    let gate_sigmoid = UnifiedTensor::empty(ctx, &[rows, streams]);
-    engine.sigmoid(ctx, &gate, &gate_sigmoid);
-    let gated = UnifiedTensor::empty(ctx, &[rows, total]);
-    engine.group_scale(ctx, (&value, &gate_sigmoid), &gated, (hidden, streams), 1.0)?;
-    let gated_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-    engine.group_rms_norm(
-        ctx,
-        &gated,
-        norm_conv,
-        &gated_normed,
-        (hidden, streams),
-        eps,
-    )?;
-    Ok((gated, gated_normed))
 }
 
 #[cfg(test)]

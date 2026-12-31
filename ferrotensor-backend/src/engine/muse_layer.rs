@@ -1,11 +1,9 @@
-//! What stands between the matrix products of a Muse Glimmer layer, in three
-//! kernels (see muse_layer.wgsl): the split of the joined query, key, value and
-//! gate row with the head norms, the rotation and the cache write; the gate on
-//! the attention's output; and the two norms around a residual sum.
+//! Two kernels between the matrix products of a Muse Glimmer layer (see
+//! muse_layer.wgsl): the gate on the attention's output, and the two norms around a
+//! residual sum.
 
-use super::fused_decode::to_u32;
-use super::{grid, groups64, immediate_params, uniform, ComputeEngine, Kernel};
-use crate::{DType, UnifiedTensor, WgpuContext};
+use super::{grid, groups64, holds, immediate_params, to_u32, uniform, ComputeEngine, Kernel};
+use crate::{UnifiedTensor, WgpuContext};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,10 +19,9 @@ fn source(steps: usize) -> String {
 
 /// The kernels of one engine.
 pub(super) struct MuseLayerKernels {
-    qkv_split: Kernel,
     gate: Kernel,
-    /// The norms around a sum, by the steps of a row, compiled once per width
-    /// (storing refusals too so an unsupported width is never recompiled).
+    /// The norms around a sum, by the steps of a row, or why the device refused them:
+    /// each is asked for on every pass and must not be compiled again.
     sandwich: Mutex<HashMap<usize, Result<Arc<Kernel>, String>>>,
 }
 
@@ -35,7 +32,6 @@ impl MuseLayerKernels {
     fn compile(ctx: &WgpuContext, immediates: bool) -> Result<Self, String> {
         let module = Self::module(ctx, immediates, 1)?;
         ctx.catch_errors(|| Self {
-            qkv_split: Kernel::new(ctx, &module, "muse_qkv_split"),
             gate: Kernel::new(ctx, &module, "muse_gate"),
             sandwich: Mutex::new(HashMap::from([(
                 1,
@@ -71,16 +67,12 @@ impl MuseLayerKernels {
         let built = Self::module(ctx, immediates, steps)
             .and_then(|module| ctx.catch_errors(|| Kernel::new(ctx, &module, "muse_sandwich")))
             .map(Arc::new);
-        if let Err(ref e) = built {
-            log::warn!("muse_sandwich width {n} (steps {steps}) unavailable, falling back: {e}");
-        }
         cache.insert(steps, built.clone());
         built
     }
 }
 
-/// The joined rows [`ComputeEngine::muse_qkv_split`] and
-/// [`ComputeEngine::muse_gate`] read: each is `[q | k | v | gate]`, of
+/// The joined rows that [`ComputeEngine::muse_gate`] reads: each is `[q | k | v | gate]`, of
 /// `(2 * q_heads + 2 * kv_heads) * head_dim` values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MuseRows {
@@ -121,145 +113,34 @@ impl MuseRows {
     }
 }
 
-/// How [`ComputeEngine::muse_qkv_split`] treats the heads of [`MuseRows`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MuseHeads {
-    /// The position of row 0, for the rotation.
-    pub pos: usize,
-    /// The row of the caches that the keys and values of row 0 go to.
-    pub cache_row: usize,
-    /// The RoPE base frequency, or `None` for a layer without positions.
-    pub theta: Option<f32>,
-    /// The factor on a normalised query head.
-    pub q_scale: f32,
-    /// The factor on a normalised key head.
-    pub k_scale: f32,
-    /// The epsilon of both head norms.
-    pub eps: f32,
-}
-
-/// Whether `t` is f32 with exactly `want` values, or what it is instead.
-pub(super) fn holds(name: &str, t: &UnifiedTensor, want: usize) -> Result<(), String> {
-    let got = t.shape.iter().product::<usize>();
-    if t.dtype != DType::FP32 || got != want {
-        return Err(format!(
-            "{name} must be {want} f32 values, got {got} {:?}",
-            t.dtype
-        ));
-    }
-    Ok(())
-}
-
 impl ComputeEngine {
-    /// The kernels, compiled on the first call, or `None` when this device
-    /// cannot build them.
-    fn muse_layer_kernels(&self, ctx: &WgpuContext) -> Option<&MuseLayerKernels> {
+    /// The kernels, compiled on the first call, or why this device cannot build them.
+    fn muse_layer_kernels(&self, ctx: &WgpuContext) -> Result<&MuseLayerKernels, String> {
         self.muse_layer
-            .get_or_init(|| match MuseLayerKernels::compile(ctx, self.immediates) {
-                Ok(kernels) => Some(kernels),
-                Err(e) => {
-                    log::warn!("the fused kernels of Muse's layers are off: {e}");
-                    None
-                }
-            })
+            .get_or_init(|| MuseLayerKernels::compile(ctx, self.immediates))
             .as_ref()
+            .map_err(|e| format!("this device cannot build the kernels of Muse's layers: {e}"))
     }
 
-    /// Whether this device runs [`muse_qkv_split`](Self::muse_qkv_split),
-    /// [`muse_gate`](Self::muse_gate) and [`muse_sandwich`](Self::muse_sandwich).
-    /// Compiles them on the first call.
-    pub fn muse_layer_ready(&self, ctx: &WgpuContext) -> bool {
-        self.muse_layer_kernels(ctx).is_some()
-    }
-
-    /// Whether this device compiles [`muse_sandwich`](Self::muse_sandwich) for
-    /// rows of `width` values (`width > 0` and a multiple of 4). Compiles and
-    /// caches both success and refusal once per width.
-    pub fn muse_sandwich_ready(&self, ctx: &WgpuContext, width: usize) -> bool {
-        if width == 0 || !width.is_multiple_of(4) {
-            return false;
-        }
-        let Some(kernels) = self.muse_layer_kernels(ctx) else {
-            return false;
-        };
-        kernels.sandwich(ctx, self.immediates, width).is_ok()
-    }
-
-    fn muse_layer_or_err(&self, ctx: &WgpuContext) -> Result<&MuseLayerKernels, String> {
-        self.muse_layer_kernels(ctx)
-            .ok_or_else(|| "this device cannot build the kernels of Muse's layers".to_string())
-    }
-
-    /// Splits the `joined` rows: every query and key head is divided by its
-    /// root mean square and multiplied by its scale, both are rotated when the
-    /// layer has positions, the queries go to `q` (`[rows, q_width]`) and the
-    /// keys and values to the f32 caches `(key, value)` (`[.., rows, kv_width]`)
-    /// from row `heads.cache_row`.
+    /// Compiles [`muse_gate`](Self::muse_gate) and [`muse_sandwich`](Self::muse_sandwich) for rows of `width` values, so that a
+    /// model is refused when it loads and not in the middle of an answer.
     ///
     /// # Errors
     ///
-    /// When a tensor is not f32 or has the wrong size, when the rows do not fit
-    /// the caches, when a size does not fit in a `u32`, and when this device
-    /// cannot build the kernel. Nothing is recorded then.
-    pub fn muse_qkv_split(
-        &self,
-        ctx: &WgpuContext,
-        joined: &UnifiedTensor,
-        (rows, heads): (&MuseRows, &MuseHeads),
-        q: &UnifiedTensor,
-        (key, value): (&UnifiedTensor, &UnifiedTensor),
-    ) -> Result<(), String> {
-        rows.check(joined)?;
-        holds("the queries", q, rows.rows * rows.q_width())?;
-        let cached = key.shape.iter().product::<usize>();
-        holds("the key cache", key, cached)?;
-        holds("the value cache", value, cached)?;
-        ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
-        ctx.check_storage_buffer(q.buffer(), "the queries")?;
-        ctx.check_storage_buffer(key.buffer(), "the key cache")?;
-        ctx.check_storage_buffer(value.buffer(), "the value cache")?;
-        if (heads.cache_row + rows.rows) * rows.kv_width() > cached {
-            return Err(format!(
-                "{} rows from row {} do not fit a cache of {cached} values",
-                rows.rows, heads.cache_row
-            ));
-        }
-        let vectors = to_u32(rows.rows * (rows.q_heads + rows.kv_heads))?;
-        to_u32(rows.rows * rows.width())?;
-        let kernels = self.muse_layer_or_err(ctx)?;
-        if vectors == 0 {
-            return Ok(());
-        }
-        let params = uniform(
-            ctx,
-            bytemuck::cast_slice(&[
-                to_u32(rows.head_dim)?,
-                to_u32(rows.q_heads)?,
-                to_u32(rows.kv_heads)?,
-                to_u32(rows.rows)?,
-                to_u32(rows.width())?,
-                to_u32(heads.pos)?,
-                heads.theta.unwrap_or(1.0).to_bits(),
-                u32::from(heads.theta.is_some()),
-                to_u32(heads.cache_row * rows.kv_width())?,
-                heads.q_scale.to_bits(),
-                heads.k_scale.to_bits(),
-                heads.eps.to_bits(),
-            ]),
-        );
-        self.run(
-            ctx,
-            &kernels.qkv_split,
-            &[
-                (0, joined.buffer()),
-                (1, q.buffer()),
-                (2, key.buffer()),
-                (3, value.buffer()),
-                (4, &params),
-            ],
-            grid(vectors),
-        );
-        Ok(())
+    /// When this device cannot build them.
+    pub fn muse_layer_ready(&self, ctx: &WgpuContext, width: usize) -> Result<(), String> {
+        self.muse_layer_kernels(ctx)?
+            .sandwich(ctx, self.immediates, width)
+            .map(|_| ())
+    }
+
+    /// Stores `why` as the refusal of the kernels of Muse's layers and of its draft head
+    /// that are not compiled yet, as a device that cannot build them does: a test sees
+    /// with it what becomes of a model there.
+    #[doc(hidden)]
+    pub fn refuse_muse_kernels(&self, why: &str) {
+        self.muse_layer.get_or_init(|| Err(why.to_string()));
+        self.draft_conv.get_or_init(|| Err(why.to_string()));
     }
 
     /// `out = attended * sigmoid(gate)`, element by element, with the gate read
@@ -267,7 +148,8 @@ impl ComputeEngine {
     ///
     /// # Errors
     ///
-    /// As [`muse_qkv_split`](Self::muse_qkv_split).
+    /// When a tensor is not f32 or has the wrong size, when a size does not fit in a
+    /// `u32`, and when this device cannot build the kernel. Nothing is recorded then.
     pub fn muse_gate(
         &self,
         ctx: &WgpuContext,
@@ -282,7 +164,7 @@ impl ComputeEngine {
         ctx.check_storage_buffer(attended.buffer(), "the attention's output")?;
         ctx.check_storage_buffer(joined.buffer(), "the joined rows")?;
         ctx.check_storage_buffer(out.buffer(), "the gated output")?;
-        let kernels = self.muse_layer_or_err(ctx)?;
+        let kernels = self.muse_layer_kernels(ctx)?;
         if values == 0 {
             return Ok(());
         }
@@ -317,8 +199,7 @@ impl ComputeEngine {
     ///
     /// # Errors
     ///
-    /// As [`muse_qkv_split`](Self::muse_qkv_split), and when `n` is not a
-    /// multiple of 4.
+    /// As [`muse_gate`](Self::muse_gate), and when `n` is not a multiple of 4.
     pub fn muse_sandwich(
         &self,
         ctx: &WgpuContext,
@@ -343,7 +224,7 @@ impl ComputeEngine {
         }
         to_u32(rows * n)?;
         let kernel = self
-            .muse_layer_or_err(ctx)?
+            .muse_layer_kernels(ctx)?
             .sandwich(ctx, self.immediates, n)?;
         if rows == 0 {
             return Ok(());
@@ -423,21 +304,5 @@ mod tests {
         };
         assert_eq!((rows.q_width(), rows.kv_width()), (4096, 256));
         assert_eq!(rows.width(), 8704);
-    }
-
-    #[test]
-    fn storage_binding_limit_rejects_oversized_buffers() {
-        assert!(crate::WgpuContext::check_storage_binding_limit(
-            (128 << 20) + 4,
-            128 << 20,
-            "the joined rows"
-        )
-        .is_err());
-        assert!(crate::WgpuContext::check_storage_binding_limit(
-            128 << 20,
-            128 << 20,
-            "the joined rows"
-        )
-        .is_ok());
     }
 }
