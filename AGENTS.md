@@ -622,11 +622,16 @@ the group once.
 `FERROTENSOR_DECODE_MATVEC` (`wide` or `single`, read once when the engine is
 built, default `wide`) picks the kernel that runs one token of `generate` or
 `chat` against an f32 or f16 weight: `wide` takes a wide-tile kernel for
-products with at least 64 workgroups of 32 or 64 columns, and `single` runs
+products with at least 64 workgroups of 32 or 64 columns (f16 weights on an
+NVIDIA GPU on Vulkan: at least 256 of them, else 16 columns), and `single` runs
 the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
+
+`FERROTENSOR_MULTIROW` (`on` or `off`, read once when the engine is built) sends
+products of 2 to 16 rows to the kernel that reads each weight once for all of
+them, or never does. Unset, f16 weights on an NVIDIA GPU on Vulkan take it.
 
 ## Working on the code
 

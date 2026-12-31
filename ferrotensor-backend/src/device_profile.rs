@@ -178,6 +178,14 @@ impl DeviceProfile {
         matches!(self.backend, wgpu::Backend::Metal)
     }
 
+    /// True on an NVIDIA GPU on Vulkan whose 16x16 cooperative matrices are in
+    /// use: the cards on which products of up to 16 rows start more workgroups.
+    pub(crate) const fn fills_few_row_grids(&self) -> bool {
+        matches!(self.backend, wgpu::Backend::Vulkan)
+            && self.vendor_id == crate::adapters::NVIDIA
+            && matches!(self.coop_geometry, CoopGeometry::Tile16x16)
+    }
+
     /// True when the adapter is a discrete GPU.
     #[must_use]
     pub const fn is_discrete(&self) -> bool {
@@ -291,6 +299,23 @@ mod tests {
         assert!(p.is_discrete());
         assert_eq!(p.fill_target_workgroups(), 160);
         assert_eq!(p.recommended_kv_dtype(), DType::FP16);
+    }
+
+    #[test]
+    fn only_nvidia_on_vulkan_with_16x16_matrices_fills_few_row_grids() {
+        use wgpu::Backend::{Dx12, Metal, Vulkan};
+        let fills = |vendor, backend, on: bool| {
+            let mut i = info("card", backend, wgpu::DeviceType::DiscreteGpu, (32, 32));
+            i.vendor = vendor;
+            let mut f = wgpu::Features::empty();
+            f.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, on);
+            DeviceProfile::from_parts(&i, f, &wgpu::Limits::default(), &[coop(16)], true)
+                .fills_few_row_grids()
+        };
+        assert!(fills(0x10de, Vulkan, true));
+        assert!(!fills(0x10de, Vulkan, false), "matrices turned off");
+        assert!(!fills(0x10de, Dx12, true) && !fills(0x1002, Vulkan, true));
+        assert!(!fills(0x106b, Metal, true));
     }
 
     #[test]
