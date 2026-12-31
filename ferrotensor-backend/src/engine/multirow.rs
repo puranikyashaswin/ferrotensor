@@ -44,13 +44,15 @@ pub(super) enum MultirowMode {
 impl MultirowMode {
     /// The tile `Auto` runs an `m x k x n` product against a `dtype` weight
     /// with, or `None` when another kernel runs it; `fill` as for [`wide_tile`].
+    // Unasked, products under 1,016 columns keep their kernels, as one row does: on
+    // the H100 NVL 16 rows of 576 x 576 took 16 us on this kernel and 9 on theirs.
     fn tile(self, fill: bool, dtype: DType, dims: (u32, u32, u32)) -> Option<Tile> {
-        let takes = match self {
-            Self::Timed => fill && dtype == DType::FP16,
-            Self::Off => false,
-            Self::On => true,
-        } && routes(dtype, dims);
-        takes.then(|| auto_tile(dtype, dims.2, fill)).flatten()
+        match self {
+            _ if !routes(dtype, dims) => None,
+            Self::Timed if fill && dtype == DType::FP16 => wide_tile(dtype, dims.2, fill),
+            Self::On => auto_tile(dtype, dims.2, fill),
+            Self::Timed | Self::Off => None,
+        }
     }
 
     /// The mode a value of [`MULTIROW_ENV`] asks for (`None`: unset), or the
@@ -90,6 +92,12 @@ pub(super) fn bucket(m: u32) -> u32 {
         9..=12 => 12,
         _ => MAX_ROWS,
     }
+}
+
+/// The row bound of the f32 or f16 kernel of `tile` that runs `m` rows.
+fn row_bound(m: u32, tile: Tile) -> u32 {
+    let narrow = tile == Tile { cols: 16, rows: 8 };
+    bucket(m).max(if narrow && m > 2 { 8 } else { 0 })
 }
 
 /// Whether the router sends `out[M, N] = a[M, K] @ b[K, N]` with a `dtype`
@@ -348,7 +356,7 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         let half_w = matches!(w.dtype, DType::FP16);
-        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, bucket(m)) else {
+        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, row_bound(m, tile)) else {
             return false;
         };
         let label = KernelLabel {
@@ -667,8 +675,8 @@ impl ComputeEngine {
 mod tests {
     use super::{
         auto_tile, bucket, decls, q8_block, q8_decls, q8_reduce, q8_source, q8_workgroup_bytes,
-        reduce, routes, routes_q8, source, step, tail, tile_is_valid, MultirowMode, MAX_ROWS,
-        MULTIROW_ENV,
+        reduce, routes, routes_q8, row_bound, source, step, tail, tile_is_valid, MultirowMode,
+        MAX_ROWS, MULTIROW_ENV,
     };
     use crate::engine::coop::selfcheck;
     use crate::engine::decode_matvec_wide::{wide_tile, Tile, TILE_COLS};
@@ -854,6 +862,9 @@ mod tests {
         assert_eq!(bucket(8), 8);
         assert_eq!(bucket(15), MAX_ROWS);
         assert_eq!(bucket(MAX_ROWS), MAX_ROWS);
+        let bounds = |cols| [2, 3, 4, 5, 9, 16].map(|m| row_bound(m, Tile { cols, rows: 8 }));
+        assert_eq!(bounds(16), [2, 8, 8, 8, 12, 16]);
+        assert_eq!(bounds(64), [2, 4, 4, 8, 12, 16]);
     }
 
     #[test]
@@ -956,7 +967,8 @@ mod tests {
     #[test]
     fn the_timed_card_takes_2_to_16_rows_of_f16_and_no_other_card_does() {
         let auto = |fill, dtype, dims| MultirowMode::Timed.tile(fill, dtype, dims);
-        let (narrow, wide) = ([1024, 2048, 4096], [16_384, 24_576, 49_152, 151_936]);
+        assert_eq!(auto(true, DType::FP16, (12, 576, 1008)), None, "too narrow");
+        let (narrow, wide) = ([1016, 2048, 4096], [16_384, 24_576, 49_152, 151_936]);
         let tiles = narrow.map(|n| (n, 16)).into_iter();
         for (n, cols) in tiles.chain(wide.map(|n| (n, 64))) {
             let neither = [1, 17].map(|m| auto(true, DType::FP16, (m, 4096, n)));
@@ -1005,7 +1017,7 @@ mod tests {
         let alone: Vec<f32> = (0..16).flat_map(|i| run(i, i + 1)).collect();
         for m in 2..=16 {
             assert_eq!(run(0, m), alone[..m * n], "{m} rows");
-            let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
+            let ran = kernels().contains_key(&(tile, true, row_bound(m as u32, tile)));
             assert!(ran, "{m} rows ran on another kernel");
         }
         // Without the cooperative matrices the kernel after it keeps x in f32 too.

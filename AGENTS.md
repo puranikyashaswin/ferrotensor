@@ -629,7 +629,8 @@ faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
 `FERROTENSOR_MULTIROW` (`on` or `off`, read once likewise) picks the kernel that
-reads a weight once for 2 to 16 rows; unset, only f16 on an H100 NVL takes it.
+reads a weight once for 2 to 16 rows; unset, an H100 NVL takes it for f16 weights
+with at least 1,016 columns.
 
 ## Working on the code
 

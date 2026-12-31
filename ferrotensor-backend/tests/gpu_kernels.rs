@@ -1344,9 +1344,12 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                     // With the cooperative-matrix kernel routed, the router
                     // sends f16 weights with `COOP_MIN_ROWS` or more rows there,
                     // and that kernel reads `a` as f16, so its reference rounds
-                    // `a` too. The multi-row kernel, which goes first, does not.
+                    // `a` too. The multi-row kernel, first from 1,016 columns on, does not.
                     let want_coop = (*dtype == "f16"
-                        && (transposed_b || m > 16 || !g.ctx.profile().fills_few_row_grids())
+                        && (transposed_b
+                            || m > 16
+                            || n < 1016
+                            || !g.ctx.profile().fills_few_row_grids())
                         && m >= COOP_MIN_ROWS as usize
                         && g.engine.coop_matmul_active())
                     .then(|| f64_matmul(&f16_round(&a), b_ref, (m, k, n), transposed_b));
