@@ -195,6 +195,31 @@ impl ComputeEngine {
             .as_ref()
     }
 
+    /// Whether this device runs [`qwen4_index`](Self::qwen4_index) for an indexer of `shape`.
+    ///
+    /// # Errors
+    /// Why it does not.
+    pub fn qwen4_index_ready(
+        &self,
+        ctx: &WgpuContext,
+        shape: Qwen4IndexShape,
+    ) -> Result<(), String> {
+        check_shape(shape)?;
+        self.qwen4_index_checked(ctx).map(|_| ())
+    }
+
+    fn qwen4_index_checked(&self, ctx: &WgpuContext) -> Result<&Qwen4IndexKernels, String> {
+        if THREADS.max(SELECT_THREADS) > self.small_m_max_threads
+            || SELECT_BYTES > self.small_m_max_bytes
+        {
+            return Err(
+                "this device lacks the workgroup memory of the indexer kernels".to_string(),
+            );
+        }
+        self.qwen4_index_kernels(ctx)
+            .ok_or_else(|| "this device cannot build the Qwen4 indexer kernels".to_string())
+    }
+
     /// Folds the token at `args.pos` into the indexer's key cache and, when
     /// the sequence has more complete groups than the budget keeps, selects
     /// the keys the token attends to.
@@ -220,16 +245,7 @@ impl ComputeEngine {
         args: &Qwen4IndexArgs<'_>,
     ) -> Result<Option<usize>, String> {
         let page_groups = check_args(shape, args)?;
-        if THREADS.max(SELECT_THREADS) > self.small_m_max_threads
-            || SELECT_BYTES > self.small_m_max_bytes
-        {
-            return Err(
-                "this device lacks the workgroup memory of the indexer kernels".to_string(),
-            );
-        }
-        let kernels = self
-            .qwen4_index_kernels(ctx)
-            .ok_or_else(|| "this device cannot build the Qwen4 indexer kernels".to_string())?;
+        let kernels = self.qwen4_index_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let seen = args.pos + 1;
         let groups = seen / shape.group;
@@ -311,9 +327,8 @@ impl ComputeEngine {
     }
 }
 
-/// Checks the shape and every tensor of a call, and gives the groups per page (0 for keys
-/// without pages).
-fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, String> {
+/// Checks that the kernels take an indexer of `shape`.
+fn check_shape(shape: Qwen4IndexShape) -> Result<(), String> {
     let Qwen4IndexShape {
         heads,
         head_dim: d,
@@ -341,6 +356,20 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, S
             "the group size {group} and the budget of {budget_groups} groups must be at least 1"
         ));
     }
+    Ok(())
+}
+
+/// Checks the shape and every tensor of a call, and gives the groups per page (0 for keys
+/// without pages).
+fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, String> {
+    check_shape(shape)?;
+    let Qwen4IndexShape {
+        heads,
+        head_dim: d,
+        rot_dim,
+        group,
+        ..
+    } = shape;
     let len = |t: &UnifiedTensor| t.shape.iter().product::<usize>();
     let page_groups = match a.pages {
         Some(_) if !PAGE.is_multiple_of(group) => {

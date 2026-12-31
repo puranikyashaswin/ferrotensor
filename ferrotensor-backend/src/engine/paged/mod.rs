@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 /// Most bytes of partial outputs of one pass over the rows of a step.
 const PASS_BYTES: usize = 64 << 20;
 
+/// Chosen keys that one workgroup of attention over a list of them takes.
+const SELECTED_CHUNK: usize = 128;
+
 /// The largest dimension of a dispatch grid.
 const MAX_GROUPS: usize = 65_535;
 
@@ -477,6 +480,15 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         half: bool,
     ) -> Result<&SelectedKernels, String> {
+        const WORKGROUP_BYTES: u32 = 8192 + 4096 + 64 + 512;
+        if SELECTED_CHUNK as u32 > self.small_m_max_threads
+            || WORKGROUP_BYTES > self.small_m_max_bytes
+        {
+            return Err(
+                "this device lacks the workgroup resources for selected paged attention"
+                    .to_string(),
+            );
+        }
         let built = self.paged.selected[usize::from(half)].get_or_init(|| {
             let mut src = selected_source(half);
             if self.immediates {
@@ -652,6 +664,16 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Whether this device runs [`paged_attention_selected`](Self::paged_attention_selected)
+    /// over a cache in f32, for the shapes that
+    /// [`paged_attention_ready`](Self::paged_attention_ready) takes.
+    ///
+    /// # Errors
+    /// Why it does not.
+    pub fn paged_attention_selected_ready(&self, ctx: &WgpuContext) -> Result<(), String> {
+        self.paged_selected_kernels(ctx, false).map(|_| ())
+    }
+
     /// Attends a single query row `q` (`[1, heads * head_dim]`, f32) over `count`
     /// logical positions in `selected` (`u32` buffer) mapped through `pages`
     /// (`num_pages` physical page IDs) in `(k, v)` (`[pool_pages, kv_heads, PAGE, head_dim]`),
@@ -669,8 +691,6 @@ impl ComputeEngine {
         (selected, count): (&UnifiedTensor, usize),
         (pages, num_pages): (&UnifiedTensor, usize),
     ) -> Result<(), String> {
-        const CHUNK: usize = 128;
-        const WORKGROUP_BYTES: u32 = 8192 + 4096 + 64 + 512;
         if heads == 0
             || kv_heads == 0
             || !heads.is_multiple_of(kv_heads)
@@ -684,12 +704,6 @@ impl ComputeEngine {
         }
         if count == 0 || num_pages == 0 {
             return Err("selected paged attention needs at least one key and one page".to_string());
-        }
-        if CHUNK as u32 > self.small_m_max_threads || WORKGROUP_BYTES > self.small_m_max_bytes {
-            return Err(
-                "this device lacks the workgroup resources for selected paged attention"
-                    .to_string(),
-            );
         }
         let half = match (k.dtype, v.dtype) {
             (DType::FP32, DType::FP32) => false,
@@ -740,7 +754,7 @@ impl ComputeEngine {
             .find(|&p| group.is_multiple_of(p) && group / p <= 8)
             .unwrap_or(group);
         let g_n = group / parts;
-        let chunks = count.div_ceil(CHUNK);
+        let chunks = count.div_ceil(SELECTED_CHUNK);
         let d4 = head_dim / 4;
         let scale = (head_dim as f32).sqrt().recip();
         let limits = ctx.device.limits();
@@ -766,7 +780,12 @@ impl ComputeEngine {
         let kernels = self.paged_selected_kernels(ctx, half)?;
         let words = [
             [heads_u32, to_u32(kv_heads)?, to_u32(d4)?, to_u32(g_n)?],
-            [to_u32(parts)?, to_u32(count)?, to_u32(CHUNK)?, chunks_u32],
+            [
+                to_u32(parts)?,
+                to_u32(count)?,
+                to_u32(SELECTED_CHUNK)?,
+                chunks_u32,
+            ],
             [scale.to_bits(), to_u32(num_pages)?, to_u32(pool_pages)?, 0],
         ];
         let params = uniform(ctx, bytemuck::cast_slice(&words));

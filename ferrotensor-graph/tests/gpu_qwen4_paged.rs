@@ -466,7 +466,14 @@ fn what_a_step_does_not_do_is_refused_before_a_weight_is_read() {
     says(refusal(|_| (), 300, all, 0), "was read");
     says(refusal(|_| (), 0, all, 0), "sequences of 0 positions");
     says(refusal(|_| (), 4097, all, 0), "made for 1 to 4096");
-    says(refusal(|c| c.ngram_size = 4, 300, all, 0), "ngram_size 4");
+    says(
+        refusal(|c| c.ngram_size = 4, 300, all, 0),
+        "knows the last 2 tokens",
+    );
+    says(
+        refusal(|c| c.indexer.heads = 99, 300, all, 0),
+        "99 indexer heads",
+    );
     says(
         refusal(|c| c.ple_conv_taps = 99, 300, all, 0),
         "convolution",

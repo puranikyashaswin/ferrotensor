@@ -104,16 +104,7 @@ impl Loader<'_> {
         let (first, count) = (part.start, part.len());
         let shape = [inputs, order.map_or(count, <[usize]>::len)];
         let failed = |e: String| Qwen4Error(format!("{name}: {e}"));
-        let fits = |rows: usize, cols: usize| {
-            if (rows, cols) == (count, inputs) {
-                return Ok(());
-            }
-            Err(failed(format!(
-                "expected {count} x {inputs}, the checkpoint has {rows} x {cols}"
-            )))
-        };
         if let Some(q) = source.q8_rows(name, first, count)? {
-            fits(q.rows, q.cols)?;
             let words = match order {
                 Some(order) => q8::pick_outputs(&q.words, (inputs, count), order)
                     .map_err(|e| failed(e.to_string()))?,
@@ -125,7 +116,6 @@ impl Loader<'_> {
                 .map_err(|e| failed(e.to_string()));
         }
         if let Some(q) = source.q4_rows(name, first, count)? {
-            fits(q.rows, q.cols)?;
             let group = Q4Group::new(q.group).map_err(|e| failed(e.to_string()))?;
             let words = match order {
                 Some(order) => q4::pick_outputs(&q.words, (inputs, count), group, order)
@@ -895,6 +885,10 @@ impl Loader<'_> {
                 ));
             }
             needed.extend(indexer_tensors(config));
+            engine
+                .qwen4_index_ready(ctx, ix)
+                .and_then(|()| engine.paged_attention_selected_ready(ctx))
+                .map_err(Qwen4Error)?;
         }
         for tensor in &needed {
             let name = &tensor.name;
