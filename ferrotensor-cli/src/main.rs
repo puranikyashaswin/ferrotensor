@@ -2425,14 +2425,20 @@ impl DecodeCache {
             })
     }
 
+    /// How many tokens of `prompt` the cache holds, at most all but the last, whose logits a
+    /// reply needs.
+    fn holds(&self, prompt: &[u32]) -> usize {
+        // Keys and values at a position depend only on the tokens up to it,
+        // so they stay valid for any prompt with the same prefix.
+        let common = self.ids.iter().zip(prompt).take_while(|(a, b)| a == b);
+        common.count().min(prompt.len().saturating_sub(1))
+    }
+
     /// Keeps the cached ids that `prompt` starts with, leaving at least the
     /// last prompt token to run for its logits, and makes room for `len`
     /// positions. Returns how many prompt tokens the cache holds.
     fn reuse(&mut self, base: &Loaded, prompt: &[u32], len: usize) -> usize {
-        // Keys and values at a position depend only on the tokens up to it,
-        // so they stay valid for any prompt with the same prefix.
-        let common = self.ids.iter().zip(prompt).take_while(|(a, b)| a == b);
-        let keep = common.count().min(prompt.len().saturating_sub(1));
+        let keep = self.holds(prompt);
         self.ids.truncate(keep);
         if len > self.capacity {
             let doubled = 2 * self.capacity;

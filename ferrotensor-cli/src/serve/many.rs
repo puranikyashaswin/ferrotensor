@@ -601,8 +601,9 @@ impl<'a> Floor<'a> {
             let idle = self.last_multi.is_none_or(|t| t.elapsed().as_secs() >= 1);
             let has_solo = self.solo.cache.is_some() || self.solo.planned_positions > 0;
             let front_solo = waiting.front().is_some_and(|a| a.solo_only);
-            let solo_turn =
-                running.is_empty() && ((waiting.len() == 1 && idle && has_solo) || front_solo);
+            let alone = running.is_empty() && waiting.len() == 1 && idle && has_solo;
+            let solo_turn = (running.is_empty() && front_solo)
+                || (alone && waiting.front().is_some_and(|a| self.runs_on_single(&a.ids)));
             if let Some(asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
                 if let Some(handoff) = self.run_solo(asked, asks, &mut waiting)? {
                     waiting.push_front(handoff);
@@ -626,6 +627,13 @@ impl<'a> Floor<'a> {
                 Err(e) => self.give_up(&mut waiting, &mut running, &e)?,
             }
         }
+    }
+
+    /// Whether the prompt of a client that is alone runs on the single cache. The pages take a
+    /// prompt of more than a piece in faster.
+    fn runs_on_single(&self, prompt: &[u32]) -> bool {
+        let held = self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
+        prompt.len() - held <= self.cache.limits().chunk
     }
 
     fn run_solo(
@@ -1390,6 +1398,25 @@ mod tests {
         assert!(out.iter().all(|(s, _)| *s == 200) && content(&out[3].1) == want);
         assert!(pref.counters.prefix_reused.load(Relaxed) >= PAGE);
         assert_ne!(content(&exchange(solo.addr, &swapped, 12).1), want);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_client_alone_misses_at_most_a_piece_in_the_single_cache() {
+        // A piece is 64 tokens here. The template takes 50, 33 of them after the message.
+        let ask = |s: &TestServer, n| {
+            let said = content(&exchange(s.addr, &"za".repeat(39)[..n], 12).1);
+            (said, s.counters.paged_bytes.load(Relaxed) > 0)
+        };
+        let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
+        let (turns, jump) = (start("turns"), start("jump"));
+        // Nothing is there, all of it, all but a piece, and all but one token.
+        let alone = [14, 14, 45, 76, 77].map(|n| ask(&turns, n));
+        assert!(alone.iter().all(|(_, on_pages)| !on_pages));
+        // A piece and a token are missing: on the pages, with the same words.
+        assert!(ask(&start("long"), 15).1 && !ask(&jump, 14).1 && !ask(&jump, 45).1);
+        assert_eq!(ask(&jump, 77), (alone[4].0.clone(), true));
+        assert_ne!(alone[4].0, alone[0].0);
     }
 
     #[test]
