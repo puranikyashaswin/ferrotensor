@@ -24,8 +24,8 @@ use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::{self, Q4Group};
 use ferrotensor_backend::{
     q8, qwen4_index_rope, ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct,
-    MoeBlock, PagedRows, PagedSpan, Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable, RowPicks,
-    UnifiedTensor, WgpuContext, PAGE,
+    MoeBlock, PagedRows, PagedSpan, Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable, UnifiedTensor,
+    WgpuContext, PAGE,
 };
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
 use std::ops::Range;
@@ -284,6 +284,17 @@ impl Loader<'_> {
         };
         ExpertSlots::with_encoding(self.ctx, self.config.experts, hidden, inter, encoding)
             .map_err(Qwen4Error)
+    }
+
+    /// Empty room for the shared expert of a layer, in 4 bits when a pack has it so.
+    fn shared_slots(&self) -> Result<ExpertSlots, Qwen4Error> {
+        let (hidden, inter) = (self.config.hidden, self.config.shared_inter);
+        let group = self.source.raw_experts().map(|raw| raw.group);
+        let encoding = group
+            .filter(|&g| hidden.is_multiple_of(g) && inter.is_multiple_of(g))
+            .and_then(|g| u32::try_from(g).ok())
+            .map_or(ExpertEncoding::F16, |group| ExpertEncoding::Q4 { group });
+        ExpertSlots::with_encoding(self.ctx, 1, hidden, inter, encoding).map_err(Qwen4Error)
     }
 
     /// The experts of layer `layer`.
@@ -896,14 +907,17 @@ impl Loader<'_> {
                 None => return refuse(format!("{name} is missing")),
             }
         }
-        let picks = RowPicks {
-            experts: config.experts,
-            top_k: config.top_k,
-            shared: false,
-        };
         // Room for the experts of one layer, given back at once.
+        let experts = Experts {
+            router: UnifiedTensor::zeros(ctx, &[config.experts, config.hidden]),
+            slots: self.expert_slots()?,
+            shared: self.shared_slots()?,
+            shared_gate: UnifiedTensor::zeros(ctx, &[config.hidden]),
+            top_k: config.top_k,
+            norm_topk_prob: config.norm_topk_prob,
+        };
         engine
-            .moe_routed_rows_ready(ctx, &self.expert_slots()?, picks)
+            .moe_block_routed_rows_ready(ctx, &experts.block())
             .map_err(Qwen4Error)
     }
 }

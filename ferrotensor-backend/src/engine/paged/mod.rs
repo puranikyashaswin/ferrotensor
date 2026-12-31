@@ -665,13 +665,17 @@ impl ComputeEngine {
     }
 
     /// Whether this device runs [`paged_attention_selected`](Self::paged_attention_selected)
-    /// over a cache in f32, for the shapes that
+    /// over a cache in f32, and in f16 where it has f16, for the shapes that
     /// [`paged_attention_ready`](Self::paged_attention_ready) takes.
     ///
     /// # Errors
     /// Why it does not.
     pub fn paged_attention_selected_ready(&self, ctx: &WgpuContext) -> Result<(), String> {
-        self.paged_selected_kernels(ctx, false).map(|_| ())
+        self.paged_selected_kernels(ctx, false)?;
+        if ctx.device.features().contains(wgpu::Features::SHADER_F16) {
+            self.paged_selected_kernels(ctx, true)?;
+        }
+        Ok(())
     }
 
     /// Attends a single query row `q` (`[1, heads * head_dim]`, f32) over `count`
@@ -1100,6 +1104,20 @@ mod tests {
         check_selected_scratch_bytes, check_workgroups, table, validate_paged_kv_shapes,
         validate_selected_kv_shapes, PagedSpan, Pass, PAGE,
     };
+    use crate::{ComputeEngine, WgpuContext};
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_question_for_chosen_keys_builds_the_kernels_of_every_cache() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let engine = ComputeEngine::new(&ctx);
+        engine
+            .paged_attention_selected_ready(&ctx)
+            .expect("the kernels");
+        let half = ctx.device.features().contains(wgpu::Features::SHADER_F16);
+        let built = engine.paged.selected.each_ref().map(|k| k.get().is_some());
+        assert_eq!(built, [true, half]);
+    }
 
     fn span(position: usize, rows: usize, first_page: usize, pages: &[u32]) -> PagedSpan<'_> {
         PagedSpan {

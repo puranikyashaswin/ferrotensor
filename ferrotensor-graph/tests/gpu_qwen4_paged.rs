@@ -570,6 +570,17 @@ fn what_a_step_does_not_do_is_refused_before_a_weight_is_read() {
         refusal(|_| (), 300, index, 0),
         "indexer.q_layernorm.weight is missing",
     );
+    let narrow: Shapes = |name, mut shape| {
+        if name.contains(".shared_expert.") {
+            let width = shape.iter_mut().find(|n| **n == 128);
+            *width.unwrap() = 126;
+        }
+        Some(shape)
+    };
+    says(
+        refusal(|c| c.shared_inter = 126, 300, narrow, 0),
+        "inter 126 must be multiples of 4",
+    );
     // A model for short texts needs no indexer.
     says(refusal(|_| (), 67, index, 0), "was read");
 }
