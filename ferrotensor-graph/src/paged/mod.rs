@@ -98,12 +98,6 @@ pub trait PagedModel {
         Vec::new()
     }
 
-    /// The token that stands in [`StateSpan::prev_tokens`] for those before the first of a
-    /// sequence, for a model whose layers hash the tokens before a step.
-    fn pad_token(&self) -> u32 {
-        0
-    }
-
     /// The logits of the rows `outputs` of a step whose tokens are `ids`
     /// (`[outputs.len(), vocab]` or `[1, outputs.len(), vocab]`; ignored when
     /// `outputs` is empty). The keys and values of every row join the cache.
@@ -471,8 +465,6 @@ pub struct CacheLimits {
 /// Many conversations with one model, whose keys and values share a cache.
 pub struct Conversations {
     cache: PagedCache,
-    /// [`PagedModel::pad_token`] of its model.
-    pad_token: u32,
     book: PageBook,
     limits: CacheLimits,
     /// The most pages of each pool.
@@ -623,7 +615,6 @@ impl Conversations {
         let limits = CacheLimits { context, ..limits };
         Ok(Self {
             cache,
-            pad_token: model.pad_token(),
             book,
             limits,
             caps,
@@ -727,10 +718,7 @@ impl Conversations {
             let [from, to] = sequence
                 .states()
                 .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
-            let before = |n: usize| {
-                let at = sequence.len().checked_sub(n);
-                at.map_or(self.pad_token, |at| sequence.ids()[at])
-            };
+            let before = |n: usize| sequence.len().checked_sub(n).map(|at| sequence.ids()[at]);
             Ok(StateSpan {
                 rows,
                 from: (!sequence.is_empty()).then_some(from),
@@ -1336,7 +1324,7 @@ mod tests {
     /// Keeps a state and notes what each step says of the tokens before its rows.
     struct HashingModel {
         ctx: Arc<WgpuContext>,
-        seen: std::sync::Mutex<Vec<[u32; 2]>>,
+        seen: std::sync::Mutex<Vec<[Option<u32>; 2]>>,
     }
 
     impl PagedModel for HashingModel {
@@ -1359,10 +1347,6 @@ mod tests {
 
         fn state_shapes(&self) -> Vec<StateShape> {
             vec![StateShape { values: [4, 4] }]
-        }
-
-        fn pad_token(&self) -> u32 {
-            99
         }
 
         fn forward_step(
@@ -1417,11 +1401,11 @@ mod tests {
         // Before the first token, after one, and after more, in either order.
         assert_eq!(
             step(&mut cache, &mut [(&mut a, &[1]), (&mut b, &[11, 12, 13])]),
-            [[99, 99], [99, 99]]
+            [[None; 2]; 2]
         );
         assert_eq!(
             step(&mut cache, &mut [(&mut b, &[14]), (&mut a, &[2, 3])]),
-            [[12, 13], [99, 1]]
+            [[Some(12), Some(13)], [None, Some(1)]]
         );
         // The next turn of a kept sequence goes on after the tokens that it has.
         cache.keep(&engine, &a);
@@ -1430,7 +1414,7 @@ mod tests {
         assert_eq!(a.len(), 3);
         assert_eq!(
             step(&mut cache, &mut [(&mut a, &[4, 5]), (&mut b, &[15])]),
-            [[2, 3], [13, 14]]
+            [[2, 3], [13, 14]].map(|two| two.map(Some))
         );
     }
 }

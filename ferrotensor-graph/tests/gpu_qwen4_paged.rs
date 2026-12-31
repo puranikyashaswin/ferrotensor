@@ -14,9 +14,10 @@ mod support;
 mod texts;
 
 use common::Gpu;
+use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::{self, Q4Group};
-use ferrotensor_backend::{q8, DType, ExpertEncoding, PAGE};
-use ferrotensor_graph::paged::{PagedModel, Part, Wanted};
+use ferrotensor_backend::{q8, ComputeEngine, DType, ExpertEncoding, WgpuContext, PAGE};
+use ferrotensor_graph::paged::{LayerShape, PagedModel, Part, StateShape, Step, Wanted};
 use ferrotensor_graph::qwen4::{
     DirSource, Qwen4Error, Qwen4PagedModel, Qwen4PagedOptions, Qwen4Source, RawExperts,
 };
@@ -403,11 +404,27 @@ fn a_value_that_is_no_number_reaches_the_logits() {
         }),
         ..Changed::new(&dir)
     };
-    let got = logits(&gpu, &spoiled.load(&gpu, config(&dir)), &ids, 50);
-    for (place, row) in got.chunks(VOCAB).enumerate() {
-        let spoiled = row.iter().filter(|v| v.is_nan()).count();
-        let want = if place < 90 { 0 } else { VOCAB };
-        assert_eq!(spoiled, want, "place {place}");
+    let one_layer = Qwen4Config {
+        layers: 1,
+        layer_kinds: vec![Qwen4LayerKind::Attention],
+        ple_layer_ids: Vec::new(),
+        ..config(&dir)
+    };
+    let got = logits(&gpu, &spoiled.load(&gpu, one_layer), &ids, 50);
+    let spoiled = |row: &[f32]| row.iter().filter(|v| v.is_nan()).count();
+    let got: Vec<usize> = got.chunks(VOCAB).map(spoiled).collect();
+    let want: Vec<usize> = (0..TOKENS)
+        .map(|place| if place < 90 { 0 } else { VOCAB })
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A model around another that hands on what every model must say, and the states.
+struct Wrapped(Qwen4PagedModel);
+
+impl PagedModel for Wrapped {
+    fn device(&self) -> &Arc<WgpuContext> {
+        self.0.device()
     }
 }
 

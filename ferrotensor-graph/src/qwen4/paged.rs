@@ -542,10 +542,10 @@ impl Ngram {
                 .ok_or("the states have more rows than the step has tokens")?;
             ids_left = rest;
             let mut hasher = self.hasher.clone();
-            let before = span.prev_tokens.len() + 1 - c.ngram_size;
-            hasher
-                .set_history(&span.prev_tokens[before..])
-                .map_err(failed)?;
+            // The end-of-text token stands for those before the first of a sequence.
+            let before = span.prev_tokens.map(|token| token.unwrap_or(c.eos));
+            let first = before.len() + 1 - c.ngram_size;
+            hasher.set_history(&before[first..]).map_err(failed)?;
             for &id in ids {
                 hasher.next_ids_into(id, &mut of_token);
                 places.extend_from_slice(&of_token);
@@ -782,10 +782,6 @@ impl PagedModel for Qwen4PagedModel {
 
     fn state_shapes(&self) -> Vec<StateShape> {
         self.layers.iter().flat_map(Layer::states).collect()
-    }
-
-    fn pad_token(&self) -> u32 {
-        self.config.eos
     }
 
     fn forward_step(

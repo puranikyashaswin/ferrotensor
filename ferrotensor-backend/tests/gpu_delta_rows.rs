@@ -203,7 +203,7 @@ fn sequences_of_a_step_give_what_each_gives_alone() {
                     rows: step[s],
                     from: (at[s] > 0).then_some(places[s][0]),
                     to: places[s][1],
-                    prev_tokens: [0; 2],
+                    prev_tokens: [None; 2],
                 })
                 .collect();
             let rows = StateRows::new(&ctx, &spans).unwrap();
@@ -293,7 +293,7 @@ fn a_sequence_without_rows_between_two_keeps_its_state() {
         rows,
         from,
         to,
-        prev_tokens: [0; 2],
+        prev_tokens: [None; 2],
     };
     let start = [span(2, None, 0), span(3, None, 2), span(4, None, 4)];
     let next = [
@@ -352,7 +352,7 @@ fn a_place_belongs_to_one_sequence() {
         rows: 1,
         from: None,
         to: place,
-        prev_tokens: [0; 2],
+        prev_tokens: [None; 2],
     };
     let after = |from: u32, to: u32| StateSpan {
         from: Some(from),
@@ -390,7 +390,7 @@ fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
             rows,
             from: None,
             to: 0,
-            prev_tokens: [1, 1],
+            prev_tokens: [Some(1); 2],
         }],
     )
     .unwrap();
@@ -474,7 +474,7 @@ fn sigmoid_gate_norm_and_dilated_ple_conv_rows_match_reference() {
                 rows: step[s],
                 from: (at[s] > 0).then_some(places[s][0]),
                 to: places[s][1],
-                prev_tokens: [1, 1],
+                prev_tokens: [Some(1); 2],
             })
             .collect();
         let srows = StateRows::new(&ctx, &spans).unwrap();
@@ -537,7 +537,7 @@ fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_li
             rows: 1,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -592,13 +592,13 @@ fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_li
                 rows: u32::MAX as usize,
                 from: None,
                 to: 0,
-                prev_tokens: [0; 2],
+                prev_tokens: [None; 2],
             },
             StateSpan {
                 rows: 1,
                 from: None,
                 to: 1,
-                prev_tokens: [0; 2],
+                prev_tokens: [None; 2],
             },
         ],
     )
@@ -612,7 +612,7 @@ fn delta_rows_and_embedding_half_reject_bad_state_dtype_overflow_and_dispatch_li
             rows: too_many,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -797,7 +797,7 @@ fn delta_norm_sigmoid_gate_propagates_nan() {
             rows: 2,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -872,7 +872,7 @@ fn delta_rows_refuse_aliased_read_and_write_buffers() {
             rows: 1,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -921,7 +921,7 @@ fn delta_rows_refuse_aliased_read_and_write_buffers() {
             rows: taps,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -975,7 +975,7 @@ fn delta_rows_refuse_aliased_read_and_write_buffers() {
             rows: taps - 1,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -1009,7 +1009,7 @@ fn delta_rows_refuse_aliased_read_and_write_buffers() {
             rows: dims.key_dim,
             from: None,
             to: 0,
-            prev_tokens: [0; 2],
+            prev_tokens: [None; 2],
         }],
     )
     .unwrap();
@@ -1078,7 +1078,7 @@ fn a_head_that_forgets_slowly_stays_right_over_a_long_text() {
         rows,
         from: None,
         to: 0,
-        prev_tokens: [0; 2],
+        prev_tokens: [None; 2],
     };
     let step = StateRows::new(&ctx, &[span]).unwrap();
     let shape = (dims, 2);
