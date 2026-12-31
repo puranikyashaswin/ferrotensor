@@ -573,7 +573,7 @@ products of few rows need 256 workgroups to keep its memory busy: it times one
 row with 64 and with 256 of them and keeps the answer in `coop-check.txt`. When
 another program makes the times scatter, nothing is kept and the next run asks
 again. The answer stands before the first product and does not change while a
-process runs. `ferrotensor info --json` reports
+process runs; delete the file to have it asked again. `ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
 flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
