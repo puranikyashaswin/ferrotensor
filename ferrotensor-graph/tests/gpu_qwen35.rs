@@ -21,7 +21,7 @@ use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{q8, DType, PAGE};
 use ferrotensor_graph::model_builder::{BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
 use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence, Wanted};
-use ferrotensor_graph::qwen35::Qwen35Model;
+use ferrotensor_graph::qwen35::{FeedForward, Mixer, Qwen35Model};
 use ferrotensor_graph::Linear;
 use ferrotensor_loader::qwen35_config::{
     load_qwen35_config, DeltaNetConfig, ExpertsConfig, Qwen35TextConfig,
@@ -276,6 +276,29 @@ fn weights_in_4_bits_give_what_the_reference_gives_for_the_decoded_ones() {
             let label = format!("{}, 4 bits, {products}", dir.display());
             assert_near(&label, &got, &want.logits_q4, bound);
         });
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn routers_and_steering_projections_stay_in_f32() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
+    let gpu = common::gpu();
+    for dir in dirs {
+        for dtype in [DType::FP16, DType::Q4] {
+            let model = load(&gpu, &dir, dtype);
+            for (l, layer) in model.layers.iter().enumerate() {
+                let label = format!("{}, {dtype:?}, layer {l}", dir.display());
+                if let Mixer::Delta(delta) = &layer.mixer {
+                    assert_eq!(delta.in_ba.weight.data.dtype, DType::FP32, "{label}");
+                }
+                if let FeedForward::Experts(experts) = &layer.mlp {
+                    assert_eq!(experts.router.weight.data.dtype, DType::FP32, "{label}");
+                }
+            }
+        }
     }
 }
 

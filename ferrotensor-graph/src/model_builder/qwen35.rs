@@ -9,7 +9,8 @@ use crate::qwen35::{DeltaNet, Experts, FeedForward, Mixer, Qwen35Layer, Qwen35Mo
 use crate::{Attention, Linear, RMSNorm, MLP};
 use ferrotensor_backend::q4::{quantize_rows, Q4Group};
 use ferrotensor_backend::{
-    ComputeEngine, DeltaDims, ExpertEncoding, ExpertSlots, RopeFreqs, RowPicks, UnifiedTensor,
+    ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, RopeFreqs, RowPicks,
+    UnifiedTensor,
 };
 use ferrotensor_loader::qwen35_config::{ExpertsConfig, Qwen35TextConfig};
 
@@ -40,8 +41,10 @@ impl Lfm2ModelBuilder<'_> {
     /// The storage of the weights follows [`with_f16_weights`](Self::with_f16_weights),
     /// [`with_q4_weights`](Self::with_q4_weights) and
     /// [`with_q8_weights`](Self::with_q8_weights), except for the two projections of a
-    /// Gated DeltaNet that steer its heads and for a router: these are small, and stay as
-    /// they are. Experts are in 4 bits where the selection takes them, and in f16 otherwise.
+    /// Gated DeltaNet that steer its heads and for a router: these are small and stay in
+    /// f32, so that no product rounds their inputs. A rounded router picks other experts
+    /// where two are nearly tied. Experts are in 4 bits where the selection takes them, and
+    /// in f16 otherwise.
     ///
     /// # Errors
     /// When a tensor is missing or has the wrong shape, when this device cannot run the
@@ -191,6 +194,15 @@ impl Lfm2ModelBuilder<'_> {
             c.num_key_value_heads.unwrap_or(heads),
             c.head_dim.unwrap_or(c.hidden_size / heads.max(1)),
         )
+    }
+
+    /// The projection of the hidden size to `outputs` values with the rows `data`, in f32
+    /// whatever the builder stores the others in.
+    fn in_f32(&self, data: &[f32], outputs: usize) -> Linear {
+        let hidden = self.config.hidden_size;
+        let weight =
+            UnifiedTensor::from_f32_transposed(&self.ctx, data, outputs, hidden, DType::FP32);
+        Linear::new(self.wrap(weight))
     }
 
     /// The projection `prefix`, `[outputs, inputs]` in the file and without a bias.
@@ -351,10 +363,10 @@ impl Lfm2ModelBuilder<'_> {
             one(e.count, "shared_expert".to_string())?;
             router.extend(self.exact_values(&name("shared_expert_gate.weight"), &[1, hidden])?);
         }
-        let (all, dtype) = (e.count + usize::from(e.shared), self.linear_dtype());
-        let router = UnifiedTensor::from_f32_transposed(&self.ctx, &router, all, hidden, dtype);
+        let all = e.count + usize::from(e.shared);
+        let router = self.in_f32(&router, all);
         Ok(Experts {
-            router: Linear::new(self.wrap(router)),
+            router,
             slots,
             picks,
         })
@@ -415,20 +427,13 @@ impl Lfm2ModelBuilder<'_> {
         constants.extend(self.exact_values(&name("dt_bias"), &[heads])?);
         let mut gates = self.exact_values(&name("in_proj_b.weight"), &[heads, hidden])?;
         gates.extend(self.exact_values(&name("in_proj_a.weight"), &[heads, hidden])?);
-        let gates = UnifiedTensor::from_f32_transposed(
-            &self.ctx,
-            &gates,
-            2 * heads,
-            hidden,
-            self.linear_dtype(),
-        );
         let norm = self.exact_values(&name("norm.weight"), &[dims.value_dim])?;
         let upload = |data: &[f32], shape: &[usize]| UnifiedTensor::new(&self.ctx, data, shape);
         let values = heads * dims.value_dim;
         Ok(DeltaNet {
             in_qkv: self.plain_linear(&name("in_proj_qkv"), [channels, hidden])?,
             in_z: self.plain_linear(&name("in_proj_z"), [values, hidden])?,
-            in_ba: Linear::new(self.wrap(gates)),
+            in_ba: self.in_f32(&gates, 2 * heads),
             out_proj: self.plain_linear(&name("out_proj"), [hidden, values])?,
             dims,
             conv: upload(&by_tap, &[taps, channels]),
