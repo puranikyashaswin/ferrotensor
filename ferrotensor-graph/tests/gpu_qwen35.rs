@@ -129,8 +129,6 @@ struct Expected {
     logits_f16_cache: Vec<Vec<f64>>,
     /// Those of the first text with the weights that 4 bits decode to.
     logits_q4: Vec<f64>,
-    /// How far these are from what the library computes for them in f32.
-    q4_f32_rel: f64,
 }
 
 /// Tokens of a text of the script, and those that the third shares with the first.
@@ -163,7 +161,6 @@ fn expected(dir: &Path) -> Expected {
         logits: texts("logits"),
         logits_f16_cache: texts("logits_f16_cache"),
         logits_q4: values("logits_q4"),
-        q4_f32_rel: values("q4_f32_rel")[0],
     }
 }
 
@@ -204,19 +201,20 @@ fn assert_near(label: &str, got: &[f32], want: &[f64], bound: f64) {
 }
 
 /// The largest error on the f32 kernels, over the largest logit. The library in f32 is up
-/// to 1.2e-5 off its own f64 logits for these models.
-const F32_BOUND: f64 = 3e-5;
+/// to 1.6e-6 off its own f64 logits for these models.
+const F32_BOUND: f64 = 1e-5;
 
-/// The same with products of f16-rounded operands, as for the other families.
+/// The same with products of f16-rounded operands, as for the other families. The library
+/// moves by up to 6.6e-4 when it rounds them.
 const F16_BOUND: f64 = 5e-3;
 
-/// Runs `test` on the f32 kernels with `bound`, and where the device has cooperative
-/// matrices again on those with [`F16_BOUND`].
-fn on_each_product(gpu: &Gpu, bound: f64, test: impl Fn(&str, f64)) {
+/// Runs `test` on the f32 kernels, and where the device has cooperative matrices again on
+/// those, each time with the bound that holds there.
+fn on_each_product(gpu: &Gpu, test: impl Fn(&str, f64)) {
     gpu.engine.enable_inference_coop_quant();
     let cooperative = gpu.engine.coop_matmul_active();
     gpu.engine.set_coop_routed(false);
-    test("f32 products", bound);
+    test("f32 products", F32_BOUND);
     if cooperative {
         gpu.engine.set_coop_routed(true);
         test("f16 cooperative products", F16_BOUND);
@@ -250,7 +248,7 @@ fn reduced_models_give_what_the_reference_gives() {
         let want = expected(&dir);
         for dtype in [DType::FP32, DType::FP16] {
             let model = load(&gpu, &dir, dtype);
-            on_each_product(&gpu, F32_BOUND, |products, bound| {
+            on_each_product(&gpu, |products, bound| {
                 // Token by token as far as into the second page.
                 for (n, chunk) in [(TOKENS, TOKENS), (TOKENS, 33), (PAGE + 6, 1)] {
                     let got = logits(&gpu, &model, &want.ids[0][..n], chunk);
@@ -273,9 +271,7 @@ fn weights_in_4_bits_give_what_the_reference_gives_for_the_decoded_ones() {
     for dir in dirs {
         let want = expected(&dir);
         let model = load(&gpu, &dir, DType::Q4);
-        // At most twice the error that the library has in f32 with the same weights.
-        let bound = (2.0 * want.q4_f32_rel).max(F32_BOUND);
-        on_each_product(&gpu, bound, |products, bound| {
+        on_each_product(&gpu, |products, bound| {
             let got = logits(&gpu, &model, &want.ids[0], 40);
             let label = format!("{}, 4 bits, {products}", dir.display());
             assert_near(&label, &got, &want.logits_q4, bound);
@@ -346,7 +342,7 @@ fn texts_side_by_side_and_from_kept_places_give_what_the_reference_gives() {
         for (dtype, logits, bound) in [
             (DType::FP32, &want.logits, F32_BOUND),
             // A key between two f16 can go to the other one here than in f64.
-            (DType::FP16, &want.logits_f16_cache, 2e-4),
+            (DType::FP16, &want.logits_f16_cache, 5e-5),
         ] {
             let mut talks = Talks {
                 gpu: &gpu,

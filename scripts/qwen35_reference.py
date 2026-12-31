@@ -12,7 +12,7 @@ are the same with every key and value rounded to f16, as in an f16 cache. It run
 apart from the steps that the library itself takes in float32 (norms, the delta rule, the softmax of a
 router). Every weight is an f16 value, so that a model with f16 weights has the same logits.
 `logits_q4` are those of the first text with the projections of the layers rounded to 4 bits as
-Ferrotensor rounds them, and `q4_f32_rel` is how far a float32 run of the library is from those.
+Ferrotensor rounds them.
 
 Needs torch, transformers (run with 5.24.1) and safetensors.
 """
@@ -127,6 +127,8 @@ def q4_roundtrip_rows(w, group=64):
 
 
 def tiny(out, kind):
+    """The sizes of the weights keep the logits from hanging on the f16 rounding of an operand, as those of a
+    released model do not: small projections, and routers whose nearly tied experts have little weight."""
     torch.manual_seed(20261222)
     text = KINDS[kind][2]
     model = model_of(kind, text)
@@ -147,8 +149,10 @@ def tiny(out, kind):
             w = 0.6 * torch.randn_like(p)
         elif "embed_tokens" in name:
             w = torch.randn_like(p)
+        elif name.endswith("mlp.gate.weight"):
+            w = 1.2 * torch.randn_like(p)
         else:
-            w = 0.15 * torch.randn_like(p)
+            w = 0.07 * torch.randn_like(p)
         w = w.half().float()
         p.data = w.double()
         state.update(stored(kind, name, w))
@@ -163,24 +167,17 @@ def tiny(out, kind):
     logits, logits_f16_cache = texts(), with_f16_cache(model, texts)
     set_weights(model, q4_params)
     logits_q4 = logits_of(model, ids[0].tolist())
-    model_f32 = model_of(kind, text).float()
-    set_weights(model_f32, q4_params)
-    logits_q4_f32 = logits_of(model_f32, ids[0].tolist()).double()
-    denom = max(float(logits_q4.abs().max().item()), 1e-12)
-    q4_f32_rel = float((logits_q4_f32 - logits_q4).abs().max().item()) / denom
     save_file(
         {
             "ids": ids.contiguous(),
             "logits": logits.contiguous(),
             "logits_f16_cache": logits_f16_cache.contiguous(),
             "logits_q4": logits_q4.contiguous(),
-            "q4_f32_rel": torch.tensor([q4_f32_rel], dtype=torch.float64),
         },
         out / "expected.safetensors",
     )
     print(
-        f"{kind}: {len(state)} tensors, 3 texts of {TOKENS} tokens, largest logit {logits.abs().max():.2f}, "
-        f"q4 f32-vs-f64 {q4_f32_rel:.2e}"
+        f"{kind}: {len(state)} tensors, 3 texts of {TOKENS} tokens, largest logit {logits.abs().max():.2f}"
     )
 
 
