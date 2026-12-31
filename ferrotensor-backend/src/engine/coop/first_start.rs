@@ -247,6 +247,7 @@ mod tests {
             (17, ["32x256 s10", "32x256 s2", "as before"]),
             (32, ["32x256 s10", "32x256 s2", "as before"]),
             (33, ["as before"; 3]),
+            (256, ["as before"; 3]),
             (307, ["as before"; 3]),
             (308, ["128x256 s2", "128x256 s1", "as before"]),
             (512, ["128x256 s2", "128x256 s1", "as before"]),
@@ -273,6 +274,10 @@ mod tests {
         // From 1,016 columns on, and only where the tile fits the device.
         let wide = |n| plan_timed((17, 896, n), 160, true, |_| true).is_some();
         assert_eq!([1008, 1016, 16_384].map(wide), [false, true, false]);
+        // More than 256 rows also need 1,016 rows of the weight.
+        let long = |(k, n)| plan_timed((512, k, n), 160, true, |_| true).is_some();
+        let weights = [(896, 9728), (1008, 4096), (4096, 1008), (1016, 1016)];
+        assert_eq!(weights.map(long), [false, false, false, true]);
         assert_eq!(plan_timed((2, 896, 896), 160, true, |_| false), None);
     }
 
