@@ -138,7 +138,8 @@ mod tests {
 
     /// An engine that runs the kernel, with loops for the matrices where the device has none.
     /// They take more workgroup memory than software Vulkan allows, and run there all the same.
-    fn engine(ctx: &WgpuContext) -> ComputeEngine {
+    /// `None` on a GPU with 8x8 matrices, an Apple one, which has no such kernel.
+    fn engine(ctx: &WgpuContext) -> Option<ComputeEngine> {
         let mut engine = ComputeEngine::new(ctx);
         if engine.coop.is_none() {
             engine.coop = Coop::emulating(ctx);
@@ -146,14 +147,20 @@ mod tests {
             engine.coop.as_mut().unwrap().flash = Some(flash);
         }
         engine.small_m_max_bytes = 48 << 10;
-        engine
+        if matches!(ctx.profile.coop_geometry, CoopGeometry::Tile8x8) {
+            assert!(engine.paged_coop_kernel(ctx, 128).is_none());
+            return None;
+        }
+        Some(engine)
     }
 
     #[test]
     #[ignore = "needs a GPU"]
     fn long_spans_get_what_the_kernel_of_a_page_and_a_row_gives() {
         let mut ctx = pollster::block_on(WgpuContext::new());
-        let mut engine = engine(&ctx);
+        let Some(mut engine) = engine(&ctx) else {
+            return;
+        };
         for (kv_heads, d, window) in [(2, 128, None), (4, 64, None), (1, 128, Some(200))] {
             // Long spans, one of them past a workgroup, between and beside short ones.
             let sizes = [(5, 1, 1), (300, 70, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
@@ -236,7 +243,7 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn a_refused_kernel_is_no_failed_check() {
         let mut ctx = pollster::block_on(WgpuContext::new());
-        let engine = engine(&ctx);
+        let Some(engine) = engine(&ctx) else { return };
         ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
         let check = |d| pollster::block_on(engine.coop_paged_check(&ctx, d)).unwrap();
         for d in [64, 128] {
