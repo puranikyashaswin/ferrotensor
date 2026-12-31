@@ -209,8 +209,13 @@ mod tests {
             };
             // Large scores, which a query rounded to f16 would move.
             let mut q = waves(136 * 4 * d, 0.9, 9.0);
-            let ((want, none), (got, ran)) = (attend(&others, &q), attend(&rows, &q));
+            let (want, none) = attend(&others, &q);
+            let before = ctx.gpu_counters().dispatches;
+            let (got, ran) = attend(&rows, &q);
             assert_eq!((none, ran), (0, 2));
+            // The long rows run once: two dispatches for each pass of the short ones.
+            let short = rows.passes.iter().filter(|p| !p.long).count() as u64;
+            assert_eq!(ctx.gpu_counters().dispatches - before, 2 * short + ran);
             assert!(want.iter().chain(&got).all(|x| x.is_finite()));
             let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
             let worst = off.fold(0.0, f32::max);
