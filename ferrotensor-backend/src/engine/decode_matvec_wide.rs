@@ -28,7 +28,7 @@ pub(super) const MAX_ROWS: u32 = 8;
 /// latency needs. Not tuned on a GPU yet.
 const MIN_GROUPS: u32 = 64;
 
-/// As [`MIN_GROUPS`], for f16 on a card that fills few-row grids.
+/// As [`MIN_GROUPS`], for f16 on a card that fills few-row grids; below it, 16 columns.
 // One row of 4096 x 4096 took an H100 NVL 41, 26 and 20 us with 64, 128 and 256 workgroups.
 const FILL_GROUPS: u32 = 256;
 
@@ -172,7 +172,6 @@ pub(super) fn wide_tile(dtype: DType, n: u32, fill: bool) -> Option<Tile> {
         DType::FP32 => 4,
         DType::Q4 | DType::Q8 => return None,
     };
-    // With `fill`, 64 and 32 columns need FILL_GROUPS, and 16 columns follow.
     let fill = fill && dtype == DType::FP16;
     let wide = if fill { FILL_GROUPS } else { MIN_GROUPS };
     let narrow = if fill { MIN_GROUPS } else { u32::MAX };

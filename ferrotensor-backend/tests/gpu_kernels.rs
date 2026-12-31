@@ -6952,12 +6952,11 @@ fn q8_matmul_refuses_what_it_cannot_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Multi-row matvec: 2 to 15 rows against an f32, f16 or 8-bit weight
+// Multi-row matvec: 2 to 16 rows against an f32, f16 or 8-bit weight
 // ---------------------------------------------------------------------------
 
 /// Row counts of the products: two rows, an odd count inside a bucket, the
-/// bucket bounds below the floor, and 16, which the small-M kernel takes
-/// and `Auto` does not send to the multi-row kernel.
+/// bucket bounds below the floor, and 16, which the small-M kernel takes too.
 const MULTIROW_ROWS: &[usize] = &[2, 7, 8, 15, 16];
 
 /// One shape under test: (name, K, N, row counts, too large for the f32 and

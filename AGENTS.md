@@ -623,7 +623,7 @@ the group once.
 built, default `wide`) picks the kernel that runs one token of `generate` or
 `chat` against an f32 or f16 weight: `wide` takes a wide-tile kernel for
 products with at least 64 workgroups of 32 or 64 columns (f16 weights on an
-NVIDIA H100 NVL: at least 256 of them, else 16 columns), and `single` runs
+NVIDIA H100 NVL: at least 256 of them, else 64 of 16 columns), and `single` runs
 the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a

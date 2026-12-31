@@ -21,9 +21,8 @@ pub(super) const MAX_ROWS: u32 = 16;
 /// thread and 128 slots, the wide kernel's.
 const WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + THREADS);
 
-/// Environment variable that turns the multi-row kernels on for `Auto` on
-/// every device and weight they read (`on`) or off (`off`). Unset, they run
-/// where they were timed, see [`MultirowMode::Timed`]. A benchmarking switch.
+/// Environment variable that turns the multi-row kernels on (`on`) or off (`off`) for
+/// `Auto`; unset, they run where timed ([`MultirowMode::Timed`]). A benchmarking switch.
 pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
 
 /// Whether `Auto` runs the multi-row kernels, fixed when the engine is built.
@@ -103,7 +102,7 @@ pub(super) fn routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
 
 /// The tile `Auto` gives a product with `n` columns and a `dtype` weight, or
 /// `None` for a weight this kernel does not read; `fill` as for [`wide_tile`].
-// The tile of one row, so that a row gives the same bits alone and among others.
+// The tile of one row: on the wide kernel a row then has the same bits alone and among others.
 // The wide heuristic's tile where it has one. A narrower product takes the
 // 16-column tile, the one with the most workgroups; the single-pass decode
 // kernel does the same for one row. Rows per step are the wide kernel's:
@@ -591,7 +590,7 @@ impl ComputeEngine {
         let label = KernelLabel {
             entry: "matvec_multirow_q8",
             layout: "a@b",
-            size_class: "m<16",
+            size_class: "m<=16",
         };
         let params = uniform(
             ctx,
@@ -670,7 +669,7 @@ mod tests {
         MULTIROW_ENV,
     };
     use crate::engine::coop::selfcheck;
-    use crate::engine::decode_matvec_wide::{wide_tile, Tile, TILE_COLS};
+    use crate::engine::decode_matvec_wide::{wide_tile, DecodeMode, Tile, TILE_COLS};
     use crate::{ComputeEngine, DType, UnifiedTensor, WgpuContext};
 
     const MARKERS: [&str; 12] = [
@@ -964,43 +963,45 @@ mod tests {
         }
     }
 
-    /// On an engine told that it runs on such a card. The error allowed is far
-    /// below that of f16 input. At the end a refused shader is replaced.
+    /// On an engine told that it runs on such a card; the error of f16 input would fail.
     #[test]
     #[ignore = "needs a GPU"]
     fn few_rows_are_exact_and_a_row_has_the_same_bits_alone_and_among_others() {
         let ctx = pollster::block_on(WgpuContext::new());
         let mut engine = ComputeEngine::new(&ctx);
         (engine.multirow_mode, engine.fill_grids) = (MultirowMode::Timed, true);
-        let (k, n) = (260, 1024);
-        let w = UnifiedTensor::from_f32_as_f16(&ctx, &selfcheck::values(k * n, 1), &[k, n]);
-        let halves = pollster::block_on(w.to_vec_widened(&ctx)).expect("weights");
-        let x = selfcheck::values(16 * k, 2);
-        let term =
-            |i: usize, r: usize| f64::from(x[i / n * k + r]) * f64::from(halves[r * n + i % n]);
-        let sum = |i: usize| (0..k).map(|r| term(i, r)).sum::<f64>() as f32;
-        let exact: Vec<f32> = (0..16 * n).map(sum).collect();
-        let run = |from: usize, to: usize| {
-            let a = UnifiedTensor::new(&ctx, &x[from * k..to * k], &[to - from, k]);
-            let out = UnifiedTensor::zeros(&ctx, &[to - from, n]);
-            engine.matmul(&ctx, &a, &w, &out);
-            let got = pollster::block_on(out.to_vec(&ctx)).expect("product");
-            let (off, _) = selfcheck::compare(&got, &exact[from * n..to * n]);
-            assert!(off < 2e-5, "rows {from} to {to}: off by {off}");
-            got
-        };
-        let kernels = || engine.multirow.kernels.lock().expect("no panic before");
-        let tile = Tile { cols: 16, rows: 8 };
-        let alone: Vec<f32> = (0..16).flat_map(|i| run(i, i + 1)).collect();
-        for m in 2..=16 {
-            assert_eq!(run(0, m), alone[..m * n], "{m} rows");
-            let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
-            assert!(ran, "{m} rows ran on another kernel");
+        // One row on the wide kernel with the same tile, on Metal too.
+        (engine.decode_mode_f16, engine.decode_metal) = (DecodeMode::Wide, false);
+        let k = 1284; // Whole steps of 512, 256 and 128 rows of w, and a rest.
+        for (n, cols, rows) in [(1024, 16, 16), (8192, 32, 3), (16_384, 64, 3)] {
+            let w = UnifiedTensor::from_f32_as_f16(&ctx, &selfcheck::values(k * n, 1), &[k, n]);
+            let halves = pollster::block_on(w.to_vec_widened(&ctx)).expect("weights");
+            let x = selfcheck::values(rows * k, 2);
+            let term = |i: usize, r: usize| x[i / n * k + r] as f64 * halves[r * n + i % n] as f64;
+            let sum = |i: usize| (0..k).map(|r| term(i, r)).sum::<f64>() as f32;
+            let exact: Vec<f32> = (0..rows * n).map(sum).collect();
+            let run = |from: usize, to: usize| {
+                let a = UnifiedTensor::new(&ctx, &x[from * k..to * k], &[to - from, k]);
+                let out = UnifiedTensor::zeros(&ctx, &[to - from, n]);
+                engine.matmul(&ctx, &a, &w, &out);
+                let got = pollster::block_on(out.to_vec(&ctx)).expect("product");
+                let (off, _) = selfcheck::compare(&got, &exact[from * n..to * n]);
+                assert!(off < 2e-5, "rows {from} to {to}: off by {off}");
+                got
+            };
+            let kernels = || engine.multirow.kernels.lock().expect("no panic before");
+            let tile = Tile { cols, rows: 8 };
+            let alone: Vec<f32> = (0..rows).flat_map(|i| run(i, i + 1)).collect();
+            for m in 2..=rows {
+                assert_eq!(run(0, m), alone[..m * n], "{m} rows, {cols} columns");
+                let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
+                assert!(ran, "{m} rows, {cols} columns: another kernel");
+            }
+            // A refused shader; without the cooperative matrices the next one keeps x in f32 too.
+            engine.disable_coop();
+            kernels().insert((tile, true, 8), None);
+            run(0, 3);
         }
-        // Without the cooperative matrices the kernel after it keeps x in f32 too.
-        engine.disable_coop();
-        kernels().insert((tile, true, 8), None);
-        run(0, 6);
     }
 
     /// Follows the index arithmetic of the shader on the CPU: every row of

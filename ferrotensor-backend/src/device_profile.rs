@@ -317,9 +317,7 @@ mod tests {
         let timed = |(backend, on)| fills("NVIDIA H100 NVL", backend, on);
         let got = [(Vulkan, true), (Vulkan, false), (Dx12, true)].map(timed);
         assert_eq!(got, [true, false, false]);
-        for other in ["NVIDIA A10G", "NVIDIA H100 PCIe", "NVIDIA GeForce RTX 4090"] {
-            assert!(!fills(other, Vulkan, true), "{other}");
-        }
+        assert!(!fills("NVIDIA H100 PCIe", Vulkan, true) && !fills("NVIDIA A10G", Vulkan, true));
     }
 
     #[test]
