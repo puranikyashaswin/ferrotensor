@@ -34,6 +34,9 @@ const MIB: u64 = 1024 * 1024;
 /// How many times longer than the pages the single cache takes for a token of a long prompt: 4.2
 /// measured with Qwen3-8B on an H100, 1,500 tokens added to 10,000.
 const SINGLE_COSTS: usize = 4;
+/// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
+/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (same model and GPU).
+const SINGLE_PIECES: usize = 3;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
@@ -641,8 +644,8 @@ impl<'a> Floor<'a> {
     }
 
     /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
-    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a prompt of
-    /// more than a piece in faster, unless they lack much more of it.
+    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a long
+    /// prompt in faster, unless they lack much more of it.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
         let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
         let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
@@ -650,7 +653,7 @@ impl<'a> Floor<'a> {
         let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
         let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
         !slow
-            || here <= self.cache.limits().chunk
+            || here <= SINGLE_PIECES * self.cache.limits().chunk
             || SINGLE_COSTS * here < prompt.len() - self.cache.book().kept_tokens(prompt)
     }
 
@@ -1110,7 +1113,7 @@ mod tests {
             let lim = CacheLimits {
                 bytes,
                 context: 512,
-                chunk: 64,
+                chunk: 32,
                 dtype: DType::FP32,
                 max_states: None,
             };
@@ -1431,27 +1434,27 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn a_client_alone_misses_at_most_a_piece_in_the_single_cache() {
-        // A piece is 64 tokens here. The template takes 50, 33 of them after the message.
+    fn a_client_alone_misses_at_most_three_pieces_in_the_single_cache() {
+        // Three pieces are 96 tokens here. The template takes 50, 33 of them after the message.
         let ask = |s: &TestServer, n| {
-            s.counters.slow.store(n != 78, Relaxed);
-            let said = content(&exchange(s.addr, &"za".repeat(140)[..n], 12).1);
+            s.counters.slow.store(n != 174, Relaxed);
+            let said = content(&exchange(s.addr, &"za".repeat(190)[..n], 12).1);
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
         let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
         let (turns, jump) = (start("turns"), start("jump"));
-        // At most a piece is missing: nothing is there yet, all of it, and three turns on.
-        let alone = [14, 14, 45, 76, 77].map(|n| ask(&turns, n));
+        // At most three are missing: nothing is there yet, all of it, and three turns on.
+        let alone = [46, 46, 109, 172, 173].map(|n| ask(&turns, n));
         assert!(alone.iter().all(|(_, on_pages)| !on_pages));
-        // Far into the conversation too when 65 tokens are missing there and 313 on the pages.
-        let far = [107, 138, 169, 200, 231, 263].map(|n| ask(&turns, n));
+        // Far into the conversation too when 97 tokens are missing there and 413 on the pages.
+        let far = [236, 299, 363].map(|n| ask(&turns, n));
         assert!(far.iter().all(|(_, on_pages)| !on_pages));
-        // A piece and a token are missing: on the pages, with the same words.
-        assert!(ask(&start("long"), 15).1 && !ask(&jump, 14).1 && !ask(&jump, 45).1);
-        assert_eq!(ask(&jump, 77), (alone[4].0.clone(), true));
+        // Three and a token are missing: on the pages, with the same words.
+        assert!(ask(&start("long"), 47).1 && !ask(&jump, 46).1 && !ask(&jump, 109).1);
+        assert_eq!(ask(&jump, 173), (alone[4].0.clone(), true));
         assert_ne!(alone[4].0, alone[0].0);
-        // 78 is asked as on any other card, where nothing changes.
-        assert!(!ask(&start("other"), 78).1);
+        // 174 is asked as on any other card, where nothing changes.
+        assert!(!ask(&start("other"), 174).1);
     }
 
     #[test]
