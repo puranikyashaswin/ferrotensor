@@ -10,22 +10,22 @@ use std::sync::{Arc, PoisonError};
 pub(super) const MIN_ROWS: usize = 32;
 
 /// Workgroup memory of the kernel. wgpu does not hold a kernel against the device's limit.
-const WORKGROUP_BYTES: u32 = 2 * 4608 + 4 * (4352 + 128 + 256);
+const WORKGROUP_BYTES: u32 = 4 * 4608 + 4 * (4352 + 128 + 256);
 
 /// The kernel for heads of `d` values, 64 or 128.
 pub(super) fn source(d: usize) -> String {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| -> String {
         (0..n).map(|c| line(c) + "\n").collect()
     };
-    let load_a = |name: String, c: usize| {
+    let load_a = |name: &str, c: usize, from: &str| {
         let at = c % 4 * 16;
-        format!("let {name}{c} = coopLoadT<coop_mat16x16<f16, A>>(&pc_a[rb * 72u + {at}u], 72u);")
+        format!("let {name}{c} = coopLoadT<coop_mat16x16<f16, A>>(&{from}[rb * 72u + {at}u], 72u);")
     };
     let queries = lines(d / 32, &|n| {
         let (col, low) = (n * 64 % d, n * 64 >= d);
         let stage = format!("pc_stage(li, rows, begin / 4u, stride / 4u, {col}u, {low})");
         let loads: String = (4 * n..4 * n + 4)
-            .map(|c| load_a("fq".into(), c) + "\n")
+            .map(|c| load_a("fq", c, "pc_a") + "\n")
             .collect();
         format!("overflow = {stage} || overflow;\nworkgroupBarrier();\n{loads}workgroupBarrier();")
     });
@@ -39,14 +39,15 @@ pub(super) fn source(d: usize) -> String {
     let outputs = lines(4, &|c| {
         let at = format!("tile + {}u + col + n", c * 16 * d);
         format!("let fb{c} = coopLoadT<coop_mat16x16<f16, B>>(&pc_v[{at}], {d}u);")
-    }) + &lines(4, &|c| {
-        format!("acc0 = coopMultiplyAdd(fa{c}, fb{c}, acc0);")
+    }) + &lines(8, &|c| {
+        format!("acc0 = coopMultiplyAdd(fa{c}, fb{}, acc0);", c % 4)
     });
+    let weights = lines(8, &|c| load_a("fa", c, ["pc_a", "pc_b"][c / 4]));
     include_str!("../../shaders/paged_coop.wgsl")
         .replace("\r\n", "\n")
         .replace("%QUERIES%\n", &queries)
         .replace("%SCORES%\n", &scores)
-        .replace("%WEIGHTS%\n", &lines(4, &|c| load_a("fa".into(), c)))
+        .replace("%WEIGHTS%\n", &weights)
         .replace("%OUTPUTS%\n", &outputs)
         .replace("%D%", &d.to_string())
 }
@@ -146,16 +147,22 @@ mod tests {
             let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
             engine.coop.as_mut().unwrap().flash = Some(flash);
         }
+        // More than software Vulkan allows, and it runs there all the same.
+        engine.small_m_max_bytes = 48 << 10;
         for (kv_heads, d, window) in [(2, 128, None), (4, 64, None), (1, 128, Some(200))] {
             // Long spans, one of them past a workgroup, between and beside short ones.
             let sizes = [(5, 1, 1), (300, 70, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
             let places: Vec<u32> = (1..9).rev().collect();
-            let spans = sizes.map(|(position, rows, pages)| PagedSpan {
-                position,
-                rows,
-                first_page: 0,
-                pages: &places[position % 5..][..pages],
-                block: false,
+            let spans = sizes.map(|(position, rows, pages)| {
+                // Behind a window the first pages of a sequence are gone.
+                let first_page = window.filter(|_| rows == 70).map_or(0, |_| 2);
+                PagedSpan {
+                    position: position + first_page * PAGE,
+                    rows,
+                    first_page,
+                    pages: &places[position % 5..][..pages],
+                    block: false,
+                }
             });
             let rows = PagedRows::in_passes(&ctx, &spans, window, (4, d), 150).unwrap();
             let shape = [9, kv_heads, PAGE, d];
@@ -183,7 +190,7 @@ mod tests {
             assert_eq!(engine.coop_dispatches() - before, 2);
             let off = want.iter().zip(&got).map(|(a, b)| (a - b).abs());
             let worst = off.fold(0.0, f32::max);
-            assert!(worst > 0.0 && worst < 1e-3, "{d} {window:?}: {worst}");
+            assert!(worst > 0.0 && worst < 1e-5, "{d} {window:?}: {worst}");
         }
         engine.small_m_max_bytes = 16 << 10;
         assert!(engine.paged_coop_kernel(&ctx, 128).is_none());

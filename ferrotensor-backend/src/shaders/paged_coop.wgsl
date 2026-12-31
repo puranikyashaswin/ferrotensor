@@ -17,24 +17,31 @@ enable wgpu_cooperative_matrix;
 @group(0) @binding(6) var<uniform> pc_params: array<vec4<u32>, 2>;
 @group(0) @binding(7) var<storage, read_write> pc_overflows: array<atomic<u32>>;
 
-// 64 rows of 64 columns, padded: queries, then softmax weights; scores, then outputs.
+// 64 rows of 64 columns, padded: queries, then softmax weights, and the rest of the weights;
+// scores, then outputs.
 var<workgroup> pc_a: array<f16, 4608>;
+var<workgroup> pc_b: array<f16, 4608>;
 var<workgroup> pc_c: array<f32, 4352>;
 var<workgroup> pc_red: array<f32, 128>;
 var<workgroup> pc_zero: array<f32, 256>;
 
+// `x` cut to the 11 bits that an f16 value has. A query and a weight are the sum of this and the
+// rest, two f16 values: rounded to one, a query moves a large score by a thousandth. The cut is by
+// the bits, since a compiler may take a conversion there and back for nothing.
+fn pc_high(x: vec4<f32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) & vec4<u32>(0xffffe000u));
+}
+
 // Columns `col` to `col` + 63 of the block's queries, which begin at vec4 `base` and are `stride`
-// apart. A query is the sum of two f16 values, since rounding it to one moves a large score by a
-// thousandth: `low` picks the second. The first is cut by its bits; a compiler may take a
-// conversion there and back for nothing. Returns whether a value lies outside f16.
+// apart, or with `low` what they lose by the cut. Returns whether a value lies outside f16.
 fn pc_stage(li: u32, rows: u32, base: u32, stride: u32, col: u32, low: bool) -> bool {
     var bad = false;
     for (var at = li; at < 1024u; at += 128u) {
         var x = vec4<f32>(0.0);
         if (at / 16u < rows) { x = pc_q[base + at / 16u * stride + col / 4u + at % 16u]; }
         bad = bad || any(!(abs(x) <= vec4<f32>(65504.0)));
-        let high = bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) & vec4<u32>(0xffffe000u));
-        let y = vec4<f16>(clamp(select(high, x - high, low), vec4<f32>(-65504.0), vec4<f32>(65504.0)));
+        let part = select(pc_high(x), x - pc_high(x), low);
+        let y = vec4<f16>(clamp(part, vec4<f32>(-65504.0), vec4<f32>(65504.0)));
         let o = at / 16u * 72u + at % 16u * 4u;
         pc_a[o] = y.x; pc_a[o + 1u] = y.y; pc_a[o + 2u] = y.z; pc_a[o + 3u] = y.w;
     }
@@ -91,7 +98,9 @@ fn paged_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
         for (var e = 0u; e < 32u; e++) {
             let p = select(0.0, exp(s[e] - top), live);
             total += p;
-            pc_a[r * 72u + 2u * e + side] = f16(p);
+            let high = pc_high(vec4<f32>(p)).x;
+            pc_a[r * 72u + 2u * e + side] = f16(high);
+            pc_b[r * 72u + 2u * e + side] = f16(p - high);
         }
         workgroupBarrier();
         if (t * 64u < pc_table[first].x || t * 64u + 64u > written) {
@@ -101,7 +110,8 @@ fn paged_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
                 o[e] *= less;
                 for (var at = max(t * 64u, sees.x); at < min(t * 64u + 64u, sees.y); at++) {
                     let n = at % 64u;
-                    o[e] += f32(pc_a[r * 72u + n]) * f32(pc_v[tile + n * %D%u + 2u * e + side]);
+                    let p = f32(pc_a[r * 72u + n]) + f32(pc_b[r * 72u + n]);
+                    o[e] += p * f32(pc_v[tile + n * %D%u + 2u * e + side]);
                 }
             }
             workgroupBarrier();
