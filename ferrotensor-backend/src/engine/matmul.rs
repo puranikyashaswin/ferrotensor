@@ -132,7 +132,7 @@ pub enum MatmulPath {
     /// f16 weight with a multiple of 8 columns and a K that is a multiple of
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
-    /// for f16 weights on an NVIDIA GPU on Vulkan with cooperative matrices, and
+    /// for f16 weights on a card where it was timed faster (an H100 NVL), and
     /// elsewhere when `FERROTENSOR_MULTIROW=on` was set at engine creation.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
@@ -603,7 +603,7 @@ impl ComputeEngine {
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
     /// that suits the shape and `b`'s storage, trying in order: the multi-row
     /// matvec for 2 to 16 rows against a plainly stored weight (by default f16
-    /// on an NVIDIA GPU on Vulkan, see `multirow::MultirowMode`), the
+    /// on an H100 NVL, see `multirow::MultirowMode`), the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// `[N, K]` decode matvec for one row against a transposed f32 or f16

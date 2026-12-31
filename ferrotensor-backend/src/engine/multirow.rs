@@ -1008,6 +1008,8 @@ mod tests {
             let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
             assert!(ran, "{m} rows ran on another kernel");
         }
+        // Without the cooperative matrices the kernel after it keeps x in f32 too.
+        engine.disable_coop();
         kernels().insert((tile, true, 8), None);
         run(0, 6);
     }

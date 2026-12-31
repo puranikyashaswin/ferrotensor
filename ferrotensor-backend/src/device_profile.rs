@@ -178,13 +178,16 @@ impl DeviceProfile {
         matches!(self.backend, wgpu::Backend::Metal)
     }
 
-    /// True on an NVIDIA GPU on Vulkan whose 16x16 cooperative matrices are in
-    /// use: the cards on which products of up to 16 rows start more workgroups.
+    /// True on the cards on which products of up to 16 rows were timed faster with
+    /// more workgroups, when they run 16x16 cooperative matrices on Vulkan.
+    // 64 workgroups have 1 MiB of weights on the way: enough for the memory of an A10G
+    // (600 GB/s), where 256 narrow ones were 42% slower, and a fifth of what an H100 NVL
+    // (3,900 GB/s) can bring. The driver reports no memory speed: other cards stay as is.
     #[doc(hidden)]
-    pub const fn fills_few_row_grids(&self) -> bool {
+    pub fn fills_few_row_grids(&self) -> bool {
         matches!(self.backend, wgpu::Backend::Vulkan)
-            && self.vendor_id == crate::adapters::NVIDIA
             && matches!(self.coop_geometry, CoopGeometry::Tile16x16)
+            && self.name == "NVIDIA H100 NVL"
     }
 
     /// True when the adapter is a discrete GPU.
@@ -303,20 +306,24 @@ mod tests {
     }
 
     #[test]
-    fn only_nvidia_on_vulkan_with_16x16_matrices_fills_few_row_grids() {
-        use wgpu::Backend::{Dx12, Metal, Vulkan};
-        let fills = |vendor, backend, on: bool| {
-            let mut i = info("card", backend, wgpu::DeviceType::DiscreteGpu, (32, 32));
-            i.vendor = vendor;
+    fn only_a_timed_card_on_vulkan_with_16x16_matrices_fills_few_row_grids() {
+        use wgpu::Backend::{Dx12, Vulkan};
+        let fills = |name, backend, on: bool| {
+            let i = info(name, backend, wgpu::DeviceType::DiscreteGpu, (32, 32));
             let mut f = wgpu::Features::empty();
             f.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, on);
             DeviceProfile::from_parts(&i, f, &wgpu::Limits::default(), &[coop(16)], true)
                 .fills_few_row_grids()
         };
-        assert!(fills(0x10de, Vulkan, true));
-        assert!(!fills(0x10de, Vulkan, false), "matrices turned off");
-        assert!(!fills(0x10de, Dx12, true) && !fills(0x1002, Vulkan, true));
-        assert!(!fills(0x106b, Metal, true));
+        assert!(fills("NVIDIA H100 NVL", Vulkan, true));
+        assert!(
+            !fills("NVIDIA H100 NVL", Vulkan, false),
+            "matrices turned off"
+        );
+        assert!(!fills("NVIDIA H100 NVL", Dx12, true));
+        for other in ["NVIDIA A10G", "NVIDIA H100 PCIe", "NVIDIA GeForce RTX 4090"] {
+            assert!(!fills(other, Vulkan, true), "{other}");
+        }
     }
 
     #[test]
