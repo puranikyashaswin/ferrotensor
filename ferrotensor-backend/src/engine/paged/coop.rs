@@ -8,49 +8,60 @@ use std::sync::{Arc, PoisonError};
 /// Rows of a span from which on the cooperative kernel takes them.
 pub(super) const MIN_ROWS: usize = 32;
 
+/// Rows of a workgroup.
+const BLOCK: u32 = 32;
+
 /// Workgroup memory of the kernel. wgpu does not hold a kernel against the device's limit.
-const WORKGROUP_BYTES: u32 = 4 * 4608 + 4 * (4352 + 128 + 256);
+const WORKGROUP_BYTES: u32 = 2 * (64 * 136 + 4608) + 4 * (32 * 132 + 128 + 256);
 
 /// The kernel for heads of `d` values, 64 or 128.
 pub(super) fn source(d: usize) -> String {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| -> String {
         (0..n).map(|c| line(c) + "\n").collect()
     };
-    let load_a = |name: &str, c: usize, from: &str| {
-        let at = c % 4 * 16;
-        format!("let {name}{c} = coopLoadT<coop_mat16x16<f16, A>>(&{from}[rb * 72u + {at}u], 72u);")
+    // The widths of a query and of an output with their padding, and matrices of a head's columns.
+    let (query, output, wide) = (d + 8, d + 4, d / 16);
+    let load = |name: String, from: &str, at: String, stride: usize| {
+        format!("let {name} = coopLoadT<coop_mat16x16<f16, {from}[{at}], {stride}u);")
     };
-    let queries = lines(d / 32, &|n| {
-        let (col, low) = (n * 64 % d, n * 64 >= d);
-        let stage = format!("pc_stage(li, rows, begin / 4u, stride / 4u, {col}u, {low})");
-        let loads: String = (4 * n..4 * n + 4)
-            .map(|c| load_a("fq", c, "pc_a") + "\n")
-            .collect();
-        format!("overflow = {stage} || overflow;\nworkgroupBarrier();\n{loads}workgroupBarrier();")
-    });
-    // All matrices of a product are asked for before its first multiplication.
-    let scores = lines(d / 16, &|c| {
-        let at = format!("tile + j * {d}u + {}u", c * 16);
+    let loads = lines(wide, &|c| {
+        let at = format!("tile + sg * {}u + {}u", 16 * d, 16 * c);
         format!("let fb{c} = coopLoad<coop_mat16x16<f16, B>>(&pc_k[{at}], {d}u);")
-    }) + &lines(d / 8, &|c| {
-        format!("acc0 = coopMultiplyAdd(fq{c}, fb{}, acc0);", c % (d / 16))
+    }) + &lines(wide, &|c| {
+        let (key, column) = (c % 4 * 16 * d, c / 4 * 16);
+        let at = format!("tile + sg * {}u + {}u", d / 4, key + column);
+        load(format!("fbv{c}"), "B>>(&pc_v", at, d)
     });
-    let outputs = |values: &str, stride: usize| {
-        lines(4, &|c| {
-            let at = format!("{values}{}u + n", c * 16 * stride);
-            format!("let fb{c} = coopLoadT<coop_mat16x16<f16, B>>(&{at}], {stride}u);")
-        }) + &lines(8, &|c| {
-            format!("acc0 = coopMultiplyAdd(fqw{c}, fb{}, acc0);", c % 4)
-        })
-    };
-    let weights = lines(8, &|c| load_a("fqw", c, ["pc_a", "pc_b"][c / 4]));
+    let scores = lines(2 * wide, &|c| {
+        let at = format!("b * {query}u + {}u", c / wide * 32 * query + c % wide * 16);
+        load(format!("fa{c}"), "A>>(&pc_a", at, query)
+    }) + &lines(2 * wide, &|c| {
+        format!("acc0 = coopMultiplyAdd(fa{c}, fb{}, acc0);", c % wide)
+    });
+    let weights = lines(8, &|c| {
+        let at = format!("b * 72u + {}u", c / 4 * 2304 + c % 4 * 16);
+        load(format!("faw{c}"), "A>>(&pc_b", at, 72)
+    });
+    let outputs = lines(wide / 4, &|n| {
+        let acc = format!("acc{}", n + 1);
+        let at = format!("b * {output}u + sg * {}u + {}u", d / 4, 16 * n);
+        format!("var {acc} = coopLoadT<coop_mat16x16<f32, C>>(&pc_zero[0], 16u);\n")
+            + &lines(8, &|c| {
+                let v = 4 * n + c % 4;
+                format!("{acc} = coopMultiplyAdd(faw{c}, fbv{v}, {acc});")
+            })
+            + &format!("coopStoreT({acc}, &pc_c[{at}], {output}u);")
+    });
     include_str!("../../shaders/paged_coop.wgsl")
         .replace("\r\n", "\n")
-        .replace("%QUERIES%\n", &queries)
+        .replace("%QLEN%", &(64 * query).to_string())
+        .replace("%CLEN%", &(32 * output).to_string())
+        .replace("%QS%", &query.to_string())
+        .replace("%CS%", &output.to_string())
+        .replace("%LOADS%\n", &loads)
         .replace("%SCORES%\n", &scores)
         .replace("%WEIGHTS%\n", &weights)
-        .replace("%APART%\n", &outputs("pc_a[", 72))
-        .replace("%OUTPUTS%\n", &outputs("pc_v[tile + col + ", d))
+        .replace("%OUTPUTS%\n", &outputs)
         .replace("%D%", &d.to_string())
 }
 
@@ -116,7 +127,7 @@ impl ComputeEngine {
                     (7, coop.overflows.buffer()),
                 ];
                 coop.dispatches.fetch_add(1, Relaxed);
-                self.run(ctx, kernel, &entries, (1, count.div_ceil(64), heads));
+                self.run(ctx, kernel, &entries, (1, count.div_ceil(BLOCK), heads));
                 from += to_u32(span.pages.len())?;
             }
             row0 += count;

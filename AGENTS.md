@@ -545,8 +545,9 @@ least 32 rows) round their f32 input to f16 and run on those matrices, and
 attention of head size 64 with at least 32 query rows runs on them too. So does
 attention over the pages of the cache that `serve` keeps for many clients: 32
 rows and more of one conversation, heads of 64 or 128 and an f16 cache, with its
-queries and softmax weights as the sum of two f16 values. LoRA's thin matmuls
-stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
+queries and softmax weights as the sum of two f16 values, where the GPU has
+45,056 bytes of workgroup memory. LoRA's thin matmuls stay in f32. They are on
+by default on a Vulkan NVIDIA GPU (PCI
 vendor 0x10de) and off on every other adapter: Metal, DX12, software
 rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
