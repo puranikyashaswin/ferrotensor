@@ -542,12 +542,8 @@ short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
 On a GPU whose adapter offers 16x16x16 f16 cooperative matrices with f32
 accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
-attention of head size 64 with at least 32 query rows runs on them too. So does
-attention over the pages of the cache that `serve` keeps for many clients: 32
-rows and more of one conversation, heads of 64 or 128 and an f16 cache, with its
-queries and softmax weights as the sum of two f16 values, where the GPU has
-45,056 bytes of workgroup memory. LoRA's thin matmuls stay in f32. They are on
-by default on a Vulkan NVIDIA GPU (PCI
+attention of head size 64 with at least 32 query rows runs on them too; LoRA's
+thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
 vendor 0x10de) and off on every other adapter: Metal, DX12, software
 rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
@@ -557,6 +553,11 @@ counts as `0`. `FERROTENSOR_FLASH_COOP=0` keeps the f32 attention kernels
 whatever the policy. `train` turns on dynamic loss scaling when the kernels
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
 overflow) and reports it as `loss_scaler`.
+
+Attention over the pages of the cache that `serve` keeps for many clients runs on
+these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
+an f16 cache, with its queries and softmax weights as the sum of two f16 values,
+where the GPU has 45,056 bytes of workgroup memory.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that

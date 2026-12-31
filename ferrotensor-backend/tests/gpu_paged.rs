@@ -214,8 +214,10 @@ fn mixed() -> (Vec<Sequence>, usize) {
         sequence(128, 1, &[3, 1]),
         sequence(0, 40, &[12]),
         sequence(383, 1, &[4, 8, 10]),
+        // Its rows see whole tiles of 64 keys.
+        sequence(300, 70, &[15, 6, 16]),
     ];
-    (sequences, 15)
+    (sequences, 17)
 }
 
 #[test]
@@ -265,7 +267,7 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
                 .paged_attention_in_parts(&g.ctx, &table, &q, (&c.k, &c.v, kv_heads), &out, most)
                 .unwrap();
             let long = coop && matches!(dim, 64 | 128) && most.is_none();
-            assert_eq!(g.engine.coop_dispatches() - before, u64::from(long));
+            assert_eq!(g.engine.coop_dispatches() - before, 2 * u64::from(long));
             let got = read(&g.ctx, &out);
             let mut worst = 0f64;
             let mut row = 0;

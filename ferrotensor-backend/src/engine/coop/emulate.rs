@@ -82,24 +82,6 @@ pub(super) fn emulated(src: &str) -> String {
             out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
         } else if trimmed.starts_with("let zero = coopLoad<") {
             out.push_str("  var zero = array<f32, 256>();\n");
-        } else if trimmed.starts_with("let fq") {
-            // A copy, for a kernel that writes the memory again before it uses the fragment.
-            let name = between(trimmed, "let ", " = coopLoad");
-            let at = between(trimmed, "(&", "], ");
-            let from = Fragment::at(src, at, between(trimmed, "], ", ");"), true);
-            let element = from.element("e / 16u", "e % 16u");
-            out.push_str(&format!("  var {name} = array<f32, 256>();\n"));
-            out.push_str(&format!(
-                "  for (var e = 0u; e < 256u; e++) {{ {name}[e] = f32({element}); }}\n"
-            ));
-            let copy = Fragment {
-                array: name,
-                vec4s: false,
-                first: "0u",
-                stride: "16u",
-                row_major: true,
-            };
-            fragments.insert(name, copy);
         } else if trimmed.starts_with("let fa") || trimmed.starts_with("let fb") {
             let name = between(trimmed, "let ", " = coopLoad");
             let fragment = Fragment::at(

@@ -7,7 +7,7 @@ enable wgpu_cooperative_matrix;
 // tile and not the rows: each makes the scores of all rows with 16 of the keys, then a quarter of
 // the columns of all outputs. So a matrix of keys or values comes from the f16 cache once for 32
 // rows; the kernel of a page and a row reads it once for every row. The queries stand in workgroup
-// memory: in registers they would leave a core room for a few workgroups only.
+// memory.
 
 @group(0) @binding(0) var<storage, read> pc_q: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> pc_k: array<f16>;

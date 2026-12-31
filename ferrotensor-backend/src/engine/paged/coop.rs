@@ -157,7 +157,7 @@ mod tests {
             let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
             engine.coop.as_mut().unwrap().flash = Some(flash);
         }
-        engine.small_m_max_bytes = 48 << 10;
+        engine.small_m_max_bytes = 45_056;
         if matches!(ctx.profile.coop_geometry, CoopGeometry::Tile8x8) {
             assert!(engine.paged_coop_kernel(ctx, 128).is_none());
             return None;
@@ -173,15 +173,16 @@ mod tests {
             return;
         };
         for (kv_heads, d, window) in [(2, 128, None), (4, 64, None), (1, 128, Some(200))] {
-            // Long spans, one of them past a workgroup, between and beside short ones.
-            let sizes = [(5, 1, 1), (300, 70, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
+            // Long spans, one of three workgroups, the last with 23 rows, between and beside short
+            // ones.
+            let sizes = [(5, 1, 1), (290, 87, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
             let places: Vec<u32> = (1..9).rev().collect();
             let mut left = &places[..];
             let spans = sizes.map(|(position, rows, count)| {
                 let (pages, others) = left.split_at(count);
                 left = others;
                 // Behind a window the first pages of a sequence are gone.
-                let first_page = window.filter(|_| rows == 70).map_or(0, |_| 2);
+                let first_page = window.filter(|_| rows == 87).map_or(0, |_| 2);
                 PagedSpan {
                     position: position + first_page * PAGE,
                     rows,
@@ -200,10 +201,10 @@ mod tests {
             let size = shape.iter().product();
             let half = |step| {
                 let mut data = waves(size, step, 2.0);
-                // What no row sees of the first and the last page of the 70 rows.
+                // What no row sees of the first and the last page of the 87 rows.
                 let stale = |i: usize| match (i / (kv_heads * PAGE * d), i / d % PAGE) {
-                    (7, at) => window.is_some() && at < 556 - 199 - 256,
-                    (5, at) => at >= 370 - 256,
+                    (7, at) => window.is_some() && at < 546 - 199 - 256,
+                    (5, at) => at >= 377 - 256,
                     _ => false,
                 };
                 let left = data.iter_mut().enumerate().filter(|(i, _)| stale(*i));
@@ -212,7 +213,7 @@ mod tests {
             };
             let (k, v) = (half(1.7), half(2.3));
             let attend = |rows: &PagedRows, q: &[f32]| {
-                let q = UnifiedTensor::new(&ctx, q, &[136, 4, d]);
+                let q = UnifiedTensor::new(&ctx, q, &[153, 4, d]);
                 let out = UnifiedTensor::zeros(&ctx, &q.shape);
                 let before = engine.coop_dispatches();
                 let done = engine.paged_attention(&ctx, rows, &q, (&k, &v, kv_heads), &out);
@@ -221,7 +222,7 @@ mod tests {
                 (out, engine.coop_dispatches() - before)
             };
             // Large scores, which a query rounded to f16 would move.
-            let mut q = waves(136 * 4 * d, 0.9, 9.0);
+            let mut q = waves(153 * 4 * d, 0.9, 9.0);
             let (want, none) = attend(&others, &q);
             let before = ctx.gpu_counters().dispatches;
             let (got, ran) = attend(&rows, &q);
@@ -234,7 +235,7 @@ mod tests {
             let worst = off.fold(0.0, f32::max);
             assert!(worst > 0.0 && worst < 1e-5, "{d} {window:?}: {worst}");
 
-            // A query outside of f16, in the third of the 70 rows, is counted and leaves a mark.
+            // A query outside of f16, in the third of the 87 rows, is counted and leaves a mark.
             // The step again, without the cooperative kernels, gives what other cards get.
             q[3 * 4 * d + 9] = 70_000.0;
             let overflows = || pollster::block_on(engine.coop_f16_overflows(&ctx)).unwrap();
@@ -246,7 +247,7 @@ mod tests {
             assert_eq!(again, attend(&others, &q).0);
             engine.set_flash_coop(true);
         }
-        engine.small_m_max_bytes = 32 << 10;
+        engine.small_m_max_bytes = 45_055;
         assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
     }
 
