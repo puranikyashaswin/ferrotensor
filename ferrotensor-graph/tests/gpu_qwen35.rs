@@ -15,6 +15,7 @@
 mod common;
 #[path = "../../ferrotensor-backend/tests/support/mod.rs"]
 mod support;
+mod texts;
 
 use common::Gpu;
 use ferrotensor_backend::q4::Q4Group;
@@ -31,6 +32,10 @@ use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use texts::{
+    assert_near, cache, expected, logits, on_each_product, side_by_side_and_from_kept_places,
+    the_last_row_or_none_as_asked, F32_BOUND, TOKENS, VOCAB,
+};
 
 /// The model of `dir`, made by `build` with a builder and the settings of the family.
 fn try_build(
@@ -118,111 +123,6 @@ fn decoded_from_8_bits(dir: &Path) -> common::TempDir {
     })
 }
 
-/// What the script wrote for a reduced model.
-struct Expected {
-    /// Three texts. The second has nothing in common with the first, and the third starts
-    /// with [`SHARED`] tokens of the first.
-    ids: Vec<Vec<u32>>,
-    /// The logits of every token of each, `[tokens, VOCAB]`.
-    logits: Vec<Vec<f64>>,
-    /// The same with every key and value rounded to f16.
-    logits_f16_cache: Vec<Vec<f64>>,
-    /// Those of the first text with the weights that 4 bits decode to.
-    logits_q4: Vec<f64>,
-}
-
-/// Tokens of a text of the script, and those that the third shares with the first.
-const TOKENS: usize = 300;
-const SHARED: usize = 140;
-/// The vocabulary of the reduced models.
-const VOCAB: usize = 300;
-
-fn expected(dir: &Path) -> Expected {
-    let bytes = std::fs::read(dir.join("expected.safetensors")).unwrap();
-    let file = SafeTensors::deserialize(&bytes).unwrap();
-    let words = |name: &str| {
-        file.tensor(name)
-            .unwrap()
-            .data()
-            .as_chunks::<8>()
-            .0
-            .to_vec()
-    };
-    let values =
-        |name: &str| -> Vec<f64> { words(name).into_iter().map(f64::from_le_bytes).collect() };
-    let ids = words("ids").into_iter().map(i64::from_le_bytes);
-    let ids: Vec<u32> = ids.map(|id| id as u32).collect();
-    let texts = |name: &str| -> Vec<Vec<f64>> {
-        let all = values(name);
-        all.chunks(TOKENS * VOCAB).map(<[f64]>::to_vec).collect()
-    };
-    Expected {
-        ids: ids.chunks(TOKENS).map(<[u32]>::to_vec).collect(),
-        logits: texts("logits"),
-        logits_f16_cache: texts("logits_f16_cache"),
-        logits_q4: values("logits_q4"),
-    }
-}
-
-fn cache(gpu: &Gpu, model: &Qwen35Model, dtype: DType) -> Conversations {
-    let limits = CacheLimits {
-        bytes: 64 << 20,
-        context: TOKENS,
-        chunk: TOKENS,
-        dtype,
-        max_states: None,
-    };
-    Conversations::new(model, &gpu.engine, limits).unwrap()
-}
-
-/// The logits of every token of `ids`, run in steps of `chunk`.
-fn logits(gpu: &Gpu, model: &Qwen35Model, ids: &[u32], chunk: usize) -> Vec<f32> {
-    let mut cache = cache(gpu, model, DType::FP32);
-    let mut sequence = cache.begin(&gpu.engine, ids, ids.len()).unwrap().sequence;
-    let mut all = Vec::new();
-    for ids in ids.chunks(chunk) {
-        let mut parts = [Part {
-            sequence: &mut sequence,
-            ids,
-            logits: Wanted::All,
-        }];
-        let logits = cache.run(model, &gpu.engine, &mut parts).unwrap().unwrap();
-        all.extend(pollster::block_on(logits.data.to_vec(&gpu.ctx)).unwrap());
-        cache.advance(&mut sequence, ids).unwrap();
-    }
-    all
-}
-
-/// The largest error of `got` over the largest value of `want`, which is less than `bound`.
-fn assert_near(label: &str, got: &[f32], want: &[f64], bound: f64) {
-    let rel = support::max_rel_diff_f64(got, want, 1e-12);
-    eprintln!("{label}: rel {rel:.2e}, bound {bound:.2e}");
-    assert!(rel < bound, "{label}: rel {rel:.2e} >= {bound:.2e}");
-}
-
-/// The largest error on the f32 kernels, over the largest logit. The library in f32 is up
-/// to 1.6e-6 off its own f64 logits for these models.
-const F32_BOUND: f64 = 1e-5;
-
-/// The same with products of f16-rounded operands, as for the other families. The library
-/// moves by up to 6.6e-4 when it rounds them.
-const F16_BOUND: f64 = 5e-3;
-
-/// Runs `test` on the f32 kernels, and where the device has cooperative matrices again on
-/// those, each time with the bound that holds there.
-fn on_each_product(gpu: &Gpu, test: impl Fn(&str, f64)) {
-    gpu.engine.enable_inference_coop_quant();
-    let cooperative = gpu.engine.coop_matmul_active();
-    gpu.engine.set_coop_routed(false);
-    test("f32 products", F32_BOUND);
-    if cooperative {
-        gpu.engine.set_coop_routed(true);
-        test("f16 cooperative products", F16_BOUND);
-    }
-    // For the next model.
-    gpu.engine.set_coop_routed(cooperative);
-}
-
 fn fixtures() -> Option<Vec<PathBuf>> {
     support::fixture_dirs("FERROTENSOR_QWEN35_TINY_FIXTURE")
 }
@@ -302,55 +202,6 @@ fn routers_and_steering_projections_stay_in_f32() {
     }
 }
 
-/// A cache with texts of the script in it, held to the reference.
-struct Talks<'a> {
-    gpu: &'a Gpu,
-    model: &'a Qwen35Model,
-    ids: &'a [Vec<u32>],
-    want: &'a [Vec<f64>],
-    cache: Conversations,
-    label: String,
-    bound: f64,
-}
-
-impl Talks<'_> {
-    /// Starts the text `text`, of which the cache has the first `kept` tokens.
-    fn begin(&mut self, text: usize, kept: usize) -> Sequence {
-        let ids = &self.ids[text];
-        let begin = self.cache.begin(&self.gpu.engine, ids, TOKENS).unwrap();
-        assert_eq!(begin.sequence.len(), kept, "{}, text {text}", self.label);
-        begin.sequence
-    }
-
-    /// Runs the next tokens of each text of `parts` in one step, as many as its number
-    /// says, and holds all their logits to the reference.
-    fn step(&mut self, parts: &mut [(usize, &mut Sequence, usize)]) {
-        let (mut ids, mut want, mut label) = (Vec::new(), Vec::new(), self.label.clone());
-        for (text, sequence, rows) in &*parts {
-            let (from, to) = (sequence.len(), sequence.len() + rows);
-            ids.push(&self.ids[*text][from..to]);
-            want.extend_from_slice(&self.want[*text][from * VOCAB..to * VOCAB]);
-            label += &format!(", text {text} {from}..{to}");
-        }
-        let mut run: Vec<Part<'_>> = parts
-            .iter_mut()
-            .zip(&ids)
-            .map(|((_, sequence, _), ids)| Part {
-                sequence,
-                ids,
-                logits: Wanted::All,
-            })
-            .collect();
-        let engine = &self.gpu.engine;
-        let out = self.cache.run(self.model, engine, &mut run).unwrap();
-        let got = pollster::block_on(out.unwrap().data.to_vec(&self.gpu.ctx)).unwrap();
-        for ((_, sequence, _), ids) in parts.iter_mut().zip(&ids) {
-            self.cache.advance(sequence, ids).unwrap();
-        }
-        assert_near(&label, &got, &want, self.bound);
-    }
-}
-
 #[test]
 #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
 fn texts_side_by_side_and_from_kept_places_give_what_the_reference_gives() {
@@ -361,48 +212,21 @@ fn texts_side_by_side_and_from_kept_places_give_what_the_reference_gives() {
     gpu.engine.set_coop_routed(false);
     for dir in dirs {
         let (want, model) = (expected(&dir), load(&gpu, &dir, DType::FP32));
-        let stateful = !model.state_shapes().is_empty();
-        for (dtype, logits, bound) in [
-            (DType::FP32, &want.logits, F32_BOUND),
-            // A key between two f16 can go to the other one here than in f64.
-            (DType::FP16, &want.logits_f16_cache, 5e-5),
-        ] {
-            let mut talks = Talks {
-                gpu: &gpu,
-                model: &model,
-                ids: &want.ids,
-                want: logits,
-                cache: cache(&gpu, &model, dtype),
-                label: format!("{}, {dtype:?} cache", dir.display()),
-                bound,
-            };
-            let (mut a, mut b) = (talks.begin(0, 0), talks.begin(1, 0));
-            // Unequal parts, the texts in the other order, one token each, and each alone.
-            talks.step(&mut [(0, &mut a, 100), (1, &mut b, 1)]);
-            talks.step(&mut [(1, &mut b, 50), (0, &mut a, 1)]);
-            talks.step(&mut [(0, &mut a, 1), (1, &mut b, 1)]);
-            talks.step(&mut [(1, &mut b, 60)]);
-            talks.step(&mut [(0, &mut a, 98)]);
-            // The next turn of the first text goes on after its 200 tokens.
-            talks.cache.keep(&gpu.engine, &a);
-            talks.cache.finish(a);
-            let mut a = talks.begin(0, 200);
-            // A state cannot go back to where the third text parts from the first, so that
-            // one starts anew and leaves a state there.
-            let mut c = talks.begin(2, if stateful { 0 } else { SHARED });
-            if stateful {
-                talks.step(&mut [(0, &mut a, 50), (1, &mut b, 88), (2, &mut c, SHARED)]);
-            } else {
-                talks.step(&mut [(0, &mut a, 50), (1, &mut b, 88)]);
-            }
-            talks.cache.keep_branch(&gpu.engine, &c);
-            talks.cache.keep(&gpu.engine, &b);
-            talks.cache.finish(b);
-            talks.step(&mut [(2, &mut c, 30), (0, &mut a, 50)]);
-            talks.cache.finish(a);
-            let (mut b, mut d) = (talks.begin(1, 200), talks.begin(2, SHARED));
-            talks.step(&mut [(1, &mut b, 100), (2, &mut d, 160), (2, &mut c, 130)]);
-        }
+        side_by_side_and_from_kept_places(&gpu, &model, &want, &dir.display().to_string());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn a_step_gives_the_last_row_or_none_as_its_parts_ask() {
+    let Some(dirs) = fixtures() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    for dir in dirs {
+        let (want, model) = (expected(&dir), load(&gpu, &dir, DType::FP32));
+        the_last_row_or_none_as_asked(&gpu, &model, &want, &dir.display().to_string());
     }
 }
 
@@ -516,57 +340,6 @@ fn logits_that_no_buffer_holds_are_refused() {
     let refused = cache.run(&model, &gpu.engine, &mut parts);
     let err = refused.expect_err("the logits are larger than a buffer");
     assert!(err.contains("one buffer of this device"), "{err}");
-}
-
-#[test]
-#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
-fn a_step_gives_the_last_row_or_none_as_its_parts_ask() {
-    let Some(dirs) = fixtures() else {
-        return;
-    };
-    let gpu = common::gpu();
-    gpu.engine.set_coop_routed(false);
-    for dir in dirs {
-        let (want, model) = (expected(&dir), load(&gpu, &dir, DType::FP32));
-        let mut cache = cache(&gpu, &model, DType::FP32);
-        let [mut a, mut b] = [0, 1].map(|text| {
-            let begin = cache.begin(&gpu.engine, &want.ids[text], TOKENS);
-            begin.unwrap().sequence
-        });
-        // The tokens of each text in a step, and whether it asks for its last row. A step
-        // without any gives nothing, before the first token and between two others.
-        for [of_a, of_b] in [
-            [(0, true), (0, false)],
-            [(50, false), (20, false)],
-            [(1, false), (30, true)],
-            [(0, true), (0, true)],
-            [(0, true), (7, true)],
-            [(40, true), (1, true)],
-        ] {
-            let (mut parts, mut last) = (Vec::new(), Vec::new());
-            for (text, sequence, (rows, asks)) in [(0, &mut a, of_a), (1, &mut b, of_b)] {
-                let end = sequence.len() + rows;
-                if asks && rows > 0 {
-                    last.extend_from_slice(&want.logits[text][(end - 1) * VOCAB..end * VOCAB]);
-                }
-                parts.push(Part {
-                    ids: &want.ids[text][sequence.len()..end],
-                    sequence,
-                    logits: if asks { Wanted::Last } else { Wanted::None },
-                });
-            }
-            let out = cache.run(&model, &gpu.engine, &mut parts).unwrap();
-            for part in parts {
-                cache.advance(part.sequence, part.ids).unwrap();
-            }
-            assert_eq!(out.is_some(), !last.is_empty());
-            if let Some(out) = out {
-                let got = pollster::block_on(out.data.to_vec(&gpu.ctx)).unwrap();
-                let label = format!("{}, {of_a:?} and {of_b:?}", dir.display());
-                assert_near(&label, &got, &last, F32_BOUND);
-            }
-        }
-    }
 }
 
 #[test]
