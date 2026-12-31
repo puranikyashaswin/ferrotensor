@@ -601,9 +601,8 @@ impl ComputeEngine {
     }
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
-    /// that suits the shape and `b`'s storage, trying in order: the multi-row
-    /// matvec for 2 to 16 rows against a plainly stored weight (by default f16
-    /// on an H100 NVL, see `multirow::MultirowMode`), the
+    /// that suits the shape and `b`'s storage, trying in order: the
+    /// multi-row matvec for 2 to 16 rows (see `multirow::MultirowMode`), the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// `[N, K]` decode matvec for one row against a transposed f32 or f16

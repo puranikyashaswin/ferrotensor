@@ -180,9 +180,8 @@ impl DeviceProfile {
 
     /// True on the cards on which products of up to 16 rows were timed faster with
     /// more workgroups, when they run 16x16 cooperative matrices on Vulkan.
-    // 64 workgroups have 1 MiB of weights on the way: enough for the memory of an A10G
-    // (600 GB/s), where 256 narrow ones were 42% slower, and a fifth of what an H100 NVL
-    // (3,900 GB/s) can bring. The driver reports no memory speed: other cards stay as is.
+    // 64 workgroups have 1 MiB of weights on the way: enough for an A10G (600 GB/s), where
+    // more were slower, not for an H100 NVL (3,900). The driver reports no memory speed.
     #[doc(hidden)]
     pub fn fills_few_row_grids(&self) -> bool {
         matches!(self.backend, wgpu::Backend::Vulkan)
@@ -315,12 +314,9 @@ mod tests {
             DeviceProfile::from_parts(&i, f, &wgpu::Limits::default(), &[coop(16)], true)
                 .fills_few_row_grids()
         };
-        assert!(fills("NVIDIA H100 NVL", Vulkan, true));
-        assert!(
-            !fills("NVIDIA H100 NVL", Vulkan, false),
-            "matrices turned off"
-        );
-        assert!(!fills("NVIDIA H100 NVL", Dx12, true));
+        let timed = |(backend, on)| fills("NVIDIA H100 NVL", backend, on);
+        let got = [(Vulkan, true), (Vulkan, false), (Dx12, true)].map(timed);
+        assert_eq!(got, [true, false, false]);
         for other in ["NVIDIA A10G", "NVIDIA H100 PCIe", "NVIDIA GeForce RTX 4090"] {
             assert!(!fills(other, Vulkan, true), "{other}");
         }

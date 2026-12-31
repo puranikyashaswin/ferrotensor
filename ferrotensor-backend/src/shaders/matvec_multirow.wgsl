@@ -20,7 +20,7 @@
 //
 // The rows of x are read from global memory as vec4. The LANES threads of
 // one slice read the same four values, which the cache serves to all of them.
-// MR is a compile-time bound (2, 4, 8, 12 or 16); M, in the params, is the
+// MR is a compile-time bound (2, 8 or 16); M, in the params, is the
 // real count. A row at or past M loads zeros and is never stored.
 //
 // The slices of a column are added in workgroup memory, one row of x at a

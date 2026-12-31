@@ -29,8 +29,7 @@ pub(super) const MAX_ROWS: u32 = 8;
 const MIN_GROUPS: u32 = 64;
 
 /// As [`MIN_GROUPS`], for f16 on a card that fills few-row grids.
-// On an H100 NVL (31 December 2026) one row of 4096 x 4096 took 41, 26 and 20 us with
-// 64, 128 and 256 workgroups, and six rows on the multi-row kernel 69, 43 and 29 us.
+// One row of 4096 x 4096 took an H100 NVL 41, 26 and 20 us with 64, 128 and 256 workgroups.
 const FILL_GROUPS: u32 = 256;
 
 /// The shape of one variant of the kernel.
@@ -152,8 +151,7 @@ impl DecodeMode {
 }
 
 /// The tile `Auto` gives a decode product with `n` columns and a `dtype`
-/// weight in `mode`, or `None` for the single-pass kernel; `fill` as for
-/// [`wide_tile`].
+/// weight in `mode`, or `None` for the single-pass kernel; `fill`: [`wide_tile`].
 pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32, fill: bool) -> Option<Tile> {
     match mode {
         DecodeMode::Single => None,
@@ -162,12 +160,11 @@ pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32, fill: bool) -> O
 }
 
 /// The tile the wide heuristic gives a decode product with `n` columns and a
-/// `dtype` weight, or `None` for the single-pass kernel. `fill` is whether the
-/// device [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
+/// `dtype` weight, or `None` for the single-pass kernel.
+/// `fill`: the device [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
 // The widest tile whose grid has MIN_GROUPS workgroups, 64 columns before 32.
 // A narrower product keeps the 16-column kernel, which has the most
-// workgroups. With `fill`, 64 and 32 columns need FILL_GROUPS and 16 follow.
-// An f32 row is twice the bytes of an f16 row, so it loads 4 rows
+// workgroups. An f32 row is twice the bytes of an f16 row, so it loads 4 rows
 // per step where f16 loads 8, for the same bytes in flight.
 pub(super) fn wide_tile(dtype: DType, n: u32, fill: bool) -> Option<Tile> {
     let rows = match dtype {
@@ -175,15 +172,14 @@ pub(super) fn wide_tile(dtype: DType, n: u32, fill: bool) -> Option<Tile> {
         DType::FP32 => 4,
         DType::Q4 | DType::Q8 => return None,
     };
-    let tiles: &[(u32, u32)] = if fill && dtype == DType::FP16 {
-        &[(64, FILL_GROUPS), (32, FILL_GROUPS), (16, MIN_GROUPS)]
-    } else {
-        &[(64, MIN_GROUPS), (32, MIN_GROUPS)]
-    };
-    tiles
-        .iter()
-        .find(|&&(cols, groups)| n.div_ceil(cols) >= groups)
-        .map(|&(cols, _)| Tile { cols, rows })
+    // With `fill`, 64 and 32 columns need FILL_GROUPS, and 16 columns follow.
+    let fill = fill && dtype == DType::FP16;
+    let wide = if fill { FILL_GROUPS } else { MIN_GROUPS };
+    let narrow = if fill { MIN_GROUPS } else { u32::MAX };
+    [(64, wide), (32, wide), (16, narrow)]
+        .into_iter()
+        .find(|&(cols, groups)| n.div_ceil(cols) >= groups)
+        .map(|(cols, _)| Tile { cols, rows })
 }
 
 /// The tile `Auto` gives an f16 decode product on Metal, or `None` for the
@@ -548,8 +544,7 @@ mod tests {
         let cols = |n| wide_tile(DType::FP16, n, true).map_or(0, |t| t.cols);
         assert_eq!([1008, 1016, 8160].map(cols), [0, 16, 16]);
         assert_eq!([8168, 16_320, 16_328].map(cols), [32, 32, 64]);
-        let f32_tile = |fill| wide_tile(DType::FP32, 4096, fill);
-        assert_eq!(f32_tile(true), f32_tile(false));
+        assert_eq!(wide_tile(DType::FP32, 1016, true), None);
     }
 
     #[test]

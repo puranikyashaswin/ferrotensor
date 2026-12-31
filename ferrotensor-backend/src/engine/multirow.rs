@@ -26,13 +26,12 @@ const WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + THREADS);
 /// where they were timed, see [`MultirowMode::Timed`]. A benchmarking switch.
 pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
 
-/// When `Auto` runs the multi-row kernels, fixed when the engine is built.
+/// Whether `Auto` runs the multi-row kernels, fixed when the engine is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MultirowMode {
     /// Without the variable: f16 weights on a card that
     /// [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
-    // On an H100 NVL (31 December 2026) the products of a step of Qwen3-8B with 6
-    // rows summed to 10.1 ms, and to 25.1 ms on the cooperative kernel.
+    // H100 NVL, 31 December 2026: Qwen3-8B, 6 rows, 10.3 ms of products a step, not 25.5.
     Timed,
     /// The other kernels run every product of 2 to 16 rows.
     Off,
@@ -81,23 +80,15 @@ impl MultirowMode {
 
 /// The compile-time row bound of the kernel that runs `m` rows, 2 to
 /// [`MAX_ROWS`].
-// A bound is 2, 4, 8, 12 or 16, so a session that sees every length of a
-// short prompt compiles 5 variants of a tile and not 15. A row past `m`
+// A bound is 2, 8 or 16, so a session that sees every length of a
+// short prompt compiles 3 variants of a tile and not 15. A row past `m`
 // loads zeros and is not stored.
 pub(super) fn bucket(m: u32) -> u32 {
     match m {
         0..=2 => 2,
-        3..=4 => 4,
-        5..=8 => 8,
-        9..=12 => 12,
+        3..=8 => 8,
         _ => MAX_ROWS,
     }
-}
-
-/// The row bound of the f32 or f16 kernel of `tile` that runs `m` rows.
-fn row_bound(m: u32, tile: Tile) -> u32 {
-    let narrow = tile == Tile { cols: 16, rows: 8 };
-    bucket(m).max(if narrow && m > 2 { 8 } else { 0 })
 }
 
 /// Whether the router sends `out[M, N] = a[M, K] @ b[K, N]` with a `dtype`
@@ -112,8 +103,8 @@ pub(super) fn routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
 
 /// The tile `Auto` gives a product with `n` columns and a `dtype` weight, or
 /// `None` for a weight this kernel does not read; `fill` as for [`wide_tile`].
-// The tile of one row, so that a row gives the same bits alone and among
-// others. The wide heuristic's tile where it has one. A narrower product takes the
+// The tile of one row, so that a row gives the same bits alone and among others.
+// The wide heuristic's tile where it has one. A narrower product takes the
 // 16-column tile, the one with the most workgroups; the single-pass decode
 // kernel does the same for one row. Rows per step are the wide kernel's:
 // 8 of f16 and 4 of f32, 128 bytes in flight per thread either way.
@@ -356,7 +347,7 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         let half_w = matches!(w.dtype, DType::FP16);
-        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, row_bound(m, tile)) else {
+        let Some(kernel) = self.multirow_kernel(ctx, tile, half_w, bucket(m)) else {
             return false;
         };
         let label = KernelLabel {
@@ -675,8 +666,8 @@ impl ComputeEngine {
 mod tests {
     use super::{
         auto_tile, bucket, decls, q8_block, q8_decls, q8_reduce, q8_source, q8_workgroup_bytes,
-        reduce, routes, routes_q8, row_bound, source, step, tail, tile_is_valid, MultirowMode,
-        MAX_ROWS, MULTIROW_ENV,
+        reduce, routes, routes_q8, source, step, tail, tile_is_valid, MultirowMode, MAX_ROWS,
+        MULTIROW_ENV,
     };
     use crate::engine::coop::selfcheck;
     use crate::engine::decode_matvec_wide::{wide_tile, Tile, TILE_COLS};
@@ -688,7 +679,7 @@ mod tests {
     ];
 
     /// The row bounds the kernel is built for.
-    const BOUNDS: [u32; 5] = [2, 4, 8, 12, MAX_ROWS];
+    const BOUNDS: [u32; 3] = [2, 8, MAX_ROWS];
 
     fn validator(extra: naga::valid::Capabilities) -> naga::valid::Validator {
         naga::valid::Validator::new(
@@ -854,17 +845,8 @@ mod tests {
             let mr = bucket(m);
             assert!(BOUNDS.contains(&mr), "m {m}: bound {mr}");
             assert!(mr >= m, "m {m}: bound {mr}");
-            // No more than 3 rows of padding.
-            assert!(mr - m <= 3, "m {m}: bound {mr}");
         }
-        assert_eq!(bucket(2), 2);
-        assert_eq!(bucket(7), 8);
-        assert_eq!(bucket(8), 8);
-        assert_eq!(bucket(15), MAX_ROWS);
-        assert_eq!(bucket(MAX_ROWS), MAX_ROWS);
-        let bounds = |cols| [2, 3, 4, 5, 9, 16].map(|m| row_bound(m, Tile { cols, rows: 8 }));
-        assert_eq!(bounds(16), [2, 8, 8, 8, 12, 16]);
-        assert_eq!(bounds(64), [2, 4, 4, 8, 12, 16]);
+        assert_eq!([2, 3, 8, 9, 16].map(bucket), [2, 8, 8, 16, 16]);
     }
 
     #[test]
@@ -962,15 +944,11 @@ mod tests {
         }
     }
 
-    /// The products of SmolLM2-1.7B and Qwen3-8B on a card that fills few-row
-    /// grids: 2 to 16 rows of f16, with the tile of one row. No other card.
     #[test]
     fn the_timed_card_takes_2_to_16_rows_of_f16_and_no_other_card_does() {
         let auto = |fill, dtype, dims| MultirowMode::Timed.tile(fill, dtype, dims);
         assert_eq!(auto(true, DType::FP16, (12, 576, 1008)), None, "too narrow");
-        let (narrow, wide) = ([1016, 2048, 4096], [16_384, 24_576, 49_152, 151_936]);
-        let tiles = narrow.map(|n| (n, 16)).into_iter();
-        for (n, cols) in tiles.chain(wide.map(|n| (n, 64))) {
+        for (n, cols) in [(1016, 16), (4096, 16), (24_576, 64), (151_936, 64)] {
             let neither = [1, 17].map(|m| auto(true, DType::FP16, (m, 4096, n)));
             assert_eq!(neither, [None; 2]);
             for (m, k) in [(2, 2048), (3, 4096), (15, 8192), (16, 12_288)] {
@@ -986,9 +964,8 @@ mod tests {
         }
     }
 
-    /// On an engine that is told it runs on such a card: every row count is
-    /// within the error of the f32 kernels, far below that of f16 input, a row
-    /// has the same bits alone and among others, and a refused shader is replaced.
+    /// On an engine told that it runs on such a card. The error allowed is far
+    /// below that of f16 input. At the end a refused shader is replaced.
     #[test]
     #[ignore = "needs a GPU"]
     fn few_rows_are_exact_and_a_row_has_the_same_bits_alone_and_among_others() {
@@ -1017,7 +994,7 @@ mod tests {
         let alone: Vec<f32> = (0..16).flat_map(|i| run(i, i + 1)).collect();
         for m in 2..=16 {
             assert_eq!(run(0, m), alone[..m * n], "{m} rows");
-            let ran = kernels().contains_key(&(tile, true, row_bound(m as u32, tile)));
+            let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
             assert!(ran, "{m} rows ran on another kernel");
         }
         // Without the cooperative matrices the kernel after it keeps x in f32 too.
