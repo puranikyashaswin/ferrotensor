@@ -219,6 +219,8 @@ pub struct WgpuContext {
     /// submissions, from [`CLOCK_HOLD_ENV`] or
     /// [`hold_gpu_clock`](Self::hold_gpu_clock).
     clock_hold: OnceLock<ClockHold>,
+    /// The first and the largest block that wgpu's allocator was told to make.
+    pub(crate) block_sizes: std::ops::Range<u64>,
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -505,6 +507,7 @@ impl WgpuContext {
         let required_features = timing_mode
             .map_or(wgpu::Features::empty(), KernelTimingMode::features)
             | crate::adapters::optional_features(&adapter);
+        let block_sizes = crate::allocator_view::block_sizes_from_env();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Ferrotensor Device"),
@@ -515,8 +518,7 @@ impl WgpuContext {
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
                 memory_hints: wgpu::MemoryHints::Manual {
-                    suballocated_device_memory_block_size:
-                        crate::allocator_view::block_sizes_from_env(),
+                    suballocated_device_memory_block_size: block_sizes.clone(),
                 },
                 ..Default::default()
             })
@@ -566,6 +568,7 @@ impl WgpuContext {
             immediates,
             profile,
             clock_hold,
+            block_sizes,
         };
         if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
             context.pin_buffers(PinOptions::default());

@@ -84,15 +84,20 @@ impl MemPlan {
 }
 
 /// Bytes the allocator takes for a cache of `n` positions, of so many bytes in each layer. As many
-/// whole buffers as fit share a `block`, or the half that memory the host can see gets.
+/// whole buffers of a size as fit share a `block`, or the half that memory the host can see gets.
 fn solo_held(layers: &[u64], block: u64, n: usize) -> u64 {
-    let share = |one: u64, block: u64| match block / (one + ADDED_BY_DRIVER) {
-        0 => one.max(block),
-        fit => block.div_ceil(fit),
+    let of = |block: u64| {
+        let alike = layers.chunk_by(|a, b| a == b).filter(|_| n > 0);
+        let held = alike.map(|alike| {
+            let (one, buffers) = (alike[0] / 2 * n as u64, 2 * alike.len() as u64);
+            match block / (one + ADDED_BY_DRIVER) {
+                0 => buffers * one.max(block),
+                fit => buffers.div_ceil(fit) * block,
+            }
+        });
+        held.sum::<u64>()
     };
-    let buffers = layers.iter().filter(|_| n > 0).map(|l| l / 2 * n as u64);
-    let held = buffers.map(|one| 2 * share(one, block).max(share(one, block / 2)));
-    held.sum()
+    of(block).max(of(block / 2))
 }
 
 /// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
@@ -108,7 +113,7 @@ fn plan_memory(
     assumed: bool,
 ) -> MemPlan {
     let max_solo = held(ctx);
-    let sizes = || (0..=ctx).step_by(PAGE);
+    let sizes = || (0..ctx).step_by(PAGE).chain([ctx]);
     let fits = |bytes| sizes().take_while(|&n| held(n) <= bytes).last();
     let rem = free.saturating_sub(weights + copies);
     let reserve = (768 * MIB).min(rem / 4);
@@ -157,7 +162,8 @@ fn open_cache(
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
     let (eng, g) = (&base.engine, &base.ctx);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
-    let layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
+    let mut layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
+    layers.sort_unstable();
     let (copies, block) = (model.paged_split_copy_bytes(), g.largest_block());
     let held = |n| solo_held(&layers, block, n);
     let plan = plan_memory(free, weights, copies, want, &held, ctx, shared, assumed);
@@ -494,6 +500,8 @@ struct TestCounters {
     solo_cached_tokens: AtomicUsize,
     prefix_reused: AtomicUsize,
     handoffs: AtomicUsize,
+    /// As on a card whose cooperative attention lacks the model's heads.
+    slow: AtomicBool,
 }
 
 struct Running {
@@ -632,15 +640,18 @@ impl<'a> Floor<'a> {
         }
     }
 
-    /// Whether the prompt of a client that is alone runs on the single cache. The pages take a
-    /// prompt of more than a piece in faster, unless they lack much more of it, or the attention
-    /// of the single cache is cooperative, which the pages have for no size of heads.
+    /// Whether the prompt of a client that is alone runs on the single cache. Where attention is
+    /// cooperative, but not for the model's heads, the pages take a prompt of more than a piece in
+    /// faster, unless they lack much more of it.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
-        let coop = |s: &LayerShape| self.base.engine.has_coop_attention(s.head_dim);
+        let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
+        let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
+        #[cfg(test)]
+        let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
         let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
-        here <= self.cache.limits().chunk
+        !slow
+            || here <= self.cache.limits().chunk
             || SINGLE_COSTS * here < prompt.len() - self.cache.book().kept_tokens(prompt)
-            || self.model.layer_shapes().is_ok_and(|s| s.iter().all(coop))
     }
 
     fn run_solo(
@@ -1208,6 +1219,13 @@ mod tests {
             assert_eq!((p.solo_pos, p.solo), planned, "{n}");
             assert!(p.total() <= 40 << 30 && p.solo <= n * 147_456);
         }
+        // Ten buffers of 10 MiB fill four of the half blocks, of 17 MiB ten.
+        let held_by_ten = |n| solo_held(&[4096; 5], 64 * MIB, n) / MIB;
+        assert_eq!((held_by_ten(5120), held_by_ten(8704)), (128, 320));
+        for ctx in [100, 4000] {
+            let p = plan_memory(40 << 30, 0, 0, None, &held, ctx, false, false);
+            assert_eq!((p.solo_pos, p.solo_pos_without_pages), (ctx, ctx));
+        }
     }
 
     #[test]
@@ -1215,9 +1233,13 @@ mod tests {
     fn a_single_cache_takes_no_more_than_its_plan() {
         let (base, model) = tiny_model("blocks");
         let tok = solo_tok(&model.layer_shapes().unwrap(), false, |_| false);
+        if base.ctx.allocator_view().is_none() {
+            assert!(!base.ctx.adapter_info().contains("Vulkan"));
+            return eprintln!("skipped: the allocator gives no report here");
+        }
         let taken = || {
             base.ctx.synchronize();
-            let view = base.ctx.allocator_view().unwrap_or_default();
+            let view = base.ctx.allocator_view().unwrap();
             view.reserved_bytes - view.empty_block_bytes
         };
         // First while the few weights leave the blocks small, then after they have grown.
@@ -1412,6 +1434,7 @@ mod tests {
     fn a_client_alone_misses_at_most_a_piece_in_the_single_cache() {
         // A piece is 64 tokens here. The template takes 50, 33 of them after the message.
         let ask = |s: &TestServer, n| {
+            s.counters.slow.store(n != 78, Relaxed);
             let said = content(&exchange(s.addr, &"za".repeat(140)[..n], 12).1);
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
@@ -1427,6 +1450,8 @@ mod tests {
         assert!(ask(&start("long"), 15).1 && !ask(&jump, 14).1 && !ask(&jump, 45).1);
         assert_eq!(ask(&jump, 77), (alone[4].0.clone(), true));
         assert_ne!(alone[4].0, alone[0].0);
+        // 78 is asked as on any other card, where nothing changes.
+        assert!(!ask(&start("other"), 78).1);
     }
 
     #[test]

@@ -271,10 +271,10 @@ impl FlashCoop {
         }
     }
 
-    /// Whether the kernels take heads of `head_dim` values.
-    fn takes_heads_of(&self, head_dim: usize) -> bool {
+    /// Whether the kernels run, but not for heads of `head_dim` values.
+    fn lacks_heads_of(&self, head_dim: usize) -> bool {
         let on = self.enabled.load(Relaxed) && !self.all_wrong_in_calibration();
-        on && head_dim == HEAD_DIM as usize
+        on && head_dim != HEAD_DIM as usize
     }
 
     /// Whether every cooperative flash row size on this fragment was found wrong.
@@ -574,10 +574,10 @@ impl ComputeEngine {
             })
     }
 
-    /// Whether attention with heads of `head_dim` values has cooperative kernels here.
-    pub fn has_coop_attention(&self, head_dim: usize) -> bool {
+    /// Whether attention is cooperative here, but not for heads of `head_dim` values.
+    pub fn lacks_coop_attention(&self, head_dim: usize) -> bool {
         let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
-        flash.is_some_and(|flash| flash.takes_heads_of(head_dim))
+        flash.is_some_and(|flash| flash.lacks_heads_of(head_dim))
     }
 
     /// Whether a call of this shape runs on the cooperative kernels.
@@ -760,9 +760,9 @@ mod tests {
     #[test]
     fn the_kernels_take_heads_of_64_values_only() {
         let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
-        assert!(flash.takes_heads_of(64) && !flash.takes_heads_of(128));
+        assert!(flash.lacks_heads_of(128) && !flash.lacks_heads_of(64));
         let off = FlashCoop::new_with_env(Some("0"), None, Frag::Sixteen, None);
-        assert!(!off.takes_heads_of(64));
+        assert!(!off.lacks_heads_of(128));
     }
 
     #[test]

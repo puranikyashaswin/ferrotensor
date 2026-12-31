@@ -204,7 +204,7 @@ impl WgpuContext {
     /// of it. 0 where every buffer is by itself (Metal).
     pub fn largest_block(&self) -> u64 {
         let report = self.device.generate_allocator_report();
-        report.map_or(0, |_| block_sizes_from_env().end.clamp(4 * MIB, 256 * MIB))
+        report.map_or(0, |_| self.block_sizes.end.clamp(4 * MIB, 256 * MIB))
     }
 }
 
