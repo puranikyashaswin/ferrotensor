@@ -182,7 +182,7 @@ impl ComputeEngine {
 mod tests {
     use super::super::autotune_cache::{header_text, write_atomic};
     use super::super::loader::WeightKind;
-    use super::super::plan::{plan, plan_few_rows};
+    use super::super::plan::{plan, plan_timed};
     use super::super::selfcheck::{compare, keep, kept_answer, load, values, Verdict};
     use super::{judge, once, settle, Relaxed};
     use crate::engine::multirow::MultirowMode;
@@ -230,7 +230,7 @@ mod tests {
             if let Some(tile) = MultirowMode::Timed.tile(many, DType::FP16, (m, k, n)) {
                 return format!("multi-row {}", tile.cols);
             }
-            plan_few_rows((m, k, n), 160, many, |_| true).map_or("as before".into(), |c| {
+            plan_timed((m, k, n), 160, many, |_| true).map_or("as before".into(), |c| {
                 format!("{}x{} s{}", c.tile.bm, c.tile.bn, c.split)
             })
         };
@@ -247,6 +247,10 @@ mod tests {
             (17, ["32x256 s10", "32x256 s2", "as before"]),
             (32, ["32x256 s10", "32x256 s2", "as before"]),
             (33, ["as before"; 3]),
+            (307, ["as before"; 3]),
+            (308, ["128x256 s2", "128x256 s1", "as before"]),
+            (512, ["128x256 s2", "128x256 s1", "as before"]),
+            (1024, ["128x256 s1", "128x256 s1", "as before"]),
         ];
         let otherwise = [
             (1, ["as before"; 3]),
@@ -254,6 +258,7 @@ mod tests {
             (16, ["16x64 s5", "16x64 s1", "16x64 s3"]),
             (17, ["as before"; 3]),
             (32, ["as before"; 3]),
+            (512, ["as before"; 3]),
         ];
         let shapes = [(4096, 4096), (4096, 24_576), (576, 576)];
         let check = |answer: Option<bool>, rows: &[(u32, [&str; 3])]| {
@@ -266,9 +271,9 @@ mod tests {
         check(no, &otherwise);
         check(none, &otherwise);
         // From 1,016 columns on, and only where the tile fits the device.
-        let wide = |n| plan_few_rows((17, 896, n), 160, true, |_| true).is_some();
+        let wide = |n| plan_timed((17, 896, n), 160, true, |_| true).is_some();
         assert_eq!([1008, 1016, 16_384].map(wide), [false, true, false]);
-        assert_eq!(plan_few_rows((2, 896, 896), 160, true, |_| false), None);
+        assert_eq!(plan_timed((2, 896, 896), 160, true, |_| false), None);
     }
 
     #[test]
@@ -292,7 +297,7 @@ mod tests {
         };
         // The router asks the rule for f16 weights on a discrete GPU, and only there.
         let coop = engine.coop.as_mut().expect("the kernels");
-        let few = Some(plan_few_rows((2, 1092, 1048), coop.target, false, |_| true));
+        let few = Some(plan_timed((2, 1092, 1048), coop.target, false, |_| true));
         for (tuned, weight, asks) in [
             (true, WeightKind::F16, true),
             (true, WeightKind::Q8, false),
@@ -302,11 +307,14 @@ mod tests {
             let got = coop.planned_for((2, 1092, 1048), (weight, false), false, |_| true);
             assert_eq!(Some(got) == few, asks, "tuned {tuned}, {weight:?}: {got:?}");
         }
+        coop.tuned = true;
+        // The tile of 309 rows needs more than software Vulkan allows, and runs there all the same.
+        coop.max_bytes = coop.max_bytes.max(48 << 10);
         // Neither K nor N is a whole number of any tile's steps or columns.
         let (k, n) = (1092, 1048);
         let w = UnifiedTensor::from_f32_as_f16(&ctx, &values(k * n, 1), &[k, n]);
         let halves = pollster::block_on(w.to_vec_widened(&ctx)).expect("weights");
-        for m in [2, 3, 9, 16, 17, 25, 32] {
+        for m in [2, 3, 9, 16, 17, 25, 32, 309] {
             let x = values(m * k, 2 + m as u64);
             let product = |x: &[f32]| -> Vec<f32> {
                 let term = |i: usize, r: usize| {
@@ -321,7 +329,7 @@ mod tests {
             let a = UnifiedTensor::new(&ctx, &x, &[m, k]);
             let dims = (m as u32, k as u32, n as u32);
             let any = |_| true;
-            let new = plan_few_rows(dims, 160, true, any).expect("a tile");
+            let new = plan_timed(dims, 160, true, any).expect("a tile");
             let before = plan(dims, false, (160, true), any).expect("a tile");
             let [new, before] = [new, before].map(|config| {
                 let out = UnifiedTensor::zeros(&ctx, &[m, n]);
@@ -335,15 +343,10 @@ mod tests {
                     )
                     .expect("the product");
                 let got = pollster::block_on(out.to_vec(&ctx)).expect("product");
-                let (off, _) = compare(&got, &of_rounded);
-                assert!(
-                    off < 2e-5,
-                    "{m} rows on {}: off by {off}",
-                    config.tile.name()
-                );
-                compare(&got, &exact).0
+                (compare(&got, &of_rounded).0, compare(&got, &exact).0)
             });
-            assert!(new <= before + 2e-5, "{m} rows: {new} and not {before}");
+            assert!(new.0 < 2e-5, "{m} rows: off by {}", new.0);
+            assert!(new.1 <= before.1 + 2e-5, "{m} rows: {new:?}, {before:?}");
         }
     }
 

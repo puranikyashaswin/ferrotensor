@@ -62,7 +62,7 @@ pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, plan_few_rows, plan_fused, plan_metal, plan_q4, split_k};
+use plan::{grid_fits, plan, plan_fused, plan_metal, plan_q4, plan_timed, split_k};
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -631,7 +631,7 @@ impl Coop {
         fits: impl Fn(CoopTile) -> bool,
     ) -> Option<CoopConfig> {
         if weight == WeightKind::F16 && self.tuned && self.frag == Frag::Sixteen {
-            let few = plan_few_rows(dims, self.target, many_groups, &fits);
+            let few = plan_timed(dims, self.target, many_groups, &fits);
             if few.is_some() {
                 return few;
             }
