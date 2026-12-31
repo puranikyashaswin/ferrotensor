@@ -8,6 +8,7 @@
 //! its sequence stands and where its pages are. One such table serves every layer
 //! with the same attention window.
 
+mod coop;
 mod shaders;
 
 pub use shaders::PAGE;
@@ -76,6 +77,8 @@ struct Pass {
     items: (u32, u32),
     /// Pages that the rows see, over all rows.
     slots: u32,
+    /// Whether these rows are of spans that the cooperative kernel takes.
+    long: bool,
 }
 
 /// Host metadata for one sequence span inside [`PagedRows`].
@@ -103,6 +106,8 @@ pub struct PagedRows {
     /// The rows and then the pages they see (see paged_attention.wgsl).
     table: UnifiedTensor,
     passes: Vec<Pass>,
+    /// The pages of the long spans, on a device with cooperative matrices.
+    long_pages: Option<UnifiedTensor>,
     /// Per-sequence spans as passed to [`Self::new`].
     spans: Vec<PagedRowSpan>,
 }
@@ -122,18 +127,21 @@ fn to_u32(n: usize) -> Result<u32, String> {
 
 /// The table for `spans`, whose rows see the `window` positions up to their own,
 /// or all when it is 0, in passes of at most `slots` pages over all rows, and
-/// at most `max_entries` total `[u32; 4]` rows+items entries.
+/// at most `max_entries` total `[u32; 4]` rows+items entries. Spans of `long` rows and more get
+/// passes of their own.
 fn table(
     spans: &[PagedSpan<'_>],
     window: usize,
     slots: usize,
     max_entries: usize,
+    long: usize,
 ) -> Result<Table, String> {
     let mut out = Table::default();
     let mut pass = Pass {
         rows: (0, 0),
         items: (0, 0),
         slots: 0,
+        long: false,
     };
     let check_entries = |rows_len: usize, items_len: usize| -> Result<(), String> {
         let total = rows_len
@@ -213,7 +221,8 @@ fn table(
         for r in 0..span.rows {
             let (begin, end) = seen(r)?;
             let pages = (end - 1) / PAGE - begin / PAGE + 1;
-            let full = (pass.slots as usize).saturating_add(pages) > slots.min(MAX_GROUPS);
+            let full = (pass.slots as usize).saturating_add(pages) > slots.min(MAX_GROUPS)
+                || pass.long != (span.rows >= long);
             if pass.rows.1 > 0 && full {
                 list(&mut out, (first, r))?;
                 pass.items.1 = to_u32(out.items.len())? - pass.items.0;
@@ -222,9 +231,11 @@ fn table(
                     rows: (to_u32(out.rows.len())?, 0),
                     items: (to_u32(out.items.len())?, 0),
                     slots: 0,
+                    long: false,
                 };
                 first = r;
             }
+            pass.long = span.rows >= long;
             if pages > MAX_GROUPS {
                 return Err(format!("a row sees {pages} pages, more than a grid has"));
             }
@@ -287,7 +298,21 @@ impl PagedRows {
     ) -> Result<Self, String> {
         let max_bind = ComputeEngine::storage_binding_limit(ctx);
         let max_entries = usize::try_from(max_bind / 16).unwrap_or(usize::MAX);
-        let table = table(spans, window.unwrap_or(0) as usize, slots, max_entries)?;
+        let coop = cfg!(test) || ctx.profile().coop_geometry == crate::CoopGeometry::Tile16x16;
+        let long = if coop { coop::MIN_ROWS } else { usize::MAX };
+        let table = table(
+            spans,
+            window.unwrap_or(0) as usize,
+            slots,
+            max_entries,
+            long,
+        )?;
+        let long: Vec<u32> = spans
+            .iter()
+            .filter(|s| s.rows >= long)
+            .flat_map(|s| s.pages)
+            .copied()
+            .collect();
         let rows = table.rows.len();
         if rows == 0 {
             return Err("a step has no rows".into());
@@ -337,6 +362,8 @@ impl PagedRows {
             places: UnifiedTensor::from_u32(ctx, &table.places, &[rows, 2]),
             table: UnifiedTensor::from_u32(ctx, &words, &[entries, 4]),
             passes,
+            long_pages: (!long.is_empty())
+                .then(|| UnifiedTensor::from_u32(ctx, &long, &[long.len()])),
             spans: host_spans,
         })
     }
@@ -414,6 +441,8 @@ pub(super) struct PagedKernels {
     rows: [OnceLock<Built<RowKernels>>; 2],
     /// For selected-key attention over an f32 or f16 paged cache.
     selected: [OnceLock<Built<SelectedKernels>>; 2],
+    /// The cooperative attention for long spans, by the values of a head.
+    coop: Mutex<HashMap<usize, Built<Kernel>>>,
 }
 
 impl ComputeEngine {
@@ -588,8 +617,11 @@ impl ComputeEngine {
             .ok_or_else(|| format!("kv_heads {kv_heads} * parts {parts} overflows u32"))?;
         let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
         // Validate every pass before recording any pass so a failure records nothing.
+        let coop = self
+            .paged_coop_kernel(ctx, head_dim)
+            .filter(|_| half && most.is_none());
         let mut planned = Vec::with_capacity(rows.passes.len());
-        for pass in &rows.passes {
+        for pass in rows.passes.iter().filter(|p| coop.is_none() || !p.long) {
             let slots = (pass.slots as usize).checked_mul(heads).ok_or_else(|| {
                 format!("paged attention slots overflow ({} * {heads})", pass.slots)
             })?;
@@ -649,7 +681,9 @@ impl ComputeEngine {
             ];
             self.run(ctx, &kernels.reduce, &reduce, groups);
         }
-        Ok(())
+        coop.map_or(Ok(()), |kernel| {
+            self.paged_coop_attention(ctx, &kernel, rows, [q, k, v, out], kv_heads_u32)
+        })
     }
 
     /// Attends a single query row `q` (`[1, heads * head_dim]`, f32) over `count`
@@ -1078,9 +1112,18 @@ fn check_selected_scratch_bytes(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        check_selected_scratch_bytes, check_workgroups, table, validate_paged_kv_shapes,
-        validate_selected_kv_shapes, PagedSpan, Pass, PAGE,
+        check_selected_scratch_bytes, check_workgroups, validate_paged_kv_shapes,
+        validate_selected_kv_shapes, PagedSpan, Pass, Table, PAGE,
     };
+
+    fn table(
+        s: &[PagedSpan<'_>],
+        window: usize,
+        slots: usize,
+        most: usize,
+    ) -> Result<Table, String> {
+        super::table(s, window, slots, most, 32)
+    }
 
     fn span(position: usize, rows: usize, first_page: usize, pages: &[u32]) -> PagedSpan<'_> {
         PagedSpan {
@@ -1118,7 +1161,8 @@ mod tests {
             [Pass {
                 rows: (0, 3),
                 items: (0, 6),
-                slots: 6
+                slots: 6,
+                long: false,
             }]
         );
     }
@@ -1138,6 +1182,7 @@ mod tests {
             let mut item = 0;
             for pass in &got.passes {
                 assert_eq!((pass.rows.0, pass.items.0), (row, item));
+                assert_eq!(pass.long, row < 40, "the first span has 40 rows");
                 (row, item) = (row + pass.rows.1, item + pass.items.1);
                 assert!(pass.slots as usize <= slots || pass.rows.1 == 1, "{pass:?}");
                 // Every page of every row stands once, with the slots side by side.

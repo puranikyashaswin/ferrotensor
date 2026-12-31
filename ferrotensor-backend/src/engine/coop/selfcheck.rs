@@ -19,6 +19,7 @@ use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
 use crate::adapters::CheckResult;
 use crate::engine::{ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, MatmulPath, RowPicks};
+use crate::engine::{PagedRows, PagedSpan, PAGE};
 use crate::q4::Q4Group;
 use crate::{ReadbackError, UnifiedTensor, WgpuContext};
 use std::path::{Path, PathBuf};
@@ -253,6 +254,48 @@ impl ComputeEngine {
         })
     }
 
+    /// Runs the cooperative attention over pages and the kernel it replaces on the same inputs.
+    async fn coop_paged_check(&self, ctx: &WgpuContext) -> Result<CheckResult, ReadbackError> {
+        let name = "coop attention over pages 64x2x128".to_owned();
+        let span = PagedSpan {
+            position: 64,
+            rows: 64,
+            first_page: 0,
+            pages: &[0],
+            block: false,
+        };
+        let shape = [64, 2, 128];
+        let q = UnifiedTensor::new(ctx, &values(64 * 256, 7), &shape);
+        let half = |seed| {
+            UnifiedTensor::from_f32_as_f16(ctx, &values(PAGE * 128, seed), &[1, 1, PAGE, 128])
+        };
+        let (k, v, rows) = (
+            half(8),
+            half(9),
+            PagedRows::new(ctx, &[span], None, (2, 128)),
+        );
+        let (was_on, before) = (self.flash_coop_active(), self.coop_dispatches());
+        let run = |on: bool| {
+            self.set_flash_coop_unchecked(on);
+            let out = UnifiedTensor::zeros(ctx, &shape);
+            let rows = rows.as_ref().ok()?;
+            self.paged_attention(ctx, rows, &q, (&k, &v, 1), &out)
+                .ok()?;
+            Some(out)
+        };
+        let both = run(true).zip(run(false));
+        self.set_flash_coop_unchecked(was_on && !self.coop_refused());
+        let Some((coop, plain)) = both.filter(|_| self.coop_dispatches() == before + 1) else {
+            return Ok(failed(name));
+        };
+        let (err, _) = compare(&coop.to_vec(ctx).await?, &plain.to_vec(ctx).await?);
+        Ok(CheckResult {
+            name,
+            max_abs_err: err,
+            tolerance: FLASH_TOLERANCE,
+        })
+    }
+
     /// Runs a coop matmul against a 4-bit or 8-bit weight and compares it
     /// with the scalar kernel on the same quantized tensor.
     async fn coop_quant_matmul_check(
@@ -415,6 +458,9 @@ impl ComputeEngine {
         // (e.g. FERROTENSOR_FLASH_COOP=0).
         if self.should_check_flash_coop() {
             results.push(self.coop_flash_check(ctx).await?);
+            if self.coop_sixteen() {
+                results.push(self.coop_paged_check(ctx).await?);
+            }
         }
         let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
         results.push(CheckResult {
