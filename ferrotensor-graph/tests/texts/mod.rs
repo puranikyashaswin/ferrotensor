@@ -204,7 +204,9 @@ pub fn side_by_side_and_from_kept_places(
         talks.step(&mut [(0, &mut a, 1), (1, &mut b, 1)]);
         talks.step(&mut [(1, &mut b, 60)]);
         talks.step(&mut [(0, &mut a, 99)]);
-        // The next turn of the first text goes on after its 201 tokens.
+        // The next turn of the first text goes on after its 201 tokens, that of the second
+        // after 202. An indexer takes 4 tokens at a time, so the kept states hold a part of
+        // such a group; at 200 they would hold none.
         talks.cache.keep(&gpu.engine, &a);
         talks.cache.finish(a);
         let mut a = talks.begin(0, 201);
@@ -222,7 +224,12 @@ pub fn side_by_side_and_from_kept_places(
         talks.step(&mut [(2, &mut c, 30), (0, &mut a, 49)]);
         talks.cache.finish(a);
         let (mut b, mut d) = (talks.begin(1, 202), talks.begin(2, shared));
-        talks.step(&mut [(1, &mut b, 98), (2, &mut d, 100), (2, &mut c, 100)]);
+        // To the end of every text.
+        talks.step(&mut [
+            (1, &mut b, TOKENS - 202),
+            (2, &mut d, TOKENS - shared),
+            (2, &mut c, TOKENS - shared - 30),
+        ]);
     }
 }
 
