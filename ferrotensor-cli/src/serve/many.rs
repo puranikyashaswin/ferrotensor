@@ -31,6 +31,8 @@ const PROMPT_CHUNK: usize = 1024;
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
+/// How many times longer than the pages the single cache takes for a token of a long prompt.
+const SINGLE_COSTS: usize = 4;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
@@ -630,12 +632,13 @@ impl<'a> Floor<'a> {
     }
 
     /// Whether the prompt of a client that is alone runs on the single cache. The pages take a
-    /// prompt of more than a piece in faster, except where the attention of the single cache is
-    /// cooperative, which the pages have for no size of heads.
+    /// prompt of more than a piece in faster, unless they lack much more of it, or the attention
+    /// of the single cache is cooperative, which the pages have for no size of heads.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
         let coop = |s: &LayerShape| self.base.engine.has_coop_attention(s.head_dim);
-        let held = self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
-        prompt.len() - held <= self.cache.limits().chunk
+        let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
+        here <= self.cache.limits().chunk
+            || SINGLE_COSTS * here < prompt.len() - self.cache.book().kept_tokens(prompt)
             || self.model.layer_shapes().is_ok_and(|s| s.iter().all(coop))
     }
 
@@ -1408,14 +1411,17 @@ mod tests {
     fn a_client_alone_misses_at_most_a_piece_in_the_single_cache() {
         // A piece is 64 tokens here. The template takes 50, 33 of them after the message.
         let ask = |s: &TestServer, n| {
-            let said = content(&exchange(s.addr, &"za".repeat(39)[..n], 12).1);
+            let said = content(&exchange(s.addr, &"za".repeat(140)[..n], 12).1);
             (said, s.counters.paged_bytes.load(Relaxed) > 0)
         };
         let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
         let (turns, jump) = (start("turns"), start("jump"));
-        // Nothing is there, all of it, all but a piece, and all but one token.
+        // At most a piece is missing: nothing is there yet, all of it, and three turns on.
         let alone = [14, 14, 45, 76, 77].map(|n| ask(&turns, n));
         assert!(alone.iter().all(|(_, on_pages)| !on_pages));
+        // Far into the conversation too when 65 tokens are missing there and 313 on the pages.
+        let far = [107, 138, 169, 200, 231, 263].map(|n| ask(&turns, n));
+        assert!(far.iter().all(|(_, on_pages)| !on_pages));
         // A piece and a token are missing: on the pages, with the same words.
         assert!(ask(&start("long"), 15).1 && !ask(&jump, 14).1 && !ask(&jump, 45).1);
         assert_eq!(ask(&jump, 77), (alone[4].0.clone(), true));
