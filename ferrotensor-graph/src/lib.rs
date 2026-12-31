@@ -1009,6 +1009,23 @@ impl Attention {
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
+        step: paged::LayerStep<'_>,
+    ) -> Result<Tensor, String> {
+        let q = self.store_paged(engine, x, step)?;
+        let out = UnifiedTensor::empty(&x.ctx, &q.data.shape);
+        let layer = (&step.cache.key, &step.cache.value, self.num_kv_heads);
+        engine
+            .paged_attention(&x.ctx, step.rows, &q.data, layer, &out)
+            .map_err(|e| format!("the attention over pages: {e}"))?;
+        Ok(Tensor::frozen(x.ctx.clone(), out))
+    }
+
+    /// Puts the keys and values of the rows `x` into the cache and gives their queries,
+    /// for a layer that chooses the keys that a row sees.
+    pub(crate) fn store_paged(
+        &self,
+        engine: &ComputeEngine,
+        x: &Tensor,
         paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
     ) -> Result<Tensor, String> {
         let ctx = &x.ctx;
@@ -1045,12 +1062,10 @@ impl Attention {
         };
         let (q, k) = (turned(q)?, turned(k)?);
         let layer = (&cache.key, &cache.value, self.num_kv_heads);
-        let out = UnifiedTensor::empty(ctx, &q.data.shape);
         engine
             .paged_store(ctx, rows, (&k.data, &v.data), layer)
-            .and_then(|()| engine.paged_attention(ctx, rows, &q.data, layer, &out))
-            .map_err(|e| format!("the attention over pages: {e}"))?;
-        Ok(Tensor::frozen(ctx.clone(), out))
+            .map_err(|e| format!("the keys and values of a step's rows: {e}"))?;
+        Ok(q)
     }
 
     /// Attention of the rotated `q` and the new `k` and `v` (`[batch, seq,

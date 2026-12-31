@@ -9,15 +9,15 @@ use crate::qwen35::{DeltaNet, Experts, FeedForward, Mixer, Qwen35Layer, Qwen35Mo
 use crate::{Attention, Linear, RMSNorm, MLP};
 use ferrotensor_backend::q4::{quantize_rows, Q4Group};
 use ferrotensor_backend::{
-    ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, RopeFreqs, RowPicks,
-    UnifiedTensor,
+    ComputeEngine, DType, DeltaDims, ExpertEncoding, ExpertSlots, GateAct, RopeFreqs, RowPicks,
+    UnifiedTensor, WgpuContext,
 };
 use ferrotensor_loader::qwen35_config::{ExpertsConfig, Qwen35TextConfig};
 
 /// The order of the values of a head of `head_dim` whose first `rotary` ones RoPE turns,
 /// value `i` with value `rotary / 2 + i`: those pairs first and then the others, with the
 /// two of a pair half a head apart.
-fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
+pub(crate) fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
     let (turned, still) = (rotary / 2, (head_dim - rotary) / 2);
     let half = |first: usize, rest: usize| (first..first + turned).chain(rest..rest + still);
     half(0, rotary)
@@ -25,10 +25,59 @@ fn paired(head_dim: usize, rotary: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The weight of a convolution of every channel by itself as its kernel reads it, one tap of
+/// all channels after the other. The files have `[channels, 1, taps]`.
+pub(crate) fn by_tap(conv: &[f32], channels: usize, taps: usize) -> Vec<f32> {
+    let from = (0..taps * channels).map(|i| (i % channels) * taps + i / channels);
+    from.map(|i| conv[i]).collect()
+}
+
 /// The rows `order` of `data`, whose rows have `cols` values.
-fn pick_rows(data: &[f32], cols: usize, order: &[usize]) -> Vec<f32> {
+pub(crate) fn pick_rows(data: &[f32], cols: usize, order: &[usize]) -> Vec<f32> {
     let row = |&r: &usize| data[r * cols..(r + 1) * cols].iter().copied();
     order.iter().flat_map(row).collect()
+}
+
+/// Attention that RoPE of the base `rope_theta` turns in the first `rotary` values of a
+/// head. The values of a query or key head, and of its norm, stand in the order of
+/// [`paired`].
+pub(crate) fn partly_turned_attention(
+    ctx: &WgpuContext,
+    (n_heads, num_kv_heads, head_dim): (usize, usize, usize),
+    (rope_theta, rotary): (f64, usize),
+    [q_proj, k_proj, v_proj, o_proj]: [Linear; 4],
+    [q_norm, k_norm]: [RMSNorm; 2],
+) -> std::result::Result<Attention, String> {
+    let freqs: Vec<f32> = (0..head_dim / 2)
+        .map(|i| {
+            if i >= rotary / 2 {
+                return 0.0;
+            }
+            let exponent = 2.0 * i as f64 / rotary as f64;
+            (1.0 / rope_theta.powf(exponent)) as f32
+        })
+        .collect();
+    let freqs = RopeFreqs::new(ctx, &freqs, head_dim).map_err(|e| e.to_string())?;
+    Ok(Attention {
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        n_heads,
+        head_dim,
+        rotary_dim: head_dim,
+        num_kv_heads,
+        dropout_prob: 0.0,
+        rope_theta: rope_theta as f32,
+        rope_inv_freq: Some(freqs),
+        q_norm: Some(q_norm),
+        k_norm: Some(k_norm),
+        window: None,
+        attention_scale: None,
+        rope: true,
+        alibi: None,
+        fused: FusedSlot::default(),
+    })
 }
 
 impl Lfm2ModelBuilder<'_> {
@@ -267,40 +316,21 @@ impl Lfm2ModelBuilder<'_> {
             let last: Vec<usize> = (head_dim..2 * head_dim).collect();
             part("q_proj", &queries, (n_heads, q_rows), &last)
         });
-        let turned = text.rotary_dim / 2;
-        let freqs: Vec<f32> = (0..head_dim / 2)
-            .map(|i| {
-                if i >= turned {
-                    return 0.0;
-                }
-                let exponent = 2.0 * i as f64 / text.rotary_dim as f64;
-                (1.0 / text.rope_theta.powf(exponent)) as f32
-            })
-            .collect();
-        let freqs = RopeFreqs::new(&self.ctx, &freqs, head_dim)
-            .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         let (heads, kv) = (n_heads * head_dim, num_kv_heads * head_dim);
         let norm = |name: &str| self.norm_of(&at(name), text.gated, Some(&order));
-        let attention = Attention {
-            q_proj: part("q_proj", &queries, (n_heads, q_rows), &order)?,
-            k_proj: part("k_proj", &keys, (num_kv_heads, head_dim), &order)?,
-            v_proj: self.plain_linear(&at("v_proj"), [kv, hidden])?,
-            o_proj: self.plain_linear(&at("o_proj"), [hidden, heads])?,
-            n_heads,
-            head_dim,
-            rotary_dim: head_dim,
-            num_kv_heads,
-            dropout_prob: 0.0,
-            rope_theta: text.rope_theta as f32,
-            rope_inv_freq: Some(freqs),
-            q_norm: Some(norm("q_norm")?),
-            k_norm: Some(norm("k_norm")?),
-            window: None,
-            attention_scale: None,
-            rope: true,
-            alibi: None,
-            fused: FusedSlot::default(),
-        };
+        let attention = partly_turned_attention(
+            &self.ctx,
+            self.heads(),
+            (text.rope_theta, text.rotary_dim),
+            [
+                part("q_proj", &queries, (n_heads, q_rows), &order)?,
+                part("k_proj", &keys, (num_kv_heads, head_dim), &order)?,
+                self.plain_linear(&at("v_proj"), [kv, hidden])?,
+                self.plain_linear(&at("o_proj"), [hidden, heads])?,
+            ],
+            [norm("q_norm")?, norm("k_norm")?],
+        )
+        .map_err(|e| BuildError::Other(format!("{prefix}: {e}")))?;
         Ok(Mixer::Attention {
             attention,
             gate: gate.transpose()?,
@@ -427,9 +457,6 @@ impl Lfm2ModelBuilder<'_> {
         let (channels, heads) = (dims.channels(), dims.value_heads);
         let name = |part: &str| format!("{prefix}.{part}");
         let conv = self.exact_values(&name("conv1d.weight"), &[channels, 1, taps])?;
-        // The kernel reads one tap of all channels after the other.
-        let by_tap = (0..taps * channels).map(|i| conv[(i % channels) * taps + i / channels]);
-        let by_tap: Vec<f32> = by_tap.collect();
         let mut constants = self.exact_values(&name("A_log"), &[heads])?;
         constants.iter_mut().for_each(|a| *a = a.exp());
         constants.extend(self.exact_values(&name("dt_bias"), &[heads])?);
@@ -444,10 +471,11 @@ impl Lfm2ModelBuilder<'_> {
             in_ba: self.in_f32(&gates, 2 * heads),
             out_proj: self.plain_linear(&name("out_proj"), [hidden, values])?,
             dims,
-            conv: upload(&by_tap, &[taps, channels]),
+            conv: upload(&by_tap(&conv, channels, taps), &[taps, channels]),
             heads: upload(&constants, &[2, heads]),
             norm: upload(&norm, &[dims.value_dim]),
             eps: self.config.norm_eps,
+            act: GateAct::Silu,
         })
     }
 }

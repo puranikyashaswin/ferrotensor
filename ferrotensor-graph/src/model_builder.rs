@@ -83,7 +83,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 mod muse;
-mod qwen35;
+pub(crate) mod qwen35;
 
 pub use crate::family::Architecture;
 

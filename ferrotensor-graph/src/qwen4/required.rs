@@ -166,3 +166,23 @@ pub fn required_tensors(config: &Qwen4Config) -> Result<Vec<TensorSpec>, Qwen4Er
     }
     Ok(out)
 }
+
+/// The tensors of the indexers, which only a sequence of more than
+/// [`dense_tokens`](Qwen4Config::dense_tokens) needs.
+pub(super) fn indexer_tensors(config: &Qwen4Config) -> Vec<TensorSpec> {
+    let ix = config.indexer;
+    let of_layer = |l: usize| {
+        let name = |part: &str| format!("model.layers.{l}.self_attn.indexer.{part}.weight");
+        let outputs = (ix.heads + 1) * ix.head_dim;
+        [
+            TensorSpec::new(name("index_qk_proj"), &[outputs, config.hidden]),
+            TensorSpec::new(name("q_layernorm"), &[ix.head_dim]),
+            TensorSpec::new(name("k_layernorm"), &[ix.head_dim]),
+        ]
+    };
+    let attends = |l: &usize| config.layer_kinds[*l] == Qwen4LayerKind::Attention;
+    (0..config.layers)
+        .filter(attends)
+        .flat_map(of_layer)
+        .collect()
+}

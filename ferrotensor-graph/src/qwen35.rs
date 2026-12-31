@@ -24,7 +24,7 @@ use ferrotensor_backend::{
 };
 use std::sync::Arc;
 
-/// A Gated DeltaNet: `out(norm(rule(silu(conv(qkv(x))), b(x), a(x))) * silu(z(x)))`, where
+/// A Gated DeltaNet: `out(norm(rule(silu(conv(qkv(x))), b(x), a(x))) * act(z(x)))`, where
 /// the rule moves a matrix per value head towards the value that its key should give, and
 /// reads it with the query.
 pub struct DeltaNet {
@@ -46,6 +46,8 @@ pub struct DeltaNet {
     pub norm: UnifiedTensor,
     /// The epsilon of that norm.
     pub eps: f32,
+    /// What makes the gate out of `in_z`.
+    pub act: GateAct,
 }
 
 impl DeltaNet {
@@ -54,7 +56,7 @@ impl DeltaNet {
     }
 
     /// The inputs of the convolution before the next token, and the matrices of the heads.
-    fn state(&self) -> StateShape {
+    pub(crate) fn state(&self) -> StateShape {
         let d = &self.dims;
         StateShape {
             values: [
@@ -64,7 +66,7 @@ impl DeltaNet {
         }
     }
 
-    fn forward(
+    pub(crate) fn forward(
         &self,
         engine: &ComputeEngine,
         x: &Tensor,
@@ -80,11 +82,18 @@ impl DeltaNet {
         let gates = (&mixed, &*ba.data, &self.heads);
         engine.delta_rule(ctx, rows, shape, gates, &state[1], &read)?;
         let out = UnifiedTensor::empty(ctx, &z.data.shape);
-        let norm = (&self.norm, self.eps, GateAct::Silu);
+        let norm = (&self.norm, self.eps, self.act);
         engine.delta_norm(ctx, rows, shape, (&read, &z.data), norm, &out)?;
         let out = Tensor::frozen(ctx.clone(), out);
         Ok(self.out_proj.forward(engine, &out))
     }
+}
+
+/// `heads * sigmoid(gate)`.
+pub(crate) fn gated(engine: &ComputeEngine, heads: &Tensor, gate: &Tensor) -> Tensor {
+    let open = UnifiedTensor::empty(&gate.ctx, &gate.data.shape);
+    engine.sigmoid(&gate.ctx, &gate.data, &open);
+    Tensor::mul(heads, &Tensor::frozen(gate.ctx.clone(), open), engine)
 }
 
 /// What moves information from one token to the next in a layer.
@@ -210,25 +219,33 @@ impl Qwen35Model {
                 .ok_or("the rows whose logits are wanted cannot be gathered")?;
         }
         let normed = self.norm.forward(engine, &x);
-        let parts = self.lm_head.iter().map(|p| p.forward(engine, &normed));
-        let parts: Vec<Tensor> = parts.collect();
-        Ok(match &parts[..] {
-            [whole] => whole.clone(),
-            parts => join_columns(engine, &normed, parts),
-        })
+        Ok(head_logits(engine, &self.lm_head, &normed))
     }
+}
 
-    /// Refuses `rows` rows of logits that one buffer cannot hold.
-    fn check_logits_fit(&self, rows: usize) -> Result<(), String> {
-        let limit = self.device().device.limits().max_buffer_size;
-        let row = 4 * self.lm_head.iter().map(Linear::out_features).sum::<usize>() as u64;
-        if (rows as u64).saturating_mul(row) > limit {
-            return Err(format!(
-                "the logits of {rows} tokens take {row} bytes each, and one buffer of this device holds {limit}"
-            ));
-        }
-        Ok(())
+/// The logits of the rows `x` with a head in parts of whole columns.
+pub(crate) fn head_logits(engine: &ComputeEngine, head: &[Linear], x: &Tensor) -> Tensor {
+    let parts: Vec<Tensor> = head.iter().map(|p| p.forward(engine, x)).collect();
+    match &parts[..] {
+        [whole] => whole.clone(),
+        parts => join_columns(engine, x, parts),
     }
+}
+
+/// Refuses `rows` rows of logits that one buffer cannot hold.
+pub(crate) fn check_logits_fit(
+    ctx: &WgpuContext,
+    head: &[Linear],
+    rows: usize,
+) -> Result<(), String> {
+    let limit = ctx.device.limits().max_buffer_size;
+    let row = 4 * head.iter().map(Linear::out_features).sum::<usize>() as u64;
+    if (rows as u64).saturating_mul(row) > limit {
+        return Err(format!(
+            "the logits of {rows} tokens take {row} bytes each, and one buffer of this device holds {limit}"
+        ));
+    }
+    Ok(())
 }
 
 impl PagedModel for Qwen35Model {
@@ -259,7 +276,7 @@ impl PagedModel for Qwen35Model {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
-        self.check_logits_fit(outputs.len())?;
+        check_logits_fit(self.device(), &self.lm_head, outputs.len())?;
         let mut x = self.embed_tokens.forward(ids)?;
         // Layers with keys and values, and layers with a state, are counted apart.
         let (mut attentions, mut states) = (0, 0);
@@ -271,11 +288,7 @@ impl PagedModel for Qwen35Model {
                     let step = step.layer(attentions - 1)?;
                     let mut heads = attention.attend_paged(engine, &normed, step)?;
                     if let Some(gate) = gate {
-                        let gate = gate.forward(engine, &normed);
-                        let open = UnifiedTensor::empty(&gate.ctx, &gate.data.shape);
-                        engine.sigmoid(&gate.ctx, &gate.data, &open);
-                        let open = Tensor::frozen(gate.ctx.clone(), open);
-                        heads = Tensor::mul(&heads, &open, engine);
+                        heads = gated(engine, &heads, &gate.forward(engine, &normed));
                     }
                     attention.o_proj.forward(engine, &heads)
                 }
