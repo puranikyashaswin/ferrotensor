@@ -185,8 +185,8 @@ impl DeviceProfile {
     }
 
     /// Whether attention of 32 rows and more over the pages of a cache can run on cooperative
-    /// matrices (paged_coop.wgsl). On an H100 NVL it took 27 to 36 percent of the time with heads
-    /// of 128 and 10 to 15 percent with heads of 64.
+    /// matrices (paged_coop.wgsl). On an H100 NVL, an L40S and an A10G it took 20 to 36 percent of
+    /// the time with heads of 128 and 7 to 15 percent with heads of 64.
     #[must_use]
     pub fn attends_long_spans_on_matrices(&self) -> bool {
         self.coop_geometry == CoopGeometry::Tile16x16
