@@ -670,6 +670,28 @@ pub(super) fn plan_fused(
     plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
+/// The configuration of a product of 2 to 32 rows against an f16 weight on a
+/// discrete GPU, or `None` where [`plan`] decides. `many_groups` is the answer
+/// of the first start (see [`first_start`](super::first_start)).
+// Sums of a step's products of SmolLM2 135M and 1.7B, Qwen2.5 0.5B and Qwen3 8B against
+// `plan` (31 December 2026): 2 to 16 rows 1 to 15% less on an A10G and an L40S; 17 to 32
+// rows 7 to 37% less on an H100 NVL, and up to 9% more on the other two.
+pub(super) fn plan_few_rows(
+    dims: (u32, u32, u32),
+    target: u32,
+    many_groups: bool,
+    fits: impl Fn(CoopTile) -> bool,
+) -> Option<CoopConfig> {
+    let (m, _, n) = dims;
+    let (tile, fill) = match m {
+        2..=16 => (CoopTile::T16X64_W16X16_K64_PF1, 2 * target),
+        17..=32 if many_groups && n >= 1016 => (CoopTile::T32X256_W32X64_K32_PF1, target),
+        _ => return None,
+    };
+    let split = split_to_fill(tile, dims, fill);
+    (fits(tile) && grid_fits(tile, m, n, split)).then_some(CoopConfig { tile, split })
+}
+
 /// How many times the router's target of workgroups a product of up to 16 rows
 /// against a 4-bit weight aims for when it decodes the weight (see [`plan_q4`]).
 const Q4_FEW_ROWS_FILL: u32 = 3;

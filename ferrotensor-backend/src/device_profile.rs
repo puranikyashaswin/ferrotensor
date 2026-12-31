@@ -178,17 +178,6 @@ impl DeviceProfile {
         matches!(self.backend, wgpu::Backend::Metal)
     }
 
-    /// True on the cards on which products of up to 16 rows were timed faster with
-    /// more workgroups, when they run 16x16 cooperative matrices on Vulkan.
-    // 64 workgroups have 1 MiB of weights on the way: enough for an A10G (600 GB/s), where
-    // more were slower, not for an H100 NVL (3,900). The driver reports no memory speed.
-    #[doc(hidden)]
-    pub fn fills_few_row_grids(&self) -> bool {
-        matches!(self.backend, wgpu::Backend::Vulkan)
-            && matches!(self.coop_geometry, CoopGeometry::Tile16x16)
-            && self.name == "NVIDIA H100 NVL"
-    }
-
     /// True when the adapter is a discrete GPU.
     #[must_use]
     pub const fn is_discrete(&self) -> bool {
@@ -302,22 +291,6 @@ mod tests {
         assert!(p.is_discrete());
         assert_eq!(p.fill_target_workgroups(), 160);
         assert_eq!(p.recommended_kv_dtype(), DType::FP16);
-    }
-
-    #[test]
-    fn only_a_timed_card_on_vulkan_with_16x16_matrices_fills_few_row_grids() {
-        use wgpu::Backend::{Dx12, Vulkan};
-        let fills = |name, backend, on: bool| {
-            let i = info(name, backend, wgpu::DeviceType::DiscreteGpu, (32, 32));
-            let mut f = wgpu::Features::empty();
-            f.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, on);
-            DeviceProfile::from_parts(&i, f, &wgpu::Limits::default(), &[coop(16)], true)
-                .fills_few_row_grids()
-        };
-        let timed = |(backend, on)| fills("NVIDIA H100 NVL", backend, on);
-        let got = [(Vulkan, true), (Vulkan, false), (Dx12, true)].map(timed);
-        assert_eq!(got, [true, false, false]);
-        assert!(!fills("NVIDIA H100 PCIe", Vulkan, true) && !fills("NVIDIA A10G", Vulkan, true));
     }
 
     #[test]

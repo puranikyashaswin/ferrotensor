@@ -567,7 +567,13 @@ run unless a library caller opts in via `enable_inference_coop_quant`, in which
 case they run lazily on first quantized cooperative dispatch. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
-on that driver skip them without a recheck. `ferrotensor info --json` reports
+on that driver skip them without a recheck.
+The first run on a discrete NVIDIA card also asks, in about a second, whether
+products of few rows need 256 workgroups to keep its memory busy: it times one
+row with 64 and with 256 of them and keeps the answer in `coop-check.txt`. When
+another program makes the times scatter, nothing is kept and the next run asks
+again. The answer stands before the first product and does not change while a
+process runs. `ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
 flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
@@ -622,14 +628,15 @@ the group once.
 `FERROTENSOR_DECODE_MATVEC` (`wide` or `single`, read once when the engine is
 built, default `wide`) picks the kernel that runs one token of `generate` or
 `chat` against an f32 or f16 weight: `wide` takes a wide-tile kernel for
-products with at least 64 workgroups of 32 or 64 columns (f16 weights on an
-NVIDIA H100 NVL: at least 256 of them, else 64 of 16 columns), and `single` runs
+products with at least 64 workgroups of 32 or 64 columns (f16 weights on a card
+that needs many: at least 256 of them, else 64 of 16 columns), and `single` runs
 the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
 `FERROTENSOR_MULTIROW` (`on` or `off`) picks the kernel that reads a weight once for
-2 to 16 rows; unset, an H100 NVL takes it for f16 weights of 1,016 columns or more.
+2 to 16 rows; unset, a card that needs many workgroups, such as an H100 NVL, takes
+it for f16 weights of 1,016 columns or more.
 
 ## Working on the code
 
