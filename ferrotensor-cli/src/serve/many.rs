@@ -32,7 +32,8 @@ const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
-/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (Qwen3-8B, H100).
+/// for the slower words of a reply of 500 tokens from 3,069 missing tokens on (Qwen3-8B, f16, H100
+/// NVL) or 3,066 (4-bit, A10G).
 const SINGLE_PIECES: usize = 3;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
@@ -649,9 +650,9 @@ impl<'a> Floor<'a> {
         #[cfg(test)]
         let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
         let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
-        let lacks = prompt.len() - self.cache.book().kept_tokens(prompt);
+        let pages_lack = prompt.len() - self.cache.book().kept_tokens(prompt);
         let border = SINGLE_PIECES * self.cache.limits().chunk;
-        !slow || here <= border || 2 * here <= border + lacks
+        !slow || here <= border || 2 * here <= border + pages_lack
     }
 
     fn run_solo(
