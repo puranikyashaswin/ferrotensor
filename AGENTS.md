@@ -568,13 +568,14 @@ case they run lazily on first quantized cooperative dispatch. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
 on that driver skip them without a recheck.
-The first run on a discrete NVIDIA card also asks, in about a second and with
-these kernels off too, whether
-products of few rows need 256 workgroups to keep its memory busy: it times one
-row with 64 and with 256 of them and keeps the answer in `coop-check.txt`. When
+The first run on a discrete NVIDIA card also asks, with these kernels off too,
+whether products of few rows need 256 workgroups to keep its memory busy: it
+times one row with 64 and with 256 of them and keeps the answer in
+`coop-check.txt`. That takes 0.6 s on an H100 NVL and 0.7 s on an A10G. When
 another program makes the times scatter, nothing is kept and the next run asks
 again. The answer stands before the first product and does not change while a
-process runs; delete the file to have it asked again. `ferrotensor info --json` reports
+process runs; delete the file to have it asked again.
+`ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
 flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still

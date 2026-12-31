@@ -675,7 +675,7 @@ pub(super) fn plan_fused(
 /// of the first start (see [`first_start`](super::first_start)).
 // Sums of a step's products of SmolLM2 135M and 1.7B, Qwen2.5 0.5B and Qwen3 8B against
 // `plan` (31 December 2026): 2 to 16 rows 1 to 15% less on an A10G and an L40S; 17 to 32
-// rows 7 to 37% less on an H100 NVL, and up to 9% more on the other two.
+// rows 6 to 37% less on an H100 NVL, and up to 9% more on the other two.
 pub(super) fn plan_few_rows(
     dims: (u32, u32, u32),
     target: u32,
