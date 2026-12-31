@@ -630,10 +630,13 @@ impl<'a> Floor<'a> {
     }
 
     /// Whether the prompt of a client that is alone runs on the single cache. The pages take a
-    /// prompt of more than a piece in faster.
+    /// prompt of more than a piece in faster, except where the attention of the single cache is
+    /// cooperative, which the pages have for no size of heads.
     fn runs_on_single(&self, prompt: &[u32]) -> bool {
+        let coop = |s: &LayerShape| self.base.engine.has_coop_attention(s.head_dim);
         let held = self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
         prompt.len() - held <= self.cache.limits().chunk
+            || self.model.layer_shapes().is_ok_and(|s| s.iter().all(coop))
     }
 
     fn run_solo(
