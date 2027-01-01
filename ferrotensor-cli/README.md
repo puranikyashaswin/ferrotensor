@@ -829,8 +829,9 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   `--resume` sees the same batches.
 - The loss does not change in meaning: each sequence still contributes its
   own mean loss over its supervised tokens, and an optimizer step still falls
-  after `--batch-size` x `--grad-accum` sequences. Only which sequences share
-  a step changes, so the losses of a run differ from those of the plain
+  after `--batch-size` x `--grad-accum` sequences, and the last one of a run of
+  whole epochs after those that are left. Only which sequences share a step
+  changes, so the losses of a run differ from those of the plain
   shuffle, as they do from one seed to another.
 - One batch of each epoch holds the longest examples, so the measured peak
   can be above that of the plain shuffle (1,979 against 1,697 MiB for
