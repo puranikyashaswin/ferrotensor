@@ -2,7 +2,8 @@
 
 Training loops for [Ferrotensor](../README.md)'s LLM stack: `Trainer` (response-masked
 cross-entropy, gradient accumulation averaged over the window, global
-gradient-norm clipping, learning-rate schedules, optional `GradScaler`),
+gradient-norm clipping, learning-rate schedules, a `GradScaler` where the
+kernels round gradients to f16),
 SFT and pretraining datasets with a seeded `DataLoader`, LoRA adapter
 save/load (safetensors with rank/alpha/targets metadata), PEFT adapter
 export and import (`peft`), folding an adapter into base weights (`merge`),

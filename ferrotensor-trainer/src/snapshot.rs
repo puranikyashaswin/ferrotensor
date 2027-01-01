@@ -33,7 +33,7 @@ use crate::checkpoint::{
     LoraMetadata, TrainingCheckpoint, TrainingState,
 };
 use crate::digest::Digest;
-use crate::scaler::GradScalerCheckpoint;
+use crate::scaler::{GradScaler, GradScalerCheckpoint};
 use crate::stall::StallCounts;
 use crate::{mean_loss, DeferredStats, StepStats, TrainError, Trainer};
 
@@ -119,7 +119,7 @@ impl From<SavedStats> for StepStats {
 
 /// What a [`Trainer`] carries from one micro-batch to the next, besides the
 /// weights, the gradients and the optimizer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrainerState {
     /// Optimizer steps applied; the learning-rate schedule and the dropout
     /// seeds follow from it.
@@ -134,6 +134,11 @@ pub struct TrainerState {
     pub coop_off: bool,
     /// Sequences trained and not yet returned, in order.
     pub deferred: Vec<SavedStats>,
+    /// The loss scaler, whose scale the gradients of an open window carry;
+    /// `None` when they carry none. The checkpoint record of a state file
+    /// holds it, and [`read_state`] puts it back here.
+    #[serde(skip)]
+    pub grad_scaler: Option<GradScalerCheckpoint>,
 }
 
 /// A run's state in host memory: one copy of the weights, the gradients and
@@ -145,8 +150,6 @@ pub struct Snapshot {
     pub gradients: HostTensors,
     /// The optimizer state.
     pub optimizer: Option<OptimizerCheckpoint>,
-    /// The loss scaler.
-    pub grad_scaler: Option<GradScalerCheckpoint>,
     /// The trainer's own state.
     pub trainer: TrainerState,
 }
@@ -192,7 +195,6 @@ pub struct PendingSnapshot {
     weights: usize,
     copies: PendingReadbacks,
     optimizer: Option<PendingOptimizerState>,
-    grad_scaler: Option<GradScalerCheckpoint>,
     /// Without the deferred sequences, whose losses are in the loss rows.
     trainer: TrainerState,
     deferred: Vec<DeferredStats>,
@@ -243,7 +245,6 @@ impl PendingSnapshot {
             weights: host(names, weights),
             gradients: host(gradient_names, gradients),
             optimizer,
-            grad_scaler: self.grad_scaler,
             trainer,
         })
     }
@@ -308,7 +309,6 @@ impl Trainer {
             weights,
             copies,
             optimizer,
-            grad_scaler: self.scaler.as_ref().map(crate::GradScaler::checkpoint),
             trainer: TrainerState {
                 optimizer_steps: self.optimizer_step_count,
                 step_in_accum: self.step_in_accum,
@@ -316,6 +316,7 @@ impl Trainer {
                 stall: self.stall_guard.counts(),
                 coop_off: self.coop_disabled,
                 deferred: Vec::new(),
+                grad_scaler: self.scaler.as_ref().map(GradScaler::checkpoint),
             },
             deferred: self.deferred.clone(),
         })
@@ -324,6 +325,11 @@ impl Trainer {
     /// Puts back what [`capture`](Self::capture) saved in a run with the same
     /// settings. The weights and the optimizer state are loaded separately,
     /// before this.
+    ///
+    /// The saved loss scale replaces this trainer's. When only one of the two
+    /// runs has a scaler, as on a card without the kernels that need it, the
+    /// gradients of the open window are converted to this trainer's scale.
+    /// Checkpoints of 0.7.6 and earlier hold no open window.
     ///
     /// # Errors
     /// A gradient that `params` has no parameter of that shape for, or a
@@ -341,6 +347,12 @@ impl Trainer {
                 state.step_in_accum, self.grad_accum_steps
             )));
         }
+        if let (Some(scaler), Some(saved)) = (self.scaler.as_mut(), &state.grad_scaler) {
+            scaler.load_checkpoint(saved);
+        }
+        let saved = state.grad_scaler.as_ref().filter(|saved| saved.enabled);
+        let rescale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor)
+            / saved.map_or(1.0, |saved| saved.scale);
         for (name, (shape, values)) in gradients {
             let fits = |p: &&Tensor| {
                 p.data.shape == *shape && values.len() == shape.iter().product::<usize>()
@@ -352,7 +364,11 @@ impl Trainer {
                 ))
             })?;
             let _tag = self.ctx.memory().scope(MemoryCategory::Gradients);
-            *param.grad.borrow_mut() = Some(UnifiedTensor::new(&self.ctx, values, shape));
+            let grad = UnifiedTensor::new(&self.ctx, values, shape);
+            if rescale != 1.0 {
+                self.engine.clip_grad_by_norm(&self.ctx, &grad, rescale);
+            }
+            *param.grad.borrow_mut() = Some(grad);
         }
         self.step_in_accum = state.step_in_accum;
         self.skipped_in_a_row = state.skipped_in_a_row;
@@ -404,7 +420,7 @@ fn write_files(snapshot: &Snapshot, target: &CheckpointTarget) -> Result<(), Box
         checkpoint: TrainingCheckpoint {
             training_state: target.training_state.clone(),
             optimizer_state: snapshot.optimizer.as_ref().map(light_state),
-            grad_scaler_state: snapshot.grad_scaler.clone(),
+            grad_scaler_state: snapshot.trainer.grad_scaler.clone(),
             keep_best: target.keep_best,
         },
         trainer: snapshot.trainer.clone(),
@@ -702,7 +718,10 @@ pub fn read_state(state: &Path) -> Result<Option<SavedRun>, String> {
         };
         let same_save = record_identity(state)? == Some(save_identity(&header.save_id));
         Ok(same_save.then_some(SavedRun {
-            trainer: header.trainer,
+            trainer: TrainerState {
+                grad_scaler: header.checkpoint.grad_scaler_state,
+                ..header.trainer
+            },
             gradients,
             position: header.position,
         }))
@@ -825,7 +844,6 @@ mod tests {
                 m_states: moments(20.0),
                 v_states: moments(30.0),
             })),
-            grad_scaler: None,
             trainer: TrainerState {
                 optimizer_steps: step,
                 step_in_accum: 3,
@@ -837,6 +855,7 @@ mod tests {
                     loss_bits: f32::NAN.to_bits(),
                     ..SavedStats::default()
                 }],
+                grad_scaler: Some(GradScaler::new().checkpoint()),
             },
         }
     }

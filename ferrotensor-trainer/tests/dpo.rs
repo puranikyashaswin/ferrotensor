@@ -475,10 +475,11 @@ fn a_chunked_dpo_step_has_the_gradient_of_the_whole_logits() {
 
         // Both pairs in one pass, three rows of logits at a time. The window
         // of 4 pairs does not end, so the gradients stay and are half the
-        // mean over these 2 pairs.
+        // mean over these 2 pairs. A loss scale would still be in them.
         let mut trainer = trainer(&gpu, model, 1e-3)
             .with_grad_accum_steps(4)
             .with_head_memory_limit(3 * VOCAB as u64 * HEAD_LOGIT_BYTES_PER_VALUE);
+        trainer.scaler = None;
         let stats = trainer.train_dpo(&pairs, beta, &params).expect("dpo");
         let got = read_grads(&gpu, &params);
         clear_grads(&params);
