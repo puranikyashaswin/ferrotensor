@@ -545,9 +545,9 @@ keeps the f32 kernels everywhere and does not ask wgpu for the experimental
 feature; `FERROTENSOR_EXPERIMENTAL=1` turns the kernels on for any adapter
 that offers those matrices, with no self-check; any other value of the variable
 counts as `0`. `FERROTENSOR_FLASH_COOP=0` keeps the f32 attention kernels
-whatever the policy. `train` turns on dynamic loss scaling when the kernels
+whatever the policy. Training, `classify-train` too, scales its loss when the kernels
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
-overflow) and reports it as `loss_scaler`.
+overflow); `train` reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that

@@ -3218,7 +3218,7 @@ pub(crate) fn configure_trainer(
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
     }
-    if mixed || engine.coop_matmul_active() {
+    if mixed {
         trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     trainer.dropout_seed = args.seed;
