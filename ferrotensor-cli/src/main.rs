@@ -770,6 +770,8 @@ struct TrainArgs {
     sync_dir: Option<PathBuf>,
     /// Print GPU memory by category after the model loads and after each of
     /// the first STEPS optimizer steps, and write OUT/memory_report.json.
+    /// Synchronizes and trims the buffer pool to its base cap before each
+    /// sample, so active-cycle idle memory is not shown.
     #[arg(
         long,
         value_name = "STEPS",

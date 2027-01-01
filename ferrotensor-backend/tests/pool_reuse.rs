@@ -242,25 +242,25 @@ fn a_larger_idle_buffer_serves_a_smaller_request_up_to_twice_its_class() {
     let ctx = pollster::block_on(WgpuContext::new());
     let pool = &ctx.pool;
 
-    let big = pool.get(&ctx.device, 8192);
+    let (big, big_rank) = pool.get_with_rank(&ctx.device, 8192);
     assert_eq!(big.size(), 8192);
-    pool.return_buffer(big.size(), big);
+    pool.return_buffer_with_rank(big.size(), big_rank, big);
     let created = pool.buffers_created();
 
     // 5,000 bytes is class 5,120, and the idle 8,192 is within twice that.
-    let reused = pool.get(&ctx.device, 5000);
+    let (reused, reused_rank) = pool.get_with_rank(&ctx.device, 5000);
     assert_eq!(reused.size(), 8192, "the idle buffer, not a new one");
     assert_eq!(pool.buffers_created(), created);
-    pool.return_buffer(reused.size(), reused);
+    pool.return_buffer_with_rank(reused.size(), reused_rank, reused);
 
     // 3,000 bytes is class 3,072; twice that is 6,144, below the idle 8,192.
-    let small = pool.get(&ctx.device, 3000);
+    let (small, small_rank) = pool.get_with_rank(&ctx.device, 3000);
     assert_eq!(small.size(), 3072);
     assert_eq!(pool.buffers_created(), created + 1);
 
     // The exact class comes first: 3,072 is idle now, so 3,000 takes it, not 8,192.
-    pool.return_buffer(small.size(), small);
-    let again = pool.get(&ctx.device, 3000);
+    pool.return_buffer_with_rank(small.size(), small_rank, small);
+    let (again, _) = pool.get_with_rank(&ctx.device, 3000);
     assert_eq!(again.size(), 3072);
     assert_eq!(pool.buffers_created(), created + 1);
 }
@@ -405,4 +405,175 @@ fn a_staging_pool_drops_buffers_of_a_size_no_longer_asked_for() {
             "buffers of earlier sizes are still held"
         );
     }
+}
+
+fn alloc_big(ctx: &WgpuContext, engine: &ComputeEngine, count: usize) -> Vec<UnifiedTensor> {
+    (0..count)
+        .map(|_| {
+            let t = UnifiedTensor::empty(ctx, &[BIG]);
+            engine.gradient_scale(ctx, &t, 1.0);
+            t
+        })
+        .collect()
+}
+
+fn ctx_with_probe() -> (WgpuContext, ComputeEngine, UnifiedTensor) {
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let probe = UnifiedTensor::new(&ctx, &[1.0; N], &[N]);
+    ctx.synchronize();
+    (ctx, engine, probe)
+}
+
+fn read_ones(ctx: &WgpuContext, t: &UnifiedTensor) {
+    assert_eq!(
+        pollster::block_on(t.to_vec(ctx)).expect("read"),
+        vec![1.0; N]
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn working_set_reused_across_cycles_and_trimmed_on_stale_eval_and_sync() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let created = ctx.pool.buffers_created();
+    drop(alloc_big(&ctx, &engine, 6));
+    assert_eq!(ctx.pool.buffers_created(), created + 6);
+    read_ones(&ctx, &probe);
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+
+    // Cycle 1 reuses all six buffers in creation order and hits cached bind groups.
+    let before = ctx.gpu_counters();
+    let reused = alloc_big(&ctx, &engine, 6);
+    assert_eq!(ctx.pool.buffers_created(), created + 6);
+    let delta = ctx.gpu_counters().since(&before);
+    if ctx.uses_immediates() {
+        assert_eq!((delta.bind_group_hits, delta.bind_group_misses), (6, 0));
+    }
+    drop(reused);
+    read_ones(&ctx, &probe);
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+
+    // Eval readback between steps does not touch training buffers: trims to 128 MiB.
+    read_ones(&ctx, &probe);
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+
+    // Explicit synchronize trims to 128 MiB immediately.
+    drop(alloc_big(&ctx, &engine, 6));
+    ctx.synchronize();
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+fn primed_pool(n: usize) -> (WgpuContext, ComputeEngine, UnifiedTensor) {
+    let (ctx, engine, probe) = ctx_with_probe();
+    drop(alloc_big(&ctx, &engine, n));
+    read_ones(&ctx, &probe);
+    assert_eq!(ctx.pool.pooled_bytes(), n as u64 * 33_554_432);
+    (ctx, engine, probe)
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn shape_jump_trims_previous_cycle_to_128_mib() {
+    let (ctx, _, _) = primed_pool(8);
+    let _jump = UnifiedTensor::empty(&ctx, &[12 << 20]);
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn greedy_reply_decode_miss_trims_previous_cycle_to_128_mib() {
+    let (ctx, _, _) = primed_pool(6);
+    let _decode_small = UnifiedTensor::empty(&ctx, &[384 << 10]);
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn greedy_reply_finish_trims_previous_cycle_to_128_mib() {
+    let (ctx, _, probe) = primed_pool(6);
+    assert_eq!(
+        probe.start_readback(&ctx).finish(&ctx).expect("token"),
+        vec![1.0; N]
+    );
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn accumulated_micro_batches_trim_on_length_change_and_reuse_on_equal_length() {
+    let (ctx, engine, _) = ctx_with_probe();
+    // 8 x 32 MiB: taking 2 leaves 192 MiB > 128 MiB cap, so develop's trim fails here.
+    drop(alloc_big(&ctx, &engine, 8));
+    let mark0 = ctx.submission_mark();
+    let same = alloc_big(&ctx, &engine, 2);
+    ctx.wait_for_submission(mark0);
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+    drop(same);
+    assert_eq!(ctx.pool.pooled_bytes(), 8 * 33_554_432);
+    let mark1 = ctx.submission_mark();
+    let diff = UnifiedTensor::empty(&ctx, &[3 << 20]);
+    engine.gradient_scale(&ctx, &diff, 1.0);
+    ctx.wait_for_submission(mark1);
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn submit_only_without_readback_advances_cycle_and_trims() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    drop(alloc_big(&ctx, &engine, 6));
+    ctx.flush();
+    wait_for_gpu(&ctx);
+    assert_eq!(ctx.pool.pooled_bytes(), 6 * 33_554_432);
+    for _ in 0..128 {
+        engine.gradient_scale(&ctx, &probe, 1.0);
+        ctx.flush();
+    }
+    assert_eq!(ctx.pool.pooled_bytes(), 4 * 33_554_432);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn equal_steps_with_uploads_keep_working_set_across_upload_waits() {
+    let (ctx, engine, probe) = ctx_with_probe();
+    let mut after_step0 = 0;
+    for step in 0..32 {
+        ctx.note_upload(16 << 20);
+        drop(alloc_big(&ctx, &engine, 6));
+        read_ones(&ctx, &probe);
+        if step == 0 {
+            after_step0 = ctx.pool.buffers_created();
+        }
+    }
+    assert_eq!(ctx.pool.buffers_created(), after_step0);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn reused_buffers_preserve_written_tensor_contents() {
+    let (ctx, engine, ones) = ctx_with_probe();
+    let created = ctx.pool.buffers_created();
+    let run_and_check = |vals: std::ops::RangeInclusive<u32>| -> Vec<UnifiedTensor> {
+        let out: Vec<_> = vals
+            .clone()
+            .map(|k| {
+                let t = UnifiedTensor::empty(&ctx, &[N]);
+                engine.add(&ctx, &ones, &ones, &t);
+                engine.gradient_scale(&ctx, &t, k as f32);
+                t
+            })
+            .collect();
+        for (k, t) in vals.zip(&out) {
+            assert_eq!(
+                pollster::block_on(t.to_vec(&ctx)).expect("read"),
+                vec![2.0 * k as f32; N]
+            );
+        }
+        out
+    };
+    drop(run_and_check(1..=4));
+    read_ones(&ctx, &ones);
+    let _second = run_and_check(10..=13);
+    assert_eq!(ctx.pool.buffers_created(), created + 4);
 }
