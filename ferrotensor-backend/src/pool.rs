@@ -189,6 +189,9 @@ pub struct BufferPool {
     queue: Option<Arc<wgpu::Queue>>,
     #[cfg(test)]
     oom_limit: AtomicU64,
+    /// A rest in milliseconds after memory was given back.
+    #[cfg(test)]
+    oom_rest: AtomicU64,
 }
 
 struct PoolState {
@@ -551,6 +554,8 @@ impl BufferPool {
             queue,
             #[cfg(test)]
             oom_limit: AtomicU64::new(0),
+            #[cfg(test)]
+            oom_rest: AtomicU64::new(0),
         }
     }
 
@@ -943,6 +948,10 @@ impl BufferPool {
         }
         self.reclaim_all_idle_on_oom(device);
         #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.oom_rest.load(Relaxed),
+        ));
+        #[cfg(test)]
         assert!(
             !over(),
             "OOM creating {size_hint}-byte buffer after reclaim"
@@ -1226,6 +1235,7 @@ impl Drop for OwnSizes<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1458,6 +1468,112 @@ mod tests {
         ctx.pool.oom_limit.store(0, Relaxed);
         assert!(fail.is_err());
         Ok(())
+    }
+
+    /// Puts `ctx` on a device of its GPU that refuses memory over `percent` of what the driver
+    /// reports, as a full GPU does. `false` when that leaves it no memory at all.
+    fn refuse_memory_over(ctx: &mut crate::WgpuContext, percent: u8) -> bool {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN;
+        desc.memory_budget_thresholds.for_resource_creation = Some(percent);
+        let found = wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::VULKAN);
+        let name = ctx.adapter.get_info().name;
+        let mut found = pollster::block_on(found).into_iter();
+        let adapter = found.find(|a| a.get_info().name == name).expect("the GPU");
+        let wanted = wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            // Small blocks, as in a context: a block kept empty still counts as used.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wanted)) else {
+            return false;
+        };
+        (ctx.device, ctx.queue) = (Arc::new(device), Arc::new(queue));
+        let pool = Arc::get_mut(&mut ctx.pool).expect("nobody else has the pool yet");
+        pool.queue = Some(Arc::clone(&ctx.queue));
+        pool.set_max_pooled_bytes(u64::MAX);
+        // Software Vulkan goes by the free memory of the machine, which Linux counts once a second.
+        pool.oom_rest.store(1500, Relaxed);
+        true
+    }
+
+    /// Takes and touches memory in pieces of `size` bytes until the device refuses more.
+    fn take_all(device: &Device, size: u64) -> Vec<Arc<Buffer>> {
+        let ones = vec![1; size as usize];
+        let mut taken = Vec::new();
+        while taken.len() < 256 {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buffer = device.create_buffer(&BufferDescriptor {
+                label: None,
+                size,
+                // Written directly: a copy on its way would keep the memory for a while.
+                usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            });
+            if pollster::block_on(scope.pop()).is_some() {
+                break;
+            }
+            let mapped = buffer.get_mapped_range_mut(..);
+            mapped.expect("mapped").slice(..).copy_from_slice(&ones);
+            buffer.unmap();
+            taken.push(Arc::new(buffer));
+        }
+        taken
+    }
+
+    /// An upload to a full GPU, where the device itself refuses the buffer. When the pool can
+    /// give memory back, the upload arrives with the second try; when it cannot, the panic says
+    /// that the memory is out, from which the command line makes its hint.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_upload_that_the_gpu_refuses_is_tried_again_and_then_reported() {
+        const PIECE: u64 = 16 << 20;
+        let data: Vec<f32> = (0..PIECE as u32 / 2).map(|i| i as f32).collect();
+        let (mut arrived, mut reported, mut percent) = (false, false, 1);
+        // A driver may count what every program uses, which changes all the time. So each round
+        // looks for its own limit, and a round in which nothing was refused shows nothing.
+        for round in 0..400 {
+            if arrived && reported {
+                return;
+            }
+            let mut ctx = pollster::block_on(crate::WgpuContext::new());
+            if ctx.adapter.get_info().backend != wgpu::Backend::Vulkan {
+                eprintln!("skipped: only Vulkan can be told to refuse memory");
+                return;
+            }
+            if !refuse_memory_over(&mut ctx, percent) {
+                percent = percent % 100 + 1;
+                continue;
+            }
+            let mut taken = take_all(&ctx.device, PIECE);
+            if taken.len() < 24 {
+                percent = percent % 100 + 1;
+                continue;
+            }
+            if round % 2 == 0 {
+                for buffer in taken.drain(..) {
+                    ctx.pool.return_buffer_with_rank(PIECE, 0, buffer);
+                }
+                // They are idle once the work recorded before them is done.
+                ctx.record(|_| ());
+                ctx.flush();
+            }
+            let upload = || {
+                let uploaded = crate::UnifiedTensor::new(&ctx, &data, &[data.len()]);
+                let back = pollster::block_on(uploaded.to_vec(&ctx));
+                assert!(back.expect("the upload") == data, "other bytes arrived");
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(upload)) {
+                Ok(()) => arrived |= taken.is_empty() && ctx.pool.pooled_bytes() == 0,
+                Err(panic) => {
+                    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+                    assert!(message.contains("Out of Memory"), "{message}");
+                    reported = true;
+                }
+            }
+        }
+        panic!("the device refused too little: arrived {arrived}, reported {reported}");
     }
 
     #[test]
