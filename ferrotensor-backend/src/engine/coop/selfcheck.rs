@@ -19,6 +19,7 @@ use super::autotune_cache::{cache_path, write_atomic, Platform};
 use super::{adapter_header, CoopConfig, CoopTile};
 use crate::adapters::CheckResult;
 use crate::engine::{ComputeEngine, Epilogue, ExpertEncoding, ExpertSlots, MatmulPath, RowPicks};
+use crate::engine::{PagedRows, PagedSpan, PAGE};
 use crate::q4::Q4Group;
 use crate::{ReadbackError, UnifiedTensor, WgpuContext};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,9 @@ const MATMUL_TOLERANCE: f32 = 2e-2;
 /// Absolute error the coop attention may have against the scalar one on
 /// inputs in [-1, 1]: Q, K, V and P are rounded to f16.
 pub(crate) const FLASH_TOLERANCE: f32 = 3e-2;
+
+/// The same for the attention over pages. One key too many among 100 moves a value by more.
+const PAGED_TOLERANCE: f32 = 1e-3;
 
 /// What the check found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +87,8 @@ pub(super) fn parse(text: &str, header: &str) -> Option<Verdict> {
         return None;
     }
     let line = lines.next()?;
-    if lines.next().is_some() {
+    let answer = lines.next().is_none_or(|line| ANSWERS.contains(&line));
+    if !answer || lines.next().is_some() {
         return None;
     }
     match line.split_once('\t') {
@@ -91,6 +96,49 @@ pub(super) fn parse(text: &str, header: &str) -> Option<Verdict> {
         Some(("result=fail", why)) => Some(Verdict::Fail(why.to_owned())),
         _ => None,
     }
+}
+
+/// The last line of a file that holds the answer of a first start (see
+/// [`first_start`](super::first_start)): yes and no.
+const ANSWERS: [&str; 2] = ["workgroups=256", "workgroups=64"];
+
+/// Whether the file at `path` says for `header` that the card needs many
+/// workgroups; `None` when it holds no answer.
+pub(super) fn kept_answer(path: &Path, header: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let last = lines
+        .next()
+        .filter(|first| *first == header)
+        .and(lines.last())?;
+    ANSWERS
+        .iter()
+        .position(|answer| *answer == last)
+        .map(|at| at == 0)
+}
+
+/// Adds `verdict` or the answer `many` to what the file at `path` holds for
+/// `header`, and returns the answer it holds then: one that is there stays.
+pub(super) fn keep(
+    path: &Path,
+    header: &str,
+    verdict: Option<&Verdict>,
+    many: Option<bool>,
+) -> Option<bool> {
+    let many = kept_answer(path, header).or(many);
+    let held = load(path, header);
+    let mut text = match verdict.or(held.as_ref()) {
+        Some(verdict) => render(header, verdict),
+        None => format!("{header}\n"),
+    };
+    if let Some(many) = many {
+        text.push_str(ANSWERS[usize::from(!many)]);
+        text.push('\n');
+    }
+    if let Err(e) = write_atomic(path, &text) {
+        log::warn!("cannot write {}: {e}", path.display());
+    }
+    many
 }
 
 /// The verdict stored at `path` for `header`; absent, unreadable and
@@ -251,6 +299,49 @@ impl ComputeEngine {
             max_abs_err: err,
             tolerance: FLASH_TOLERANCE,
         })
+    }
+
+    /// Runs the cooperative attention over pages, with heads of `d` values, and the kernel it
+    /// replaces on the same inputs: behind a freed page, with a first and a last tile of keys of
+    /// which the rows see a part. `None` when it did not run: a driver that refuses this kernel
+    /// keeps the others.
+    pub(in crate::engine) async fn coop_paged_check(
+        &self,
+        ctx: &WgpuContext,
+        d: usize,
+    ) -> Result<Option<CheckResult>, ReadbackError> {
+        let span = PagedSpan {
+            position: 240,
+            rows: 64,
+            first_page: 1,
+            pages: &[1, 0],
+            block: false,
+        };
+        let shape = [64, 2, d];
+        let q = UnifiedTensor::new(ctx, &values(128 * d, 7), &shape);
+        let pages = [2, 1, PAGE, d];
+        let half = |seed| UnifiedTensor::from_f32_as_f16(ctx, &values(2 * PAGE * d, seed), &pages);
+        let (k, v) = (half(8), half(9));
+        let rows = PagedRows::new(ctx, &[span], Some(100), (2, d));
+        let (was_on, before) = (self.flash_coop_active(), self.coop_dispatches());
+        let run = |on: bool| {
+            self.set_flash_coop_unchecked(on);
+            let out = UnifiedTensor::zeros(ctx, &shape);
+            let rows = rows.as_ref().ok()?;
+            let done = self.paged_attention(ctx, rows, &q, (&k, &v, 1), &out);
+            done.ok().map(|()| out)
+        };
+        let both = run(true).zip(run(false));
+        self.set_flash_coop_unchecked(was_on && !self.coop_refused());
+        let Some((coop, plain)) = both.filter(|_| self.coop_dispatches() > before) else {
+            return Ok(None);
+        };
+        let (err, _) = compare(&coop.to_vec(ctx).await?, &plain.to_vec(ctx).await?);
+        Ok(Some(CheckResult {
+            name: format!("coop attention over pages 64x2x{d}"),
+            max_abs_err: err,
+            tolerance: PAGED_TOLERANCE,
+        }))
     }
 
     /// Runs a coop matmul against a 4-bit or 8-bit weight and compares it
@@ -415,6 +506,11 @@ impl ComputeEngine {
         // (e.g. FERROTENSOR_FLASH_COOP=0).
         if self.should_check_flash_coop() {
             results.push(self.coop_flash_check(ctx).await?);
+            if ctx.profile().attends_long_spans_on_matrices() {
+                for d in [64, 128] {
+                    results.extend(self.coop_paged_check(ctx, d).await?);
+                }
+            }
         }
         let grown = self.coop_f16_overflows(ctx).await?.saturating_sub(before);
         results.push(CheckResult {
@@ -569,11 +665,14 @@ impl ComputeEngine {
     /// The first-use check of an engine whose policy is the default: read the
     /// verdict for this adapter, driver and version, or run the check and
     /// store it, and on a failure keep the cooperative kernels off with one
-    /// warning. Does nothing when `FERROTENSOR_EXPERIMENTAL=1` forces them.
+    /// warning. `FERROTENSOR_EXPERIMENTAL=1` forces them without a check. Then
+    /// the [question of a first start](super::first_start).
     pub(crate) fn coop_first_use_check(&self, ctx: &WgpuContext) {
         let core_path = check_path(&|name| std::env::var(name).ok(), Platform::current());
         let quant_path = quant_check_path(&|name| std::env::var(name).ok(), Platform::current());
         self.coop_first_use_check_with_paths(ctx, core_path.as_deref(), quant_path.as_deref());
+        let header = adapter_header(ctx);
+        self.settle_many_groups(ctx, ctx.profile(), core_path.as_deref(), &header);
     }
 
     fn coop_first_use_check_with_paths(
@@ -614,9 +713,7 @@ impl ComputeEngine {
                 };
                 if matches!(verdict, Verdict::Fail(_)) || checked_all_core {
                     if let Some(path) = core_path {
-                        if let Err(e) = write_atomic(path, &render(&header, &verdict)) {
-                            log::warn!("cannot write {}: {e}", path.display());
-                        }
+                        keep(path, &header, Some(&verdict), None);
                     }
                 }
                 verdict

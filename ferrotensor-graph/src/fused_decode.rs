@@ -127,7 +127,8 @@ impl DecodeSlot {
     }
 
     /// As [`restored`](Self::restored), for a pass that can fail. Copies that the device
-    /// refuses are not kept, so that the next pass makes them anew.
+    /// refuses are not kept, so that the next pass makes them anew. They are submitted here:
+    /// with the rest of the pass they could be lost after they are kept, and stay zeros.
     pub(crate) fn try_restored(
         &self,
         ctx: &Arc<WgpuContext>,
@@ -144,7 +145,8 @@ impl DecodeSlot {
                 }
                 group.restore(ctx)
             };
-            *cached = Some(ctx.catch_errors(copies)??);
+            let sent = || copies().inspect(|_| ctx.flush());
+            *cached = Some(ctx.catch_errors(sent)??);
         }
         Ok(cached.clone())
     }

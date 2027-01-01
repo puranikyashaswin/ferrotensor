@@ -326,11 +326,11 @@ fn ps_load_v(i: u32) -> vec4<f32> { return ps_v[i]; }
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::super::super::immediate_params;
+    use super::super::super::coop::immediate_source;
     use super::{round_f16, rows_source, selected_source, Variant};
 
     fn validate(what: &str, source: &str) {
-        for source in [source.to_string(), immediate_params(source)] {
+        for source in [source.to_string(), immediate_source(source)] {
             let module = match naga::front::wgsl::parse_str(&source) {
                 Ok(module) => module,
                 Err(e) => panic!("{what}: {}", e.emit_to_string(&source)),
@@ -348,6 +348,9 @@ mod tests {
     #[test]
     fn every_shader_validates_with_uniforms_and_with_immediates() {
         assert!(round_f16().starts_with("fn kv_f16_bits_rne") && round_f16().ends_with("}\n"));
+        for d in [64, 128] {
+            validate("the cooperative attention", &super::super::coop::source(d));
+        }
         for half in [false, true] {
             validate("the rows", &rows_source(half));
             validate("the selected rows", &selected_source(half));

@@ -193,6 +193,7 @@ pub struct WgpuContext {
     /// Pool that [`UnifiedTensor::empty`](crate::UnifiedTensor::empty) draws from.
     pub pool: Arc<BufferPool>,
     pending: Mutex<Pending>,
+    lost: Arc<LostWork>,
     /// Staging buffers for [`upload_staged`](Self::upload_staged).
     pub(crate) staging: Mutex<crate::staging::Staging>,
     /// Bytes uploaded since staging buffers were last released.
@@ -201,7 +202,7 @@ pub struct WgpuContext {
     /// Whether kernel parameters go through immediates.
     immediates: bool,
     /// Immutable hardware capabilities and routing policy of this adapter.
-    profile: DeviceProfile,
+    pub(crate) profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
@@ -219,6 +220,8 @@ pub struct WgpuContext {
     /// submissions, from [`CLOCK_HOLD_ENV`] or
     /// [`hold_gpu_clock`](Self::hold_gpu_clock).
     clock_hold: OnceLock<ClockHold>,
+    /// The first and the largest block that wgpu's allocator was told to make.
+    pub(crate) block_sizes: std::ops::Range<u64>,
 }
 
 /// Why GPU work failed: the first error that wgpu's error scopes caught.
@@ -261,11 +264,40 @@ pub struct ErrorWatch {
     /// For validation, internal and out-of-memory errors: wgpu wants the scope opened last
     /// closed first, and an array drops its first element first.
     scopes: Option<[wgpu::ErrorScopeGuard; 3]>,
+    lost: Arc<LostWork>,
+    /// What [`LostWork`] counted when the watch began or was last read.
+    seen: (u64, u64),
 }
 
 thread_local! {
     /// The watches that this thread has open; wgpu's error scopes belong to a thread as well.
     static OPEN_WATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Work that is missing for all that runs after it: submissions that wgpu dropped as a whole
+/// because something in them was invalid, and uploads whose buffer stayed refused. Each open
+/// watch hears of it, also when the error itself went to a watch or a scope inside it.
+#[derive(Debug, Default)]
+struct LostWork {
+    times: AtomicU64,
+    /// Refusals of memory that an inner watch or a second try caught.
+    refusals: AtomicU64,
+    why: Mutex<String>,
+}
+
+impl LostWork {
+    fn counts(&self) -> (u64, u64) {
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        (count(&self.times), count(&self.refusals))
+    }
+
+    fn note(&self, fault: GpuFault) {
+        if fault.memory_refused {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.why.lock().unwrap_or_else(PoisonError::into_inner) = fault.message;
+        self.times.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for ErrorWatch {
@@ -274,16 +306,14 @@ impl Drop for ErrorWatch {
     }
 }
 
-/// Fills the start of a buffer that is mapped since its creation and unmaps it. `false` when the
-/// device refused the buffer.
-fn fill_mapped(buffer: &wgpu::Buffer, contents: &[u8]) -> bool {
-    let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
-        return false;
-    };
-    mapped.slice(..contents.len()).copy_from_slice(contents);
-    drop(mapped);
-    buffer.unmap();
-    true
+/// Fills the start of a buffer that is mapped since its creation and unmaps it. A buffer that the
+/// device refused has nothing to fill.
+fn fill_mapped(buffer: &wgpu::Buffer, contents: &[u8]) {
+    if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
+        mapped.slice(..contents.len()).copy_from_slice(contents);
+        drop(mapped);
+        buffer.unmap();
+    }
 }
 
 fn open_error_scopes(device: &Device) -> [wgpu::ErrorScopeGuard; 3] {
@@ -314,17 +344,38 @@ impl ErrorWatch {
     }
 
     fn close(&mut self) -> Result<(), GpuFault> {
-        let Some([validation, internal, out_of_memory]) = self.scopes.take() else {
+        let Some(scopes) = self.scopes.take() else {
             return Ok(());
         };
-        let validation = pollster::block_on(validation.pop());
-        let internal = pollster::block_on(internal.pop());
-        GpuFault::first(
-            validation,
-            internal,
-            pollster::block_on(out_of_memory.pop()),
-        )
+        let caught = close_error_scopes(scopes);
+        let (before, now) = (self.seen, self.lost.counts());
+        self.seen = now;
+        let lost = if now.0 == before.0 {
+            Ok(())
+        } else {
+            let why = self.lost.why.lock().unwrap_or_else(PoisonError::into_inner);
+            Err(GpuFault {
+                message: format!("GPU work was lost: {why}"),
+                memory_refused: false,
+            })
+        };
+        if caught.as_ref().is_err_and(|fault| fault.memory_refused) {
+            self.lost.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        caught.and(lost).map_err(|fault| GpuFault {
+            memory_refused: fault.memory_refused || now.1 != before.1,
+            ..fault
+        })
     }
+}
+
+fn close_error_scopes(
+    [validation, internal, out_of_memory]: [wgpu::ErrorScopeGuard; 3],
+) -> Result<(), GpuFault> {
+    let validation = pollster::block_on(validation.pop());
+    let internal = pollster::block_on(internal.pop());
+    let out_of_memory = pollster::block_on(out_of_memory.pop());
+    GpuFault::first(validation, internal, out_of_memory)
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -611,6 +662,7 @@ impl WgpuContext {
         let required_features = timing_mode
             .map_or(wgpu::Features::empty(), KernelTimingMode::features)
             | crate::adapters::optional_features(&adapter);
+        let block_sizes = crate::allocator_view::block_sizes_from_env();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Ferrotensor Device"),
@@ -620,7 +672,9 @@ impl WgpuContext {
                 // bindings), which are too small for model weights.
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
-                memory_hints: crate::allocator_view::memory_hint_from_env(),
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: block_sizes.clone(),
+                },
                 ..Default::default()
             })
             .await
@@ -669,6 +723,7 @@ impl WgpuContext {
             queue,
             pool,
             pending: Mutex::new(Pending::default()),
+            lost: Arc::default(),
             staged: AtomicU64::new(0),
             counters,
             timer,
@@ -681,6 +736,7 @@ impl WgpuContext {
             immediates,
             profile,
             clock_hold,
+            block_sizes,
         };
         if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
             context.pin_buffers(PinOptions::default());
@@ -746,10 +802,21 @@ impl WgpuContext {
     pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
         let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
         let pins = self.pool.pins().get();
-        self.pool.create_with_oom_retry(&self.device, size, || {
-            pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE))
-                .unwrap_or_else(|| self.upload_buffer(label, contents, size, TENSOR_USAGE))
-        })
+        let pinned = || pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE));
+        if OPEN_WATCHES.get() == 0 {
+            return self.pool.create_with_oom_retry(&self.device, size, || {
+                pinned().unwrap_or_else(|| self.upload_buffer(label, contents, size, TENSOR_USAGE))
+            });
+        }
+        if let Some(buffer) = pinned() {
+            return buffer;
+        }
+        self.try_upload(label, contents, size, TENSOR_USAGE)
+            .unwrap_or_else(|_| {
+                self.lost.refusals.fetch_add(1, Ordering::Relaxed);
+                self.pool.reclaim_all_idle_on_oom(&self.device);
+                self.upload_buffer(label, contents, size, TENSOR_USAGE)
+            })
     }
 
     /// A buffer of `size` bytes that starts with `contents`. wgpu's own
@@ -766,23 +833,21 @@ impl WgpuContext {
         size: u64,
         usage: BufferUsages,
     ) -> wgpu::Buffer {
-        let watched = OPEN_WATCHES.get() > 0;
+        if OPEN_WATCHES.get() > 0 {
+            return self
+                .try_upload(label, contents, size, usage)
+                .unwrap_or_else(|(buffer, fault)| {
+                    self.lost.note(fault);
+                    buffer
+                });
+        }
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: if watched {
-                usage | BufferUsages::COPY_DST
-            } else {
-                usage
-            },
-            mapped_at_creation: !watched,
+            usage,
+            mapped_at_creation: true,
         });
-        if watched {
-            // No work recorded so far can use the new buffer.
-            self.copy_in_front(contents, size, &buffer, 0);
-        } else {
-            fill_mapped(&buffer, contents);
-        }
+        fill_mapped(&buffer, contents);
         buffer
     }
 
@@ -790,68 +855,64 @@ impl WgpuContext {
     /// [`ErrorWatch`] the bytes go in front of the recorded work from a buffer of ours.
     pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, contents: &[u8]) {
         if OPEN_WATCHES.get() == 0 || contents.is_empty() {
-            self.queue.write_buffer(buffer, offset, contents);
-        } else {
-            self.copy_in_front(contents, contents.len() as u64, buffer, offset);
+            return self.queue.write_buffer(buffer, offset, contents);
+        }
+        let size = contents.len() as u64;
+        let scopes = open_error_scopes(&self.device);
+        let source = self.upload_source("Write", contents, size);
+        match close_error_scopes(scopes) {
+            Ok(()) => self.copy_in_front(&source, buffer, offset, size),
+            Err(fault) => self.lost.note(fault),
         }
     }
 
-    /// A buffer with `contents` for more than one step, and whether it may be kept: not when the
-    /// device refused it. Its contents do not travel with the step, whose commands are dropped as
-    /// a whole when the device refuses another buffer of it.
-    pub(crate) fn kept_buffer(
-        &self,
-        label: &str,
-        contents: &[u8],
-        usage: BufferUsages,
-    ) -> (wgpu::Buffer, bool) {
-        let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
-        if OPEN_WATCHES.get() == 0 {
-            return (self.upload_buffer(label, contents, size, usage), true);
-        }
-        let made = self.catch_faults(|| {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: usage | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            if let Some(source) = self.upload_source(contents, size) {
-                let mut encoder = self.device.create_command_encoder(&Default::default());
-                encoder.copy_buffer_to_buffer(&source, 0, &buffer, 0, size);
-                self.queue.submit([encoder.finish()]);
-            }
-            buffer
-        });
-        match made {
-            Ok(buffer) => (buffer, true),
-            // Asked for once more, so that the caller's watch hears of a refusal.
-            Err(_) => (self.upload_buffer(label, contents, size, usage), false),
-        }
-    }
-
-    /// A buffer to copy `contents`, and zeros up to `size` bytes, from; `None` when refused.
-    fn upload_source(&self, contents: &[u8], size: u64) -> Option<wgpu::Buffer> {
+    /// A mapped buffer that holds `contents`, and zeros up to `size` bytes, to copy from.
+    fn upload_source(&self, label: &str, contents: &[u8], size: u64) -> wgpu::Buffer {
         let source = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Upload"),
+            label: Some(label),
             size,
             usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
-        fill_mapped(&source, contents).then_some(source)
+        fill_mapped(&source, contents);
+        source
     }
 
-    /// Copies `contents`, and zeros up to `size` bytes, to `offset` of `to` after the work
-    /// submitted so far and before the work recorded since.
-    fn copy_in_front(&self, contents: &[u8], size: u64, to: &wgpu::Buffer, offset: u64) {
-        if let Some(source) = self.upload_source(contents, size) {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            let ahead = pending.ahead.get_or_insert_with(|| {
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
-            });
-            ahead.copy_buffer_to_buffer(&source, 0, to, offset, size);
+    /// Copies `source` to `offset` of `to` after the work submitted so far and before the work
+    /// recorded since. Both buffers are there.
+    fn copy_in_front(&self, source: &wgpu::Buffer, to: &wgpu::Buffer, offset: u64, size: u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let ahead = pending.ahead.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
+        });
+        ahead.copy_buffer_to_buffer(source, 0, to, offset, size);
+    }
+
+    /// An upload under a watch. When the device refuses one of its two buffers nothing is
+    /// recorded: a copy of an invalid buffer would make the whole submission invalid, with the
+    /// uploads of all other buffers in it.
+    fn try_upload(
+        &self,
+        label: &str,
+        contents: &[u8],
+        size: u64,
+        usage: BufferUsages,
+    ) -> Result<wgpu::Buffer, (wgpu::Buffer, GpuFault)> {
+        let scopes = open_error_scopes(&self.device);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let source = self.upload_source(label, contents, size);
+        if let Err(fault) = close_error_scopes(scopes) {
+            return Err((buffer, fault));
         }
+        // No work recorded so far can use the new buffer.
+        self.copy_in_front(&source, &buffer, 0, size);
+        Ok(buffer)
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
@@ -1328,10 +1389,15 @@ impl WgpuContext {
             // wgpu maintains the device here: it destroys buffers whose work
             // has finished and runs the callbacks of finished submissions.
             let started = self.counters.clock();
+            // Without a watch wgpu panics on its errors, as it should.
+            let scopes = (OPEN_WATCHES.get() > 0).then(|| open_error_scopes(&self.device));
             let ahead = ahead.map(CommandEncoder::finish);
             let recorded = recorded.map(CommandEncoder::finish);
             self.queue
                 .submit(ahead.into_iter().chain(sealed).chain(recorded));
+            if let Some(Err(fault)) = scopes.map(close_error_scopes) {
+                self.lost.note(fault);
+            }
             // Not before: a staging buffer whose copy counts as submitted is
             // mapped again by another thread.
             self.counters.submits.fetch_add(1, Ordering::Release);
@@ -1481,6 +1547,20 @@ impl WgpuContext {
         Ok(value)
     }
 
+    /// Runs `make` and says whether its result may be kept for later steps. Under an
+    /// [`ErrorWatch`] the work is submitted here, and the answer is no when any of it was lost;
+    /// the watches of the caller hear of that.
+    pub fn for_keeps<T>(&self, make: impl FnOnce() -> T) -> (T, bool) {
+        if OPEN_WATCHES.get() == 0 {
+            return (make(), true);
+        }
+        let errors = self.watch_errors();
+        let made = make();
+        self.flush();
+        let arrived = errors.finish().map_err(|fault| self.lost.note(fault));
+        (made, arrived.is_ok())
+    }
+
     /// Collects the errors of the GPU work this thread records from now on, for
     /// work whose errors are needed before all of it is done.
     pub fn watch_errors(&self) -> ErrorWatch {
@@ -1488,6 +1568,8 @@ impl WgpuContext {
         ErrorWatch {
             device: Arc::clone(&self.device),
             scopes: Some(open_error_scopes(&self.device)),
+            lost: Arc::clone(&self.lost),
+            seen: self.lost.counts(),
         }
     }
 
@@ -1628,7 +1710,7 @@ mod tests {
         let bytes: &[u8] = bytemuck::cast_slice(&[1.0f32, 2.0]);
         let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
         let watch = ctx.watch_errors();
-        let (kept, stays) = ctx.kept_buffer("kept", bytes, TENSOR_USAGE);
+        let (kept, stays) = ctx.for_keeps(|| ctx.upload_buffer("kept", bytes, 8, TENSOR_USAGE));
         let sent = ctx.upload_buffer("sent", bytes, 8, TENSOR_USAGE);
         // A step with a refused buffer: wgpu drops all that is submitted with it.
         let refused = crate::UnifiedTensor::empty_unpooled(&ctx, &[too_large], crate::DType::FP32);
@@ -1641,6 +1723,52 @@ mod tests {
             let got = pollster::block_on(out.to_vec(&ctx)).ok();
             assert_eq!(got.as_deref(), Some(&expected[..]));
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_upload_takes_no_other_along() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let too_large = ctx.device.limits().max_buffer_size + 4096;
+        let read = |t: &crate::UnifiedTensor| pollster::block_on(t.to_vec(&ctx)).ok();
+        let mut errors = ctx.watch_errors();
+        let before = crate::UnifiedTensor::new(&ctx, &[1.0, 2.0], &[2]);
+        // The first try of an upload that gets its buffer at the second one.
+        let first = ctx.try_upload("refused", &[1, 2, 3, 4], too_large, TENSOR_USAGE);
+        assert!(first.is_err());
+        let after = crate::UnifiedTensor::new(&ctx, &[3.0], &[1]);
+        assert_eq!(read(&before), Some(vec![1.0, 2.0]));
+        assert_eq!(read(&after), Some(vec![3.0]));
+        assert_eq!(errors.read(), Ok(()));
+        // One that gets none is an error, whoever else listens in between.
+        let inner = ctx.catch_errors(|| {
+            ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large, TENSOR_USAGE);
+        });
+        assert!(inner.is_err() && errors.finish().is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn every_open_watch_hears_of_a_lost_submission() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let lose = || {
+            let empty = crate::UnifiedTensor::empty_unpooled;
+            let refused = empty(&ctx, &[too_large], crate::DType::FP32);
+            let out = crate::UnifiedTensor::empty(&ctx, &[1]);
+            ctx.copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 4);
+        };
+        let mut errors = ctx.watch_errors();
+        let inner = ctx.catch_errors(|| {
+            lose();
+            ctx.flush();
+        });
+        let outer = errors.read().map_err(|fault| fault.message);
+        assert!(inner.is_err() && outer.is_err_and(|why| why.contains("lost")));
+        assert_eq!(errors.read(), Ok(()), "once");
+        assert!(ctx.for_keeps(|| ()).1 && errors.read().is_ok());
+        assert!(!ctx.for_keeps(lose).1 && errors.finish().is_err());
+        assert!(ctx.for_keeps(|| ()).1, "without a watch wgpu panics itself");
     }
 
     #[test]

@@ -961,6 +961,35 @@ fn two_replies(gpu: &Gpu, model: &Lfm2Model) -> (Vec<Vec<u32>>, usize) {
     (replies, failed)
 }
 
+/// The copies are kept, so they must not go to the GPU with a step that it may drop.
+#[test]
+#[ignore = "needs a GPU"]
+fn copies_of_joined_weights_outlive_the_step_that_made_them() {
+    let (gpu, dir) = (gpu(), TempDir::new("lost_copies"));
+    write_checkpoint_with(&dir.0, Dtype::F32, true, finite_f32_bytes);
+    let model = || {
+        let (mut model, _weights) = build(&gpu, &dir.0, true);
+        assert_eq!(model.enable_fused_decode(&gpu.engine), Ok((1, 1)));
+        model
+    };
+    let (replies, _) = two_replies(&gpu, &model());
+    let (ctx, model) = (&gpu.ctx, model());
+    let step = ctx.catch_faults(|| {
+        let Lfm2LayerOp::Attention(attention) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        let copies = attention.fused.decode.try_restored(ctx);
+        assert!(copies.expect("copies").is_some());
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let refused = UnifiedTensor::empty_unpooled(ctx, &[too_large], DType::FP32);
+        let out = UnifiedTensor::empty(ctx, &[1]);
+        ctx.copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 4);
+        ctx.flush();
+    });
+    assert!(step.is_err());
+    assert_eq!(two_replies(&gpu, &model), (replies, 0));
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn copies_of_joined_weights_that_are_refused_are_made_again() {

@@ -97,6 +97,7 @@ pub use engine::{
     CoopConfig, CoopTile, MatmulPath, Q4FastConfig, Q4LaneConfig, SkinnyTile, SmallMLaunch,
     SmallMTile, FLASH_COOP_ENV, FLASH_ROWS_ENV,
 };
+pub use engine::{DraftConvArgs, MuseRows};
 pub use engine::{LoopAct, LoopGrads, LoopSaved, LoopSpec, LoopWeights, SramLoopError};
 pub use kernel_timing::{KernelTime, KernelTimes, KernelTiming, KernelTimingMode};
 pub use machine::{machine_state, MachineState, PowerMode, PowerSource, Thermal};

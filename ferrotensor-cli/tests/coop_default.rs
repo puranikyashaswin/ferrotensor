@@ -115,7 +115,7 @@ fn the_self_check_verdict_is_stored_and_read_back() {
         cache.path(),
     ));
     let stored = std::fs::read_to_string(&file).expect("the first run stores a verdict");
-    assert!(stored.ends_with("result=pass\n"), "{stored}");
+    assert_eq!(stored.lines().nth(1), Some("result=pass"), "{stored}");
 
     // A second run reads the verdict: a stored failure keeps the kernels off
     // without a recheck, and the first line of the file still names this
@@ -129,6 +129,15 @@ fn the_self_check_verdict_is_stored_and_read_back() {
     let out = ferrotensor(&["info", "--json"], None, cache.path());
     let info = json(&out);
     assert_eq!(info["coop_default"], "refused by self-check", "{info}");
+    assert!(info["needs_many_workgroups"].is_null(), "{info}");
+
+    // The answer of the first start stands on the line after the verdict.
+    for (line, many) in [("workgroups=256", true), ("workgroups=64", false)] {
+        std::fs::write(&file, format!("{header}\nresult=pass\n{line}\n")).expect("an answer");
+        let info = json(&ferrotensor(&["info", "--json"], None, cache.path()));
+        assert_eq!(info["coop_default"], "on", "{info}");
+        assert_eq!(info["needs_many_workgroups"], many, "{info}");
+    }
 
     // A verdict for another driver is not read: the check runs again.
     std::fs::write(&file, "adapter=other\nresult=fail\tstale\n").expect("write a stale verdict");
@@ -139,7 +148,7 @@ fn the_self_check_verdict_is_stored_and_read_back() {
     ));
     assert_eq!(coop_default(None, cache.path()), "on");
     let stored = std::fs::read_to_string(&file).expect("the check stored a new verdict");
-    assert!(stored.ends_with("result=pass\n"), "{stored}");
+    assert_eq!(stored.lines().nth(1), Some("result=pass"), "{stored}");
 
     // FERROTENSOR_EXPERIMENTAL=1 skips the check, so a stored failure is ignored.
     std::fs::write(
