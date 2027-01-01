@@ -658,6 +658,11 @@ fusion) and caches the result in `calibrate.txt` beside `autotune.txt`
   environment variables always win over cached calibration.
 - `ferrotensor info` and `ferrotensor info --json` also report host
   `power_source`, `power_mode`, `thermal`, and `gpu_clock_mhz`.
+- The first run on a discrete NVIDIA GPU times whether products of few rows need
+  many workgroups there, and keeps the answer. `info --json` shows it as
+  `needs_many_workgroups` (null when there is none). To have it asked again,
+  delete `coop-check.txt` in `~/.cache/ferrotensor` (on Windows
+  `%LOCALAPPDATA%\ferrotensor`).
 
 ## Keep the best adapter: `--keep-best` and `--patience`
 
@@ -782,7 +787,7 @@ passes, which have not reached their peak. The trainer keeps the logits of
 estimate counts one chunk of them at most. The peaks above were measured
 before the bound was lowered from 1 GiB to its present default, so they do not
 check that term. Other GPUs, f32 and 4-bit weights and LFM2 models are not
-calibrated.
+calibrated. `plan` refuses LFM2 models with convolution layers.
 
 ### Planning a pretraining run: `plan --task pretrain`
 
@@ -2038,7 +2043,7 @@ chunk with the token counts before `[DONE]`.
 
 | Endpoint | Answer |
 |---|---|
-| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop` or `length`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), or the event stream. |
+| `POST /v1/chat/completions` | A `chat.completion` object with `choices[0].message`, `finish_reason` (`stop`, `length` or `tool_calls`) and `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), or the event stream. |
 | `GET /v1/models` | The one loaded model: the name of its directory, or the id as given. |
 | `GET /health` | `{"status": "ok"}`, also while a reply is being generated. |
 
@@ -2049,8 +2054,9 @@ message must be a `user` message), `max_tokens` or `max_completion_tokens`,
 strings), `stream` and `stream_options`. `top_k` is an addition to the OpenAI
 API. A field that is left out takes the value of the flag of the same name
 (`--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--seed`). `model`
-is ignored, since one model is loaded. `n` above 1, tools, images and log
-probabilities are not supported.
+is ignored, since one model is loaded. `n` above 1, images and log
+probabilities are not supported. `tools` depend on the model, see
+[below](#tools-in-a-request).
 
 The prompt is the chat template of `chat`, and the KV cache is kept across
 requests, so shared prefixes and earlier turns run only the new tokens (after a
@@ -2068,6 +2074,13 @@ decoding: a streamed reply notices it at the next write (a write that stalls for
 every 16 tokens, and a request whose client left while it waited in the queue is
 skipped. A client that closes only its sending side after the request counts as
 gone too, so keep the connection open until the answer arrives (`curl` does).
+
+On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
+on the pages when more than 4,096 of its tokens are missing in the contiguous
+cache and the model's heads do not have 64 values. What the pages would read again
+of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
+18,000 tokens then take 7.0 s to the first word in place of 40.7, and each token
+of the reply takes 1.3 ms more.
 
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.
@@ -2096,6 +2109,53 @@ everyone who can reach the port can use the model. `--port 0` picks a free
 port. A port that is already in use exits with code 2 before the model loads,
 as does a model without a chat template that `chat` supports.
 `--f32-kv-cache` and the model flags work as in `chat`.
+
+### Tools in a request
+
+`tools`, `tool_choice` (`auto` or `none`), `parallel_tool_calls`, assistant
+messages with `tool_calls` and messages with the role `tool` work for every
+model whose own chat template has a form for tools. The template is tried at the
+start with a test tool, and the line `tools:` on stderr says whether the model
+takes them. The prompt is the one that `apply_chat_template` of transformers
+makes; with `tool_choice` `none` it has no tools, and no call is read.
+
+| Checked with the template of | A call in the reply |
+|---|---|
+| Qwen2.5 and Qwen2.5-Coder, Qwen3, Granite 4.1, SmolLM3 | JSON between `<tool_call>` and `</tool_call>` |
+| Llama 3.2 | JSON alone, one call in a turn |
+| Qwen4 | `<function=NAME>` between the same tags |
+
+Any other template with one of these forms works the same way. A template
+without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
+400 with the reason.
+
+- JSON without tags is a call for all but Qwen4 when it starts a line or a code
+  block, names a tool of the request and has only the keys of a call; a list of
+  such objects is as many calls. Qwen2.5-Coder writes its calls that way. So a
+  reply that only shows how a call would look is read as a call, and a call in
+  the middle of a line stays text.
+- A `<tool_call>` in a thought is text, unless the reply ends with it and the
+  thought was never closed, as Qwen3 writes in later turns. Then it is a call,
+  it goes out at the end of the reply, and `</think>` is written before it.
+- A stream sends text at once and a call when it is whole: first a piece with
+  `index`, `id` and the name, then one with the arguments. While a call is held
+  back, a comment goes out every 5 seconds. After a `<tool_call>` that is never
+  closed the rest of the text waits for the end of the reply. A stop string
+  counts in the text and not inside a call.
+- A call that is no valid JSON or not whole comes back as the text that it was.
+  When `max_tokens` or the time limit ends a reply, the `finish_reason` is
+  `length`, also behind a whole call.
+- The arguments are valid JSON, but they are not checked against the schema of
+  the tool, also with `"strict": true`.
+- `tool_choice` `required` or with a function gets a 400, because the server
+  cannot hold a model to a call. With `"parallel_tool_calls": false` the reply
+  ends after its first call.
+- The template of SmolLM3 leaves the calls of earlier turns out of the prompt;
+  the model sees only the answers.
+- Llama 3.2 ends a call with `<|eom_id|>`, at which the server does not stop. A
+  whole call ends the reply; after a broken one the model writes on.
+- A whole number beyond 64 bits in a tool or in an earlier call is a rounded one
+  in the prompt. In a reply the arguments are the text of the model.
 
 ### Web pages cannot use the server
 
@@ -2126,9 +2186,10 @@ affected.
   one in `config.json` when it has one, so a model with a long context accepts
   a long prompt) and of the reply (`--max-tokens-cap`). A supervisor such as
   `systemd` or `docker --restart` can restart the process.
-- Control tokens inside user text are tokenized as special tokens: a ChatML
-  message that contains `<|im_start|>system` can open a new turn of its own, as
-  with other servers. Do not give the server to users whose messages you
-  must keep from posing as the system.
+- Control tokens inside user text and inside the answer of a tool are tokenized
+  as special tokens: a ChatML message that contains `<|im_start|>system` can open
+  a new turn of its own, as with other servers. Do not give the server to users
+  whose messages you must keep from posing as the system, and take such tokens
+  out of a tool's answer when it holds text from the web.
 - There is no authentication and no limit per client; one client can fill the
   queue.

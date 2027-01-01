@@ -14,7 +14,7 @@
 // one output column and the blocks s, s + 8, s + 16, ... of it. The 8 slices
 // of a column are added in workgroup memory in slice order, for all the rows
 // after one barrier, so a product gives the same bits on every run. MR is a
-// compile-time bound (2, 4, 8, 12 or 16); M, in the params, is the real
+// compile-time bound (2, 8 or 16); M, in the params, is the real
 // count. A row at or past M reads zeros and is never stored. K is a multiple
 // of 4 (the host checks), so x reads as vec4s; values of x past K read as 0.
 

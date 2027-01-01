@@ -87,6 +87,8 @@ use safetensors::Dtype;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+mod muse;
+
 pub use crate::family::Architecture;
 
 /// Whether the parameter `name` (a Hugging Face name such as

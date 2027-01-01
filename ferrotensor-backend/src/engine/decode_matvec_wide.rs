@@ -28,6 +28,10 @@ pub(super) const MAX_ROWS: u32 = 8;
 /// latency needs. Not tuned on a GPU yet.
 const MIN_GROUPS: u32 = 64;
 
+/// As [`MIN_GROUPS`], for f16 on a card that needs many workgroups; below it, 16 columns.
+// One row of 4096 x 4096 took an H100 NVL 41, 26 and 20 us with 64, 128 and 256 workgroups.
+const FILL_GROUPS: u32 = 256;
+
 /// The shape of one variant of the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Tile {
@@ -147,30 +151,34 @@ impl DecodeMode {
 }
 
 /// The tile `Auto` gives a decode product with `n` columns and a `dtype`
-/// weight in `mode`, or `None` for the single-pass kernel.
-pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32) -> Option<Tile> {
+/// weight in `mode`, or `None` for the single-pass kernel; `fill`: [`wide_tile`].
+pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32, fill: bool) -> Option<Tile> {
     match mode {
         DecodeMode::Single => None,
-        DecodeMode::Wide => wide_tile(dtype, n),
+        DecodeMode::Wide => wide_tile(dtype, n, fill),
     }
 }
 
 /// The tile the wide heuristic gives a decode product with `n` columns and a
 /// `dtype` weight, or `None` for the single-pass kernel.
+/// `fill`: the device [needs many workgroups](ComputeEngine::needs_many_groups).
 // The widest tile whose grid has MIN_GROUPS workgroups, 64 columns before 32.
 // A narrower product keeps the 16-column kernel, which has the most
 // workgroups. An f32 row is twice the bytes of an f16 row, so it loads 4 rows
 // per step where f16 loads 8, for the same bytes in flight.
-pub(super) fn wide_tile(dtype: DType, n: u32) -> Option<Tile> {
+pub(super) fn wide_tile(dtype: DType, n: u32, fill: bool) -> Option<Tile> {
     let rows = match dtype {
         DType::FP16 => 8,
         DType::FP32 => 4,
         DType::Q4 | DType::Q8 => return None,
     };
-    [64, 32]
+    let fill = fill && dtype == DType::FP16;
+    let wide = if fill { FILL_GROUPS } else { MIN_GROUPS };
+    let narrow = if fill { MIN_GROUPS } else { u32::MAX };
+    [(64, wide), (32, wide), (16, narrow)]
         .into_iter()
-        .find(|&cols| n.div_ceil(cols) >= MIN_GROUPS)
-        .map(|cols| Tile { cols, rows })
+        .find(|&(cols, groups)| n.div_ceil(cols) >= groups)
+        .map(|(cols, _)| Tile { cols, rows })
 }
 
 /// The tile `Auto` gives an f16 decode product on Metal, or `None` for the
@@ -340,7 +348,8 @@ impl ComputeEngine {
             .then(|| metal_tile(tensors[1].dtype, n))
             .flatten()
             .filter(|_| mode == DecodeMode::Wide);
-        let Some(tile) = metal.or_else(|| auto_tile(mode, tensors[1].dtype, n)) else {
+        let auto = || auto_tile(mode, tensors[1].dtype, n, self.needs_many_groups());
+        let Some(tile) = metal.or_else(auto) else {
             return false;
         };
         self.matvec_decode_wide(ctx, (k, n), tensors, tile, ep)
@@ -491,6 +500,7 @@ mod tests {
     #[test]
     fn heuristic_takes_wide_products_and_keeps_narrow_ones() {
         // The heuristic behind `FERROTENSOR_DECODE_MATVEC=wide`.
+        let wide_tile = |dtype, n| wide_tile(dtype, n, false);
         let f16 = |n| wide_tile(DType::FP16, n);
         // Llama-3.2-1B and SmolLM2-1.7B: q, o and down (N = 2048) get 32
         // columns and 64 workgroups, gate and up (8192) 64 columns and 128.
@@ -529,7 +539,17 @@ mod tests {
     }
 
     #[test]
+    fn a_card_that_fills_its_grids_gets_256_workgroups_or_16_columns() {
+        let cols = |n| wide_tile(DType::FP16, n, true).map_or(0, |t| t.cols);
+        assert_eq!([1008, 1016, 8160].map(cols), [0, 16, 16]);
+        assert_eq!([8168, 16_320, 16_328].map(cols), [32, 32, 64]);
+        assert_eq!(wide_tile(DType::FP32, 1016, true), None);
+    }
+
+    #[test]
     fn auto_never_takes_wide_unless_the_mode_asks() {
+        let wide_tile = |dtype, n| wide_tile(dtype, n, false);
+        let auto_tile = |mode, dtype, n| auto_tile(mode, dtype, n, false);
         // Every shape of the heuristic test and the narrow ones, f16, f32 and 4-bit.
         let shapes = [
             128, 512, 896, 2016, 2024, 2048, 4040, 4864, 8192, 49_152, 128_256, 151_936,

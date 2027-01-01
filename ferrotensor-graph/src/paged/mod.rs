@@ -10,9 +10,11 @@
 //! [`PagedModel`].
 
 mod book;
+mod draft;
 mod layout;
 
 pub use book::{Begin, Group, PageBook, PageCopy, Refused, Sequence, SpanAt, StateCopy};
+pub use draft::{DraftPass, Drafter};
 
 use layout::Layout;
 

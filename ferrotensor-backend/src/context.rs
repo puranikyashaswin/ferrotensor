@@ -202,7 +202,7 @@ pub struct WgpuContext {
     /// Whether kernel parameters go through immediates.
     immediates: bool,
     /// Immutable hardware capabilities and routing policy of this adapter.
-    profile: DeviceProfile,
+    pub(crate) profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
@@ -220,6 +220,8 @@ pub struct WgpuContext {
     /// submissions, from [`CLOCK_HOLD_ENV`] or
     /// [`hold_gpu_clock`](Self::hold_gpu_clock).
     clock_hold: OnceLock<ClockHold>,
+    /// The first and the largest block that wgpu's allocator was told to make.
+    pub(crate) block_sizes: std::ops::Range<u64>,
 }
 
 /// Why GPU work failed: the first error that wgpu's error scopes caught.
@@ -660,6 +662,7 @@ impl WgpuContext {
         let required_features = timing_mode
             .map_or(wgpu::Features::empty(), KernelTimingMode::features)
             | crate::adapters::optional_features(&adapter);
+        let block_sizes = crate::allocator_view::block_sizes_from_env();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Ferrotensor Device"),
@@ -669,7 +672,9 @@ impl WgpuContext {
                 // bindings), which are too small for model weights.
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
-                memory_hints: crate::allocator_view::memory_hint_from_env(),
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: block_sizes.clone(),
+                },
                 ..Default::default()
             })
             .await
@@ -731,6 +736,7 @@ impl WgpuContext {
             immediates,
             profile,
             clock_hold,
+            block_sizes,
         };
         if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
             context.pin_buffers(PinOptions::default());
