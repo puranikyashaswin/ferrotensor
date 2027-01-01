@@ -25,7 +25,9 @@
 //! `self_attention.query_key_value`, `self_attention.dense`, no linear biases,
 //! a plain GELU MLP and a tied head) and StableLM (LayerNorm with bias, GQA,
 //! partial RoPE, optional QKV biases, optional parallel residuals sharing
-//! `input_layernorm`, a SwiGLU MLP without biases and an untied head).
+//! `input_layernorm`, a SwiGLU MLP without biases and an untied head) and
+//! OLMo 2 (RMSNorm after attention and MLP, whole-width q and k norms, GQA,
+//! no linear biases, a SwiGLU MLP and an untied head).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -628,6 +630,22 @@ const STABLELM_PARALLEL: Family = Family {
     ..STABLELM
 };
 
+/// OLMo 2: RMSNorm after attention and MLP, whole-width q and k norms, GQA,
+/// full RoPE, no linear biases, a SwiGLU MLP and an untied head. The control
+/// drops q_norm and k_norm; separate tests check post_norm and MLP-only
+/// fusion.
+const OLMO2: Family = Family {
+    name: "olmo2",
+    linears: LLAMA_LINEARS,
+    lora_targets: LLAMA_TARGETS,
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_qk_norms,
+    unread: &[],
+};
+
 #[derive(Deserialize)]
 struct Case {
     ids: Vec<u32>,
@@ -1044,6 +1062,7 @@ family!(opt, OPT);
 family!(phi, PHI);
 family!(stablelm, STABLELM);
 family!(stablelm_parallel, STABLELM_PARALLEL);
+family!(olmo2, OLMO2);
 family!(starcoder2, STARCODER2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -2069,4 +2088,124 @@ fn stablelm_fuses_mlp_only_and_keeps_qkv_unfused() {
             &format!("{} fused decode MLP logits vs transformers", family.name),
         );
     }
+}
+
+/// OLMo 2 applies its norms after attention and MLP. Switching `post_norm`
+/// off on every layer must move the logits by more than 0.05.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn olmo2_post_norm_matters() {
+    let Some(fixture) = Fixture::load(OLMO2.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let mut model = fixture.build(&gpu, None, false);
+    for layer in &mut model.layers {
+        assert!(layer.post_norm, "OLMo 2 layers must be post-norm");
+        layer.post_norm = false;
+    }
+    let (_, expected) = fixture.expected("logits");
+    let moved = max_abs_diff(
+        &host(
+            &gpu,
+            &model.forward(&gpu.engine, &fixture.case.ids, 0, None, None),
+        ),
+        expected,
+    );
+    assert!(
+        moved > 0.05,
+        "turning post_norm off barely changes the OLMo 2 logits ({moved})"
+    );
+}
+
+/// OLMo 2 has a bias-free SiLU SwiGLU MLP, so `enable_fused_projections_with`
+/// and `enable_fused_decode` (when the device supports it) fuse the MLP on
+/// every layer while leaving QKV attention unfused, because of q_norm and
+/// k_norm. The fused MLP matches the reference logits and loss.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn olmo2_fuses_mlp_only_and_keeps_qkv_unfused() {
+    let Some(fixture) = Fixture::load(OLMO2.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"]
+            .map(String::from)
+            .to_vec(),
+    };
+    let mut fused_model = fixture.build(&gpu, Some(lora), true);
+    let (qkv, gate_up) = fused_model
+        .enable_fused_projections_with(&gpu.engine, FusedMode::Force, FuseChoice::ON, 0)
+        .expect("enable fused projections");
+    assert_eq!(
+        (qkv, gate_up),
+        (0, fused_model.layers.len()),
+        "OLMo 2 fuses MLP only and leaves QKV unfused"
+    );
+    for layer in &fused_model.layers {
+        let Lfm2LayerOp::Attention(attn) = &layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert!(
+            attn.fused.get().is_none(),
+            "QKV must stay unfused because of q_norm and k_norm"
+        );
+        assert!(layer.mlp.fused.get().is_some(), "MLP must fuse");
+    }
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = fused_model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        2e-2,
+        "olmo2 fused MLP logits vs transformers",
+    );
+    let mask = vec![1u8; ids.len()];
+    let loss = masked_cross_entropy(&logits, &fixture.case.targets, &mask, &gpu.engine)
+        .expect("supervised positions");
+    assert!(
+        (loss.value - fixture.case.loss).abs() <= 1e-2,
+        "olmo2 fused MLP loss {} vs transformers {}",
+        loss.value,
+        fixture.case.loss
+    );
+
+    let mut decode_model = fixture.build(&gpu, None, false);
+    let expected_gate_up_decode = if gpu.engine.fused_decode_ready(&gpu.ctx) {
+        decode_model.layers.len()
+    } else {
+        0
+    };
+    let decode_groups = decode_model
+        .enable_fused_decode(&gpu.engine)
+        .expect("enable fused decode");
+    assert_eq!(
+        decode_groups,
+        (0, expected_gate_up_decode),
+        "OLMo 2 fused decode fuses MLP only and leaves QKV unfused"
+    );
+    let decoded = no_grad(|| {
+        let mut cache = decode_model
+            .new_kv_cache(ids.len())
+            .expect("all-attention model");
+        let prompt = 5;
+        let prefill = decode_model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step =
+                decode_model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(
+        &decoded,
+        expected,
+        REFERENCE_TOL,
+        "olmo2 fused decode MLP logits vs transformers",
+    );
 }

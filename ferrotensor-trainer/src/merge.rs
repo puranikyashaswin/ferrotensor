@@ -714,6 +714,15 @@ pub fn merge_adapter(
             )
             .into());
         }
+        Some("olmo2") => {
+            return Err(format!(
+                "{}: merge does not support OLMo 2 checkpoints (olmo2): \
+                 their norms after attention and MLP, full-width q and k norms and optional \
+                 attention biases are not supported",
+                config_path.display()
+            )
+            .into());
+        }
         Some("starcoder2") => {
             return Err(format!(
                 "{}: merge does not support StarCoder2 checkpoints (starcoder2): \
@@ -1438,6 +1447,45 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("StableLM"), "{err}");
         assert!(err.contains("stablelm"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_olmo2_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_olmo2_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "olmo2",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 128,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 500000.0,
+                "tie_word_embeddings": false,
+                "vocab_size": 96
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("OLMo 2"), "{err}");
+        assert!(err.contains("olmo2"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

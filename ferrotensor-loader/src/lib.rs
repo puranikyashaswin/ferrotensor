@@ -288,8 +288,9 @@ pub struct Lfm2Config {
     /// `gpt_neox` and `stablelm` only.
     #[serde(skip)]
     pub use_parallel_residual: Option<bool>,
-    /// GPT-NeoX: whether attention projections carry a bias (default `true`).
-    /// Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
+    /// GPT-NeoX and OLMo 2: whether attention projections carry a bias
+    /// (default `true` for `gpt_neox`, `false` for `olmo2`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `gpt_neox` and `olmo2` only.
     #[serde(skip)]
     pub attention_bias: Option<bool>,
     /// BLOOM: whether to add the residual connection after LayerNorm (default
@@ -1244,6 +1245,36 @@ fn parse_stablelm_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Loa
     Ok(config)
 }
 
+/// Reads OLMo 2-specific keys (`attention_bias`) and fills the
+/// `transformers` 5.27.1 defaults without affecting other model families.
+fn parse_olmo2_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    drop_ignored_names(obj);
+    for (key, default) in [
+        ("vocab_size", 50_304),
+        ("hidden_size", 4_096),
+        ("intermediate_size", 11_008),
+        ("num_hidden_layers", 32),
+        ("num_attention_heads", 32),
+        ("max_position_embeddings", 2_048),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    let attention_bias = parse_opt_bool(origin, obj, "attention_bias")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(false);
+    }
+    config.attention_bias = attention_bias;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -1289,6 +1320,10 @@ impl ModelLoader {
             }
             Some("gpt_neox") => {
                 let config = parse_gpt_neox_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("olmo2") => {
+                let config = parse_olmo2_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             Some("phi") => {
@@ -2884,6 +2919,7 @@ mod tests {
             ("starcoder2", "hidden_act", "intermediate_size"),
             ("phi", "hidden_act", "intermediate_size"),
             ("stablelm", "hidden_act", "intermediate_size"),
+            ("olmo2", "hidden_act", "intermediate_size"),
             ("llama", "hidden_act", "intermediate_size"),
         ] {
             let config = |settings: &[(&str, serde_json::Value)]| {
@@ -2913,7 +2949,7 @@ mod tests {
             }
             for width in widths
                 .into_iter()
-                .filter(|_| !matches!(family, "starcoder2" | "phi" | "stablelm"))
+                .filter(|_| !matches!(family, "starcoder2" | "phi" | "stablelm" | "olmo2"))
             {
                 assert_eq!(
                     config(&[(width, 37.into())]).intermediate_size,
@@ -3499,5 +3535,69 @@ mod tests {
         assert_eq!(cfg.use_qkv_bias, None);
         assert_eq!(cfg.qk_layernorm, None);
         assert_eq!(cfg.use_parallel_residual, None);
+    }
+
+    #[test]
+    fn olmo2_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "olmo2"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 50_304);
+        assert_eq!(cfg.hidden_size, 4_096);
+        assert_eq!(cfg.intermediate_size, 11_008);
+        assert_eq!(cfg.num_hidden_layers, 32);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, None);
+        assert_eq!(cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.attention_bias, None);
+
+        let full = r#"{
+            "model_type": "olmo2",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 128,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "attention_bias": true,
+            "tie_word_embeddings": true
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 96);
+        assert_eq!(cfg.hidden_size, 64);
+        assert_eq!(cfg.intermediate_size, 128);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_key_value_heads, Some(2));
+        assert_eq!(cfg.max_position_embeddings, Some(128));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("silu"));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rope_theta, Some(10_000.0));
+        assert_eq!(cfg.attention_bias, Some(true));
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+    }
+
+    #[test]
+    fn olmo2_config_refuses_bad_types() {
+        let text = r#"{
+            "model_type": "olmo2",
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "attention_bias": "true"
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("attention_bias"), "{err}");
     }
 }

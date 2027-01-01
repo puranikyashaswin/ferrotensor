@@ -468,6 +468,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
              supported"
                 .to_string(),
         ),
+        Architecture::Olmo2 => Err(
+            "--lora-init pissa does not support OLMo 2 checkpoints (olmo2): \
+             their norms after attention and MLP, full-width q and k norms and optional \
+             attention biases are not supported"
+                .to_string(),
+        ),
         Architecture::Starcoder2 => Err(
             "--lora-init pissa does not support StarCoder2 checkpoints (starcoder2): \
              their plain two-matrix MLP (mlp.c_fc, mlp.c_proj) and optional biases are not \
@@ -1466,6 +1472,23 @@ mod tests {
         }));
         let e = check_family(&stablelm).expect_err("stablelm");
         assert!(e.contains("StableLM") && e.contains("stablelm"), "{e}");
+        let olmo2 = config(serde_json::json!({
+            "architectures": ["Olmo2ForCausalLM"],
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "max_position_embeddings": 128,
+            "model_type": "olmo2",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 500000.0,
+            "tie_word_embeddings": false,
+            "vocab_size": 96
+        }));
+        let e = check_family(&olmo2).expect_err("olmo2");
+        assert!(e.contains("OLMo 2") && e.contains("olmo2"), "{e}");
     }
 
     #[test]

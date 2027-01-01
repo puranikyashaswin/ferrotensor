@@ -881,6 +881,9 @@ mod tests {
         let stablelm_err = err(&checkpoint(false), Architecture::StableLm);
         assert!(stablelm_err.contains("StableLm"), "{stablelm_err}");
 
+        let olmo2_err = err(&checkpoint(false), Architecture::Olmo2);
+        assert!(olmo2_err.contains("Olmo2"), "{olmo2_err}");
+
         let starcoder2_err = err(&checkpoint(false), Architecture::Starcoder2);
         assert!(starcoder2_err.contains("Starcoder2"), "{starcoder2_err}");
 

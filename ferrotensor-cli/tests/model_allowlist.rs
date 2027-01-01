@@ -19,6 +19,7 @@ const SUPPORTED: &[&str] = &[
     "lfm2",
     "llama",
     "mistral",
+    "olmo2",
     "opt",
     "phi",
     "phi3",

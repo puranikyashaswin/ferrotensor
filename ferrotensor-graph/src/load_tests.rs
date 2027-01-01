@@ -3015,6 +3015,474 @@ fn stablelm_checkpoint_loads_variants_defaults_and_refuses_bad_configs() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn olmo2_checkpoint_loads_variants_defaults_and_refuses_bad_configs() {
+    let gpu = gpu();
+    let hidden = 64usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = hidden / heads;
+    let kv_out = kv_heads * head_dim;
+    let ffn = 128usize;
+    let write = |dir: &Path,
+                 cfg: &serde_json::Value,
+                 attention_bias: bool,
+                 head_weight: bool,
+                 kv_width: usize,
+                 extra: &[(&str, Vec<usize>, Vec<f32>)]| {
+        std::fs::write(dir.join("config.json"), cfg.to_string()).expect("config");
+        let mut t = vec![
+            (
+                "model.embed_tokens.weight".to_string(),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 1),
+            ),
+            (
+                "model.norm.weight".to_string(),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+        ];
+        let mut seed = 10u64;
+        for layer in 0..2 {
+            let p = format!("model.layers.{layer}");
+            for (name, shape) in [
+                ("self_attn.q_proj", [hidden, hidden]),
+                ("self_attn.k_proj", [kv_width, hidden]),
+                ("self_attn.v_proj", [kv_width, hidden]),
+                ("self_attn.o_proj", [hidden, hidden]),
+                ("mlp.gate_proj", [ffn, hidden]),
+                ("mlp.up_proj", [ffn, hidden]),
+                ("mlp.down_proj", [hidden, ffn]),
+            ] {
+                seed += 1;
+                t.push((
+                    format!("{p}.{name}.weight"),
+                    shape.to_vec(),
+                    det_f32(shape[0] * shape[1], seed),
+                ));
+                if attention_bias && name.starts_with("self_attn.") {
+                    t.push((
+                        format!("{p}.{name}.bias"),
+                        vec![shape[0]],
+                        det_f32(shape[0], seed + 50),
+                    ));
+                }
+            }
+            t.push((
+                format!("{p}.self_attn.q_norm.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ));
+            t.push((
+                format!("{p}.self_attn.k_norm.weight"),
+                vec![kv_width],
+                vec![1.0; kv_width],
+            ));
+            t.push((
+                format!("{p}.post_attention_layernorm.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ));
+            t.push((
+                format!("{p}.post_feedforward_layernorm.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ));
+        }
+        if head_weight {
+            t.push((
+                "lm_head.weight".to_string(),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 50),
+            ));
+        }
+        // An `extra` name already in `t` replaces it; an empty shape removes
+        // it; a new name is appended.
+        for (name, shape, vals) in extra {
+            if let Some(i) = t.iter().position(|(n, _, _)| n == name) {
+                if shape.is_empty() {
+                    t.remove(i);
+                } else {
+                    t[i] = ((*name).to_string(), shape.clone(), vals.clone());
+                }
+            } else {
+                t.push(((*name).to_string(), shape.clone(), vals.clone()));
+            }
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = t
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(dir, &borrowed);
+    };
+
+    let base_cfg = serde_json::json!({
+        "model_type": "olmo2",
+        "hidden_size": hidden,
+        "intermediate_size": ffn,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "num_hidden_layers": 2,
+        "max_position_embeddings": 128,
+        "vocab_size": VOCAB,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 500000.0,
+        "attention_bias": false,
+        "tie_word_embeddings": false
+    });
+
+    let ids = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let check_kv = |m: &Lfm2Model, label: &str| -> Vec<f32> {
+        let full = m.forward(&gpu.engine, &ids, 0, None, None);
+        let full_vals = pollster::block_on(full.data.to_vec(&gpu.ctx)).expect("readback full");
+        assert!(
+            full_vals.iter().all(|v| v.is_finite()),
+            "{label}: non-finite"
+        );
+        let decoded = ferrotensor_autograd::no_grad(|| {
+            let mut cache = m.new_kv_cache(ids.len()).expect("kv cache");
+            let prefill = m.forward(&gpu.engine, &ids[..3], 0, Some(&mut cache), None);
+            let mut out =
+                pollster::block_on(prefill.data.to_vec(&gpu.ctx)).expect("readback prefill");
+            for pos in 3..ids.len() {
+                let step = m.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+                out.extend(pollster::block_on(step.data.to_vec(&gpu.ctx)).expect("readback step"));
+            }
+            out
+        });
+        for (i, (&got, &want)) in decoded.iter().zip(&full_vals).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{label} kv[{i}]: {got} vs {want}"
+            );
+        }
+        full_vals
+    };
+
+    // No biases, untied head.
+    let dir = TempDir::new("olmo2-base");
+    write(&dir.0, &base_cfg, false, true, kv_out, &[]);
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    assert_eq!(cfg.num_hidden_layers, 2);
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&dir.0).expect("weights");
+    let model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg.clone())
+        .build()
+        .expect("build olmo2 base");
+    assert_eq!(model.architecture(), crate::family::Architecture::Olmo2);
+    assert!(model.lm_head.bias.is_none());
+    assert!(model.layers.iter().all(|l| l.post_norm));
+    assert!(model.layers[0].ffn_norm.is_some());
+    assert!(model.layers[0].operator_norm.bias.is_none());
+    {
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.head_dim, head_dim);
+        assert_eq!(attn.rotary_dim, head_dim);
+        assert_eq!(attn.num_kv_heads, kv_heads);
+        assert_eq!(
+            attn.q_norm.as_ref().expect("q_norm").weight.data.shape,
+            [hidden]
+        );
+        assert_eq!(
+            attn.k_norm.as_ref().expect("k_norm").weight.data.shape,
+            [kv_out]
+        );
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_none());
+        }
+    }
+    let named = model.named_params();
+    assert!(named.contains_key("model.layers.0.self_attn.q_norm.weight"));
+    assert!(named.contains_key("model.layers.0.self_attn.k_norm.weight"));
+    assert!(named.contains_key("model.layers.0.post_attention_layernorm.weight"));
+    assert!(named.contains_key("model.layers.0.post_feedforward_layernorm.weight"));
+    assert!(!named.keys().any(|k| k.contains("input_layernorm")));
+    let values = check_kv(&model, "olmo2 base");
+
+    // attention_bias true: QKV and O projections carry a bias, MLP does not.
+    let biased_dir = TempDir::new("olmo2-biased");
+    let mut biased_cfg = base_cfg.clone();
+    biased_cfg["attention_bias"] = serde_json::json!(true);
+    write(&biased_dir.0, &biased_cfg, true, true, kv_out, &[]);
+    let cfg = ModelLoader::load_config(biased_dir.0.join("config.json")).expect("cfg");
+    let mut biased_w = WeightsContext::new();
+    biased_w.load_model_dir(&biased_dir.0).expect("weights");
+    let biased_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &biased_w, cfg)
+        .build()
+        .expect("build olmo2 biased");
+    {
+        let Lfm2LayerOp::Attention(attn) = &biased_model.layers[0].op else {
+            panic!("expected attention");
+        };
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_some());
+        }
+    }
+    assert!(biased_model.layers[0]
+        .mlp
+        .gate_proj
+        .as_ref()
+        .is_some_and(|l| l.bias.is_none()));
+    assert!(biased_model.layers[0].mlp.up_proj.bias.is_none());
+    assert!(biased_model.layers[0].mlp.down_proj.bias.is_none());
+    let biased_values = check_kv(&biased_model, "olmo2 attention_bias");
+    assert!(biased_values
+        .iter()
+        .zip(&values)
+        .any(|(a, b)| (a - b).abs() > 1e-6));
+
+    // f16 weights stay finite and close to the f32 pass.
+    let base_loaded = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let f16_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, base_loaded)
+        .with_f16_weights(true)
+        .build()
+        .expect("build olmo2 f16");
+    let f16_vals = pollster::block_on(
+        f16_model
+            .forward(&gpu.engine, &ids, 0, None, None)
+            .data
+            .to_vec(&gpu.ctx),
+    )
+    .expect("readback f16");
+    assert_eq!(f16_vals.len(), values.len());
+    assert!(f16_vals.iter().all(|v| v.is_finite()));
+    let moved = f16_vals
+        .iter()
+        .zip(&values)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(moved < 5e-2, "f16 weights moved the logits by {moved}");
+
+    // Tied head loads without lm_head.weight.
+    let tied_dir = TempDir::new("olmo2-tied");
+    let mut tied_cfg = base_cfg.clone();
+    tied_cfg["tie_word_embeddings"] = serde_json::json!(true);
+    write(&tied_dir.0, &tied_cfg, false, false, kv_out, &[]);
+    let cfg = ModelLoader::load_config(tied_dir.0.join("config.json")).expect("cfg");
+    let mut tied_w = WeightsContext::new();
+    tied_w.load_model_dir(&tied_dir.0).expect("weights");
+    let tied_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &tied_w, cfg)
+        .build()
+        .expect("build olmo2 tied");
+    assert_eq!(
+        (
+            tied_model.lm_head.in_features(),
+            tied_model.lm_head.out_features()
+        ),
+        (hidden, VOCAB)
+    );
+    assert!(tied_model.lm_head.bias.is_none());
+    let _ = check_kv(&tied_model, "olmo2 tied");
+
+    // Minimal config: transformers 5.27.1 defaults. Omitted keys fill from
+    // the defaults (rms_norm_eps 1e-5, rope_theta 10000, attention_bias false,
+    // max_position_embeddings 2048, num_key_value_heads = num_attention_heads).
+    let min_dir = TempDir::new("olmo2-defaults");
+    let min_cfg = serde_json::json!({
+        "model_type": "olmo2",
+        "hidden_size": hidden,
+        "intermediate_size": ffn,
+        "num_attention_heads": heads,
+        "num_hidden_layers": 2,
+        "vocab_size": VOCAB,
+        "tie_word_embeddings": true
+    });
+    // Without num_key_value_heads, the config defaults to one key/value head
+    // per query head, so k and v have hidden rows.
+    write(&min_dir.0, &min_cfg, false, false, hidden, &[]);
+    let cfg = ModelLoader::load_config(min_dir.0.join("config.json")).expect("cfg");
+    assert_eq!(cfg.norm_eps, 1e-5);
+    assert_eq!(cfg.tie_word_embeddings, Some(true));
+    assert_eq!(cfg.max_position_embeddings, Some(2048));
+    assert_eq!(cfg.attention_bias, None);
+    assert_eq!(cfg.num_key_value_heads, None);
+    assert_eq!(cfg.rope_theta, None);
+    let mut min_w = WeightsContext::new();
+    min_w.load_model_dir(&min_dir.0).expect("weights");
+    let min_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &min_w, cfg)
+        .build()
+        .expect("build olmo2 defaults");
+    assert!(min_model.layers[0].post_norm);
+    assert!(min_model.layers[0]
+        .ffn_norm
+        .as_ref()
+        .is_some_and(|n| (n.eps - 1e-5).abs() < 1e-9));
+    let _ = check_kv(&min_model, "olmo2 defaults");
+
+    // Packed rows: OLMo 2 post_norm blocks the packed path, so
+    // `forward_batch_head_rows_packed` returns None. The padded batch's logits
+    // for the real tokens equal each row run alone through `forward`.
+    let first: Vec<u32> = ids[..6].to_vec();
+    let second: Vec<u32> = ids[..5].to_vec();
+    let mut second_padded = second.clone();
+    second_padded.resize(first.len(), second[second.len() - 1]);
+    let rows: [&[u32]; 2] = [&first, &second_padded];
+    let lens = [first.len(), second.len()];
+    let head: Vec<u32> = (0..(first.len() + second.len()) as u32).collect();
+    let padded = model.forward_batch_head_rows(&gpu.engine, &rows, None, &head);
+    let padded_vals = pollster::block_on(padded.data.to_vec(&gpu.ctx)).expect("readback padded");
+    let packed = model.forward_batch_head_rows_packed(&gpu.engine, (&rows, &lens), None, &head);
+    assert!(
+        packed.is_none(),
+        "olmo2 post_norm rows must fall back to the padded batch"
+    );
+    let vocab = VOCAB;
+    let mut row = 0;
+    for (s, &len) in lens.iter().enumerate() {
+        let alone = model.forward(&gpu.engine, &rows[s][..len], 0, None, None);
+        let alone_vals = pollster::block_on(alone.data.to_vec(&gpu.ctx)).expect("readback alone");
+        assert_eq!(alone_vals.len(), len * vocab);
+        for p in 0..len {
+            let got = &padded_vals[(row + p) * vocab..(row + p + 1) * vocab];
+            let want = &alone_vals[p * vocab..(p + 1) * vocab];
+            for (a, b) in got.iter().zip(want) {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "olmo2 batch row {s} pos {p}: {a} vs {b}"
+                );
+            }
+        }
+        row += rows[0].len();
+    }
+
+    // The paged path refuses by name.
+    let refused = <Lfm2Model as crate::paged::PagedModel>::layer_shapes(&model)
+        .expect_err("olmo2 post_norm is refused by the paged path");
+    assert!(
+        refused.contains("norms after attention and MLP"),
+        "olmo2 paged refusal: {refused}"
+    );
+    assert!(refused.contains("OLMo 2"), "olmo2 paged refusal: {refused}");
+
+    // Refusals.
+    let expect_refused = |tag: &str,
+                          cfg: &serde_json::Value,
+                          attention_bias: bool,
+                          head_weight: bool,
+                          extra: &[(&str, Vec<usize>, Vec<f32>)],
+                          needles: &[&str]| {
+        let d = TempDir::new(tag);
+        write(
+            d.0.as_path(),
+            cfg,
+            attention_bias,
+            head_weight,
+            kv_out,
+            extra,
+        );
+        let loaded = ModelLoader::load_config(d.0.join("config.json")).expect("cfg");
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&d.0).expect("weights");
+        let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, loaded)
+            .build()
+            .err()
+            .unwrap_or_else(|| panic!("{tag} must be refused"))
+            .to_string();
+        for needle in needles {
+            assert!(err.contains(needle), "{tag}: {err}");
+        }
+    };
+
+    expect_refused(
+        "olmo2-missing-q-norm",
+        &base_cfg,
+        false,
+        true,
+        &[("model.layers.0.self_attn.q_norm.weight", vec![], vec![])],
+        &["model.layers.0.self_attn.q_norm.weight", "is missing"],
+    );
+    expect_refused(
+        "olmo2-missing-k-norm",
+        &base_cfg,
+        false,
+        true,
+        &[("model.layers.1.self_attn.k_norm.weight", vec![], vec![])],
+        &["model.layers.1.self_attn.k_norm.weight", "is missing"],
+    );
+    expect_refused(
+        "olmo2-missing-post-ffn-norm",
+        &base_cfg,
+        false,
+        true,
+        &[(
+            "model.layers.0.post_feedforward_layernorm.weight",
+            vec![],
+            vec![],
+        )],
+        &[
+            "model.layers.0.post_feedforward_layernorm.weight",
+            "is missing",
+        ],
+    );
+    expect_refused(
+        "olmo2-q-norm-shape",
+        &base_cfg,
+        false,
+        true,
+        &[(
+            "model.layers.0.self_attn.q_norm.weight",
+            vec![head_dim],
+            vec![1.0; head_dim],
+        )],
+        &[
+            "model.layers.0.self_attn.q_norm.weight",
+            "one weight per value",
+        ],
+    );
+    expect_refused(
+        "olmo2-extra-input-ln",
+        &base_cfg,
+        false,
+        true,
+        &[(
+            "model.layers.0.input_layernorm.weight",
+            vec![hidden],
+            vec![1.0; hidden],
+        )],
+        &[
+            "model.layers.0.input_layernorm.weight",
+            "no norm before attention",
+        ],
+    );
+    expect_refused(
+        "olmo2-extra-q-bias",
+        &base_cfg,
+        false,
+        true,
+        &[(
+            "model.layers.0.self_attn.q_proj.bias",
+            vec![hidden],
+            vec![0.0; hidden],
+        )],
+        &[
+            "model.layers.0.self_attn.q_proj.bias",
+            "attention_bias is false",
+        ],
+    );
+    expect_refused(
+        "olmo2-missing-lm-head",
+        &base_cfg,
+        false,
+        false,
+        &[],
+        &["lm_head.weight", "tie_word_embeddings is false"],
+    );
+    let mut sliding_cfg = base_cfg.clone();
+    sliding_cfg["layer_types"] = serde_json::json!(["full_attention", "sliding_attention"]);
+    expect_refused(
+        "olmo2-sliding-layer",
+        &sliding_cfg,
+        false,
+        true,
+        &[],
+        &["sliding_attention", "only full attention"],
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn falcon_checkpoint_loads_prime_heads_mqa_and_refuses_bad_configs() {
     let gpu = gpu();
     let heads = 5usize;

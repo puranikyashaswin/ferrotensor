@@ -103,6 +103,9 @@ pub struct Lfm2Block {
     /// When `true` (GPT-NeoX), compute `x + attn(ln1(x)) + mlp(ln2(x))` from
     /// the same residual input instead of sequentially.
     pub parallel_residual: bool,
+    /// When `true`, `operator_norm` runs after the operator and `ffn_norm`
+    /// after the MLP, both before the residual add (OLMo 2).
+    pub post_norm: bool,
 }
 
 /// Where the real rows of a batch padded on the right sit in its flattened
@@ -216,6 +219,7 @@ impl Lfm2Block {
         let in_place = cache.is_some()
             && self.residual_scale == 1.0
             && !self.parallel_residual
+            && !self.post_norm
             && !ferrotensor_autograd::grad_enabled()
             && !x.requires_grad
             && Arc::strong_count(&x.data) == 1
@@ -243,6 +247,12 @@ impl Lfm2Block {
         x: &Tensor,
         step: LayerStep<'_>,
     ) -> Result<Tensor, String> {
+        if self.post_norm {
+            return Err(
+                "the cache in pages does not support norms after attention and MLP (OLMo 2)"
+                    .to_string(),
+            );
+        }
         let Lfm2LayerOp::Attention(attn) = &self.op else {
             return Err("a conv block has no key-value cache".to_string());
         };
@@ -285,6 +295,21 @@ impl Lfm2Block {
             return Tensor::add(&Tensor::add(&mlp_out, &attn_out, engine), x, engine);
         }
         let ffn_norm = self.require_ffn_norm();
+        if self.post_norm {
+            let raw_attn = match &self.op {
+                Lfm2LayerOp::Conv(conv) => conv.forward(engine, x),
+                Lfm2LayerOp::Attention(attn) => {
+                    attn.forward_with_dropout(engine, x, pos, cache, mask, dropout_seed)
+                }
+            };
+            let attn_out = self.operator_norm.forward(engine, &raw_attn);
+            let attn_out = maybe_scale(engine, attn_out, self.residual_scale);
+            let h = Tensor::add(x, &attn_out, engine);
+            let raw_mlp = self.mlp.forward(engine, &h);
+            let mlp_out = ffn_norm.forward(engine, &raw_mlp);
+            let mlp_out = maybe_scale(engine, mlp_out, self.residual_scale);
+            return Tensor::add(&h, &mlp_out, engine);
+        }
         // Residual 1: x + Op(Norm(x))
         let n = self.operator_norm.forward(engine, x);
         if self.residual_scale == 1.0 {
@@ -343,6 +368,12 @@ impl Lfm2Block {
         next: Option<&RMSNorm>,
     ) -> (Tensor, Option<Tensor>) {
         if self.parallel_residual {
+            return (
+                self.forward_with_dropout(engine, x, pos, None, mask, dropout_seed),
+                None,
+            );
+        }
+        if self.post_norm {
             return (
                 self.forward_with_dropout(engine, x, pos, None, mask, dropout_seed),
                 None,
@@ -419,7 +450,7 @@ impl Lfm2Block {
         packed: &PackedRows,
         dropout_seed: Option<u64>,
     ) -> Option<(Tensor, Option<Tensor>)> {
-        if self.parallel_residual || self.ffn_norm.is_none() {
+        if self.parallel_residual || self.ffn_norm.is_none() || self.post_norm {
             return None;
         }
         let Lfm2LayerOp::Attention(attn) = &self.op else {
@@ -545,6 +576,7 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
         Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama
         | Architecture::Lfm2
+        | Architecture::Olmo2
         | Architecture::StableLm
         | Architecture::Starcoder2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
     }
@@ -564,7 +596,7 @@ pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
         | Architecture::Opt
         | Architecture::Phi
         | Architecture::Starcoder2 => arch.names().mlp_proj,
-        Architecture::Llama | Architecture::Lfm2 | Architecture::StableLm => {
+        Architecture::Llama | Architecture::Lfm2 | Architecture::Olmo2 | Architecture::StableLm => {
             ["gate_proj", "up_proj", "down_proj"]
         }
     }
@@ -1258,7 +1290,11 @@ impl Lfm2Model {
                 None,
             );
         }
-        let next = self.layers.get(i + 1).map(|l| &l.operator_norm);
+        let next = self
+            .layers
+            .get(i + 1)
+            .filter(|l| !l.post_norm)
+            .map(|l| &l.operator_norm);
         layer.forward_chained(engine, x, normed, (pos, mask), dropout_seed, next)
     }
 
@@ -1494,7 +1530,7 @@ impl Lfm2Model {
             || self
                 .layers
                 .iter()
-                .any(|l| l.parallel_residual || l.ffn_norm.is_none())
+                .any(|l| l.parallel_residual || l.ffn_norm.is_none() || l.post_norm)
             || head_rows.is_empty()
             || rows.len() != lens.len()
             || rows.iter().any(|r| r.len() != seq)
@@ -1509,7 +1545,11 @@ impl Lfm2Model {
         let mut normed = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let seed = dropout_seed.map(|s| crate::dropout::layer_seed(s, i));
-            let next = self.layers.get(i + 1).map(|l| &l.operator_norm);
+            let next = self
+                .layers
+                .get(i + 1)
+                .filter(|l| !l.post_norm)
+                .map(|l| &l.operator_norm);
             let (out, next_normed) =
                 self.run_block_packed(layer, engine, (&x, normed.take()), (&packed, next), seed)?;
             x = out;
@@ -2035,12 +2075,16 @@ impl PagedModel for Lfm2Model {
                     mlp: _,
                     residual_scale,
                     parallel_residual,
+                    post_norm,
                 } = block;
                 if *residual_scale != 1.0 {
                     return Err(refused("residual_multiplier"));
                 }
                 if *parallel_residual {
                     return Err(refused("use_parallel_residual"));
+                }
+                if *post_norm {
+                    return Err(refused("norms after attention and MLP (OLMo 2)"));
                 }
                 if ffn_norm.is_none() {
                     return Err(refused("a block without ffn_norm"));
@@ -2375,6 +2419,28 @@ mod tests {
         );
         assert_eq!(
             mlp_names(Architecture::StableLm),
+            ["gate_proj", "up_proj", "down_proj"]
+        );
+    }
+
+    #[test]
+    fn olmo2_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::OLMO2_NAMES;
+        assert_eq!(
+            block_names(Architecture::Olmo2),
+            [
+                OLMO2_NAMES.operator_norm,
+                OLMO2_NAMES.ffn_norm,
+                OLMO2_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::Olmo2),
+            ["q_proj", "k_proj", "v_proj", "o_proj"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::Olmo2),
             ["gate_proj", "up_proj", "down_proj"]
         );
     }

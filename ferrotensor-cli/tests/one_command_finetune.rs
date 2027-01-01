@@ -2438,6 +2438,63 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("model.norm.bias", vec![common::HIDDEN], -1.0);
             add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
         }
+        "olmo2" => {
+            let hidden = 64usize;
+            let ffn = 128usize;
+            let kv = 32usize;
+            let cfg = json!({
+                "model_type": "olmo2",
+                "hidden_size": hidden,
+                "intermediate_size": ffn,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 500000.0,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, hidden],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                for (proj, out) in [
+                    ("q_proj", hidden),
+                    ("k_proj", kv),
+                    ("v_proj", kv),
+                    ("o_proj", hidden),
+                ] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![out, hidden],
+                        0.2,
+                    );
+                }
+                add(&format!("{p}.self_attn.q_norm.weight"), vec![hidden], 0.0);
+                add(&format!("{p}.self_attn.k_norm.weight"), vec![kv], 0.0);
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![hidden],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_feedforward_layernorm.weight"),
+                    vec![hidden],
+                    0.0,
+                );
+                add(&format!("{p}.mlp.gate_proj.weight"), vec![ffn, hidden], 0.2);
+                add(&format!("{p}.mlp.up_proj.weight"), vec![ffn, hidden], 0.2);
+                add(&format!("{p}.mlp.down_proj.weight"), vec![hidden, ffn], 0.2);
+            }
+            add("model.norm.weight", vec![hidden], 0.0);
+            add("lm_head.weight", vec![common::VOCAB, hidden], 0.2);
+        }
         "starcoder2" => {
             let cfg = json!({
                 "model_type": "starcoder2",
@@ -2525,7 +2582,7 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
 /// A family that `plan` does not model (`bloom`, `falcon`, `gpt_neo`,
-/// `gpt_neox`, `opt`, `phi`, `stablelm`, `starcoder2`) is refused by
+/// `gpt_neox`, `olmo2`, `opt`, `phi`, `stablelm`, `starcoder2`) is refused by
 /// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
@@ -2541,6 +2598,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("lfm2", true),
         ("llama", true),
         ("mistral", true),
+        ("olmo2", false),
         ("opt", false),
         ("phi", false),
         ("phi3", false),
@@ -2558,6 +2616,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         "falcon",
         "gpt_neo",
         "gpt_neox",
+        "olmo2",
         "opt",
         "phi",
         "stablelm",
@@ -2726,6 +2785,7 @@ fn serve_gives_every_plain_family_the_reply_of_generate() {
         "falcon",
         "gpt_neo",
         "gpt_neox",
+        "olmo2",
         "opt",
         "phi",
         "stablelm",

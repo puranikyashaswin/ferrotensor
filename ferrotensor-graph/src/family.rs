@@ -38,6 +38,7 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "lfm2",
     "llama",
     "mistral",
+    "olmo2",
     "opt",
     "phi",
     "phi3",
@@ -80,6 +81,9 @@ pub const STABLELM_DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.25;
 
 /// Default `rope_theta` of `StableLmConfig` in `transformers` 5.27.1.
 pub const STABLELM_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// Default `rope_theta` of `Olmo2Config` in `transformers` 5.27.1.
+pub const OLMO2_DEFAULT_ROPE_THETA: f64 = 10_000.0;
 
 /// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
 const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
@@ -152,6 +156,10 @@ pub enum Architecture {
     /// (`use_parallel_residual`), SwiGLU MLP (`mlp.{gate,up,down}_proj`), and
     /// untied `lm_head` by default.
     StableLm,
+    /// OLMo 2 naming: RMSNorm after attention and MLP, full-width q and k
+    /// RMSNorm before head split, full RoPE, optional attention biases, and
+    /// SwiGLU MLP (`mlp.{gate,up,down}_proj`).
+    Olmo2,
     /// StarCoder2 naming: LayerNorm with a bias, GQA, full RoPE, optional
     /// sliding window on every layer, separate `self_attn.{q,k,v,o}_proj`, and
     /// a plain two-matrix MLP (`mlp.{c_fc,c_proj}`).
@@ -173,6 +181,7 @@ impl Architecture {
             Self::Opt => &OPT_NAMES,
             Self::Phi => &PHI_NAMES,
             Self::StableLm => &STABLELM_NAMES,
+            Self::Olmo2 => &OLMO2_NAMES,
             Self::Starcoder2 => &STARCODER2_NAMES,
         }
     }
@@ -433,6 +442,21 @@ pub(crate) const STABLELM_NAMES: Names = Names {
     final_norms: &["model.norm"],
 };
 
+/// OLMo 2 names, matching the checkpoint layout directly. The norms run after
+/// attention and MLP, and `q_norm` and `k_norm` cover the full projection
+/// width.
+pub(crate) const OLMO2_NAMES: Names = Names {
+    layers: "model.layers",
+    operator_norm: "post_attention_layernorm",
+    ffn_norm: "post_feedforward_layernorm",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "o_proj"],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["gate_proj", "up_proj", "down_proj"],
+    final_norms: &["model.norm"],
+};
+
 /// StarCoder2 names, matching the checkpoint layout directly. The empty gate
 /// name says the MLP has no gate.
 pub(crate) const STARCODER2_NAMES: Names = Names {
@@ -471,6 +495,9 @@ pub struct FamilySpec {
     pub partial_rotary_factor: f64,
     /// Whether attention and MLP run in parallel from the same input residual.
     pub parallel_residual: bool,
+    /// Whether the norms run after attention and MLP, before each residual
+    /// add (OLMo 2).
+    pub post_norm: bool,
     /// The `model_type` assumed when `config.json` omitted it (`"lfm2"` or
     /// `"llama"`), or `None` when `model_type` was explicitly set.
     pub assumed_model_type: Option<&'static str>,
@@ -513,6 +540,7 @@ impl FamilySpec {
             | Architecture::Opt
             | Architecture::Phi
             | Architecture::StableLm
+            | Architecture::Olmo2
             | Architecture::Starcoder2 => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
@@ -848,6 +876,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let opt = model_type == Some("opt");
     let phi = model_type == Some("phi");
     let stablelm = model_type == Some("stablelm");
+    let olmo2 = model_type == Some("olmo2");
     let starcoder2 = model_type == Some("starcoder2");
     let lfm2 = !bloom
         && !falcon
@@ -857,6 +886,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         && !opt
         && !phi
         && !stablelm
+        && !olmo2
         && !starcoder2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
@@ -877,6 +907,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Phi, PHI_NAMES)
     } else if stablelm {
         (Architecture::StableLm, STABLELM_NAMES)
+    } else if olmo2 {
+        (Architecture::Olmo2, OLMO2_NAMES)
     } else if starcoder2 {
         (Architecture::Starcoder2, STARCODER2_NAMES)
     } else if lfm2 {
@@ -926,6 +958,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
     if stablelm {
         refuse_stablelm_options(config)?;
+    }
+    if olmo2 {
+        refuse_olmo2_options(config)?;
     }
     if starcoder2 {
         refuse_starcoder2_options(config)?;
@@ -1084,6 +1119,29 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             )));
         }
         (theta, factor)
+    } else if olmo2 {
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .unwrap_or(OLMO2_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        (theta, 1.0)
     } else {
         let theta = config
             .rope_theta
@@ -1164,7 +1222,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         | Architecture::Phi
         | Architecture::Starcoder2 => (NormKind::Layer, Positions::Rope, false),
         Architecture::StableLm => (NormKind::Layer, Positions::Rope, true),
-        Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
+        Architecture::Llama | Architecture::Lfm2 | Architecture::Olmo2 => {
+            (NormKind::Rms, Positions::Rope, true)
+        }
     };
 
     Ok(FamilySpec {
@@ -1178,6 +1238,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         rope_theta,
         partial_rotary_factor,
         parallel_residual,
+        post_norm: olmo2,
         assumed_model_type: assumed_model_type(config),
         embedding_scale,
         residual_scale,
@@ -1525,6 +1586,27 @@ fn refuse_stablelm_options(config: &Lfm2Config) -> Result<(), BuildError> {
                 .into(),
         ));
     }
+    if !config.layer_types.is_empty() {
+        if config.layer_types.len() != config.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "layer_types has {} entries for {} layers",
+                config.layer_types.len(),
+                config.num_hidden_layers
+            )));
+        }
+        for (index, layer_type) in config.layer_types.iter().enumerate() {
+            if layer_type != "full_attention" {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {layer_type:?}; only full attention is supported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the OLMo 2 config options that the forward pass does not compute.
+fn refuse_olmo2_options(config: &Lfm2Config) -> Result<(), BuildError> {
     if !config.layer_types.is_empty() {
         if config.layer_types.len() != config.num_hidden_layers {
             return Err(BuildError::Other(format!(
@@ -4440,5 +4522,170 @@ mod tests {
         assert_eq!(spec.architecture, Architecture::Llama);
         assert_eq!(spec.partial_rotary_factor, 1.0);
         assert!(!spec.parallel_residual);
+    }
+
+    fn olmo2_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["Olmo2ForCausalLM"],
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "bos_token_id": 1,
+            "eos_token_id": 50279,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "max_position_embeddings": 128,
+            "model_type": "olmo2",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn olmo2_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(olmo2_config());
+        let spec = family_spec(&cfg).expect("olmo2 spec");
+        assert_eq!(spec.architecture, Architecture::Olmo2);
+        assert_eq!(spec.names, OLMO2_NAMES);
+        assert_eq!(spec.act, Act::Silu);
+        assert_eq!(spec.norm, NormKind::Rms);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(spec.gated_mlp);
+        assert!(!spec.parallel_residual);
+        assert!(spec.post_norm);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert_eq!(spec.rotary_dim(16), 16);
+        assert!(spec.has_rope(0));
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        let omitted_cfg = config(serde_json::json!({"model_type": "olmo2"}));
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted olmo2 spec");
+        assert_eq!(omitted_cfg.vocab_size, 50_304);
+        assert_eq!(omitted_cfg.hidden_size, 4_096);
+        assert_eq!(omitted_cfg.intermediate_size, 11_008);
+        assert_eq!(omitted_cfg.num_hidden_layers, 32);
+        assert_eq!(omitted_cfg.num_attention_heads, 32);
+        assert_eq!(omitted_cfg.num_key_value_heads, None);
+        assert_eq!(omitted_cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(false));
+        assert_eq!(omitted_cfg.attention_bias, None);
+        assert_eq!(omitted_spec.act, Act::Silu);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(omitted_spec.post_norm);
+        assert!(!omitted_spec.parallel_residual);
+
+        let new_rope = spec_of(with(
+            olmo2_config(),
+            serde_json::json!({
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 500000.0
+                }
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 500_000.0);
+    }
+
+    #[test]
+    fn olmo2_sizes_as_published_load_or_are_refused() {
+        let cases = [
+            ("olmo2-1b", 2048, 8192, 16, 16, 16),
+            ("olmo2-7b", 4096, 11008, 32, 32, 32),
+            ("olmo2-13b", 5120, 13824, 40, 40, 40),
+            ("olmo2-32b", 5120, 27648, 64, 40, 8),
+        ];
+        for (name, hidden, intermediate, layers, heads, kv_heads) in cases {
+            let cfg = config(with(
+                olmo2_config(),
+                serde_json::json!({
+                    "hidden_size": hidden,
+                    "intermediate_size": intermediate,
+                    "num_hidden_layers": layers,
+                    "num_attention_heads": heads,
+                    "num_key_value_heads": kv_heads,
+                    "vocab_size": 100352,
+                    "max_position_embeddings": 4096,
+                    "rope_theta": 500000.0
+                }),
+            ));
+            let spec = family_spec(&cfg).expect(name);
+            assert_eq!(spec.architecture, Architecture::Olmo2, "{name}");
+            assert_eq!(spec.act, Act::Silu, "{name}");
+            assert_eq!(spec.norm, NormKind::Rms, "{name}");
+            assert_eq!(spec.rope_theta, 500_000.0, "{name}");
+            assert_eq!(spec.rotary_dim(hidden / heads), hidden / heads, "{name}");
+            assert_eq!(
+                spec.check_positions(&cfg, 4096, "--seq-len"),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn olmo2_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"rope_theta": 0.0}),
+                "rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"rope_theta": -1.0}),
+                "rope_theta must be a positive finite number, got -1",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"olmo2\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+                "layer 1 is \"sliding_attention\"; only full attention is supported",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(olmo2_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut cfg = config(olmo2_config());
+            cfg.rope_theta = Some(bad);
+            assert_eq!(
+                family_spec(&cfg),
+                Err(BuildError::Other(format!(
+                    "rope_theta must be a positive finite number, got {bad}"
+                )))
+            );
+        }
     }
 }
