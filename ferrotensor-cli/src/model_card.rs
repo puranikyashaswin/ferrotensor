@@ -26,9 +26,9 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    /// Says where every planned step went. The plan rounds each pass over the
-    /// data up to whole steps, while the run fills a step across two passes,
-    /// so the last few of a run of whole passes may not exist.
+    /// Says where every planned step went. The plan counts every sequence, and
+    /// training leaves out those of one input token, so the last step may not
+    /// exist.
     fn describe(&self) -> String {
         let mut text = format!("{} taken of {} planned", self.taken, self.planned);
         if self.skipped > 0 {
@@ -803,12 +803,15 @@ mod tests {
             .describe()
         };
         assert_eq!(text(6, 0, 6, false), "6 taken of 6 planned");
-        // Two passes over 9,803 rows, 8 to a step: 2,450 whole steps, where
-        // the plan counts 1,226 for each pass; 3 of them were skipped.
+        // Two passes over 9,803 rows, 8 to a step; 3 steps were skipped.
         assert_eq!(
-            text(2447, 3, 2452, false),
-            "2447 taken of 2452 planned; 3 skipped because the gradient was not a finite number; \
-             2 not reached because the rows did not fill them"
+            text(2448, 3, 2451, false),
+            "2448 taken of 2451 planned; 3 skipped because the gradient was not a finite number"
+        );
+        // Two passes over 9 rows, one of them too short to train on.
+        assert_eq!(
+            text(2, 0, 3, false),
+            "2 taken of 3 planned; 1 not reached because the rows did not fill them"
         );
         // With --max-steps a skipped step is made up for.
         assert_eq!(

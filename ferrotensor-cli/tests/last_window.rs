@@ -230,29 +230,141 @@ fn every_row_is_trained_on_once_per_epoch() {
     }
 }
 
-/// 9 rows in windows of 8 are planned as 2 steps an epoch and take 4 in 3
-/// epochs; the last of them is logged and recorded although it is neither a
-/// tenth step nor the sixth.
+/// The steps, the planned steps and the finished epochs of a run.
+fn state(fixture: &Fixture, out: &str) -> [u64; 3] {
+    let path = fixture.path(out).join("training_state.json");
+    let state = std::fs::read_to_string(path).expect("the state");
+    let state: Value = serde_json::from_str(&state).expect("JSON");
+    ["step", "total_steps", "epoch"].map(|key| state[key].as_u64().expect("a number"))
+}
+
+/// The learning rate of each logged step.
+fn rates(fixture: &Fixture, out: &str) -> Vec<f64> {
+    let log = fixture.log(out);
+    log.iter().filter_map(|line| line["lr"].as_f64()).collect()
+}
+
+/// 27 sequences in windows of 8 are 4 steps. The plan has as many, so the
+/// learning rate falls to a tenth with the last of them, which is logged
+/// although it is no tenth step.
 #[test]
 #[ignore = "needs a GPU"]
-fn the_last_step_is_logged_when_the_plan_has_more() {
-    let fixture = Fixture::new("last-line");
+fn several_epochs_plan_the_steps_they_take() {
+    let fixture = Fixture::new("plan");
     let data = fixture.rows(9);
     let extra = ["--batch-size", "8", "--grad-accum", "1", "--epochs", "3"];
     let out = fixture.command("train", &data, "out", &extra).output();
     let (json, text) = summary(&out.expect("run"));
     assert_eq!(json["steps"], 4, "{json}");
+    assert!(text.contains(" 4 steps x 8 sequences"), "{text}");
     let log = fixture.log("out");
     assert_eq!((log.len(), &log[0]["step"]), (1, &4.into()), "{log:?}");
     let loss = |value: &Value| value.as_f64().expect("a loss") as f32;
     assert_eq!(loss(&json["final_loss"]), loss(&log[0]["loss"]), "{json}");
     assert!(text.contains("     4 | "), "{text}");
-    let state = std::fs::read_to_string(fixture.path("out/training_state.json"));
-    let state: Value = serde_json::from_str(&state.expect("state")).expect("JSON");
-    assert_eq!(
-        (&state["step"], &state["total_steps"]),
-        (&4.into(), &6.into())
-    );
+    assert_eq!(state(&fixture, "out"), [4, 4, 3]);
+    assert!((rates(&fixture, "out")[0] - 1e-3).abs() < 1e-9, "{log:?}");
+}
+
+/// The schedule ends at a tenth of `--lr`, here 1e-2. A run of one step would
+/// have that alone, so it trains at the full rate, whatever plans the one step.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_run_of_one_step_trains_at_the_full_rate() {
+    let fixture = Fixture::new("one-step");
+    let pairs: String = (0..3)
+        .map(|i| {
+            let row = serde_json::json!({
+                "prompt": format!("w{}", 5 + i), "chosen": "w9 w10", "rejected": "w20 w21",
+            });
+            format!("{row}\n")
+        })
+        .collect();
+    std::fs::write(fixture.path("pairs.jsonl"), pairs).expect("write pairs");
+    let (three, eight) = (fixture.rows(3), fixture.rows(8));
+    let pairs = fixture.path("pairs.jsonl");
+    let window = ["--batch-size", "8", "--grad-accum", "1", "--log-every", "1"];
+    // The run, the command, its data, more flags, and the rates of its steps.
+    type Case<'a> = (&'a str, &'a str, &'a Path, &'a [&'a str], &'a [f64]);
+    let cases: [Case<'_>; 7] = [
+        (
+            "finetune",
+            "finetune",
+            &three,
+            &["--memory-mib", "100000"],
+            &[1e-2],
+        ),
+        ("few", "train", &three, &["--epochs", "2"], &[1e-2]),
+        ("full", "train", &eight, &[], &[1e-2]),
+        ("max-steps", "train", &eight, &["--max-steps", "1"], &[1e-2]),
+        ("dpo", "train", &pairs, &["--task", "dpo"], &[1e-2]),
+        // From two planned steps on the last has a tenth.
+        ("two", "train", &eight, &["--epochs", "2"], &[1e-2, 1e-3]),
+        (
+            "max-two",
+            "train",
+            &three,
+            &["--max-steps", "2"],
+            &[1e-2, 1e-3],
+        ),
+    ];
+    for (out, command, data, extra, want) in cases {
+        let extra = [&window[..], extra].concat();
+        let ended = fixture.command(command, data, out, &extra).output();
+        let (_, text) = summary(&ended.expect("run"));
+        let rates = rates(&fixture, out);
+        assert_eq!(rates.len(), want.len(), "{out}: {text}");
+        for (got, want) in rates.iter().zip(want) {
+            assert!((got - want).abs() < 1e-8, "{out}: {got}, not {want}");
+        }
+    }
+}
+
+/// A finished run of 9 rows ends with a step of one row. With two more
+/// epochs, 18 rows are left and fill 3 steps, one more than 27 rows in
+/// windows of 8 would: the run goes on until its rows end, every row once an
+/// epoch, and its learning rate ends with it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_finished_run_goes_on_with_more_epochs_to_its_last_row() {
+    let fixture = Fixture::new("go-on");
+    let data = fixture.rows(9);
+    let run = |epochs: &str, resume: &[&str]| {
+        let plan = [
+            "--batch-size",
+            "4",
+            "--grad-accum",
+            "2",
+            "--warmup-steps",
+            "0",
+        ];
+        let extra = [&plan[..], &["--log-every", "1", "--epochs", epochs], resume].concat();
+        let out = fixture.command("train", &data, "out", &extra).output();
+        summary(&out.expect("run")).1
+    };
+    let tokens = || -> u64 {
+        let log = fixture.log("out");
+        log.iter().filter_map(|line| line["tokens"].as_u64()).sum()
+    };
+    run("1", &[]);
+    assert_eq!(state(&fixture, "out"), [2, 2, 1]);
+    let one_epoch = tokens();
+    let adapter = fixture.path("out").join(ADAPTER);
+    let resume = ["--resume", adapter.to_str().expect("utf-8")];
+    let text = run("3", &resume);
+    assert!(!text.contains("has no position"), "{text}");
+    assert!(text.contains(" 5 steps x 8 sequences"), "{text}");
+    assert_eq!(state(&fixture, "out"), [5, 5, 3]);
+    assert_eq!(tokens(), 3 * one_epoch);
+    let rates = rates(&fixture, "out");
+    assert_eq!(rates.len(), 5);
+    assert!(rates[2] > rates[3] && rates[3] > rates[4], "{rates:?}");
+    assert!((rates[4] - 1e-3).abs() < 1e-9, "{rates:?}");
+    // Nothing is left: the same command again changes nothing.
+    let weights = fixture.adapter("out");
+    run("3", &resume);
+    assert_eq!(state(&fixture, "out"), [5, 5, 3]);
+    assert!(fixture.adapter("out") == weights);
 }
 
 /// Gradients that are not finite skip the only step: no adapter and no
@@ -302,6 +414,59 @@ fn a_run_with_no_row_to_train_on_is_an_error() {
     assert_eq!(out.status.code(), Some(2), "{text}");
     assert!(text.contains("no row of three tokens"), "{text}");
     assert!(!fixture.path("out").join(ADAPTER).exists(), "{text}");
+}
+
+/// 5 rows are 3 and 2 for two processes: 9 and 6 sequences in 3 epochs, which
+/// are 3 steps of both with windows of 4. Each plans those 3 and follows the
+/// same learning rate.
+#[test]
+#[ignore = "needs a GPU"]
+fn two_processes_follow_one_schedule() {
+    let fixture = Fixture::new("one-schedule");
+    let data = fixture.rows(5);
+    let ranks = ["0", "1"].map(|rank| {
+        let plan = ["--batch-size", "2", "--grad-accum", "2", "--epochs", "3"];
+        let of_rank = ["--log-every", "1", "--world-size", "2", "--rank", rank];
+        let extra = [&plan[..], &of_rank].concat();
+        let run = fixture.command("train", &data, "out", &extra).spawn();
+        run.expect("start")
+    });
+    let printed = ranks.map(|rank| {
+        let (json, text) = summary(&rank.wait_with_output().expect("wait"));
+        assert_eq!(json["steps"], 3, "{json}");
+        assert!(text.contains(" 3 steps x 4 sequences"), "{text}");
+        // The step and the learning rate of every line of the table.
+        let rate = |line: &str| -> Option<(String, String)> {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            cells[0].parse::<usize>().ok()?;
+            Some((cells[0].to_string(), cells[3].to_string()))
+        };
+        text.lines().filter_map(rate).collect::<Vec<_>>()
+    });
+    // The second process has no row for the third step.
+    assert_eq!((printed[0].len(), printed[1].len()), (3, 2));
+    assert_eq!(printed[0][..2], printed[1]);
+    assert_eq!(printed[0][2].1, "1.00e-3");
+    assert_eq!(state(&fixture, "out"), [3, 3, 3]);
+
+    // Two processes with batches of 4 have the rates of one with batches of 8.
+    let data = fixture.rows(32);
+    let plan = ["--grad-accum", "1", "--log-every", "1", "--batch-size"];
+    let ranks = ["0", "1"].map(|rank| {
+        let extra = [&plan[..], &["4", "--world-size", "2", "--rank", rank]].concat();
+        let run = fixture.command("train", &data, "two", &extra).spawn();
+        run.expect("start")
+    });
+    for rank in ranks {
+        let (json, text) = summary(&rank.wait_with_output().expect("wait"));
+        assert_eq!(json["steps"], 4, "{json}");
+        assert!(text.contains(" 4 steps x 4 sequences"), "{text}");
+    }
+    let extra = [&plan[..], &["8"]].concat();
+    let one = fixture.command("train", &data, "one", &extra).output();
+    summary(&one.expect("run"));
+    assert_eq!(state(&fixture, "two"), [4, 4, 1]);
+    assert_eq!(rates(&fixture, "two"), rates(&fixture, "one"));
 }
 
 /// Two processes end together with the weights of one process that has all
