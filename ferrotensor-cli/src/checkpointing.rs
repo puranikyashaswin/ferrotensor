@@ -809,4 +809,264 @@ mod tests {
         let file = "lora_adapters.safetensors";
         assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file));
     }
+
+    /// Stops inside the last window of a run, which the data does not fill,
+    /// and between its last sequence and its step.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_run_stopped_in_its_unfilled_last_window_ends_like_one_run() {
+        let fixture = Fixture::new("last-window");
+        let (tokens, pairs) = (fixture.path("tokens.bin"), fixture.path("pairs.jsonl"));
+        let sft = [
+            "--data",
+            tokens.as_str(),
+            "--task",
+            "pretrain",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "5",
+            "--epochs",
+            "3",
+        ];
+        let dpo = [
+            "--data",
+            pairs.as_str(),
+            "--task",
+            "dpo",
+            "--no-chat-template",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "3",
+            "--epochs",
+            "1",
+        ];
+        // 24 sequences in windows of 5, and 5 pairs in windows of 3.
+        for (name, extra, stop_after, stops, steps) in [
+            ("sft", &sft[..], [22, 2], [(4, 2, 5), (4, 4, 5)], 5),
+            ("dpo", &dpo[..], [4, 1], [(1, 1, 3), (1, 2, 3)], 2),
+        ] {
+            let (whole, parts) = (format!("whole-{name}"), format!("parts-{name}"));
+            assert!(train(&fixture.args(&whole, extra), &Preemption::default()).is_none());
+            let mut args = fixture.args(&parts, extra);
+            for (after, at) in stop_after.into_iter().zip(stops) {
+                let preemption = Preemption {
+                    after_micro_batches: Some(after),
+                    ..Preemption::default()
+                };
+                let stop = train(&args, &preemption).expect("a stop");
+                assert_eq!((stop.step, stop.sequences, stop.window), at, "{name}");
+                if !args.contains(&"--resume".to_string()) {
+                    args.extend(["--resume".to_string(), stop.saved.display().to_string()]);
+                }
+            }
+            assert!(train(&args, &Preemption::default()).is_none());
+            // Nothing is left: it saves again and changes nothing.
+            assert!(train(&args, &Preemption::default()).is_none());
+            let (whole, parts) = (fixture.path(&whole), fixture.path(&parts));
+            let expected = rows(&whole);
+            assert_eq!(expected.last().unwrap()["step"], steps, "{expected:?}");
+            assert_eq!(rows(&parts), expected);
+            let file = "lora_adapters.safetensors";
+            assert_eq!(checkpoint(&parts, file), checkpoint(&whole, file), "{name}");
+        }
+    }
+
+    /// A resume with more epochs, after the step of an unfilled last window or
+    /// from inside it, trains on every sequence once per epoch.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_resume_with_more_epochs_counts_no_sequence_twice() {
+        let fixture = Fixture::new("more-epochs");
+        let data = fixture.path("tokens.bin");
+        let extra = [
+            "--data",
+            data.as_str(),
+            "--task",
+            "pretrain",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "5",
+        ];
+        // 8 sequences of 15 targets: windows of 5, 3, 5 and 3, or of 5, 5, 5
+        // and 1 when the second window was still open.
+        for (out, stop_after) in [("finished", None), ("stopped", Some(7))] {
+            let mut args = fixture.args(out, &extra);
+            let preemption = Preemption {
+                after_micro_batches: stop_after,
+                ..Preemption::default()
+            };
+            let stop = train(&args, &preemption).map(|stop| (stop.step, stop.sequences));
+            assert_eq!(stop, stop_after.map(|_| (1, 2)));
+            let saved = Path::new(&fixture.path(out)).join("lora_adapters.safetensors");
+            args.extend(["--resume".to_string(), saved.display().to_string()]);
+            args.extend(["--epochs".to_string(), "2".to_string()]);
+            assert!(train(&args, &Preemption::default()).is_none());
+            let log = rows(&fixture.path(out));
+            assert_eq!(log.last().unwrap()["step"], 4, "{log:?}");
+            let tokens: u64 = log.iter().map(|row| row["tokens"].as_u64().unwrap()).sum();
+            assert_eq!(tokens, 2 * 8 * 15, "{out}: {log:?}");
+        }
+    }
+
+    /// Trains every weight of a model whose last norm is `norm` with the loss
+    /// scaler of `f16-mixed` and the flags `extra`.
+    fn train_scaled(
+        fixture: &Fixture,
+        norm: f32,
+        extra: &[&str],
+        preemption: &Preemption,
+    ) -> Result<crate::TrainSummary, Box<dyn std::error::Error>> {
+        let model = Path::new(&fixture.path("model")).join("model.safetensors");
+        let mut bytes = std::fs::read(&model).unwrap();
+        let place = {
+            let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+            let data = tensors.tensor("model.norm.weight").unwrap().data();
+            let start = data.as_ptr() as usize - bytes.as_ptr() as usize;
+            start..start + data.len()
+        };
+        for value in bytes[place].as_chunks_mut::<4>().0 {
+            *value = norm.to_le_bytes();
+        }
+        std::fs::write(&model, bytes).unwrap();
+
+        let data = fixture.path("tokens.bin");
+        let all = ["--train-modules", "full", "--task", "pretrain", "--data"];
+        let extra = [&all[..], &[data.as_str()], extra].concat();
+        let cli = Cli::try_parse_from(fixture.args("out", &extra)).unwrap();
+        let Command::Train(mut args) = cli.command else {
+            panic!("not a train command");
+        };
+        args.precision = crate::pretrain::Precision::F16Mixed;
+        let no_interrupt = Arc::new(AtomicBool::new(false));
+        let run = train_with_flag(*args, &no_interrupt, false, preemption);
+        pollster::block_on(run)
+    }
+
+    /// Three sequences in one window of 8.
+    const ONE_WINDOW: [&str; 6] = [
+        "--max-samples",
+        "3",
+        "--batch-size",
+        "8",
+        "--grad-accum",
+        "1",
+    ];
+
+    /// Gradients past the range of f32 at the first loss scales: a run whose
+    /// only window was skipped for them goes over its rows again at the lower
+    /// scale, until it has taken its step.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_run_whose_only_step_was_skipped_by_the_loss_scaler_takes_it_again() {
+        let fixture = Fixture::new("scaled");
+        let summary = train_scaled(&fixture, 1e15, &ONE_WINDOW, &Preemption::default());
+        let summary = summary.unwrap();
+        assert_eq!(summary.steps, 1);
+        let scaler = summary.loss_scaler.expect("a loss scaler");
+        assert!(scaler.skipped_steps > 0, "no step was skipped");
+        assert!(scaler.scale < 65536.0);
+    }
+
+    /// With a loss scaler, a run whose gradients are never finite goes over
+    /// its data until the guard against skipped steps stops it. That error
+    /// too says that nothing was trained, and no weights are saved.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_scaled_run_without_a_step_saves_nothing() {
+        let fixture = Fixture::new("scaled-nan");
+        let error = train_scaled(&fixture, f32::NAN, &ONE_WINDOW, &Preemption::default())
+            .expect_err("no step is possible");
+        assert_eq!(Exit::for_error(error.as_ref()), Exit::RuntimeError);
+        let error = error.to_string();
+        assert!(error.contains("32 optimizer steps in a row"), "{error}");
+        assert!(error.contains("nothing was trained"), "{error}");
+        let out = fixture.path("out");
+        let left: Vec<_> = std::fs::read_dir(out).unwrap().flatten().collect();
+        let left = left.iter().filter(|f| f.file_name() != "metrics.jsonl");
+        assert_eq!(left.count(), 0);
+    }
+
+    /// A skipped step is not made up for in a run of whole epochs, so its last
+    /// step comes before the planned one. It is still the last: the held-out
+    /// loss after it is measured once, and a signal that comes with it finds a
+    /// finished run.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_last_step_after_a_skipped_one_ends_the_run() {
+        let fixture = Fixture::new("last-after-skip");
+        let held_out = fixture.path("rising.bin");
+        let extra = [
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--epochs",
+            "2",
+            "--eval-data",
+            held_out.as_str(),
+            "--eval-every",
+            "1",
+        ];
+        let with_last = Preemption {
+            after_micro_batches: Some(16),
+            ..Preemption::default()
+        };
+        let summary = train_scaled(&fixture, 1e15, &extra, &with_last).unwrap();
+        let skipped = summary.loss_scaler.expect("a loss scaler").skipped_steps as usize;
+        assert!(skipped > 0 && summary.steps + skipped == 16, "{skipped}");
+        let log = std::fs::read_to_string(Path::new(&fixture.path("out")).join("metrics.jsonl"));
+        let last = format!("\"step\":{}}}", summary.steps);
+        let log = log.unwrap();
+        let evaluated = log
+            .lines()
+            .filter(|l| l.contains("eval_loss") && l.ends_with(&last));
+        assert_eq!(evaluated.count(), 1, "{log}");
+    }
+
+    /// Nothing is saved for the last step beside the end of the run, and a
+    /// signal that comes with it finds a finished run.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_last_step_ends_the_run() {
+        let fixture = Fixture::new("last-step");
+        let data = fixture.path("tokens.bin");
+        // 8 sequences in 3 epochs: 4 full windows of 6, closed by the ninth
+        // batch, and 5 windows of 5, the last closed after the last batch.
+        for (out, batch, accum, after, steps) in
+            [("full", "3", "2", 9, "4"), ("rest", "1", "5", 25, "5")]
+        {
+            let extra = [
+                "--data",
+                data.as_str(),
+                "--task",
+                "pretrain",
+                "--batch-size",
+                batch,
+                "--grad-accum",
+                accum,
+                "--epochs",
+                "3",
+                "--save-every",
+                steps,
+            ];
+            let with_last = Preemption {
+                after_micro_batches: Some(after),
+                ..Preemption::default()
+            };
+            let stop = train(&fixture.args(out, &extra), &with_last);
+            assert!(stop.is_none(), "{out}: {stop:?}");
+            let slow = Preemption {
+                write_delay: Duration::from_millis(400),
+                ..Preemption::default()
+            };
+            let again = format!("{out}-again");
+            assert!(train(&fixture.args(&again, &extra), &slow).is_none());
+            assert_eq!(slow.waited.load(Ordering::SeqCst), 0, "{out}: two saves");
+            let log = rows(&fixture.path(&again));
+            assert_eq!(log.last().unwrap()["step"].to_string(), steps, "{log:?}");
+        }
+    }
 }
