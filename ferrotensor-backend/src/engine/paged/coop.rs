@@ -251,6 +251,61 @@ mod tests {
         assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
     }
 
+    /// One key with a score of 0 and 4,000 and more far below it, against f64: each of their
+    /// weights is less than f16 can hold, and together they move the output.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn thousands_of_small_weights_add_up() {
+        let mut ctx = pollster::block_on(WgpuContext::new());
+        let Some(engine) = engine(&ctx) else { return };
+        ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
+        let (position, rows) = (4000, 40);
+        let pages: Vec<u32> = (0..32).collect();
+        for d in [64, 128] {
+            for (score, size, limit) in [(-18.0_f64, 1.0, 4e-6), (-24.0, 1000.0, 1e-5)] {
+                let (mut k, mut v) = (vec![0.0; 32 * PAGE * d], vec![0.5; 32 * PAGE * d]);
+                for at in 1..32 * PAGE {
+                    k[at * d] = -8.0;
+                    let value = |c: usize| size * (1.0 + ((at * 7 + c * 3) % 64) as f32 / 64.0);
+                    (0..d).for_each(|c| v[at * d + c] = value(c));
+                }
+                UnifiedTensor::round_through_f16(&mut v);
+                let first = -score as f32 * (d as f32).sqrt() / 8.0;
+                let q: Vec<f32> = (0..rows * 2 * d)
+                    .map(|i| if i % d == 0 { first } else { 0.0 })
+                    .collect();
+                let span = PagedSpan {
+                    position,
+                    rows,
+                    first_page: 0,
+                    pages: &pages,
+                    block: false,
+                };
+                let table = PagedRows::in_passes(&ctx, &[span], None, (2, d), 10_000).unwrap();
+                let shape = [32, 1, PAGE, d];
+                let half = |data: &[f32]| UnifiedTensor::from_f32_as_f16(&ctx, data, &shape);
+                let out = UnifiedTensor::zeros(&ctx, &[rows, 2, d]);
+                let q = UnifiedTensor::new(&ctx, &q, &out.shape);
+                let (before, k, v16) = (engine.coop_dispatches(), half(&k), half(&v));
+                let done = engine.paged_attention(&ctx, &table, &q, (&k, &v16, 1), &out);
+                done.unwrap();
+                assert_eq!(engine.coop_dispatches() - before, 1);
+                let out = pollster::block_on(out.to_vec(&ctx)).unwrap();
+                let weight = score.exp();
+                let mut worst = 0.0_f64;
+                for (i, got) in out.iter().enumerate() {
+                    let (row, c) = (i / (2 * d), i % d);
+                    let seen = 1..=position + row;
+                    let sum: f64 = seen.clone().map(|at| f64::from(v[at * d + c])).sum();
+                    let want = (0.5 + weight * sum) / (1.0 + weight * seen.count() as f64);
+                    worst = worst.max((f64::from(*got) - want).abs());
+                }
+                eprintln!("heads of {d}, scores of {score}: within {worst:.1e}");
+                assert!(worst < limit, "heads of {d}, scores of {score}: {worst}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs a GPU"]
     fn a_refused_kernel_is_no_failed_check() {

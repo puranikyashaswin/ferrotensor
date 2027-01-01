@@ -97,14 +97,18 @@ fn paged_coop(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
         top = max(top, max(max(pc_red[4u * r], pc_red[4u * r + 1u]), max(pc_red[4u * r + 2u], pc_red[4u * r + 3u])));
         let live = top > -1.0e37;
         let less = select(1.0, exp(old - top), live);
-        total *= less;
+        // Long conversations have thousands of keys whose weights are tiny and count together. So
+        // the largest weight is 2^15 and not 1, in the sum as well, since f16 ends at 2^-25; and the
+        // weights of a tile are added to each other first, where f32 does not lose them.
+        var part = 0.0;
         for (var e = 0u; e < 16u; e++) {
-            let p = select(0.0, exp(s[e] - top), live);
-            total += p;
+            let p = select(0.0, 32768.0 * exp(s[e] - top), live);
+            part += p;
             let high = pc_high(vec4<f32>(p)).x;
             pc_b[r * 72u + 4u * e + lane] = f16(high);
             pc_b[2304u + r * 72u + 4u * e + lane] = f16(p - high);
         }
+        total = total * less + part;
         workgroupBarrier();
         if (t * 64u < begins || t * 64u + 64u > written) {
             // Outside of what the rows see a page can hold what an earlier conversation left, also
