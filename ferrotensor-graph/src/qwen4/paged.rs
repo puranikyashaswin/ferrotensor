@@ -906,6 +906,11 @@ impl Loader<'_> {
                 }
                 None => return refuse(format!("{name} is missing")),
             }
+            if self.source.q8_rows(name, 0, 0)?.is_some() && !engine.q8_available(ctx) {
+                return refuse(format!(
+                    "{name} is in 8 bits, and this device refuses the kernel for them"
+                ));
+            }
         }
         // Room for the experts of one layer, given back at once.
         let experts = Experts {

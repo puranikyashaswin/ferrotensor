@@ -16,7 +16,7 @@ mod texts;
 use common::Gpu;
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::{self, Q4Group};
-use ferrotensor_backend::{q8, ComputeEngine, DType, ExpertEncoding, WgpuContext, PAGE};
+use ferrotensor_backend::{q8, wgpu, ComputeEngine, DType, ExpertEncoding, WgpuContext, PAGE};
 use ferrotensor_graph::paged::{LayerShape, PagedModel, Part, StateShape, Step, Wanted};
 use ferrotensor_graph::qwen4::{
     DirSource, Qwen4Error, Qwen4Model, Qwen4Options, Qwen4PagedModel, Qwen4PagedOptions,
@@ -472,12 +472,66 @@ fn a_wrapper_that_says_no_more_than_it_must_gives_the_same() {
     assert_near("wrapped", &got, &want.logits[0], F32_BOUND);
 }
 
+/// Weights in 8 bits need a kernel of their own. Where a device refuses it, so does the
+/// load, before it reads one.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn weights_in_8_bits_are_refused_where_their_kernel_is() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let sealed = Sealed {
+        in_8_bits: true,
+        ..Sealed::new(&dir)
+    };
+    // The engine asks once, here a device that allows one thread in a workgroup.
+    let mut narrow = pollster::block_on(WgpuContext::new());
+    let limits = wgpu::Limits {
+        max_compute_invocations_per_workgroup: 1,
+        ..wgpu::Limits::downlevel_defaults()
+    };
+    let (device, queue) =
+        pollster::block_on(narrow.adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .unwrap();
+    (narrow.device, narrow.queue) = (Arc::new(device), Arc::new(queue));
+    assert!(!gpu.engine.q8_available(&narrow));
+    let (ctx, source) = (gpu.ctx.clone(), Arc::new(sealed));
+    let model = Qwen4PagedModel::load(ctx, &gpu.engine, config(&dir), source, whole(false));
+    let error = model.err().expect("nothing can be read").0;
+    assert!(error.contains("in 8 bits"), "{error}");
+}
+
 /// A checkpoint whose tensors can be named and measured but not read.
-struct Sealed(DirSource, fn(&str, Vec<usize>) -> Option<Vec<usize>>, usize);
+struct Sealed {
+    base: DirSource,
+    shapes: Shapes,
+    /// Bytes of an expert that a pack would have in 4 bits, or 0.
+    entry_bytes: usize,
+    /// Whether the matrices of a sidecar are there.
+    in_8_bits: bool,
+}
+
+/// What becomes of the shape of a tensor, by its name.
+type Shapes = fn(&str, Vec<usize>) -> Option<Vec<usize>>;
+
+impl Sealed {
+    fn new(dir: &Path) -> Self {
+        Self {
+            base: DirSource::open(dir).unwrap(),
+            shapes: |_, shape| Some(shape),
+            entry_bytes: 0,
+            in_8_bits: false,
+        }
+    }
+}
 
 impl Qwen4Source for Sealed {
     fn shape(&self, name: &str) -> Option<Vec<usize>> {
-        self.1(name, self.0.shape(name)?)
+        (self.shapes)(name, self.base.shape(name)?)
     }
 
     fn tensor(&self, name: &str) -> Result<Vec<f32>, Qwen4Error> {
@@ -488,12 +542,25 @@ impl Qwen4Source for Sealed {
         self.tensor(name)
     }
 
+    fn q8_rows(&self, name: &str, _: usize, rows: usize) -> Result<Option<Q8Rows>, Qwen4Error> {
+        match self.shape(name) {
+            Some(shape) if self.in_8_bits && shape.len() == 2 && Changed::is_packed(name) => {
+                let (words, cols) = (Vec::new(), shape[1]);
+                if rows > 0 {
+                    return Err(Qwen4Error(format!("{name} was read")));
+                }
+                Ok(Some(Q8Rows { words, rows, cols }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn expert(&self, _: usize, _: usize) -> Result<(Vec<f32>, Vec<f32>), Qwen4Error> {
         Err(Qwen4Error("an expert was read".to_string()))
     }
 
     fn raw_experts(&self) -> Option<RawExperts> {
-        let entry_bytes = self.2;
+        let entry_bytes = self.entry_bytes;
         (entry_bytes > 0).then_some(RawExperts {
             group: 64,
             entry_bytes,
@@ -508,11 +575,14 @@ fn what_a_step_does_not_do_is_refused_before_a_weight_is_read() {
         return;
     };
     let gpu = common::gpu();
-    type Shapes = fn(&str, Vec<usize>) -> Option<Vec<usize>>;
     let refusal = |set: fn(&mut Qwen4Config), positions: usize, shapes: Shapes, entry: usize| {
         let mut config = config(&dir);
         set(&mut config);
-        let source = Arc::new(Sealed(DirSource::open(&dir).unwrap(), shapes, entry));
+        let source = Arc::new(Sealed {
+            shapes,
+            entry_bytes: entry,
+            ..Sealed::new(&dir)
+        });
         let options = Qwen4PagedOptions {
             f16_weights: true,
             positions,

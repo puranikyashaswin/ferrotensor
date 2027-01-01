@@ -338,6 +338,9 @@ mod tests {
                 "{name}"
             );
             assert_eq!((part.rows, part.cols), (3, cols));
+            // No rows: a loader asks so whether a matrix is there at 8 bits.
+            let none = sidecar.read_q8_rows(name, 0, 0).unwrap();
+            assert_eq!((none.rows, none.cols), (0, cols));
             assert_eq!(
                 sidecar.read_rows_f32(name, 1, 3).unwrap(),
                 reference(src, rows, cols)[cols..4 * cols]
