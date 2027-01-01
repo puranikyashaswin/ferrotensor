@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use common::*;
 use ferrotensor_autograd::{
@@ -147,6 +148,85 @@ fn a_snapshot_finished_after_more_steps_holds_the_state_of_its_start() {
     }
 }
 
+/// Writes a checkpoint of `trainer` and returns its adapter and state file.
+fn save(trainer: &Trainer, named: &HashMap<String, Tensor>, dir: &Path) -> (PathBuf, PathBuf) {
+    let adapter = dir.join("a.safetensors");
+    let state = dir.join("a.safetensors.state.json");
+    let mut training_state = TrainingState::new(8);
+    training_state.step = trainer.optimizer_steps();
+    let target = CheckpointTarget {
+        adapter: adapter.clone(),
+        state: state.clone(),
+        metadata: LoraMetadata {
+            rank: 4,
+            alpha: 8.0,
+            target_modules: lora_config().target_modules,
+            trained_modules: None,
+            pissa_base: None,
+            chat_template: None,
+        },
+        kept: None,
+        training_state,
+        keep_best: None,
+        position: serde_json::Value::Null,
+        progress: None,
+    };
+    let snapshot = trainer.capture(named).expect("capture");
+    write_checkpoint(&snapshot, &target).expect("write");
+    (adapter, state)
+}
+
+/// Half a window is trained with one loss scale, saved, and finished by a
+/// trainer that starts with another one or with none, or had none before.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_resume_inside_a_window_keeps_to_the_scale_of_its_gradients() {
+    let dir = TempDir::new("window-resume");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    // The f32 kernels give the same gradients with and without a scale.
+    gpu.engine.disable_coop();
+    let run = |scale: Option<f32>| {
+        let model = build_model(&gpu, dir.path());
+        let named = model.named_lora_params();
+        let (_, params) = sorted_lora_params(&model);
+        let mut trainer = trainer(&gpu, model, 5e-3)
+            .with_grad_accum_steps(2)
+            .with_clip_grad_norm(1e9);
+        trainer.scaler = scale.map(|scale| GradScaler::with_params(scale, 2.0, 0.5, 2000));
+        (trainer, named, params)
+    };
+    let end_of_window = |trainer: &mut Trainer, params: &[Tensor]| {
+        let stats = trainer.train_batch(&batch(1), params).expect("train");
+        let last = stats.last().expect("stats");
+        assert!(last.optimizer_step, "the window did not end");
+        last.grad_norm.expect("a norm")
+    };
+    for (saved, resumed, scale) in [
+        (Some(1024.0), Some(65536.0), Some(1024.0)),
+        (None, Some(65536.0), Some(65536.0)),
+        (Some(1024.0), None, None),
+    ] {
+        let (mut a, named, params) = run(saved);
+        a.train_batch(&batch(0), &params).expect("train");
+        let (adapter, state) = save(&a, &named, dir.path());
+        let want = end_of_window(&mut a, &params);
+
+        let (mut b, named, params) = run(resumed);
+        let adapter = load_lora_checkpoint(&adapter).expect("load the adapter");
+        apply_checkpoint(&gpu.ctx, &adapter, &named).expect("apply");
+        let state = read_state(&state).expect("read").expect("a saved run");
+        b.restore(&state.trainer, &state.gradients, &named)
+            .expect("restore");
+        assert_eq!(b.scaler.as_ref().map(GradScaler::scale_factor), scale);
+        let got = end_of_window(&mut b, &params);
+        assert!(
+            (got - want).abs() <= 1e-4 * want,
+            "saved with {saved:?}, resumed with {resumed:?}: norm {got}, not {want}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn a_resume_after_a_skipped_step_gives_the_same_next_losses() {
@@ -184,29 +264,7 @@ fn a_resume_after_a_skipped_step_gives_the_same_next_losses() {
     assert_eq!(a.optimizer_steps(), 2);
 
     // The checkpoint right after the skipped step.
-    let adapter = dir.path().join("a.safetensors");
-    let state = dir.path().join("a.safetensors.state.json");
-    let mut training_state = TrainingState::new(8);
-    training_state.step = a.optimizer_steps();
-    let target = CheckpointTarget {
-        adapter: adapter.clone(),
-        state: state.clone(),
-        metadata: LoraMetadata {
-            rank: 4,
-            alpha: 8.0,
-            target_modules: lora_config().target_modules,
-            trained_modules: None,
-            pissa_base: None,
-            chat_template: None,
-        },
-        kept: None,
-        training_state,
-        keep_best: None,
-        position: serde_json::Value::Null,
-        progress: None,
-    };
-    let snapshot = a.capture(&named).expect("capture");
-    write_checkpoint(&snapshot, &target).expect("write");
+    let (adapter, state) = save(&a, &named, dir.path());
     let a_losses: Vec<u32> = (3..8)
         .map(|k| step(&mut a, &params, k).loss.to_bits())
         .collect();

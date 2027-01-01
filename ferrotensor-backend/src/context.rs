@@ -1229,14 +1229,16 @@ impl WgpuContext {
     // internal error; a failed check of a module or pipeline is a validation
     // error. wgpu panics on an error that no scope catches, so a kernel built
     // at run time needs both scopes to fall back instead of ending the process.
-    pub(crate) fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
+    pub fn catch_errors<T>(&self, build: impl FnOnce() -> T) -> Result<T, String> {
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let value = build();
         // wgpu requires the innermost scope to be popped first.
         let validation_error = pollster::block_on(validation.pop());
         let internal_error = pollster::block_on(internal.pop());
-        match validation_error.or(internal_error) {
+        let oom_error = pollster::block_on(oom.pop());
+        match validation_error.or(internal_error).or(oom_error) {
             Some(e) => Err(e.to_string()),
             None => Ok(value),
         }

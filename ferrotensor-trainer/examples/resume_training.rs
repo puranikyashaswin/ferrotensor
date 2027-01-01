@@ -36,7 +36,7 @@ use ferrotensor_autograd::{AdamW, Optimizer};
 use ferrotensor_trainer::checkpoint::{
     apply_checkpoint, load_lora_checkpoint, save_lora_checkpoint, TrainingCheckpoint, TrainingState,
 };
-use ferrotensor_trainer::Trainer;
+use ferrotensor_trainer::{GradScaler, Trainer};
 use std::path::Path;
 
 const STEPS: usize = 12;
@@ -71,6 +71,7 @@ fn resume(gpu: &Gpu, dir: &Path, adapter: &Path, state: Option<&Path>) -> Traine
     apply_checkpoint(&gpu.ctx, &checkpoint, &named).expect("apply adapter");
     let mut optimizer = AdamW::new(gpu.engine.clone(), LR);
     let mut steps_done = 0;
+    let mut loss_scale = None;
     if let Some(path) = state {
         let saved = TrainingCheckpoint::load(path).expect("load training state");
         let moments = saved.optimizer_state.as_ref().expect("optimizer state");
@@ -82,9 +83,13 @@ fn resume(gpu: &Gpu, dir: &Path, adapter: &Path, state: Option<&Path>) -> Traine
             "the optimizer state did not match the model: {load:?}"
         );
         steps_done = saved.training_state.step;
+        loss_scale = saved.grad_scaler_state;
     }
     let mut t = trainer(gpu, model, optimizer);
     t.set_optimizer_steps(steps_done);
+    if let (Some(scaler), Some(saved)) = (t.scaler.as_mut(), &loss_scale) {
+        scaler.load_checkpoint(saved);
+    }
     t
 }
 
@@ -127,7 +132,7 @@ fn main() {
     TrainingCheckpoint {
         training_state,
         optimizer_state: first.optimizer.save_state(&gpu.ctx, &named),
-        grad_scaler_state: None,
+        grad_scaler_state: first.scaler.as_ref().map(GradScaler::checkpoint),
         keep_best: None,
     }
     .save(&state_path)

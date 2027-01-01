@@ -16,7 +16,7 @@
 //! ([`plan_epoch`], [`parse_batch_plan`]) and scores ([`score`]).
 
 use crate::checkpoint::{load_lora_checkpoint, save_lora_checkpoint};
-use crate::{classification_loss, global_grad_norm, TrainError};
+use crate::{classification_loss, global_grad_norm, GradScaler, TrainError};
 use ferrotensor_autograd::{no_grad, AdamW, LRScheduler, Tensor};
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
@@ -69,7 +69,8 @@ pub struct ClassifierStepStats {
 /// is scaled by `1 / grad_accum`, as in [`Trainer`](crate::Trainer)), then
 /// the global norm over all trainable tensors is clipped and both
 /// optimizers step. A window whose gradient norm is not finite is dropped
-/// and counted in [`skipped_steps`](Self::skipped_steps).
+/// and counted in [`skipped_steps`](Self::skipped_steps). With a
+/// [`scaler`](Self::scaler) the loss is scaled and the gradients unscaled.
 pub struct ClassifierTrainer {
     /// The decoder; only its LoRA tensors are trained.
     pub model: Lfm2Model,
@@ -91,6 +92,9 @@ pub struct ClassifierTrainer {
     /// once per applied update before it is read (step `k` uses the
     /// schedule's value at `k`). Without one both rates are constant.
     pub lr_scheduler: Option<Box<dyn LRScheduler>>,
+    /// Dynamic loss scaler, as in [`Trainer`](crate::Trainer): set by
+    /// [`new`](Self::new) where the cooperative-matrix kernels run.
+    pub scaler: Option<GradScaler>,
     /// Token used to pad rows on the right. Attention is causal and padding
     /// is excluded from the mean, so its value does not change the result.
     pub pad_token: u32,
@@ -131,6 +135,7 @@ impl ClassifierTrainer {
             model,
             head,
             ctx,
+            scaler: GradScaler::for_engine(&engine),
             engine,
             lr,
             head_lr,
@@ -165,6 +170,12 @@ impl ClassifierTrainer {
     /// e.g. `WarmupCosineScheduler::new(1.0, 0.1, warmup, total)`.
     pub fn with_lr_scheduler(mut self, scheduler: Box<dyn LRScheduler>) -> Self {
         self.lr_scheduler = Some(scheduler);
+        self
+    }
+
+    /// Replaces the [`scaler`](Self::scaler) of [`new`](Self::new).
+    pub fn with_grad_scaler(mut self, scaler: GradScaler) -> Self {
+        self.scaler = Some(scaler);
         self
     }
 
@@ -235,10 +246,11 @@ impl ClassifierTrainer {
         let loss = classification_loss(&logits, labels, &self.engine)
             .ok_or_else(|| TrainError("labels do not match the logits".into()))?;
         // Seeding backward with 1 / grad_accum makes a window's gradient the
-        // mean over its batches.
+        // mean over its batches, times the loss scale.
+        let scale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor);
         *loss.tensor.grad.borrow_mut() = Some(UnifiedTensor::new(
             &self.ctx,
-            &[1.0 / self.grad_accum as f32],
+            &[scale / self.grad_accum as f32],
             &[1],
         ));
         drop(logits);
@@ -281,15 +293,22 @@ impl ClassifierTrainer {
             .chain(&self.head_params)
             .filter_map(|p| p.grad.borrow().clone())
             .collect();
-        let grad_norm = global_grad_norm(&grads, &self.ctx, &self.engine);
-        let applied = grad_norm.is_finite();
-        if applied {
-            if let Some(max_norm) = self.clip_grad_norm {
-                if grad_norm > max_norm {
-                    let scale = max_norm / (grad_norm + 1e-6);
-                    for grad in &grads {
-                        self.engine.clip_grad_by_norm(&self.ctx, grad, scale);
-                    }
+        let scaled_norm = global_grad_norm(&grads, &self.ctx, &self.engine);
+        let unscale = match self.scaler.as_mut() {
+            Some(scaler) => scaler.unscale_factor(scaled_norm),
+            None => scaled_norm.is_finite().then_some(1.0),
+        };
+        let grad_norm = scaled_norm * unscale.unwrap_or(1.0);
+        let applied = unscale.is_some();
+        if let Some(unscale) = unscale {
+            let clip = match self.clip_grad_norm {
+                Some(max_norm) if grad_norm > max_norm => max_norm / (grad_norm + 1e-6),
+                _ => 1.0,
+            };
+            if unscale * clip != 1.0 {
+                for grad in &grads {
+                    self.engine
+                        .clip_grad_by_norm(&self.ctx, grad, unscale * clip);
                 }
             }
             let factor = match self.lr_scheduler.as_mut() {

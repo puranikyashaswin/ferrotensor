@@ -784,15 +784,52 @@ pub fn parse_nvidia_smi_total_mib(output: &str) -> Result<u64, String> {
     smallest.ok_or_else(|| "nvidia-smi listed no GPU".into())
 }
 
-pub(crate) fn nvidia_smi_total_mib() -> Result<u64, String> {
+/// Parses `nvidia-smi --query-gpu=name,memory.free,memory.total` into `(total_mib, free_mib)`.
+pub(crate) fn parse_nvidia_smi_for(
+    out: &str,
+    ad: Option<&str>,
+) -> Result<(u64, Option<u64>), String> {
+    let want = ad.map_or("", str::trim).to_ascii_lowercase();
+    let (mut all, mut hits) = (Vec::new(), Vec::new());
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut it = line.split(',').map(str::trim);
+        let (Some(n), Some(f), Some(t), None) = (it.next(), it.next(), it.next(), it.next()) else {
+            return Err(format!("nvidia-smi {line:?}"));
+        };
+        let p = |s: &str| s.parse().map_err(|e| format!("nvidia-smi {s:?}: {e}"));
+        let card = (p(f)?, p(t)?);
+        all.push(card);
+        let lo = n.to_ascii_lowercase();
+        if !want.is_empty() && (lo == want || lo.contains(&want) || want.contains(&lo)) {
+            hits.push(card);
+        }
+    }
+    if all.is_empty() {
+        return Err("nvidia-smi listed no GPU".into());
+    }
+    let g = if hits.is_empty() { &all } else { &hits };
+    let tot = g.iter().map(|c| c.1).min().unwrap_or(0);
+    Ok((tot, (g.len() == 1).then_some(g[0].0)))
+}
+
+fn run_nvidia_smi(q: &str) -> Result<String, String> {
     let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .args([q, "--format=csv,noheader,nounits"])
         .output()
         .map_err(|e| format!("cannot run nvidia-smi: {e}"))?;
     if !out.status.success() {
         return Err(format!("nvidia-smi exited with {}", out.status));
     }
-    parse_nvidia_smi_total_mib(&String::from_utf8_lossy(&out.stdout))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub(crate) fn nvidia_smi_total_mib() -> Result<u64, String> {
+    parse_nvidia_smi_total_mib(&run_nvidia_smi("--query-gpu=memory.total")?)
+}
+
+pub(crate) fn nvidia_smi_memory_for(ad: Option<&str>) -> Result<(u64, Option<u64>), String> {
+    let out = run_nvidia_smi("--query-gpu=name,memory.free,memory.total")?;
+    parse_nvidia_smi_for(&out, ad)
 }
 
 /// `MemTotal` from the text of /proc/meminfo, in MiB.
@@ -2505,6 +2542,16 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn nvidia_smi_multi_gpu_selects_running_card_or_falls_back_to_total() {
+        let f = |s, a| parse_nvidia_smi_for(s, Some(a));
+        assert_eq!(f("H100, 80000, 95830\n", "H100"), Ok((95830, Some(80000))));
+        let two = "GT, 100, 2048\nRTX 4090, 22000, 24576\n";
+        assert_eq!(f(two, "RTX 4090"), Ok((24576, Some(22000))));
+        let same = "H100, 100, 95830\nH100, 92000, 95830\n";
+        assert_eq!(f(same, "H100"), Ok((95830, None)));
     }
 
     #[test]
