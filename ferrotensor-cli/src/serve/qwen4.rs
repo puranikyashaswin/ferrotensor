@@ -25,6 +25,7 @@ use prompt_cache::{mib, system_block_end, PromptCache};
 use serde::Deserialize;
 use std::io;
 use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -206,21 +207,69 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
-    let mut backend = Backend::load(&args, &input, &name).await?;
+    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let addr = listener.local_addr()?;
-    let (_, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
+    let (_, jobs, acceptor) = start_listener(listener, name.clone(), defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
     eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
     while let Ok(job) = jobs.recv() {
-        backend = backend.serve_one(&args, &input, job).await?;
+        if backend.is_none() {
+            backend = load_again(&args, &input, &name)?;
+        }
+        backend = match backend {
+            Some(loaded) => loaded.serve_one(&args, &input, job).await?,
+            None => {
+                refuse(job);
+                None
+            }
+        };
     }
     acceptor
         .join()
         .map_err(|_| "the listener thread panicked")?;
     Ok(())
+}
+
+/// Loads the model after the GPU refused work for it; `None` when it refuses memory again.
+///
+/// # Errors
+/// The loading errors that have another reason.
+fn load_again(args: &ServeArgs, input: &Qwen4Input, name: &str) -> Result<Option<Backend>> {
+    let no_memory = |why: &str| {
+        let refused = why.contains("Not enough memory") || why.contains("Out of Memory");
+        if refused {
+            log::error!("cannot load the model again yet: {why}");
+        }
+        refused
+    };
+    let load = || pollster::block_on(Backend::load(args, input, name));
+    // wgpu panics on a refusal that nothing watches, and the device to watch is made in there.
+    match catch_unwind(AssertUnwindSafe(load)) {
+        Ok(Ok(backend)) => Ok(Some(backend)),
+        Ok(Err(e)) if no_memory(&e.to_string()) => Ok(None),
+        Ok(Err(e)) => Err(e),
+        Err(panic)
+            if panic
+                .downcast_ref::<String>()
+                .is_some_and(|why| no_memory(why)) =>
+        {
+            Ok(None)
+        }
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// Answers a request that came while there is no memory for the model.
+fn refuse(job: Job) {
+    let error = ApiError::new(503, "the GPU has no memory for the model now; try again");
+    if let Some(mut socket) = JobSocket::accept(job.stream) {
+        if let Err(e) = send_api_error(socket.stream_mut(), &error) {
+            log::debug!("the client did not take the reply: {e}");
+        }
+    }
 }
 
 /// The loaded model and the tokens it has run.
@@ -398,17 +447,23 @@ impl Backend {
     }
 
     /// Answers one request. When the GPU refused work for it the model is loaded anew, because its
-    /// states, expert slots and buffers may hold part of a step. A lost device is an error.
-    async fn serve_one(mut self, args: &ServeArgs, input: &Qwen4Input, job: Job) -> Result<Self> {
+    /// states, expert slots and buffers may hold part of a step; `None` when there is no memory
+    /// for that either. A lost device is an error.
+    async fn serve_one(
+        mut self,
+        args: &ServeArgs,
+        input: &Qwen4Input,
+        job: Job,
+    ) -> Result<Option<Self>> {
         let Some(why) = self.answer(job) else {
-            return Ok(self);
+            return Ok(Some(self));
         };
         if !super::many::device_alive(&self.ctx) {
             return Err(why.into());
         }
         let name = self.ids.model.clone();
         drop(self);
-        Self::load(args, input, &name).await
+        load_again(args, input, &name)
     }
 
     /// Answers one request on its connection, closes the connection, then
@@ -784,7 +839,7 @@ mod tests {
             let request = ChatRequest::parse(body, &defaults()).unwrap();
             let answer = super::super::tests::ask(step, request, |job| {
                 let served = backend.take().unwrap().serve_one(&args, &input, job);
-                backend = Some(pollster::block_on(served).unwrap());
+                backend = pollster::block_on(served).unwrap();
             });
             (
                 answer,
@@ -801,6 +856,17 @@ mod tests {
         assert_eq!((hello(0).0, files()), (good.clone(), 1));
         assert_eq!((hello(2).0 .0, hello(0).0), (500, good));
         std::fs::remove_dir_all(&states).unwrap();
+    }
+
+    #[test]
+    fn a_request_without_a_model_gets_a_503_and_a_missing_file_ends_the_server() {
+        let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let request = ChatRequest::parse(body, &defaults()).unwrap();
+        let (status, said) = super::super::tests::ask(0, request, refuse);
+        assert!(status == 503 && said.contains("no memory"), "{said}");
+        let args = super::super::tests::serve_args(&[]);
+        let input = Qwen4Input::Dir("no/such/model".into());
+        assert!(load_again(&args, &input, "tiny").is_err());
     }
 
     #[test]

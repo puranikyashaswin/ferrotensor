@@ -274,6 +274,18 @@ impl Drop for ErrorWatch {
     }
 }
 
+/// Fills the start of a buffer that is mapped since its creation and unmaps it. `false` when the
+/// device refused the buffer.
+fn fill_mapped(buffer: &wgpu::Buffer, contents: &[u8]) -> bool {
+    let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
+        return false;
+    };
+    mapped.slice(..contents.len()).copy_from_slice(contents);
+    drop(mapped);
+    buffer.unmap();
+    true
+}
+
 fn open_error_scopes(device: &Device) -> [wgpu::ErrorScopeGuard; 3] {
     let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -754,40 +766,92 @@ impl WgpuContext {
         size: u64,
         usage: BufferUsages,
     ) -> wgpu::Buffer {
-        let make = |usage, mapped_at_creation| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
+        let watched = OPEN_WATCHES.get() > 0;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: if watched {
+                usage | BufferUsages::COPY_DST
+            } else {
+                usage
+            },
+            mapped_at_creation: !watched,
+        });
+        if watched {
+            // No work recorded so far can use the new buffer.
+            self.copy_in_front(contents, size, &buffer, 0);
+        } else {
+            fill_mapped(&buffer, contents);
+        }
+        buffer
+    }
+
+    /// As `queue.write_buffer`, which also makes a buffer whose refusal costs the device: under an
+    /// [`ErrorWatch`] the bytes go in front of the recorded work from a buffer of ours.
+    pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, contents: &[u8]) {
+        if OPEN_WATCHES.get() == 0 || contents.is_empty() {
+            self.queue.write_buffer(buffer, offset, contents);
+        } else {
+            self.copy_in_front(contents, contents.len() as u64, buffer, offset);
+        }
+    }
+
+    /// A buffer with `contents` for more than one step, and whether it may be kept: not when the
+    /// device refused it. Its contents do not travel with the step, whose commands are dropped as
+    /// a whole when the device refuses another buffer of it.
+    pub(crate) fn kept_buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: BufferUsages,
+    ) -> (wgpu::Buffer, bool) {
+        let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
+        if OPEN_WATCHES.get() == 0 {
+            return (self.upload_buffer(label, contents, size, usage), true);
+        }
+        let made = self.catch_faults(|| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage,
-                mapped_at_creation,
-            })
-        };
-        let fill = |buffer: &wgpu::Buffer| {
-            let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
-                return false;
-            };
-            mapped.slice(..contents.len()).copy_from_slice(contents);
-            drop(mapped);
-            buffer.unmap();
-            true
-        };
-        if OPEN_WATCHES.get() == 0 {
-            let buffer = make(usage, true);
-            fill(&buffer);
-            return buffer;
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(source) = self.upload_source(contents, size) {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&source, 0, &buffer, 0, size);
+                self.queue.submit([encoder.finish()]);
+            }
+            buffer
+        });
+        match made {
+            Ok(buffer) => (buffer, true),
+            // Asked for once more, so that the caller's watch hears of a refusal.
+            Err(_) => (self.upload_buffer(label, contents, size, usage), false),
         }
-        let buffer = make(usage | BufferUsages::COPY_DST, false);
-        let source = make(BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC, true);
-        if fill(&source) {
-            // No work recorded so far can use the new buffer, so the copy may go in front of it.
+    }
+
+    /// A buffer to copy `contents`, and zeros up to `size` bytes, from; `None` when refused.
+    fn upload_source(&self, contents: &[u8], size: u64) -> Option<wgpu::Buffer> {
+        let source = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Upload"),
+            size,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        fill_mapped(&source, contents).then_some(source)
+    }
+
+    /// Copies `contents`, and zeros up to `size` bytes, to `offset` of `to` after the work
+    /// submitted so far and before the work recorded since.
+    fn copy_in_front(&self, contents: &[u8], size: u64, to: &wgpu::Buffer, offset: u64) {
+        if let Some(source) = self.upload_source(contents, size) {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             let ahead = pending.ahead.get_or_insert_with(|| {
                 self.device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor::default())
             });
-            ahead.copy_buffer_to_buffer(&source, 0, &buffer, 0, size);
+            ahead.copy_buffer_to_buffer(&source, 0, to, offset, size);
         }
-        buffer
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
@@ -1545,11 +1609,37 @@ mod tests {
                 engine.add(&ctx, &twice, &two, &sum);
                 // Not a whole number of words, and dropped before its copy runs.
                 drop(ctx.upload_buffer("bytes", &[1, 2, 3], 4, TENSOR_USAGE));
-                read(&two)
+                let before = read(&two);
+                // After the sum, which was recorded earlier.
+                two.write_data(&ctx, bytemuck::cast_slice(&[7.0f32, 8.0]));
+                (before, read(&two))
             });
-            assert_eq!(watched, Ok(Some(vec![10.0, 20.0, 30.0])));
+            let (before, after) = (vec![10.0, 20.0, 30.0], vec![7.0, 8.0, 30.0]);
+            assert_eq!(watched, Ok((Some(before), Some(after))));
             assert_eq!(read(&sum), Some(vec![12.0, 24.0, 36.0]));
             assert_eq!(OPEN_WATCHES.get(), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_kept_buffer_has_its_contents_after_a_step_that_was_lost() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let bytes: &[u8] = bytemuck::cast_slice(&[1.0f32, 2.0]);
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let watch = ctx.watch_errors();
+        let (kept, stays) = ctx.kept_buffer("kept", bytes, TENSOR_USAGE);
+        let sent = ctx.upload_buffer("sent", bytes, 8, TENSOR_USAGE);
+        // A step with a refused buffer: wgpu drops all that is submitted with it.
+        let refused = crate::UnifiedTensor::empty_unpooled(&ctx, &[too_large], crate::DType::FP32);
+        let out = crate::UnifiedTensor::empty(&ctx, &[2]);
+        ctx.copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 8);
+        ctx.flush();
+        assert!(stays && watch.finish().is_err());
+        for (buffer, expected) in [(&kept, [1.0, 2.0]), (&sent, [0.0, 0.0])] {
+            ctx.copy_buffer_range(buffer, 0, out.buffer(), 0, 8);
+            let got = pollster::block_on(out.to_vec(&ctx)).ok();
+            assert_eq!(got.as_deref(), Some(&expected[..]));
         }
     }
 
