@@ -132,7 +132,7 @@ pub enum MatmulPath {
     /// f16 weight with a multiple of 8 columns and a K that is a multiple of
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
-    /// for f16 weights on a card where it was timed faster (an H100 NVL), and
+    /// for f16 weights on a card that needs many workgroups to be busy, and
     /// elsewhere when `FERROTENSOR_MULTIROW=on` was set at engine creation.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or

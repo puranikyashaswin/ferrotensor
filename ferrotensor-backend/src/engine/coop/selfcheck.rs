@@ -87,7 +87,8 @@ pub(super) fn parse(text: &str, header: &str) -> Option<Verdict> {
         return None;
     }
     let line = lines.next()?;
-    if lines.next().is_some() {
+    let answer = lines.next().is_none_or(|line| ANSWERS.contains(&line));
+    if !answer || lines.next().is_some() {
         return None;
     }
     match line.split_once('\t') {
@@ -95,6 +96,49 @@ pub(super) fn parse(text: &str, header: &str) -> Option<Verdict> {
         Some(("result=fail", why)) => Some(Verdict::Fail(why.to_owned())),
         _ => None,
     }
+}
+
+/// The last line of a file that holds the answer of a first start (see
+/// [`first_start`](super::first_start)): yes and no.
+const ANSWERS: [&str; 2] = ["workgroups=256", "workgroups=64"];
+
+/// Whether the file at `path` says for `header` that the card needs many
+/// workgroups; `None` when it holds no answer.
+pub(super) fn kept_answer(path: &Path, header: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let last = lines
+        .next()
+        .filter(|first| *first == header)
+        .and(lines.last())?;
+    ANSWERS
+        .iter()
+        .position(|answer| *answer == last)
+        .map(|at| at == 0)
+}
+
+/// Adds `verdict` or the answer `many` to what the file at `path` holds for
+/// `header`, and returns the answer it holds then: one that is there stays.
+pub(super) fn keep(
+    path: &Path,
+    header: &str,
+    verdict: Option<&Verdict>,
+    many: Option<bool>,
+) -> Option<bool> {
+    let many = kept_answer(path, header).or(many);
+    let held = load(path, header);
+    let mut text = match verdict.or(held.as_ref()) {
+        Some(verdict) => render(header, verdict),
+        None => format!("{header}\n"),
+    };
+    if let Some(many) = many {
+        text.push_str(ANSWERS[usize::from(!many)]);
+        text.push('\n');
+    }
+    if let Err(e) = write_atomic(path, &text) {
+        log::warn!("cannot write {}: {e}", path.display());
+    }
+    many
 }
 
 /// The verdict stored at `path` for `header`; absent, unreadable and
@@ -621,11 +665,14 @@ impl ComputeEngine {
     /// The first-use check of an engine whose policy is the default: read the
     /// verdict for this adapter, driver and version, or run the check and
     /// store it, and on a failure keep the cooperative kernels off with one
-    /// warning. Does nothing when `FERROTENSOR_EXPERIMENTAL=1` forces them.
+    /// warning. `FERROTENSOR_EXPERIMENTAL=1` forces them without a check. Then
+    /// the [question of a first start](super::first_start).
     pub(crate) fn coop_first_use_check(&self, ctx: &WgpuContext) {
         let core_path = check_path(&|name| std::env::var(name).ok(), Platform::current());
         let quant_path = quant_check_path(&|name| std::env::var(name).ok(), Platform::current());
         self.coop_first_use_check_with_paths(ctx, core_path.as_deref(), quant_path.as_deref());
+        let header = adapter_header(ctx);
+        self.settle_many_groups(ctx, ctx.profile(), core_path.as_deref(), &header);
     }
 
     fn coop_first_use_check_with_paths(
@@ -666,9 +713,7 @@ impl ComputeEngine {
                 };
                 if matches!(verdict, Verdict::Fail(_)) || checked_all_core {
                     if let Some(path) = core_path {
-                        if let Err(e) = write_atomic(path, &render(&header, &verdict)) {
-                            log::warn!("cannot write {}: {e}", path.display());
-                        }
+                        keep(path, &header, Some(&verdict), None);
                     }
                 }
                 verdict

@@ -25,7 +25,8 @@
 //! shapes, `plan` the router that picks a tile and a K split, `loader` the
 //! staging of the operands, `mainloop` the K loop and `epilogue` the writes
 //! back, and `autotune` (with its cache file in `autotune_cache`) times the
-//! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. This file holds
+//! candidates where they run, when `FERROTENSOR_AUTOTUNE=1`. `first_start` asks
+//! once for each card what the router needs to know of it. This file holds
 //! the kernel template, the cache of compiled kernels and the engine methods.
 
 use super::{grid, immediate_params, uniform, Arg, ComputeEngine, Epilogue, Kernel};
@@ -43,6 +44,7 @@ pub(crate) mod autotune_cache;
 #[allow(clippy::expect_used, clippy::panic)]
 pub(in crate::engine) mod emulate;
 mod epilogue;
+mod first_start;
 mod fused;
 mod loader;
 mod mainloop;
@@ -60,7 +62,7 @@ pub(super) use fused::{params_vec4s as kind_params_vec4s, reference_source};
 use loader::Q4_SCALES_BINDING;
 pub(super) use loader::{LoaderKind, WeightKind, MAX_SOURCES, SOURCE_BINDING};
 use mainloop::main_loop;
-use plan::{grid_fits, plan, plan_fused, plan_metal, plan_q4, split_k};
+use plan::{grid_fits, plan, plan_few_rows, plan_fused, plan_metal, plan_q4, split_k};
 use tiles::PAD;
 pub use tiles::{CoopConfig, CoopTile};
 
@@ -397,6 +399,13 @@ pub(crate) fn coop_check_failed(ctx: &WgpuContext) -> bool {
     .is_some_and(|verdict| matches!(verdict, selfcheck::Verdict::Fail(_)))
 }
 
+/// The answer of the [first start](first_start) kept for `ctx`'s adapter and driver.
+pub(crate) fn kept_many_groups(ctx: &WgpuContext) -> Option<bool> {
+    let get = |name: &str| std::env::var(name).ok();
+    let path = selfcheck::check_path(&get, autotune_cache::Platform::current())?;
+    selfcheck::kept_answer(&path, &adapter_header(ctx))
+}
+
 /// The kernel `tile` runs a product with `b` stored as `weight` (a 4-bit one in
 /// groups of `q4_group` codes) and staged with `sb` orientation `sb_t`, `a` read
 /// by `loader` (`Plain` or `TransposedA`), and K and N of `(k, n)`.
@@ -618,8 +627,15 @@ impl Coop {
         &self,
         dims: (u32, u32, u32),
         (weight, sb_t): (WeightKind, bool),
+        many_groups: bool,
         fits: impl Fn(CoopTile) -> bool,
     ) -> Option<CoopConfig> {
+        if weight == WeightKind::F16 && self.tuned && self.frag == Frag::Sixteen {
+            let few = plan_few_rows(dims, self.target, many_groups, &fits);
+            if few.is_some() {
+                return few;
+            }
+        }
         let q4 = matches!(weight, WeightKind::Q4 { .. });
         if q4 && sb_t && self.tuned && self.frag == Frag::Sixteen {
             return plan_q4(dims, (self.target, self.tuned), fits);
@@ -1050,7 +1066,7 @@ impl ComputeEngine {
                     c.split
                 ));
             }
-            None => coop.planned_for(dims, (weight, sb_t), fits),
+            None => coop.planned_for(dims, (weight, sb_t), self.needs_many_groups(), fits),
         };
         let Some(config) = config else {
             return Err(format!(
@@ -1097,7 +1113,7 @@ impl ComputeEngine {
         let planned = if loader == LoaderKind::TransposedA {
             coop.planned_dw(dims, fits)
         } else {
-            coop.planned_for(dims, (weight, sb_t), fits)
+            coop.planned_for(dims, (weight, sb_t), self.needs_many_groups(), fits)
         };
         let Some(config) = planned else {
             return false;

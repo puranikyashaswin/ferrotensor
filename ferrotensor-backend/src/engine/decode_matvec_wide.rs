@@ -28,7 +28,7 @@ pub(super) const MAX_ROWS: u32 = 8;
 /// latency needs. Not tuned on a GPU yet.
 const MIN_GROUPS: u32 = 64;
 
-/// As [`MIN_GROUPS`], for f16 on a card that fills few-row grids; below it, 16 columns.
+/// As [`MIN_GROUPS`], for f16 on a card that needs many workgroups; below it, 16 columns.
 // One row of 4096 x 4096 took an H100 NVL 41, 26 and 20 us with 64, 128 and 256 workgroups.
 const FILL_GROUPS: u32 = 256;
 
@@ -161,7 +161,7 @@ pub(super) fn auto_tile(mode: DecodeMode, dtype: DType, n: u32, fill: bool) -> O
 
 /// The tile the wide heuristic gives a decode product with `n` columns and a
 /// `dtype` weight, or `None` for the single-pass kernel.
-/// `fill`: the device [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
+/// `fill`: the device [needs many workgroups](ComputeEngine::needs_many_groups).
 // The widest tile whose grid has MIN_GROUPS workgroups, 64 columns before 32.
 // A narrower product keeps the 16-column kernel, which has the most
 // workgroups. An f32 row is twice the bytes of an f16 row, so it loads 4 rows
@@ -348,7 +348,7 @@ impl ComputeEngine {
             .then(|| metal_tile(tensors[1].dtype, n))
             .flatten()
             .filter(|_| mode == DecodeMode::Wide);
-        let auto = || auto_tile(mode, tensors[1].dtype, n, self.fill_grids);
+        let auto = || auto_tile(mode, tensors[1].dtype, n, self.needs_many_groups());
         let Some(tile) = metal.or_else(auto) else {
             return false;
         };

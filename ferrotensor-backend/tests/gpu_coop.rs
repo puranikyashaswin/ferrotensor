@@ -381,8 +381,8 @@ fn products_of_2_to_31_rows_take_the_coop_kernel() {
         let b = rand_vec(k * n, 100 + seed as u64);
         for transposed_b in [false, true] {
             // The kernel rounds a and b to f16. The multi-row kernel, which goes first
-            // on an H100 NVL, keeps a in f32; the two references are 1e-3 apart.
-            let multi_row = !transposed_b && m <= 16 && g.ctx.profile().fills_few_row_grids();
+            // on a card that needs many workgroups, keeps a in f32; the two references are 1e-3 apart.
+            let multi_row = !transposed_b && m <= 16 && g.engine.needs_many_groups();
             let read = if multi_row { a.clone() } else { f16_round(&a) };
             let want = cpu_matmul(&read, &f16_round(&b), (m, k, n));
             let a_t = UnifiedTensor::new(&g.ctx, &a, &[m, k]);

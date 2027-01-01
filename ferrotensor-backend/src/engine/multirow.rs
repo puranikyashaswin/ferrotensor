@@ -29,7 +29,7 @@ pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MultirowMode {
     /// Without the variable: f16 weights on a card that
-    /// [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
+    /// [needs many workgroups](ComputeEngine::needs_many_groups).
     // H100 NVL, 31 December 2026: Qwen3-8B, 6 rows, 10.3 ms of products a step, not 25.5.
     Timed,
     /// The other kernels run every product of 2 to 16 rows.
@@ -44,7 +44,7 @@ impl MultirowMode {
     /// with, or `None` when another kernel runs it; `fill` as for [`wide_tile`].
     // Unasked, products under 1,016 columns keep their kernels, as one row does: on
     // the H100 NVL 16 rows of 576 x 576 took 16 us on this kernel and 9 on theirs.
-    fn tile(self, fill: bool, dtype: DType, dims: (u32, u32, u32)) -> Option<Tile> {
+    pub(super) fn tile(self, fill: bool, dtype: DType, dims: (u32, u32, u32)) -> Option<Tile> {
         match self {
             _ if !routes(dtype, dims) => None,
             Self::Timed if fill && dtype == DType::FP16 => wide_tile(dtype, dims.2, fill),
@@ -389,7 +389,7 @@ impl ComputeEngine {
         ep: Epilogue,
     ) -> bool {
         self.multirow_mode
-            .tile(self.fill_grids, tensors[1].dtype, dims)
+            .tile(self.needs_many_groups(), tensors[1].dtype, dims)
             .filter(|_| self.multirow_fits())
             .is_some_and(|tile| self.matvec_multirow(ctx, dims, tensors, tile, ep))
     }
@@ -417,7 +417,7 @@ impl ComputeEngine {
                 "matmul_with_path: the multi-row matvec reads an f32 or f16 b with a multiple of 8 columns and a K that is a multiple of 4, got {dtype:?} with {n} columns and K {k}"
             ));
         }
-        let Some(auto) = auto_tile(dtype, n, self.fill_grids) else {
+        let Some(auto) = auto_tile(dtype, n, self.needs_many_groups()) else {
             return Err("matmul_with_path: the multi-row matvec reads an f32 or f16 b".into());
         };
         let tile = Tile {
@@ -969,7 +969,8 @@ mod tests {
     fn few_rows_are_exact_and_a_row_has_the_same_bits_alone_and_among_others() {
         let ctx = pollster::block_on(WgpuContext::new());
         let mut engine = ComputeEngine::new(&ctx);
-        (engine.multirow_mode, engine.fill_grids) = (MultirowMode::Timed, true);
+        engine.multirow_mode = MultirowMode::Timed;
+        engine.many_groups = true.into();
         // One row on the wide kernel with the same tile, on Metal too.
         (engine.decode_mode_f16, engine.decode_metal) = (DecodeMode::Wide, false);
         let k = 1284; // Whole steps of 512, 256 and 128 rows of w, and a rest.

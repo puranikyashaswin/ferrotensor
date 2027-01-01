@@ -5,7 +5,7 @@
 //! creation so kernels and routers read a single [`DeviceProfile`] without
 //! repeatedly querying `adapter.get_info()` or scattering backend checks.
 
-use crate::adapters::{cooperative_matrix_configs, CoopMatrixConfig};
+use crate::adapters::{coop_default_allowed, cooperative_matrix_configs, CoopMatrixConfig};
 use crate::DType;
 
 /// Cooperative-matrix hardware fragment geometry supported by the device.
@@ -83,6 +83,9 @@ pub struct DeviceProfile {
     pub max_buffer_size: u64,
     /// Maximum storage buffer binding range in bytes.
     pub max_storage_binding_size: u64,
+    /// Whether a first start times products of few rows on this device: a discrete GPU on
+    /// Vulkan with f16 and 16x16 cooperative matrices, for NVIDIA also when they are off.
+    pub(crate) times_few_rows: bool,
 }
 
 impl DeviceProfile {
@@ -137,6 +140,16 @@ impl DeviceProfile {
             CoopGeometry::None
         };
 
+        // The kernels this decides on include some without cooperative matrices, so a GPU of
+        // the allowlist is asked whether or not they are switched on.
+        let sizes = (info.subgroup_min_size, info.subgroup_max_size);
+        let listed =
+            coop_default_allowed(info.backend, (info.vendor, &info.name), sizes, coop_configs);
+        let times_few_rows = has_f16
+            && info.backend == wgpu::Backend::Vulkan
+            && info.device_type == wgpu::DeviceType::DiscreteGpu
+            && (listed || coop_geometry == CoopGeometry::Tile16x16);
+
         let unified_memory = matches!(
             info.device_type,
             wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
@@ -163,6 +176,7 @@ impl DeviceProfile {
                 .min(limits.max_compute_workgroup_size_x),
             max_buffer_size: limits.max_buffer_size,
             max_storage_binding_size: limits.max_storage_buffer_binding_size,
+            times_few_rows,
         }
     }
 
@@ -176,17 +190,6 @@ impl DeviceProfile {
     #[must_use]
     pub const fn is_metal(&self) -> bool {
         matches!(self.backend, wgpu::Backend::Metal)
-    }
-
-    /// True on the cards on which products of up to 16 rows were timed faster with
-    /// more workgroups, when they run 16x16 cooperative matrices on Vulkan.
-    // 64 workgroups have 1 MiB of weights on the way: enough for an A10G (600 GB/s), where
-    // more were slower, not for an H100 NVL (3,900). The driver reports no memory speed.
-    #[doc(hidden)]
-    pub fn fills_few_row_grids(&self) -> bool {
-        matches!(self.backend, wgpu::Backend::Vulkan)
-            && matches!(self.coop_geometry, CoopGeometry::Tile16x16)
-            && self.name == "NVIDIA H100 NVL"
     }
 
     /// True when the adapter is a discrete GPU.
@@ -257,6 +260,7 @@ impl DeviceProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::NVIDIA;
 
     fn info(
         name: &str,
@@ -292,6 +296,44 @@ mod tests {
     }
 
     #[test]
+    fn a_first_start_asks_discrete_cards_with_16x16_matrices_only() {
+        use wgpu::{Backend, DeviceType, Features};
+        let (f16, coop_on) = (
+            Features::SHADER_F16,
+            Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
+        );
+        let asks = |vendor, backend, kind, features, size| {
+            let mut i = info("a card", backend, kind, (32, 32));
+            i.vendor = vendor;
+            let limits = wgpu::Limits::default();
+            DeviceProfile::from_parts(&i, features, &limits, &[coop(size)], true).times_few_rows
+        };
+        let (vulkan, discrete, amd) = (Backend::Vulkan, DeviceType::DiscreteGpu, 0x1002);
+        // With the matrices on, and with FERROTENSOR_EXPERIMENTAL=0.
+        assert!(asks(NVIDIA, vulkan, discrete, f16 | coop_on, 16));
+        assert!(asks(NVIDIA, vulkan, discrete, f16, 16));
+        // Another maker's card only where FERROTENSOR_EXPERIMENTAL=1 switched them on.
+        assert!(asks(amd, vulkan, discrete, f16 | coop_on, 16));
+        assert!(!asks(amd, vulkan, discrete, f16, 16));
+        // No f16, no 16x16 matrices, other backends, a card without memory of its own, software.
+        assert!(!asks(NVIDIA, vulkan, discrete, coop_on, 16));
+        assert!(!asks(NVIDIA, vulkan, discrete, f16 | coop_on, 8));
+        for backend in [Backend::Dx12, Backend::Metal, Backend::Gl] {
+            assert!(
+                !asks(NVIDIA, backend, discrete, f16 | coop_on, 16),
+                "{backend:?}"
+            );
+        }
+        for kind in [
+            DeviceType::IntegratedGpu,
+            DeviceType::Cpu,
+            DeviceType::VirtualGpu,
+        ] {
+            assert!(!asks(NVIDIA, vulkan, kind, f16 | coop_on, 16), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn profiles_nvidia_discrete_with_16x16_coop() {
         let i = info(
             "NVIDIA H100 NVL",
@@ -313,22 +355,6 @@ mod tests {
         assert!(p.attends_long_spans_on_matrices());
         let coop_geometry = CoopGeometry::Tile8x8;
         assert!(!DeviceProfile { coop_geometry, ..p }.attends_long_spans_on_matrices());
-    }
-
-    #[test]
-    fn only_a_timed_card_on_vulkan_with_16x16_matrices_fills_few_row_grids() {
-        use wgpu::Backend::{Dx12, Vulkan};
-        let fills = |name, backend, on: bool| {
-            let i = info(name, backend, wgpu::DeviceType::DiscreteGpu, (32, 32));
-            let mut f = wgpu::Features::empty();
-            f.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, on);
-            DeviceProfile::from_parts(&i, f, &wgpu::Limits::default(), &[coop(16)], true)
-                .fills_few_row_grids()
-        };
-        let timed = |(backend, on)| fills("NVIDIA H100 NVL", backend, on);
-        let got = [(Vulkan, true), (Vulkan, false), (Dx12, true)].map(timed);
-        assert_eq!(got, [true, false, false]);
-        assert!(!fills("NVIDIA H100 PCIe", Vulkan, true) && !fills("NVIDIA A10G", Vulkan, true));
     }
 
     #[test]
