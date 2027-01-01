@@ -1187,11 +1187,16 @@ fn probe_twice(mut probe: impl FnMut() -> bool) -> bool {
     probe() || probe()
 }
 
+/// Whether the device still answers. One that refuses memory does: it is full, not lost.
 fn device_alive(ctx: &WgpuContext) -> bool {
     probe_twice(|| {
         let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
-        matches!(ctx.catch_errors(p), Ok(Ok(_)))
+        answers(ctx.catch_faults(p).map(|read| read.is_ok()))
     })
+}
+
+fn answers(probe: std::result::Result<bool, GpuFault>) -> bool {
+    probe.unwrap_or_else(|fault| fault.memory_refused)
 }
 
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
@@ -1217,7 +1222,7 @@ fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::serve::{tests::defaults, tests::serve_args, MAX_CONNECTIONS, QUEUE_DEPTH};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::SocketAddr;
     use std::rc::Rc;
@@ -1986,6 +1991,50 @@ mod tests {
         let dst = UnifiedTensor::empty(ctx, &[1]);
         base.engine.copy_tensor_slice(ctx, &src, 0, &dst, 0, 16);
         assert!(device_alive(ctx));
+    }
+
+    #[test]
+    fn a_full_device_answers_and_a_broken_one_does_not() {
+        let fault = |memory_refused| GpuFault {
+            message: String::new(),
+            memory_refused,
+        };
+        assert!(answers(Ok(true)) && answers(Err(fault(true))));
+        assert!(!answers(Ok(false)) && !answers(Err(fault(false))));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_lost_device_is_not_alive() {
+        let (base, _model) = tiny_model("lost");
+        assert!(device_alive(&base.ctx));
+        base.ctx.device.destroy();
+        assert!(!device_alive(&base.ctx));
+    }
+
+    /// The memory stays full: every step is refused, whoever asks, until there is room again.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn refusals_that_do_not_end_leave_the_server_running() {
+        with_floor("full", |floor| {
+            let expected = reply_with_a_refusal(floor, ask(0, 4), None);
+            let full = Rc::new(Cell::new(true));
+            let refusing = Rc::clone(&full);
+            fail_steps(floor, true, move |_, _| refusing.get());
+            for _ in 0..3 {
+                let (asked, inbox) = ask(0, 4);
+                let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+                floor.admit(&mut waiting, &mut running).unwrap();
+                let fault = floor.step(&mut running).unwrap_err().to_string();
+                floor.give_up(&mut waiting, &mut running, &fault).unwrap();
+                assert!(running.is_empty() && waiting.is_empty());
+                assert!(inbox
+                    .try_iter()
+                    .any(|event| matches!(event, Event::Failed(_))));
+            }
+            full.set(false);
+            assert_eq!(reply_with_a_refusal(floor, ask(0, 4), None), expected);
+        });
     }
 
     #[test]
