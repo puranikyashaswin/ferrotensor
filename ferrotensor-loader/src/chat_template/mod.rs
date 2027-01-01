@@ -9,6 +9,10 @@
 //! statements, filters, tests and string methods they use, and answers anything
 //! else with an error instead of a prompt that is silently wrong.
 //!
+//! [`ChatTemplate::render_chat`] takes a request in the form of the chat completions
+//! API, with tools. [`ChatTemplate::tool_form`] tells how the model writes a tool
+//! call, and a [`ReplyReader`] finds the calls in its reply.
+//!
 //! ```
 //! use ferrotensor_loader::chat_template::{ChatTemplate, Value};
 //!
@@ -29,8 +33,12 @@
 mod builtins;
 mod eval;
 mod parse;
+mod reply;
+mod tools;
 mod value;
 
+pub use reply::{OfferedTools, ReplyPiece, ReplyReader, ToolCall, CALL_CLOSE, CALL_OPEN};
+pub use tools::{CallSyntax, ToolForm};
 pub use value::{JsonStyle, Value};
 
 use crate::LoaderError;

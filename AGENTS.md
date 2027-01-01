@@ -94,9 +94,11 @@ replies faster and less exactly, and `docs/qwen4.md` has the measured difference
 
 `serve` loads one model with such a chat template once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
-`max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
+`tools`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
 stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
-and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
+and `GET /health`. `tools` work for a model whose own chat template has a form for
+them that the server can read; `tool_choice` is `auto` or `none`, and everything else
+about tools gets a 400 with the reason. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 0` picks a free one), prints `listening on http://ADDR` to stderr when the model
 is loaded, and warns on stderr when `--host` is not a loopback address, because
 the server has no authentication. Attention-only models batch concurrent

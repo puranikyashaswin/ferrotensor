@@ -1,5 +1,4 @@
-//! The Qwen4 chat template, written out by hand, and the parser for the tool
-//! calls of a reply.
+//! The Qwen4 chat template, written out by hand.
 //!
 //! The template is `chat_template.jinja` of the model with
 //! `reasoning_effort="off"`. JSON that the template prints with `tojson` goes
@@ -10,7 +9,6 @@
 
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::fmt;
 
 /// A JSON value that keeps the order of the keys of an object.
@@ -426,213 +424,14 @@ fn order_tool_results(messages: &[Json]) -> Vec<&Json> {
     ordered
 }
 
-// ---------------------------------------------------------------------------
-// Tools of a request, and the calls of a reply
-
-/// The JSON type each parameter of each tool declares: function name, then
-/// parameter name. It turns the text of a parameter back into a value.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(in crate::serve) struct Schemas(HashMap<String, HashMap<String, String>>);
-
-impl Schemas {
-    pub(super) fn from_tools(tools: &[Json]) -> Self {
-        let mut functions = HashMap::new();
-        for tool in tools {
-            let function = tool.get("function").unwrap_or(tool);
-            let Some(name) = function.get("name").and_then(Json::as_str) else {
-                continue;
-            };
-            let mut types = HashMap::new();
-            if let Some(Json::Object(properties)) = function
-                .get("parameters")
-                .and_then(|parameters| parameters.get("properties"))
-            {
-                for (key, schema) in properties {
-                    let kind = match schema.get("type") {
-                        Some(Json::String(kind)) => Some(kind.clone()),
-                        // `["string", "null"]` is a string for our purpose.
-                        Some(Json::Array(kinds)) => kinds
-                            .iter()
-                            .filter_map(Json::as_str)
-                            .find(|kind| *kind != "null")
-                            .map(str::to_owned),
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        types.insert(key.clone(), kind);
-                    }
-                }
-            }
-            functions.insert(name.to_owned(), types);
-        }
-        Self(functions)
-    }
-
-    /// The value of a parameter from its text: a string when the tool says
-    /// so, else the JSON the text holds, else the text itself.
-    fn value(&self, function: &str, parameter: &str, text: &str) -> Json {
-        let declared = self
-            .0
-            .get(function)
-            .and_then(|types| types.get(parameter))
-            .map(String::as_str);
-        if declared == Some("string") {
-            return Json::String(text.to_owned());
-        }
-        match serde_json::from_str::<Json>(text) {
-            Ok(Json::String(_)) | Err(_) => Json::String(text.to_owned()),
-            Ok(value) => value,
-        }
-    }
-}
-
-/// One tool call read from a reply.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct ToolCall {
-    pub(super) name: String,
-    /// The arguments as a JSON object text, the form OpenAI clients expect.
-    pub(super) arguments: String,
-}
-
-/// Reads the body between `<tool_call>` and `</tool_call>`:
-/// `<function=NAME>` and a `<parameter=KEY>` block for each argument.
-fn parse_call(body: &str, schemas: &Schemas) -> Option<ToolCall> {
-    let rest = body.trim_start().strip_prefix("<function=")?;
-    let (name, mut rest) = rest.split_once('>')?;
-    let mut entries = Vec::new();
-    while let Some(start) = rest.find("<parameter=") {
-        let after = &rest[start + "<parameter=".len()..];
-        let (key, after) = after.split_once('>')?;
-        let (value, after) = after.split_once("</parameter>")?;
-        // The template writes a newline after the opening tag and before
-        // the closing one.
-        let value = value.strip_prefix('\n').unwrap_or(value);
-        let value = value.strip_suffix('\n').unwrap_or(value);
-        entries.push((key.to_owned(), schemas.value(name, key, value)));
-        rest = after;
-    }
-    Some(ToolCall {
-        name: name.to_owned(),
-        arguments: Json::Object(entries).dumps(),
-    })
-}
-
-/// A piece of a reply: text for the reader, or a tool call.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Piece {
-    Text(String),
-    Call(ToolCall),
-}
-
-pub(super) const CALL_OPEN: &str = "<tool_call>";
-pub(super) const CALL_CLOSE: &str = "</tool_call>";
-
-/// Splits the text of a reply, as it arrives, into content and tool calls.
-///
-/// The content has its leading and trailing whitespace taken off, as the
-/// template does when it writes the reply back into a conversation, so that
-/// the tokens of the reply match the tokens of the next prompt.
-#[derive(Debug)]
-pub(super) struct ReplyParser {
-    schemas: Schemas,
-    buffer: String,
-    in_call: bool,
-    /// Whitespace at the start of the reply or after a call is dropped.
-    skip_space: bool,
-}
-
-impl ReplyParser {
-    pub(super) fn new(schemas: Schemas) -> Self {
-        Self {
-            schemas,
-            buffer: String::new(),
-            in_call: false,
-            skip_space: true,
-        }
-    }
-
-    /// Takes the next text of the reply and returns what is ready.
-    pub(super) fn push(&mut self, text: &str) -> Vec<Piece> {
-        self.buffer.push_str(text);
-        let mut pieces = Vec::new();
-        loop {
-            if self.in_call {
-                let Some(at) = self.buffer.find(CALL_CLOSE) else {
-                    return pieces;
-                };
-                let body: String = self.buffer.drain(..at).collect();
-                self.buffer.drain(..CALL_CLOSE.len());
-                self.in_call = false;
-                self.skip_space = true;
-                pieces.push(match parse_call(&body, &self.schemas) {
-                    Some(call) => Piece::Call(call),
-                    // A call the parser cannot read stays visible as text.
-                    None => Piece::Text(format!("{CALL_OPEN}{body}{CALL_CLOSE}")),
-                });
-                continue;
-            }
-            if self.skip_space {
-                let kept = self.buffer.trim_start().len();
-                self.buffer.drain(..self.buffer.len() - kept);
-                if self.buffer.is_empty() {
-                    return pieces;
-                }
-                self.skip_space = false;
-            }
-            if let Some(at) = self.buffer.find(CALL_OPEN) {
-                let before: String = self.buffer.drain(..at).collect();
-                self.buffer.drain(..CALL_OPEN.len());
-                self.in_call = true;
-                let before = before.trim_end();
-                if !before.is_empty() {
-                    pieces.push(Piece::Text(before.to_owned()));
-                }
-                continue;
-            }
-            let hold = self.held_len();
-            let release = self.buffer.len() - hold;
-            if release > 0 {
-                pieces.push(Piece::Text(self.buffer.drain(..release).collect()));
-            }
-            return pieces;
-        }
-    }
-
-    /// The length of the end of the buffer that is not ready: a start of the
-    /// opening tag, and the whitespace before it or before more text.
-    fn held_len(&self) -> usize {
-        let mut tag = 0;
-        for (end, _) in CALL_OPEN.char_indices().skip(1) {
-            if self.buffer.ends_with(&CALL_OPEN[..end]) {
-                tag = end;
-            }
-        }
-        let before = self.buffer[..self.buffer.len() - tag].trim_end();
-        self.buffer.len() - before.len()
-    }
-
-    /// Ends the reply and returns what was held back.
-    pub(super) fn finish(&mut self) -> Vec<Piece> {
-        let mut rest = std::mem::take(&mut self.buffer);
-        if self.in_call {
-            // The reply ended inside a call: keep the text.
-            rest.insert_str(0, CALL_OPEN);
-            self.in_call = false;
-        } else {
-            rest.truncate(rest.trim_end().len());
-        }
-        if rest.is_empty() {
-            Vec::new()
-        } else {
-            vec![Piece::Text(rest)]
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::super::CALL_FORM;
     use super::*;
+    use ferrotensor_loader::chat_template::{
+        OfferedTools as Schemas, ReplyPiece as Piece, ReplyReader, ToolCall, CALL_CLOSE, CALL_OPEN,
+    };
 
     fn list(text: &str) -> Vec<Json> {
         serde_json::from_str(text).unwrap()
@@ -778,10 +577,22 @@ mod tests {
     }
 
     fn schemas() -> Schemas {
-        Schemas::from_tools(&list(
+        let tools: serde_json::Value = serde_json::from_str(
             r#"[{"type":"function","function":{"name":"edit","parameters":{"properties":{
                 "path":{"type":"string"},"count":{"type":"integer"},"text":{"type":["string","null"]}}}}}]"#,
-        ))
+        )
+        .unwrap();
+        Schemas::new(&tools)
+    }
+
+    /// The call that a reply with `body` between the tags holds.
+    fn parse_call(body: &str, schemas: &Schemas) -> Option<ToolCall> {
+        let mut parser = ReplyReader::new(CALL_FORM, schemas.clone(), GENERATION_PROMPT);
+        let pieces = parser.push(&format!("{CALL_OPEN}{body}{CALL_CLOSE}"));
+        match &pieces[..] {
+            [Piece::Call(call)] => Some(call.clone()),
+            _ => None,
+        }
     }
 
     #[test]
@@ -809,12 +620,12 @@ mod tests {
     }
 
     fn run(parts: &[&str]) -> Vec<Piece> {
-        let mut parser = ReplyParser::new(schemas());
+        let mut parser = ReplyReader::new(CALL_FORM, schemas(), GENERATION_PROMPT);
         let mut pieces = Vec::new();
         for part in parts {
             pieces.extend(parser.push(part));
         }
-        pieces.extend(parser.finish());
+        pieces.extend(parser.finish(false));
         pieces
     }
 
@@ -823,15 +634,15 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Text(text) => Some(text.as_str()),
-                Piece::Call(_) => None,
+                _ => None,
             })
             .collect()
     }
 
     #[test]
-    fn content_loses_the_whitespace_at_both_ends() {
+    fn content_without_a_call_is_what_the_model_wrote() {
         let pieces = run(&["\n\n  Hello", " wor", "ld \n", "\n"]);
-        assert_eq!(text(&pieces), "Hello world");
+        assert_eq!(text(&pieces), "\n\n  Hello world \n\n");
     }
 
     #[test]
@@ -847,7 +658,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Call(call) => Some(call),
-                Piece::Text(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(calls.len(), 1);
@@ -863,7 +674,7 @@ mod tests {
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Call(call) => Some(call.name.as_str()),
-                Piece::Text(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(names, ["a", "b"]);
@@ -881,7 +692,7 @@ mod tests {
         let bad = run(&["<tool_call>\nnot a call\n</tool_call>"]);
         assert_eq!(text(&bad), "<tool_call>\nnot a call\n</tool_call>");
         let open = run(&["x <tool_call>\n<function=f>"]);
-        assert_eq!(text(&open), "x<tool_call>\n<function=f>");
+        assert_eq!(text(&open), "x <tool_call>\n<function=f>");
     }
 
     #[test]

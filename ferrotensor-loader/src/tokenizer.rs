@@ -660,6 +660,14 @@ impl Tokenizer {
         self.released_template.is_some()
     }
 
+    /// The model's own chat template, `None` when it has none.
+    #[must_use]
+    pub fn released_template(&self) -> Option<&crate::chat_template::ChatTemplate> {
+        self.released_template
+            .as_ref()
+            .map(|(template, _)| template)
+    }
+
     /// Whether the tokenizer has either a released Jinja chat template or
     /// recognizable special-token markers for a built-in template.
     #[must_use]
