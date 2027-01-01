@@ -452,6 +452,10 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
              (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)"
                 .to_string(),
         ),
+        Architecture::Phi => Err("--lora-init pissa does not support Phi checkpoints (phi): \
+             their plain two-matrix MLP (mlp.fc1, mlp.fc2), shared LayerNorm and biases are not \
+             supported"
+            .to_string()),
         Architecture::Starcoder2 => Err(
             "--lora-init pissa does not support StarCoder2 checkpoints (starcoder2): \
              their plain two-matrix MLP (mlp.c_fc, mlp.c_proj) and optional biases are not \
@@ -1387,6 +1391,25 @@ mod tests {
         }));
         let e = check_family(&starcoder2).expect_err("starcoder2");
         assert!(e.contains("StarCoder2") && e.contains("starcoder2"), "{e}");
+        let phi = config(serde_json::json!({
+            "architectures": ["PhiForCausalLM"],
+            "hidden_act": "gelu_new",
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "model_type": "phi",
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.4,
+            "qk_layernorm": false,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "vocab_size": 64
+        }));
+        let e = check_family(&phi).expect_err("phi");
+        assert!(e.contains("Phi") && e.contains("phi"), "{e}");
     }
 
     #[test]
