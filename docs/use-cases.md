@@ -291,6 +291,7 @@ if let (Some(scaler), Some(saved)) = (trainer.scaler.as_mut(), &saved.grad_scale
 f16, where small ones vanish. Elsewhere `trainer.scaler` is `None`. Processes
 that average their gradients through files (`distributed_grad_sync`) must all
 run on cards of the same kind, since the scale is taken out after the average.
+Different loss scales stop the run with an error.
 
 The resumed run matches the straight run at every step (the program fails if
 any resumed step differs by more than 1e-5, relative). Without the optimizer
