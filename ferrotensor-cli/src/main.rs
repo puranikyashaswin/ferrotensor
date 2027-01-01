@@ -3302,6 +3302,13 @@ pub(crate) fn configure_trainer(
     trainer
 }
 
+/// Whether the loss scaler skipped every step so far, for gradients that
+/// overflowed. Its scale is lower now, so such a run goes over its data once
+/// more: with few rows it has no later step that would learn from them.
+fn only_skipped(step: usize, trainer: &Trainer) -> bool {
+    step == 0 && trainer.scaler.is_some() && trainer.stall_guard.skipped() > 0
+}
+
 /// Runs `train` and returns its summary.
 async fn train(args: TrainArgs) -> Result<TrainSummary> {
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4225,14 +4232,22 @@ async fn train_with_options(
         .profile
         .then(|| profile_report::ProfileRun::start(&base.ctx));
 
+    // Accumulation windows run on from one epoch into the next, so only the
+    // last one of a run of whole epochs can be left unfilled.
+    let whole_epochs = args.max_steps.is_none();
+    let batches_per_epoch = if dpo_task { pairs.len() } else { dataset.len() };
+    let batches_per_epoch = batches_per_epoch.div_ceil(args.batch_size);
+
     #[cfg(test)]
     let mut trained = 0;
     'outer: for epoch in first_epoch.. {
         // A resume at or past --max-steps, or past the last epoch, trains
         // nothing and only saves.
-        if step >= total_steps || (args.max_steps.is_none() && epoch >= args.epochs.max(1)) {
+        let past_last = whole_epochs && epoch >= args.epochs.max(1);
+        if step >= total_steps || past_last && !only_skipped(step, &trainer) {
             break;
         }
+        let last_epoch = whole_epochs && epoch + 1 >= args.epochs.max(1);
         loader.set_epoch(epoch as u64);
         loader.reset();
         let mut any = false;
@@ -4244,21 +4259,25 @@ async fn train_with_options(
         } else {
             Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
         };
-        for (index, micro) in micro_batches.enumerate() {
-            any = true;
-            cursor = Some((epoch, index + 1));
-            if epoch == first_epoch && index < taken {
-                continue;
-            }
+        let rest = std::iter::repeat_with(|| dpo::Micro::Rest).take_while(|_| last_epoch);
+        for (index, micro) in micro_batches.chain(rest).enumerate() {
             let size = match &micro {
                 dpo::Micro::Text(batch) => batch.batch_size,
                 dpo::Micro::Pairs(chunk) => chunk.len(),
+                dpo::Micro::Rest => 0,
             };
-            if micro_seen < skip_micro {
+            if size > 0 {
+                any = true;
+                cursor = Some((epoch, index + 1));
+                if epoch == first_epoch && index < taken {
+                    continue;
+                }
+                if micro_seen < skip_micro {
+                    micro_seen += size;
+                    continue;
+                }
                 micro_seen += size;
-                continue;
             }
-            micro_seen += size;
             let stats = match micro {
                 dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
                 dpo::Micro::Pairs(chunk) => {
@@ -4268,7 +4287,18 @@ async fn train_with_options(
                     }
                     stats.iter().map(dpo::step_stats).collect()
                 }
+                dpo::Micro::Rest => {
+                    let stats = trainer.flush(&train_params)?;
+                    if stats.is_empty() {
+                        break;
+                    }
+                    stats
+                }
             };
+            // The plan rounds every epoch up to whole steps, so a run can end
+            // before the step it planned as its last.
+            let data_ended =
+                last_epoch && index + 1 >= batches_per_epoch && trainer.step_in_accum == 0;
             // What this micro-batch made due; it is saved from one copy of
             // the state once its last sequence is counted.
             let mut best_save = None;
@@ -4296,7 +4326,14 @@ async fn train_with_options(
                 if let Some(m) = memory.as_mut() {
                     m.after_step(step, step - start_step)?;
                 }
-                if step.is_multiple_of(args.log_every.max(1)) || step == total_steps {
+                if data_ended {
+                    // A last window with fewer sequences is a whole step.
+                    win_seq = win_seq.next_multiple_of(micro_per_step);
+                }
+                let log_due =
+                    step.is_multiple_of(args.log_every.max(1)) || step == total_steps || data_ended;
+                // A process can take a step with the sequences of others alone.
+                if log_due && win_tok > 0 {
                     let dpo_means = dpo_window.take();
                     let loss = match &dpo_means {
                         Some(m) => m.loss as f32,
@@ -4452,9 +4489,26 @@ async fn train_with_options(
                 break 'outer;
             }
         }
-        if !any || epoch + 1 >= args.epochs.max(1) && args.max_steps.is_none() {
+        if !any && !whole_epochs {
             break;
         }
+    }
+    if step == 0 {
+        if let Some(path) = &fresh_residual {
+            remove_residual(path);
+            remove_residual(&adapter_path);
+        }
+        return Err(match trainer.stall_guard.skipped() {
+            0 => unmet(format!(
+                "nothing was trained and nothing is saved: no optimizer step was taken, because \
+                 {} has no row of three tokens or more to train on",
+                args.data.data.display()
+            )),
+            _ => "nothing was trained and nothing is saved: every optimizer step was skipped, \
+                  because its gradients were not finite. Check the data for huge values, and the \
+                  weights of the model."
+                .into(),
+        });
     }
 
     let elapsed = run_start.elapsed();

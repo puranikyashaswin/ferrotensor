@@ -20,6 +20,7 @@ use crate::{unmet, DataArgs, ModelArgs, Result, TrainArgs, TrainSummary};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
 use ferrotensor_loader::Lfm2Config;
+use ferrotensor_trainer::Dataset;
 use serde::Serialize;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -149,6 +150,7 @@ fn apply_plan(args: &mut TrainArgs, user_set: UserSet, config: &TrainConfig) -> 
 
 /// Summary of the rows loaded from `--data` at a given sequence length.
 struct DataSummary {
+    rows: usize,
     lengths: Option<LengthProfile>,
     dropped_long: usize,
     dropped_empty: usize,
@@ -165,6 +167,7 @@ fn measure_lengths(data: &DataArgs, ckpt: &plan::ValidatedCheckpoint) -> Result<
     let tokenizer = ckpt.source.tokenizer()?;
     let dataset = crate::load_dataset_with_family(data, &tokenizer, &ckpt.config, &ckpt.family)?;
     Ok(DataSummary {
+        rows: dataset.len(),
         lengths: LengthProfile::new(dataset.input_lengths()),
         dropped_long: dataset.dropped_long(),
         dropped_empty: dataset.dropped_empty(),
@@ -846,6 +849,7 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
         train_args.data.seq_len,
         supervised,
         train_args.eval_data.is_some() || train_args.hold_out.is_some(),
+        reaches_every_row(&train_args, data_summary.rows),
     );
     let lengths = data_summary.lengths;
 
@@ -987,9 +991,26 @@ pub fn run(args: FinetuneArgs, user_set: UserSet) -> Result<()> {
     Ok(())
 }
 
+/// Whether the run gets to each of `rows`: one of whole epochs does, and
+/// `--max-steps` can end a run within its first epoch.
+fn reaches_every_row(args: &TrainArgs, rows: usize) -> bool {
+    args.max_steps.is_none_or(|steps| {
+        [args.batch_size, args.grad_accum, args.world_size]
+            .into_iter()
+            .fold(steps.max(1), usize::saturating_mul)
+            >= rows
+    })
+}
+
 /// Prints skipped-row counts and any held-out evaluation note using the final
 /// planned `seq_len`.
-fn report_data_summary(summary: &DataSummary, seq_len: usize, supervised: bool, has_eval: bool) {
+fn report_data_summary(
+    summary: &DataSummary,
+    seq_len: usize,
+    supervised: bool,
+    has_eval: bool,
+    every_row: bool,
+) {
     let mut skips = Vec::new();
     if summary.dropped_long > 0 {
         let noun = if summary.dropped_long == 1 {
@@ -1019,7 +1040,7 @@ fn report_data_summary(summary: &DataSummary, seq_len: usize, supervised: bool, 
         } else {
             "--eval-data FILE does that"
         };
-        if supervised && skips.is_empty() && !summary.truncated {
+        if supervised && skips.is_empty() && !summary.truncated && every_row {
             eprintln!("  every row is trained on and no held-out loss is measured; {eval_hint}");
         } else if !skips.is_empty() {
             eprintln!(

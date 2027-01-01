@@ -105,6 +105,10 @@ fn scale_path(step_dir: &Path, rank: usize) -> PathBuf {
     step_dir.join(format!("rank{rank}_scale.bin"))
 }
 
+fn sequences_path(step_dir: &Path, rank: usize) -> PathBuf {
+    step_dir.join(format!("rank{rank}_sequences.bin"))
+}
+
 fn refusal_path(step_dir: &Path) -> PathBuf {
     step_dir.join(".scale_refusal")
 }
@@ -256,6 +260,60 @@ fn check_loss_scales(
     Ok(())
 }
 
+/// The sequences that `rank` has in the window of `step_dir`, once it has said so.
+fn read_sequences(
+    step_dir: &Path,
+    rank: usize,
+    max_wait: Duration,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let path = sequences_path(step_dir, rank);
+    if !wait_for_path(&path, max_wait) {
+        return Err(format!("timed out waiting for {path:?}").into());
+    }
+    let count: [u8; 8] = fs::read(&path)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("corrupt sequence count file {path:?}"))?;
+    Ok(u64::from_ne_bytes(count))
+}
+
+/// The folder of window `step`, with the number of sequences this rank has in it written there.
+fn open_window(
+    cfg: &FileGradSyncConfig,
+    step: usize,
+    sequences: usize,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let step_dir = step_dir(cfg, step);
+    if cfg.is_root() {
+        fs::create_dir_all(&step_dir)?;
+        // Marker so other ranks know the step directory is ready.
+        atomic_write_bytes(&step_dir.join(".ready"), b"1")?;
+    }
+    let ready = step_dir.join(".ready");
+    if !wait_for_path(&ready, cfg.max_wait) {
+        return Err(format!("timed out waiting for {ready:?}").into());
+    }
+    atomic_write_bytes(
+        &sequences_path(&step_dir, cfg.rank),
+        &(sequences as u64).to_ne_bytes(),
+    )?;
+    Ok(step_dir)
+}
+
+/// Whether another rank still has sequences for window `step`, asked by a rank that has none.
+pub(crate) fn others_have_sequences(
+    cfg: &FileGradSyncConfig,
+    step: usize,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let step_dir = open_window(cfg, step, 0)?;
+    for rank in 0..cfg.world_size {
+        if read_sequences(&step_dir, rank, cfg.max_wait)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn refusal_message(step_dir: &Path) -> Option<String> {
     fs::read(refusal_path(step_dir))
         .ok()
@@ -290,31 +348,27 @@ pub fn average_grads_file_sync(
     cfg: &FileGradSyncConfig,
     step: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    average_grads_file_sync_scaled(grads, ctx, cfg, step, 1.0)
+    average_grads_file_sync_scaled(grads, ctx, cfg, step, 1.0, (1, 1))
 }
 
 /// Average `grads` across ranks with `loss_scale` and overwrite them in place.
+///
+/// This rank has `sequences` of the `window` sequences that fill a window, each with a share of
+/// `1 / window` in `grads`. The average is the mean over the sequences of all ranks, so that the
+/// last window of a run, which the ranks fill unevenly, is not scaled down.
 pub(crate) fn average_grads_file_sync_scaled(
     grads: &mut [UnifiedTensor],
     ctx: &WgpuContext,
     cfg: &FileGradSyncConfig,
     step: usize,
     loss_scale: f32,
+    (sequences, window): (usize, usize),
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg.enabled() {
         return Ok(());
     }
 
-    let step_dir = step_dir(cfg, step);
-    if cfg.is_root() {
-        fs::create_dir_all(&step_dir)?;
-        // Marker so other ranks know the step directory is ready.
-        atomic_write_bytes(&step_dir.join(".ready"), b"1")?;
-    }
-    let ready = step_dir.join(".ready");
-    if !wait_for_path(&ready, cfg.max_wait) {
-        return Err(format!("timed out waiting for {ready:?}").into());
-    }
+    let step_dir = open_window(cfg, step, sequences)?;
     write_scale(&step_dir, cfg.rank, loss_scale)?;
 
     let grad_refs: Vec<&UnifiedTensor> = grads.iter().collect();
@@ -328,7 +382,12 @@ pub(crate) fn average_grads_file_sync_scaled(
 
     if cfg.is_root() {
         check_loss_scales(&step_dir, cfg.world_size, cfg.max_wait)?;
-        let scale = 1.0 / cfg.world_size as f32;
+        let mut total = 0;
+        for rank in 0..cfg.world_size {
+            total += read_sequences(&step_dir, rank, cfg.max_wait)?;
+        }
+        // 1 / world_size when every rank has a full window.
+        let scale = window as f32 / total.max(1) as f32;
         for (param_idx, grad) in grads.iter().enumerate() {
             let mut acc = std::mem::take(&mut local_values[param_idx]);
             for rank in 0..cfg.world_size {
