@@ -84,7 +84,7 @@ impl ComputeEngine {
                 let module = ctx.shader_checks().module(&ctx.device, "paged_coop", src);
                 Arc::new(Kernel::new(ctx, &module, "paged_coop"))
             });
-            let made = made.map_err(|e| log::warn!("no cooperative attention over pages: {e}"));
+            let made = made.map_err(|e| eprintln!("TRIAL heads of {d}: {e}"));
             made.ok()
         };
         let mut built = self
@@ -140,6 +140,8 @@ impl ComputeEngine {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::super::{PagedSpan, PAGE};
+    use super::WORKGROUP_BYTES;
+    use crate::engine::coop::emulate::tests::device_takes;
     use crate::engine::{coop::Coop, coop::Frag, flash_coop::FlashCoop};
     use crate::{ComputeEngine, CoopGeometry, PagedRows, UnifiedTensor, WgpuContext};
 
@@ -173,6 +175,13 @@ mod tests {
             return;
         };
         for (kv_heads, d, window) in [(2, 128, None), (4, 64, None), (1, 128, Some(200))] {
+            if d == 128 && !device_takes(&ctx, WORKGROUP_BYTES) {
+                assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
+                eprintln!(
+                    "long_spans_get_what_the_kernel_of_a_page_and_a_row_gives: heads of 128 left out, the device refuses the kernel"
+                );
+                continue;
+            }
             // Long spans, one of three workgroups, the last with 23 rows, between and beside short
             // ones.
             let sizes = [(5, 1, 1), (290, 87, 3), (130, 31, 2), (7, 2, 1), (0, 32, 1)];
@@ -262,6 +271,13 @@ mod tests {
         let (position, rows) = (4000, 40);
         let pages: Vec<u32> = (0..32).collect();
         for d in [64, 128] {
+            if d == 128 && !device_takes(&ctx, WORKGROUP_BYTES) {
+                assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
+                eprintln!(
+                    "thousands_of_small_weights_add_up: heads of 128 left out, the device refuses the kernel"
+                );
+                continue;
+            }
             for (score, size, limit) in [(-18.0_f64, 1.0, 4e-6), (-24.0, 1000.0, 1e-5)] {
                 let (mut k, mut v) = (vec![0.0; 32 * PAGE * d], vec![0.5; 32 * PAGE * d]);
                 for at in 1..32 * PAGE {
@@ -314,6 +330,13 @@ mod tests {
         ctx.profile.coop_geometry = CoopGeometry::Tile16x16;
         let check = |d| pollster::block_on(engine.coop_paged_check(&ctx, d)).unwrap();
         for d in [64, 128] {
+            if d == 128 && !device_takes(&ctx, WORKGROUP_BYTES) {
+                assert!(engine.paged_coop_kernel(&ctx, 128).is_none());
+                eprintln!(
+                    "a_refused_kernel_is_no_failed_check: heads of 128 left out, the device refuses the kernel"
+                );
+                continue;
+            }
             let got = check(d).unwrap();
             assert!(got.passed() && got.max_abs_err > 0.0, "{got:?}");
         }
