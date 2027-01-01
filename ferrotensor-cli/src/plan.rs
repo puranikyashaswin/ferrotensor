@@ -1033,6 +1033,7 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
         .transpose()?;
     if let Some(ckpt) = &validated {
         crate::note_assumed_model_type(&ckpt.family, false);
+        check_lfm2_conv_plan(ckpt)?;
     }
     let (adapter, budget) = machine_budget(&args.budget)?;
     // --memory-mib plans for another machine, whose limits are not known here.
@@ -1082,6 +1083,18 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
         }
     }
     Ok(report.exit)
+}
+
+fn check_lfm2_conv_plan(ckpt: &ValidatedCheckpoint) -> Result<(), Box<dyn std::error::Error>> {
+    if ckpt.family.architecture == Architecture::Lfm2
+        && ckpt.config.layer_types.iter().any(|kind| kind == "conv")
+    {
+        return Err(crate::unmet(format!(
+            "{}: plan does not support lfm2 models with conv layers yet (their convolution layers are not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            ckpt.source.config_label().display()
+        )));
+    }
+    Ok(())
 }
 
 /// A plan for training one model, as `ferrotensor finetune` uses it.
