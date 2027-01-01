@@ -267,11 +267,15 @@ pub struct ErrorWatch<'a> {
     lost: Arc<LostWork>,
     /// What [`LostWork`] counted when the watch began or was last read.
     seen: (u64, u64),
+    outermost: bool,
 }
 
 thread_local! {
     /// The watches that this thread has open; wgpu's error scopes belong to a thread as well.
     static OPEN_WATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The context of this thread's outermost watch, by its [`LostWork`], and how often work had
+    /// been lost there when that watch began or was last read.
+    static OUTERMOST: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Work that is missing for all that runs after it: submissions that wgpu dropped as a whole
@@ -289,6 +293,17 @@ impl LostWork {
     fn counts(&self) -> (u64, u64) {
         let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
         (count(&self.times), count(&self.refusals))
+    }
+
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Whether work was lost since this thread's outermost watch began or was last read. What
+    /// follows would run on tables and inputs that never arrived, and could write anywhere.
+    fn spoils_what_follows(&self) -> bool {
+        let (id, before) = OUTERMOST.get();
+        OPEN_WATCHES.get() > 0 && id == self.id() && before != self.counts().0
     }
 
     fn note(&self, fault: GpuFault) {
@@ -350,6 +365,9 @@ impl ErrorWatch<'_> {
         let caught = close_error_scopes(scopes);
         let (before, now) = (self.seen, self.lost.counts());
         self.seen = now;
+        if self.outermost {
+            OUTERMOST.set((self.lost.id(), now.0));
+        }
         let lost = if now.0 == before.0 {
             Ok(())
         } else {
@@ -1362,10 +1380,16 @@ impl WgpuContext {
             let started = self.counters.clock();
             // Without a watch wgpu panics on its errors, as it should.
             let scopes = (OPEN_WATCHES.get() > 0).then(|| open_error_scopes(&self.device));
-            let ahead = ahead.map(CommandEncoder::finish);
-            let recorded = recorded.map(CommandEncoder::finish);
-            self.queue
-                .submit(ahead.into_iter().chain(sealed).chain(recorded));
+            if self.lost.spoils_what_follows() {
+                // Dropped with what was lost before it, and counted for the inner watches.
+                self.lost.times.fetch_add(1, Ordering::Relaxed);
+                self.queue.submit(std::iter::empty());
+            } else {
+                let ahead = ahead.map(CommandEncoder::finish);
+                let recorded = recorded.map(CommandEncoder::finish);
+                self.queue
+                    .submit(ahead.into_iter().chain(sealed).chain(recorded));
+            }
             if let Some(Err(fault)) = scopes.map(close_error_scopes) {
                 self.lost.note(fault);
             }
@@ -1528,19 +1552,24 @@ impl WgpuContext {
         let errors = self.watch_errors();
         let made = make();
         self.flush();
-        let arrived = errors.finish().map_err(|fault| self.lost.note(fault));
-        (made, arrived.is_ok())
+        let sent = errors.finish().map_err(|fault| self.lost.note(fault));
+        (made, sent.is_ok() && !self.lost.spoils_what_follows())
     }
 
     /// Collects the errors of the GPU work this thread records from now on, for
     /// work whose errors are needed before all of it is done.
     pub fn watch_errors(&self) -> ErrorWatch<'_> {
+        let (outermost, seen) = (OPEN_WATCHES.get() == 0, self.lost.counts());
         OPEN_WATCHES.set(OPEN_WATCHES.get() + 1);
+        if outermost {
+            OUTERMOST.set((self.lost.id(), seen.0));
+        }
         ErrorWatch {
             device: &self.device,
             scopes: Some(open_error_scopes(&self.device)),
             lost: Arc::clone(&self.lost),
-            seen: self.lost.counts(),
+            seen,
+            outermost,
         }
     }
 
@@ -1690,6 +1719,29 @@ mod tests {
             ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large, TENSOR_USAGE);
         });
         assert!(inner.is_err() && errors.finish().is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn after_lost_work_nothing_of_the_step_reaches_the_gpu() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let tensor = |data: &[f32]| crate::UnifiedTensor::new(&ctx, data, &[data.len()]);
+        let read = |t: &crate::UnifiedTensor| pollster::block_on(t.to_vec(&ctx)).ok();
+        let (kept, wrong) = (tensor(&[1.0]), tensor(&[9.0]));
+        let write = || ctx.copy_buffer_range(wrong.buffer(), 0, kept.buffer(), 0, 4);
+        let too_large = ctx.device.limits().max_buffer_size + 4096;
+        let mut errors = ctx.watch_errors();
+        ctx.upload_buffer("refused", &[1, 2, 3, 4], too_large, TENSOR_USAGE);
+        write();
+        ctx.flush();
+        write();
+        assert!(!ctx.for_keeps(|| ()).1, "nothing made now may be kept");
+        assert!(errors.read().is_err());
+        assert_eq!(read(&kept), Some(vec![1.0]));
+        // The next step runs again.
+        write();
+        assert_eq!(read(&kept), Some(vec![9.0]));
+        assert_eq!(errors.finish(), Ok(()));
     }
 
     #[test]
