@@ -19,6 +19,8 @@ pub mod fused_decode;
 /// LFM2 (Liquid foundation model) blocks.
 pub mod lfm;
 pub mod model_builder;
+pub mod muse;
+pub mod muse_draft;
 pub mod paged;
 /// Qwen4 layers: Gated DeltaNet, hyper-connections and the n-gram embedding.
 pub mod qwen4;
@@ -997,6 +999,8 @@ impl Attention {
         paged::LayerStep { rows, cache, .. }: paged::LayerStep<'_>,
     ) -> Result<Tensor, String> {
         let ctx = &x.ctx;
+        // Made here, where a refusal has a way out; the lines below find them made.
+        self.fused.decode.try_restored(ctx)?;
         let restored = self
             .unfused_qkv(ctx)
             .or_else(|| self.decode_unfused_qkv(ctx));

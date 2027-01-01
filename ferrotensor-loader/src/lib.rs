@@ -19,7 +19,9 @@ use thiserror::Error;
 
 pub mod admission;
 pub mod chat_template;
+pub mod draft_config;
 pub mod expert_store;
+pub mod muse_config;
 pub mod nocache;
 pub mod pack;
 pub mod q4pack;
@@ -309,9 +311,40 @@ pub struct Lfm2Config {
     /// `starcoder2` only.
     #[serde(skip)]
     pub mlp_type: Option<String>,
+    /// Phi: fraction of each head rotated by RoPE (`partial_rotary_factor`,
+    /// default `0.5`). Filled by [`ModelLoader::config_from_bytes`] for `phi`
+    /// only so other families ignore the key.
+    #[serde(skip)]
+    pub partial_rotary_factor: Option<f64>,
+    /// Phi: whether per-head LayerNorm is applied to queries and keys
+    /// (`qk_layernorm`, default `false`). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `phi` only.
+    #[serde(skip)]
+    pub qk_layernorm: Option<bool>,
 }
 
 impl Lfm2Config {
+    /// Adds the end tokens that the text of a `generation_config.json` names
+    /// and that [`eos_token_ids`](Self::eos_token_ids) does not hold yet.
+    ///
+    /// # Errors
+    ///
+    /// If the text is not JSON or its `eos_token_id` is no id or list of ids.
+    pub fn add_end_tokens(&mut self, generation_config: &[u8]) -> Result<(), serde_json::Error> {
+        #[derive(Deserialize)]
+        struct EndTokens {
+            #[serde(default, deserialize_with = "one_or_more_ids")]
+            eos_token_id: Vec<u32>,
+        }
+        let more: EndTokens = serde_json::from_slice(generation_config)?;
+        for id in more.eos_token_id {
+            if !self.eos_token_ids.contains(&id) {
+                self.eos_token_ids.push(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Short description of a pre-quantized checkpoint's quantization settings
     /// from `quantization` or `quantization_config`, or `None` for an
     /// unquantized checkpoint.
@@ -662,6 +695,30 @@ fn rename_alias(
     Ok(())
 }
 
+/// Drops the names of a setting that `transformers` 5.27.1 ignores for the
+/// family, where the file also has the name it reads, and says whether there
+/// were any. StarCoder2 7B gives `hidden_act` and `activation_function` with
+/// different values. A setting that has one name is left as it is.
+fn drop_ignored_names(obj: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let model_type = obj.get("model_type").and_then(serde_json::Value::as_str);
+    let (activation, width) = match model_type {
+        Some("gpt2") => ("activation_function", "n_inner"),
+        Some("opt") => ("activation_function", "ffn_dim"),
+        Some("gpt_neo") => ("activation_function", "intermediate_size"),
+        _ => ("hidden_act", "intermediate_size"),
+    };
+    let before = obj.len();
+    for (read, names) in [
+        (activation, &["hidden_act", "activation_function"][..]),
+        (width, &["intermediate_size", "n_inner", "ffn_dim"][..]),
+    ] {
+        if obj.contains_key(read) {
+            obj.retain(|name, _| name == read || !names.contains(&name.as_str()));
+        }
+    }
+    obj.len() < before
+}
+
 fn parse_opt_f64(
     origin: &Path,
     obj: &serde_json::Map<String, serde_json::Value>,
@@ -723,6 +780,7 @@ fn parse_gpt_neo_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Load
     ] {
         rename_alias(origin, obj, alias, canonical)?;
     }
+    drop_ignored_names(obj);
     let window_size = match obj.get("window_size") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(
@@ -751,6 +809,7 @@ fn parse_gpt_neox_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Loa
     let Some(obj) = raw.as_object_mut() else {
         return Err(json_error(origin, "expected a JSON object"));
     };
+    drop_ignored_names(obj);
     if let Some(ln_val) = obj.remove("layer_norm_eps") {
         if !ln_val.is_null() {
             if ln_val.as_f64().is_none() {
@@ -833,6 +892,7 @@ fn parse_starcoder2_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, L
     let Some(obj) = raw.as_object_mut() else {
         return Err(json_error(origin, "expected a JSON object"));
     };
+    drop_ignored_names(obj);
     if let Some(eps_val) = obj.remove("norm_epsilon").filter(|v| !v.is_null()) {
         if eps_val.as_f64().is_none() {
             return Err(json_error(
@@ -886,6 +946,79 @@ fn parse_starcoder2_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, L
     Ok(config)
 }
 
+/// Reads Phi-specific keys (`layer_norm_eps`, `partial_rotary_factor`,
+/// `qk_layernorm`) and fills the `transformers` 5.27.1 defaults without
+/// affecting other model families, refusing conflicting spellings by name.
+fn parse_phi_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    drop_ignored_names(obj);
+    if let Some(ln_val) = obj.remove("layer_norm_eps").filter(|v| !v.is_null()) {
+        if ln_val.as_f64().is_none() {
+            return Err(json_error(
+                origin,
+                format!("invalid layer_norm_eps: {ln_val} (expected a number)"),
+            ));
+        }
+        let mut has_canonical = false;
+        for other in ["norm_eps", "rms_norm_eps", "layer_norm_epsilon"] {
+            if let Some(other_val) = obj.get(other) {
+                if !json_values_equal(other_val, &ln_val) {
+                    return Err(json_error(
+                        origin,
+                        format!("layer_norm_eps ({ln_val}) conflicts with {other} ({other_val})"),
+                    ));
+                }
+                has_canonical = true;
+            }
+        }
+        if !has_canonical {
+            obj.insert("norm_eps".to_string(), ln_val);
+        }
+    }
+    for (key, default) in [
+        ("vocab_size", 51_200),
+        ("hidden_size", 2_048),
+        ("intermediate_size", 8_192),
+        ("num_hidden_layers", 24),
+        ("num_attention_heads", 32),
+        ("max_position_embeddings", 2_048),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    let partial_rotary_factor = parse_opt_f64(origin, obj, "partial_rotary_factor")?;
+    let qk_layernorm = parse_opt_bool(origin, obj, "qk_layernorm")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if let Some(top) = partial_rotary_factor {
+        for (source, rope_opt) in [
+            ("rope_scaling", &config.rope_scaling),
+            ("rope_parameters", &config.rope_parameters),
+        ] {
+            if let Some(nested) = rope_opt.as_ref().and_then(|r| r.partial_rotary_factor) {
+                if nested != top {
+                    return Err(json_error(
+                        origin,
+                        format!(
+                            "partial_rotary_factor ({top}) conflicts with {source}.partial_rotary_factor ({nested})"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(false);
+    }
+    config.partial_rotary_factor = partial_rotary_factor;
+    config.qk_layernorm = qk_layernorm;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -929,22 +1062,29 @@ impl ModelLoader {
                 let config = parse_gpt_neox_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
+            Some("phi") => {
+                let config = parse_phi_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
             Some("starcoder2") => {
                 let config = parse_starcoder2_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             _ => {}
         }
-        let mut config: LlamaConfig =
+        let mut raw: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
         // `sliding_window` defaults to 4096 for Mistral and Qwen2, but SmolLM3
         // defaults it to None when the key is absent.
-        if config.model_type.as_deref() == Some("smollm3") {
-            let raw: serde_json::Value =
-                serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
-            if raw.get("sliding_window").is_none() {
-                config.sliding_window = None;
-            }
+        let no_window = raw.get("sliding_window").is_none();
+        let mut config: LlamaConfig = if raw.as_object_mut().is_some_and(drop_ignored_names) {
+            serde_json::from_value(raw)
+        } else {
+            serde_json::from_slice(bytes)
+        }
+        .map_err(|e| json_error(origin, e))?;
+        if no_window && config.model_type.as_deref() == Some("smollm3") {
+            config.sliding_window = None;
         }
         finish_config(origin, config)
     }
@@ -1785,6 +1925,44 @@ mod tests {
     }
 
     #[test]
+    fn the_end_tokens_of_a_generation_config_are_added_once() {
+        let config = |ids: &str| {
+            let text = format!(
+                r#"{{"model_type": "llama", "hidden_size": 8, "intermediate_size": 16,
+                "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32, "eos_token_id": {ids}}}"#
+            );
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap()
+        };
+        // The two files of Llama-3.2-1B-Instruct, with ids that fit.
+        for (own, more, want) in [
+            (
+                "9",
+                r#"{"eos_token_id": [1, 8, 9], "top_p": 0.9}"#,
+                vec![9, 1, 8],
+            ),
+            ("null", r#"{"eos_token_id": 7}"#, vec![7]),
+            ("9", r#"{"eos_token_id": null}"#, vec![9]),
+            ("9", "{}", vec![9]),
+        ] {
+            let mut config = config(own);
+            config.add_end_tokens(more.as_bytes()).unwrap();
+            assert_eq!(config.eos_token_ids, want, "{own} and {more}");
+        }
+        for broken in [
+            "",
+            r#"{"eos_token_id": "</s>"}"#,
+            r#"{"eos_token_id": [-1]}"#,
+        ] {
+            let mut config = config("9");
+            assert!(
+                config.add_end_tokens(broken.as_bytes()).is_err(),
+                "{broken}"
+            );
+            assert_eq!(config.eos_token_ids, [9], "{broken}");
+        }
+    }
+
+    #[test]
     fn granite_multipliers_deserialize_and_default_to_none() {
         let base = r#""model_type": "granite", "hidden_size": 8, "intermediate_size": 16,
             "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32"#;
@@ -2431,6 +2609,87 @@ mod tests {
         }
     }
 
+    /// The lines of published files that give a setting twice, and what
+    /// `transformers` 5.27.1 reads from them.
+    #[test]
+    fn a_setting_with_two_names_is_read_as_transformers_reads_it() {
+        let read = |json: &str| {
+            ModelLoader::config_from_bytes(Path::new("config.json"), json.as_bytes()).unwrap()
+        };
+        // bigcode/starcoder2-7b
+        let cfg = read(
+            r#"{"activation_function": "gelu", "hidden_act": "gelu_pytorch_tanh",
+                "hidden_size": 4608, "intermediate_size": 18432, "layer_norm_epsilon": 1e-05,
+                "max_position_embeddings": 16384, "mlp_type": "default",
+                "model_type": "starcoder2", "norm_epsilon": 1e-05, "norm_type": "layer_norm",
+                "num_attention_heads": 36, "num_hidden_layers": 32, "num_key_value_heads": 4,
+                "rope_theta": 1000000, "sliding_window": 4096, "use_bias": true,
+                "vocab_size": 49152}"#,
+        );
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu_pytorch_tanh"));
+        assert_eq!(cfg.intermediate_size, 18432);
+        // joaogante/tiny-random-gpt2-with-generation-config
+        let cfg = read(
+            r#"{"activation_function": "gelu_new", "hidden_act": "gelu", "intermediate_size": 37,
+                "layer_norm_epsilon": 1e-05, "model_type": "gpt2", "n_ctx": 512, "n_embd": 32,
+                "n_head": 4, "n_inner": null, "n_layer": 5, "n_positions": 512,
+                "vocab_size": 1000}"#,
+        );
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu_new"));
+        assert_eq!(cfg.intermediate_size, 4 * 32);
+    }
+
+    #[test]
+    fn each_family_reads_its_own_name_of_a_setting() {
+        let names = ["hidden_act", "activation_function"];
+        let widths = ["intermediate_size", "n_inner", "ffn_dim"];
+        for (family, act, width) in [
+            ("gpt2", "activation_function", "n_inner"),
+            ("opt", "activation_function", "ffn_dim"),
+            ("gpt_neo", "activation_function", "intermediate_size"),
+            ("gpt_neox", "hidden_act", "intermediate_size"),
+            ("starcoder2", "hidden_act", "intermediate_size"),
+            ("phi", "hidden_act", "intermediate_size"),
+            ("llama", "hidden_act", "intermediate_size"),
+        ] {
+            let config = |settings: &[(&str, serde_json::Value)]| {
+                let mut json = serde_json::json!({
+                    "model_type": family, "hidden_size": 32, "num_attention_heads": 4,
+                    "num_hidden_layers": 2, "vocab_size": 100
+                });
+                for (name, value) in settings {
+                    json[*name] = value.clone();
+                }
+                let bytes = json.to_string().into_bytes();
+                ModelLoader::config_from_bytes(Path::new("config.json"), &bytes).unwrap()
+            };
+            let (relu, silu) = (serde_json::json!("relu"), serde_json::json!("silu"));
+            let all: Vec<_> = (names.map(|n| (n, if n == act { &relu } else { &silu }.clone())))
+                .into_iter()
+                .chain(widths.map(|n| (n, serde_json::json!(if n == width { 48 } else { 37 }))))
+                .collect();
+            let cfg = config(&all);
+            assert_eq!(cfg.hidden_act.as_deref(), Some("relu"), "{family}");
+            assert_eq!(cfg.intermediate_size, 48, "{family}");
+            // With one name, whichever it is, the file is read as before.
+            for name in names {
+                let cfg = config(&[(name, silu.clone()), ("intermediate_size", 37.into())]);
+                assert_eq!(cfg.hidden_act.as_deref(), Some("silu"), "{family} {name}");
+                assert_eq!(cfg.intermediate_size, 37, "{family}");
+            }
+            for width in widths
+                .into_iter()
+                .filter(|_| !matches!(family, "starcoder2" | "phi"))
+            {
+                assert_eq!(
+                    config(&[(width, 37.into())]).intermediate_size,
+                    37,
+                    "{family}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn other_families_ignore_starcoder2_keys() {
         let llama = r#"{
@@ -2453,5 +2712,167 @@ mod tests {
         assert_eq!(cfg.use_bias, None);
         assert_eq!(cfg.norm_type, None);
         assert_eq!(cfg.mlp_type, None);
+    }
+
+    #[test]
+    fn phi_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "phi"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 51_200);
+        assert_eq!(cfg.hidden_size, 2_048);
+        assert_eq!(cfg.intermediate_size, 8_192);
+        assert_eq!(cfg.num_hidden_layers, 24);
+        assert_eq!(cfg.num_attention_heads, 32);
+        assert_eq!(cfg.num_key_value_heads, None);
+        assert_eq!(cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.partial_rotary_factor, None);
+        assert_eq!(cfg.qk_layernorm, None);
+
+        let full = r#"{
+            "model_type": "phi",
+            "vocab_size": 64,
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 64,
+            "hidden_act": "gelu_new",
+            "layer_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.4,
+            "qk_layernorm": true,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 64);
+        assert_eq!(cfg.hidden_size, 40);
+        assert_eq!(cfg.intermediate_size, 64);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.num_attention_heads, 2);
+        assert_eq!(cfg.num_key_value_heads, Some(2));
+        assert_eq!(cfg.max_position_embeddings, Some(64));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu_new"));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rope_theta, Some(10_000.0));
+        assert_eq!(cfg.partial_rotary_factor, Some(0.4));
+        assert_eq!(cfg.qk_layernorm, Some(true));
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+    }
+
+    #[test]
+    fn phi_config_refuses_conflicts_and_bad_types() {
+        let conflict_eps = r#"{
+            "model_type": "phi",
+            "vocab_size": 64,
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "layer_norm_eps": 1e-5,
+            "rms_norm_eps": 1e-6
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict_eps.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("layer_norm_eps") && err.contains("rms_norm_eps"),
+            "{err}"
+        );
+
+        let equal_eps = r#"{
+            "model_type": "phi",
+            "vocab_size": 64,
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "layer_norm_eps": 1e-5,
+            "norm_eps": 0.00001
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), equal_eps.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-5);
+
+        let conflict_rotary = r#"{
+            "model_type": "phi",
+            "vocab_size": 64,
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "partial_rotary_factor": 0.4,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.5}
+        }"#;
+        let err =
+            ModelLoader::config_from_bytes(Path::new("config.json"), conflict_rotary.as_bytes())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("partial_rotary_factor") && err.contains("rope_parameters"),
+            "{err}"
+        );
+
+        let equal_rotary = r#"{
+            "model_type": "phi",
+            "vocab_size": 64,
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "partial_rotary_factor": 0.4,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.4}
+        }"#;
+        let cfg = ModelLoader::config_from_bytes(Path::new("config.json"), equal_rotary.as_bytes())
+            .unwrap();
+        assert_eq!(cfg.partial_rotary_factor, Some(0.4));
+
+        for (field, value) in [
+            ("layer_norm_eps", "\"1e-5\""),
+            ("partial_rotary_factor", "\"0.5\""),
+            ("qk_layernorm", "1"),
+        ] {
+            let text = format!(
+                r#"{{
+                    "model_type": "phi",
+                    "vocab_size": 64,
+                    "hidden_size": 40,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 2,
+                    "{field}": {value}
+                }}"#
+            );
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_families_ignore_phi_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "layer_norm_eps": "ignored",
+            "partial_rotary_factor": "ignored",
+            "qk_layernorm": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.partial_rotary_factor, None);
+        assert_eq!(cfg.qk_layernorm, None);
     }
 }

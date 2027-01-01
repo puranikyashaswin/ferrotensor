@@ -1033,6 +1033,7 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
         .transpose()?;
     if let Some(ckpt) = &validated {
         crate::note_assumed_model_type(&ckpt.family, false);
+        check_lfm2_conv_plan(ckpt)?;
     }
     let (adapter, budget) = machine_budget(&args.budget)?;
     // --memory-mib plans for another machine, whose limits are not known here.
@@ -1084,6 +1085,18 @@ pub fn run(args: PlanArgs, given: &[String]) -> Result<Exit, Box<dyn std::error:
     Ok(report.exit)
 }
 
+fn check_lfm2_conv_plan(ckpt: &ValidatedCheckpoint) -> Result<(), Box<dyn std::error::Error>> {
+    if ckpt.family.architecture == Architecture::Lfm2
+        && ckpt.config.layer_types.iter().any(|kind| kind == "conv")
+    {
+        return Err(crate::unmet(format!(
+            "{}: plan does not support lfm2 models with conv layers yet (their convolution layers are not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            ckpt.source.config_label().display()
+        )));
+    }
+    Ok(())
+}
+
 /// A plan for training one model, as `ferrotensor finetune` uses it.
 pub struct TrainingPlan {
     /// The chosen configuration.
@@ -1121,6 +1134,7 @@ pub(crate) fn load_validated_checkpoint(
             | Architecture::GptNeo
             | Architecture::GptNeoX
             | Architecture::Opt
+            | Architecture::Phi
             | Architecture::Starcoder2
     ) {
         let name = match family.architecture {
@@ -1128,6 +1142,7 @@ pub(crate) fn load_validated_checkpoint(
             Architecture::GptNeo => "gpt_neo",
             Architecture::GptNeoX => "gpt_neox",
             Architecture::Opt => "opt",
+            Architecture::Phi => "phi",
             _ => "starcoder2",
         };
         return Err(crate::unmet(format!(
@@ -2854,6 +2869,43 @@ mod tests {
             .expect("starcoder2 must be refused");
         assert!(err.is::<crate::Unmet>(), "{err}");
         assert!(err.to_string().contains("starcoder2"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phi_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-phi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "phi",
+                "hidden_size": 40,
+                "intermediate_size": 64,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "hidden_act": "gelu_new",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.4,
+                "qk_layernorm": false,
+                "tie_word_embeddings": false,
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("phi must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("phi"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

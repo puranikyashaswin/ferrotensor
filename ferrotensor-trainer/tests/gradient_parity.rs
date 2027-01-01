@@ -217,7 +217,7 @@ fn named_tensors(model: &Lfm2Model) -> Vec<(String, Tensor)> {
         ));
         out.push((
             format!("{p}.post_attention_layernorm.weight"),
-            layer.ffn_norm.weight.clone(),
+            layer.ffn_norm.as_ref().expect("ffn_norm").weight.clone(),
         ));
     }
     out.push(("model.norm.weight".to_string(), model.norm_f.weight.clone()));

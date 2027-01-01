@@ -1,10 +1,12 @@
 #![allow(dead_code)]
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::panic)]
 //! Shared fixtures: a tiny randomly initialised Llama-style model directory
 //! (config, weights, tokenizer) and a token dataset for the CLI tests.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub const VOCAB: usize = 64;
 pub const HIDDEN: usize = 32;
@@ -205,4 +207,131 @@ pub fn write_token_bin(path: &Path, count: usize) {
         .flat_map(|i| ((4 + i % (VOCAB - 4)) as u32).to_le_bytes())
         .collect();
     std::fs::write(path, bytes).expect("write tokens");
+}
+
+/// A running `ferrotensor serve` on a free port, killed when dropped.
+pub struct Server {
+    child: std::process::Child,
+    /// Where to connect: the loopback address and the port it listens on.
+    pub addr: String,
+    /// What the server printed to stderr before it listened.
+    pub log: String,
+}
+
+impl Server {
+    /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
+    /// cache, as the `chat` runs it is compared with.
+    pub fn start(model: &Path, extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
+            .args(["serve", "--port", "0", "--model"])
+            .arg(model)
+            .args([
+                "--temperature",
+                "0",
+                "--f32-kv-cache",
+                "--max-new-tokens",
+                "4",
+            ])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run the ferrotensor binary");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<(String, String), String>>();
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut log = String::new();
+            let mut sent = false;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if !sent {
+                    if let Some(addr) = line.strip_prefix("listening on http://") {
+                        sent = true;
+                        if sender.send(Ok((addr.to_owned(), log.clone()))).is_err() {
+                            return;
+                        }
+                    }
+                    log.push_str(&line);
+                    log.push('\n');
+                }
+                // After it listens, the lines are read and dropped so that a
+                // full pipe never blocks the server.
+            }
+            if !sent && sender.send(Err(log)).is_err() {
+                // Nobody waits any more: the test ended first.
+                eprintln!("the server log has no reader");
+            }
+        });
+        let listening = receiver
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .expect("the server printed neither `listening` nor ended");
+        let (addr, log) = listening.unwrap_or_else(|log| panic!("the server ended: {log}"));
+        let port = addr.rsplit(':').next().expect("a port").to_owned();
+        Self {
+            child,
+            addr: format!("127.0.0.1:{port}"),
+            log,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Err(e) = self.child.kill() {
+            eprintln!("cannot stop the server: {e}");
+        }
+        if let Err(e) = self.child.wait() {
+            eprintln!("cannot wait for the server: {e}");
+        }
+    }
+}
+
+/// Sends one HTTP request and reads the reply to the end of the connection;
+/// returns the status code and the body.
+pub fn http(addr: &str, request: &str) -> (u16, String) {
+    use std::io::Read as _;
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect to the server");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
+        .expect("set a read timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send the request");
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).expect("read the reply");
+    let reply = String::from_utf8(bytes).expect("a UTF-8 reply");
+    let (head, body) = reply.split_once("\r\n\r\n").expect("a response head");
+    let status = head
+        .split(' ')
+        .nth(1)
+        .expect("a status")
+        .parse()
+        .expect("a status number");
+    (status, body.to_owned())
+}
+
+/// Posts `body` as JSON; returns the status code and the body of the reply.
+pub fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    http(addr, &request)
+}
+
+/// The JSON of a body.
+pub fn json_body(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
+}
+
+/// The events of a stream: the JSON of each `data:` line, without the final
+/// `[DONE]`, which must be the last line.
+pub fn stream_events(body: &str) -> Vec<serde_json::Value> {
+    assert!(body.ends_with("data: [DONE]\n\n"), "no [DONE]: {body}");
+    body.split("\n\n")
+        .filter(|event| !event.is_empty() && *event != "data: [DONE]")
+        .map(|event| json_body(event.strip_prefix("data: ").expect("a data line")))
+        .collect()
 }

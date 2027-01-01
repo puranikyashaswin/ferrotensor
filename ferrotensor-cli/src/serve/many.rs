@@ -8,12 +8,11 @@ use crate::plan::{self, BudgetArgs, BudgetSource};
 use crate::{generate_with, reply_text::ReplyChars, DecodeCache, Loaded, Prompt, Result};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::{
-    adapters::list_adapters, ComputeEngine, DType, TopAsk, TopRow, UnifiedTensor, WgpuContext, PAGE,
+    adapters::list_adapters, ComputeEngine, DType, GpuFault, TopAsk, TopRow, UnifiedTensor,
+    WgpuContext, PAGE,
 };
-#[cfg(test)]
-use ferrotensor_graph::paged::Begin;
 use ferrotensor_graph::paged::{
-    CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Wanted,
+    Begin, CacheLimits, Conversations, LayerShape, PagedModel, Part, Refused, Sequence, Wanted,
 };
 use ferrotensor_graph::{lfm::Lfm2Model, KvCacheDtype};
 use ferrotensor_loader::{admission, ChatTemplate, Sampler, Tokenizer};
@@ -28,9 +27,22 @@ use std::time::{Duration, Instant};
 pub(super) const MANY_QUEUE_DEPTH: usize = 256;
 pub(super) const MANY_MAX_CONNECTIONS: usize = 512;
 const PROMPT_CHUNK: usize = 1024;
+/// Rows of a step that reads prompts beside replies, theirs included: whole tiles of 64 and 128.
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
+/// Good steps after a refusal before the server tries for more again; every further refusal
+/// doubles them up to `LONGEST_WAIT`, so that memory another program took is asked for rarely.
+const FIRST_WAIT: usize = 64;
+const LONGEST_WAIT: usize = 4096;
 const MIB: u64 = 1024 * 1024;
+/// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
+/// for the slower words of a reply of 500 tokens from 3,574 missing tokens on with Qwen3-8B on an
+/// L40S, and from about 4,000 where the single cache need not grow for them; from 3,069 on an H100
+/// NVL and, with 4-bit weights, from 3,066 on an A10G. Measured before the pages had attention on
+/// cooperative matrices, which makes them pay earlier.
+const SINGLE_PIECES: usize = 4;
+/// More than a driver was seen to add to the size of a buffer (16 bytes).
+const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +90,23 @@ impl MemPlan {
     }
 }
 
+/// Bytes the allocator takes for a cache of `n` positions, of so many bytes in each layer. As many
+/// whole buffers of a size as fit share a `block`, or the half that memory the host can see gets.
+fn solo_held(layers: &[u64], block: u64, n: usize) -> u64 {
+    let of = |block: u64| {
+        let alike = layers.chunk_by(|a, b| a == b).filter(|_| n > 0);
+        let held = alike.map(|alike| {
+            let (one, buffers) = (alike[0] / 2 * n as u64, 2 * alike.len() as u64);
+            match block / (one + ADDED_BY_DRIVER) {
+                0 => buffers * one.max(block),
+                fit => buffers.div_ceil(fit) * block,
+            }
+        });
+        held.sum::<u64>()
+    };
+    of(block).max(of(block / 2))
+}
+
 /// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
 #[expect(clippy::too_many_arguments, reason = "memory budget inputs")]
 fn plan_memory(
@@ -85,12 +114,14 @@ fn plan_memory(
     weights: u64,
     copies: u64,
     want: Option<u64>,
-    kv_tok: u64,
+    held: &dyn Fn(usize) -> u64,
     ctx: usize,
     shared: bool,
     assumed: bool,
 ) -> MemPlan {
-    let max_solo = (ctx as u64).saturating_mul(kv_tok);
+    let max_solo = held(ctx);
+    let sizes = || (0..ctx).step_by(PAGE).chain([ctx]);
+    let fits = |bytes| sizes().take_while(|&n| held(n) <= bytes).last();
     let rem = free.saturating_sub(weights + copies);
     let reserve = (768 * MIB).min(rem / 4);
     let usable = rem - reserve;
@@ -99,8 +130,8 @@ fn plan_memory(
     let kv = usable - pool;
     let p_cap = want.map_or_else(|| kv - (kv / 3).min(max_solo), |w| w.min(kv));
     let s_cap = (kv - p_cap).min(max_solo);
-    let solo_pos = s_cap.checked_div(kv_tok).unwrap_or(0) as usize;
-    let solo = (solo_pos as u64).saturating_mul(kv_tok);
+    let solo_pos = fits(s_cap).unwrap_or(0);
+    let solo = held(solo_pos);
     let pages = p_cap + u64::from(want.is_none()) * (s_cap - solo);
     MemPlan {
         weights,
@@ -110,7 +141,7 @@ fn plan_memory(
         pool,
         reserve,
         solo_pos,
-        solo_pos_without_pages: (pages + solo).checked_div(kv_tok).unwrap_or(0) as usize,
+        solo_pos_without_pages: fits(pages + solo).unwrap_or(0),
     }
 }
 
@@ -138,8 +169,11 @@ fn open_cache(
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
     let (eng, g) = (&base.engine, &base.ctx);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
-    let (copies, kv_tok) = (model.paged_split_copy_bytes(), solo_tok(&sh, f16, ok));
-    let plan = plan_memory(free, weights, copies, want, kv_tok, ctx, shared, assumed);
+    let mut layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
+    layers.sort_unstable();
+    let (copies, block) = (model.paged_split_copy_bytes(), g.largest_block());
+    let held = |n| solo_held(&layers, block, n);
+    let plan = plan_memory(free, weights, copies, want, &held, ctx, shared, assumed);
     let (mr, mo) = step_row_limits(model, &sh, g);
     let lim = CacheLimits {
         bytes: plan.pages,
@@ -214,7 +248,7 @@ pub(super) fn try_run(
     let (tok, to) = (&base.tokenizer, Duration::from_secs(args.request_timeout));
     let vocab = model.vocab_size().unwrap_or(cfg.vocab_size);
     let (desk, asks) = Desk::new(tok, template, ctx, vocab, MANY_QUEUE_DEPTH, name);
-    let floor = Floor::new(base, model, cache, solo, stop, to, mr, mo);
+    let mut floor = Floor::new(base, model, cache, solo, stop, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
     eprintln!("{}", plan.line(free, assumed));
@@ -471,8 +505,55 @@ struct TestCounters {
     solo_released_bytes: AtomicUsize,
     solo_capacity: AtomicUsize,
     solo_cached_tokens: AtomicUsize,
+    solo_tokens: AtomicUsize,
     prefix_reused: AtomicUsize,
     handoffs: AtomicUsize,
+    /// As on a card whose cooperative attention lacks the model's heads.
+    slow: AtomicBool,
+}
+
+/// Counts the good steps since a refusal lowered the batch or the pages.
+#[derive(Default)]
+struct GrowBack {
+    good_steps: usize,
+    /// Good steps until the next try; 0 while nothing has been refused.
+    wait: usize,
+    /// Nothing went well since the last refusal, so another one belongs to it.
+    refused: bool,
+}
+
+impl GrowBack {
+    fn refused(&mut self) {
+        if !std::mem::replace(&mut self.refused, true) {
+            self.good_steps = 0;
+            self.wait = (2 * self.wait).clamp(FIRST_WAIT, LONGEST_WAIT);
+        }
+    }
+
+    /// Counts good steps and says whether the wait is over with them.
+    fn is_due(&mut self, steps: usize) -> bool {
+        self.refused = false;
+        self.good_steps += steps;
+        let due = self.good_steps >= self.wait;
+        if due {
+            self.good_steps = 0;
+        }
+        due
+    }
+}
+
+/// The next token of `running[at]`, and its sampler as it stands after the draw.
+struct Pick {
+    at: usize,
+    token: u32,
+    sampler: Sampler,
+}
+
+/// What a step ran: the tokens it fed to conversations, by their place in `running`, and the
+/// tokens it picked.
+struct Stepped {
+    fed: Vec<(usize, Vec<u32>)>,
+    picks: Vec<Pick>,
 }
 
 struct Running {
@@ -484,19 +565,30 @@ struct Running {
     in_step: bool,
 }
 
+/// Sees the conversations and the rows of each step after it ran, and can fail it.
+#[cfg(test)]
+type Refuse = Box<dyn FnMut(usize, usize) -> Option<GpuFault>>;
+
 struct Floor<'a> {
     base: &'a Loaded,
     model: &'a Lfm2Model,
     cache: Conversations,
     stop: Vec<u32>,
     vocab: usize,
+    /// The most conversations that run at once, at most `planned_batch`.
     max_batch: usize,
+    planned_batch: usize,
+    /// The most that ran in a good step since a refusal lowered `max_batch`.
+    good_batch: usize,
+    grow_back: GrowBack,
     max_rows: usize,
     timeout: Duration,
     solo: SoloState,
     last_multi: Option<Instant>,
     #[cfg(test)]
     test: Option<Arc<TestCounters>>,
+    #[cfg(test)]
+    refuse: Option<Refuse>,
 }
 
 impl<'a> Floor<'a> {
@@ -511,19 +603,25 @@ impl<'a> Floor<'a> {
         max_rows: usize,
         max_output_rows: usize,
     ) -> Self {
+        let planned_batch = MAX_BATCH.min(max_output_rows);
         Self {
             base,
             model,
             cache,
             stop,
             vocab: model.vocab_size().unwrap_or(base.config.vocab_size),
-            max_batch: MAX_BATCH.min(max_output_rows),
+            max_batch: planned_batch,
+            planned_batch,
+            good_batch: planned_batch,
+            grow_back: GrowBack::default(),
             max_rows,
             timeout,
             solo,
             last_multi: None,
             #[cfg(test)]
             test: None,
+            #[cfg(test)]
+            refuse: None,
         }
     }
 
@@ -562,10 +660,26 @@ impl<'a> Floor<'a> {
             let err = "admit".into();
             return Err(Refused::Failed { err, pages_lost });
         }
-        self.cache.begin(&self.base.engine, ids, n)
+        let begun = self.cache.begin(&self.base.engine, ids, n);
+        if self.take_fault(7) {
+            self.cache.clamp_caps();
+        }
+        begun
     }
 
-    fn run(mut self, asks: &Receiver<Asked>) -> Result<()> {
+    fn begin(&mut self, ids: &[u32], total: usize) -> std::result::Result<Begin, Refused> {
+        let had_planned_caps = self.cache.has_planned_caps();
+        #[cfg(test)]
+        let begun = self.begin_or_inject(ids, total);
+        #[cfg(not(test))]
+        let begun = self.cache.begin(&self.base.engine, ids, total);
+        if had_planned_caps && !self.cache.has_planned_caps() {
+            self.grow_back.refused();
+        }
+        begun
+    }
+
+    fn run(&mut self, asks: &Receiver<Asked>) -> Result<()> {
         let (mut waiting, mut running) = (VecDeque::new(), Vec::new());
         loop {
             if running.is_empty() && waiting.is_empty() {
@@ -583,8 +697,9 @@ impl<'a> Floor<'a> {
             let idle = self.last_multi.is_none_or(|t| t.elapsed().as_secs() >= 1);
             let has_solo = self.solo.cache.is_some() || self.solo.planned_positions > 0;
             let front_solo = waiting.front().is_some_and(|a| a.solo_only);
-            let solo_turn =
-                running.is_empty() && ((waiting.len() == 1 && idle && has_solo) || front_solo);
+            let alone = running.is_empty() && waiting.len() == 1 && idle && has_solo;
+            let solo_turn = (running.is_empty() && front_solo)
+                || (alone && waiting.front().is_some_and(|a| self.runs_on_single(&a.ids)));
             if let Some(asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
                 if let Some(handoff) = self.run_solo(asked, asks, &mut waiting)? {
                     waiting.push_front(handoff);
@@ -602,12 +717,36 @@ impl<'a> Floor<'a> {
             if running.is_empty() {
                 continue;
             }
-            match self.base.ctx.catch_errors(|| self.step(&mut running)) {
-                Ok(Ok(tokens)) => self.settle(&mut running, &tokens),
-                Ok(Err(e)) => self.give_up(&mut waiting, &mut running, &e.to_string())?,
-                Err(e) => self.give_up(&mut waiting, &mut running, &e)?,
+            let mut stepped = self.step(&mut running);
+            if let Err(fault) = &stepped {
+                if self.put_back_newest(&mut waiting, &mut running, fault) {
+                    stepped = self.step(&mut running);
+                }
+            }
+            match stepped {
+                Ok(tokens) => {
+                    let ran = running.iter().filter(|r| r.in_step).count();
+                    self.good_batch = self.good_batch.max(ran.min(self.max_batch));
+                    self.count_good_steps(1);
+                    self.settle(&mut running, &tokens);
+                }
+                Err(fault) => self.give_up(&mut waiting, &mut running, &fault.message)?,
             }
         }
+    }
+
+    /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
+    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a long
+    /// prompt in faster. What they would read again of it counts against that.
+    fn runs_on_single(&self, prompt: &[u32]) -> bool {
+        let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
+        let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
+        #[cfg(test)]
+        let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
+        let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
+        let pages_lack = prompt.len() - self.cache.book().kept_tokens(prompt);
+        let border = SINGLE_PIECES * self.cache.limits().chunk;
+        !slow || here <= border || 2 * here <= border + pages_lack
     }
 
     fn run_solo(
@@ -649,9 +788,12 @@ impl<'a> Floor<'a> {
         let (mut ids_out, mut timed_out, mut handoff) = (Vec::new(), false, false);
         #[cfg(test)]
         let (fail_solo, solo_ms) = (self.take_fault(2), self.delay_ms());
+        #[cfg(test)]
+        let fail_after_two = self.take_fault(6);
         let (base, model, stop) = (self.base, self.model, &self.stop);
         let (timeout, solo) = (self.timeout, &mut self.solo);
-        let out = base.ctx.catch_errors(|| -> Result<usize> {
+        let (mut errors, mut fault) = (base.ctx.watch_errors(), None);
+        let mut reply = || -> Result<usize> {
             #[cfg(test)]
             if fail_solo {
                 return Err("injected solo fault".into());
@@ -668,9 +810,19 @@ impl<'a> Floor<'a> {
             prompt.cancel = Some(Arc::clone(&asked.cancel));
             let (events, cancel) = (&asked.events, &asked.cancel);
             let mut hook = |tok: Option<u32>| {
+                // A token of a step that failed must not go out.
+                if let Err(e) = errors.read() {
+                    fault = Some(e);
+                    return false;
+                }
                 if let Some(id) = tok {
                     ids_out.push(id);
                     send_ev(events, cancel, Event::Token(id));
+                    #[cfg(test)]
+                    if fail_after_two && ids_out.len() == 2 {
+                        let too_large = base.ctx.device.limits().max_buffer_size as usize / 4;
+                        drop(UnifiedTensor::empty(&base.ctx, &[too_large + 1024]));
+                    }
                     #[cfg(test)]
                     if solo_ms > 0 {
                         std::thread::sleep(Duration::from_millis(solo_ms));
@@ -692,8 +844,17 @@ impl<'a> Floor<'a> {
             let h: crate::StepHook<'_> = Some(&mut hook);
             let fut = generate_with(base, model, &prompt, rem, sampler, kv, 0, ch, |_| {}, h);
             Ok(pollster::block_on(fut)?.cached_tokens)
-        });
-        let msg = match out {
+        };
+        let out = reply();
+        let read = fault.map_or_else(|| errors.finish(), Err);
+        #[cfg(test)]
+        self.mark(|c| c.solo_tokens.store(ids_out.len(), Relaxed));
+        let done = read.map(|()| out);
+        if matches!(done, Ok(Ok(_))) {
+            // Requests that the pages in hand are too few for run only here.
+            self.count_good_steps(ids_out.len());
+        }
+        let msg = match done {
             Ok(Ok(cached)) if !handoff => {
                 #[cfg(test)]
                 self.mark(|c| {
@@ -716,7 +877,7 @@ impl<'a> Floor<'a> {
                 return Ok(Some(asked));
             }
             Ok(Err(e)) => e.to_string(),
-            Err(e) => e,
+            Err(fault) => fault.message,
         };
         self.solo.cache = None;
         self.solo.oversized = false;
@@ -727,6 +888,47 @@ impl<'a> Floor<'a> {
             return Err(msg.into());
         }
         Ok(None)
+    }
+
+    /// After a step that was refused memory right after the batch was raised, puts the
+    /// conversations above the last good batch back into the queue. Returns whether it did: the
+    /// others can repeat the step then, because its tokens were not counted in.
+    fn put_back_newest(
+        &mut self,
+        waiting: &mut VecDeque<Asked>,
+        running: &mut Vec<Running>,
+        fault: &GpuFault,
+    ) -> bool {
+        let raised = self.max_batch > self.good_batch && running.len() > self.good_batch;
+        if !raised || !fault.memory_refused {
+            return false;
+        }
+        self.base.ctx.pool.clear();
+        if !device_alive(&self.base.ctx) {
+            return false;
+        }
+        let (kept, ran) = (self.good_batch, running.len());
+        log::warn!("no memory for a step of {ran} ({fault}); going on with {kept}");
+        for newest in running.drain(kept..).rev() {
+            self.cache.finish(newest.sequence);
+            waiting.push_front(newest.asked);
+        }
+        self.max_batch = kept;
+        self.grow_back.refused();
+        true
+    }
+
+    /// Raises the batch and the pages again when enough steps went well since the last refusal.
+    fn count_good_steps(&mut self, steps: usize) {
+        if !self.grow_back.is_due(steps) {
+            return;
+        }
+        if self.max_batch == self.planned_batch && self.cache.has_planned_caps() {
+            self.grow_back.wait = 0;
+        } else {
+            self.max_batch = (2 * self.max_batch).min(self.planned_batch);
+            self.cache.restore_caps();
+        }
     }
 
     fn give_up(&mut self, w: &mut VecDeque<Asked>, r: &mut Vec<Running>, err: &str) -> Result<()> {
@@ -740,7 +942,9 @@ impl<'a> Floor<'a> {
         let told = format!("the model could not go on with this conversation: {line}");
         let (mut req, mut kept) = (Vec::new(), Vec::new());
         if failed > 1 {
-            self.max_batch = (self.max_batch / 2).max(1);
+            self.max_batch = self.max_batch.min(failed / 2).max(1);
+            self.good_batch = self.max_batch;
+            self.grow_back.refused();
             let mb = self.max_batch;
             log::warn!("step of {failed} failed ({err}); requeuing, max_batch={mb}");
         } else {
@@ -789,11 +993,7 @@ impl<'a> Floor<'a> {
                 continue;
             }
             let total = asked.ids.len() + asked.max_new.saturating_sub(asked.emitted);
-            #[cfg(test)]
-            let res = self.begin_or_inject(&asked.ids, total);
-            #[cfg(not(test))]
-            let res = self.cache.begin(&self.base.engine, &asked.ids, total);
-            let why = match res {
+            let why = match self.begin(&asked.ids, total) {
                 Ok(b) => {
                     #[cfg(test)]
                     self.mark(|c| c.prefix_reused.fetch_add(b.sequence.len(), Relaxed));
@@ -817,6 +1017,7 @@ impl<'a> Floor<'a> {
                     "the paged KV cache cannot admit this conversation right now; try again".into()
                 }
                 Err(Refused::Failed { err, pages_lost }) => {
+                    self.base.ctx.pool.clear();
                     if !device_alive(&self.base.ctx) {
                         return Err(err.into());
                     }
@@ -828,6 +1029,11 @@ impl<'a> Floor<'a> {
                             self.cache.finish(std::mem::take(&mut r.sequence));
                         }
                         self.cache.release_pages();
+                    } else if running.is_empty() {
+                        // No memory for its pages: it runs alone, as one that is too long.
+                        asked.solo_only = true;
+                        waiting.push_front(asked);
+                        return Ok(());
                     }
                     format!("paged KV cache admission failed: {l}")
                 }
@@ -862,7 +1068,39 @@ impl<'a> Floor<'a> {
         waterfall_shares(&running.iter().map(cap).collect::<Vec<_>>(), budget)
     }
 
-    fn step(&mut self, running: &mut [Running]) -> Result<Vec<(usize, u32)>> {
+    /// Runs the next tokens of `running` and returns the token each of them picked. A step that
+    /// fails leaves the conversations as they were, so it can run again.
+    fn step(
+        &mut self,
+        running: &mut [Running],
+    ) -> std::result::Result<Vec<(usize, u32)>, GpuFault> {
+        let base = self.base;
+        let failed = |e: String| GpuFault {
+            message: e,
+            memory_refused: false,
+        };
+        let ran = base.ctx.catch_faults(|| self.run_step(running))?;
+        let stepped = ran.map_err(|e| failed(e.to_string()))?;
+        #[cfg(test)]
+        if let Some(refuse) = self.refuse.as_mut() {
+            let rows = stepped.fed.iter().map(|(_, ids)| ids.len()).sum();
+            if let Some(fault) = refuse(stepped.fed.len(), rows) {
+                return Err(fault);
+            }
+        }
+        for (at, ids) in &stepped.fed {
+            let sequence = &mut running[*at].sequence;
+            self.cache.advance(sequence, ids).map_err(failed)?;
+        }
+        let take = |pick: Pick| {
+            running[pick.at].asked.sampler = pick.sampler;
+            (pick.at, pick.token)
+        };
+        Ok(stepped.picks.into_iter().map(take).collect())
+    }
+
+    /// The part of [`step`](Self::step) whose errors are read before anything is counted in.
+    fn run_step(&mut self, running: &mut [Running]) -> Result<Stepped> {
         #[cfg(test)]
         if self.delay_ms() > 0 {
             std::thread::sleep(Duration::from_millis(self.delay_ms()));
@@ -892,7 +1130,10 @@ impl<'a> Floor<'a> {
             runs.push((i, ids, w));
         }
         if runs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Stepped {
+                fed: Vec::new(),
+                picks: Vec::new(),
+            });
         }
         let (mut parts, mut it) = (Vec::with_capacity(runs.len()), runs.iter().peekable());
         for (i, r) in running.iter_mut().enumerate() {
@@ -919,13 +1160,12 @@ impl<'a> Floor<'a> {
             }
             None => Vec::new(),
         };
-        let (mut tokens, mut row) = (Vec::with_capacity(asks.len()), 0usize);
-        for (i, ids, wanted) in &runs {
-            let r = &mut running[*i];
-            self.cache.advance(&mut r.sequence, ids)?;
-            if *wanted == Wanted::Last {
-                let (s, top) = (&mut r.asked.sampler, tops.get(row).and_then(Option::as_ref));
-                let id = match s.ask().and(top).and_then(|t| s.sample_top(t, self.vocab)) {
+        let (mut picks, mut row) = (Vec::with_capacity(asks.len()), 0usize);
+        for &(at, _, wanted) in &runs {
+            if wanted == Wanted::Last {
+                let mut sampler = running[at].asked.sampler.clone();
+                let (s, top) = (&mut sampler, tops.get(row).and_then(Option::as_ref));
+                let token = match s.ask().and(top).and_then(|t| s.sample_top(t, self.vocab)) {
                     Some(id) => id,
                     None => {
                         let l = logits.as_ref().ok_or("missing logits for step row")?;
@@ -934,11 +1174,14 @@ impl<'a> Floor<'a> {
                         s.sample(&pollster::block_on(one.data.to_vec(ctx))?)
                     }
                 };
-                tokens.push((*i, id));
+                picks.push(Pick { at, token, sampler });
                 row += 1;
             }
         }
-        Ok(tokens)
+        // Nothing of this step may wait for the next one, whose failure would take it along.
+        ctx.flush();
+        let fed = runs.into_iter().map(|(at, ids, _)| (at, ids)).collect();
+        Ok(Stepped { fed, picks })
     }
 
     fn settle(&mut self, running: &mut Vec<Running>, tokens: &[(usize, u32)]) {
@@ -993,16 +1236,22 @@ fn probe_twice(mut probe: impl FnMut() -> bool) -> bool {
     probe() || probe()
 }
 
+/// Whether the device still answers. One that refuses memory does: it is full, not lost.
 fn device_alive(ctx: &WgpuContext) -> bool {
     probe_twice(|| {
         let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
-        matches!(ctx.catch_errors(p), Ok(Ok(_)))
+        answers(ctx.catch_faults(p).map(|read| read.is_ok()))
     })
+}
+
+fn answers(probe: std::result::Result<bool, GpuFault>) -> bool {
+    probe.unwrap_or_else(|fault| fault.memory_refused)
 }
 
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
     let cap = chunk.min(max_rows.saturating_sub(replies));
-    if replies > 0 { BESIDE_REPLIES } else { cap }.min(cap)
+    let beside = BESIDE_REPLIES - replies.min(BESIDE_REPLIES / 2);
+    if replies > 0 { beside } else { cap }.min(cap)
 }
 
 /// Greedy waterfall prefill sharing in admission order; decoding rows take 1.
@@ -1023,8 +1272,10 @@ fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::serve::{tests::defaults, tests::serve_args, MAX_CONNECTIONS, QUEUE_DEPTH};
+    use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::SocketAddr;
+    use std::rc::Rc;
     use std::sync::atomic::Ordering::SeqCst;
     use std::thread;
 
@@ -1057,20 +1308,105 @@ mod tests {
         Tokenizer::from_json_text(std::path::Path::new("t"), j, None).unwrap()
     }
 
+    fn cache_of(base: &Loaded, model: &Lfm2Model, pages: usize) -> Conversations {
+        let shapes = model.layer_shapes().unwrap();
+        let page: u64 = shapes.iter().map(|s| s.kv_page_bytes(DType::FP32)).sum();
+        let limits = CacheLimits {
+            bytes: page * pages as u64,
+            context: 512,
+            chunk: 32,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        Conversations::new(model, &base.engine, limits).unwrap()
+    }
+
+    /// A floor in the thread of the test, without a server, for runs whose steps are the same
+    /// every time.
+    fn with_floor<T>(tag: &str, test: impl FnOnce(&mut Floor<'_>) -> T) -> T {
+        let (base, model) = tiny_model(tag);
+        let cache = cache_of(&base, &model, 64);
+        let (rows, outputs) = step_row_limits(&model, &model.layer_shapes().unwrap(), &base.ctx);
+        let alone = SoloState::new(KvCacheDtype::F32, 0, 0, 512);
+        let minute = Duration::from_secs(60);
+        let mut floor = Floor::new(&base, &model, cache, alone, vec![], minute, rows, outputs);
+        test(&mut floor)
+    }
+
+    /// The request number `i`: a prompt of three tokens, sampled with a seed when `i` is odd.
+    fn ask(i: usize, max_new: usize) -> (Asked, Receiver<Event>) {
+        let (events, inbox) = mpsc::channel();
+        let temperature = if i.is_multiple_of(2) { 0.0 } else { 1.0 };
+        let asked = Asked {
+            place: None,
+            deadline: None,
+            started: false,
+            solo_only: false,
+            ids: vec![10 + i as u32, 20, 30],
+            max_new,
+            emitted: 0,
+            sampler: Sampler::new(temperature, 0, 0.9, Some(i as u64)),
+            events,
+            cancel: Arc::default(),
+        };
+        (asked, inbox)
+    }
+
+    /// Runs `conversations` requests at once, each up to `max_new` tokens, and returns the replies.
+    fn replies(floor: &mut Floor<'_>, conversations: usize, max_new: usize) -> Vec<Vec<u32>> {
+        let (queue, asks) = mpsc::sync_channel(conversations);
+        let mut inboxes = Vec::new();
+        for i in 0..conversations {
+            let (asked, inbox) = ask(i, max_new);
+            queue.try_send(asked).ok().unwrap();
+            inboxes.push(inbox);
+        }
+        drop(queue);
+        floor.run(&asks).unwrap();
+        let token = |event| match event {
+            Event::Token(id) => Some(id),
+            Event::Failed(e) => panic!("{}", e.message),
+            _ => None,
+        };
+        let reply = |inbox: Receiver<Event>| inbox.try_iter().filter_map(token).collect();
+        inboxes.into_iter().map(reply).collect()
+    }
+
+    /// Fails the steps that `fails` picks from the conversations in a step and the failures so
+    /// far, and returns the list that every step puts its conversations and rows into.
+    fn fail_steps(
+        floor: &mut Floor<'_>,
+        memory_refused: bool,
+        fails: impl Fn(usize, usize) -> bool + 'static,
+    ) -> Rc<RefCell<Vec<(usize, usize)>>> {
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let (seen, mut failures) = (Rc::clone(&steps), 0);
+        floor.refuse = Some(Box::new(move |conversations, rows| {
+            seen.borrow_mut().push((conversations, rows));
+            fails(conversations, failures).then(|| {
+                failures += 1;
+                GpuFault {
+                    message: "injected".into(),
+                    memory_refused,
+                }
+            })
+        }));
+        steps
+    }
+
+    /// The step after the first refused try for more than `room` conversations: the first step
+    /// of all is refused as well, but before the batch was ever raised.
+    fn after_the_try(steps: &[(usize, usize)], room: usize) -> usize {
+        let raised = steps.iter().skip(1).position(|&(n, _)| n > room);
+        raised.expect("no try for more") + 2
+    }
+
     fn start_srv(tag: &str, pg: usize, depth: usize, solo: usize, to: u64, ms: u64) -> TestServer {
         let ((rtx, rrx), tag) = (mpsc::channel(), tag.to_owned());
         thread::spawn(move || {
             let (base, model) = tiny_model(&tag);
             let sh = model.layer_shapes().unwrap();
-            let bytes = sh.iter().map(|s| s.kv_page_bytes(DType::FP32)).sum::<u64>() * pg as u64;
-            let lim = CacheLimits {
-                bytes,
-                context: 512,
-                chunk: 64,
-                dtype: DType::FP32,
-                max_states: None,
-            };
-            let cache = Conversations::new(&model, &base.engine, lim).unwrap();
+            let cache = cache_of(&base, &model, pg);
             let ctx = cache.limits().context.max(usize::from(solo > 0) * 512);
             let (mr, mo) = step_row_limits(&model, &sh, &base.ctx);
             let solo_state = SoloState::new(KvCacheDtype::F32, solo, solo + pg * PAGE, ctx);
@@ -1163,9 +1499,56 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_counts_the_blocks_of_a_single_cache() {
+        // Qwen3-8B: 36 layers of 4,096 bytes a position in f16.
+        let held = |n| solo_held(&[4096; 36], 64 * MIB, n);
+        let plan = |want| plan_memory(40 << 30, 0, 0, want, &held, 40_960, false, false);
+        let caches = plan(None).pages + plan(None).solo;
+        let (half, whole) = ((16_256, 2304 * MIB), (32_768, 4608 * MIB));
+        let sizes = [16_384, 16_385, 23_275, 32_768, 32_769];
+        for (n, planned) in sizes.into_iter().zip([half, half, half, whole, whole]) {
+            let p = plan(Some(caches - n * 147_456));
+            assert_eq!((p.solo_pos, p.solo), planned, "{n}");
+            assert!(p.total() <= 40 << 30 && p.solo <= n * 147_456);
+        }
+        // Ten buffers of 10 MiB fill four of the half blocks, of 17 MiB ten.
+        let held_by_ten = |n| solo_held(&[4096; 5], 64 * MIB, n) / MIB;
+        assert_eq!((held_by_ten(5120), held_by_ten(8704)), (128, 320));
+        for ctx in [100, 4000] {
+            let p = plan_memory(40 << 30, 0, 0, None, &held, ctx, false, false);
+            assert_eq!((p.solo_pos, p.solo_pos_without_pages), (ctx, ctx));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_single_cache_takes_no_more_than_its_plan() {
+        let (base, model) = tiny_model("blocks");
+        let tok = solo_tok(&model.layer_shapes().unwrap(), false, |_| false);
+        if base.ctx.allocator_view().is_none() {
+            assert!(!base.ctx.adapter_info().contains("Vulkan"));
+            return eprintln!("skipped: the allocator gives no report here");
+        }
+        let taken = || {
+            base.ctx.synchronize();
+            let view = base.ctx.allocator_view().unwrap();
+            view.reserved_bytes - view.empty_block_bytes
+        };
+        // First while the few weights leave the blocks small, then after they have grown.
+        for fill in [0, 24] {
+            let small = |_| UnifiedTensor::empty_unpooled(&base.ctx, &[3 << 18], DType::FP32);
+            let (_small, before) = ((0..fill).map(small).collect::<Vec<_>>(), taken());
+            let n = (34 * MIB / tok) as usize;
+            let _cache = DecodeCache::new(&base, &model, n, KvCacheDtype::F32).unwrap();
+            assert!(taken() - before <= solo_held(&[tok], base.ctx.largest_block(), n));
+        }
+    }
+
+    #[test]
     fn memory_plan_fits_budget() {
         let (g, m) = (1u64 << 30, MIB);
-        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, 192 << 10, 8192, sh, a);
+        let held = |n| n as u64 * (192 << 10);
+        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, &held, 8192, sh, a);
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
             let p = pm(f, 3260 * m, None, sh != 0, false);
             assert!(p.total() <= f && p.pages > 0 && p.pool > 0 && p.reserve > 0);
@@ -1191,7 +1574,8 @@ mod tests {
     #[test]
     fn startup_notes_reflect_budget_source() {
         let g = 1_000_000_000u64;
-        let p = plan_memory(8 * g, 3 * g, 0, Some(g), 192 << 10, 4096, false, false);
+        let held = |n| n as u64 * (192 << 10);
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
         let na = p.notes(Some(8 * g), 1024, 4096, true);
         let np = p.notes(Some(8 * g), 1024, 4096, false);
         assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
@@ -1204,7 +1588,9 @@ mod tests {
     #[test]
     fn waterfall_prefill_shares_budget() {
         assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
-        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), BESIDE_REPLIES);
+        // The rows of a step are 512 with those of the replies.
+        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), 508);
+        assert_eq!(prefill_budget(300, PROMPT_CHUNK, 4096), 256);
         assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
         let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
         assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
@@ -1339,6 +1725,36 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn a_client_alone_misses_at_most_four_pieces_in_the_single_cache() {
+        // Four pieces are 128 tokens here. The template takes 50, 33 of them after the message.
+        let ask = |s: &TestServer, n| {
+            s.counters.slow.store(n != 270, Relaxed);
+            let said = content(&exchange(s.addr, &"za".repeat(190)[..n], 12).1);
+            (said, s.counters.paged_bytes.load(Relaxed) > 0)
+        };
+        let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
+        let (turns, near, jump) = (start("turns"), start("near"), start("jump"));
+        // At most four are missing: nothing is there yet, all of it, and three turns on.
+        let alone = [78, 78, 173, 268, 269].map(|n| ask(&turns, n));
+        assert!(alone.iter().all(|(_, on_pages)| !on_pages));
+        // Far into the conversation too: 129 are missing, but the pages would read 286 again.
+        assert!(!ask(&turns, 365).1);
+        // Four and a token of a new prompt are missing: on the pages.
+        assert!(ask(&start("long"), 79).1);
+        // The pages would read 95 kept ones again, so 223 may be missing: four pieces and 95.
+        assert!(!ask(&near, 78).1 && !ask(&near, 268).1 && !ask(&jump, 78).1);
+        // One more: on the pages, with the same words.
+        assert_eq!(ask(&jump, 269), (alone[4].0.clone(), true));
+        assert_ne!(alone[4].0, alone[0].0);
+        // Now the pages hold more of it, but where four pieces are missing it stays there.
+        jump.counters.paged_bytes.store(0, Relaxed);
+        assert!(!ask(&jump, 173).1);
+        // 270 is asked as on any other card, where nothing changes.
+        assert!(!ask(&start("other"), 270).1);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn solo_handoff_moves_to_paged_cache() {
         let hand = start_srv("hand", 4, 16, 512, 60_000, 15);
         let want = content(&exchange(hand.addr, "hello", 20).1);
@@ -1368,11 +1784,18 @@ mod tests {
     fn admit_refused_returns_503() {
         let rec = start_srv("adm503", 2, 16, 0, 60_000, 0);
         assert_eq!(exchange(rec.addr, "warm", 2).0, 200);
-        for (code, sub) in [(3, "KV"), (4, "admi")] {
-            rec.counters.inject_fault.store(code, Relaxed);
-            let (s, b) = exchange(rec.addr, "try", 2);
-            assert!(s == 503 && b.contains(sub) && exchange(rec.addr, "ok", 2).0 == 200);
-        }
+        rec.counters.inject_fault.store(3, Relaxed);
+        let (s, b) = exchange(rec.addr, "try", 2);
+        assert!(s == 503 && b.contains("KV") && exchange(rec.addr, "ok", 2).0 == 200);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_request_that_finds_no_memory_for_pages_runs_alone() {
+        let short = start_srv("short", 2, 16, 0, 60_000, 0);
+        short.counters.inject_fault.store(4, Relaxed);
+        assert_eq!(exchange(short.addr, "try", 2).0, 200);
+        assert_eq!(short.counters.solo_tokens.load(Relaxed), 2);
     }
 
     #[test]
@@ -1397,6 +1820,253 @@ mod tests {
         let st = exchange(solo.addr, "sfail", 2).0;
         assert_eq!((st, solo.ctx.pool.pooled_bytes()), (500, 0));
         assert_eq!(exchange(solo.addr, "ok", 2).0, 200);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_streamed_reply_alone_ends_before_the_words_of_a_failed_step() {
+        let s = start_srv("sstream", 1, 16, 128, 60_000, 0);
+        s.counters.inject_fault.store(6, Relaxed);
+        let mut raw = String::new();
+        let mut rd = BufReader::new(post(s.addr, "stream", 12, true));
+        rd.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("\"error\"") && raw.matches("\"content\":").count() <= 2);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_whole_reply_alone_stops_at_a_failed_step() {
+        let s = start_srv("swhole", 1, 16, 128, 60_000, 0);
+        s.counters.inject_fault.store(6, Relaxed);
+        assert_eq!(exchange(s.addr, "whole", 12).0, 500);
+        assert_eq!(s.counters.solo_tokens.load(Relaxed), 2);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_step_halves_what_ran() {
+        with_floor("halve", |floor| {
+            let steps = fail_steps(floor, true, |_, failures| failures == 0);
+            replies(floor, 8, 4);
+            let ran: Vec<_> = steps.borrow().iter().take(2).map(|s| s.0).collect();
+            assert_eq!(ran, [8, 4]);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_batch_grows_back_after_a_refusal() {
+        with_floor("batch", |floor| {
+            let steps = fail_steps(floor, true, |_, failures| failures == 0);
+            replies(floor, 8, FIRST_WAIT + 10);
+            let ran: Vec<_> = steps.borrow().iter().map(|s| s.0).collect();
+            assert_eq!(ran[1..=FIRST_WAIT], [4; FIRST_WAIT]);
+            assert_eq!(ran[FIRST_WAIT + 1], 8);
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_pages_grow_back_after_a_refusal() {
+        with_floor("pages", |floor| {
+            let counters = Arc::new(TestCounters::default());
+            counters.inject_fault.store(7, Relaxed);
+            floor.test = Some(counters);
+            replies(floor, 1, FIRST_WAIT - 1);
+            assert!(!floor.cache.has_planned_caps());
+            replies(floor, 1, 1);
+            assert!(floor.cache.has_planned_caps());
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_pages_grow_back_while_every_request_needs_more_than_there_are() {
+        with_floor("lone", |floor| {
+            let counters = Arc::new(TestCounters::default());
+            counters.inject_fault.store(7, Relaxed);
+            floor.test = Some(counters);
+            replies(floor, 1, 4);
+            assert!(floor.cache.book().pages() == [1] && !floor.cache.has_planned_caps());
+            let steps = fail_steps(floor, true, |_, _| false);
+            replies(floor, 1, PAGE + 4);
+            assert!(floor.cache.has_planned_caps() && steps.borrow().is_empty());
+            replies(floor, 2, PAGE + 4);
+            assert!(steps
+                .borrow()
+                .iter()
+                .any(|&(conversations, _)| conversations == 2));
+        });
+    }
+
+    #[test]
+    fn refusals_with_no_good_step_between_them_count_once() {
+        let mut grow_back = GrowBack::default();
+        (0..2).for_each(|_| grow_back.refused());
+        assert_eq!(grow_back.wait, FIRST_WAIT);
+        assert!(!grow_back.is_due(1));
+        grow_back.refused();
+        assert_eq!(grow_back.wait, 2 * FIRST_WAIT);
+    }
+
+    #[test]
+    fn tries_get_rarer_while_the_memory_stays_away() {
+        let (mut grow_back, mut tries) = (GrowBack::default(), Vec::new());
+        grow_back.refused();
+        for step in 1..=20_000 {
+            if grow_back.is_due(1) {
+                tries.push(step);
+                grow_back.refused();
+            }
+        }
+        let want = [64, 192, 448, 960, 1984, 4032, 8128, 12_224, 16_320];
+        assert_eq!(tries, want);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_wait_starts_anew_once_nothing_is_lowered() {
+        with_floor("anew", |floor| {
+            (floor.max_batch, floor.planned_batch, floor.good_batch) = (2, 2, 2);
+            fail_steps(floor, true, |_, failures| failures == 0);
+            replies(floor, 2, 2 * FIRST_WAIT);
+            assert_eq!((floor.max_batch, floor.grow_back.wait), (2, 0));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_try_for_more_makes_nobody_else_read_again() {
+        with_floor("try", |floor| {
+            let steps = fail_steps(floor, true, |n, _| n > 2);
+            replies(floor, 4, FIRST_WAIT + 10);
+            let steps = steps.borrow();
+            assert_eq!(steps[after_the_try(&steps, 2)], (2, 2));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_step_is_not_counted_in() {
+        with_floor("counted", |floor| {
+            fail_steps(floor, true, |_, failures| failures == 0);
+            // Without its inbox the request would count as cancelled.
+            let (asked, _inbox) = ask(0, 4);
+            let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+            floor.admit(&mut waiting, &mut running).unwrap();
+            assert!(floor.step(&mut running).is_err());
+            assert_eq!(running[0].sequence.len(), 0);
+            assert_eq!(floor.step(&mut running).unwrap().len(), 1);
+            assert_eq!(running[0].sequence.len(), 3);
+        });
+    }
+
+    /// The reply to `asked`, whose step number `failing` goes along with a buffer that the
+    /// device refuses, and then runs again.
+    fn reply_with_a_refusal(
+        floor: &mut Floor<'_>,
+        (asked, inbox): (Asked, Receiver<Event>),
+        failing: Option<usize>,
+    ) -> Vec<u32> {
+        let (ctx, engine) = (&floor.base.ctx, &floor.base.engine);
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+        floor.admit(&mut waiting, &mut running).unwrap();
+        for step in 0.. {
+            if failing == Some(step) {
+                let errors = ctx.watch_errors();
+                let [from, to] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
+                engine.copy_tensor_slice(ctx, &from, 0, &to, 0, 4);
+                assert!(floor.step(&mut running).is_err() && errors.finish().is_err());
+                ctx.pool.clear();
+            }
+            let tokens = floor.step(&mut running).unwrap();
+            floor.settle(&mut running, &tokens);
+            if running.is_empty() {
+                break;
+            }
+        }
+        let token = |event| match event {
+            Event::Token(id) => Some(id),
+            _ => None,
+        };
+        inbox.try_iter().filter_map(token).collect()
+    }
+
+    /// The reply to a prompt of `prompt` tokens after a conversation that begins with the first
+    /// `shared` of them.
+    fn reply_after(
+        tag: &str,
+        (shared, prompt): (usize, usize),
+        failing: Option<usize>,
+    ) -> Vec<u32> {
+        with_floor(tag, |floor| {
+            let ids = |n: usize| (0..n).map(|i| (i * 37 % 250) as u32).collect::<Vec<_>>();
+            let (mut first, _inbox) = ask(1, 1);
+            first.ids = ids(shared);
+            reply_with_a_refusal(floor, (first, _inbox), None);
+            let (mut second, inbox) = ask(1, 100);
+            second.ids = ids(prompt);
+            reply_with_a_refusal(floor, (second, inbox), failing)
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_page_copy_outlives_the_failed_step_after_it() {
+        // 40 tokens fill part of a page, which the second conversation gets a copy of.
+        let good = reply_after("copy", (40, 60), None);
+        assert_eq!(reply_after("copy", (40, 60), Some(0)), good);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_piece_of_a_prompt_outlives_the_failed_step_after_it() {
+        // The first step takes 64 tokens and picks none, so nothing waits for its work.
+        let good = reply_after("piece", (1, 100), None);
+        assert_eq!(reply_after("piece", (1, 100), Some(1)), good);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_repeated_step_gives_the_tokens_of_a_good_one() {
+        let new = FIRST_WAIT + 10;
+        let good = with_floor("good", |floor| {
+            (floor.max_batch, floor.planned_batch, floor.good_batch) = (2, 2, 2);
+            replies(floor, 4, new)
+        });
+        with_floor("again", |floor| {
+            let steps = fail_steps(floor, true, |n, _| n > 2);
+            assert_eq!(replies(floor, 4, new), good);
+            after_the_try(&steps.borrow(), 2);
+        });
+        assert!(good.iter().all(|reply| reply.len() == new));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_is_repeated_once_at_most() {
+        with_floor("once", |floor| {
+            // The step of all four, the try for more, and its repetition.
+            let steps = fail_steps(floor, true, |n, failures| n > 2 || failures == 2);
+            replies(floor, 4, FIRST_WAIT + 10);
+            let steps = steps.borrow();
+            let repeated = after_the_try(&steps, 2);
+            assert_eq!((steps[repeated], steps[repeated + 1].0), ((2, 2), 1));
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_that_fails_for_another_reason_is_not_repeated() {
+        with_floor("other", |floor| {
+            let steps = fail_steps(floor, false, |n, _| n > 2);
+            replies(floor, 4, FIRST_WAIT + 10);
+            let steps = steps.borrow();
+            let (conversations, rows) = steps[after_the_try(&steps, 2)];
+            // More than a token each: prompts are read again.
+            assert!(rows > conversations);
+        });
     }
 
     fn run_long_solo(tag: &str, solo: usize, keep_pages: bool) -> TestServer {
@@ -1450,6 +2120,50 @@ mod tests {
         let dst = UnifiedTensor::empty(ctx, &[1]);
         base.engine.copy_tensor_slice(ctx, &src, 0, &dst, 0, 16);
         assert!(device_alive(ctx));
+    }
+
+    #[test]
+    fn a_full_device_answers_and_a_broken_one_does_not() {
+        let fault = |memory_refused| GpuFault {
+            message: String::new(),
+            memory_refused,
+        };
+        assert!(answers(Ok(true)) && answers(Err(fault(true))));
+        assert!(!answers(Ok(false)) && !answers(Err(fault(false))));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_lost_device_is_not_alive() {
+        let (base, _model) = tiny_model("lost");
+        assert!(device_alive(&base.ctx));
+        base.ctx.device.destroy();
+        assert!(!device_alive(&base.ctx));
+    }
+
+    /// The memory stays full: every step is refused, whoever asks, until there is room again.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn refusals_that_do_not_end_leave_the_server_running() {
+        with_floor("full", |floor| {
+            let expected = reply_with_a_refusal(floor, ask(0, 4), None);
+            let full = Rc::new(Cell::new(true));
+            let refusing = Rc::clone(&full);
+            fail_steps(floor, true, move |_, _| refusing.get());
+            for _ in 0..3 {
+                let (asked, inbox) = ask(0, 4);
+                let (mut waiting, mut running) = (VecDeque::from([asked]), Vec::new());
+                floor.admit(&mut waiting, &mut running).unwrap();
+                let fault = floor.step(&mut running).unwrap_err().to_string();
+                floor.give_up(&mut waiting, &mut running, &fault).unwrap();
+                assert!(running.is_empty() && waiting.is_empty());
+                assert!(inbox
+                    .try_iter()
+                    .any(|event| matches!(event, Event::Failed(_))));
+            }
+            full.set(false);
+            assert_eq!(reply_with_a_refusal(floor, ask(0, 4), None), expected);
+        });
     }
 
     #[test]

@@ -92,8 +92,9 @@ pub struct Lfm2Block {
     pub operator_norm: RMSNorm,
     /// Convolution or attention.
     pub op: Lfm2LayerOp,
-    /// Norm before the MLP.
-    pub ffn_norm: RMSNorm,
+    /// Norm before the MLP, or `None` to reuse `operator_norm` when
+    /// `parallel_residual` is `true` (Phi).
+    pub ffn_norm: Option<RMSNorm>,
     /// Feed-forward.
     pub mlp: MLP,
     /// Multiplier applied to attention and MLP outputs before adding to the
@@ -223,6 +224,17 @@ impl Lfm2Block {
         self.forward_residuals(engine, &x, (pos, cache, mask), None, in_place)
     }
 
+    /// Returns the MLP norm for a sequential block.
+    #[expect(
+        clippy::expect_used,
+        reason = "a block without ffn_norm is only allowed with parallel_residual"
+    )]
+    fn require_ffn_norm(&self) -> &RMSNorm {
+        self.ffn_norm
+            .as_ref()
+            .expect("Lfm2Block without ffn_norm requires parallel_residual")
+    }
+
     /// The block on the rows of a step over a cache in pages (see
     /// [`Attention::forward_paged`]).
     fn forward_paged(
@@ -234,9 +246,12 @@ impl Lfm2Block {
         let Lfm2LayerOp::Attention(attn) = &self.op else {
             return Err("a conv block has no key-value cache".to_string());
         };
+        let Some(ffn_norm) = &self.ffn_norm else {
+            return Err("the cache in pages does not support a block without ffn_norm".to_string());
+        };
         let normed = self.operator_norm.forward(engine, x);
         let h = Tensor::add(x, &attn.forward_paged(engine, &normed, step)?, engine);
-        let m = self.ffn_norm.forward(engine, &h);
+        let m = ffn_norm.forward(engine, &h);
         Ok(self.mlp.forward_residual(engine, (&m, &h), false))
     }
 
@@ -258,12 +273,18 @@ impl Lfm2Block {
                     attn.forward_with_dropout(engine, &n, pos, cache, mask, dropout_seed)
                 }
             };
-            let m = self.ffn_norm.forward(engine, x);
-            let mlp_out = self.mlp.forward(engine, &m);
+            let mlp_out = match &self.ffn_norm {
+                Some(ffn_norm) => {
+                    let m = ffn_norm.forward(engine, x);
+                    self.mlp.forward(engine, &m)
+                }
+                None => self.mlp.forward(engine, &n),
+            };
             let attn_out = maybe_scale(engine, attn_out, self.residual_scale);
             let mlp_out = maybe_scale(engine, mlp_out, self.residual_scale);
             return Tensor::add(&Tensor::add(&mlp_out, &attn_out, engine), x, engine);
         }
+        let ffn_norm = self.require_ffn_norm();
         // Residual 1: x + Op(Norm(x))
         let n = self.operator_norm.forward(engine, x);
         if self.residual_scale == 1.0 {
@@ -279,7 +300,7 @@ impl Lfm2Block {
             };
 
             // Residual 2: h + MLP(Norm(h))
-            let m = self.ffn_norm.forward(engine, &h);
+            let m = ffn_norm.forward(engine, &h);
             return self.mlp.forward_residual(engine, (&m, &h), in_place);
         }
         let delta = match &self.op {
@@ -293,7 +314,7 @@ impl Lfm2Block {
             &Tensor::scale(&delta, self.residual_scale, engine),
             engine,
         );
-        let m = self.ffn_norm.forward(engine, &h);
+        let m = ffn_norm.forward(engine, &h);
         let mlp_out = self.mlp.forward(engine, &m);
         Tensor::add(
             &h,
@@ -327,6 +348,7 @@ impl Lfm2Block {
                 None,
             );
         }
+        let _ = self.require_ffn_norm();
         let n = normed.unwrap_or_else(|| self.operator_norm.forward(engine, x));
         let delta = match &self.op {
             Lfm2LayerOp::Conv(conv) => conv.forward(engine, &n),
@@ -353,7 +375,7 @@ impl Lfm2Block {
             scaled_delta = Tensor::scale(delta, self.residual_scale, engine);
             &scaled_delta
         };
-        let (h, m) = add_then_norm(engine, x, delta, &self.ffn_norm);
+        let (h, m) = add_then_norm(engine, x, delta, self.require_ffn_norm());
         let mlp_out = maybe_scale(engine, self.mlp.forward(engine, &m), self.residual_scale);
         match next {
             Some(next) if next.bias.is_none() => {
@@ -397,7 +419,7 @@ impl Lfm2Block {
         packed: &PackedRows,
         dropout_seed: Option<u64>,
     ) -> Option<(Tensor, Option<Tensor>)> {
-        if self.parallel_residual {
+        if self.parallel_residual || self.ffn_norm.is_none() {
             return None;
         }
         let Lfm2LayerOp::Attention(attn) = &self.op else {
@@ -416,7 +438,9 @@ impl Lfm2Block {
             Lfm2LayerOp::Conv(c) => p.extend(c.params()),
             Lfm2LayerOp::Attention(a) => p.extend(a.params()),
         }
-        p.extend(self.ffn_norm.params());
+        if let Some(ffn_norm) = &self.ffn_norm {
+            p.extend(ffn_norm.params());
+        }
         p.extend(self.mlp.params());
         p
     }
@@ -453,10 +477,9 @@ impl Lfm2Block {
                 map.extend(a.named_params_as(&format!("{}.self_attn", prefix), attn_names(arch)))
             }
         }
-        map.extend(
-            self.ffn_norm
-                .named_params(&format!("{}.{mlp_norm}", prefix)),
-        );
+        if let Some(ffn_norm) = &self.ffn_norm {
+            map.extend(ffn_norm.named_params(&format!("{}.{mlp_norm}", prefix)));
+        }
         map.extend(
             self.mlp
                 .named_params_as(&mlp_prefix(prefix, mlp), mlp_names(arch)),
@@ -516,7 +539,9 @@ fn mlp_prefix(prefix: &str, mlp: &str) -> String {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
-        Architecture::Bloom | Architecture::GptNeoX => ["q_proj", "k_proj", "v_proj", "dense"],
+        Architecture::Bloom | Architecture::GptNeoX | Architecture::Phi => {
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        }
         Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
             ["q_proj", "k_proj", "v_proj", "o_proj"]
@@ -526,7 +551,7 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX, OPT and
+/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX, OPT, Phi and
 /// StarCoder2, whose gate name is empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
@@ -535,6 +560,7 @@ pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
         | Architecture::GptNeo
         | Architecture::GptNeoX
         | Architecture::Opt
+        | Architecture::Phi
         | Architecture::Starcoder2 => arch.names().mlp_proj,
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
@@ -861,16 +887,18 @@ impl Lfm2Model {
             let mlp = &mut layer.mlp;
             weights.extend([
                 &mut layer.operator_norm.weight,
-                &mut layer.ffn_norm.weight,
                 &mut mlp.up_proj.weight,
                 &mut mlp.down_proj.weight,
             ]);
             let mut biases = vec![
                 &mut layer.operator_norm.bias,
-                &mut layer.ffn_norm.bias,
                 &mut mlp.up_proj.bias,
                 &mut mlp.down_proj.bias,
             ];
+            if let Some(ffn_norm) = &mut layer.ffn_norm {
+                weights.push(&mut ffn_norm.weight);
+                biases.push(&mut ffn_norm.bias);
+            }
             if let Some(gate) = &mut mlp.gate_proj {
                 weights.push(&mut gate.weight);
                 biases.push(&mut gate.bias);
@@ -1459,7 +1487,10 @@ impl Lfm2Model {
         let seq = rows.first().map_or(0, |r| r.len());
         if !self.supports_batching()
             || !self.supports_head_input()
-            || self.layers.iter().any(|l| l.parallel_residual)
+            || self
+                .layers
+                .iter()
+                .any(|l| l.parallel_residual || l.ffn_norm.is_none())
             || head_rows.is_empty()
             || rows.len() != lens.len()
             || rows.iter().any(|r| r.len() != seq)
@@ -1671,10 +1702,16 @@ impl Lfm2Model {
         }
         let mut cached = self.embed_host.borrow_mut();
         if cached.is_none() {
-            *cached = Some(
-                self.read_table(ctx)
-                    .expect("GPU device lost during readback"),
-            );
+            let (table, arrived) = ctx.for_keeps(|| self.read_table(ctx));
+            let table = match table {
+                // The pass is lost already, and its words are never used.
+                Err(_) if ctx.lost_work() => Vec::new(),
+                table => table.expect("GPU device lost during readback"),
+            };
+            if !arrived {
+                return Tensor::embedding(&self.embed_tokens, &table, rows);
+            }
+            *cached = Some(table);
         }
         Tensor::embedding(
             &self.embed_tokens,
@@ -1996,7 +2033,7 @@ impl PagedModel for Lfm2Model {
                 let Lfm2Block {
                     operator_norm: _,
                     op,
-                    ffn_norm: _,
+                    ffn_norm,
                     mlp: _,
                     residual_scale,
                     parallel_residual,
@@ -2006,6 +2043,9 @@ impl PagedModel for Lfm2Model {
                 }
                 if *parallel_residual {
                     return Err(refused("use_parallel_residual"));
+                }
+                if ffn_norm.is_none() {
+                    return Err(refused("a block without ffn_norm"));
                 }
                 match op {
                     Lfm2LayerOp::Attention(attn) if attn.attention_scale.is_some() => Err(refused(
@@ -2278,5 +2318,21 @@ mod tests {
             ["q_proj", "k_proj", "v_proj", "o_proj"]
         );
         assert_eq!(mlp_names(Architecture::Starcoder2), ["", "c_fc", "c_proj"]);
+    }
+
+    #[test]
+    fn phi_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::PHI_NAMES;
+        assert_eq!(
+            block_names(Architecture::Phi),
+            [PHI_NAMES.operator_norm, PHI_NAMES.ffn_norm, PHI_NAMES.mlp]
+        );
+        assert_eq!(PHI_NAMES.ffn_norm, "");
+        assert_eq!(
+            attn_names(Architecture::Phi),
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        );
+        assert_eq!(mlp_names(Architecture::Phi), ["", "fc1", "fc2"]);
     }
 }

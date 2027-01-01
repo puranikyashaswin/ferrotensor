@@ -770,6 +770,8 @@ struct TrainArgs {
     sync_dir: Option<PathBuf>,
     /// Print GPU memory by category after the model loads and after each of
     /// the first STEPS optimizer steps, and write OUT/memory_report.json.
+    /// Synchronizes and trims the buffer pool to its base cap before each
+    /// sample, so active-cycle idle memory is not shown.
     #[arg(
         long,
         value_name = "STEPS",
@@ -2425,14 +2427,20 @@ impl DecodeCache {
             })
     }
 
+    /// How many tokens of `prompt` the cache holds, at most all but the last, whose logits a
+    /// reply needs.
+    fn holds(&self, prompt: &[u32]) -> usize {
+        // Keys and values at a position depend only on the tokens up to it,
+        // so they stay valid for any prompt with the same prefix.
+        let common = self.ids.iter().zip(prompt).take_while(|(a, b)| a == b);
+        common.count().min(prompt.len().saturating_sub(1))
+    }
+
     /// Keeps the cached ids that `prompt` starts with, leaving at least the
     /// last prompt token to run for its logits, and makes room for `len`
     /// positions. Returns how many prompt tokens the cache holds.
     fn reuse(&mut self, base: &Loaded, prompt: &[u32], len: usize) -> usize {
-        // Keys and values at a position depend only on the tokens up to it,
-        // so they stay valid for any prompt with the same prefix.
-        let common = self.ids.iter().zip(prompt).take_while(|(a, b)| a == b);
-        let keep = common.count().min(prompt.len().saturating_sub(1));
+        let keep = self.holds(prompt);
         self.ids.truncate(keep);
         if len > self.capacity {
             let doubled = 2 * self.capacity;
@@ -3257,6 +3265,37 @@ pub(crate) fn build_sft_loader(
     loader
 }
 
+/// The optimizer steps a run plans: `--max-steps`, or those that the sequences
+/// of all its epochs fill, the last one with what is left. Processes share the
+/// `examples`, and each plans for the largest share, that of rank 0, so that
+/// all of them follow one schedule.
+///
+/// `unfilled` sequences were missing in the steps of a finished run that goes
+/// on with more epochs.
+pub(crate) fn planned_steps(
+    args: &TrainArgs,
+    examples: usize,
+    micro_per_step: usize,
+    unfilled: usize,
+) -> usize {
+    let whole_epochs = || {
+        let share = examples.div_ceil(args.world_size.max(1));
+        let sequences = share.saturating_mul(args.epochs.max(1));
+        sequences.saturating_add(unfilled).div_ceil(micro_per_step)
+    };
+    args.max_steps.unwrap_or_else(whole_epochs).max(1)
+}
+
+/// The warmup steps and the learning-rate schedule of a run of `total_steps`,
+/// which ends at a tenth of `--lr`. A run of one step has all of `--lr`: the
+/// cosine would start at its end.
+fn lr_schedule(args: &TrainArgs, total_steps: usize) -> (usize, Box<WarmupCosineScheduler>) {
+    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
+    let last = if total_steps == 1 { 1.0 } else { 0.1 };
+    let schedule = WarmupCosineScheduler::new(args.lr, args.lr * last, warmup, total_steps);
+    (warmup, Box::new(schedule))
+}
+
 /// Configures a [`Trainer`] with the scheduler, clipping, length-bucket padding,
 /// deferred loss readback, dynamic loss scaler, and dropout seed used by training.
 #[expect(
@@ -3275,13 +3314,11 @@ pub(crate) fn configure_trainer(
     mixed: bool,
     head_memory: Option<u64>,
 ) -> Trainer {
-    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
-    let scheduler = WarmupCosineScheduler::new(args.lr, args.lr * 0.1, warmup, total_steps);
     let mut trainer = Trainer::new(model, optimizer, ctx, engine.clone())
         .with_grad_accum_steps(micro_per_step)
         .with_fused_optim(args.fused.enabled(grad_accum))
         .with_clip_grad_norm(args.grad_clip)
-        .with_lr_scheduler(Box::new(scheduler))
+        .with_lr_scheduler(lr_schedule(args, total_steps).1)
         .with_deferred_loss_readback();
     trainer.head_memory_limit = head_memory;
     if let Some(tokens) = args.length_bucket {
@@ -3292,6 +3329,13 @@ pub(crate) fn configure_trainer(
     }
     trainer.dropout_seed = args.seed;
     trainer
+}
+
+/// Whether the loss scaler skipped every step so far, for gradients that
+/// overflowed. Its scale is lower now, so such a run goes over its data once
+/// more: with few rows it has no later step that would learn from them.
+fn only_skipped(step: usize, trainer: &Trainer) -> bool {
+    step == 0 && trainer.scaler.is_some() && trainer.stall_guard.skipped() > 0
 }
 
 /// Runs `train` and returns its summary.
@@ -3763,12 +3807,7 @@ async fn train_with_options(
     }
 
     let micro_per_step = args.batch_size * args.grad_accum;
-    let steps_per_epoch = examples.div_ceil(micro_per_step).max(1);
-    let total_steps = args
-        .max_steps
-        .unwrap_or(steps_per_epoch * args.epochs.max(1))
-        .max(1);
-    let warmup = args.warmup_steps.min(total_steps.saturating_sub(1));
+    let total_steps = planned_steps(&args, examples, micro_per_step, 0);
 
     let mut model = model.with_block_checkpointing(args.checkpoint_blocks);
     if args.checkpoint_blocks {
@@ -4031,6 +4070,24 @@ async fn train_with_options(
             resume.display()
         );
     }
+    // A finished run that goes on with more epochs has a smaller step behind
+    // it, so it takes more steps than its sequences fill. Past the last epoch
+    // a run repeats its data and keeps its plan.
+    let unfilled = resumed_position
+        .as_ref()
+        .filter(|p| p.epoch < args.epochs.max(1))
+        .map_or(0, |p| {
+            let taken = p.epoch * examples + (p.batches * args.batch_size).min(examples);
+            let steps = usize::try_from(trainer.stall_guard.windows()).unwrap_or(usize::MAX);
+            let filled = steps.saturating_mul(micro_per_step) + trainer.step_in_accum;
+            filled.saturating_sub(taken)
+        });
+    let total_steps = planned_steps(&args, examples, micro_per_step, unfilled);
+    let (warmup, schedule) = lr_schedule(&args, total_steps);
+    if unfilled > 0 {
+        trainer.lr_scheduler = Some(schedule);
+        trainer.set_optimizer_steps(start_step);
+    }
     // Attention-dropout masks follow the run seed (restored on resume).
     trainer.dropout_seed = args.seed;
 
@@ -4094,13 +4151,20 @@ async fn train_with_options(
         (None, None) => None,
     };
 
+    let share = examples.div_ceil(args.world_size);
+    let epochs_done = |step: usize| {
+        let taken = (step * micro_per_step).saturating_sub(unfilled);
+        // The last step of a run of whole epochs can have taken fewer.
+        let all = args.max_steps.map_or(args.epochs.max(1), |_| usize::MAX);
+        (taken / share).min(all)
+    };
     // The progress record `monitor` follows, and the first part of a checkpoint.
     let training_state = |step: usize, best: Option<f32>| TrainingState {
         step,
         total_steps,
         best_loss: best,
         lr: args.lr,
-        epoch: step / steps_per_epoch,
+        epoch: epochs_done(step),
         batch_size: args.batch_size,
         grad_accum_steps: args.grad_accum,
         sequence_length: args.data.seq_len,
@@ -4217,17 +4281,43 @@ async fn train_with_options(
         .profile
         .then(|| profile_report::ProfileRun::start(&base.ctx));
 
+    // Accumulation windows run on from one epoch into the next, so only the
+    // last one of a run of whole epochs can be left unfilled.
+    let whole_epochs = args.max_steps.is_none();
+    let batches_per_epoch = if dpo_task { pairs.len() } else { dataset.len() };
+    let batches_per_epoch = batches_per_epoch.div_ceil(args.batch_size);
+    // The message of a run that trained nothing. What PiSSA wrote before the
+    // first step goes, so that no untrained adapter is left.
+    let untrained = |why: &str| {
+        if let Some(path) = &fresh_residual {
+            remove_residual(path);
+            remove_residual(&adapter_path);
+        }
+        format!("{why} (nothing was trained and no adapter is saved)")
+    };
+    let no_row = || {
+        let data = args.data.data.display();
+        let why = format!("no optimizer step was taken: {data} has no row of three tokens or more");
+        unmet(untrained(&why))
+    };
+
     #[cfg(test)]
     let mut trained = 0;
     'outer: for epoch in first_epoch.. {
         // A resume at or past --max-steps, or past the last epoch, trains
-        // nothing and only saves.
-        if step >= total_steps || (args.max_steps.is_none() && epoch >= args.epochs.max(1)) {
+        // nothing and only saves. Only --max-steps ends a run by its steps.
+        let past_last = whole_epochs && epoch >= args.epochs.max(1);
+        let all_steps = !whole_epochs && step >= total_steps;
+        if all_steps || past_last && !only_skipped(step, &trainer) {
             break;
         }
+        let last_epoch = whole_epochs && epoch + 1 >= args.epochs.max(1);
         loader.set_epoch(epoch as u64);
         loader.reset();
-        let mut any = false;
+        // What moves when a sequence is trained on.
+        let progress = |t: &Trainer| (t.stall_guard.windows(), t.step_in_accum);
+        let at_start = progress(&trainer);
+        let mut skipping = false;
         let micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
             Box::new(
                 dpo::epoch_batches(&pairs, args.batch_size, args.seed, epoch as u64)
@@ -4236,29 +4326,57 @@ async fn train_with_options(
         } else {
             Box::new((&mut loader).map(|b| dpo::Micro::Text(Box::new(b))))
         };
-        for (index, micro) in micro_batches.enumerate() {
-            any = true;
-            cursor = Some((epoch, index + 1));
-            if epoch == first_epoch && index < taken {
-                continue;
-            }
+        let rest = std::iter::repeat_with(|| dpo::Micro::Rest).take_while(|_| last_epoch);
+        for (index, micro) in micro_batches.chain(rest).enumerate() {
             let size = match &micro {
                 dpo::Micro::Text(batch) => batch.batch_size,
                 dpo::Micro::Pairs(chunk) => chunk.len(),
+                dpo::Micro::Rest => 0,
             };
-            if micro_seen < skip_micro {
+            if size > 0 {
+                cursor = Some((epoch, index + 1));
+                if epoch == first_epoch && index < taken {
+                    skipping = true;
+                    continue;
+                }
+                if micro_seen < skip_micro {
+                    micro_seen += size;
+                    skipping = true;
+                    continue;
+                }
                 micro_seen += size;
-                continue;
             }
-            micro_seen += size;
-            let stats = match micro {
-                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
+            let trained_on = match micro {
+                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params),
                 dpo::Micro::Pairs(chunk) => {
-                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params)?;
-                    for s in &stats {
-                        dpo_window.push(*s);
-                    }
-                    stats.iter().map(dpo::step_stats).collect()
+                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params);
+                    stats.map(|stats| {
+                        stats.iter().for_each(|s| dpo_window.push(*s));
+                        stats.iter().map(dpo::step_stats).collect()
+                    })
+                }
+                dpo::Micro::Rest => trainer.flush(&train_params),
+            };
+            let stats = match trained_on {
+                Ok(stats) => stats,
+                Err(e) if step == 0 => return Err(untrained(&e.to_string()).into()),
+                Err(e) => return Err(e.into()),
+            };
+            if size == 0 && stats.is_empty() {
+                break;
+            }
+            let data_ended =
+                last_epoch && index + 1 >= batches_per_epoch && trainer.step_in_accum == 0;
+            // A run of whole epochs ends with its data: its plan can have more
+            // steps. Another process can have sequences left when this one has
+            // none, so there the plan tells the last step, and the run goes on
+            // until `flush` finds no more.
+            let by_data = whole_epochs && !distributed;
+            let is_last = |step: usize| {
+                if by_data {
+                    data_ended
+                } else {
+                    step >= total_steps
                 }
             };
             // What this micro-batch made due; it is saved from one copy of
@@ -4282,13 +4400,20 @@ async fn train_with_options(
                 }
                 step += 1;
                 stepped = true;
+                let last_step = is_last(step);
                 if let Some(p) = profile.as_mut() {
                     p.after_step();
                 }
                 if let Some(m) = memory.as_mut() {
                     m.after_step(step, step - start_step)?;
                 }
-                if step.is_multiple_of(args.log_every.max(1)) || step == total_steps {
+                if data_ended {
+                    // A last window with fewer sequences is a whole step.
+                    win_seq = win_seq.next_multiple_of(micro_per_step);
+                }
+                let log_due = step.is_multiple_of(args.log_every.max(1)) || last_step || data_ended;
+                // A process can take a step with the sequences of others alone.
+                if log_due && win_tok > 0 {
                     let dpo_means = dpo_window.take();
                     let loss = match &dpo_means {
                         Some(m) => m.loss as f32,
@@ -4325,10 +4450,7 @@ async fn train_with_options(
                 }
                 let mut eval_now = None;
                 if let Some(ds) = &eval_ds {
-                    if args.eval_every > 0
-                        && step.is_multiple_of(args.eval_every)
-                        && step < total_steps
-                    {
+                    if args.eval_every > 0 && step.is_multiple_of(args.eval_every) && !last_step {
                         let (loss, _) =
                             evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
                         eprintln!("eval @ {step}: loss {loss:.4} ppl {:.3}", loss.exp());
@@ -4343,10 +4465,7 @@ async fn train_with_options(
                     }
                 }
                 if let Some(held_out) = &eval_pairs {
-                    if args.eval_every > 0
-                        && step.is_multiple_of(args.eval_every)
-                        && step < total_steps
-                    {
+                    if args.eval_every > 0 && step.is_multiple_of(args.eval_every) && !last_step {
                         eval_now = Some(dpo_eval_line(
                             &base,
                             &trainer.model,
@@ -4371,9 +4490,8 @@ async fn train_with_options(
                 }
                 // After the evaluation, so that the state file of this step
                 // carries the record of this step.
-                periodic |= args.save_every > 0
-                    && step.is_multiple_of(args.save_every)
-                    && step < total_steps;
+                periodic |=
+                    args.save_every > 0 && step.is_multiple_of(args.save_every) && !last_step;
                 if let Some(tracker) = keep.as_ref().filter(|t| t.should_stop()) {
                     stopped_early = true;
                     done = true;
@@ -4383,8 +4501,10 @@ async fn train_with_options(
                         tracker.best().map_or(0, |(s, _)| s)
                     );
                 }
-                done |= step >= total_steps;
             }
+            // Also when the loss scaler skipped the last step.
+            let can_end = by_data || !whole_epochs;
+            done |= can_end && is_last(step) && !only_skipped(step, &trainer);
             #[cfg(test)]
             {
                 trained += 1;
@@ -4444,9 +4564,19 @@ async fn train_with_options(
                 break 'outer;
             }
         }
-        if !any || epoch + 1 >= args.epochs.max(1) && args.max_steps.is_none() {
-            break;
+        // A whole pass over the data without one sequence to train on: the next
+        // ones would be the same, and --max-steps would never be reached.
+        if !whole_epochs && !skipping && progress(&trainer) == at_start {
+            return Err(no_row());
         }
+    }
+    if step == 0 && trainer.stall_guard.skipped() == 0 {
+        return Err(no_row());
+    }
+    if step == 0 {
+        let why = "every optimizer step was skipped, because its gradients were not finite. \
+                   Check the data and the weights of the model for huge values.";
+        return Err(untrained(why).into());
     }
 
     let elapsed = run_start.elapsed();
@@ -5990,6 +6120,51 @@ mod tests {
             "{message}"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_has_the_steps_that_the_sequences_fill() {
+        let parsed = |extra: &[&str]| -> TrainArgs {
+            let args = [&["train", "--model", "m", "--data", "d"], extra].concat();
+            let Command::Train(args) = parse(&args).unwrap().command else {
+                panic!("not a train command");
+            };
+            *args
+        };
+        for (examples, epochs, window) in (1..=33)
+            .flat_map(|n| (1..=4).map(move |e| (n, e)))
+            .flat_map(|(n, e)| [1, 3, 4, 8, 64].map(|w| (n, e, w)))
+        {
+            let label = format!("{examples} examples, {epochs} epochs, window {window}");
+            let mut args = parsed(&["--epochs", &epochs.to_string()]);
+            let steps = planned_steps(&args, examples, window, 0);
+            let mut left = examples * epochs;
+            let mut taken = 0;
+            while left > 0 {
+                left = left.saturating_sub(window);
+                taken += 1;
+            }
+            assert_eq!(steps, taken, "{label}");
+            // The rule before this one rounded every epoch up.
+            if epochs == 1 || examples.is_multiple_of(window) {
+                assert_eq!(steps, examples.div_ceil(window) * epochs, "{label}");
+            }
+            // Processes take steps until the one with the most has no more.
+            for world in 1..=4 {
+                args.world_size = world;
+                let of_rank = |rank| {
+                    args.rank = rank;
+                    planned_steps(&args, examples, window, 0)
+                };
+                let plans: Vec<usize> = (0..world).map(of_rank).collect();
+                let shard = ferrotensor_trainer::distributed::shard_indices;
+                let most = (0..world).map(|rank| shard(examples, rank, world).len());
+                let steps = (most.max().unwrap() * epochs).div_ceil(window);
+                assert_eq!(plans, vec![steps; world], "{label}, {world} processes");
+            }
+        }
+        let args = parsed(&["--max-steps", "5", "--epochs", "3"]);
+        assert_eq!(planned_steps(&args, 9, 8, 7), 5);
     }
 
     #[test]

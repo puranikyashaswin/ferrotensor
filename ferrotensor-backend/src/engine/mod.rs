@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
-use wgpu::{util::DeviceExt, Buffer};
+use wgpu::Buffer;
 
 mod adamw_fused;
 mod attention;
@@ -19,6 +19,7 @@ mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
 mod delta_rows;
+mod draft_conv;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
@@ -37,6 +38,7 @@ mod moe_route_gpu;
 mod moe_rows;
 mod multirow;
 mod muon;
+mod muse_layer;
 mod norm;
 mod paged;
 mod q4_lanes;
@@ -53,12 +55,15 @@ mod training;
 
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
+pub(crate) use coop::{
+    autotune_cache, autotune_requested, coop_check_failed, kept_many_groups, selfcheck,
+};
 pub use coop::{
     AutotuneReport, CoopConfig, CoopOverflowScope, CoopTile, AUTOTUNE_ENV,
     MIN_ROWS as COOP_MIN_ROWS,
 };
 pub use delta_rows::{StateRows, StateSpan};
+pub use draft_conv::DraftConvArgs;
 pub use elementwise::ExpGateError;
 pub use flash_coop::{FLASH_COOP_ENV, FLASH_ROWS_ENV};
 pub use fused_decode::QkvSplit;
@@ -79,6 +84,7 @@ pub use moe_route_gpu::{
 };
 pub use moe_rows::{RowBatch, RowEntry};
 pub use muon::{MuonKernels, MuonLimitError};
+pub use muse_layer::MuseRows;
 pub use norm::LayerNormError;
 pub use paged::{PagedHeads, PagedRowSpan, PagedRows, PagedSpan, PAGE};
 pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
@@ -388,9 +394,9 @@ impl ComputeEngine {
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
-                decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
+                decode_mode decode_mode_f16 decode_metal many_groups multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
-                q4_lanes q8 fused_decode paged top_logits delta_rows moe_picks qwen4_attn qwen4_idx
+                q4_lanes q8 fused_decode muse_layer paged top_logits draft_conv delta_rows moe_picks qwen4_attn qwen4_idx
                 moe moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
                 stub_read stub_rw_a stub_rw_b fused_adamw_exact
         )
@@ -616,12 +622,8 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
     ctx.counters
         .uniform_bytes
         .fetch_add(bytes.len() as u64, Relaxed);
-    ctx.device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Uniform"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
+    let size = crate::memory::wgpu_buffer_size(bytes.len() as u64);
+    ctx.upload_buffer("Uniform", bytes, size, wgpu::BufferUsages::UNIFORM)
 }
 
 /// Compiled WGSL kernels and the methods that dispatch them.
@@ -732,7 +734,9 @@ pub struct ComputeEngine {
     decode_mode_f16: decode_matvec_wide::DecodeMode,
     /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
     decode_metal: bool,
-    /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
+    /// See [`needs_many_groups`](Self::needs_many_groups); set before the first product.
+    many_groups: std::sync::atomic::AtomicBool,
+    /// The multi-row matvec kernels for 2 to 16 rows, compiled the first time
     /// a variant runs; `None` inside is a variant this device refused.
     multirow: multirow::MultiRow,
     /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
@@ -764,11 +768,16 @@ pub struct ComputeEngine {
     /// compiled the first time one is needed; `None` inside when the device
     /// refused them.
     fused_decode: std::sync::OnceLock<Option<fused_decode::FusedDecodeKernels>>,
+    /// The kernels between the products of a Muse Glimmer layer, compiled the first time
+    /// one is needed, or why the device refused them.
+    muse_layer: std::sync::OnceLock<Result<muse_layer::MuseLayerKernels, String>>,
     /// The kernels of a key-value cache in pages.
     paged: paged::PagedKernels,
     /// The kernels that pick the best logits of a row; `None` inside when the device
     /// refused them.
     top_logits: std::sync::OnceLock<Option<top_logits::TopLogitsKernels>>,
+    /// The convolution of a draft head, or why the device refused it.
+    draft_conv: std::sync::OnceLock<Result<Kernel, String>>,
     /// The kernels of a Gated DeltaNet layer for the rows of many sequences.
     delta_rows: delta_rows::DeltaRowPool,
     /// The kernels that choose the experts of many rows on the device.
@@ -803,6 +812,7 @@ pub struct ComputeEngine {
     /// Reusable 16-byte storage stubs bound where a kernel declares an optional
     /// buffer that is unused by the current dispatch. Distinct read-write stubs
     /// keep dispatches free of writable aliasing and preserve bind-group cacheability.
+    /// Made with the engine, so that no step needs memory for them on a full GPU.
     stub_read: OnceLock<Buffer>,
     stub_rw_a: OnceLock<Buffer>,
     stub_rw_b: OnceLock<Buffer>,
@@ -814,14 +824,7 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         label: &'static str,
     ) -> &'a Buffer {
-        slot.get_or_init(|| {
-            ctx.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: &[0u8; 16],
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
-        })
+        slot.get_or_init(|| ctx.upload_buffer(label, &[0u8; 16], 16, wgpu::BufferUsages::STORAGE))
     }
 
     /// Reusable 16-byte read-only storage stub for optional inputs (RoPE table,
@@ -890,7 +893,7 @@ impl ComputeEngine {
             None
         };
 
-        Self {
+        let engine = Self {
             module,
             matmul: LazyKernel::new("matmul_blocked"),
             matmul_h: LazyKernel::new("matmul_blocked_h"),
@@ -982,6 +985,7 @@ impl ComputeEngine {
                 calibration.as_ref(),
             ),
             decode_metal: profile.is_metal(),
+            many_groups: std::sync::atomic::AtomicBool::new(false),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
@@ -993,8 +997,10 @@ impl ComputeEngine {
             q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
+            muse_layer: std::sync::OnceLock::new(),
             paged: paged::PagedKernels::default(),
             top_logits: std::sync::OnceLock::new(),
+            draft_conv: std::sync::OnceLock::new(),
             delta_rows: delta_rows::DeltaRowPool::default(),
             moe_picks: moe::PickCell::new(),
             qwen4_attn: std::sync::OnceLock::new(),
@@ -1011,7 +1017,11 @@ impl ComputeEngine {
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),
             stub_rw_b: OnceLock::new(),
-        }
+        };
+        engine.stub_read(ctx);
+        engine.stub_rw_a(ctx);
+        engine.stub_rw_b(ctx);
+        engine
     }
 
     /// Whether the kernels read their parameters from immediates rather than
@@ -1256,6 +1266,7 @@ mod shader_tests {
         let sources = [
             super::immediate_params(&super::shader_source()),
             super::immediate_params(&super::top_logits::source()),
+            super::immediate_params(&super::draft_conv::source()),
             super::immediate_params(&super::small_m::source(
                 tile,
                 true,
@@ -1437,5 +1448,13 @@ mod lazy_tests {
             let got = pollster::block_on(out.to_vec(&ctx)).expect("readback");
             assert_eq!(got, [11.0, 22.0, 33.0, 44.0]);
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_engine_has_its_stub_buffers_before_the_first_step() {
+        let (_ctx, engine) = gpu();
+        let stubs = [&engine.stub_read, &engine.stub_rw_a, &engine.stub_rw_b];
+        assert!(stubs.iter().all(|slot| slot.get().is_some()));
     }
 }

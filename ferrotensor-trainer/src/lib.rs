@@ -17,11 +17,13 @@
 //! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_backend::pool::PoolTraining;
 use ferrotensor_backend::{
     with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use head_loss::{check_row_split, head_bytes_bound, no_head_input, run_chunked_head};
@@ -114,6 +116,11 @@ pub struct Trainer {
     pub scaler: Option<GradScaler>,
     /// Multi-process gradient averaging through a shared directory.
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
+    /// Windows averaged across processes; names each window's directory.
+    distributed_sync_count: usize,
+    /// Folder joined inside `distributed_grad_sync.sync_dir` for one run,
+    /// with the `sync_dir` it belongs to.
+    distributed_run_dir: Option<(PathBuf, PathBuf)>,
     /// Learning-rate schedule, advanced once per optimizer step (before it
     /// is read, so step `k` uses the schedule's rate at `k`).
     pub lr_scheduler: Option<Box<dyn LRScheduler>>,
@@ -175,6 +182,8 @@ pub struct Trainer {
     /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
     /// follows the accumulation window.
     fused_optim: Option<bool>,
+    /// Dropped last, when the tensors of the other fields are back.
+    pool_training: PoolTraining,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -286,6 +295,7 @@ impl Trainer {
         engine: Arc<ComputeEngine>,
     ) -> Self {
         Self {
+            pool_training: ctx.pool.training(),
             model,
             optimizer,
             ctx,
@@ -295,6 +305,8 @@ impl Trainer {
             grad_accum_steps: 1,
             step_in_accum: 0,
             distributed_grad_sync: None,
+            distributed_sync_count: 0,
+            distributed_run_dir: None,
             lr_scheduler: None,
             length_bucket: 0,
             head_on_supervised_rows: true,
@@ -318,7 +330,8 @@ impl Trainer {
     /// the GPU in between. [`train_batch`](Self::train_batch) then returns
     /// each sequence's stats on the call that ends its window (and none on
     /// the calls before); [`take_deferred_stats`](Self::take_deferred_stats)
-    /// returns the rest of an unfinished window.
+    /// returns the rest of an unfinished window, and [`flush`](Self::flush)
+    /// also takes its step.
     pub fn with_deferred_loss_readback(mut self) -> Self {
         self.defer_loss_readback = true;
         self
@@ -523,6 +536,8 @@ impl Trainer {
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
 
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, padded_len as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &mask, 1);
         let out = {
@@ -734,7 +749,7 @@ impl Trainer {
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             backward_pass(&loss, &self.model.params(), &self.engine)?;
-            if self.defer_loss_readback {
+            if self.defer_loss_readback && self.step_in_accum + sequences < self.grad_accum_steps {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
@@ -748,25 +763,75 @@ impl Trainer {
 
         self.step_in_accum += sequences;
         if self.step_in_accum >= self.grad_accum_steps {
-            self.step_in_accum = 0;
-            // The norm is dispatched before the losses are read, so one
-            // readback brings both and the step waits for the GPU once.
-            let mut pending = self.dispatch_grad_norm(train_params);
-            let partials = match &mut pending {
-                Ok(Some(step)) => step.partials.take(),
-                _ => None,
-            };
-            let scaled_norm = self.read_losses_and_norm(partials);
-            let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
-            let applied = pending.and_then(|pending| match pending {
-                Some(pending) => self.apply_update(train_params, pending, scaled_norm, &mut stats),
-                None => Ok(()),
-            });
-            self.optimizer.zero_grad(train_params);
-            self.deferred.push(DeferredStats { stats, rows: None });
-            applied?;
+            self.finish_window(train_params)?;
         }
         Ok(())
+    }
+
+    /// Takes the optimizer step of the open window, puts it into the stats of
+    /// the window's last sequence, and clears the gradients.
+    fn finish_window(&mut self, train_params: &[Tensor]) -> Result<(), TrainError> {
+        let sequences = std::mem::take(&mut self.step_in_accum);
+        // The norm is dispatched before the losses are read, so one
+        // readback brings both and the step waits for the GPU once.
+        let mut pending = self.dispatch_grad_norm(train_params, sequences);
+        let partials = match &mut pending {
+            Ok(Some(step)) => step.partials.take(),
+            _ => None,
+        };
+        let scaled_norm = self.read_losses_and_norm(partials);
+        let mut stats = self.deferred.pop().map_or(EMPTY_STATS, |d| d.stats);
+        let applied = pending.and_then(|pending| match pending {
+            Some(pending) => self.apply_update(train_params, pending, scaled_norm, &mut stats),
+            None => Ok(()),
+        });
+        self.optimizer.zero_grad(train_params);
+        self.deferred.push(DeferredStats { stats, rows: None });
+        applied
+    }
+
+    /// Take the optimizer step of an unfinished window (the last sequences or
+    /// pairs of a run), with the mean gradient of those it holds. Returns the
+    /// stats not returned before, the last of them with the step (its
+    /// `tokens` are 0 when every sequence was returned before), or nothing
+    /// when no window is open.
+    ///
+    /// Processes that average their gradients all have to call it until it
+    /// returns nothing: one without sequences takes the steps of the others.
+    ///
+    /// # Errors
+    ///
+    /// If the optimizer step or the gradient sync fails.
+    pub fn flush(&mut self, train_params: &[Tensor]) -> Result<Vec<StepStats>, TrainError> {
+        let sync = self.grad_sync_of_run()?;
+        if self.step_in_accum == 0 {
+            let Some(cfg) = sync else {
+                return Ok(Vec::new());
+            };
+            let others =
+                crate::distributed::others_have_sequences(&cfg, self.distributed_sync_count)
+                    .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
+            if !others {
+                self.distributed_sync_count += 1;
+                return Ok(Vec::new());
+            }
+            let _tag = self.ctx.memory().scope(MemoryCategory::Gradients);
+            for param in train_params {
+                let zeros = UnifiedTensor::zeros(&self.ctx, &param.data.shape);
+                *param.grad.borrow_mut() = Some(zeros);
+            }
+        } else if sync.is_none() {
+            // Each sequence added `1 / grad_accum_steps` of its gradient.
+            // Between processes the average makes up for that.
+            let rescale = self.grad_accum_steps as f32 / self.step_in_accum as f32;
+            for param in train_params {
+                if let Some(grad) = param.grad.borrow().as_ref() {
+                    self.engine.gradient_scale(&self.ctx, grad, rescale);
+                }
+            }
+        }
+        self.finish_window(train_params)?;
+        Ok(self.take_read_stats())
     }
 
     /// Reads the losses still on the GPU into their deferred stats.
@@ -790,6 +855,7 @@ impl Trainer {
         }
         let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        self.backward_mark = None;
         // The partial sums came last.
         let norm = partials
             .and_then(|_| read.pop())
@@ -879,25 +945,51 @@ impl Trainer {
         Ok(())
     }
 
-    /// Sync, unscale, clip and apply the accumulated gradients.
+    /// Sync, unscale, clip and apply the accumulated gradients of `sequences`.
     fn apply_gradients(
         &mut self,
         train_params: &[Tensor],
+        sequences: usize,
         stats: &mut StepStats,
     ) -> Result<(), TrainError> {
-        let Some(mut pending) = self.dispatch_grad_norm(train_params)? else {
+        let Some(mut pending) = self.dispatch_grad_norm(train_params, sequences)? else {
             return Ok(());
         };
         let scaled_norm = self.read_losses_and_norm(pending.partials.take());
         self.apply_update(train_params, pending, scaled_norm, stats)
     }
 
-    /// Collects the accumulated gradients, averages them across processes when
-    /// that is set, and dispatches the partial sums of their norm. `None` when
-    /// no parameter has a gradient.
+    /// The sync settings with the folder of this run, which the processes
+    /// agree on the first time; `None` in a run of one process.
+    fn grad_sync_of_run(&mut self) -> Result<Option<FileGradSyncConfig>, TrainError> {
+        let Some(mut cfg) = self
+            .distributed_grad_sync
+            .clone()
+            .filter(FileGradSyncConfig::enabled)
+        else {
+            return Ok(None);
+        };
+        let joined = match self.distributed_run_dir.as_ref() {
+            Some((sync_dir, run_dir)) if *sync_dir == cfg.sync_dir => run_dir.clone(),
+            _ => {
+                let run_dir = crate::distributed::join_run_dir(&cfg)
+                    .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
+                self.distributed_run_dir = Some((cfg.sync_dir.clone(), run_dir.clone()));
+                self.distributed_sync_count = 0;
+                run_dir
+            }
+        };
+        cfg.sync_dir = joined;
+        Ok(Some(cfg))
+    }
+
+    /// Collects the accumulated gradients of `sequences`, averages them across
+    /// processes when that is set, and dispatches the partial sums of their
+    /// norm. `None` when no parameter has a gradient.
     fn dispatch_grad_norm(
-        &self,
+        &mut self,
         train_params: &[Tensor],
+        sequences: usize,
     ) -> Result<Option<PendingStep>, TrainError> {
         let mut grads: Vec<UnifiedTensor> = train_params
             .iter()
@@ -907,16 +999,19 @@ impl Trainer {
             return Ok(None);
         }
 
-        if let Some(cfg) = self.distributed_grad_sync.as_ref() {
-            if cfg.world_size > 1 {
-                crate::distributed::average_grads_file_sync(
-                    &mut grads,
-                    &self.ctx,
-                    cfg,
-                    self.optimizer_step_count,
-                )
-                .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
-            }
+        if let Some(cfg) = self.grad_sync_of_run()? {
+            let window = self.distributed_sync_count;
+            let loss_scale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor);
+            self.distributed_sync_count += 1;
+            crate::distributed::average_grads_file_sync_scaled(
+                &mut grads,
+                &self.ctx,
+                &cfg,
+                window,
+                loss_scale,
+                (sequences, self.grad_accum_steps),
+            )
+            .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
         }
 
         // The fused step reads each gradient where it lies and scales it
@@ -1003,6 +1098,7 @@ impl Trainer {
         {
             let ctx = Arc::clone(&self.ctx);
             let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            let _own_sizes = ctx.pool.own_sizes();
             if fused {
                 // The step releases them; these clones would keep them alive.
                 drop(grads);
@@ -1117,6 +1213,8 @@ impl Trainer {
             masks.resize(masks.len() + padded_len - len, 0);
         }
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, (chunk.len() * padded_len) as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());
         let out = {

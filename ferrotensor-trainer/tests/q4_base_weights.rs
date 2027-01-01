@@ -409,7 +409,8 @@ fn q4_weights_are_stored_at_four_bits() {
                 }
             }
             assert_eq!(layer.operator_norm.weight.data.dtype, DType::FP32);
-            assert_eq!(layer.ffn_norm.weight.data.dtype, DType::FP32);
+            let ffn_norm = layer.ffn_norm.as_ref().expect("ffn_norm");
+            assert_eq!(ffn_norm.weight.data.dtype, DType::FP32);
         }
         // 32 x 32 at 4 bits: 1024 / 64 = 16 groups of 8 code words and 1
         // scale word each.

@@ -660,6 +660,14 @@ impl Tokenizer {
         self.released_template.is_some()
     }
 
+    /// The model's own chat template, `None` when it has none.
+    #[must_use]
+    pub fn released_template(&self) -> Option<&crate::chat_template::ChatTemplate> {
+        self.released_template
+            .as_ref()
+            .map(|(template, _)| template)
+    }
+
     /// Whether the tokenizer has either a released Jinja chat template or
     /// recognizable special-token markers for a built-in template.
     #[must_use]
@@ -1324,6 +1332,7 @@ fn config_eos_token_ids_from(text: &str) -> Vec<u32> {
 ///
 /// `temperature <= 0` means greedy decoding. `top_k == 0` and
 /// `top_p >= 1` disable the respective filters.
+#[derive(Clone)]
 pub struct Sampler {
     /// Softmax temperature.
     pub temperature: f32,

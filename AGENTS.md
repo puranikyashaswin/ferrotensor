@@ -94,9 +94,11 @@ replies faster and less exactly, and `docs/qwen4.md` has the measured difference
 
 `serve` loads one model with such a chat template once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
-`max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
+`tools`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
 stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
-and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
+and `GET /health`. `tools` work for a model whose own chat template has a form for
+them that the server can read; `tool_choice` is `auto` or `none`, and everything else
+about tools gets a 400 with the reason. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 0` picks a free one), prints `listening on http://ADDR` to stderr when the model
 is loaded, and warns on stderr when `--host` is not a loopback address, because
 the server has no authentication. Attention-only models batch concurrent
@@ -243,7 +245,8 @@ idle gaps and is not an exact budget (see
 
 A run that finishes with more than half of its optimizer steps skipped
 prints one warning on stderr with the counts and still exits with 0; read
-`final_loss` and `loss_scaler.skipped_steps` before shipping its adapter.
+`final_loss` and `loss_scaler.skipped_steps` before shipping its adapter. A run
+without a single optimizer step is an error and saves no adapter.
 
 `measured_peak_mib` counts the GPU buffers Ferrotensor tracks, not the driver
 context, so it is below what `nvidia-smi` shows. `classify-train`,
@@ -255,7 +258,7 @@ no `--json`.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success; also a `train`, `finetune` or `pretrain` run that got SIGTERM or SIGUSR1 (Unix), finished the micro-batch that was running and saved its checkpoint (with `--json`: `preempted`, `step`, `saved` and `resume`). A second such signal changes nothing. With `--world-size` above 1, and before training starts, the signals end the process as before. | Read the JSON on stdout. If it has `preempted`, the run is not finished: continue with `--resume FILE`, the saved file (for `pretrain`, `pretrain --resume` with the same flags). |
-| 1 | Runtime error: I/O, the network in the download of `finetune`, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
+| 1 | Runtime error: I/O, the network in the download of `finetune`, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss, or ended without one step for the same reason | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
 | 130 | `train`, `finetune` or `pretrain` got a first Ctrl-C (SIGINT), finished the current optimizer step and saved the adapter and its state; `error` is `interrupted at step N`, with `step`, `saved` and `resume` (stderr names the step and the flag to pass). A second Ctrl-C ends the process at once, with code 130 and nothing more saved. | Continue with `--resume FILE`, the saved adapter (for `pretrain`, `pretrain --resume` with the same flags). |
@@ -555,10 +558,16 @@ whatever the policy. Training, `classify-train` too, scales its loss when the ke
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
 overflow); `train` reports it as `loss_scaler`.
 
+Attention over the pages of the cache that `serve` keeps for many clients runs on
+these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
+an f16 cache, with its queries and softmax weights as the sum of two f16 values,
+where the GPU has 45,056 bytes of workgroup memory.
+
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
 splits K, and (when cooperative flash attention is on) the attention forward
-pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+pass and the attention over pages, on tiny shapes. A driver that refuses only
+the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset,
@@ -568,7 +577,16 @@ run unless a library caller opts in via `enable_inference_coop_quant`, in which
 case they run lazily on first quantized cooperative dispatch. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
-on that driver skip them without a recheck. `ferrotensor info --json` reports
+on that driver skip them without a recheck.
+The first run on a discrete NVIDIA card also asks, with these kernels off too,
+whether products of few rows need 256 workgroups to keep its memory busy: it
+times one row with 64 and with 256 of them and keeps the answer in
+`coop-check.txt`. That takes 0.6 s on an H100 NVL and 0.7 s on an A10G. When
+another program makes the times scatter, nothing is kept and the next run asks
+again. The answer stands before the first product and does not change while a
+process runs; delete the file to have it asked again. `info --json` shows it as
+`needs_many_workgroups`, null when none is kept.
+`ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
 flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
@@ -623,11 +641,15 @@ the group once.
 `FERROTENSOR_DECODE_MATVEC` (`wide` or `single`, read once when the engine is
 built, default `wide`) picks the kernel that runs one token of `generate` or
 `chat` against an f32 or f16 weight: `wide` takes a wide-tile kernel for
-products with at least 64 workgroups of 32 or 64 columns, and `single` runs
+products with at least 64 workgroups of 32 or 64 columns (f16 weights on a card
+that needs many: at least 256 of them, else 64 of 16 columns), and `single` runs
 the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
+`FERROTENSOR_MULTIROW` (`on` or `off`) picks the kernel that reads a weight once for
+2 to 16 rows; unset, a card that needs many workgroups, such as an H100 NVL, takes
+it for f16 weights of 1,016 columns or more.
 
 ## Working on the code
 
@@ -663,6 +685,13 @@ warning.
   tests of `--fast`),
   `FERROTENSOR_QWEN4_COMPAT_DIR` (the real `tokenizer-compat` directory) and
   `FERROTENSOR_QWEN4_TOKENIZER_JSON` (the real `tokenizer.json`).
+  The Muse Glimmer tests (`ferrotensor-graph/tests/gpu_muse_tiny.rs` and
+  `gpu_muse_draft.rs`) read `FERROTENSOR_MUSE_TINY_FIXTURE` (one or more reduced
+  checkpoints with the reference of `scripts/muse_reference.py`) and
+  `FERROTENSOR_MUSE_DRAFT_FIXTURE` (the draft head that
+  `scripts/muse_draft_reference.py` makes for the INT4 one). They skip with a
+  message when these are unset and fail with `FERROTENSOR_REQUIRE_FIXTURES=1`; CI
+  sets all three in `gpu-muse`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
   No `let _ =`, `.ok()` or `unwrap_or_default()` to silence a `Result`.
 - In library code a lint is suppressed with `#[expect(lint, reason = "...")]`.

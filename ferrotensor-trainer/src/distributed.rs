@@ -11,7 +11,8 @@
 use ferrotensor_backend::{UnifiedTensor, WgpuContext};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Settings for averaging gradients across processes through files in a
 /// shared directory (a prototype for multi-process data parallelism).
@@ -21,7 +22,8 @@ pub struct FileGradSyncConfig {
     pub world_size: usize,
     /// This process's index in `0..world_size`.
     pub rank: usize,
-    /// Directory every rank can read and write.
+    /// Directory every rank can read and write. The trainer makes a new
+    /// folder in it for every run and never deletes one.
     pub sync_dir: PathBuf,
     /// How long to wait for the other ranks before failing a step.
     pub max_wait: Duration,
@@ -99,21 +101,188 @@ fn avg_grad_path(step_dir: &Path, param_idx: usize) -> PathBuf {
     step_dir.join(format!("avg_param{param_idx}.bin"))
 }
 
+fn scale_path(step_dir: &Path, rank: usize) -> PathBuf {
+    step_dir.join(format!("rank{rank}_scale.bin"))
+}
+
+fn sequences_path(step_dir: &Path, rank: usize) -> PathBuf {
+    step_dir.join(format!("rank{rank}_sequences.bin"))
+}
+
+fn refusal_path(step_dir: &Path) -> PathBuf {
+    step_dir.join(".scale_refusal")
+}
+
 fn step_dir(cfg: &FileGradSyncConfig, step: usize) -> PathBuf {
     cfg.sync_dir.join(format!("step_{step}"))
 }
 
-/// Average `grads` across ranks and overwrite them in place.
-pub fn average_grads_file_sync(
-    grads: &mut [UnifiedTensor],
-    ctx: &WgpuContext,
+static RUN_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn new_run_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let count = RUN_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), nanos, count)
+}
+
+fn start_path(sync_dir: &Path, rank: usize) -> PathBuf {
+    sync_dir.join(format!("start_rank{rank}"))
+}
+
+fn go_path(sync_dir: &Path, rank: usize) -> PathBuf {
+    sync_dir.join(format!("go_rank{rank}"))
+}
+
+fn read_go_answer(path: &Path) -> Option<(String, String)> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    let token = lines.next()?.to_string();
+    let folder = lines.next()?.to_string();
+    Some((token, folder))
+}
+
+fn run_dir_from_name(
+    sync_dir: &Path,
+    folder: &str,
+    go: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if !folder.starts_with("run_") || folder.contains(std::path::is_separator) {
+        return Err(format!("bad run folder name {folder:?} in {go:?}").into());
+    }
+    Ok(sync_dir.join(folder))
+}
+
+/// Agrees on a new folder inside `cfg.sync_dir` for this run and returns it.
+/// A used folder holds ready files of an earlier run, so the ranks agree on
+/// a new folder first. Rank 0 answers each `start_rank{r}` with `go_rank{r}`
+/// holding that token and the folder name. It goes on answering until each
+/// rank has written `joined_rank{r}` in the new folder, because a used
+/// folder can hold the old `start_rank{r}` of an earlier run.
+pub(crate) fn join_run_dir(
+    cfg: &FileGradSyncConfig,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let sync_dir = &cfg.sync_dir;
+    fs::create_dir_all(sync_dir)?;
+    if cfg.is_root() {
+        let token = new_run_token();
+        let folder = format!("run_{token}");
+        let run_dir = sync_dir.join(&folder);
+        fs::create_dir_all(&run_dir)?;
+        let mut answered: Vec<Option<Vec<u8>>> = vec![None; cfg.world_size];
+        let start = Instant::now();
+        loop {
+            let mut missing: Option<PathBuf> = None;
+            for (rank, answered) in answered.iter_mut().enumerate().skip(1) {
+                let joined = run_dir.join(format!("joined_rank{rank}"));
+                if joined.exists() {
+                    continue;
+                }
+                if let Ok(content) = fs::read(start_path(sync_dir, rank)) {
+                    if answered.as_deref() != Some(content.as_slice()) {
+                        let answer = format!("{}\n{}\n", String::from_utf8_lossy(&content), folder);
+                        atomic_write_bytes(&go_path(sync_dir, rank), answer.as_bytes())?;
+                        *answered = Some(content);
+                    }
+                }
+                if missing.is_none() {
+                    missing = Some(joined);
+                }
+            }
+            let Some(missing) = missing else {
+                return Ok(run_dir);
+            };
+            if start.elapsed() >= cfg.max_wait {
+                return Err(format!("timed out waiting for {missing:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let token = new_run_token();
+    atomic_write_bytes(&start_path(sync_dir, cfg.rank), token.as_bytes())?;
+    let go = go_path(sync_dir, cfg.rank);
+    let start = Instant::now();
+    loop {
+        if let Some((seen, folder)) = read_go_answer(&go) {
+            if seen == token {
+                let run_dir = run_dir_from_name(sync_dir, &folder, &go)?;
+                let joined = run_dir.join(format!("joined_rank{}", cfg.rank));
+                atomic_write_bytes(&joined, b"1")?;
+                return Ok(run_dir);
+            }
+        }
+        if start.elapsed() >= cfg.max_wait {
+            return Err(format!("timed out waiting for {go:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn write_scale(step_dir: &Path, rank: usize, scale: f32) -> std::io::Result<()> {
+    atomic_write_bytes(&scale_path(step_dir, rank), &scale.to_ne_bytes())
+}
+
+fn read_scale(path: &Path) -> Result<f32, Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    let scale_bytes: [u8; 4] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("corrupt loss scale file {path:?}"))?;
+    Ok(f32::from_ne_bytes(scale_bytes))
+}
+
+fn check_loss_scales(
+    step_dir: &Path,
+    world_size: usize,
+    max_wait: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut first: Option<(usize, f32)> = None;
+    for rank in 0..world_size {
+        let path = scale_path(step_dir, rank);
+        if !wait_for_path(&path, max_wait) {
+            return Err(format!("timed out waiting for {path:?}").into());
+        }
+        let scale = read_scale(&path)?;
+        if let Some((first_rank, first_scale)) = first {
+            if first_scale.to_bits() != scale.to_bits() {
+                let message = format!(
+                    "loss scale mismatch: rank {first_rank} has {first_scale:?} and rank {rank} has {scale:?}; all ranks need the same loss scale"
+                );
+                atomic_write_bytes(&refusal_path(step_dir), message.as_bytes())?;
+                return Err(message.into());
+            }
+        } else {
+            first = Some((rank, scale));
+        }
+    }
+    Ok(())
+}
+
+/// The sequences that `rank` has in the window of `step_dir`, once it has said so.
+fn read_sequences(
+    step_dir: &Path,
+    rank: usize,
+    max_wait: Duration,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let path = sequences_path(step_dir, rank);
+    if !wait_for_path(&path, max_wait) {
+        return Err(format!("timed out waiting for {path:?}").into());
+    }
+    let count: [u8; 8] = fs::read(&path)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("corrupt sequence count file {path:?}"))?;
+    Ok(u64::from_ne_bytes(count))
+}
+
+/// The folder of window `step`, with the number of sequences this rank has in it written there.
+fn open_window(
     cfg: &FileGradSyncConfig,
     step: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if !cfg.enabled() {
-        return Ok(());
-    }
-
+    sequences: usize,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let step_dir = step_dir(cfg, step);
     if cfg.is_root() {
         fs::create_dir_all(&step_dir)?;
@@ -124,6 +293,83 @@ pub fn average_grads_file_sync(
     if !wait_for_path(&ready, cfg.max_wait) {
         return Err(format!("timed out waiting for {ready:?}").into());
     }
+    atomic_write_bytes(
+        &sequences_path(&step_dir, cfg.rank),
+        &(sequences as u64).to_ne_bytes(),
+    )?;
+    Ok(step_dir)
+}
+
+/// Whether another rank still has sequences for window `step`, asked by a rank that has none.
+pub(crate) fn others_have_sequences(
+    cfg: &FileGradSyncConfig,
+    step: usize,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let step_dir = open_window(cfg, step, 0)?;
+    for rank in 0..cfg.world_size {
+        if read_sequences(&step_dir, rank, cfg.max_wait)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn refusal_message(step_dir: &Path) -> Option<String> {
+    fs::read(refusal_path(step_dir))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn wait_for_avg_or_refusal(
+    path: &Path,
+    step_dir: &Path,
+    max_wait: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    loop {
+        if let Some(message) = refusal_message(step_dir) {
+            return Err(message.into());
+        }
+        if path.exists() {
+            return Ok(());
+        }
+        if start.elapsed() >= max_wait {
+            return Err(format!("timed out waiting for {path:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Average `grads` across ranks with loss scale 1.0 and overwrite them in
+/// place; the caller gives a folder that no earlier run has used.
+pub fn average_grads_file_sync(
+    grads: &mut [UnifiedTensor],
+    ctx: &WgpuContext,
+    cfg: &FileGradSyncConfig,
+    step: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    average_grads_file_sync_scaled(grads, ctx, cfg, step, 1.0, (1, 1))
+}
+
+/// Average `grads` across ranks with `loss_scale` and overwrite them in place.
+///
+/// This rank has `sequences` of the `window` sequences that fill a window, each with a share of
+/// `1 / window` in `grads`. The average is the mean over the sequences of all ranks, so that the
+/// last window of a run, which the ranks fill unevenly, is not scaled down.
+pub(crate) fn average_grads_file_sync_scaled(
+    grads: &mut [UnifiedTensor],
+    ctx: &WgpuContext,
+    cfg: &FileGradSyncConfig,
+    step: usize,
+    loss_scale: f32,
+    (sequences, window): (usize, usize),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg.enabled() {
+        return Ok(());
+    }
+
+    let step_dir = open_window(cfg, step, sequences)?;
+    write_scale(&step_dir, cfg.rank, loss_scale)?;
 
     let grad_refs: Vec<&UnifiedTensor> = grads.iter().collect();
     let mut local_values = pollster::block_on(UnifiedTensor::read_many(ctx, &grad_refs))?;
@@ -135,7 +381,13 @@ pub fn average_grads_file_sync(
     }
 
     if cfg.is_root() {
-        let scale = 1.0 / cfg.world_size as f32;
+        check_loss_scales(&step_dir, cfg.world_size, cfg.max_wait)?;
+        let mut total = 0;
+        for rank in 0..cfg.world_size {
+            total += read_sequences(&step_dir, rank, cfg.max_wait)?;
+        }
+        // 1 / world_size when every rank has a full window.
+        let scale = window as f32 / total.max(1) as f32;
         for (param_idx, grad) in grads.iter().enumerate() {
             let mut acc = std::mem::take(&mut local_values[param_idx]);
             for rank in 0..cfg.world_size {
@@ -180,9 +432,7 @@ pub fn average_grads_file_sync(
 
     for (param_idx, grad) in grads.iter().enumerate() {
         let path = avg_grad_path(&step_dir, param_idx);
-        if !wait_for_path(&path, cfg.max_wait) {
-            return Err(format!("timed out waiting for {path:?}").into());
-        }
+        wait_for_avg_or_refusal(&path, &step_dir, cfg.max_wait)?;
         let bytes = fs::read(&path)?;
         grad.write_data(ctx, &bytes);
     }
@@ -286,6 +536,99 @@ mod tests {
         atomic_write_bytes(&marker, b"1").unwrap();
         assert!(wait_for_path(&marker, Duration::from_millis(100)));
         assert_eq!(fs::read(&marker).unwrap(), b"1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_mismatch_writes_a_refusal_that_a_waiting_rank_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_scale_refusal_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_scale(&dir, 0, 1.0).unwrap();
+        write_scale(&dir, 1, 65536.0).unwrap();
+        let max_wait = Duration::from_secs(10);
+        let err = check_loss_scales(&dir, 2, max_wait)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rank 0 has 1.0 and rank 1 has 65536.0"),
+            "{err}"
+        );
+        assert!(err.contains("same loss scale"), "{err}");
+        let start = Instant::now();
+        let seen = wait_for_avg_or_refusal(&dir.join("avg_param0.bin"), &dir, max_wait)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(seen, err);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn join_pair(dir: &Path, root_first: bool, delay: Duration) -> (PathBuf, PathBuf) {
+        let max_wait = Duration::from_secs(4);
+        let root_cfg = FileGradSyncConfig::new(2, 0, dir)
+            .unwrap()
+            .with_max_wait(max_wait);
+        let worker_cfg = FileGradSyncConfig::new(2, 1, dir)
+            .unwrap()
+            .with_max_wait(max_wait);
+        std::thread::scope(|s| {
+            if root_first {
+                let root = s.spawn(|| join_run_dir(&root_cfg).unwrap());
+                std::thread::sleep(delay);
+                let worker = s.spawn(|| join_run_dir(&worker_cfg).unwrap());
+                (root.join().unwrap(), worker.join().unwrap())
+            } else {
+                let worker = s.spawn(|| join_run_dir(&worker_cfg).unwrap());
+                std::thread::sleep(delay);
+                let root = s.spawn(|| join_run_dir(&root_cfg).unwrap());
+                (root.join().unwrap(), worker.join().unwrap())
+            }
+        })
+    }
+
+    #[test]
+    fn both_ranks_join_the_same_new_folder() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor_join_new_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, worker) = join_pair(&dir, true, Duration::from_millis(100));
+        assert_eq!(root, worker);
+        assert!(root.starts_with(&dir));
+        assert!(root.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_start_and_go_files_do_not_stop_a_new_run() {
+        for (tag, root_first) in [("root_first", true), ("worker_first", false)] {
+            let dir = std::env::temp_dir()
+                .join(format!("ferrotensor_join_old_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            atomic_write_bytes(&start_path(&dir, 1), b"old-token").unwrap();
+            atomic_write_bytes(&go_path(&dir, 1), b"old-token\nrun_old\n").unwrap();
+            let (root, worker) = join_pair(&dir, root_first, Duration::from_millis(300));
+            assert_eq!(root, worker);
+            assert_ne!(root, dir.join("run_old"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rank_1_alone_times_out_on_an_old_go_file() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_join_alone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        atomic_write_bytes(&go_path(&dir, 1), b"old-token\nrun_old\n").unwrap();
+        let cfg = FileGradSyncConfig::new(2, 1, &dir)
+            .unwrap()
+            .with_max_wait(Duration::from_millis(200));
+        let err = join_run_dir(&cfg).unwrap_err().to_string();
+        assert!(err.contains(&format!("{:?}", go_path(&dir, 1))), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
