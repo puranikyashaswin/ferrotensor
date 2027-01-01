@@ -294,6 +294,13 @@ fn main() {
         rounding
     }
 
+    /// Whether `ctx` takes a kernel with `bytes` of workgroup memory: DX12
+    /// refuses one past its limit, software Vulkan runs it all the same.
+    pub(in crate::engine) fn device_takes(ctx: &WgpuContext, bytes: u32) -> bool {
+        ctx.adapter.get_info().backend != wgpu::Backend::Dx12
+            || bytes <= ctx.device.limits().max_compute_workgroup_storage_size
+    }
+
     /// The product of `a[m, k]` and `w[k, n]`, both rounded to f16, in f64: what
     /// the kernel computes up to the rounding of its f32 sums.
     fn reference(

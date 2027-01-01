@@ -38,6 +38,7 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "llama",
     "mistral",
     "opt",
+    "phi",
     "phi3",
     "qwen2",
     "qwen3",
@@ -62,6 +63,12 @@ pub const GPT_NEOX_DEFAULT_ROTARY_PCT: f64 = 0.25;
 
 /// Default `rotary_emb_base` / `rope_theta` of `GPTNeoXConfig` in `transformers` 5.27.1.
 pub const GPT_NEOX_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// Default `partial_rotary_factor` of `PhiConfig` in `transformers` 5.27.1.
+pub const PHI_DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.5;
+
+/// Default `rope_theta` of `PhiConfig` in `transformers` 5.27.1.
+pub const PHI_DEFAULT_ROPE_THETA: f64 = 10_000.0;
 
 /// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
 const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
@@ -117,6 +124,11 @@ pub enum Architecture {
     /// fixed offset 2, no RoPE, separate q/k/v/out projections and a plain
     /// two-matrix MLP (`fc1`, `fc2`).
     Opt,
+    /// Phi naming: single shared LayerNorm with a bias, partial RoPE, parallel
+    /// attention and MLP residuals, separate `self_attn.{q,k,v}_proj` and
+    /// `self_attn.dense`, a plain two-matrix MLP (`mlp.{fc1,fc2}`), and
+    /// untied `lm_head` with a bias.
+    Phi,
     /// StarCoder2 naming: LayerNorm with a bias, GQA, full RoPE, optional
     /// sliding window on every layer, separate `self_attn.{q,k,v,o}_proj`, and
     /// a plain two-matrix MLP (`mlp.{c_fc,c_proj}`).
@@ -135,6 +147,7 @@ impl Architecture {
             Self::GptNeo => &GPT_NEO_NAMES,
             Self::GptNeoX => &GPT_NEOX_NAMES,
             Self::Opt => &OPT_NAMES,
+            Self::Phi => &PHI_NAMES,
             Self::Starcoder2 => &STARCODER2_NAMES,
         }
     }
@@ -343,6 +356,21 @@ pub(crate) const OPT_NAMES: Names = Names {
     final_norms: &["decoder.final_layer_norm"],
 };
 
+/// Phi names, matching the checkpoint layout directly. The empty `ffn_norm`
+/// means the shared `input_layernorm` feeds both branches, and the empty gate
+/// name says the MLP has no gate.
+pub(crate) const PHI_NAMES: Names = Names {
+    layers: "model.layers",
+    operator_norm: "input_layernorm",
+    ffn_norm: "",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "dense"],
+    head_norms: ["q_layernorm", "k_layernorm"],
+    mlp: "mlp",
+    mlp_proj: ["", "fc1", "fc2"],
+    final_norms: &["model.final_layernorm"],
+};
+
 /// StarCoder2 names, matching the checkpoint layout directly. The empty gate
 /// name says the MLP has no gate.
 pub(crate) const STARCODER2_NAMES: Names = Names {
@@ -420,6 +448,7 @@ impl FamilySpec {
             | Architecture::Gpt2
             | Architecture::GptNeoX
             | Architecture::Opt
+            | Architecture::Phi
             | Architecture::Starcoder2 => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
@@ -471,10 +500,11 @@ impl FamilySpec {
     }
 
     /// Leading dimensions of each head rotated by RoPE
-    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX, `head_dim` otherwise).
+    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX and Phi,
+    /// `head_dim` otherwise).
     #[must_use]
     pub fn rotary_dim(&self, head_dim: usize) -> usize {
-        if self.architecture == Architecture::GptNeoX {
+        if matches!(self.architecture, Architecture::GptNeoX | Architecture::Phi) {
             (head_dim as f64 * self.partial_rotary_factor) as usize
         } else {
             head_dim
@@ -748,12 +778,14 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let gpt_neo = model_type == Some("gpt_neo");
     let gpt_neox = model_type == Some("gpt_neox");
     let opt = model_type == Some("opt");
+    let phi = model_type == Some("phi");
     let starcoder2 = model_type == Some("starcoder2");
     let lfm2 = !bloom
         && !gpt2
         && !gpt_neo
         && !gpt_neox
         && !opt
+        && !phi
         && !starcoder2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
@@ -768,6 +800,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::GptNeoX, GPT_NEOX_NAMES)
     } else if opt {
         (Architecture::Opt, OPT_NAMES)
+    } else if phi {
+        (Architecture::Phi, PHI_NAMES)
     } else if starcoder2 {
         (Architecture::Starcoder2, STARCODER2_NAMES)
     } else if lfm2 {
@@ -793,7 +827,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             Act::Relu,
             "activation_function",
         )?
-    } else if starcoder2 {
+    } else if phi || starcoder2 {
         parse_act(config.hidden_act.as_deref(), Act::GeluTanh, "hidden_act")?
     } else {
         parse_act(config.hidden_act.as_deref(), Act::Silu, "hidden_act")?
@@ -806,6 +840,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
     if opt {
         refuse_opt_options(config)?;
+    }
+    if phi {
+        refuse_phi_options(config)?;
     }
     if starcoder2 {
         refuse_starcoder2_options(config)?;
@@ -859,6 +896,44 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             )));
         }
         (theta, factor)
+    } else if phi {
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .unwrap_or(PHI_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let factor = config
+            .partial_rotary_factor
+            .or_else(|| rope_obj.and_then(|r| r.partial_rotary_factor))
+            .unwrap_or(PHI_DEFAULT_PARTIAL_ROTARY_FACTOR);
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            return Err(BuildError::Other(format!(
+                "partial_rotary_factor must be in (0.0, 1.0], got {factor}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        let rotary_dim = (head_dim as f64 * factor) as usize;
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "partial_rotary_factor ({factor}) yields rotary_dim {rotary_dim} for head_dim {head_dim}; rotary_dim must be positive and even"
+            )));
+        }
+        (theta, factor)
     } else {
         let theta = config
             .rope_theta
@@ -866,7 +941,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             .unwrap_or(default_theta);
         (theta, 1.0)
     };
-    let parallel_residual = gpt_neox && config.use_parallel_residual.unwrap_or(true);
+    let parallel_residual = phi || (gpt_neox && config.use_parallel_residual.unwrap_or(true));
     let rope_layers = if model_type == Some("smollm3") {
         smollm3_rope_layers(config)?
     } else {
@@ -931,7 +1006,7 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
-        Architecture::GptNeoX | Architecture::Starcoder2 => {
+        Architecture::GptNeoX | Architecture::Phi | Architecture::Starcoder2 => {
             (NormKind::Layer, Positions::Rope, false)
         }
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
@@ -1184,6 +1259,38 @@ fn refuse_opt_options(config: &Lfm2Config) -> Result<(), BuildError> {
         return Err(BuildError::Other(format!(
             "layerdrop ({p}) is not supported: only 0.0 is supported"
         )));
+    }
+    Ok(())
+}
+
+/// Refuses the Phi config options that the forward pass does not compute.
+fn refuse_phi_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.qk_layernorm == Some(true) {
+        return Err(BuildError::Other(
+            "qk_layernorm true is not supported for phi: per-head LayerNorm is not computed".into(),
+        ));
+    }
+    if config.tie_word_embeddings == Some(true) {
+        return Err(BuildError::Other(
+            "tie_word_embeddings true is not supported for phi: lm_head.weight and lm_head.bias must both be present"
+                .into(),
+        ));
+    }
+    if !config.layer_types.is_empty() {
+        if config.layer_types.len() != config.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "layer_types has {} entries for {} layers",
+                config.layer_types.len(),
+                config.num_hidden_layers
+            )));
+        }
+        for (index, layer_type) in config.layer_types.iter().enumerate() {
+            if layer_type != "full_attention" {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {layer_type:?}; only full attention is supported"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -2373,6 +2480,7 @@ mod tests {
                 "lfm2" => lfm2_config(),
                 "mistral" => mistral_config(),
                 "opt" => opt_config(),
+                "phi" => phi_config(),
                 "qwen2" => qwen2_5_config(),
                 "qwen3" => qwen3_config(),
                 "smollm3" => smollm3_config(),
@@ -3124,5 +3232,303 @@ mod tests {
         }))
         .expect("qwen2 ignores StarCoder2 keys");
         assert_eq!(other.architecture, Architecture::Llama);
+    }
+
+    fn phi_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["PhiForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 50256,
+            "embd_pdrop": 0.0,
+            "eos_token_id": 50256,
+            "hidden_act": "gelu_new",
+            "hidden_size": 40,
+            "intermediate_size": 64,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "model_type": "phi",
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.4,
+            "qk_layernorm": false,
+            "resid_pdrop": 0.0,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "vocab_size": 64
+        })
+    }
+
+    #[test]
+    fn phi_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(phi_config());
+        let spec = family_spec(&cfg).expect("phi spec");
+        assert_eq!(spec.architecture, Architecture::Phi);
+        assert_eq!(spec.names, PHI_NAMES);
+        assert_eq!(spec.act, Act::GeluTanh);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 0.4);
+        assert_eq!(spec.rotary_dim(20), 8);
+        assert!(spec.has_rope(0));
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        // Omitted optional keys take transformers 5.27.1 defaults.
+        let omitted_cfg = config(serde_json::json!({"model_type": "phi"}));
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted phi spec");
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(false));
+        assert_eq!(omitted_spec.act, Act::GeluTanh);
+        assert_eq!(omitted_spec.partial_rotary_factor, 0.5);
+        assert_eq!(omitted_spec.rotary_dim(64), 32);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(omitted_spec.parallel_residual);
+
+        // rope_parameters supplies partial_rotary_factor when top-level is absent
+        // and overrides top-level rope_theta.
+        let mut from_params = phi_config();
+        from_params
+            .as_object_mut()
+            .expect("object")
+            .remove("partial_rotary_factor");
+        let new_rope = spec_of(with(
+            from_params,
+            serde_json::json!({
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 50000.0,
+                    "partial_rotary_factor": 0.5
+                }
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 50_000.0);
+        assert_eq!(new_rope.partial_rotary_factor, 0.5);
+        assert_eq!(new_rope.rotary_dim(20), 10);
+    }
+
+    // config.json of huggingface.co/microsoft at the commits phi-1 d4c0adcb065e84e00ca814e35cba3012ea9841ab,
+    // phi-1_5 77aa61eeac94fbf33d492b9f2744c98b42d5b5eb and phi-2 810d367871c1d460086d9f82db8696f2e0a0fcd0.
+    #[test]
+    fn phi_configs_as_published_load() {
+        let phi_1 = r#"{
+          "_name_or_path": "microsoft/phi-1",
+          "architectures": [
+            "PhiForCausalLM"
+          ],
+          "attention_dropout": 0.0,
+          "bos_token_id": null,
+          "embd_pdrop": 0.0,
+          "eos_token_id": null,
+          "hidden_act": "gelu_new",
+          "hidden_size": 2048,
+          "initializer_range": 0.02,
+          "intermediate_size": 8192,
+          "layer_norm_eps": 1e-05,
+          "max_position_embeddings": 2048,
+          "model_type": "phi",
+          "num_attention_heads": 32,
+          "num_hidden_layers": 24,
+          "num_key_value_heads": null,
+          "partial_rotary_factor": 0.5,
+          "qk_layernorm": false,
+          "resid_pdrop": 0.0,
+          "rope_scaling": null,
+          "rope_theta": 10000.0,
+          "tie_word_embeddings": false,
+          "torch_dtype": "float32",
+          "transformers_version": "4.37.0",
+          "use_cache": true,
+          "vocab_size": 51200
+        }"#;
+        let phi_1_5 = r#"{
+          "_name_or_path": "microsoft/phi-1_5",
+          "architectures": [
+            "PhiForCausalLM"
+          ],
+          "attention_dropout": 0.0,
+          "bos_token_id": null,
+          "embd_pdrop": 0.0,
+          "eos_token_id": null,
+          "hidden_act": "gelu_new",
+          "hidden_size": 2048,
+          "initializer_range": 0.02,
+          "intermediate_size": 8192,
+          "layer_norm_eps": 1e-05,
+          "max_position_embeddings": 2048,
+          "model_type": "phi",
+          "num_attention_heads": 32,
+          "num_hidden_layers": 24,
+          "num_key_value_heads": null,
+          "partial_rotary_factor": 0.5,
+          "qk_layernorm": false,
+          "resid_pdrop": 0.0,
+          "rope_scaling": null,
+          "rope_theta": 10000.0,
+          "tie_word_embeddings": false,
+          "torch_dtype": "float16",
+          "transformers_version": "4.37.0",
+          "use_cache": true,
+          "vocab_size": 51200
+        }"#;
+        let phi_2 = r#"{
+          "_name_or_path": "microsoft/phi-2",
+          "architectures": [
+            "PhiForCausalLM"
+          ],
+          "attention_dropout": 0.0,
+          "bos_token_id": 50256,
+          "embd_pdrop": 0.0,
+          "eos_token_id": 50256,
+          "hidden_act": "gelu_new",
+          "hidden_size": 2560,
+          "initializer_range": 0.02,
+          "intermediate_size": 10240,
+          "layer_norm_eps": 1e-05,
+          "max_position_embeddings": 2048,
+          "model_type": "phi",
+          "num_attention_heads": 32,
+          "num_hidden_layers": 32,
+          "num_key_value_heads": 32,
+          "partial_rotary_factor": 0.4,
+          "qk_layernorm": false,
+          "resid_pdrop": 0.1,
+          "rope_scaling": null,
+          "rope_theta": 10000.0,
+          "tie_word_embeddings": false,
+          "torch_dtype": "float16",
+          "transformers_version": "4.37.0",
+          "use_cache": true,
+          "vocab_size": 51200
+        }"#;
+
+        let cases = [
+            ("phi-1", phi_1, 2048usize, 24usize, 32usize),
+            ("phi-1_5", phi_1_5, 2048, 24, 32),
+            ("phi-2", phi_2, 2560, 32, 32),
+        ];
+        for (name, file, hidden_size, layers, rotary_dim) in cases {
+            let cfg = ferrotensor_loader::ModelLoader::config_from_bytes(
+                std::path::Path::new("config.json"),
+                file.as_bytes(),
+            )
+            .expect(name);
+            let spec = family_spec(&cfg).expect(name);
+            assert_eq!(cfg.hidden_size, hidden_size, "{name}: hidden_size");
+            assert_eq!(
+                cfg.intermediate_size,
+                4 * hidden_size,
+                "{name}: intermediate_size"
+            );
+            assert_eq!(cfg.num_hidden_layers, layers, "{name}: num_hidden_layers");
+            assert_eq!(cfg.num_attention_heads, 32, "{name}: num_attention_heads");
+            assert_eq!(cfg.vocab_size, 51200, "{name}: vocab_size");
+            assert_eq!(cfg.norm_eps, 1e-5, "{name}: norm_eps");
+            assert_eq!(
+                cfg.tie_word_embeddings,
+                Some(false),
+                "{name}: tie_word_embeddings"
+            );
+            assert_eq!(spec.architecture, Architecture::Phi, "{name}: architecture");
+            assert_eq!(spec.act, Act::GeluTanh, "{name}: act");
+            assert!(spec.parallel_residual, "{name}: parallel_residual");
+            assert_eq!(
+                spec.rotary_dim(hidden_size / 32),
+                rotary_dim,
+                "{name}: rotary_dim"
+            );
+        }
+    }
+
+    #[test]
+    fn phi_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"qk_layernorm": true}),
+                "qk_layernorm true is not supported for phi: per-head LayerNorm is not computed",
+            ),
+            (
+                serde_json::json!({"tie_word_embeddings": true}),
+                "tie_word_embeddings true is not supported for phi: lm_head.weight and lm_head.bias must both be present",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.0}),
+                "partial_rotary_factor must be in (0.0, 1.0], got 0",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": -0.5}),
+                "partial_rotary_factor must be in (0.0, 1.0], got -0.5",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 1.5}),
+                "partial_rotary_factor must be in (0.0, 1.0], got 1.5",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.01}),
+                "partial_rotary_factor (0.01) yields rotary_dim 0 for head_dim 20; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.25}),
+                "partial_rotary_factor (0.25) yields rotary_dim 5 for head_dim 20; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rope_theta": 0.0}),
+                "rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"rope_theta": -1.0}),
+                "rope_theta must be a positive finite number, got -1",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"phi\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+                "layer 1 is \"sliding_attention\"; only full attention is supported",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(phi_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn phi_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "partial_rotary_factor": 0.0,
+            "qk_layernorm": true,
+            "layer_norm_eps": 1e-6
+        }))
+        .expect("qwen2 ignores Phi keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert!(!spec.parallel_residual);
     }
 }

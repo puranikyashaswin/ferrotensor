@@ -16,9 +16,11 @@
 //! non-power-of-two head counts, head-interleaved `query_key_value`,
 //! `self_attention.dense`, a plain GELU MLP and a tied head) and OPT
 //! (LayerNorm, learned positions with fixed offset 2, no RoPE, a plain ReLU
-//! MLP) and StarCoder2 (LayerNorm, GQA, full RoPE, a sliding window on every
+//! MLP), StarCoder2 (LayerNorm, GQA, full RoPE, a sliding window on every
 //! layer, biases on all six block linears, a plain GELU-tanh MLP and a tied
-//! head).
+//! head) and Phi (single shared LayerNorm, parallel residuals, partial RoPE,
+//! `self_attn.dense`, biases on all six block linears and on `lm_head`, a
+//! plain GELU-new MLP and an untied head).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -141,6 +143,17 @@ const STARCODER2_LINEARS: &[&str] = &[
     "mlp.c_proj",
 ];
 
+/// Phi names its attention output projection `dense` and its plain MLP
+/// projections `fc1` and `fc2`.
+const PHI_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.dense",
+    "mlp.fc1",
+    "mlp.fc2",
+];
+
 /// What differs between the rows of the fixture table.
 struct Family {
     /// The row of `gen_family_fixtures.py` and the fixture subdirectory.
@@ -245,6 +258,10 @@ fn drop_alibi(model: &mut Lfm2Model) {
             attn.alibi = None;
         }
     }
+}
+
+fn drop_lm_head_bias(model: &mut Lfm2Model) {
+    model.lm_head.bias = None;
 }
 
 const LLAMA_TARGETS: &[&str] = &[
@@ -520,6 +537,22 @@ const STARCODER2: Family = Family {
     rope_table: None,
     windows: &[Some(4), Some(4)],
     control: drop_windows,
+    unread: &[],
+};
+
+/// Phi: single shared LayerNorm with bias, parallel residuals, partial RoPE
+/// (`rotary_dim = 8` of `head_dim = 20`), biases on all six block linears and
+/// on `lm_head`, a plain GELU-new MLP and an untied head. The control drops
+/// `lm_head.bias`.
+const PHI: Family = Family {
+    name: "phi",
+    linears: PHI_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "dense", "fc1", "fc2"],
+    vocab: 96,
+    biased: &["q_proj", "k_proj", "v_proj", "dense", "fc1", "fc2"],
+    rope_table: None,
+    windows: &[None, None],
+    control: drop_lm_head_bias,
     unread: &[],
 };
 
@@ -935,6 +968,7 @@ family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
 family!(bloom, BLOOM);
 family!(bloom_six_heads, BLOOM_SIX_HEADS);
 family!(opt, OPT);
+family!(phi, PHI);
 family!(starcoder2, STARCODER2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
@@ -1692,4 +1726,64 @@ fn starcoder2_fused_projections_stay_off_and_fused_decode_matches() {
         REFERENCE_TOL,
         "StarCoder2 cached decoding",
     );
+}
+
+/// Phi has partial RoPE (`rotary_dim = 8` of `head_dim = 20`), a single shared
+/// LayerNorm with parallel residuals, biases on every projection and on
+/// `lm_head`, and no gate projection, so neither `enable_fused_projections`
+/// nor `enable_fused_decode` builds any group: forcing the fused mode builds
+/// none, the training forward still matches transformers, and cached decoding
+/// without a gradient still matches.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn phi_takes_no_fused_projections_or_fused_decode_path() {
+    let Some(fixture) = Fixture::load(PHI.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    assert!(model.lm_head.bias.is_some(), "Phi must load lm_head.bias");
+    for layer in &model.layers {
+        assert!(layer.ffn_norm.is_none(), "Phi has no ffn_norm");
+        assert!(layer.parallel_residual, "Phi uses parallel residuals");
+        let Lfm2LayerOp::Attention(attn) = &layer.op else {
+            panic!("every layer should be attention");
+        };
+        assert_eq!(attn.head_dim, 20, "Phi head_dim");
+        assert_eq!(attn.rotary_dim, 8, "Phi rotary_dim");
+    }
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "Phi has nothing to fuse");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "Phi training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(decode_groups, (0, 0), "Phi has no fused decode group");
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(&decoded, expected, REFERENCE_TOL, "Phi cached decoding");
 }

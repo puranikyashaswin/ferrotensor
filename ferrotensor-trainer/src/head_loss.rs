@@ -624,4 +624,88 @@ mod tests {
             }
         }
     }
+
+    /// With a bias on `lm_head`, the chunked head loss and gradients match
+    /// the whole head, and `chunked_head_loss` gives the same mean loss.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn chunked_head_matches_the_whole_head_with_a_bias() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let values = |n: usize, phase: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (i as f32 * 0.7 + phase).cos() * 0.5)
+                .collect()
+        };
+        let bias_vals = [0.4f32, -0.7, 0.5, 0.1, -0.3];
+        let targets = [0u32, 3, 2, 4, 1];
+        let mask = [1u8, 0, 1, 1, 1];
+        let run = |chunk_rows: Option<usize>| {
+            let mut head = Linear::new(leaf(&ctx, &values(15, 0.2), &[3, 5], true));
+            head.bias = Some(leaf(&ctx, &bias_vals, &[5], true));
+            let hidden = leaf(&ctx, &values(15, 1.1), &[5, 3], true);
+            let loss = if let Some(rows) = chunk_rows {
+                chunked_head_cross_entropy(&head, &hidden, &targets, &mask, 1, rows, &engine)
+                    .expect("valid arguments")
+            } else {
+                let logits = head.forward(&engine, &hidden);
+                crate::masked_cross_entropy_batch(&logits, &targets, &mask, 1, &engine)
+            }
+            .expect("supervised rows");
+            let value = loss.per_sequence.iter().map(|&(l, _)| l).sum::<f32>();
+            loss.tensor.backward(&engine);
+            let bias = head.bias.expect("head bias");
+            let grads = [head.weight, bias, hidden].map(|t| {
+                let grad = t.grad.borrow().clone().expect("a gradient");
+                pollster::block_on(grad.to_vec(&ctx)).expect("GPU readback")
+            });
+            (value, grads)
+        };
+        let (whole_loss, whole_grads) = run(None);
+        for (name, grad) in ["weight", "bias", "hidden"].into_iter().zip(&whole_grads) {
+            let largest = grad.iter().fold(0.0f32, |m, v| v.abs().max(m));
+            assert!(largest > 1e-2, "{name} gradient too small: {grad:?}");
+        }
+        let zero_bias_loss = {
+            let head = Linear::new(leaf(&ctx, &values(15, 0.2), &[3, 5], false));
+            let hidden = leaf(&ctx, &values(15, 1.1), &[5, 3], false);
+            let logits = head.forward(&engine, &hidden);
+            let loss = crate::masked_cross_entropy_batch(&logits, &targets, &mask, 1, &engine)
+                .expect("supervised rows");
+            loss.per_sequence.iter().map(|&(l, _)| l).sum::<f32>()
+        };
+        assert!(
+            (whole_loss - zero_bias_loss).abs() > 1e-2,
+            "bias did not move loss: {whole_loss} vs {zero_bias_loss}"
+        );
+        let mut eval_head = Linear::new(leaf(&ctx, &values(15, 0.2), &[3, 5], false));
+        eval_head.bias = Some(leaf(&ctx, &bias_vals, &[5], false));
+        let eval_hidden = leaf(&ctx, &values(15, 1.1), &[5, 3], false);
+        for rows in [5, 2, 1] {
+            let (chunked_loss, chunked_grads) = run(Some(rows));
+            assert!(
+                (chunked_loss - whole_loss).abs() <= 1e-6,
+                "rows {rows}: {chunked_loss} vs {whole_loss}"
+            );
+            for (got, want) in chunked_grads
+                .iter()
+                .flatten()
+                .zip(whole_grads.iter().flatten())
+            {
+                assert!(
+                    (got - want).abs() <= 1e-6,
+                    "rows {rows}: {chunked_grads:?} vs {whole_grads:?}"
+                );
+            }
+            let (eval_loss, count) =
+                chunked_head_loss(&eval_head, &eval_hidden, &targets, &mask, rows, &engine)
+                    .expect("valid arguments")
+                    .expect("supervised rows");
+            assert_eq!(count, 4);
+            assert!(
+                (eval_loss - whole_loss).abs() <= 1e-6,
+                "eval rows {rows}: {eval_loss} vs {whole_loss}"
+            );
+        }
+    }
 }

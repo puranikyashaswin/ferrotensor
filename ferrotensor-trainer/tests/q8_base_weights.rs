@@ -365,7 +365,8 @@ fn q8_weights_are_stored_at_eight_bits() {
                     }
                 }
                 assert_eq!(layer.operator_norm.weight.data.dtype, DType::FP32);
-                assert_eq!(layer.ffn_norm.weight.data.dtype, DType::FP32);
+                let ffn_norm = layer.ffn_norm.as_ref().expect("ffn_norm");
+                assert_eq!(ffn_norm.weight.data.dtype, DType::FP32);
             }
             // 32 x 32 at 8 bits: 256 words of codes and 16 words of scales
             // (one block per column, two scales to a word), 272 words in all.
