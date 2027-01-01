@@ -64,6 +64,7 @@ fn main() {
                 window: None,
                 attention_scale: None,
                 rope: true,
+                alibi: None,
                 fused: FusedSlot::default(),
             },
             norm2: RMSNorm::new(w_norm.clone(), 1e-5),

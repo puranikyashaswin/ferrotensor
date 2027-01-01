@@ -50,6 +50,24 @@ var<workgroup> dd_q: array<vec4<f32>, DD_ROWS * DR_K4>;
 // What makes the key and the query of a row have length 1.
 var<workgroup> dd_unit: array<vec2<f32>, DD_ROWS>;
 
+// ln(1 + e^x), as softplus_value in kernels.wgsl. A head that forgets slowly has a small
+// e = e^-|x|, of which 1 + e keeps few digits and the GPU log near 1 fewer; what the decay
+// is off by adds up with every token.
+fn dd_softplus(x: f32) -> f32 {
+    let e = exp(-abs(x));
+    let s = e / (2.0 + e);
+    let s2 = s * s;
+    var p = 1.0 / 15.0;
+    p = p * s2 + 1.0 / 13.0;
+    p = p * s2 + 1.0 / 11.0;
+    p = p * s2 + 1.0 / 9.0;
+    p = p * s2 + 1.0 / 7.0;
+    p = p * s2 + 1.0 / 5.0;
+    p = p * s2 + 1.0 / 3.0;
+    p = p * s2 + 1.0;
+    return max(x, 0.0) + 2.0 * s * p;
+}
+
 // One workgroup per 64 values of a head of a sequence; a thread has one of them.
 @compute @workgroup_size(64)
 fn delta_rule(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
@@ -99,7 +117,7 @@ fn delta_rule(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
                 let row = own.x + t0 + t;
                 let unit = dd_unit[t];
                 let a = dd_ba[(2u * row + 1u) * heads + h] + dd_heads[heads + h];
-                let decay = exp(-dd_heads[h] * (max(a, 0.0) + log(1.0 + exp(-abs(a)))));
+                let decay = exp(-dd_heads[h] * dd_softplus(a));
                 let beta = 1.0 / (1.0 + exp(-dd_ba[2u * row * heads + h]));
                 let base = t * DR_K4;
                 var seen = 0.0;

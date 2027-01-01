@@ -44,10 +44,23 @@
 //!   `lm_head.weight` head (untied by default). The `attention.bias`,
 //!   `attention.masked_bias` and `attention.rotary_emb.inv_freq` buffers are
 //!   never read.
+//! * **BLOOM** (`model_type` `bloom`, see [`family_spec`]): LayerNorm with a
+//!   bias (including `word_embeddings_layernorm`), ALiBi position biases, no
+//!   RoPE, sequential residuals, head-interleaved
+//!   `self_attention.query_key_value` split into `q_proj`, `k_proj` and
+//!   `v_proj` at load time, `self_attention.dense`, plain
+//!   `mlp.{dense_h_to_4h,dense_4h_to_h}` of width `4 * hidden_size`, optional
+//!   `transformer.` prefix, and tied head unless `tie_word_embeddings` is
+//!   false or `lm_head.weight` is present.
 //! * **OPT** (`model_type` `opt`, see [`family_spec`]): LayerNorm with a bias,
 //!   learned position embeddings with fixed offset 2 (`max_position_embeddings + 2`
 //!   rows), no RoPE, separate `self_attn.{q,k,v,out}_proj` and plain
 //!   `{fc1,fc2}` projections with optional biases, and optional `model.` prefix.
+//! * **StarCoder2** (`model_type` `starcoder2`, see [`family_spec`]): LayerNorm
+//!   with a bias, GQA, full RoPE, optional sliding window on every layer,
+//!   separate `self_attn.{q,k,v,o}_proj` and plain `mlp.{c_fc,c_proj}`
+//!   projections with biases governed by `use_bias` (default true), and a tied
+//!   head unless `tie_word_embeddings` is false or `lm_head.weight` is present.
 //!
 //! Base weights are frozen ([`Tensor::frozen`]) unless
 //! [`Lfm2ModelBuilder::with_trainable_base`] is set, so LoRA training skips
@@ -61,7 +74,9 @@
 
 use crate::family::{family_spec, FamilySpec, LayerKind, NormKind, Positions};
 use crate::lfm::{Lfm2Block, Lfm2Conv, Lfm2LayerOp, Lfm2Model};
-use crate::{Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, MLP};
+use crate::{
+    Alibi, Attention, FusedSlot, Linear, LoRAAdapter, RMSNorm, ALIBI_DEFAULT_POSITIONS, MLP,
+};
 use ferrotensor_autograd::Tensor;
 use ferrotensor_backend::q4::Q4Group;
 use ferrotensor_backend::{
@@ -113,6 +128,22 @@ fn layer_index(name: &str) -> Option<usize> {
     let mut parts = name.split('.');
     parts.find(|p| *p == "layers")?;
     parts.next()?.parse().ok()
+}
+
+/// One more than the highest block index in `names` (`layers.N` or the
+/// GPT-2 style `h.N`), 0 when no name has one.
+fn stored_layers<'n>(names: impl Iterator<Item = &'n str>) -> usize {
+    names
+        .filter_map(|name| {
+            let parts: Vec<&str> = name.split('.').collect();
+            parts
+                .windows(2)
+                .find(|pair| matches!(pair[0], "layers" | "h"))
+                .and_then(|pair| pair[1].parse::<usize>().ok())
+        })
+        .map(|index: usize| index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Which frozen linear weights [`Lfm2ModelBuilder::with_q4_selection`]
@@ -1007,6 +1038,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: spec.window(layer_idx),
             attention_scale: spec.attention_scale,
             rope: has_rope,
+            alibi: None,
             fused: FusedSlot::default(),
         })
     }
@@ -1135,6 +1167,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             window: None,
             attention_scale: None,
             rope: false,
+            alibi: None,
             fused: FusedSlot::default(),
         };
 
@@ -1174,14 +1207,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
         })
     }
 
-    /// One GPT-NeoX block. `ckpt_prefix` is `gpt_neox.` or empty, and the
-    /// weights are named `model.layers.N....` inside the model.
-    fn build_gpt_neox_layer(
+    /// One GPT-NeoX or BLOOM block. Both store `query_key_value` in the
+    /// head-interleaved `[n_heads, 3, head_dim, ...]` layout, and the weights
+    /// are named `model.layers.N....` inside the model.
+    fn build_interleaved_qkv_layer(
         &self,
         spec: &FamilySpec,
         ckpt_prefix: &str,
         layer_idx: usize,
+        alibi: Option<&Alibi>,
     ) -> Result<Lfm2Block> {
+        let is_bloom = spec.architecture == Architecture::Bloom;
+        let family_name = if is_bloom { "BLOOM" } else { "GPT-NeoX" };
+        let rope = spec.positions == Positions::Rope;
         let names = &spec.names;
         let ckpt = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
         let own_attn = format!("model.layers.{layer_idx}.self_attn");
@@ -1195,17 +1233,23 @@ impl<'a> Lfm2ModelBuilder<'a> {
         }
         let head_dim = self.config.head_dim.unwrap_or(hidden / n_heads);
         if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
-            return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
-            )));
+            return Err(BuildError::Other(if rope {
+                format!(
+                    "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                )
+            } else {
+                format!(
+                    "head_dim {head_dim} is not supported (the attention kernel needs an even size of at most 128)"
+                )
+            }));
         }
         if n_heads * head_dim != hidden {
             return Err(BuildError::Other(format!(
-                "num_attention_heads ({n_heads}) * head_dim ({head_dim}) must equal hidden_size ({hidden}) for GPT-NeoX"
+                "num_attention_heads ({n_heads}) * head_dim ({head_dim}) must equal hidden_size ({hidden}) for {family_name}"
             )));
         }
         let rotary_dim = spec.rotary_dim(head_dim);
-        let use_attn_bias = self.config.attention_bias.unwrap_or(true);
+        let use_attn_bias = is_bloom || self.config.attention_bias.unwrap_or(true);
 
         let attn_ckpt = format!("{ckpt}.{}", names.attn);
         let qkv_prefix = format!("{attn_ckpt}.query_key_value");
@@ -1224,7 +1268,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         }
         let qkv_bias = if use_attn_bias {
-            self.read_optional_bias(&qkv_prefix, 3 * hidden)?
+            let bias = self.read_optional_bias(&qkv_prefix, 3 * hidden)?;
+            if is_bloom && bias.is_none() {
+                return Err(BuildError::Other(format!("{qkv_prefix}.bias is missing")));
+            }
+            bias
         } else {
             None
         };
@@ -1268,27 +1316,34 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self.reject_pre_quantized(&dense_prefix)?;
         let dense_weight = self.load_linear_weight_tensor(&dense_prefix)?;
         let dense_bias = if use_attn_bias {
-            self.read_optional_bias(&dense_prefix, hidden)?
-                .map(|b| self.wrap(UnifiedTensor::new(&self.ctx, &b, &[hidden])))
+            let bias = self.read_optional_bias(&dense_prefix, hidden)?;
+            if is_bloom && bias.is_none() {
+                return Err(BuildError::Other(format!("{dense_prefix}.bias is missing")));
+            }
+            bias.map(|b| self.wrap(UnifiedTensor::new(&self.ctx, &b, &[hidden])))
         } else {
             None
         };
+        let dense_lora = format!("{}.dense", names.attn);
         let o_proj = Linear {
             bias: dense_bias,
-            ..self.maybe_add_lora(Linear::new(dense_weight), "attention.dense", seed)
+            ..self.maybe_add_lora(Linear::new(dense_weight), &dense_lora, seed)
         };
 
-        let rope_inv_freq = spec
-            .rope
-            .map(|scaling| {
-                RopeFreqs::new(
-                    &self.ctx,
-                    &scaling.inv_freq(rotary_dim, spec.rope_theta),
-                    rotary_dim,
-                )
-            })
-            .transpose()
-            .map_err(|e| BuildError::Other(e.to_string()))?;
+        let rope_inv_freq = if rope {
+            spec.rope
+                .map(|scaling| {
+                    RopeFreqs::new(
+                        &self.ctx,
+                        &scaling.inv_freq(rotary_dim, spec.rope_theta),
+                        rotary_dim,
+                    )
+                })
+                .transpose()
+                .map_err(|e| BuildError::Other(e.to_string()))?
+        } else {
+            None
+        };
 
         let attention = Attention {
             q_proj,
@@ -1306,15 +1361,29 @@ impl<'a> Lfm2ModelBuilder<'a> {
             k_norm: None,
             window: None,
             attention_scale: None,
-            rope: true,
+            rope,
+            alibi: alibi.cloned(),
             fused: FusedSlot::default(),
         };
+
+        let mlp_prefix = format!("{ckpt}.{}", names.mlp);
+        let mlp = self.build_mlp(spec, &mlp_prefix, seed)?;
+        if is_bloom {
+            let [_, up, down] = names.mlp_proj;
+            for (proj, linear) in [(up, &mlp.up_proj), (down, &mlp.down_proj)] {
+                if linear.bias.is_none() {
+                    return Err(BuildError::Other(format!(
+                        "{mlp_prefix}.{proj}.bias is missing"
+                    )));
+                }
+            }
+        }
 
         Ok(Lfm2Block {
             operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
             op: Lfm2LayerOp::Attention(attention),
             ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
-            mlp: self.build_mlp(spec, &format!("{ckpt}.{}", names.mlp), seed)?,
+            mlp,
             residual_scale: 1.0,
             parallel_residual: spec.parallel_residual,
         })
@@ -1369,10 +1438,15 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(self.wrap(UnifiedTensor::new(&self.ctx, &data, &shape)))
     }
 
-    /// The checkpoint's prefix for GPT-2 and GPT-Neo (`transformer.` or empty)
-    /// or OPT (`model.` or empty).
+    /// The checkpoint's prefix for BLOOM, GPT-2 and GPT-Neo (`transformer.`
+    /// or empty), GPT-NeoX (`gpt_neox.` or empty) or OPT (`model.` or empty).
     fn family_prefix(&self, arch: Architecture) -> Result<&'static str> {
         match arch {
+            Architecture::Bloom => self.optional_prefix(
+                "transformer.",
+                "word_embeddings.weight",
+                "no BLOOM token embedding (transformer.word_embeddings.weight or word_embeddings.weight)",
+            ),
             Architecture::Gpt2 => self.optional_prefix(
                 "transformer.",
                 "wte.weight",
@@ -1393,7 +1467,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "decoder.embed_tokens.weight",
                 "no OPT token embedding (model.decoder.embed_tokens.weight or decoder.embed_tokens.weight)",
             ),
-            Architecture::Llama | Architecture::Lfm2 => Ok(""),
+            Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => Ok(""),
         }
     }
 
@@ -1433,6 +1507,14 @@ impl<'a> Lfm2ModelBuilder<'a> {
     ) -> Result<Lfm2Block> {
         let names = &spec.names;
         let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
+        if spec.architecture == Architecture::Starcoder2 {
+            check_starcoder2_biases(
+                self.weights,
+                self.config.use_bias.unwrap_or(true),
+                names,
+                &prefix,
+            )?;
+        }
         let seed = layer_idx as u64 + 1;
         let op = match spec.layer(layer_idx)? {
             LayerKind::Conv => Lfm2LayerOp::Conv(self.build_conv(&format!("{prefix}.conv"), seed)?),
@@ -1492,6 +1574,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0))
     }
 
+    /// Fails unless `tensor` has one row per token of `vocab_size`. A larger
+    /// vocab_size panicked in the forward, and a smaller one gave wrong text
+    /// with exit code 0, since token ids and logits past it were cut.
+    fn check_vocab_rows(&self, tensor: &str, rows: usize) -> Result<()> {
+        let vocab = self.config.vocab_size;
+        if rows != vocab {
+            return Err(BuildError::Other(format!(
+                "{tensor} has {rows} rows, one per token, but config.json gives vocab_size {vocab}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the complete model, or explain which weight or setting is
     /// missing or unsupported.
     pub fn build(self) -> Result<Lfm2Model> {
@@ -1531,21 +1626,53 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let ckpt_prefix = self.family_prefix(arch)?;
         let embed_name = match arch {
+            Architecture::Bloom => format!("{ckpt_prefix}word_embeddings"),
             Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
             Architecture::GptNeoX => format!("{ckpt_prefix}embed_in"),
             Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
-            Architecture::Llama | Architecture::Lfm2 => "model.embed_tokens".to_string(),
+            Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
+                "model.embed_tokens".to_string()
+            }
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
+        self.check_vocab_rows(
+            &format!("{embed_name}.weight"),
+            embed_tokens.data.shape.first().copied().unwrap_or(0),
+        )?;
+        let in_file = stored_layers(self.weights.tensor_names());
+        if in_file > n_layers {
+            log::warn!(
+                "the weights hold {in_file} layers, but config.json gives num_hidden_layers {n_layers}: layers {n_layers} to {} are not used",
+                in_file - 1
+            );
+        }
+        let embedding_norm = if arch == Architecture::Bloom {
+            Some(self.build_layer_norm(&format!("{ckpt_prefix}word_embeddings_layernorm"))?)
+        } else {
+            None
+        };
+        let bloom_alibi = (arch == Architecture::Bloom).then(|| {
+            Alibi::new(
+                &self.ctx,
+                self.config.num_attention_heads,
+                ALIBI_DEFAULT_POSITIONS,
+            )
+        });
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
             layers.push(match arch {
                 Architecture::Gpt2 => self.build_gpt2_layer(&spec, ckpt_prefix, i)?,
-                Architecture::GptNeoX => self.build_gpt_neox_layer(&spec, ckpt_prefix, i)?,
+                Architecture::GptNeoX => {
+                    self.build_interleaved_qkv_layer(&spec, ckpt_prefix, i, None)?
+                }
+                Architecture::Bloom => {
+                    self.build_interleaved_qkv_layer(&spec, ckpt_prefix, i, bloom_alibi.as_ref())?
+                }
                 Architecture::Llama
                 | Architecture::Lfm2
                 | Architecture::GptNeo
-                | Architecture::Opt => self.build_layer(&spec, ckpt_prefix, i)?,
+                | Architecture::Opt
+                | Architecture::Starcoder2 => self.build_layer(&spec, ckpt_prefix, i)?,
             });
         }
 
@@ -1588,13 +1715,36 @@ impl<'a> Lfm2ModelBuilder<'a> {
                         .into(),
                 ));
             }
+        } else if arch == Architecture::Bloom {
+            if self.has("lm_head.weight")? {
+                self.build_linear("lm_head", "lm_head", 0)?
+            } else if self.config.tie_word_embeddings.unwrap_or(true) {
+                self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
+            } else {
+                return Err(BuildError::Other(
+                    "BLOOM checkpoint has no lm_head.weight and tie_word_embeddings is false"
+                        .into(),
+                ));
+            }
+        } else if arch == Architecture::Starcoder2 {
+            if self.has("lm_head.weight")? {
+                self.build_linear("lm_head", "lm_head", 0)?
+            } else if self.config.tie_word_embeddings.unwrap_or(true) {
+                self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
+            } else {
+                return Err(BuildError::Other(
+                    "StarCoder2 checkpoint has no lm_head.weight and tie_word_embeddings is false"
+                        .into(),
+                ));
+            }
         } else if self.has("lm_head.weight")? {
             self.build_linear("lm_head", "lm_head", 0)?
         } else {
             self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
         };
+        self.check_vocab_rows("the output head (lm_head)", lm_head.out_features())?;
 
-        let mut model = Lfm2Model::new(embed_tokens, None, layers, norm_f, lm_head)
+        let mut model = Lfm2Model::new(embed_tokens, embedding_norm, layers, norm_f, lm_head)
             .with_architecture(arch)
             .with_embedding_scale(spec.embedding_scale)
             .with_logits_scale(spec.logits_scale);
@@ -1630,6 +1780,45 @@ impl<'a> Lfm2ModelBuilder<'a> {
             None => model,
         })
     }
+}
+
+/// Checks that the six StarCoder2 block projections carry `.bias` if and only
+/// if `use_bias` is true.
+fn check_starcoder2_biases(
+    weights: &WeightsContext,
+    use_bias: bool,
+    names: &crate::family::Names,
+    prefix: &str,
+) -> Result<()> {
+    let attn_prefix = format!("{prefix}.{}", names.attn);
+    let mlp_prefix = format!("{prefix}.{}", names.mlp);
+    let [q_name, k_name, v_name, o_name] = names.attn_proj;
+    let [_, up_name, down_name] = names.mlp_proj;
+    for proj in [
+        format!("{attn_prefix}.{q_name}"),
+        format!("{attn_prefix}.{k_name}"),
+        format!("{attn_prefix}.{v_name}"),
+        format!("{attn_prefix}.{o_name}"),
+        format!("{mlp_prefix}.{up_name}"),
+        format!("{mlp_prefix}.{down_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = weights
+            .get_tensor_info(&bias_name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| {
+                BuildError::Other(format!("cannot read {bias_name} from the checkpoint: {e}"))
+            })?;
+        if use_bias && !has_bias {
+            return Err(BuildError::Other(format!("{bias_name} is missing")));
+        }
+        if !use_bias && has_bias {
+            return Err(BuildError::Other(format!(
+                "{bias_name} is present but use_bias is false"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Splits the row-major matrix `data` of `rows` rows and `3 * width` columns
@@ -1748,7 +1937,7 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 mod tests {
     use super::{
         lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
-        Q4Group, Q4Selection,
+        stored_layers, Q4Group, Q4Selection,
     };
 
     #[test]
@@ -1909,6 +2098,24 @@ mod tests {
     }
 
     #[test]
+    fn stored_layers_counts_blocks_of_every_naming() {
+        let llama = [
+            "model.embed_tokens.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.29.self_attn.q_proj.weight",
+            "model.norm.weight",
+        ];
+        assert_eq!(stored_layers(llama.into_iter()), 30);
+        let gpt2 = ["wte.weight", "h.0.attn.c_attn.weight", "h.11.mlp.c_fc.bias"];
+        assert_eq!(stored_layers(gpt2.into_iter()), 12);
+        let opt = ["model.decoder.layers.3.fc1.weight"];
+        assert_eq!(stored_layers(opt.into_iter()), 4);
+        assert_eq!(stored_layers(["lm_head.weight"].into_iter()), 0);
+        let huge = format!("model.layers.{}.x", usize::MAX);
+        assert_eq!(stored_layers([huge.as_str()].into_iter()), usize::MAX);
+    }
+
+    #[test]
     fn the_embed_key_covers_the_position_table() {
         assert!(module_matches("embed", "model.embed_positions.weight"));
         assert!(module_matches("all", "model.embed_positions.weight"));
@@ -2003,6 +2210,151 @@ mod tests {
             lora_selected(&["dense"], &neox_lora),
             ["attention.dense", "dense_h_to_4h", "dense_4h_to_h"]
         );
+    }
+
+    #[test]
+    fn bloom_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.dense.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.dense_h_to_4h.weight",
+            "model.layers.0.mlp.dense_4h_to_h.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+        let bloom_lora = [
+            "query_key_value.q_proj",
+            "query_key_value.k_proj",
+            "query_key_value.v_proj",
+            "self_attention.dense",
+            "dense_h_to_4h",
+            "dense_4h_to_h",
+        ];
+        assert_eq!(
+            lora_selected(&["q_proj", "k_proj", "v_proj"], &bloom_lora),
+            [
+                "query_key_value.q_proj",
+                "query_key_value.k_proj",
+                "query_key_value.v_proj"
+            ]
+        );
+        assert_eq!(
+            lora_selected(&["self_attention.dense"], &bloom_lora),
+            ["self_attention.dense"]
+        );
+        assert_eq!(
+            lora_selected(&["dense"], &bloom_lora),
+            ["self_attention.dense", "dense_h_to_4h", "dense_4h_to_h"]
+        );
+    }
+
+    #[test]
+    fn starcoder2_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.c_fc.weight",
+            "model.layers.0.mlp.c_proj.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+    }
+
+    #[test]
+    fn starcoder2_bias_check_enforces_all_six_block_projections() {
+        use super::{check_starcoder2_biases, BuildError};
+        use crate::family::STARCODER2_NAMES;
+        use ferrotensor_loader::WeightsContext;
+        use safetensors::tensor::TensorView;
+        use safetensors::Dtype;
+        use std::collections::HashMap;
+
+        let biases = [
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.self_attn.k_proj.bias",
+            "model.layers.0.self_attn.v_proj.bias",
+            "model.layers.0.self_attn.o_proj.bias",
+            "model.layers.0.mlp.c_fc.bias",
+            "model.layers.0.mlp.c_proj.bias",
+        ];
+        let zero = 0.0f32.to_le_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-starcoder2-bias-check-{}.safetensors",
+            std::process::id()
+        ));
+        let load = |names: &[&str]| -> WeightsContext {
+            let views: HashMap<String, TensorView<'_>> = names
+                .iter()
+                .map(|&name| {
+                    (
+                        name.to_string(),
+                        TensorView::new(Dtype::F32, vec![1], &zero).expect("view"),
+                    )
+                })
+                .collect();
+            let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+            std::fs::write(&path, data).expect("write");
+            let mut weights = WeightsContext::new();
+            weights.load_file(&path).expect("load");
+            weights
+        };
+
+        let all = load(&biases);
+        assert_eq!(
+            check_starcoder2_biases(&all, true, &STARCODER2_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(all);
+
+        let none = load(&[]);
+        assert_eq!(
+            check_starcoder2_biases(&none, false, &STARCODER2_NAMES, "model.layers.0"),
+            Ok(())
+        );
+        drop(none);
+
+        for &target in &biases {
+            let without: Vec<&str> = biases.iter().copied().filter(|&n| n != target).collect();
+            let weights = load(&without);
+            assert_eq!(
+                check_starcoder2_biases(&weights, true, &STARCODER2_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!("{target} is missing"))),
+                "{target}"
+            );
+            drop(weights);
+
+            let with_one = load(&[target]);
+            assert_eq!(
+                check_starcoder2_biases(&with_one, false, &STARCODER2_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{target} is present but use_bias is false"
+                ))),
+                "{target}"
+            );
+            drop(with_one);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The linear weights of a three-layer Llama model and an LFM2 block.

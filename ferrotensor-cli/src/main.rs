@@ -770,6 +770,8 @@ struct TrainArgs {
     sync_dir: Option<PathBuf>,
     /// Print GPU memory by category after the model loads and after each of
     /// the first STEPS optimizer steps, and write OUT/memory_report.json.
+    /// Synchronizes and trims the buffer pool to its base cap before each
+    /// sample, so active-cycle idle memory is not shown.
     #[arg(
         long,
         value_name = "STEPS",
@@ -3287,7 +3289,7 @@ pub(crate) fn configure_trainer(
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
     }
-    if mixed || engine.coop_matmul_active() {
+    if mixed {
         trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     trainer.dropout_seed = args.seed;

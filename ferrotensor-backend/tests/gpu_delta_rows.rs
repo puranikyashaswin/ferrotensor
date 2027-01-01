@@ -1033,3 +1033,89 @@ fn delta_rows_refuse_aliased_read_and_write_buffers() {
         "delta_rule out==state returned unexpected error: {err}"
     );
 }
+
+/// Heads that forget a few millionths or ten-thousandths of their state with a token, as the
+/// released Qwen3.5 and Qwen4 have some: what the decay is off by adds up over the text.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_head_that_forgets_slowly_stays_right_over_a_long_text() {
+    let _lock = gpu_lock::lock();
+    let ctx = pollster::block_on(WgpuContext::new());
+    let engine = ComputeEngine::new(&ctx);
+    let dims = DeltaDims {
+        key_heads: 3,
+        value_heads: 3,
+        key_dim: 8,
+        value_dim: 12,
+    };
+    let (channels, width, rows) = (dims.channels(), 3 * 12, 2000);
+    let mut rng = Rng(5);
+    let layer = Layer {
+        dims,
+        taps: 2,
+        // The convolution hands its input on.
+        weight: [vec![0.0; channels], vec![1.0; channels]].concat(),
+        // e^a is 1.5, 1.4 and 100.5 steps of f32 above 1, so that 1 + e^a is off by half a
+        // step, up, down and up, with every token.
+        heads: vec![16.0, 16.0, 16.0, -15.536, -15.605, -11.332],
+        norm: vec![1.0; 12],
+    };
+    let mut ba = rng.vec(rows * 6, 0.3);
+    // Every token writes little, so that the old values count.
+    for row in ba.chunks_mut(6) {
+        row[..3].iter_mut().for_each(|b| *b -= 6.0);
+        row[3..].fill(0.0);
+    }
+    let s = Inputs {
+        rows,
+        qkv: rng.vec(rows * channels, 2.0),
+        ba,
+        z: vec![30.0; rows * width],
+    };
+    let want = reference(&layer, &s);
+    let tensor = |v: &[f32], shape: &[usize]| UnifiedTensor::new(&ctx, v, shape);
+    let span = StateSpan {
+        rows,
+        from: None,
+        to: 0,
+        prev_tokens: [0; 2],
+    };
+    let step = StateRows::new(&ctx, &[span]).unwrap();
+    let shape = (dims, 2);
+    let (past, state) = (
+        UnifiedTensor::zeros(&ctx, &[1, channels]),
+        UnifiedTensor::zeros(&ctx, &[1, width * 8]),
+    );
+    let (qkv, core, out) = (
+        UnifiedTensor::empty(&ctx, &[rows, channels]),
+        UnifiedTensor::empty(&ctx, &[rows, width]),
+        UnifiedTensor::empty(&ctx, &[rows, width]),
+    );
+    let x = tensor(&s.qkv, &[rows, channels]);
+    let weight = tensor(&layer.weight, &[2, channels]);
+    let heads = tensor(&layer.heads, &[2, 3]);
+    let (ba, z) = (tensor(&s.ba, &[rows, 6]), tensor(&s.z, &[rows, width]));
+    engine
+        .delta_conv(&ctx, &step, shape, (&x, &weight), &past, &qkv)
+        .unwrap();
+    engine
+        .delta_rule(&ctx, &step, shape, (&qkv, &ba, &heads), &state, &core)
+        .unwrap();
+    let norm = (&tensor(&layer.norm, &[12]), EPS, GateAct::Silu);
+    engine
+        .delta_norm(&ctx, &step, shape, (&core, &z), norm, &out)
+        .unwrap();
+    let got = pollster::block_on(out.to_vec(&ctx)).unwrap();
+    for h in 0..3 {
+        // The last 100 tokens, which read what the first ones wrote.
+        let head = |t: usize| (t * 3 + h) * 12..(t * 3 + h + 1) * 12;
+        let (mut off, mut all) = (0.0, 0.0);
+        for i in (rows - 100..rows).flat_map(head) {
+            off += (f64::from(got[i]) - want[i]).powi(2);
+            all += want[i].powi(2);
+        }
+        let rel = (off / all).sqrt();
+        eprintln!("head {h}: off by {rel:.1e}");
+        assert!(rel < 2e-5, "head {h} is off by {rel:.1e}");
+    }
+}

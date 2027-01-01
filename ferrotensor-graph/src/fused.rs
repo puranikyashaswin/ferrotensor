@@ -347,6 +347,7 @@ impl Attention {
             || self.k_norm.is_some()
             || !self.rope
             || self.rotary_dim != self.head_dim
+            || self.alibi.is_some()
             || !choice.wants(FuseKind::Qkv, self.qkv_shape(rows))
         {
             return Ok(false);
@@ -412,8 +413,8 @@ impl Attention {
         input: &Tensor,
         rank: usize,
     ) -> Option<Arc<FusedProjections>> {
-        if !self.rope || self.rotary_dim != self.head_dim {
-            // The fused kernel rotates full head_dim inside itself.
+        if !self.rope || self.rotary_dim != self.head_dim || self.alibi.is_some() {
+            // The fused kernel rotates full head_dim inside itself and has no ALiBi mask.
             return None;
         }
         let group = self.fused.get()?;

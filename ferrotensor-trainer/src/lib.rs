@@ -17,6 +17,7 @@
 //! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_backend::pool::PoolTraining;
 use ferrotensor_backend::{
     with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
@@ -108,8 +109,9 @@ pub struct Trainer {
     pub grad_accum_steps: usize,
     /// Micro-batches accumulated so far in the current window.
     pub step_in_accum: usize,
-    /// Optional dynamic loss scaler; the CLI sets one when matmuls run on
-    /// cooperative matrices.
+    /// Dynamic loss scaler. [`new`](Self::new) sets one where the
+    /// cooperative-matrix kernels run: they round gradients to f16, where
+    /// small ones vanish. Until the step the gradients carry the scale.
     pub scaler: Option<GradScaler>,
     /// Multi-process gradient averaging through a shared directory.
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
@@ -174,6 +176,8 @@ pub struct Trainer {
     /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
     /// follows the accumulation window.
     fused_optim: Option<bool>,
+    /// Dropped last, when the tensors of the other fields are back.
+    pool_training: PoolTraining,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -276,7 +280,8 @@ pub(crate) fn backward_pass(
 }
 
 impl Trainer {
-    /// A trainer with no clipping, accumulation, scaler or schedule.
+    /// A trainer with no clipping, accumulation or schedule, and a
+    /// [`scaler`](Self::scaler) only where the kernels need one.
     pub fn new(
         model: Lfm2Model,
         optimizer: Box<dyn Optimizer>,
@@ -284,14 +289,15 @@ impl Trainer {
         engine: Arc<ComputeEngine>,
     ) -> Self {
         Self {
+            pool_training: ctx.pool.training(),
             model,
             optimizer,
             ctx,
+            scaler: GradScaler::for_engine(&engine),
             engine,
             clip_grad_norm: None,
             grad_accum_steps: 1,
             step_in_accum: 0,
-            scaler: None,
             distributed_grad_sync: None,
             lr_scheduler: None,
             length_bucket: 0,
@@ -401,7 +407,7 @@ impl Trainer {
     }
 
     /// Scale the loss before backward and skip steps whose gradients overflow.
-    /// The CLI does not call this.
+    /// Replaces the [`scaler`](Self::scaler) of [`new`](Self::new).
     pub fn with_grad_scaler(mut self, scaler: GradScaler) -> Self {
         self.scaler = Some(scaler);
         self
@@ -521,6 +527,8 @@ impl Trainer {
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
 
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, padded_len as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &mask, 1);
         let out = {
@@ -732,7 +740,7 @@ impl Trainer {
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             backward_pass(&loss, &self.model.params(), &self.engine)?;
-            if self.defer_loss_readback {
+            if self.defer_loss_readback && self.step_in_accum + sequences < self.grad_accum_steps {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
@@ -788,6 +796,7 @@ impl Trainer {
         }
         let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        self.backward_mark = None;
         // The partial sums came last.
         let norm = partials
             .and_then(|_| read.pop())
@@ -1001,6 +1010,7 @@ impl Trainer {
         {
             let ctx = Arc::clone(&self.ctx);
             let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            let _own_sizes = ctx.pool.own_sizes();
             if fused {
                 // The step releases them; these clones would keep them alive.
                 drop(grads);
@@ -1115,6 +1125,8 @@ impl Trainer {
             masks.resize(masks.len() + padded_len - len, 0);
         }
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, (chunk.len() * padded_len) as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());
         let out = {

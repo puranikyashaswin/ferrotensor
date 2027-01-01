@@ -1590,9 +1590,11 @@ mod tests {
 
     #[test]
     fn gpt_neo_gpt_neox_and_opt_are_refused_by_gguf_arch_lookup() {
+        assert_eq!(Arch::of(Some("bloom")), None);
         assert_eq!(Arch::of(Some("gpt_neo")), None);
         assert_eq!(Arch::of(Some("gpt_neox")), None);
         assert_eq!(Arch::of(Some("opt")), None);
+        assert_eq!(Arch::of(Some("starcoder2")), None);
         assert_eq!(Arch::of(Some("gpt2")), None);
         assert_eq!(Arch::of(Some("llama")), Some(Arch::Llama));
     }
