@@ -475,6 +475,16 @@ fn a_state_whose_copy_was_lost_is_not_kept() {
         }
         cache.keep(&gpu.engine, &sequence);
         assert_eq!(errors.finish().is_err(), lost);
+        // To keep it took more places, and the sequence goes on from its own state.
+        let mut parts = [Part {
+            sequence: &mut sequence,
+            ids: &ids[10..20],
+            logits: Wanted::All,
+        }];
+        let logits = cache.run(&model, &gpu.engine, &mut parts).unwrap().unwrap();
+        let got = pollster::block_on(logits.data.to_vec(&gpu.ctx)).unwrap();
+        let rows = 10 * VOCAB..20 * VOCAB;
+        assert_near("after it", &got, &want.logits[0][rows], F32_BOUND);
         cache.finish(sequence);
     }
     let next = cache.begin(&gpu.engine, ids, TOKENS).unwrap().sequence;

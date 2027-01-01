@@ -258,10 +258,15 @@ impl States {
             }
             let make = |n| UnifiedTensor::empty_unpooled(ctx, &[places, n], DType::FP32);
             let new = ctx.catch_errors(|| shape.values.map(make))?;
-            for (old, new) in old.into_iter().flatten().zip(&new) {
-                engine.copy_tensor(ctx, old, new, 0);
-            }
-            ctx.try_synchronize().map_err(|e| e.to_string())?;
+            // The copies are lost with any work that was lost before them, also when a
+            // watch of the caller is the one to report that.
+            let copied = ctx.catch_errors(|| {
+                for (old, new) in old.into_iter().flatten().zip(&new) {
+                    engine.copy_tensor(ctx, old, new, 0);
+                }
+                ctx.try_synchronize()
+            })?;
+            copied.map_err(|e| e.to_string())?;
             match self.tensors.get_mut(layer) {
                 Some(old) => *old = new,
                 None => self.tensors.push(new),
@@ -1589,6 +1594,44 @@ mod tests {
             let layers = if places == 0 { 0 } else { 4 };
             assert_eq!((cache.states.places, rows), (places, vec![places; layers]));
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_growth_whose_copies_are_lost_leaves_the_states_in_use() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let shapes = vec![StateShape { values: [4, 2] }; 2];
+        let mut cache = PagedCache::new(Arc::clone(&ctx), &[], shapes, DType::FP32);
+        cache.grow(&engine, &[2]).expect("two places");
+        for tensor in cache.states.tensors.iter().flatten() {
+            let values: Vec<f32> = (1..=2 * tensor.shape[1]).map(|v| v as f32).collect();
+            let values = UnifiedTensor::new(&ctx, &values, &tensor.shape);
+            engine.copy_tensor(&ctx, &values, tensor, 0);
+        }
+        let first = |cache: &PagedCache, places: usize| {
+            for tensor in cache.states.tensors.iter().flatten() {
+                assert_eq!(tensor.shape[0], places);
+                let got = pollster::block_on(tensor.to_vec(&ctx)).expect("values");
+                let want = (1..=2 * tensor.shape[1]).map(|v| v as f32);
+                assert!(
+                    got.iter().copied().zip(want).all(|(a, b)| a == b),
+                    "{got:?}"
+                );
+            }
+        };
+        let errors = ctx.watch_errors();
+        // wgpu drops the copies with what waits in front of them.
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let refused = UnifiedTensor::empty_unpooled(&ctx, &[too_large], DType::FP32);
+        let out = UnifiedTensor::empty(&ctx, &[1]);
+        ctx.copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 4);
+        let grown = cache.states.grow(&ctx, &engine, 4);
+        assert!(errors.finish().is_err());
+        first(&cache, 2);
+        assert!(grown.is_err());
+        cache.states.grow(&ctx, &engine, 4).expect("four places");
+        first(&cache, 4);
     }
 
     #[test]
