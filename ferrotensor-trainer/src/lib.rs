@@ -22,6 +22,7 @@ use ferrotensor_backend::{
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use head_loss::{check_row_split, head_bytes_bound, no_head_input, run_chunked_head};
@@ -116,6 +117,9 @@ pub struct Trainer {
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
     /// Windows averaged across processes; names each window's directory.
     distributed_sync_count: usize,
+    /// Folder joined inside `distributed_grad_sync.sync_dir` for one run,
+    /// with the `sync_dir` it belongs to.
+    distributed_run_dir: Option<(PathBuf, PathBuf)>,
     /// Learning-rate schedule, advanced once per optimizer step (before it
     /// is read, so step `k` uses the schedule's rate at `k`).
     pub lr_scheduler: Option<Box<dyn LRScheduler>>,
@@ -298,6 +302,7 @@ impl Trainer {
             step_in_accum: 0,
             distributed_grad_sync: None,
             distributed_sync_count: 0,
+            distributed_run_dir: None,
             lr_scheduler: None,
             length_bucket: 0,
             head_on_supervised_rows: true,
@@ -910,13 +915,26 @@ impl Trainer {
             return Ok(None);
         }
 
-        if let Some(cfg) = self.distributed_grad_sync.as_ref() {
+        if let Some(cfg) = self.distributed_grad_sync.clone() {
             if cfg.world_size > 1 {
+                let joined = match self.distributed_run_dir.as_ref() {
+                    Some((sync_dir, run_dir)) if *sync_dir == cfg.sync_dir => run_dir.clone(),
+                    _ => {
+                        let run_dir = crate::distributed::join_run_dir(&cfg).map_err(|e| {
+                            TrainError(format!("distributed grad sync failed: {e}"))
+                        })?;
+                        self.distributed_run_dir = Some((cfg.sync_dir.clone(), run_dir.clone()));
+                        self.distributed_sync_count = 0;
+                        run_dir
+                    }
+                };
                 let window = self.distributed_sync_count;
                 let loss_scale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor);
                 self.distributed_sync_count += 1;
+                let mut run_cfg = cfg.clone();
+                run_cfg.sync_dir = joined;
                 crate::distributed::average_grads_file_sync_scaled(
-                    &mut grads, &self.ctx, cfg, window, loss_scale,
+                    &mut grads, &self.ctx, &run_cfg, window, loss_scale,
                 )
                 .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
             }
