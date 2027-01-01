@@ -979,12 +979,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
 
         let has_rope = spec.has_rope(layer_idx);
         let rope_theta = spec.rope_theta;
-        // The table is built once per layer; it is `head_dim / 2` floats.
+        let rotary_dim = spec.rotary_dim(head_dim);
+        // The table is built once per layer; it is `rotary_dim / 2` floats.
         let rope_inv_freq = spec
             .rope
             .filter(|_| has_rope)
             .map(|scaling| {
-                RopeFreqs::new(&self.ctx, &scaling.inv_freq(head_dim, rope_theta), head_dim)
+                RopeFreqs::new(
+                    &self.ctx,
+                    &scaling.inv_freq(rotary_dim, rope_theta),
+                    rotary_dim,
+                )
             })
             .transpose()
             .map_err(|e| BuildError::Other(e.to_string()))?;
@@ -1031,7 +1036,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
             o_proj,
             n_heads,
             head_dim,
-            rotary_dim: spec.rotary_dim(head_dim),
+            rotary_dim,
             num_kv_heads,
             dropout_prob: self.config.attention_dropout.unwrap_or(0.0),
             rope_theta: rope_theta as f32,
@@ -1203,7 +1208,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Lfm2Block {
             operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
             op: Lfm2LayerOp::Attention(attention),
-            ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
+            ffn_norm: Some(self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?),
             mlp,
             residual_scale: 1.0,
             parallel_residual: false,
@@ -1385,7 +1390,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(Lfm2Block {
             operator_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.operator_norm))?,
             op: Lfm2LayerOp::Attention(attention),
-            ffn_norm: self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?,
+            ffn_norm: Some(self.build_layer_norm(&format!("{ckpt}.{}", names.ffn_norm))?),
             mlp,
             residual_scale: 1.0,
             parallel_residual: spec.parallel_residual,
@@ -1470,7 +1475,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 "decoder.embed_tokens.weight",
                 "no OPT token embedding (model.decoder.embed_tokens.weight or decoder.embed_tokens.weight)",
             ),
-            Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => Ok(""),
+            Architecture::Llama
+            | Architecture::Lfm2
+            | Architecture::Phi
+            | Architecture::Starcoder2 => Ok(""),
         }
     }
 
@@ -1510,6 +1518,9 @@ impl<'a> Lfm2ModelBuilder<'a> {
     ) -> Result<Lfm2Block> {
         let names = &spec.names;
         let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names.layers);
+        if spec.architecture == Architecture::Phi {
+            check_phi_biases(self.weights, names, &prefix)?;
+        }
         if spec.architecture == Architecture::Starcoder2 {
             check_starcoder2_biases(
                 self.weights,
@@ -1537,7 +1548,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
             operator_norm: self
                 .build_norm(&format!("{prefix}.{}", names.operator_norm), spec.norm)?,
             op,
-            ffn_norm: self.build_norm(&format!("{prefix}.{}", names.ffn_norm), spec.norm)?,
+            ffn_norm: if names.ffn_norm.is_empty() {
+                None
+            } else {
+                Some(self.build_norm(&format!("{prefix}.{}", names.ffn_norm), spec.norm)?)
+            },
             mlp: self.build_mlp(spec, &mlp_prefix, seed)?,
             residual_scale: spec.residual_scale,
             parallel_residual: spec.parallel_residual,
@@ -1652,9 +1667,10 @@ impl<'a> Lfm2ModelBuilder<'a> {
             Architecture::Gpt2 | Architecture::GptNeo => format!("{ckpt_prefix}wte"),
             Architecture::GptNeoX => format!("{ckpt_prefix}embed_in"),
             Architecture::Opt => format!("{ckpt_prefix}decoder.embed_tokens"),
-            Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
-                "model.embed_tokens".to_string()
-            }
+            Architecture::Llama
+            | Architecture::Lfm2
+            | Architecture::Phi
+            | Architecture::Starcoder2 => "model.embed_tokens".to_string(),
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
         self.check_vocab_rows(
@@ -1694,6 +1710,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 | Architecture::Lfm2
                 | Architecture::GptNeo
                 | Architecture::Opt
+                | Architecture::Phi
                 | Architecture::Starcoder2 => self.build_layer(&spec, ckpt_prefix, i)?,
             });
         }
@@ -1748,6 +1765,18 @@ impl<'a> Lfm2ModelBuilder<'a> {
                         .into(),
                 ));
             }
+        } else if arch == Architecture::Phi {
+            if !self.has("lm_head.weight")? {
+                return Err(BuildError::Other(
+                    "Phi checkpoint is missing lm_head.weight".into(),
+                ));
+            }
+            if !self.has("lm_head.bias")? {
+                return Err(BuildError::Other(
+                    "Phi checkpoint is missing lm_head.bias".into(),
+                ));
+            }
+            self.build_linear("lm_head", "lm_head", 0)?
         } else if arch == Architecture::Starcoder2 {
             if self.has("lm_head.weight")? {
                 self.build_linear("lm_head", "lm_head", 0)?
@@ -1794,6 +1823,56 @@ impl<'a> Lfm2ModelBuilder<'a> {
             None => model,
         })
     }
+}
+
+/// Checks that the six Phi block projections carry `.bias` and that no
+/// unexpected `q_layernorm` or `k_layernorm` tensors are present.
+fn check_phi_biases(
+    weights: &WeightsContext,
+    names: &crate::family::Names,
+    prefix: &str,
+) -> Result<()> {
+    let attn_prefix = format!("{prefix}.{}", names.attn);
+    let mlp_prefix = format!("{prefix}.{}", names.mlp);
+    let [q_name, k_name, v_name, o_name] = names.attn_proj;
+    let [_, up_name, down_name] = names.mlp_proj;
+    let [q_norm, k_norm] = names.head_norms;
+    for proj in [
+        format!("{attn_prefix}.{q_name}"),
+        format!("{attn_prefix}.{k_name}"),
+        format!("{attn_prefix}.{v_name}"),
+        format!("{attn_prefix}.{o_name}"),
+        format!("{mlp_prefix}.{up_name}"),
+        format!("{mlp_prefix}.{down_name}"),
+    ] {
+        let bias_name = format!("{proj}.bias");
+        let has_bias = weights
+            .get_tensor_info(&bias_name)
+            .map(|meta| meta.is_some())
+            .map_err(|e| {
+                BuildError::Other(format!("cannot read {bias_name} from the checkpoint: {e}"))
+            })?;
+        if !has_bias {
+            return Err(BuildError::Other(format!("{bias_name} is missing")));
+        }
+    }
+    for norm in [q_norm, k_norm] {
+        for part in ["weight", "bias"] {
+            let name = format!("{attn_prefix}.{norm}.{part}");
+            let has_norm = weights
+                .get_tensor_info(&name)
+                .map(|meta| meta.is_some())
+                .map_err(|e| {
+                    BuildError::Other(format!("cannot read {name} from the checkpoint: {e}"))
+                })?;
+            if has_norm {
+                return Err(BuildError::Other(format!(
+                    "{name} is present but qk_layernorm is false"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that the six StarCoder2 block projections carry `.bias` if and only
@@ -2366,6 +2445,104 @@ mod tests {
                 "{target}"
             );
             drop(with_one);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn phi_internal_names_match_module_keys() {
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.dense.weight",
+        ] {
+            assert!(module_matches("attn", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("mlp", name), "{name}");
+        }
+        for name in [
+            "model.layers.0.mlp.fc1.weight",
+            "model.layers.0.mlp.fc2.weight",
+        ] {
+            assert!(module_matches("mlp", name), "{name}");
+            assert!(module_matches("layers", name), "{name}");
+            assert!(!module_matches("attn", name), "{name}");
+        }
+    }
+
+    #[test]
+    fn phi_bias_check_enforces_required_biases_and_refuses_qk_layernorm() {
+        use super::{check_phi_biases, BuildError};
+        use crate::family::PHI_NAMES;
+        use ferrotensor_loader::WeightsContext;
+        use safetensors::tensor::TensorView;
+        use safetensors::Dtype;
+        use std::collections::HashMap;
+
+        let biases = [
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.self_attn.k_proj.bias",
+            "model.layers.0.self_attn.v_proj.bias",
+            "model.layers.0.self_attn.dense.bias",
+            "model.layers.0.mlp.fc1.bias",
+            "model.layers.0.mlp.fc2.bias",
+        ];
+        let zero = 0.0f32.to_le_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "ferrotensor-phi-bias-check-{}.safetensors",
+            std::process::id()
+        ));
+        let load = |names: &[&str]| -> WeightsContext {
+            let views: HashMap<String, TensorView<'_>> = names
+                .iter()
+                .map(|&name| {
+                    (
+                        name.to_string(),
+                        TensorView::new(Dtype::F32, vec![1], &zero).expect("view"),
+                    )
+                })
+                .collect();
+            let data = safetensors::tensor::serialize(views, &None).expect("serialize");
+            std::fs::write(&path, data).expect("write");
+            let mut weights = WeightsContext::new();
+            weights.load_file(&path).expect("load");
+            weights
+        };
+
+        let all = load(&biases);
+        assert_eq!(check_phi_biases(&all, &PHI_NAMES, "model.layers.0"), Ok(()));
+        drop(all);
+
+        for &target in &biases {
+            let without: Vec<&str> = biases.iter().copied().filter(|&n| n != target).collect();
+            let weights = load(&without);
+            assert_eq!(
+                check_phi_biases(&weights, &PHI_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!("{target} is missing"))),
+                "{target}"
+            );
+            drop(weights);
+        }
+
+        for extra in [
+            "model.layers.0.self_attn.q_layernorm.weight",
+            "model.layers.0.self_attn.q_layernorm.bias",
+            "model.layers.0.self_attn.k_layernorm.weight",
+            "model.layers.0.self_attn.k_layernorm.bias",
+        ] {
+            let mut with_extra = biases.to_vec();
+            with_extra.push(extra);
+            let weights = load(&with_extra);
+            assert_eq!(
+                check_phi_biases(&weights, &PHI_NAMES, "model.layers.0"),
+                Err(BuildError::Other(format!(
+                    "{extra} is present but qk_layernorm is false"
+                ))),
+                "{extra}"
+            );
+            drop(weights);
         }
 
         let _ = std::fs::remove_file(&path);

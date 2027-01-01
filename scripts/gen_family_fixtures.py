@@ -22,7 +22,10 @@ attention scores and per-layer global or local attention, GPT-NeoX uses
 `embed_out.weight`, OPT uses `model.decoder.*` names with a fixed `+2`
 offset on `embed_positions.weight`, and StarCoder2 uses `model.layers.N.*`
 with LayerNorm, GQA, full RoPE, a sliding window, biases on all six block
-linears and a plain GELU-tanh MLP (`mlp.c_fc`, `mlp.c_proj`).
+linears and a plain GELU-tanh MLP (`mlp.c_fc`, `mlp.c_proj`), and Phi uses
+`model.layers.N.*` with a single shared LayerNorm, parallel residuals, partial
+RoPE, `self_attn.dense`, biases on all six block linears and on `lm_head`, a
+plain GELU-new MLP (`mlp.fc1`, `mlp.fc2`) and an untied head.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -161,6 +164,22 @@ STARCODER2_EPS = 1e-5
 STARCODER2_THETA = 100_000.0
 STARCODER2_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                       "self_attn.o_proj", "mlp.c_fc", "mlp.c_proj"]
+
+# Phi: single shared LayerNorm, parallel residuals, partial RoPE (0.4,
+# rotary_dim 8 of head_dim 20), biases on all six block linears and on
+# lm_head, plain GELU-new MLP and an untied head.
+PHI_HEADS = 2
+PHI_KV_HEADS = 2
+PHI_HEAD_DIM = 20
+PHI_HIDDEN = PHI_HEADS * PHI_HEAD_DIM
+PHI_FFN = 64
+PHI_POSITIONS = 128
+PHI_EPS = 1e-5
+PHI_THETA = 10_000.0
+PHI_ROTARY_FACTOR = 0.4
+PHI_ROTARY_DIM = int(PHI_HEAD_DIM * PHI_ROTARY_FACTOR)
+PHI_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+               "self_attn.dense", "mlp.fc1", "mlp.fc2"]
 
 LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
@@ -758,6 +777,131 @@ def check_starcoder2(model, config):
     )
 
 
+def _phi_variant(model, config, **overrides):
+    """Build a fresh PhiForCausalLM from a modified config and load
+    `model`'s weights, since `inv_freq` and norm eps are set in __init__."""
+    alt_dict = config.to_dict()
+    alt_dict.update(overrides)
+    if "partial_rotary_factor" in overrides:
+        for key in ("rope_parameters", "rope_scaling"):
+            if isinstance(alt_dict.get(key), dict):
+                alt_dict[key] = {
+                    **alt_dict[key],
+                    "partial_rotary_factor": overrides["partial_rotary_factor"],
+                }
+    alt_config = transformers.PhiConfig.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.PhiForCausalLM(alt_config).to(torch.float32).eval()
+    state = {k: v for k, v in model.state_dict().items() if not k.endswith(".inv_freq")}
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    assert all(k.endswith(".inv_freq") for k in result.missing_keys), result.missing_keys
+    return alt
+
+
+def check_phi(model, config):
+    """Phi: single shared LayerNorm with bias, parallel residuals, partial RoPE
+    (0.4, rotary_dim 8 of head_dim 20), biases on all six block linears and on
+    lm_head, plain GELU-new MLP, untied head, and partial RoPE, epsilon,
+    lm_head bias and shared LayerNorm each move the logits."""
+    backbone = model.model
+    block0 = backbone.layers[0]
+    attn0 = block0.self_attn
+    assert not hasattr(block0, "post_attention_layernorm")
+    assert config.hidden_act == "gelu_new", config.hidden_act
+    assert config.qk_layernorm is False, config.qk_layernorm
+    rope = config.rope_parameters
+    assert rope["partial_rotary_factor"] == PHI_ROTARY_FACTOR, rope
+    sample = torch.tensor([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=torch.float32)
+    torch.testing.assert_close(
+        block0.mlp.activation_fn(sample),
+        torch.nn.functional.gelu(sample, approximate="tanh"),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert block0.input_layernorm.eps == PHI_EPS
+    assert backbone.final_layernorm.eps == PHI_EPS
+    assert block0.input_layernorm.bias is not None and block0.input_layernorm.bias.abs().max() > 0.1
+    assert backbone.final_layernorm.bias is not None
+    for linear in PHI_LINEARS:
+        mod = model.get_submodule(f"model.layers.0.{linear}")
+        assert mod.bias is not None and mod.bias.abs().max() > 0.1, f"{linear} has no random bias"
+    assert model.lm_head.bias is not None and model.lm_head.bias.abs().max() > 0.1
+    assert attn0.q_proj.weight.shape == (PHI_HEADS * PHI_HEAD_DIM, PHI_HIDDEN)
+    assert attn0.k_proj.weight.shape == (PHI_KV_HEADS * PHI_HEAD_DIM, PHI_HIDDEN)
+    assert block0.mlp.fc1.weight.shape == (PHI_FFN, PHI_HIDDEN)
+    assert block0.mlp.fc2.weight.shape == (PHI_HIDDEN, PHI_FFN)
+    expected_inv_freq = 1.0 / PHI_THETA ** (
+        torch.arange(0, PHI_ROTARY_DIM, 2, dtype=torch.float32) / PHI_ROTARY_DIM)
+    torch.testing.assert_close(backbone.rotary_emb.inv_freq, expected_inv_freq)
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        half_rope = _phi_variant(model, config, partial_rotary_factor=0.5)
+        assert half_rope.model.rotary_emb.inv_freq.shape == (PHI_HEAD_DIM // 4,)
+        with_half_rope = half_rope(input_ids=ids).logits
+
+        full_rope = _phi_variant(model, config, partial_rotary_factor=1.0)
+        assert full_rope.model.rotary_emb.inv_freq.shape == (PHI_HEAD_DIM // 2,)
+        with_full_rope = full_rope(input_ids=ids).logits
+
+        alt_eps = _phi_variant(model, config, layer_norm_eps=1e-1)
+        assert alt_eps.model.final_layernorm.eps == 1e-1
+        assert alt_eps.model.layers[0].input_layernorm.eps == 1e-1
+        with_alt_eps = alt_eps(input_ids=ids).logits
+
+        no_head_bias = copy.deepcopy(model)
+        no_head_bias.lm_head.bias.zero_()
+        without_head_bias = no_head_bias(input_ids=ids).logits
+
+        no_attn = copy.deepcopy(model)
+        for layer in no_attn.model.layers:
+            layer.self_attn.dense.weight.zero_()
+            layer.self_attn.dense.bias.zero_()
+        mlp_only = no_attn(input_ids=ids).logits
+        for layer in no_attn.model.layers:
+            layer.input_layernorm.bias.zero_()
+        mlp_only_no_ln_bias = no_attn(input_ids=ids).logits
+
+        no_mlp = copy.deepcopy(model)
+        for layer in no_mlp.model.layers:
+            layer.mlp.fc2.weight.zero_()
+            layer.mlp.fc2.bias.zero_()
+        attn_only = no_mlp(input_ids=ids).logits
+        for layer in no_mlp.model.layers:
+            layer.input_layernorm.bias.zero_()
+        attn_only_no_ln_bias = no_mlp(input_ids=ids).logits
+
+    moved_half = (base - with_half_rope).abs().max().item()
+    assert moved_half > 0.05, (
+        f"changing partial_rotary_factor to 0.5 does not change the logits ({moved_half})"
+    )
+    moved_full = (base - with_full_rope).abs().max().item()
+    assert moved_full > 0.05, (
+        f"changing partial_rotary_factor to 1.0 does not change the logits ({moved_full})"
+    )
+    moved_eps = (base - with_alt_eps).abs().max().item()
+    assert moved_eps > 0.05, (
+        f"changing layer_norm_eps does not change the logits ({moved_eps})"
+    )
+    expected_shift = model.lm_head.bias.view(1, 1, -1).expand_as(base)
+    torch.testing.assert_close(base - without_head_bias, expected_shift, atol=1e-6, rtol=1e-6)
+    moved_head_bias = (base - without_head_bias).abs().max().item()
+    assert moved_head_bias > 0.05, (
+        f"zeroing lm_head.bias does not change the logits ({moved_head_bias})"
+    )
+    moved_shared_mlp = (mlp_only - mlp_only_no_ln_bias).abs().max().item()
+    assert moved_shared_mlp > 0.05, (
+        f"input_layernorm.bias does not reach the MLP branch ({moved_shared_mlp})"
+    )
+    moved_shared_attn = (attn_only - attn_only_no_ln_bias).abs().max().item()
+    assert moved_shared_attn > 0.05, (
+        f"input_layernorm.bias does not reach the attention branch ({moved_shared_attn})"
+    )
+
+
 @dataclass
 class Row:
     """One family: its transformers class, config and live-feature check."""
@@ -1187,6 +1331,42 @@ FAMILIES = {
         seed=14,
         kind="starcoder2",
     ),
+    # Phi: single shared LayerNorm with bias, parallel residuals, partial RoPE
+    # (0.4, rotary_dim 8 of head_dim 20), biases on all six block linears and
+    # on lm_head, plain GELU-new MLP and an untied head. `pad_token_id` 64 is
+    # not in IDS.
+    "phi": Row(
+        cls="PhiForCausalLM",
+        config={
+            "architectures": ["PhiForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "embd_pdrop": 0.0,
+            "eos_token_id": 63,
+            "hidden_act": "gelu_new",
+            "hidden_size": PHI_HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": PHI_FFN,
+            "layer_norm_eps": PHI_EPS,
+            "max_position_embeddings": PHI_POSITIONS,
+            "model_type": "phi",
+            "num_attention_heads": PHI_HEADS,
+            "num_hidden_layers": LAYERS,
+            "num_key_value_heads": PHI_KV_HEADS,
+            "pad_token_id": 64,
+            "partial_rotary_factor": PHI_ROTARY_FACTOR,
+            "qk_layernorm": False,
+            "resid_pdrop": 0.0,
+            "rope_theta": PHI_THETA,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_phi,
+        seed=15,
+        kind="phi",
+    ),
 }
 
 
@@ -1205,6 +1385,9 @@ def write_family(name, row, out):
         return
     if row.kind == "opt":
         write_opt(name, row, out)
+        return
+    if row.kind == "phi":
+        write_phi(name, row, out)
         return
     if row.kind == "starcoder2":
         write_starcoder2(name, row, out)
@@ -1750,6 +1933,67 @@ def write_starcoder2(name, row, out):
     weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
     if tied:
         assert "lm_head.weight" not in weights, "tied lm_head is listed once, as embed_tokens"
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_phi(name, row, out):
+    """The Phi fixture: same files as `write_family`, Phi layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith("norm.weight"):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name == "model.embed_tokens.weight":
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
+    assert not tied and not row.config["tie_word_embeddings"]
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in PHI_LINEARS:
+            weight = f"model.layers.{layer}.{linear}.weight"
+            grad = model.get_parameter(weight).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
+            expected[f"grad.{weight}"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    assert "lm_head.weight" in weights and "lm_head.bias" in weights
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {
