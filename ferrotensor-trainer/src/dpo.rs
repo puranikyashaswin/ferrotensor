@@ -1160,7 +1160,7 @@ impl Trainer {
 
         self.step_in_accum += chunk.len();
         if self.step_in_accum >= self.grad_accum_steps {
-            self.step_in_accum = 0;
+            let sequences = std::mem::take(&mut self.step_in_accum);
             let mut step = StepStats {
                 loss: 0.0,
                 tokens: 0,
@@ -1168,7 +1168,7 @@ impl Trainer {
                 grad_norm: None,
                 lr: None,
             };
-            let applied = self.apply_gradients(train_params, &mut step);
+            let applied = self.apply_gradients(train_params, sequences, &mut step);
             self.optimizer.zero_grad(train_params);
             applied?;
             if let Some(last) = out.last_mut() {

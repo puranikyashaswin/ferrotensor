@@ -121,7 +121,7 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`bloom`,
   `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
-  `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
@@ -829,8 +829,9 @@ and pads little. MLX-LM batches the same way (`iterate_batches` in
   `--resume` sees the same batches.
 - The loss does not change in meaning: each sequence still contributes its
   own mean loss over its supervised tokens, and an optimizer step still falls
-  after `--batch-size` x `--grad-accum` sequences. Only which sequences share
-  a step changes, so the losses of a run differ from those of the plain
+  after `--batch-size` x `--grad-accum` sequences, and the last one of a run of
+  whole epochs after those that are left. Only which sequences share a step
+  changes, so the losses of a run differ from those of the plain
   shuffle, as they do from one seed to another.
 - One batch of each epoch holds the longest examples, so the measured peak
   can be above that of the plain shuffle (1,979 against 1,697 MiB for
@@ -2065,14 +2066,15 @@ prompt on its first solo turn). Attention-only models serve multiple requests
 concurrently over a paged KV cache (up to 256 queued, 512 open connections;
 single active requests use the contiguous fast path; `--cache-gb GB` sets the
 paged budget and is rejected on `qwen4_moe`); other models fall back to one
-request at a time (16 queued, 64 open connections) and log why at startup. A
-stop string ends the decoding as soon as it appears, and the text before it is
-the reply. A client that goes away ends the decoding: a streamed reply notices
-it at the next write (a write that stalls for 5 seconds counts as gone), a reply
-that is not streamed checks the connection every 16 tokens, and a request whose
-client left while it waited in the queue is skipped. A client that closes only
-its sending side after the request counts as gone too, so keep the connection
-open until the answer arrives (`curl` does).
+request at a time (16 queued, 64 open connections) and log why at startup. When
+the GPU refuses memory, fewer conversations run at once, and the server tries
+for more again after some time. A stop string ends the decoding as soon as it
+appears, and the text before it is the reply. A client that goes away ends the
+decoding: a streamed reply notices it at the next write (a write that stalls for
+5 seconds counts as gone), a reply that is not streamed checks the connection
+every 16 tokens, and a request whose client left while it waited in the queue is
+skipped. A client that closes only its sending side after the request counts as
+gone too, so keep the connection open until the answer arrives (`curl` does).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous

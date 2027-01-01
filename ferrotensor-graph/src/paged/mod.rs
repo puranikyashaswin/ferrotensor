@@ -298,6 +298,8 @@ struct PagedCache {
     states: States,
     #[cfg(test)]
     fail_copy: AtomicBool,
+    #[cfg(test)]
+    fail_growth: AtomicBool,
 }
 
 impl PagedCache {
@@ -316,6 +318,8 @@ impl PagedCache {
             aux_pools: layout.pools.iter().map(|_| Vec::new()).collect(),
             #[cfg(test)]
             fail_copy: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_growth: AtomicBool::new(false),
             layout,
             states: States {
                 shapes: states,
@@ -412,7 +416,14 @@ impl PagedCache {
                     continue;
                 }
                 // A scope of its own tells of a refusal before a column in use is replaced.
-                let made = ctx.catch_errors(|| (make(), make(), make_aux()));
+                let made = ctx.catch_errors(|| {
+                    #[cfg(test)]
+                    if self.fail_growth.swap(false, Relaxed) {
+                        let n = (ctx.device.limits().max_buffer_size / 4 + 1024) as usize;
+                        drop(UnifiedTensor::empty(ctx, &[n]));
+                    }
+                    (make(), make(), make_aux())
+                });
                 let (key, value, new_aux) = made.map_err(|e| (e, false))?;
                 let new = KVCacheLayer { key, value };
                 let Some(old) = pool.get_mut(column) else {
@@ -513,8 +524,10 @@ pub struct Conversations {
     cache: PagedCache,
     book: PageBook,
     limits: CacheLimits,
-    /// The most pages of each pool.
+    /// The most pages of each pool, lowered when the device refuses memory for more.
     caps: Vec<usize>,
+    /// The caps that the memory limit was planned for.
+    planned_caps: Vec<usize>,
 }
 
 /// Resolves the paged KV cache dtype, falling back from `FP16` to `FP32` when
@@ -663,6 +676,7 @@ impl Conversations {
             cache,
             book,
             limits,
+            planned_caps: caps.clone(),
             caps,
         })
     }
@@ -714,6 +728,18 @@ impl Conversations {
         }
     }
 
+    /// Whether the caps are those of the start.
+    #[must_use]
+    pub fn has_planned_caps(&self) -> bool {
+        self.caps == self.planned_caps
+    }
+
+    /// Lets the pools grow to the caps of the start again after a refusal lowered them. The
+    /// next growth finds out whether the memory is there.
+    pub fn restore_caps(&mut self) {
+        self.caps.clone_from(&self.planned_caps);
+    }
+
     /// Releases all GPU page buffers when no sequence is running; later calls reallocate lazily.
     pub fn release_pages(&mut self) -> bool {
         if !self.book.clear_unused() {
@@ -728,13 +754,14 @@ impl Conversations {
     }
 
     fn fail_begin(&mut self, what: &str, err: String, pages_lost: bool) -> Refused {
-        log::warn!("{what} failed ({err}); clamping cap");
+        log::warn!("{what} failed: {err}");
         self.cache.ctx.pool.clear();
-        self.clamp_caps();
         Refused::Failed { err, pages_lost }
     }
 
-    /// Starts a sequence for `prompt` that may grow to `total` positions, clamping caps on failure.
+    /// Starts a sequence for `prompt` that may grow to `total` positions. When the device refuses
+    /// memory for more pages, the caps come down to the pages there are, and the sequence gets
+    /// those if they are enough.
     ///
     /// # Errors
     /// [`Refused`] when the pages are not there.
@@ -760,11 +787,20 @@ impl Conversations {
         }
         let want = self.grown(&need);
         if want != self.book.pages() {
-            if let Err(Refused::Failed { err, pages_lost }) = self.cache.grow(engine, &want) {
-                let what = format!("paged cache growth to {want:?}");
-                return Err(self.fail_begin(&what, err, pages_lost));
+            match self.cache.grow(engine, &want) {
+                Ok(()) => self.book.grow(&want),
+                Err(Refused::Failed { err, pages_lost }) => {
+                    let what = format!("paged cache growth to {want:?}");
+                    let refused = self.fail_begin(&what, err, pages_lost);
+                    self.clamp_caps();
+                    let (has, reserved) = (self.book.pages(), self.book.reserved());
+                    let enough = (0..need.len()).all(|p| reserved[p] + need[p] <= has[p]);
+                    if pages_lost || !enough {
+                        return Err(refused);
+                    }
+                }
+                Err(refused) => return Err(refused),
             }
-            self.book.grow(&want);
         }
         let begin = self.book.begin(prompt, total)?;
         #[cfg(test)]
@@ -776,6 +812,9 @@ impl Conversations {
             let copy = || {
                 self.cache.copy(engine, &begin.copies);
                 self.copy_state(engine, begin.state);
+                // Not left to the next step: if that one fails, its submission takes along
+                // whatever waits in front of it.
+                ctx.flush();
             };
             if let Err(err) = ctx.catch_errors(copy) {
                 self.book.finish(begin.sequence);
@@ -996,7 +1035,8 @@ impl Conversations {
             let delta =
                 pollster::block_on(engine.finish_coop_overflow_scope(&self.cache.ctx, scope))
                     .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
-            if delta > 0 {
+            // After lost work the counter says nothing, and the step fails anyway.
+            if delta > 0 && !self.cache.ctx.lost_work() {
                 log::warn!(
                     "f16 overflow in cooperative-matrix kernel during paged step ({delta} event(s)); \
                      disabling cooperative-matrix kernels and repeating the step on the f32 kernels"
@@ -1431,7 +1471,40 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
-    fn failed_grow_or_copy_clamps_nonempty_caps() {
+    fn a_refused_growth_gives_the_pages_in_hand() {
+        let (_model, engine, mut cache, _) = small_cache();
+        let ids: Vec<u32> = (0..PAGE as u32).collect();
+        let mut first = cache
+            .begin(&engine, &ids, 2 * PAGE)
+            .expect("first")
+            .sequence;
+        cache.pretend(&mut first, &ids).expect("pretend");
+        cache.keep(&engine, &first);
+        cache.finish(first);
+        let has = cache.book().pages();
+        assert!(cache.book().held()[0] > 0 && cache.caps[0] > has[0]);
+        cache.cache.fail_growth.store(true, super::Relaxed);
+        let second = cache.begin(&engine, &[7, 8, 9], 2 * PAGE).expect("second");
+        assert_eq!((cache.book().pages(), &cache.caps), (has.clone(), &has));
+        cache.finish(second.sequence);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_page_copy_leaves_the_caps() {
+        let (model, engine, mut cache, _) = small_cache();
+        let first = cache.begin(&engine, &[1, 2, 3], PAGE).expect("first");
+        cache.finish(first.sequence);
+        drop(UnifiedTensor::empty(&model.ctx, &[64]));
+        cache.cache.fail_copy.store(true, super::Relaxed);
+        assert!(cache.begin(&engine, &[1, 2, 3], PAGE).is_err());
+        assert_eq!(model.ctx.pool.pooled_bytes(), 0);
+        assert!(cache.has_planned_caps() && cache.caps != cache.book().pages());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_failed_growth_clamps_nonempty_caps() {
         let fail = |r| matches!(r, Err(Refused::Failed { pages_lost, .. }) if !pages_lost);
         let (m, eng, mut gc, over) = small_cache();
         let (p, q, ctx) = ([1, 2, 3, 4], [5, 6, 7, 8], &m.ctx);
@@ -1447,9 +1520,6 @@ mod tests {
         assert!(fail(gc.begin(&eng, &q, (over - 1) * PAGE)));
         assert_eq!((gc.caps[0], ctx.pool.pooled_bytes()), (1, 0));
         gc.finish(s1);
-        fill();
-        gc.cache.fail_copy.store(true, super::Relaxed);
-        assert!(fail(gc.begin(&eng, &q, PAGE)) && ctx.pool.pooled_bytes() == 0);
         let s2 = gc.begin(&eng, &q, PAGE).expect("b2").sequence;
         assert!(!gc.release_pages());
         gc.finish(s2);

@@ -245,7 +245,8 @@ idle gaps and is not an exact budget (see
 
 A run that finishes with more than half of its optimizer steps skipped
 prints one warning on stderr with the counts and still exits with 0; read
-`final_loss` and `loss_scaler.skipped_steps` before shipping its adapter.
+`final_loss` and `loss_scaler.skipped_steps` before shipping its adapter. A run
+without a single optimizer step is an error and saves no adapter.
 
 `measured_peak_mib` counts the GPU buffers Ferrotensor tracks, not the driver
 context, so it is below what `nvidia-smi` shows. `classify-train`,
@@ -257,7 +258,7 @@ no `--json`.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Success; also a `train`, `finetune` or `pretrain` run that got SIGTERM or SIGUSR1 (Unix), finished the micro-batch that was running and saved its checkpoint (with `--json`: `preempted`, `step`, `saved` and `resume`). A second such signal changes nothing. With `--world-size` above 1, and before training starts, the signals end the process as before. | Read the JSON on stdout. If it has `preempted`, the run is not finished: continue with `--resume FILE`, the saved file (for `pretrain`, `pretrain --resume` with the same flags). |
-| 1 | Runtime error: I/O, the network in the download of `finetune`, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
+| 1 | Runtime error: I/O, the network in the download of `finetune`, the GPU, a kernel that does not compile or is out of tolerance, or a wait for the GPU that ran past `FERROTENSOR_GPU_TIMEOUT_SECS`; or `train`, `finetune` or `pretrain` stopped because 32 optimizer steps in a row were skipped (non-finite gradients) or had a non-finite loss, or ended without one step for the same reason | Read `error`; retrying with the same input gives the same result, except after a timeout: check the driver (`nvidia-smi`, `dmesg`), or raise the limit (whole seconds, default 600, `0` for none). For a stopped run, lower `--lr`, set `--grad-clip`, or check the data for huge values. No adapter is saved. |
 | 2 | The request cannot be met on this machine, or the input is invalid | Change the request: fix the path or flag named in `error`; when nothing fits, use a smaller model, `--q4-weights`, or `--force` to try the smallest configuration. |
 | 101 | A panic, with no JSON on stdout | wgpu panics when the GPU device is lost, most often because it ran out of memory (stderr then ends with a hint). Lower `--batch-size` or `--seq-len`, or use `finetune`. |
 | 130 | `train`, `finetune` or `pretrain` got a first Ctrl-C (SIGINT), finished the current optimizer step and saved the adapter and its state; `error` is `interrupted at step N`, with `step`, `saved` and `resume` (stderr names the step and the flag to pass). A second Ctrl-C ends the process at once, with code 130 and nothing more saved. | Continue with `--resume FILE`, the saved adapter (for `pretrain`, `pretrain --resume` with the same flags). |

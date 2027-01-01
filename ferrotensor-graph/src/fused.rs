@@ -210,11 +210,14 @@ impl FusedSlot {
         let group = self.get()?;
         let mut cached = self.restored.borrow_mut();
         if cached.is_none() {
-            let weights: Result<Vec<Tensor>, String> = (0..group.widths().len())
-                .map(|i| group.projection(ctx, i))
-                .collect();
+            let (weights, arrived) = ctx.for_keeps(|| {
+                (0..group.widths().len())
+                    .map(|i| group.projection(ctx, i))
+                    .collect::<Result<Vec<Tensor>, String>>()
+            });
             match weights {
-                Ok(w) => *cached = Some(w),
+                Ok(w) if arrived => *cached = Some(w),
+                Ok(w) => return Some(w),
                 Err(e) => panic!("copying the projections out of the fused group: {e}"),
             }
         }

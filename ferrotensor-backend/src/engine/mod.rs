@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
-use wgpu::{util::DeviceExt, Buffer};
+use wgpu::Buffer;
 
 mod adamw_fused;
 mod attention;
@@ -622,12 +622,8 @@ fn uniform_buffer(ctx: &WgpuContext, bytes: &[u8]) -> Buffer {
     ctx.counters
         .uniform_bytes
         .fetch_add(bytes.len() as u64, Relaxed);
-    ctx.device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Uniform"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
+    let size = crate::memory::wgpu_buffer_size(bytes.len() as u64);
+    ctx.upload_buffer("Uniform", bytes, size, wgpu::BufferUsages::UNIFORM)
 }
 
 /// Compiled WGSL kernels and the methods that dispatch them.
@@ -816,6 +812,7 @@ pub struct ComputeEngine {
     /// Reusable 16-byte storage stubs bound where a kernel declares an optional
     /// buffer that is unused by the current dispatch. Distinct read-write stubs
     /// keep dispatches free of writable aliasing and preserve bind-group cacheability.
+    /// Made with the engine, so that no step needs memory for them on a full GPU.
     stub_read: OnceLock<Buffer>,
     stub_rw_a: OnceLock<Buffer>,
     stub_rw_b: OnceLock<Buffer>,
@@ -827,14 +824,7 @@ impl ComputeEngine {
         ctx: &WgpuContext,
         label: &'static str,
     ) -> &'a Buffer {
-        slot.get_or_init(|| {
-            ctx.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: &[0u8; 16],
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
-        })
+        slot.get_or_init(|| ctx.upload_buffer(label, &[0u8; 16], 16, wgpu::BufferUsages::STORAGE))
     }
 
     /// Reusable 16-byte read-only storage stub for optional inputs (RoPE table,
@@ -903,7 +893,7 @@ impl ComputeEngine {
             None
         };
 
-        Self {
+        let engine = Self {
             module,
             matmul: LazyKernel::new("matmul_blocked"),
             matmul_h: LazyKernel::new("matmul_blocked_h"),
@@ -1027,7 +1017,11 @@ impl ComputeEngine {
             stub_read: OnceLock::new(),
             stub_rw_a: OnceLock::new(),
             stub_rw_b: OnceLock::new(),
-        }
+        };
+        engine.stub_read(ctx);
+        engine.stub_rw_a(ctx);
+        engine.stub_rw_b(ctx);
+        engine
     }
 
     /// Whether the kernels read their parameters from immediates rather than
@@ -1454,5 +1448,13 @@ mod lazy_tests {
             let got = pollster::block_on(out.to_vec(&ctx)).expect("readback");
             assert_eq!(got, [11.0, 22.0, 33.0, 44.0]);
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_engine_has_its_stub_buffers_before_the_first_step() {
+        let (_ctx, engine) = gpu();
+        let stubs = [&engine.stub_read, &engine.stub_rw_a, &engine.stub_rw_b];
+        assert!(stubs.iter().all(|slot| slot.get().is_some()));
     }
 }

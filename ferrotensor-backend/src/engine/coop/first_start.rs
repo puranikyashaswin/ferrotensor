@@ -183,8 +183,10 @@ mod tests {
     use super::super::autotune_cache::{header_text, write_atomic};
     use super::super::loader::WeightKind;
     use super::super::plan::{plan, plan_timed};
+    use super::super::sb_transposed;
     use super::super::selfcheck::{compare, keep, kept_answer, load, values, Verdict};
     use super::{judge, once, settle, Relaxed};
+    use crate::engine::coop::emulate::tests::{device_takes, half, rounding_of};
     use crate::engine::multirow::MultirowMode;
     use crate::{ComputeEngine, DType, Epilogue, UnifiedTensor, WgpuContext};
 
@@ -315,6 +317,7 @@ mod tests {
         coop.tuned = true;
         // The tile of 309 rows needs more than software Vulkan allows, and runs there all the same.
         coop.max_bytes = coop.max_bytes.max(48 << 10);
+        let rounding = rounding_of(&ctx);
         // Neither K nor N is a whole number of any tile's steps or columns.
         let (k, n) = (1092, 1048);
         let w = UnifiedTensor::from_f32_as_f16(&ctx, &values(k * n, 1), &[k, n]);
@@ -329,13 +332,25 @@ mod tests {
                     .map(|i| (0..k).map(|r| term(i, r)).sum::<f64>() as f32)
                     .collect()
             };
-            let rounded: Vec<f32> = x.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+            let rounded: Vec<f32> = x.iter().map(|&v| half(v, rounding) as f32).collect();
             let (exact, of_rounded) = (product(&x), product(&rounded));
             let a = UnifiedTensor::new(&ctx, &x, &[m, k]);
             let dims = (m as u32, k as u32, n as u32);
             let any = |_| true;
             let new = plan_timed(dims, 160, true, any).expect("a tile");
             let before = plan(dims, false, (160, true), any).expect("a tile");
+            if [new, before].iter().any(|c| {
+                !device_takes(
+                    &ctx,
+                    c.tile
+                        .workgroup_bytes(sb_transposed(WeightKind::F16, false)),
+                )
+            }) {
+                eprintln!(
+                    "the_tiles_of_few_rows_are_as_exact_as_the_ones_before: {m} rows left out, the device refuses the kernel"
+                );
+                continue;
+            }
             let [new, before] = [new, before].map(|config| {
                 let out = UnifiedTensor::zeros(&ctx, &[m, n]);
                 engine

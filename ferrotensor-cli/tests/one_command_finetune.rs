@@ -9,6 +9,12 @@
 
 mod common;
 
+use ferrotensor_autograd::Tensor;
+use ferrotensor_backend::{q4, ComputeEngine, DType, UnifiedTensor, WgpuContext};
+use ferrotensor_graph::lfm::{Lfm2LayerOp, Lfm2Model};
+use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, Q4Selection};
+use ferrotensor_graph::Linear;
+use ferrotensor_loader::{ModelLoader, WeightsContext};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -16,6 +22,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
 /// The commit every download of the stand-in gives.
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2230,6 +2237,72 @@ fn write_tiny_family(dir: &Path, family: &str) {
                 -1.0,
             );
         }
+        "phi" => {
+            let cfg = json!({
+                "model_type": "phi",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "hidden_act": "gelu_new",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.5,
+                "qk_layernorm": false,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                for (proj, out) in [
+                    ("q_proj", common::HIDDEN),
+                    ("k_proj", kv),
+                    ("v_proj", kv),
+                    ("dense", common::HIDDEN),
+                ] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![out, common::HIDDEN],
+                        0.2,
+                    );
+                    add(&format!("{p}.self_attn.{proj}.bias"), vec![out], 0.05);
+                }
+                add(
+                    &format!("{p}.mlp.fc1.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.fc1.bias"), vec![common::FFN], 0.05);
+                add(
+                    &format!("{p}.mlp.fc2.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+                add(&format!("{p}.mlp.fc2.bias"), vec![common::HIDDEN], 0.05);
+            }
+            add("model.final_layernorm.weight", vec![common::HIDDEN], 0.0);
+            add("model.final_layernorm.bias", vec![common::HIDDEN], -1.0);
+            add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+            add("lm_head.bias", vec![common::VOCAB], 0.05);
+        }
         "starcoder2" => {
             let cfg = json!({
                 "model_type": "starcoder2",
@@ -2317,8 +2390,8 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
 /// A family that `plan` does not model (`bloom`, `gpt_neo`, `gpt_neox`, `opt`,
-/// `starcoder2`) is refused by `finetune` before it writes anything, and trains
-/// with `train`.
+/// `phi`, `starcoder2`) is refused by `finetune` before it writes anything, and
+/// trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
@@ -2333,6 +2406,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("llama", true),
         ("mistral", true),
         ("opt", false),
+        ("phi", false),
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
@@ -2342,7 +2416,7 @@ fn every_supported_family_trains_merges_and_reloads() {
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
 
-    let unplanned = ["bloom", "gpt_neo", "gpt_neox", "opt", "starcoder2"];
+    let unplanned = ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -2497,11 +2571,164 @@ impl Drop for Serving {
     }
 }
 
+/// The linear layers of every block, with the block and a name.
+fn block_linears(model: &mut Lfm2Model) -> Vec<(usize, &'static str, &mut Linear)> {
+    let mut linears = Vec::new();
+    for (block, layer) in model.layers.iter_mut().enumerate() {
+        let of_op = match &mut layer.op {
+            Lfm2LayerOp::Attention(attn) => vec![
+                ("query", &mut attn.q_proj),
+                ("key", &mut attn.k_proj),
+                ("value", &mut attn.v_proj),
+                ("attention output", &mut attn.o_proj),
+            ],
+            Lfm2LayerOp::Conv(conv) => vec![
+                ("conv input", &mut conv.in_proj),
+                ("conv output", &mut conv.out_proj),
+            ],
+        };
+        let gate = layer.mlp.gate_proj.as_mut().map(|gate| ("MLP gate", gate));
+        let of_mlp = [
+            ("MLP up", &mut layer.mlp.up_proj),
+            ("MLP down", &mut layer.mlp.down_proj),
+        ];
+        let all = of_op.into_iter().chain(gate).chain(of_mlp);
+        linears.extend(all.map(|(name, linear)| (block, name, linear)));
+    }
+    linears
+}
+
+/// `--q4-weights` stores every matrix of every block at 4 bits in every
+/// family, `--q4-modules layers.1` those of that block alone, `attn` those
+/// of the attention and `mlp` the others, whatever the checkpoint calls its
+/// blocks and their parts. The model then computes with the decoded weights,
+/// also where a projection has a bias or is stored as `Conv1D`.
+#[test]
+#[ignore = "needs a GPU"]
+fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
+    let hub = Hub::new("q4-families");
+    let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+    let engine = Arc::new(ComputeEngine::new(&ctx));
+    let mut wrong = Vec::new();
+    for &family in ferrotensor_graph::family::SUPPORTED_MODEL_TYPES {
+        let dir = hub.path(&format!("model-{family}"));
+        std::fs::create_dir(&dir).expect("create model dir");
+        write_tiny_family(&dir, family);
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir).expect("weights");
+        let build = |modules: &str| {
+            let config = ModelLoader::load_config(dir.join("config.json")).expect("config");
+            Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config)
+                .with_f16_weights(true)
+                .with_q4_selection(Q4Selection {
+                    modules: vec![modules.to_string()],
+                    ..Q4Selection::default()
+                })
+                .build()
+        };
+        let every = 0..common::LAYERS;
+        for (modules, blocks) in [
+            ("layers", every.clone()),
+            ("layers.1", 1..2),
+            ("attn", every.clone()),
+            ("mlp", every),
+        ] {
+            let mut model = match build(modules) {
+                Ok(model) => model,
+                Err(e) => {
+                    wrong.push(format!("{family}, {modules}: {e}"));
+                    continue;
+                }
+            };
+            for (block, name, linear) in block_linears(&mut model) {
+                let stored = linear.weight.data.dtype;
+                let of_part = match modules {
+                    // The convolutions of LFM2 are neither.
+                    "attn" => !name.starts_with("MLP") && !name.starts_with("conv"),
+                    "mlp" => name.starts_with("MLP"),
+                    _ => true,
+                };
+                let want = if blocks.contains(&block) && of_part {
+                    DType::Q4
+                } else {
+                    DType::FP16
+                };
+                if stored != want {
+                    wrong.push(format!(
+                        "{family}, {modules}: {name} of block {block}: {stored:?}"
+                    ));
+                }
+            }
+        }
+
+        let (Ok(model), Ok(mut decoded)) = (build("layers"), build("layers")) else {
+            continue;
+        };
+        for (_, _, linear) in block_linears(&mut decoded) {
+            let stored = &linear.weight.data;
+            let Some(group) = stored.q4_group() else {
+                continue;
+            };
+            let words = pollster::block_on(stored.to_vec(&ctx)).expect("read back");
+            let words: Vec<u32> = words.iter().map(|w| w.to_bits()).collect();
+            let shape = stored.shape.clone();
+            let values = q4::dequantize(&words, shape[0], shape[1], group);
+            let values = UnifiedTensor::new(&ctx, &values, &shape);
+            linear.weight = Tensor::frozen(ctx.clone(), values);
+        }
+        let logits = |model: &Lfm2Model| {
+            let logits = model.forward(&engine, &[5, 9, 14, 7, 30], 0, None, None);
+            pollster::block_on(logits.data.to_vec(&ctx)).expect("read back")
+        };
+        for (i, (a, b)) in logits(&model).iter().zip(logits(&decoded)).enumerate() {
+            assert!((a - b).abs() <= 1e-3, "{family}: logit {i}: {a} vs {b}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // LoRA training and cached decoding on the families that say `h.N`.
+    for family in ["bloom", "gpt2", "gpt_neo"] {
+        let (model, out) = (format!("model-{family}"), format!("out-{family}"));
+        let args = [
+            "train",
+            "--model",
+            &model,
+            "--data",
+            "rows.jsonl",
+            "--out",
+            &out,
+        ];
+        let extra = [
+            "--seq-len",
+            "32",
+            "--max-steps",
+            "2",
+            "--q4-weights",
+            "--json",
+        ];
+        let (json, _) = json_of(hub.command(&args).args(extra));
+        let stored = &json["q4_weights"]["tensors"];
+        assert_eq!(*stored, json!(6 * common::LAYERS), "{family}: {json}");
+        let args = ["generate", "--model", &model, "--raw", "--prompt", "w5 w6"];
+        let adapter = format!("{out}/lora_adapters.safetensors");
+        let extra = [
+            "--lora",
+            &adapter,
+            "--max-new-tokens",
+            "8",
+            "--q4-weights",
+            "--json",
+        ];
+        let (json, _) = json_of(hub.command(&args).args(extra));
+        assert!(json["new_tokens"].as_u64() > Some(0), "{family}: {json}");
+    }
+}
+
 /// `serve` answers a chat with the text and the token counts of `generate`.
 #[test]
 #[ignore = "needs a GPU"]
-fn serve_gives_bloom_gpt_neo_gpt_neox_opt_and_starcoder2_models_the_reply_of_generate() {
-    for family in ["bloom", "gpt_neo", "gpt_neox", "opt", "starcoder2"] {
+fn serve_gives_every_plain_family_the_reply_of_generate() {
+    for family in ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"] {
         let dir = common::TempDir::new(&format!("serve-{family}"));
         write_tiny_family(dir.path(), family);
         let greedy = [

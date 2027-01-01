@@ -884,7 +884,7 @@ impl BufferPool {
         }
     }
 
-    fn reclaim_all_idle_on_oom(&self, device: &Device) {
+    pub(crate) fn reclaim_all_idle_on_oom(&self, device: &Device) {
         let done = self.tracker.completed_serial();
         let first = self.lock().lists.trim_matching(0, done, None).0;
         self.drop_and_poll(device, first);
