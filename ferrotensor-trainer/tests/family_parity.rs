@@ -16,7 +16,9 @@
 //! non-power-of-two head counts, head-interleaved `query_key_value`,
 //! `self_attention.dense`, a plain GELU MLP and a tied head) and OPT
 //! (LayerNorm, learned positions with fixed offset 2, no RoPE, a plain ReLU
-//! MLP).
+//! MLP) and StarCoder2 (LayerNorm, GQA, full RoPE, a sliding window on every
+//! layer, biases on all six block linears, a plain GELU-tanh MLP and a tied
+//! head).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -126,6 +128,17 @@ const OPT_LINEARS: &[&str] = &[
     "self_attn.out_proj",
     "fc1",
     "fc2",
+];
+
+/// StarCoder2 names its attention projections like Llama and its plain MLP
+/// projections `c_fc` and `c_proj`.
+const STARCODER2_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.c_fc",
+    "mlp.c_proj",
 ];
 
 /// What differs between the rows of the fixture table.
@@ -492,6 +505,21 @@ const OPT: Family = Family {
     rope_table: None,
     windows: &[None, None],
     control: drop_position_offset,
+    unread: &[],
+};
+
+/// StarCoder2: LayerNorm with bias, GQA, full RoPE, sliding window of 4 tokens
+/// on every layer, biases on all six block linears, a plain GELU-tanh MLP and
+/// a tied head. The control drops the sliding window.
+const STARCODER2: Family = Family {
+    name: "starcoder2",
+    linears: STARCODER2_LINEARS,
+    lora_targets: &["q_proj", "k_proj", "v_proj", "o_proj", "c_fc", "c_proj"],
+    vocab: 96,
+    biased: &["q_proj", "k_proj", "v_proj", "o_proj", "c_fc", "c_proj"],
+    rope_table: None,
+    windows: &[Some(4), Some(4)],
+    control: drop_windows,
     unread: &[],
 };
 
@@ -907,6 +935,7 @@ family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
 family!(bloom, BLOOM);
 family!(bloom_six_heads, BLOOM_SIX_HEADS);
 family!(opt, OPT);
+family!(starcoder2, STARCODER2);
 
 /// The fused q/k/v attention rotates Q and K inside its own kernels, so it
 /// reads the scaled table and the window too: its logits and loss stay with
@@ -1598,4 +1627,69 @@ fn bloom_decodes_past_the_stored_alibi_table() {
             "BLOOM decoding past 2048 positions",
         );
     }
+}
+
+/// StarCoder2 with `use_bias: true` has biases on all six block linears and no
+/// gate projection, so `enable_fused_projections` builds no group and the
+/// training forward still matches transformers. `enable_fused_decode` fuses
+/// QKV attention (its split kernel accepts biases) when the device supports
+/// it, keeps the MLP unfused, and cached decoding still matches transformers
+/// past the sliding window of 4 tokens.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn starcoder2_fused_projections_stay_off_and_fused_decode_matches() {
+    let Some(fixture) = Fixture::load(STARCODER2.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut model = fixture.build(&gpu, Some(lora), false);
+    let groups = model
+        .enable_fused_projections(&gpu.engine, FusedMode::Force)
+        .expect("enable");
+    assert_eq!(groups, 0, "biased StarCoder2 has no fused training group");
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    assert!(ids.len() > 4, "input must extend past the window of 4");
+    let logits = model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        REFERENCE_TOL,
+        "StarCoder2 training forward vs transformers",
+    );
+
+    let mut model = fixture.build(&gpu, None, false);
+    let expected_qkv_decode = if gpu.engine.fused_decode_ready(&gpu.ctx) {
+        model.layers.len()
+    } else {
+        0
+    };
+    let decode_groups = model.enable_fused_decode(&gpu.engine).expect("enable");
+    assert_eq!(
+        decode_groups,
+        (expected_qkv_decode, 0),
+        "StarCoder2 fused decode fuses QKV only and no MLP"
+    );
+    let decoded = no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("all-attention model");
+        let prompt = 5;
+        let prefill = model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(
+        &decoded,
+        expected,
+        REFERENCE_TOL,
+        "StarCoder2 cached decoding",
+    );
 }
