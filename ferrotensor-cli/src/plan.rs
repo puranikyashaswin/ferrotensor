@@ -1131,22 +1131,35 @@ pub(crate) fn load_validated_checkpoint(
     if matches!(
         family.architecture,
         Architecture::Bloom
+            | Architecture::Falcon
             | Architecture::GptNeo
             | Architecture::GptNeoX
+            | Architecture::Olmo2
             | Architecture::Opt
             | Architecture::Phi
+            | Architecture::StableLm
             | Architecture::Starcoder2
     ) {
         let name = match family.architecture {
             Architecture::Bloom => "bloom",
+            Architecture::Falcon => "falcon",
             Architecture::GptNeo => "gpt_neo",
             Architecture::GptNeoX => "gpt_neox",
             Architecture::Opt => "opt",
             Architecture::Phi => "phi",
+            Architecture::StableLm => "stablelm",
+            Architecture::Olmo2 => "olmo2",
             _ => "starcoder2",
         };
+        let reason = if family.architecture == Architecture::StableLm {
+            "their LayerNorm, partial RoPE, optional QKV biases and parallel residuals are not modeled"
+        } else if family.architecture == Architecture::Olmo2 {
+            "their norms after attention and MLP, full-width q and k norms and optional attention biases are not modeled"
+        } else {
+            "their plain two-matrix MLP is not modeled"
+        };
         return Err(crate::unmet(format!(
-            "{}: plan and finetune do not support {name} models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
+            "{}: plan and finetune do not support {name} models yet ({reason}); use train with --batch-size, --grad-accum and --seq-len",
             source.config_label().display()
         )));
     }
@@ -2906,6 +2919,119 @@ mod tests {
             .expect("phi must be refused");
         assert!(err.is::<crate::Unmet>(), "{err}");
         assert!(err.to_string().contains("phi"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falcon_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-falcon-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "falcon",
+                "hidden_size": 32,
+                "ffn_hidden_size": 128,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "activation": "gelu",
+                "layer_norm_epsilon": 1e-5,
+                "rope_theta": 10000.0,
+                "multi_query": true,
+                "parallel_attn": true,
+                "new_decoder_architecture": false,
+                "alibi": false,
+                "bias": false,
+                "tie_word_embeddings": true,
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("falcon must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("falcon"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stablelm_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-stablelm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "stablelm",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 128,
+                "hidden_act": "silu",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "use_qkv_bias": true,
+                "qk_layernorm": false,
+                "use_parallel_residual": false,
+                "tie_word_embeddings": false,
+                "vocab_size": 96
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("stablelm must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("stablelm"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn olmo2_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-olmo2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "olmo2",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 128,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 500000.0,
+                "tie_word_embeddings": false,
+                "vocab_size": 96
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("olmo2 must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("olmo2"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

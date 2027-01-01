@@ -25,7 +25,16 @@ with LayerNorm, GQA, full RoPE, a sliding window, biases on all six block
 linears and a plain GELU-tanh MLP (`mlp.c_fc`, `mlp.c_proj`), and Phi uses
 `model.layers.N.*` with a single shared LayerNorm, parallel residuals, partial
 RoPE, `self_attn.dense`, biases on all six block linears and on `lm_head`, a
-plain GELU-new MLP (`mlp.fc1`, `mlp.fc2`) and an untied head.
+plain GELU-new MLP (`mlp.fc1`, `mlp.fc2`) and an untied head, and Falcon (7b
+form) uses `transformer.h.N.*` with a single shared LayerNorm, parallel
+residuals, full RoPE, contiguous MQA `self_attention.query_key_value`,
+`self_attention.dense`, a plain GELU MLP (`mlp.dense_h_to_4h`,
+`mlp.dense_4h_to_h`), no linear biases and a tied head, and StableLM uses
+`model.layers.N.*` with LayerNorm, GQA, partial RoPE, optional QKV biases,
+optional parallel residuals sharing `input_layernorm`, a SwiGLU MLP without
+biases and an untied head, and OLMo 2 uses `model.layers.N.*` with RMSNorm
+after attention and MLP, whole-width q and k norms, GQA, no linear biases, an
+untied head and a RoPE base of 500000.
 
 `ferrotensor-trainer/tests/family_parity.rs` loads each checkpoint on the GPU
 and compares its logits, and the gradients of its LoRA adapters, with the
@@ -89,6 +98,7 @@ with these.
 import argparse
 import copy
 import json
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -180,6 +190,32 @@ PHI_ROTARY_FACTOR = 0.4
 PHI_ROTARY_DIM = int(PHI_HEAD_DIM * PHI_ROTARY_FACTOR)
 PHI_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                "self_attn.dense", "mlp.fc1", "mlp.fc2"]
+
+# Falcon (7b form): single shared LayerNorm, parallel residuals, full RoPE,
+# contiguous MQA query_key_value, self_attention.dense, no linear biases,
+# plain GELU MLP of ffn_hidden_size (non-4x to prove the key is read) and a
+# tied head.
+FALCON_POSITIONS = 128
+FALCON_EPS = 1e-5
+FALCON_THETA = 50_000.0
+FALCON_LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                  "self_attn.dense", "mlp.dense_h_to_4h", "mlp.dense_4h_to_h"]
+
+# StableLM: LayerNorm with bias, GQA, partial RoPE (0.25, rotary_dim 4 of
+# head_dim 16), optional QKV biases, optional parallel residuals sharing
+# input_layernorm, SwiGLU MLP without biases and an untied head.
+STABLELM_POSITIONS = 128
+STABLELM_EPS = 1e-5
+STABLELM_THETA = 10_000.0
+STABLELM_ROTARY_FACTOR = 0.25
+STABLELM_ROTARY_DIM = int(HEAD_DIM * STABLELM_ROTARY_FACTOR)
+
+# OLMo 2: RMSNorm after attention and MLP, whole-width q and k norms, GQA,
+# no linear biases, untied head and RoPE base 500000.
+OLMO2_POSITIONS = 128
+OLMO2_EPS = 1e-6
+OLMO2_ALT_EPS = 1e-1
+OLMO2_THETA = 500_000.0
 
 LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
@@ -902,6 +938,404 @@ def check_phi(model, config):
     )
 
 
+def _falcon_variant(model, config, **overrides):
+    """Build a fresh FalconForCausalLM from a modified config and load
+    `model`'s weights, since `inv_freq` and norm eps are set in __init__."""
+    alt_dict = config.to_dict()
+    alt_dict.update(overrides)
+    if "rope_theta" in overrides:
+        for key in ("rope_parameters", "rope_scaling"):
+            if isinstance(alt_dict.get(key), dict):
+                alt_dict[key] = {
+                    **alt_dict[key],
+                    "rope_theta": overrides["rope_theta"],
+                }
+    alt_config = transformers.FalconConfig.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.FalconForCausalLM(alt_config).to(torch.float32).eval()
+    state = {k: v for k, v in model.state_dict().items() if not k.endswith(".inv_freq")}
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    assert all(k.endswith(".inv_freq") for k in result.missing_keys), result.missing_keys
+    return alt
+
+
+def check_falcon(model, config):
+    """Falcon (7b form): single shared LayerNorm with bias, parallel residuals,
+    contiguous MQA query_key_value, full RoPE with non-default rope_theta, no
+    linear biases, plain GELU MLP with explicit non-4x ffn_hidden_size, tied
+    head, and rope_theta, epsilon and shared LayerNorm each move the logits."""
+    transformer = model.transformer
+    block0 = transformer.h[0]
+    attn0 = block0.self_attention
+    assert not hasattr(block0, "post_attention_layernorm")
+    assert config.multi_query is True, config.multi_query
+    assert config.parallel_attn is True, config.parallel_attn
+    assert config.new_decoder_architecture is False, config.new_decoder_architecture
+    assert config.alibi is False, config.alibi
+    assert config.bias is False, config.bias
+    assert config.num_ln_in_parallel_attn in (None, 1), config.num_ln_in_parallel_attn
+    assert attn0.num_kv_heads == 1, attn0.num_kv_heads
+    assert config.ffn_hidden_size == FFN, config.ffn_hidden_size
+    assert config.activation == "gelu", config.activation
+    # transformers 5.27.1 keeps rope values in config.rope_parameters.
+    rope = config.rope_parameters
+    assert rope["rope_theta"] == FALCON_THETA, rope
+    sample = torch.tensor([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=torch.float32)
+    torch.testing.assert_close(
+        block0.mlp.act(sample),
+        torch.nn.functional.gelu(sample, approximate="none"),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    assert block0.input_layernorm.eps == FALCON_EPS
+    assert transformer.ln_f.eps == FALCON_EPS
+    assert block0.input_layernorm.bias is not None and block0.input_layernorm.bias.abs().max() > 0.1
+    assert transformer.ln_f.bias is not None
+    assert attn0.query_key_value.weight.shape == (HIDDEN + 2 * HEAD_DIM, HIDDEN)
+    assert attn0.query_key_value.bias is None
+    assert attn0.dense.weight.shape == (HIDDEN, HIDDEN)
+    assert attn0.dense.bias is None
+    assert block0.mlp.dense_h_to_4h.weight.shape == (FFN, HIDDEN)
+    assert block0.mlp.dense_h_to_4h.bias is None
+    assert block0.mlp.dense_4h_to_h.weight.shape == (HIDDEN, FFN)
+    assert block0.mlp.dense_4h_to_h.bias is None
+    assert model.lm_head.bias is None
+    expected_inv_freq = 1.0 / FALCON_THETA ** (
+        torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM)
+    torch.testing.assert_close(transformer.rotary_emb.inv_freq, expected_inv_freq)
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        alt_rope = _falcon_variant(model, config, rope_theta=10_000.0)
+        default_inv_freq = 1.0 / 10_000.0 ** (
+            torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM)
+        torch.testing.assert_close(alt_rope.transformer.rotary_emb.inv_freq, default_inv_freq)
+        with_alt_rope = alt_rope(input_ids=ids).logits
+
+        alt_eps = _falcon_variant(model, config, layer_norm_epsilon=1e-1)
+        assert alt_eps.transformer.ln_f.eps == 1e-1
+        assert alt_eps.transformer.h[0].input_layernorm.eps == 1e-1
+        with_alt_eps = alt_eps(input_ids=ids).logits
+
+        no_attn = copy.deepcopy(model)
+        for layer in no_attn.transformer.h:
+            layer.self_attention.dense.weight.zero_()
+        mlp_only = no_attn(input_ids=ids).logits
+        for layer in no_attn.transformer.h:
+            layer.input_layernorm.bias.zero_()
+        mlp_only_no_ln_bias = no_attn(input_ids=ids).logits
+
+        no_mlp = copy.deepcopy(model)
+        for layer in no_mlp.transformer.h:
+            layer.mlp.dense_4h_to_h.weight.zero_()
+        attn_only = no_mlp(input_ids=ids).logits
+        for layer in no_mlp.transformer.h:
+            layer.input_layernorm.bias.zero_()
+        attn_only_no_ln_bias = no_mlp(input_ids=ids).logits
+
+    moved_rope = (base - with_alt_rope).abs().max().item()
+    assert moved_rope > 0.05, (
+        f"changing rope_theta to 10000.0 does not change the logits ({moved_rope})"
+    )
+    moved_eps = (base - with_alt_eps).abs().max().item()
+    assert moved_eps > 0.05, (
+        f"changing layer_norm_epsilon does not change the logits ({moved_eps})"
+    )
+    moved_shared_mlp = (mlp_only - mlp_only_no_ln_bias).abs().max().item()
+    assert moved_shared_mlp > 0.05, (
+        f"input_layernorm.bias does not reach the MLP branch ({moved_shared_mlp})"
+    )
+    moved_shared_attn = (attn_only - attn_only_no_ln_bias).abs().max().item()
+    assert moved_shared_attn > 0.05, (
+        f"input_layernorm.bias does not reach the attention branch ({moved_shared_attn})"
+    )
+
+
+def _stablelm_variant(model, config, **overrides):
+    """Build a fresh StableLmForCausalLM from a modified config and load
+    `model`'s weights, since `inv_freq`, norm eps and layer structure are set
+    in __init__."""
+    alt_dict = config.to_dict()
+    alt_dict.update(overrides)
+    if "partial_rotary_factor" in overrides:
+        for key in ("rope_parameters", "rope_scaling"):
+            if isinstance(alt_dict.get(key), dict):
+                alt_dict[key] = {
+                    **alt_dict[key],
+                    "partial_rotary_factor": overrides["partial_rotary_factor"],
+                }
+    alt_config = transformers.StableLmConfig.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.StableLmForCausalLM(alt_config).to(torch.float32).eval()
+    dropped = set()
+    if overrides.get("use_parallel_residual") is True:
+        for layer in range(LAYERS):
+            dropped.add(f"model.layers.{layer}.post_attention_layernorm.weight")
+            dropped.add(f"model.layers.{layer}.post_attention_layernorm.bias")
+    state = {
+        k: v for k, v in model.state_dict().items()
+        if not k.endswith(".inv_freq") and k not in dropped
+    }
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    allowed_missing = {
+        f"model.layers.{layer}.post_attention_layernorm.{part}"
+        for layer in range(LAYERS)
+        for part in ("weight", "bias")
+    } if overrides.get("use_parallel_residual") is False else set()
+    for key in result.missing_keys:
+        assert key.endswith(".inv_freq") or key in allowed_missing, key
+    return alt
+
+
+def check_stablelm(model, config):
+    """StableLM: LayerNorm with bias, GQA, partial RoPE (0.25, rotary_dim 4 of
+    head_dim 16), optional QKV biases, optional parallel residuals sharing
+    input_layernorm, SwiGLU MLP without biases, untied head, and partial RoPE,
+    QKV biases, parallel residual and epsilon each move the logits."""
+    backbone = model.model
+    block0 = backbone.layers[0]
+    attn0 = block0.self_attn
+    assert config.hidden_act == "silu", config.hidden_act
+    assert config.qk_layernorm is False, config.qk_layernorm
+    rope = config.rope_parameters
+    assert rope["partial_rotary_factor"] == STABLELM_ROTARY_FACTOR, rope
+    assert block0.input_layernorm.eps == STABLELM_EPS
+    assert backbone.norm.eps == STABLELM_EPS
+    assert block0.input_layernorm.bias is not None and block0.input_layernorm.bias.abs().max() > 0.1
+    assert backbone.norm.bias is not None
+    post_ln = getattr(block0, "post_attention_layernorm", None)
+    if config.use_parallel_residual:
+        assert post_ln is None, post_ln
+    else:
+        assert post_ln is not None
+        assert post_ln.eps == STABLELM_EPS
+        assert post_ln.bias is not None and post_ln.bias.abs().max() > 0.1
+    if config.use_qkv_bias:
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            mod = getattr(attn0, proj)
+            assert mod.bias is not None and mod.bias.abs().max() > 0.1, f"{proj} has no bias"
+    else:
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            assert getattr(attn0, proj).bias is None, f"{proj} must not have a bias"
+    assert attn0.o_proj.bias is None
+    assert block0.mlp.gate_proj.bias is None
+    assert block0.mlp.up_proj.bias is None
+    assert block0.mlp.down_proj.bias is None
+    assert model.lm_head.bias is None
+    assert attn0.q_proj.weight.shape == (HEADS * HEAD_DIM, HIDDEN)
+    assert attn0.k_proj.weight.shape == (KV_HEADS * HEAD_DIM, HIDDEN)
+    assert block0.mlp.gate_proj.weight.shape == (FFN, HIDDEN)
+    assert block0.mlp.up_proj.weight.shape == (FFN, HIDDEN)
+    assert block0.mlp.down_proj.weight.shape == (HIDDEN, FFN)
+    expected_inv_freq = 1.0 / STABLELM_THETA ** (
+        torch.arange(0, STABLELM_ROTARY_DIM, 2, dtype=torch.float32) / STABLELM_ROTARY_DIM)
+    torch.testing.assert_close(backbone.rotary_emb.inv_freq, expected_inv_freq)
+
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        full_rope = _stablelm_variant(model, config, partial_rotary_factor=1.0)
+        assert full_rope.model.rotary_emb.inv_freq.shape == (HEAD_DIM // 2,)
+        with_full_rope = full_rope(input_ids=ids).logits
+
+        alt_eps = _stablelm_variant(model, config, layer_norm_eps=1e-1)
+        assert alt_eps.model.norm.eps == 1e-1
+        assert alt_eps.model.layers[0].input_layernorm.eps == 1e-1
+        with_alt_eps = alt_eps(input_ids=ids).logits
+
+        flipped = _stablelm_variant(
+            model, config, use_parallel_residual=not config.use_parallel_residual)
+        flipped_post_ln = getattr(flipped.model.layers[0], "post_attention_layernorm", None)
+        assert (flipped_post_ln is None) is (not config.use_parallel_residual)
+        with_flipped = flipped(input_ids=ids).logits
+
+        moved_bias = None
+        if config.use_qkv_bias:
+            no_bias = copy.deepcopy(model)
+            for layer in no_bias.model.layers:
+                layer.self_attn.q_proj.bias.zero_()
+                layer.self_attn.k_proj.bias.zero_()
+                layer.self_attn.v_proj.bias.zero_()
+            without_bias = no_bias(input_ids=ids).logits
+            moved_bias = (base - without_bias).abs().max().item()
+
+        if config.use_parallel_residual:
+            no_attn = copy.deepcopy(model)
+            for layer in no_attn.model.layers:
+                layer.self_attn.o_proj.weight.zero_()
+            mlp_only = no_attn(input_ids=ids).logits
+            for layer in no_attn.model.layers:
+                layer.input_layernorm.bias.zero_()
+            mlp_only_no_ln_bias = no_attn(input_ids=ids).logits
+
+            no_mlp = copy.deepcopy(model)
+            for layer in no_mlp.model.layers:
+                layer.mlp.down_proj.weight.zero_()
+            attn_only = no_mlp(input_ids=ids).logits
+            for layer in no_mlp.model.layers:
+                layer.input_layernorm.bias.zero_()
+            attn_only_no_ln_bias = no_mlp(input_ids=ids).logits
+
+            moved_shared_mlp = (mlp_only - mlp_only_no_ln_bias).abs().max().item()
+            assert moved_shared_mlp > 0.05, (
+                f"input_layernorm.bias does not reach the MLP branch ({moved_shared_mlp})"
+            )
+            moved_shared_attn = (attn_only - attn_only_no_ln_bias).abs().max().item()
+            assert moved_shared_attn > 0.05, (
+                f"input_layernorm.bias does not reach the attention branch ({moved_shared_attn})"
+            )
+
+    moved_rope = (base - with_full_rope).abs().max().item()
+    assert moved_rope > 0.05, (
+        f"changing partial_rotary_factor to 1.0 does not change the logits ({moved_rope})"
+    )
+    moved_eps = (base - with_alt_eps).abs().max().item()
+    assert moved_eps > 0.05, (
+        f"changing layer_norm_eps does not change the logits ({moved_eps})"
+    )
+    moved_parallel = (base - with_flipped).abs().max().item()
+    assert moved_parallel > 0.05, (
+        f"flipping use_parallel_residual does not change the logits ({moved_parallel})"
+    )
+    if moved_bias is not None:
+        assert moved_bias > 0.05, (
+            f"zeroing QKV biases does not change the logits ({moved_bias})"
+        )
+
+
+class _PerHeadRms(torch.nn.Module):
+    """RMSNorm over each 16-value head with the per-value weights of a
+    whole-width norm, instead of one RMS over the whole width."""
+
+    def __init__(self, weight, eps):
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight.detach().clone())
+        self.eps = eps
+
+    def forward(self, x):
+        shape = x.shape
+        heads = shape[-1] // HEAD_DIM
+        heads_x = x.view(*shape[:-1], heads, HEAD_DIM)
+        var = heads_x.pow(2).mean(-1, keepdim=True)
+        w = self.weight.view(heads, HEAD_DIM)
+        return (w * heads_x * torch.rsqrt(var + self.eps)).view(shape)
+
+
+def _olmo2_pre_norm_forward(self, hidden_states, attention_mask=None,
+                            position_ids=None, cache=None, use_cache=False,
+                            position_embeddings=None, **kwargs):
+    """The OLMo 2 block with both norms moved in front of attention and MLP."""
+    residual = hidden_states
+    normed = self.post_attention_layernorm(hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=normed,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        use_cache=use_cache,
+        position_embeddings=position_embeddings,
+        **kwargs,
+    )
+    hidden_states = residual + hidden_states
+    residual = hidden_states
+    normed = self.post_feedforward_layernorm(hidden_states)
+    hidden_states = self.mlp(normed)
+    hidden_states = residual + hidden_states
+    return hidden_states
+
+
+def _olmo2_variant(model, config, **overrides):
+    """Build a fresh Olmo2ForCausalLM from a modified config and load
+    `model`'s weights, since eps and rope are set in __init__."""
+    alt_dict = config.to_dict()
+    alt_dict.update(overrides)
+    alt_config = transformers.Olmo2Config.from_dict(alt_dict)
+    alt_config._attn_implementation = "eager"
+    alt = transformers.Olmo2ForCausalLM(alt_config).to(torch.float32).eval()
+    state = {k: v for k, v in model.state_dict().items() if not k.endswith(".inv_freq")}
+    result = alt.load_state_dict(state, strict=False)
+    assert not result.unexpected_keys, result.unexpected_keys
+    assert all(k.endswith(".inv_freq") for k in result.missing_keys), result.missing_keys
+    return alt
+
+
+def check_olmo2(model, config):
+    """OLMo 2: whole-width q/k norms, RMSNorm after attention and MLP, GQA,
+    no biases, untied head and rope_theta 500000. Each of the two q/k norms,
+    a per-head norm instead of the whole-width norm, pre-norm instead of
+    post-norm, and rms_norm_eps each move the logits by more than 0.05."""
+    backbone = model.model
+    block0 = backbone.layers[0]
+    attn0 = block0.self_attn
+    assert config.hidden_act == "silu", config.hidden_act
+    assert config.attention_bias is False, config.attention_bias
+    assert config.rms_norm_eps == OLMO2_EPS, config.rms_norm_eps
+    assert model.lm_head.weight.data_ptr() != backbone.embed_tokens.weight.data_ptr()
+    assert attn0.q_norm.weight.shape == (HIDDEN,), attn0.q_norm.weight.shape
+    assert attn0.k_norm.weight.shape == (KV_HEADS * HEAD_DIM,), attn0.k_norm.weight.shape
+    for norm in (attn0.q_norm, attn0.k_norm):
+        assert norm.variance_epsilon == OLMO2_EPS
+        assert norm.weight.max() - norm.weight.min() > 0.3, "q/k norm weights are too flat"
+    for proj in (attn0.q_proj, attn0.k_proj, attn0.v_proj, attn0.o_proj):
+        assert proj.bias is None, "projection has a bias"
+    for proj in (block0.mlp.gate_proj, block0.mlp.up_proj, block0.mlp.down_proj):
+        assert proj.bias is None, "MLP projection has a bias"
+    # The q and k rows differ in size from head to head, so a per-head norm
+    # gives other logits.
+    for proj, heads in ((attn0.q_proj, HEADS), (attn0.k_proj, KV_HEADS)):
+        rows = proj.weight.reshape(heads, HEAD_DIM, HIDDEN)
+        sizes = rows.pow(2).mean(dim=(1, 2)).sqrt()
+        assert (sizes.max() - sizes.min()) / sizes.mean() > 0.1, sizes
+    assert block0.post_attention_layernorm.variance_epsilon == OLMO2_EPS
+    assert block0.post_feedforward_layernorm.variance_epsilon == OLMO2_EPS
+    assert backbone.norm.variance_epsilon == OLMO2_EPS
+    assert not hasattr(block0, "input_layernorm"), "OLMo 2 has no input_layernorm"
+    assert not any("input_layernorm" in k for k in model.state_dict())
+    expected_inv_freq = 1.0 / OLMO2_THETA ** (
+        torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / HEAD_DIM)
+    torch.testing.assert_close(backbone.rotary_emb.inv_freq, expected_inv_freq)
+    ids = torch.tensor([IDS])
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+
+        identity = copy.deepcopy(model)
+        for layer in identity.model.layers:
+            layer.self_attn.q_norm = torch.nn.Identity()
+            layer.self_attn.k_norm = torch.nn.Identity()
+        without_norms = identity(input_ids=ids).logits
+
+        per_head = copy.deepcopy(model)
+        for layer in per_head.model.layers:
+            layer.self_attn.q_norm = _PerHeadRms(
+                layer.self_attn.q_norm.weight, OLMO2_EPS)
+            layer.self_attn.k_norm = _PerHeadRms(
+                layer.self_attn.k_norm.weight, OLMO2_EPS)
+        with_per_head = per_head(input_ids=ids).logits
+
+        pre_norm = copy.deepcopy(model)
+        for layer in pre_norm.model.layers:
+            layer.forward = types.MethodType(_olmo2_pre_norm_forward, layer)
+        with_pre_norm = pre_norm(input_ids=ids).logits
+
+        alt_eps = _olmo2_variant(model, config, rms_norm_eps=OLMO2_ALT_EPS)
+        assert alt_eps.model.layers[0].post_attention_layernorm.variance_epsilon == OLMO2_ALT_EPS
+        with_alt_eps = alt_eps(input_ids=ids).logits
+
+    for name, logits in (
+        ("q_norm/k_norm", without_norms),
+        ("per-head q/k norm", with_per_head),
+        ("pre-norm blocks", with_pre_norm),
+        ("rms_norm_eps 1e-1", with_alt_eps),
+    ):
+        moved = (base - logits).abs().max().item()
+        assert moved > 0.05, f"{name} does not change the logits ({moved})"
+
+
 @dataclass
 class Row:
     """One family: its transformers class, config and live-feature check."""
@@ -1367,12 +1801,156 @@ FAMILIES = {
         seed=15,
         kind="phi",
     ),
+    # Falcon (7b form): single shared LayerNorm with bias, parallel residuals,
+    # contiguous MQA query_key_value, full RoPE with non-default rope_theta,
+    # no linear biases, plain GELU MLP with non-4x ffn_hidden_size and a tied
+    # head. `pad_token_id` 64 is not in IDS.
+    "falcon": Row(
+        cls="FalconForCausalLM",
+        config={
+            "activation": "gelu",
+            "alibi": False,
+            "apply_residual_connection_post_layernorm": False,
+            "architectures": ["FalconForCausalLM"],
+            "attention_dropout": 0.0,
+            "bias": False,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "ffn_hidden_size": FFN,
+            "hidden_dropout": 0.0,
+            "hidden_size": HIDDEN,
+            "layer_norm_epsilon": FALCON_EPS,
+            "max_position_embeddings": FALCON_POSITIONS,
+            "model_type": "falcon",
+            "multi_query": True,
+            "new_decoder_architecture": False,
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "pad_token_id": 64,
+            "parallel_attn": True,
+            "rope_theta": FALCON_THETA,
+            "tie_word_embeddings": True,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_falcon,
+        seed=16,
+        kind="falcon",
+    ),
+    # StableLM: LayerNorm with bias, GQA, partial RoPE (0.25, rotary_dim 4 of
+    # head_dim 16), QKV biases only, sequential residuals, SwiGLU MLP without
+    # biases and an untied head. `pad_token_id` 64 is not in IDS.
+    "stablelm": Row(
+        cls="StableLmForCausalLM",
+        config={
+            "architectures": ["StableLmForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "hidden_act": "silu",
+            "hidden_dropout": 0.0,
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": FFN,
+            "layer_norm_eps": STABLELM_EPS,
+            "max_position_embeddings": STABLELM_POSITIONS,
+            "model_type": "stablelm",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "num_key_value_heads": KV_HEADS,
+            "pad_token_id": 64,
+            "partial_rotary_factor": STABLELM_ROTARY_FACTOR,
+            "qk_layernorm": False,
+            "rope_theta": STABLELM_THETA,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "use_parallel_residual": False,
+            "use_qkv_bias": True,
+            "vocab_size": VOCAB,
+        },
+        check=check_stablelm,
+        seed=17,
+        kind="stablelm",
+    ),
+    # StableLM with parallel residuals (shared input_layernorm, no
+    # post_attention_layernorm) and no QKV biases.
+    "stablelm_parallel": Row(
+        cls="StableLmForCausalLM",
+        config={
+            "architectures": ["StableLmForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "hidden_act": "silu",
+            "hidden_dropout": 0.0,
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": FFN,
+            "layer_norm_eps": STABLELM_EPS,
+            "max_position_embeddings": STABLELM_POSITIONS,
+            "model_type": "stablelm",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "num_key_value_heads": KV_HEADS,
+            "pad_token_id": 64,
+            "partial_rotary_factor": STABLELM_ROTARY_FACTOR,
+            "qk_layernorm": False,
+            "rope_theta": STABLELM_THETA,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "use_parallel_residual": True,
+            "use_qkv_bias": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_stablelm,
+        seed=18,
+        kind="stablelm",
+    ),
+    # OLMo 2: whole-width q and k RMSNorm (weights that differ strongly per
+    # value), RMSNorm after attention and MLP, no input_layernorm, GQA, no
+    # linear biases, untied head, rms_norm_eps 1e-6 and rope_theta 500000.
+    # `pad_token_id` 64 is not in IDS.
+    "olmo2": Row(
+        cls="Olmo2ForCausalLM",
+        config={
+            "architectures": ["Olmo2ForCausalLM"],
+            "attention_bias": False,
+            "attention_dropout": 0.0,
+            "bos_token_id": 62,
+            "eos_token_id": 63,
+            "hidden_act": "silu",
+            "hidden_size": HIDDEN,
+            "initializer_range": 0.02,
+            "intermediate_size": FFN,
+            "max_position_embeddings": OLMO2_POSITIONS,
+            "model_type": "olmo2",
+            "num_attention_heads": HEADS,
+            "num_hidden_layers": LAYERS,
+            "num_key_value_heads": KV_HEADS,
+            "pad_token_id": 64,
+            "rms_norm_eps": OLMO2_EPS,
+            "rope_theta": OLMO2_THETA,
+            "tie_word_embeddings": False,
+            "torch_dtype": "float32",
+            "use_cache": False,
+            "vocab_size": VOCAB,
+        },
+        check=check_olmo2,
+        seed=19,
+        kind="olmo2",
+    ),
 }
 
 
 def write_family(name, row, out):
     if row.kind == "bloom":
         write_bloom(name, row, out)
+        return
+    if row.kind == "falcon":
+        write_falcon(name, row, out)
         return
     if row.kind == "gpt2":
         write_gpt2(name, row, out)
@@ -1386,8 +1964,14 @@ def write_family(name, row, out):
     if row.kind == "opt":
         write_opt(name, row, out)
         return
+    if row.kind == "olmo2":
+        write_olmo2(name, row, out)
+        return
     if row.kind == "phi":
         write_phi(name, row, out)
+        return
+    if row.kind == "stablelm":
+        write_stablelm(name, row, out)
         return
     if row.kind == "starcoder2":
         write_starcoder2(name, row, out)
@@ -1948,6 +2532,88 @@ def write_starcoder2(name, row, out):
     print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
 
 
+def write_olmo2(name, row, out):
+    """The OLMo 2 fixture: same files as `write_family`, OLMo 2 layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith("norm.weight"):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name == "model.embed_tokens.weight":
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    # q_norm and k_norm weights differ strongly from value to value, and the
+    # rows of q_proj and k_proj differ in size from head to head, so a
+    # whole-width norm gives other logits than a per-head norm.
+    with torch.no_grad():
+        for layer in model.model.layers:
+            for norm, width in (
+                (layer.self_attn.q_norm, HEADS),
+                (layer.self_attn.k_norm, KV_HEADS),
+            ):
+                v = torch.linspace(-1.0, 1.0, width * HEAD_DIM)
+                v = v[torch.randperm(v.numel(), generator=generator)]
+                norm.weight.copy_(1 + v.to(torch.float32))
+            for proj, heads in (
+                (layer.self_attn.q_proj, HEADS),
+                (layer.self_attn.k_proj, KV_HEADS),
+            ):
+                rows = proj.weight.view(heads, HEAD_DIM, HIDDEN)
+                for h in range(heads):
+                    rows[h].mul_(1 + 0.1 * (h - (heads - 1) / 2))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
+    assert not tied and not row.config["tie_word_embeddings"]
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in LINEARS:
+            weight = f"model.layers.{layer}.{linear}.weight"
+            grad = model.get_parameter(weight).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
+            expected[f"grad.{weight}"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    assert "lm_head.weight" in weights
+    assert not any("input_layernorm" in k for k in weights)
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
 def write_phi(name, row, out):
     """The Phi fixture: same files as `write_family`, Phi layout."""
     family_dir = out / name
@@ -1994,6 +2660,151 @@ def write_phi(name, row, out):
 
     weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
     assert "lm_head.weight" in weights and "lm_head.bias" in weights
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_falcon(name, row, out):
+    """The Falcon (7b form) fixture: same files as `write_family`, Falcon layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith(("norm.weight", ".ln_f.weight")):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name.endswith("word_embeddings.weight"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert config.vocab_size == VOCAB and max(IDS) < VOCAB
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        val = getattr(config, key)
+        assert val is not None and 0 <= val < VOCAB, f"{name}: {key}={val} outside vocab {VOCAB}"
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.transformer.word_embeddings.weight.data_ptr()
+    assert tied == row.config["tie_word_embeddings"], f"{name}: tying is not as declared"
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    # Split contiguous MQA query_key_value [Q(hidden), K(head_dim), V(head_dim)]
+    # into q, k and v gradients matching the loader's split weights.
+    expected = {"logits": logits.detach().contiguous()}
+    q_out = HIDDEN
+    kv_out = HEAD_DIM
+    for layer, block in enumerate(model.transformer.h):
+        qkv_grad = block.self_attention.query_key_value.weight.grad
+        assert qkv_grad is not None and qkv_grad.shape == (q_out + 2 * kv_out, HIDDEN)
+        parts = {
+            "self_attn.q_proj": qkv_grad[:q_out],
+            "self_attn.k_proj": qkv_grad[q_out:q_out + kv_out],
+            "self_attn.v_proj": qkv_grad[q_out + kv_out:],
+            "self_attn.dense": block.self_attention.dense.weight.grad,
+            "mlp.dense_h_to_4h": block.mlp.dense_h_to_4h.weight.grad,
+            "mlp.dense_4h_to_h": block.mlp.dense_4h_to_h.weight.grad,
+        }
+        for internal in FALCON_LINEARS:
+            grad = parts[internal]
+            assert grad is not None and grad.abs().max() > 0, (
+                f"zero gradient for transformer.h.{layer}.{internal}"
+            )
+            expected[f"grad.model.layers.{layer}.{internal}.weight"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    if tied:
+        assert "lm_head.weight" not in weights, "tied lm_head is listed once, as word_embeddings"
+    save_file(weights, model_dir / "model.safetensors")
+    save_file(expected, family_dir / "expected.safetensors")
+    meta = {
+        "generator": "scripts/gen_family_fixtures.py",
+        "family": name,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "ids": IDS,
+        "targets": TARGETS,
+        "loss": loss.item(),
+    }
+    (family_dir / "cases.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"wrote {family_dir}: loss {loss.item():.6f}, logits |max| {logits.abs().max().item():.3f}")
+
+
+def write_stablelm(name, row, out):
+    """The StableLM fixture: same files as `write_family`, StableLM layout."""
+    family_dir = out / name
+    model_dir = family_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(json.dumps(row.config, indent=2) + "\n")
+
+    config = transformers.AutoConfig.from_pretrained(model_dir, attn_implementation="eager")
+    model = getattr(transformers, row.cls)(config).to(torch.float32).eval()
+
+    # Norm scales near 1, biases and the token embedding wide, everything
+    # else of order 0.1.
+    generator = torch.Generator().manual_seed(row.seed)
+    with torch.no_grad():
+        for param_name, param in model.named_parameters():
+            if param_name.endswith("norm.weight"):
+                param.copy_(1 + uniform(param.shape, 0.25, generator))
+            elif param_name.endswith(".bias"):
+                param.copy_(uniform(param.shape, 0.5, generator))
+            elif param_name == "model.embed_tokens.weight":
+                param.copy_(uniform(param.shape, 0.5, generator))
+            else:
+                param.copy_(uniform(param.shape, 0.2, generator))
+
+    assert type(model).__name__ == row.cls, type(model).__name__
+    assert model.config.vocab_size == VOCAB and max(IDS) < VOCAB
+    assert config.pad_token_id not in IDS, f"{name}: input id hits pad_token_id {config.pad_token_id}"
+    tied = model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
+    assert not tied and not row.config["tie_word_embeddings"]
+    row.check(model, config)
+
+    ids = torch.tensor([IDS])
+    logits = model(input_ids=ids).logits
+    loss = torch.nn.functional.cross_entropy(logits[0], torch.tensor(TARGETS))
+    loss.backward()
+
+    expected = {"logits": logits.detach().contiguous()}
+    for layer in range(LAYERS):
+        for linear in LINEARS:
+            weight = f"model.layers.{layer}.{linear}.weight"
+            grad = model.get_parameter(weight).grad
+            assert grad is not None and grad.abs().max() > 0, f"zero gradient for {weight}"
+            expected[f"grad.{weight}"] = grad.contiguous()
+
+    weights = {n: p.detach().contiguous() for n, p in model.named_parameters()}
+    assert "lm_head.weight" in weights and "lm_head.bias" not in weights
+    has_post_ln = "model.layers.0.post_attention_layernorm.weight" in weights
+    assert has_post_ln is (not row.config["use_parallel_residual"])
+    has_q_bias = "model.layers.0.self_attn.q_proj.bias" in weights
+    assert has_q_bias is row.config["use_qkv_bias"]
     save_file(weights, model_dir / "model.safetensors")
     save_file(expected, family_dir / "expected.safetensors")
     meta = {

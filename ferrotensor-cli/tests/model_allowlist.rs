@@ -11,6 +11,7 @@ use std::process::{Command, Output};
 
 const SUPPORTED: &[&str] = &[
     "bloom",
+    "falcon",
     "gpt2",
     "gpt_neo",
     "gpt_neox",
@@ -18,12 +19,14 @@ const SUPPORTED: &[&str] = &[
     "lfm2",
     "llama",
     "mistral",
+    "olmo2",
     "opt",
     "phi",
     "phi3",
     "qwen2",
     "qwen3",
     "smollm3",
+    "stablelm",
     "starcoder2",
 ];
 

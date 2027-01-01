@@ -719,7 +719,8 @@ pub struct Attention {
     pub fused: FusedSlot,
 }
 
-/// Applies `norm` to each `head_dim`-wide head vector of `x`
+/// Applies `norm` over the full width of `x` when the norm's weight has that
+/// width, else to each `head_dim`-wide head vector of `x`
 /// (`[.., heads * head_dim]`), or returns `x` unchanged without a norm.
 ///
 /// Heads are contiguous in the last dimension, so viewing `x` as
@@ -727,7 +728,7 @@ pub struct Attention {
 /// [`Tensor::rms_norm`]. Both reshapes are views whose backward reshapes the
 /// gradient back, so the projection (and its LoRA adapter) upstream gets
 /// the gradient in its own layout.
-fn per_head_norm(
+fn apply_qk_norm(
     norm: Option<&RMSNorm>,
     engine: &ComputeEngine,
     x: Tensor,
@@ -736,6 +737,12 @@ fn per_head_norm(
     let Some(norm) = norm else {
         return x;
     };
+    let Some(&width) = x.data.shape.last() else {
+        return x;
+    };
+    if norm.weight.data.shape == [width] {
+        return norm.forward(engine, &x);
+    }
     let shape = x.data.shape.clone();
     let rows = shape.iter().product::<usize>() / head_dim;
     let heads = Tensor::reshape(&x, &[rows, head_dim]);
@@ -821,8 +828,8 @@ impl Attention {
 
         // Before RoPE, as in Hugging Face Qwen3; every path below (training,
         // batched, KV-cache decoding) starts from these q and k.
-        let q = per_head_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
-        let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
+        let q = apply_qk_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
+        let k = apply_qk_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
         let (q, k) = if self.rope {
             let dims = (self.head_dim, self.rotary_dim);
@@ -904,8 +911,8 @@ impl Attention {
         let q = q_proj.forward(engine, x);
         let k = k_proj.forward(engine, x);
         let v = v_proj.forward(engine, x);
-        let q = per_head_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
-        let k = per_head_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
+        let q = apply_qk_norm(self.q_norm.as_ref(), engine, q, self.head_dim);
+        let k = apply_qk_norm(self.k_norm.as_ref(), engine, k, self.head_dim);
 
         // To the padded layout, where RoPE reads each row's position.
         let padded = |t: &Tensor| {
@@ -1008,13 +1015,13 @@ impl Attention {
             Some([q, k, v]) => [q, k, v],
             None => [&self.q_proj, &self.k_proj, &self.v_proj],
         };
-        let q = per_head_norm(
+        let q = apply_qk_norm(
             self.q_norm.as_ref(),
             engine,
             q_proj.forward(engine, x),
             self.head_dim,
         );
-        let k = per_head_norm(
+        let k = apply_qk_norm(
             self.k_norm.as_ref(),
             engine,
             k_proj.forward(engine, x),

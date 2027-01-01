@@ -2149,6 +2149,68 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
             add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
         }
+        "falcon" => {
+            let head_dim = common::HIDDEN / common::HEADS;
+            let cfg = json!({
+                "model_type": "falcon",
+                "hidden_size": common::HIDDEN,
+                "ffn_hidden_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "layer_norm_epsilon": 1e-5,
+                "activation": "gelu",
+                "rope_theta": 10000.0,
+                "multi_query": true,
+                "parallel_attn": true,
+                "new_decoder_architecture": false,
+                "alibi": false,
+                "bias": false,
+                "tie_word_embeddings": true,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "transformer.word_embeddings.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("transformer.h.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.self_attention.query_key_value.weight"),
+                    vec![common::HIDDEN + 2 * head_dim, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.self_attention.dense.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_h_to_4h.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.dense_4h_to_h.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+            }
+            add("transformer.ln_f.weight", vec![common::HIDDEN], 0.0);
+            add("transformer.ln_f.bias", vec![common::HIDDEN], -1.0);
+        }
         "opt" => {
             let positions = 128;
             let cfg = json!({
@@ -2303,6 +2365,143 @@ fn write_tiny_family(dir: &Path, family: &str) {
             add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
             add("lm_head.bias", vec![common::VOCAB], 0.05);
         }
+        "stablelm" => {
+            let cfg = json!({
+                "model_type": "stablelm",
+                "hidden_size": common::HIDDEN,
+                "intermediate_size": common::FFN,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "hidden_act": "silu",
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "use_qkv_bias": true,
+                "qk_layernorm": false,
+                "use_parallel_residual": false,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, common::HIDDEN],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                add(
+                    &format!("{p}.input_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.input_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                for (proj, out) in [("q_proj", common::HIDDEN), ("k_proj", kv), ("v_proj", kv)] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![out, common::HIDDEN],
+                        0.2,
+                    );
+                    add(&format!("{p}.self_attn.{proj}.bias"), vec![out], 0.05);
+                }
+                add(
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    vec![common::HIDDEN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![common::HIDDEN],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_attention_layernorm.bias"),
+                    vec![common::HIDDEN],
+                    -1.0,
+                );
+                add(
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.up_proj.weight"),
+                    vec![common::FFN, common::HIDDEN],
+                    0.2,
+                );
+                add(
+                    &format!("{p}.mlp.down_proj.weight"),
+                    vec![common::HIDDEN, common::FFN],
+                    0.2,
+                );
+            }
+            add("model.norm.weight", vec![common::HIDDEN], 0.0);
+            add("model.norm.bias", vec![common::HIDDEN], -1.0);
+            add("lm_head.weight", vec![common::VOCAB, common::HIDDEN], 0.2);
+        }
+        "olmo2" => {
+            let hidden = 64usize;
+            let ffn = 128usize;
+            let kv = 32usize;
+            let cfg = json!({
+                "model_type": "olmo2",
+                "hidden_size": hidden,
+                "intermediate_size": ffn,
+                "num_attention_heads": common::HEADS,
+                "num_key_value_heads": common::KV_HEADS,
+                "num_hidden_layers": common::LAYERS,
+                "max_position_embeddings": 128,
+                "vocab_size": common::VOCAB,
+                "hidden_act": "silu",
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 500000.0,
+                "tie_word_embeddings": false,
+            });
+            std::fs::write(dir.join("config.json"), cfg.to_string()).expect("write config");
+            add(
+                "model.embed_tokens.weight",
+                vec![common::VOCAB, hidden],
+                0.5,
+            );
+            for l in 0..common::LAYERS {
+                let p = format!("model.layers.{l}");
+                for (proj, out) in [
+                    ("q_proj", hidden),
+                    ("k_proj", kv),
+                    ("v_proj", kv),
+                    ("o_proj", hidden),
+                ] {
+                    add(
+                        &format!("{p}.self_attn.{proj}.weight"),
+                        vec![out, hidden],
+                        0.2,
+                    );
+                }
+                add(&format!("{p}.self_attn.q_norm.weight"), vec![hidden], 0.0);
+                add(&format!("{p}.self_attn.k_norm.weight"), vec![kv], 0.0);
+                add(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    vec![hidden],
+                    0.0,
+                );
+                add(
+                    &format!("{p}.post_feedforward_layernorm.weight"),
+                    vec![hidden],
+                    0.0,
+                );
+                add(&format!("{p}.mlp.gate_proj.weight"), vec![ffn, hidden], 0.2);
+                add(&format!("{p}.mlp.up_proj.weight"), vec![ffn, hidden], 0.2);
+                add(&format!("{p}.mlp.down_proj.weight"), vec![hidden, ffn], 0.2);
+            }
+            add("model.norm.weight", vec![hidden], 0.0);
+            add("lm_head.weight", vec![common::VOCAB, hidden], 0.2);
+        }
         "starcoder2" => {
             let cfg = json!({
                 "model_type": "starcoder2",
@@ -2389,15 +2588,16 @@ fn write_tiny_family(dir: &Path, family: &str) {
 /// `finetune`: mergeable families fold into `OUT/merged` and match base+adapter
 /// on reload; fused-projection families (`phi3`, `gpt2`) announce `not_merged`
 /// upfront, preserve any earlier `OUT/merged`, and reload cleanly via `--lora`.
-/// A family that `plan` does not model (`bloom`, `gpt_neo`, `gpt_neox`, `opt`,
-/// `phi`, `starcoder2`) is refused by `finetune` before it writes anything, and
-/// trains with `train`.
+/// A family that `plan` does not model (`bloom`, `falcon`, `gpt_neo`,
+/// `gpt_neox`, `olmo2`, `opt`, `phi`, `stablelm`, `starcoder2`) is refused by
+/// `finetune` before it writes anything, and trains with `train`.
 #[test]
 #[ignore = "needs a GPU"]
 fn every_supported_family_trains_merges_and_reloads() {
     let hub = Hub::new("finetune-families");
     let cases = [
         ("bloom", false),
+        ("falcon", false),
         ("gpt2", false),
         ("gpt_neo", false),
         ("gpt_neox", false),
@@ -2405,18 +2605,30 @@ fn every_supported_family_trains_merges_and_reloads() {
         ("lfm2", true),
         ("llama", true),
         ("mistral", true),
+        ("olmo2", false),
         ("opt", false),
         ("phi", false),
         ("phi3", false),
         ("qwen2", true),
         ("qwen3", true),
         ("smollm3", true),
+        ("stablelm", false),
         ("starcoder2", false),
     ];
     let tested: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(tested, ferrotensor_graph::family::SUPPORTED_MODEL_TYPES);
 
-    let unplanned = ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"];
+    let unplanned = [
+        "bloom",
+        "falcon",
+        "gpt_neo",
+        "gpt_neox",
+        "olmo2",
+        "opt",
+        "phi",
+        "stablelm",
+        "starcoder2",
+    ];
 
     for (family, merges) in cases {
         let model_dir = hub.path(&format!("model-{family}"));
@@ -2728,7 +2940,17 @@ fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
 #[test]
 #[ignore = "needs a GPU"]
 fn serve_gives_every_plain_family_the_reply_of_generate() {
-    for family in ["bloom", "gpt_neo", "gpt_neox", "opt", "phi", "starcoder2"] {
+    for family in [
+        "bloom",
+        "falcon",
+        "gpt_neo",
+        "gpt_neox",
+        "olmo2",
+        "opt",
+        "phi",
+        "stablelm",
+        "starcoder2",
+    ] {
         let dir = common::TempDir::new(&format!("serve-{family}"));
         write_tiny_family(dir.path(), family);
         let greedy = [
