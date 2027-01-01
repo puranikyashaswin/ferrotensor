@@ -459,6 +459,7 @@ fn a_key_that_is_no_number_is_kept() {
         };
         let mut rng = Rng(5);
         let ix = Indexer::new(g, shape, 12, &[0.0; 4], &[0.0; 4]);
+        let mut choices = 0;
         for pos in 0..12 {
             // The queries like the first two groups best.
             let mut tokens = vec![1.0; (heads + 1) * 4];
@@ -472,8 +473,13 @@ fn a_key_that_is_no_number_is_kept() {
             if let Some(count) = count.filter(|_| pos >= 7) {
                 let kept = ix.kept(g, count);
                 assert_eq!(kept[..4], [0, 1, 6, 7], "{heads} heads, token {pos}");
+                choices += 1;
             }
         }
+        assert_eq!(
+            choices, 5,
+            "{heads} heads: one choice for each token from 7 on"
+        );
     }
 }
 
