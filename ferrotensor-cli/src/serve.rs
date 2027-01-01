@@ -14,6 +14,8 @@ use crate::{
 };
 use clap::Args;
 use ferrotensor_backend::KernelTiming;
+#[cfg(test)]
+use ferrotensor_backend::{ComputeEngine, UnifiedTensor};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::KvCacheDtype;
 use ferrotensor_loader::chat_template::{ReplyPiece, ReplyReader};
@@ -271,9 +273,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         ids: IdGenerator::new(shared.name.clone()),
         context: args.max_context,
         timeout: Duration::from_secs(args.request_timeout),
+        lost: None,
     };
     while let Ok(job) = jobs.recv() {
         engine.answer(job).await;
+        if let Some(why) = engine.lost.take() {
+            return Err(why.into());
+        }
     }
     acceptor
         .join()
@@ -1609,6 +1615,23 @@ impl<'a> ReplyTransport<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Steps until the device refuses memory; 0 is never.
+    static REFUSE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a step of a test. The one that shall fail gets a buffer that the device refuses among
+/// its commands, which wgpu then drops as a whole.
+#[cfg(test)]
+fn refuse_when_due(ctx: &ferrotensor_backend::WgpuContext, engine: &ComputeEngine) {
+    if REFUSE_AT.replace(REFUSE_AT.get().saturating_sub(1)) == 1 {
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let [refused, given] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
+        engine.copy_tensor_slice(ctx, &refused, 0, &given, 0, 4);
+    }
+}
+
 /// The loaded model and the KV cache that serves one request after another.
 struct Engine<'a> {
     base: &'a Loaded,
@@ -1623,6 +1646,8 @@ struct Engine<'a> {
     context: usize,
     /// How long one reply may take to generate.
     timeout: Duration,
+    /// Why the last reply failed, when the device was lost with it.
+    lost: Option<String>,
 }
 
 /// Whether the client of `stream` has closed or reset the connection, found
@@ -1723,7 +1748,11 @@ impl Engine<'_> {
         let cancel = Arc::new(AtomicBool::new(false));
         prompt.cancel = Some(Arc::clone(&cancel));
         let mut transport = ReplyTransport::open(stream, request, self.ids.next())?;
+        let base = self.base;
+        let (mut errors, mut fault) = (base.ctx.watch_errors(), None);
         self.ensure_cache(prompt.ids.len().saturating_add(max_new));
+        #[cfg(test)]
+        refuse_when_due(&base.ctx, &base.engine);
         let mut sampler = Sampler::new(
             request.temperature,
             request.top_k,
@@ -1743,14 +1772,27 @@ impl Engine<'_> {
             &mut sampler,
             self.cache.as_mut(),
             0,
-            |delta| guard.on_delta(delta, &mut transport),
+            |delta| {
+                #[cfg(test)]
+                refuse_when_due(&base.ctx, &base.engine);
+                // The text of a step that failed must not go out.
+                fault = fault.take().or_else(|| errors.read().err());
+                if fault.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                } else {
+                    guard.on_delta(delta, &mut transport);
+                }
+            },
         )
         .await;
-        let decoded = match result {
+        let read = fault.map_or_else(|| errors.finish(), Err);
+        let decoded = match read.map_err(Into::into).and(result) {
             Ok(decoded) => decoded,
             Err(e) => {
-                // The cache may hold a half-run request: start a new one.
+                // The cache and the idle buffers may hold a half-run request: start anew.
                 self.cache = None;
+                base.ctx.pool.clear();
+                self.lost = (!many::device_alive(&base.ctx)).then(|| e.to_string());
                 return transport.fail(e.as_ref(), guard.client_gone, false);
             }
         };
@@ -2716,6 +2758,10 @@ mod tests {
     fn exchange_raw(addr: SocketAddr, raw: &str) -> (u16, String, String) {
         let mut stream = connect(addr);
         stream.write_all(raw.as_bytes()).unwrap();
+        read_answer(stream)
+    }
+
+    fn read_answer(mut stream: TcpStream) -> (u16, String, String) {
         let mut bytes = Vec::new();
         if let Err(e) = stream.read_to_end(&mut bytes) {
             // A reset after the answer arrived is not what these tests check.
@@ -2732,6 +2778,60 @@ mod tests {
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// Has `answer` answer a request on a connection of its own, for which the device refuses
+    /// memory at step `step`, and returns the status with the text or the whole body.
+    pub(super) fn ask(
+        step: usize,
+        request: ChatRequest,
+        answer: impl FnOnce(Job),
+    ) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = connect(listener.local_addr().unwrap());
+        let stream = listener.accept().unwrap().0;
+        REFUSE_AT.set(step);
+        answer(Job { request, stream });
+        let (status, _, body) = read_answer(client);
+        let json = serde_json::from_str::<Value>(&body).unwrap_or_default();
+        let text = json["choices"][0]["message"]["content"].as_str();
+        (status, text.map_or(body, str::to_owned))
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_allocation_answers_one_request_with_500() {
+        let dir = std::env::temp_dir().join(format!("ft-refused-{}", std::process::id()));
+        let base = crate::tests::tiny_base_ctx(&dir, true, 512);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let model = build_with_adapter(&base, None).unwrap();
+        let server = || Engine {
+            base: &base,
+            model: &model,
+            kv_dtype: KvCacheDtype::F32,
+            cache: None,
+            template: Some(ChatTemplate::ChatMl),
+            ids: IdGenerator::new("tiny".into()),
+            context: 512,
+            timeout: Duration::from_secs(60),
+            lost: None,
+        };
+        let hello = |engine: &mut Engine<'_>, step, stream| {
+            let body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9, "temperature": 0, "stream": stream});
+            let request = parse(&body.to_string()).unwrap();
+            ask(step, request, |job| pollster::block_on(engine.answer(job)))
+        };
+        let good = hello(&mut server(), 0, false);
+        assert_eq!(good.0, 200);
+        // While the prompt is read. The small model says the same with a broken cache.
+        let engine = &mut server();
+        assert!(hello(engine, 1, false).0 == 500 && engine.cache.is_none());
+        assert_eq!(base.ctx.pool.pooled_bytes(), 0);
+        assert_eq!(hello(engine, 0, false), good);
+        // In the middle of the reply.
+        let (_, streamed) = hello(engine, 4, true);
+        assert!(streamed.contains("\"error\"") && streamed.matches("\"content\":").count() < 3);
+        assert_eq!(hello(engine, 0, false), good);
     }
 
     const HELLO: &str =

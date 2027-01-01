@@ -2068,14 +2068,16 @@ single active requests use the contiguous fast path; `--cache-gb GB` sets the
 paged budget and is rejected on `qwen4_moe`); other models fall back to one
 request at a time (16 queued, 64 open connections) and log why at startup. When
 the GPU refuses memory, fewer conversations run at once, and the server tries
-for more again after some time. A server that runs one request at a time ends
-instead. A stop string ends the decoding as soon as it
-appears, and the text before it is the reply. A client that goes away ends the
-decoding: a streamed reply notices it at the next write (a write that stalls for
-5 seconds counts as gone), a reply that is not streamed checks the connection
-every 16 tokens, and a request whose client left while it waited in the queue is
-skipped. A client that closes only its sending side after the request counts as
-gone too, so keep the connection open until the answer arrives (`curl` does).
+for more again after some time. A server that runs one request at a time answers
+that request with a 500 and goes on. With `qwen4_moe` it then loads the model
+again, and requests get a 503 while there is no memory for that. A stop string
+ends the decoding as soon as it appears, and the text before it is the reply. A
+client that goes away ends the decoding: a streamed reply notices it at the next
+write (a write that stalls for 5 seconds counts as gone), a reply that is not
+streamed checks the connection every 16 tokens, and a request whose client left
+while it waited in the queue is skipped. A client that closes only its sending
+side after the request counts as gone too, so keep the connection open until the
+answer arrives (`curl` does).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous

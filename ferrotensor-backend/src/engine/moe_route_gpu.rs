@@ -173,8 +173,7 @@ impl ResidentTable {
         }
         ctx.flush();
         let bytes: &[u8] = bytemuck::cast_slice(&self.host[first..=last]);
-        ctx.queue
-            .write_buffer(self.entries.buffer(), 4 * first as u64, bytes);
+        ctx.write_buffer(self.entries.buffer(), 4 * first as u64, bytes);
         ctx.note_upload(bytes.len() as u64);
         Ok(())
     }
