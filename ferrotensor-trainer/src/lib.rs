@@ -114,6 +114,8 @@ pub struct Trainer {
     pub scaler: Option<GradScaler>,
     /// Multi-process gradient averaging through a shared directory.
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
+    /// Windows averaged across processes; names each window's directory.
+    distributed_sync_count: usize,
     /// Learning-rate schedule, advanced once per optimizer step (before it
     /// is read, so step `k` uses the schedule's rate at `k`).
     pub lr_scheduler: Option<Box<dyn LRScheduler>>,
@@ -295,6 +297,7 @@ impl Trainer {
             grad_accum_steps: 1,
             step_in_accum: 0,
             distributed_grad_sync: None,
+            distributed_sync_count: 0,
             lr_scheduler: None,
             length_bucket: 0,
             head_on_supervised_rows: true,
@@ -896,7 +899,7 @@ impl Trainer {
     /// that is set, and dispatches the partial sums of their norm. `None` when
     /// no parameter has a gradient.
     fn dispatch_grad_norm(
-        &self,
+        &mut self,
         train_params: &[Tensor],
     ) -> Result<Option<PendingStep>, TrainError> {
         let mut grads: Vec<UnifiedTensor> = train_params
@@ -909,11 +912,11 @@ impl Trainer {
 
         if let Some(cfg) = self.distributed_grad_sync.as_ref() {
             if cfg.world_size > 1 {
-                crate::distributed::average_grads_file_sync(
-                    &mut grads,
-                    &self.ctx,
-                    cfg,
-                    self.optimizer_step_count,
+                let window = self.distributed_sync_count;
+                let loss_scale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor);
+                self.distributed_sync_count += 1;
+                crate::distributed::average_grads_file_sync_scaled(
+                    &mut grads, &self.ctx, cfg, window, loss_scale,
                 )
                 .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
             }

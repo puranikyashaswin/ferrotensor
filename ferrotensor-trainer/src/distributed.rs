@@ -99,16 +99,101 @@ fn avg_grad_path(step_dir: &Path, param_idx: usize) -> PathBuf {
     step_dir.join(format!("avg_param{param_idx}.bin"))
 }
 
+fn scale_path(step_dir: &Path, rank: usize) -> PathBuf {
+    step_dir.join(format!("rank{rank}_scale.bin"))
+}
+
+fn refusal_path(step_dir: &Path) -> PathBuf {
+    step_dir.join(".scale_refusal")
+}
+
 fn step_dir(cfg: &FileGradSyncConfig, step: usize) -> PathBuf {
     cfg.sync_dir.join(format!("step_{step}"))
 }
 
-/// Average `grads` across ranks and overwrite them in place.
+fn write_scale(step_dir: &Path, rank: usize, scale: f32) -> std::io::Result<()> {
+    atomic_write_bytes(&scale_path(step_dir, rank), &scale.to_ne_bytes())
+}
+
+fn read_scale(path: &Path) -> Result<f32, Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    let scale_bytes: [u8; 4] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("corrupt loss scale file {path:?}"))?;
+    Ok(f32::from_ne_bytes(scale_bytes))
+}
+
+fn check_loss_scales(
+    step_dir: &Path,
+    world_size: usize,
+    max_wait: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut first: Option<(usize, f32)> = None;
+    for rank in 0..world_size {
+        let path = scale_path(step_dir, rank);
+        if !wait_for_path(&path, max_wait) {
+            return Err(format!("timed out waiting for {path:?}").into());
+        }
+        let scale = read_scale(&path)?;
+        if let Some((first_rank, first_scale)) = first {
+            if first_scale.to_bits() != scale.to_bits() {
+                let message = format!(
+                    "loss scale mismatch: rank {first_rank} has {first_scale:?} and rank {rank} has {scale:?}; all ranks need the same loss scale"
+                );
+                atomic_write_bytes(&refusal_path(step_dir), message.as_bytes())?;
+                return Err(message.into());
+            }
+        } else {
+            first = Some((rank, scale));
+        }
+    }
+    Ok(())
+}
+
+fn refusal_message(step_dir: &Path) -> Option<String> {
+    fs::read(refusal_path(step_dir))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn wait_for_avg_or_refusal(
+    path: &Path,
+    step_dir: &Path,
+    max_wait: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    loop {
+        if let Some(message) = refusal_message(step_dir) {
+            return Err(message.into());
+        }
+        if path.exists() {
+            return Ok(());
+        }
+        if start.elapsed() >= max_wait {
+            return Err(format!("timed out waiting for {path:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Average `grads` across ranks with loss scale 1.0 and overwrite them in place.
 pub fn average_grads_file_sync(
     grads: &mut [UnifiedTensor],
     ctx: &WgpuContext,
     cfg: &FileGradSyncConfig,
     step: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    average_grads_file_sync_scaled(grads, ctx, cfg, step, 1.0)
+}
+
+/// Average `grads` across ranks with `loss_scale` and overwrite them in place.
+pub(crate) fn average_grads_file_sync_scaled(
+    grads: &mut [UnifiedTensor],
+    ctx: &WgpuContext,
+    cfg: &FileGradSyncConfig,
+    step: usize,
+    loss_scale: f32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg.enabled() {
         return Ok(());
@@ -124,6 +209,7 @@ pub fn average_grads_file_sync(
     if !wait_for_path(&ready, cfg.max_wait) {
         return Err(format!("timed out waiting for {ready:?}").into());
     }
+    write_scale(&step_dir, cfg.rank, loss_scale)?;
 
     let grad_refs: Vec<&UnifiedTensor> = grads.iter().collect();
     let mut local_values = pollster::block_on(UnifiedTensor::read_many(ctx, &grad_refs))?;
@@ -135,6 +221,7 @@ pub fn average_grads_file_sync(
     }
 
     if cfg.is_root() {
+        check_loss_scales(&step_dir, cfg.world_size, cfg.max_wait)?;
         let scale = 1.0 / cfg.world_size as f32;
         for (param_idx, grad) in grads.iter().enumerate() {
             let mut acc = std::mem::take(&mut local_values[param_idx]);
@@ -180,9 +267,7 @@ pub fn average_grads_file_sync(
 
     for (param_idx, grad) in grads.iter().enumerate() {
         let path = avg_grad_path(&step_dir, param_idx);
-        if !wait_for_path(&path, cfg.max_wait) {
-            return Err(format!("timed out waiting for {path:?}").into());
-        }
+        wait_for_avg_or_refusal(&path, &step_dir, cfg.max_wait)?;
         let bytes = fs::read(&path)?;
         grad.write_data(ctx, &bytes);
     }
@@ -286,6 +371,34 @@ mod tests {
         atomic_write_bytes(&marker, b"1").unwrap();
         assert!(wait_for_path(&marker, Duration::from_millis(100)));
         assert_eq!(fs::read(&marker).unwrap(), b"1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_mismatch_writes_a_refusal_that_a_waiting_rank_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_scale_refusal_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_scale(&dir, 0, 1.0).unwrap();
+        write_scale(&dir, 1, 65536.0).unwrap();
+        let max_wait = Duration::from_secs(10);
+        let err = check_loss_scales(&dir, 2, max_wait)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rank 0 has 1.0 and rank 1 has 65536.0"),
+            "{err}"
+        );
+        assert!(err.contains("same loss scale"), "{err}");
+        let start = Instant::now();
+        let seen = wait_for_avg_or_refusal(&dir.join("avg_param0.bin"), &dir, max_wait)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(seen, err);
+        assert!(start.elapsed() < Duration::from_secs(1));
         let _ = fs::remove_dir_all(&dir);
     }
 
