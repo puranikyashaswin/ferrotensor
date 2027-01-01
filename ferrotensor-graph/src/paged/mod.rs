@@ -846,7 +846,8 @@ impl Conversations {
             let delta =
                 pollster::block_on(engine.finish_coop_overflow_scope(&self.cache.ctx, scope))
                     .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
-            if delta > 0 {
+            // After lost work the counter says nothing, and the step fails anyway.
+            if delta > 0 && !self.cache.ctx.lost_work() {
                 log::warn!(
                     "f16 overflow in cooperative-matrix kernel during paged step ({delta} event(s)); \
                      disabling cooperative-matrix kernels and repeating the step on the f32 kernels"

@@ -122,6 +122,13 @@ impl DecodeSlot {
     fn restored(&self, ctx: &Arc<WgpuContext>) -> Option<Vec<Tensor>> {
         match self.try_restored(ctx) {
             Ok(weights) => weights,
+            // The pass is lost already, and only the shapes matter to what is left of it.
+            Err(_) if ctx.lost_work() => self.get().map(|group| {
+                let rows = group.input_size();
+                let blank = |&width| UnifiedTensor::zeros(ctx, &[rows, width]);
+                let blank = group.widths.iter().map(blank);
+                blank.map(|t| Tensor::frozen(ctx.clone(), t)).collect()
+            }),
             Err(e) => panic!("copying the projections out of the fused decode group: {e}"),
         }
     }
@@ -145,8 +152,12 @@ impl DecodeSlot {
                 }
                 group.restore(ctx)
             };
-            let sent = || copies().inspect(|_| ctx.flush());
-            *cached = Some(ctx.catch_errors(sent)??);
+            let (weights, arrived) = ctx.for_keeps(copies);
+            let weights = weights?;
+            if !arrived {
+                return Err("the GPU refused memory for a copy of the joined weights".into());
+            }
+            *cached = Some(weights);
         }
         Ok(cached.clone())
     }
