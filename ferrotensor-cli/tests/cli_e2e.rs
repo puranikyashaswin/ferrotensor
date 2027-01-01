@@ -5261,3 +5261,85 @@ fn train_with_save_lora_creates_missing_parent_directory() {
         "failing --out must not leave --save-lora parent directory behind"
     );
 }
+
+#[test]
+fn train_sample_prompt_refused_by_template_fails_before_training() {
+    let model = model_dir("b6-sample-prompt-refused");
+    std::fs::write(
+        model.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{% if messages|length < 2 %}{{ raise_exception('need system and user') }}{% endif %}{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"
+        })
+        .to_string(),
+    )
+    .expect("write tokenizer_config.json");
+    let out = common::TempDir::new("b6-sample-prompt-out");
+    let data = out.path().join("train.jsonl");
+    std::fs::write(
+        &data,
+        "{\"system\":\"sys\",\"prompt\":\"w4\",\"response\":\"w5\"}\n",
+    )
+    .expect("write sft jsonl");
+
+    let run = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--seq-len",
+        "16",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1",
+        "--sample-prompt",
+        "w4",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "refused --sample-prompt must exit with code 2 before training\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json on stdout");
+    let error = json["error"].as_str().expect("error string");
+    assert!(
+        error.contains("--sample-prompt") && error.contains("need system and user"),
+        "error must name --sample-prompt and template refusal: {error}"
+    );
+    assert!(
+        !out.path().join("lora_adapters.safetensors").exists(),
+        "must fail before training or saving an adapter"
+    );
+    assert!(
+        !out.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl"
+    );
+}
+
+#[test]
+fn b4_lora_targets_help_mentions_lm_head_and_base_model_stop_counts() {
+    for sub in ["train", "finetune"] {
+        let run = ferrotensor(&[sub, "--help"]);
+        assert_success(&run);
+        let help = text(&run.stdout);
+        let section = help
+            .split("--lora-targets")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{sub} --help missing --lora-targets:\n{help}"));
+        let next_flag = section.find("\n      --").unwrap_or(section.len());
+        let flag_help = &section[..next_flag];
+        assert!(
+            flag_help.contains("lm_head")
+                && flag_help.contains("NVIDIA H100 NVL")
+                && flag_help.contains("1 of 10")
+                && flag_help.contains("10 of 10"),
+            "{sub} --lora-targets help must state lm_head, NVIDIA H100 NVL, and both 1 of 10 and 10 of 10 counts:\n{flag_help}"
+        );
+    }
+}

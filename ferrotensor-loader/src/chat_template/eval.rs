@@ -5,6 +5,7 @@ use super::parse::{Args, Binary, Compare, Expr, Macro, Stmt, Target};
 use super::value::{find, Callable, Namespace, Value, MAX_VALUE_DEPTH};
 use super::TemplateError;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub(super) type Result<T> = std::result::Result<T, TemplateError>;
@@ -143,6 +144,41 @@ enum Flow {
     Continue,
 }
 
+#[derive(Clone, Copy)]
+enum SpanSlot {
+    Empty,
+    One(usize, usize),
+    Many,
+}
+
+impl SpanSlot {
+    fn record(&mut self, start: usize, end: usize) {
+        if end > start {
+            *self = match *self {
+                Self::Empty => Self::One(start, end),
+                Self::One(..) | Self::Many => Self::Many,
+            };
+        }
+    }
+
+    fn resolve(self) -> Option<(usize, usize)> {
+        match self {
+            Self::One(s, e) => Some((s, e)),
+            Self::Empty | Self::Many => None,
+        }
+    }
+}
+
+/// Tracks `(start_byte, end_byte)` in the top-level output for each input
+/// message dict iterated by a `{% for %}` loop, plus any explicit
+/// `{% generation %}...{% endgeneration %}` block inside that iteration.
+struct SpanTracker {
+    ptrs: HashMap<usize, usize>,
+    spans: Vec<SpanSlot>,
+    generation_spans: Vec<SpanSlot>,
+    active_msg: Option<usize>,
+}
+
 /// A template as it runs.
 pub(super) struct Machine<'a> {
     /// The variables the caller gave.
@@ -159,6 +195,10 @@ pub(super) struct Machine<'a> {
     pub(super) walk_steps: usize,
     /// Seconds since 1970, for `strftime_now`.
     now: u64,
+    /// Nesting depth inside `captured` (`{% set %}...{% endset %}` / `{% filter %}`),
+    /// so span tracking only records writes to the top-level output buffer.
+    capture_depth: usize,
+    span_tracker: Option<SpanTracker>,
 }
 
 impl<'a> Machine<'a> {
@@ -171,6 +211,8 @@ impl<'a> Machine<'a> {
             steps: MAX_STEPS,
             walk_steps: MAX_WALK_STEPS,
             now,
+            capture_depth: 0,
+            span_tracker: None,
         }
     }
 
@@ -178,6 +220,41 @@ impl<'a> Machine<'a> {
         let ns = Namespace(Arc::new(Mutex::new(attributes)));
         self.namespaces.push(ns.clone());
         Value::Namespace(ns)
+    }
+
+    pub(super) fn new_with_spans(
+        context: &'a [(String, Value)],
+        now: u64,
+        msg_ptrs: Vec<Option<usize>>,
+    ) -> Self {
+        let len = msg_ptrs.len();
+        let ptrs = msg_ptrs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, p)| p.map(|addr| (addr, idx)))
+            .collect();
+        let mut m = Self::new(context, now);
+        m.span_tracker = Some(SpanTracker {
+            ptrs,
+            spans: vec![SpanSlot::Empty; len],
+            generation_spans: vec![SpanSlot::Empty; len],
+            active_msg: None,
+        });
+        m
+    }
+
+    pub(super) fn take_spans(&mut self) -> super::MessageSpans {
+        let Some(t) = self.span_tracker.take() else {
+            return super::MessageSpans::default();
+        };
+        super::MessageSpans {
+            turns: t.spans.into_iter().map(SpanSlot::resolve).collect(),
+            generations: t
+                .generation_spans
+                .into_iter()
+                .map(SpanSlot::resolve)
+                .collect(),
+        }
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -378,6 +455,20 @@ impl<'a> Machine<'a> {
                 self.scopes.pop();
                 return flow;
             }
+            Stmt::Generation(body) => {
+                let tracked_gen = if self.capture_depth == 0 {
+                    self.span_tracker.as_ref().and_then(|t| t.active_msg)
+                } else {
+                    None
+                };
+                let start = out.len();
+                let flow = self.scoped(Scope::new(), body, out);
+                let end = out.len();
+                if let (Some(idx), Some(tracker)) = (tracked_gen, self.span_tracker.as_mut()) {
+                    tracker.generation_spans[idx].record(start, end);
+                }
+                return flow;
+            }
             Stmt::Macro(m) => {
                 let value = Value::Callable(Callable::Macro(m.clone()));
                 self.set(&Target::Name(m.name.clone()), value)?;
@@ -391,7 +482,10 @@ impl<'a> Machine<'a> {
     /// The text `body` prints, through `filter`.
     fn captured(&mut self, filter: Option<&Expr>, body: &[Stmt]) -> Result<Value> {
         let mut text = String::new();
-        self.scoped(Scope::new(), body, &mut text)?;
+        self.capture_depth += 1;
+        let res = self.scoped(Scope::new(), body, &mut text);
+        self.capture_depth -= 1;
+        res?;
         copied_text(&mut self.walk_steps, text.len())?;
         let text = Value::str(text);
         match filter {
@@ -440,11 +534,33 @@ impl<'a> Machine<'a> {
                 ("previtem", near(i.checked_sub(1))),
                 ("nextitem", near(Some(i + 1))),
             ]);
+            let tracked_idx = if self.capture_depth == 0 {
+                if let (Some(tracker), Value::Dict(arc)) = (&self.span_tracker, item) {
+                    tracker.ptrs.get(&(Arc::as_ptr(arc) as usize)).copied()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let prev_active = tracked_idx.and_then(|idx| {
+                self.span_tracker
+                    .as_mut()
+                    .map(|tracker| tracker.active_msg.replace(idx))
+            });
+            let start = out.len();
             self.scopes.push(vec![(name.clone(), state)]);
             let flow = self
                 .set(target, item.clone())
                 .and_then(|()| self.statements(body, out));
             self.scopes.pop();
+            let end = out.len();
+            if let (Some(prev), Some(tracker)) = (prev_active, self.span_tracker.as_mut()) {
+                tracker.active_msg = prev;
+            }
+            if let (Some(idx), Some(tracker)) = (tracked_idx, self.span_tracker.as_mut()) {
+                tracker.spans[idx].record(start, end);
+            }
             if let Flow::Break = flow? {
                 break;
             }
@@ -654,6 +770,7 @@ impl<'a> Machine<'a> {
         let inner = self.scopes.split_off(1);
         self.scopes.push(Scope::new());
         self.calls += 1;
+        self.capture_depth += 1;
         let mut out = String::new();
         let run = m
             .params
@@ -668,6 +785,7 @@ impl<'a> Machine<'a> {
                 self.set(&Target::Name(name.clone()), value)
             })
             .and_then(|()| self.statements(&m.body, &mut out));
+        self.capture_depth -= 1;
         self.calls -= 1;
         self.scopes.truncate(1);
         self.scopes.extend(inner);

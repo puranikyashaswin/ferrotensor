@@ -77,6 +77,21 @@ pub struct ChatTemplate {
     tokens: Vec<(String, Value)>,
 }
 
+/// Byte spans printed to the top-level output for each input message dict.
+///
+/// `turns[i]` is the `(start, end)` byte range printed while iterating message
+/// `i` in a `{% for %}` loop, or `None` if that message was not iterated
+/// directly or was rendered more than once. `generations[i]` is the `(start,
+/// end)` byte range printed inside an explicit `{% generation %}` block during
+/// that iteration, when unambiguous.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageSpans {
+    /// Full rendered turn byte span for each input message.
+    pub turns: Vec<Option<(usize, usize)>>,
+    /// Explicit `{% generation %}...{% endgeneration %}` byte span for each input message.
+    pub generations: Vec<Option<(usize, usize)>>,
+}
+
 impl ChatTemplate {
     /// Reads the text of a template.
     ///
@@ -97,10 +112,37 @@ impl ChatTemplate {
         self
     }
 
+    fn primary_source_and_config(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+    ) -> Result<(Option<String>, Value), LoaderError> {
+        let config: Value = tokenizer_config.map_or(Ok(Value::None), serde_json::from_str)?;
+        let source = jinja_file
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| primary_source_from_config(&config));
+        Ok((source, config))
+    }
+
+    /// Extracts the primary chat template text from optional
+    /// `chat_template.jinja` and `tokenizer_config.json` contents using the
+    /// loader's exact precedence: non-blank `chat_template.jinja` (a blank file
+    /// counts as no file), else the `"chat_template"` string or `"default"`
+    /// list entry of `tokenizer_config.json`.
+    ///
+    /// # Errors
+    /// A [`LoaderError`] for invalid JSON in `tokenizer_config`.
+    pub fn primary_source_from_texts(
+        jinja_file: Option<&str>,
+        tokenizer_config: Option<&str>,
+    ) -> Result<Option<String>, LoaderError> {
+        Ok(Self::primary_source_and_config(jinja_file, tokenizer_config)?.0)
+    }
+
     /// Reads a model's chat template from optional text sources:
-    /// `chat_template.jinja`, else `tokenizer_config.json`, else a fallback
-    /// template string (such as GGUF `tokenizer.chat_template`), returning both
-    /// the compiled template and its primary source text.
+    /// non-blank `chat_template.jinja`, else `tokenizer_config.json`, else a
+    /// fallback template string (such as GGUF `tokenizer.chat_template`),
+    /// returning both the compiled template and its primary source text.
     ///
     /// # Errors
     /// A [`LoaderError`] for invalid JSON or a template that cannot be parsed.
@@ -109,34 +151,13 @@ impl ChatTemplate {
         tokenizer_config: Option<&str>,
         fallback_template: Option<&str>,
     ) -> Result<Option<(Self, String)>, LoaderError> {
-        let config: Value = match tokenizer_config {
-            Some(text) => serde_json::from_str(text)?,
-            None => Value::None,
-        };
-        let named = config.get("chat_template");
-        // A list holds a template by name for each use.
-        let by_name = |wanted: &str| {
-            let list = named.and_then(Value::as_list).unwrap_or_default();
-            list.iter()
-                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
-                .and_then(|entry| entry.get("template"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let whole = match jinja_file {
-            Some(text) => Some(text.to_owned()),
-            None => named
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| by_name("default"))
-                .or_else(|| fallback_template.map(str::to_owned)),
-        };
-        let Some(source) = whole else {
+        let (primary, config) = Self::primary_source_and_config(jinja_file, tokenizer_config)?;
+        let Some(source) = primary.or_else(|| fallback_template.map(str::to_owned)) else {
             return Ok(None);
         };
         let mut template = Self::parse(&source)?.with_tokens(special_tokens(&config));
-        if jinja_file.is_none() {
-            if let Some(tool_source) = by_name("tool_use") {
+        if jinja_file.is_none_or(|s| s.trim().is_empty()) {
+            if let Some(tool_source) = named_template(&config, "tool_use") {
                 match parse::parse(&tool_source) {
                     Ok(stmts) => template.with_tools = Some(Arc::new(stmts)),
                     Err(e) => eprintln!("warning: cannot parse tool_use chat template: {e}"),
@@ -187,6 +208,45 @@ impl ChatTemplate {
         self.render_at(now, messages, tools, extra)
     }
 
+    fn prepare_render(
+        &self,
+        messages: Value,
+        tools: Option<Value>,
+        extra: Vec<(String, Value)>,
+    ) -> (&[Stmt], Vec<(String, Value)>) {
+        let body = match (&self.with_tools, &tools) {
+            (Some(body), Some(_)) => body.as_slice(),
+            _ => self.body.as_slice(),
+        };
+        // A later variable of a name is not seen, so the caller's come first.
+        let mut variables = extra;
+        variables.extend([
+            ("messages".to_string(), messages),
+            ("tools".to_string(), tools.unwrap_or(Value::None)),
+            ("documents".to_string(), Value::None),
+            ("add_generation_prompt".to_string(), Value::Bool(true)),
+        ]);
+        variables.extend(self.tokens.iter().cloned());
+        (body, variables)
+    }
+
+    fn on_render_thread<T: Send>(
+        work: impl FnOnce() -> Result<T, TemplateError> + Send,
+    ) -> Result<T, TemplateError> {
+        thread::scope(|scope| {
+            let worker = thread::Builder::new()
+                .name("chat-template".to_string())
+                .stack_size(RENDER_STACK_BYTES)
+                .spawn_scoped(scope, work)
+                .map_err(|e| {
+                    TemplateError::new(format!("cannot start the template thread: {e}"))
+                })?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     /// [`render`](Self::render) at a given time, in seconds since 1970.
     ///
     /// # Errors
@@ -198,30 +258,40 @@ impl ChatTemplate {
         tools: Option<Value>,
         extra: Vec<(String, Value)>,
     ) -> Result<String, TemplateError> {
-        let body = match (&self.with_tools, &tools) {
-            (Some(body), Some(_)) => body,
-            _ => &self.body,
+        let (body, variables) = self.prepare_render(messages, tools, extra);
+        Self::on_render_thread(|| run(body, &variables, now))
+    }
+
+    /// Like [`render`](Self::render), also returning the byte span `(start, end)`
+    /// printed to the top-level output by each input message dict when iterated in a
+    /// `{% for %}` loop, plus any explicit `{% generation %}` span.
+    ///
+    /// # Errors
+    /// As [`render`](Self::render).
+    pub fn render_with_message_spans(
+        &self,
+        messages: Value,
+        tools: Option<Value>,
+        extra: Vec<(String, Value)>,
+    ) -> Result<(String, MessageSpans), TemplateError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let msg_ptrs = match &messages {
+            Value::List(items) => items
+                .iter()
+                .map(|v| match v {
+                    Value::Dict(arc) => Some(Arc::as_ptr(arc) as usize),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
         };
-        // A later variable of a name is not seen, so the caller's come first.
-        let mut variables = extra;
-        variables.extend([
-            ("messages".to_string(), messages),
-            ("tools".to_string(), tools.unwrap_or(Value::None)),
-            ("documents".to_string(), Value::None),
-            ("add_generation_prompt".to_string(), Value::Bool(true)),
-        ]);
-        variables.extend(self.tokens.iter().cloned());
-        thread::scope(|scope| {
-            let worker = thread::Builder::new()
-                .name("chat-template".to_string())
-                .stack_size(RENDER_STACK_BYTES)
-                .spawn_scoped(scope, || run(body, &variables, now))
-                .map_err(|e| {
-                    TemplateError::new(format!("cannot start the template thread: {e}"))
-                })?;
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let (body, variables) = self.prepare_render(messages, tools, extra);
+        Self::on_render_thread(|| {
+            let mut machine = eval::Machine::new_with_spans(&variables, now, msg_ptrs);
+            let out = machine.run(body)?;
+            Ok((out, machine.take_spans()))
         })
     }
 
@@ -286,6 +356,7 @@ fn any_expr_in_stmts(stmts: &[Stmt], pred: &impl Fn(&Expr) -> bool) -> bool {
         Stmt::With(sets, body) => {
             sets.iter().any(|(_, expr)| any_expr(expr, pred)) || any_expr_in_stmts(body, pred)
         }
+        Stmt::Generation(body) => any_expr_in_stmts(body, pred),
         Stmt::Macro(m) => {
             m.params
                 .iter()
@@ -343,6 +414,25 @@ fn any_expr(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool {
 /// Runs a template with nothing but `variables`.
 fn run(body: &[Stmt], variables: &[(String, Value)], now: u64) -> Result<String, TemplateError> {
     eval::Machine::new(variables, now).run(body)
+}
+
+fn named_template(config: &Value, wanted: &str) -> Option<String> {
+    config
+        .get("chat_template")
+        .and_then(Value::as_list)?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(wanted))
+        .and_then(|entry| entry.get("template"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn primary_source_from_config(config: &Value) -> Option<String> {
+    config
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| named_template(config, "default"))
 }
 
 /// The special tokens of a `tokenizer_config.json`: every `..._token` that is a

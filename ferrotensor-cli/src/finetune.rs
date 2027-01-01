@@ -163,7 +163,14 @@ struct DataSummary {
 /// When the checkpoint has no readable tokenizer or the dataset does not load.
 fn measure_lengths(data: &DataArgs, ckpt: &plan::ValidatedCheckpoint) -> Result<DataSummary> {
     let tokenizer = ckpt.source.tokenizer()?;
-    let dataset = crate::load_dataset_with_family(data, &tokenizer, &ckpt.config, &ckpt.family)?;
+    let (dataset, _, _, _) = crate::load_run_datasets(
+        data,
+        None,
+        &tokenizer,
+        &ckpt.config,
+        &ckpt.family,
+        ferrotensor_trainer::TemplatePolicy::Auto,
+    )?;
     Ok(DataSummary {
         lengths: LengthProfile::new(dataset.input_lengths()),
         dropped_long: dataset.dropped_long(),
