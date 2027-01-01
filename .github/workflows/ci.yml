@@ -249,6 +249,8 @@ jobs:
           --skip a_saved_state_gives_the_logits_of_the_run_it_came_from
       - name: Qwen4 generate
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
+      - name: Qwen4 server
+        run: cargo test --release -p ferrotensor-cli --bin ferrotensor serve::qwen4 -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
         run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --test-threads=1
 

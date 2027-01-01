@@ -1237,7 +1237,7 @@ fn probe_twice(mut probe: impl FnMut() -> bool) -> bool {
 }
 
 /// Whether the device still answers. One that refuses memory does: it is full, not lost.
-fn device_alive(ctx: &WgpuContext) -> bool {
+pub(super) fn device_alive(ctx: &WgpuContext) -> bool {
     probe_twice(|| {
         let p = || pollster::block_on(UnifiedTensor::from_u32(ctx, &[1], &[1]).to_vec(ctx));
         answers(ctx.catch_faults(p).map(|read| read.is_ok()))

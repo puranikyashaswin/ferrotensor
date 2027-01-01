@@ -21,7 +21,7 @@ use crate::RopeFreqs;
 use crate::{UnifiedTensor, WgpuContext};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use wgpu::{util::DeviceExt, Buffer};
+use wgpu::Buffer;
 
 /// Environment variable that switches the cooperative-matrix attention
 /// kernels: `0` keeps the scalar kernels, `1` turns them on when the device
@@ -229,8 +229,6 @@ pub(super) struct FlashCoop {
     /// Calls that ran on 32-row kernels, forward then backward.
     narrow_runs: (AtomicU64, AtomicU64),
     table: Mutex<Option<RopeTable>>,
-    /// The 16-byte table bound when a call does not rotate.
-    blank: OnceLock<Buffer>,
 }
 
 impl FlashCoop {
@@ -267,7 +265,6 @@ impl FlashCoop {
             runs: (AtomicU64::new(0), AtomicU64::new(0)),
             narrow_runs: (AtomicU64::new(0), AtomicU64::new(0)),
             table: Mutex::new(None),
-            blank: OnceLock::new(),
         }
     }
 
@@ -380,20 +377,16 @@ impl FlashCoop {
     }
 
     /// The buffer for binding 18: the cos/sin table of `rope` with at least
-    /// `len` positions, or a dummy when the call does not rotate.
-    fn rope_buffer(&self, ctx: &WgpuContext, rope: Option<Rope<'_>>, len: u32) -> Buffer {
+    /// `len` positions, or `stub` when the call does not rotate.
+    fn rope_buffer(
+        &self,
+        ctx: &WgpuContext,
+        rope: Option<Rope<'_>>,
+        len: u32,
+        stub: &Buffer,
+    ) -> Buffer {
         let Some(rope) = rope else {
-            return self
-                .blank
-                .get_or_init(|| {
-                    ctx.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("Flash RoPE Blank"),
-                            contents: &[0u8; 16],
-                            usage: wgpu::BufferUsages::STORAGE,
-                        })
-                })
-                .clone();
+            return stub.clone();
         };
         let freq_bits: Vec<u32> = rope
             .inv_freq
@@ -414,20 +407,20 @@ impl FlashCoop {
             rope.inv_freq.map(RopeFreqs::values),
             len,
         );
-        let buffer = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Flash RoPE Table"),
-                contents: bytemuck::cast_slice(&data),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        *slot = Some(RopeTable {
-            theta_bits: rope.theta.to_bits(),
-            freq_bits,
-            pos: rope.pos,
-            len,
-            buffer: buffer.clone(),
+        let bytes: &[u8] = bytemuck::cast_slice(&data);
+        let (buffer, stays) = ctx.for_keeps(|| {
+            let size = crate::memory::wgpu_buffer_size(bytes.len() as u64);
+            ctx.upload_buffer("Flash RoPE Table", bytes, size, wgpu::BufferUsages::STORAGE)
         });
+        if stays {
+            *slot = Some(RopeTable {
+                theta_bits: rope.theta.to_bits(),
+                freq_bits,
+                pos: rope.pos,
+                len,
+                buffer: buffer.clone(),
+            });
+        }
         buffer
     }
 }
@@ -631,7 +624,12 @@ impl ComputeEngine {
         if rows == NARROW {
             flash.narrow_runs.0.fetch_add(1, Relaxed);
         }
-        let table = flash.rope_buffer(ctx, params.1, shape.seq_q.max(shape.seq_k));
+        let table = flash.rope_buffer(
+            ctx,
+            params.1,
+            shape.seq_q.max(shape.seq_k),
+            self.stub_read(ctx),
+        );
         self.run(
             ctx,
             flash.forward_kernel(ctx, rows),
@@ -672,7 +670,7 @@ impl ComputeEngine {
         if rows == NARROW {
             flash.narrow_runs.1.fetch_add(1, Relaxed);
         }
-        let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
+        let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k), self.stub_read(ctx));
         self.run(
             ctx,
             &flash.backward_kernels(ctx, rows).0,
@@ -713,7 +711,7 @@ impl ComputeEngine {
         };
         let rows = flash.rows(shape);
         coop.dispatches.fetch_add(1, Relaxed);
-        let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k));
+        let table = flash.rope_buffer(ctx, rope, shape.seq_q.max(shape.seq_k), self.stub_read(ctx));
         self.run(
             ctx,
             &flash.backward_kernels(ctx, rows).1,
