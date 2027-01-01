@@ -670,25 +670,33 @@ pub(super) fn plan_fused(
     plan_with(dims, transposed_b, target, (&LARGE_M_TILES, small), fits)
 }
 
-/// The configuration of a product of 2 to 32 rows against an f16 weight on a
-/// discrete GPU, or `None` where [`plan`] decides. `many_groups` is the answer
-/// of the first start (see [`first_start`](super::first_start)).
+/// The configuration of a product against an f16 weight on a discrete GPU at the row
+/// counts that were timed on several cards, 2 to 32 (few conversations) and more than
+/// 256 (long prompts and training), or `None` where [`plan`] decides.
+/// `many_groups` is the answer of the first start (see
+/// [`first_start`](super::first_start)).
 // Sums of a step's products of SmolLM2 135M and 1.7B, Qwen2.5 0.5B and Qwen3 8B against
 // `plan` (31 December 2026): 2 to 16 rows 1 to 15% less on an A10G and an L40S; 17 to 32
-// rows 6 to 37% less on an H100 NVL, and up to 9% more on the other two.
-pub(super) fn plan_few_rows(
+// rows 6 to 37% less on an H100 NVL, and up to 9% more on the other two. More than 256 rows on
+// an H100 NVL: Qwen3 8B 21 to 47% less, SmolLM2 1.7B 23 to 32%; the weights of the other two are
+// narrower, and up to 69% slower on that tile. An A10G takes up to 49% longer with it.
+pub(super) fn plan_timed(
     dims: (u32, u32, u32),
     target: u32,
     many_groups: bool,
     fits: impl Fn(CoopTile) -> bool,
 ) -> Option<CoopConfig> {
-    let (m, _, n) = dims;
+    let (m, k, n) = dims;
     let (tile, fill) = match m {
         2..=16 => (CoopTile::T16X64_W16X16_K64_PF1, 2 * target),
         // 16,384 columns are gate and up of SmolLM2 1.7B in one: 69 to 102 us from process to
         // process on this tile, 80 on the one before.
         17..=32 if many_groups && n >= 1016 && n != 16_384 => {
             (CoopTile::T32X256_W32X64_K32_PF1, target)
+        }
+        // Of all rows that are computed, whole tiles of 128, at most a fifth may be empty.
+        257.. if many_groups && k.min(n) >= 1016 && 4 * m.next_multiple_of(128) <= 5 * m => {
+            (CoopTile::T128X256_W64X64_K32_PF1, target * 3 / 5)
         }
         _ => return None,
     };
