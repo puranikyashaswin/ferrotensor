@@ -1296,6 +1296,15 @@ impl WgpuContext {
         let validation_error = pollster::block_on(validation.pop());
         let internal_error = pollster::block_on(internal.pop());
         let oom_error = pollster::block_on(oom.pop());
+        for (kind, e) in [
+            ("validation", &validation_error),
+            ("internal", &internal_error),
+            ("memory", &oom_error),
+        ] {
+            if let Some(e) = e {
+                eprintln!("TRIAL {kind} error: {e}\nTRIAL {kind} debug: {e:?}");
+            }
+        }
         match validation_error.or(internal_error).or(oom_error) {
             Some(e) => Err(e.to_string()),
             None => Ok(value),
