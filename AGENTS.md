@@ -684,6 +684,13 @@ it for f16 weights of 1,016 columns or more.
   tests of `--fast`),
   `FERROTENSOR_QWEN4_COMPAT_DIR` (the real `tokenizer-compat` directory) and
   `FERROTENSOR_QWEN4_TOKENIZER_JSON` (the real `tokenizer.json`).
+  The Muse Glimmer tests (`ferrotensor-graph/tests/gpu_muse_tiny.rs` and
+  `gpu_muse_draft.rs`) read `FERROTENSOR_MUSE_TINY_FIXTURE` (one or more reduced
+  checkpoints with the reference of `scripts/muse_reference.py`) and
+  `FERROTENSOR_MUSE_DRAFT_FIXTURE` (the draft head that
+  `scripts/muse_draft_reference.py` makes for the INT4 one). They skip with a
+  message when these are unset and fail with `FERROTENSOR_REQUIRE_FIXTURES=1`; CI
+  sets all three in `gpu-muse`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
   No `let _ =`, `.ok()` or `unwrap_or_default()` to silence a `Result`.
 - In library code a lint is suppressed with `#[expect(lint, reason = "...")]`.

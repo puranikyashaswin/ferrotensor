@@ -227,6 +227,11 @@ impl Sequence {
         self.ids.len()
     }
 
+    /// How many more tokens it can take of those it was begun for.
+    pub(super) fn room(&self) -> usize {
+        self.total.saturating_sub(self.len())
+    }
+
     /// Whether nothing is in the cache yet.
     #[must_use]
     pub fn is_empty(&self) -> bool {
