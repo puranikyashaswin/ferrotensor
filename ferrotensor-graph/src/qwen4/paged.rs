@@ -840,7 +840,8 @@ impl PagedModel for Qwen4PagedModel {
             0
         };
         let index = (c.indexer.heads + 1) * c.indexer.head_dim;
-        let widths = [c.hidden * c.hc_streams, channels, c.experts, index];
+        let (streams, heads) = (c.hidden * c.hc_streams, c.heads * c.head_dim);
+        let widths = [streams, heads, channels, c.experts, index, c.ple_embed_dim];
         widths.into_iter().max()
     }
 }
@@ -969,9 +970,22 @@ mod tests {
         Qwen4Config,
         Arc<dyn Qwen4Source>,
     ) {
+        small_with(|_| ())
+    }
+
+    /// [`SMALL`] with what `set` changes.
+    fn small_with(
+        set: fn(&mut Qwen4Config),
+    ) -> (
+        Arc<WgpuContext>,
+        ComputeEngine,
+        Qwen4Config,
+        Arc<dyn Qwen4Source>,
+    ) {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let engine = ComputeEngine::new(&ctx);
-        let config = Qwen4Config::from_json(SMALL).unwrap();
+        let mut config = Qwen4Config::from_json(SMALL).unwrap();
+        set(&mut config);
         let mut tensors = required_tensors(&config).unwrap();
         tensors.extend(indexer_tensors(&config));
         (ctx, engine, config, Arc::new(Counted(tensors)))
@@ -1007,6 +1021,28 @@ mod tests {
             assert_eq!(wide.weight.data.dtype, DType::FP16);
         }
         assert_eq!(model.widest_row(), Some(4 * 64));
+    }
+
+    /// What a row is checked against before a step: the heads of an attention layer
+    /// together, and what the n-gram layer reads for a token, can be the widest.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_widest_row_is_that_of_any_layer() {
+        let heads = |c: &mut Qwen4Config| (c.heads, c.kv_heads) = (16, 4);
+        let words = |c: &mut Qwen4Config| {
+            (c.ple_layer_ids, c.ple_embed_dim) = (vec![2], 768);
+            (c.ple_conv_taps, c.ngram_size, c.heads_per_ngram) = (4, 3, 8);
+            c.ngram_vocab_base = 64;
+        };
+        for (set, widest) in [(heads as fn(&mut Qwen4Config), 16 * 32), (words, 768)] {
+            let (ctx, engine, config, source) = small_with(set);
+            let options = Qwen4PagedOptions {
+                f16_weights: false,
+                positions: 100,
+            };
+            let model = Qwen4PagedModel::load(ctx, &engine, config, source, options).unwrap();
+            assert_eq!(model.widest_row(), Some(widest));
+        }
     }
 
     #[test]
