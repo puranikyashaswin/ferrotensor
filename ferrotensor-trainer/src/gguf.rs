@@ -2186,6 +2186,7 @@ mod tests {
         assert!(arch_of("gpt_neo").is_err());
         assert!(arch_of("gpt_neox").is_err());
         assert!(arch_of("opt").is_err());
+        assert!(arch_of("starcoder2").is_err());
         assert!(arch_of("granite").is_err());
         assert!(arch_of("smollm3").is_err());
         assert!(arch_of("lfm2").is_err());
