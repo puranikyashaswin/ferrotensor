@@ -29,7 +29,8 @@ pub const DEFAULT_MAX_POOLED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Environment variable read when a [`WgpuContext`](crate::WgpuContext) is
 /// created: `0`, `false`, `off` or `no` turn pool overflow off (see
-/// [`BufferPool::set_overflow`]); unset or any other value leaves it on.
+/// [`BufferPool::set_overflow`]); unset or any other value leaves it on. Off,
+/// it also leaves nothing of a long training micro-batch for a short one.
 pub const POOL_OVERFLOW_ENV: &str = "FERROTENSOR_POOL_OVERFLOW";
 
 /// Whether pool overflow is on for a [`POOL_OVERFLOW_ENV`] value
@@ -67,6 +68,10 @@ const TIGHT_REUSE_BYTES: u64 = 4 * 1024 * 1024;
 /// on its own, bounding idle memory for submit-only loops.
 const MAX_SUBMITS_WITHOUT_CYCLE: u32 = 64;
 
+/// Micro-batches after which the pool forgets the most that training had in
+/// use, so that the memory comes down when the long ones have stopped coming.
+const TRAINING_PERIOD: u64 = 64;
+
 #[derive(Clone, Copy)]
 pub(crate) enum TrimMode {
     Submit,
@@ -83,6 +88,12 @@ fn max_reuse_size(class: u64) -> u64 {
     } else {
         class.saturating_mul(MAX_REUSE_RATIO)
     }
+}
+
+/// The bytes a request of `exact` bytes counts as when a buffer of `held`
+/// bytes serves it: its size class, which only the device limit can cut.
+fn asked_bytes(exact: u64, held: u64) -> u64 {
+    size_class(exact).min(held)
 }
 
 /// The size in bytes of the buffer a request of `requested` bytes is served
@@ -121,11 +132,35 @@ pub fn size_class(requested: u64) -> u64 {
 ///
 /// Under the default cap (`DEFAULT_MAX_POOLED_BYTES`), buffers returned in the
 /// active readback or micro-batch cycle stay pooled for the next cycle (lowest
-/// creation rank first so steady-state steps hit cached bind groups). Completed
-/// earlier-cycle buffers trim to `max_pooled_bytes` before a new-cycle miss,
-/// after an untouched cycle, or on `synchronize()` / `set_max_pooled_bytes`.
-/// With *overflow* on (default), buffers returned beyond the cap stay reusable
-/// until their GPU work finishes; with overflow off they drop on return.
+/// creation rank first so steady-state steps hit cached bind groups).
+/// Completed earlier-cycle buffers trim to `max_pooled_bytes` before a
+/// new-cycle miss or after an untouched cycle. With *overflow* on (default),
+/// buffers returned beyond the cap stay reusable until their GPU work
+/// finishes; with overflow off they drop on return.
+///
+/// # Training
+///
+/// The micro-batches of a training run differ in length, and so do the sizes
+/// of their buffers. From the first [`PoolTraining::begin_micro_batch`] on,
+/// the pool keeps the buffers of all of them under one limit: the most bytes
+/// that tensors had in use at once plus a sixteenth, and at least 128 MiB more
+/// than that most, which the pool may keep idle anyway. A short micro-batch
+/// runs in the buffers of the longest one: a request takes an idle buffer of
+/// about the size it would have there. Otherwise it gets a new buffer, for
+/// which idle ones go at the limit, those unused for longest first. Before a
+/// micro-batch longer than all so far, all idle ones of finished work go when
+/// they are more than 128 MiB, so that the GPU allocator gets back whole
+/// blocks of memory and not holes in them. The limit follows the last 64 to
+/// 128 micro-batches, so memory comes down when the long ones stop.
+///
+/// Only idle buffers can go, so the pool passes the limit while small tensors
+/// sit in buffers of the longest micro-batch and large ones are asked for.
+///
+/// `synchronize()`, [`BufferPool::set_max_pooled_bytes`],
+/// [`BufferPool::clear`], running out of GPU memory and the drop of the
+/// [`PoolTraining`] that began it end the limit until the next micro-batch
+/// begins. With overflow off there is nothing to limit: a buffer returned
+/// beyond the cap is dropped, in training too.
 pub struct BufferPool {
     buffers: Mutex<PoolState>,
     usage: BufferUsages,
@@ -169,6 +204,92 @@ struct PoolState {
     max_pooled_bytes: u64,
     explicit_cap: bool,
     overflow: bool,
+    /// Bytes of the buffers that tensors hold now.
+    held_by_tensors: u64,
+    /// Bytes those tensors asked for, each rounded up to its size class:
+    /// less than `held_by_tensors` when larger buffers serve them.
+    in_use: u64,
+    training: Option<Training>,
+    /// Handles of [`BufferPool::training`] given out so far.
+    trainings: u64,
+    /// Live [`OwnSizes`].
+    own_sizes: usize,
+}
+
+impl PoolState {
+    /// How many bytes a new buffer of `size` bytes would put the pool above
+    /// its limit for training; 0 outside training.
+    fn above_training_limit(&self, size: u64) -> u64 {
+        self.training.as_ref().map_or(0, |training| {
+            let most = training.most_in_use().max(self.in_use + size);
+            let limit = most + (most / 16).max(self.max_pooled_bytes);
+            (self.held_by_tensors + self.lists.pooled_bytes + size).saturating_sub(limit)
+        })
+    }
+
+    fn hand_out(&mut self, held: u64, asked: u64) {
+        self.held_by_tensors += held;
+        self.in_use += asked;
+        if let Some(training) = &mut self.training {
+            training.period.most_in_use = training.period.most_in_use.max(self.in_use);
+        }
+    }
+}
+
+/// The largest values of a period of [`TRAINING_PERIOD`] micro-batches.
+#[derive(Clone, Copy, Default)]
+struct Period {
+    tokens: u64,
+    most_in_use: u64,
+}
+
+/// What the pool knows of a training run, see [`BufferPool`].
+struct Training {
+    /// The handle whose first micro-batch began it.
+    begun_by: u64,
+    micro_batches: u64,
+    /// Tokens of the running micro-batch, padding included.
+    tokens: u64,
+    period: Period,
+    period_before: Period,
+}
+
+impl Training {
+    fn new(begun_by: u64) -> Self {
+        Self {
+            begun_by,
+            micro_batches: 0,
+            tokens: 0,
+            period: Period::default(),
+            period_before: Period::default(),
+        }
+    }
+
+    fn begin(&mut self, tokens: u64, in_use: u64) {
+        if self.micro_batches > 0 && self.micro_batches.is_multiple_of(TRAINING_PERIOD) {
+            self.period_before = std::mem::take(&mut self.period);
+        }
+        self.micro_batches += 1;
+        self.tokens = tokens;
+        self.period.tokens = self.period.tokens.max(tokens);
+        self.period.most_in_use = self.period.most_in_use.max(in_use);
+    }
+
+    fn most_in_use(&self) -> u64 {
+        self.period.most_in_use.max(self.period_before.most_in_use)
+    }
+
+    /// The most tokens of a micro-batch in the periods that count.
+    fn longest(&self) -> u64 {
+        self.period.tokens.max(self.period_before.tokens)
+    }
+
+    /// `bytes` of the running micro-batch as the longest one would need them.
+    fn as_in_the_longest(&self, bytes: u64) -> u64 {
+        let scaled =
+            u128::from(bytes) * u128::from(self.longest()) / u128::from(self.tokens.max(1));
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
 }
 
 struct IdleEntry<B> {
@@ -250,6 +371,49 @@ impl<B> FreeLists<B> {
             list.insert(pos, entry);
         }
         self.pooled_bytes += size;
+    }
+
+    /// Removes idle buffers until at least `bytes` are gone or none is left:
+    /// those of the oldest cycle first, of one cycle those the GPU has
+    /// finished with (`serial <= done`), then the largest. Buffers used by
+    /// work not yet submitted (`serial >= recording`) stay, since no wait can
+    /// free their memory. Returns each with the submission that used it last.
+    fn take_unused_longest(&mut self, bytes: u64, done: u64, recording: u64) -> Vec<(u64, u64, B)> {
+        if bytes == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<_> = self
+            .free
+            .iter()
+            .flat_map(|(&size, list)| {
+                let key = move |(at, e): (usize, &IdleEntry<B>)| {
+                    (e.last_cycle, e.serial > done, Reverse(size), at)
+                };
+                let submitted = |(_, e): &(usize, &IdleEntry<B>)| e.serial < recording;
+                list.iter().enumerate().filter(submitted).map(key)
+            })
+            .collect();
+        order.sort_unstable();
+        let (mut freed, mut count) = (0, 0);
+        while count < order.len() && freed < bytes {
+            freed += order[count].2 .0;
+            count += 1;
+        }
+        order.truncate(count);
+        // From the back of each list, so that the places before stay valid.
+        order.sort_unstable_by_key(|&(_, _, size, at)| (size, Reverse(at)));
+        let mut out = Vec::with_capacity(count);
+        for (_, _, Reverse(size), at) in order {
+            if let Some(list) = self.free.get_mut(&size) {
+                let entry = list.remove(at);
+                out.push((entry.serial, size, entry.buffer));
+                self.pooled_bytes -= size;
+                if list.is_empty() {
+                    self.free.remove(&size);
+                }
+            }
+        }
+        out
     }
 
     /// Removes completed idle buffers (`serial <= done`) matching optional
@@ -367,6 +531,11 @@ impl BufferPool {
                 max_pooled_bytes: DEFAULT_MAX_POOLED_BYTES,
                 explicit_cap: false,
                 overflow: true,
+                held_by_tensors: 0,
+                in_use: 0,
+                training: None,
+                trainings: 0,
+                own_sizes: 0,
             }),
             usage,
             tracker: Arc::new(MemoryTracker::new()),
@@ -455,6 +624,7 @@ impl BufferPool {
     fn release_all(&self, state: &mut PoolState) {
         state.cycle_created = false;
         state.prior_cycle_count = 0;
+        state.training = None;
         let dropped = state.lists.drain();
         self.let_go_dropped(&dropped, true);
     }
@@ -470,8 +640,124 @@ impl BufferPool {
         let mut state = self.buffers.lock().unwrap();
         state.max_pooled_bytes = max;
         state.explicit_cap = true;
+        state.training = None;
         if state.lists.pooled_bytes > max {
             self.release_all(&mut state);
+        }
+    }
+
+    /// A trainer's handle on the pool, through which it says how long each
+    /// micro-batch is (see [the type](Self#training)). Every trainer takes
+    /// one of its own and keeps it for as long as it trains.
+    pub fn training(self: &Arc<Self>) -> PoolTraining {
+        let mut st = self.lock();
+        st.trainings += 1;
+        PoolTraining {
+            pool: Arc::clone(self),
+            id: st.trainings,
+        }
+    }
+
+    /// Gives every request a buffer of its own size class for as long as the
+    /// guard lives. It is for tensors that stay, like the state of an
+    /// optimizer: in a larger buffer they would hold the rest of it as long.
+    pub fn own_sizes(&self) -> OwnSizes<'_> {
+        self.lock().own_sizes += 1;
+        OwnSizes(self)
+    }
+
+    fn begin_micro_batch(&self, device: &Device, trainer: u64, tokens: u64) {
+        let grows = {
+            let mut st = self.lock();
+            if st.explicit_cap {
+                return;
+            }
+            st.cycle = st.cycle.saturating_add(1);
+            let in_use = st.in_use;
+            let training = st.training.get_or_insert_with(|| Training::new(trainer));
+            let longest = training.longest();
+            training.begin(tokens, in_use);
+            tokens > longest && st.lists.pooled_bytes > st.max_pooled_bytes
+        };
+        if grows {
+            let all = self.take_idle(u64::MAX);
+            self.let_go_when_finished(device, all);
+        } else {
+            // Nothing new is made here, so the memory may come free later.
+            let above = self.lock().above_training_limit(0);
+            let gone = self.take_idle(above);
+            self.let_go_taken(device, gone);
+        }
+    }
+
+    /// Ends the limit that `trainer` began, and trims to the cap at once.
+    fn end_training(&self, trainer: u64) {
+        let completed = self.tracker.completed_serial();
+        let dropped = {
+            let mut st = self.lock();
+            if st.training.as_ref().is_none_or(|t| t.begun_by != trainer) {
+                return;
+            }
+            st.training = None;
+            let max = st.max_pooled_bytes;
+            let (dropped, _) = st.lists.trim_matching(max, completed, None);
+            // What the GPU still uses belongs to an earlier cycle from here
+            // on, so the next request that finds nothing trims it.
+            st.cycle = st.cycle.saturating_add(1);
+            st.prior_cycle_count = st.lists.count(None);
+            dropped
+        };
+        self.let_go_dropped(&dropped, false);
+    }
+
+    /// Takes idle buffers of at least `bytes` bytes together, or all there
+    /// are, out of the lists, each with its last submission.
+    fn take_idle(&self, bytes: u64) -> Vec<(u64, u64, Arc<Buffer>)> {
+        let (done, recording) = (
+            self.tracker.completed_serial(),
+            self.tracker.recording_serial(),
+        );
+        self.lock()
+            .lists
+            .take_unused_longest(bytes, done, recording)
+    }
+
+    fn let_go_taken(&self, device: &Device, gone: Vec<(u64, u64, Arc<Buffer>)>) {
+        let done = self.tracker.completed_serial();
+        let (free, in_flight): (Vec<_>, Vec<_>) =
+            gone.into_iter().partition(|&(serial, ..)| serial <= done);
+        let sized = |gone: Vec<(u64, u64, Arc<Buffer>)>| -> Vec<_> {
+            gone.into_iter().map(|(_, size, b)| (size, b)).collect()
+        };
+        self.let_go_dropped(&sized(in_flight), true);
+        self.drop_and_poll(device, sized(free));
+    }
+
+    /// Waits for the submissions that use `gone`, since their memory is free
+    /// only then, and lets them go.
+    fn let_go_when_finished(&self, device: &Device, gone: Vec<(u64, u64, Arc<Buffer>)>) {
+        if let Some(last_use) = gone.iter().map(|&(serial, ..)| serial).max() {
+            self.wait_for_submitted(device, last_use);
+            self.let_go_taken(device, gone);
+        }
+    }
+
+    /// Waits until the GPU has finished submission `serial`. A GPU that does
+    /// not answer is logged only: the caller's next wait returns the error.
+    fn wait_for_submitted(&self, device: &Device, serial: u64) {
+        if self.tracker.completed_serial() >= serial {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let waited = crate::context::wait_until(
+            self.gpu_timeout,
+            &self.gpu_stalled,
+            || self.poll_device_checked(device),
+            || self.tracker.completed_serial() >= serial,
+        );
+        GpuCounters::add_elapsed(&self.counters.gpu_wait_nanos, started);
+        if let Err(e) = waited {
+            log::warn!("GPU wait before letting pooled buffers go failed: {e}");
         }
     }
 
@@ -506,6 +792,21 @@ impl BufferPool {
     )]
     pub fn overflow(&self) -> bool {
         self.buffers.lock().unwrap().overflow
+    }
+
+    /// Bytes of the pool's buffers that tensors hold now. A buffer from
+    /// [`get_with_rank`](Self::get_with_rank) counts until it comes back
+    /// through [`return_buffer_with_rank`](Self::return_buffer_with_rank).
+    pub fn bytes_held_by_tensors(&self) -> u64 {
+        self.lock().held_by_tensors
+    }
+
+    /// Bytes that the tensors behind
+    /// [`bytes_held_by_tensors`](Self::bytes_held_by_tensors) asked for, each
+    /// rounded up to its [`size_class`]; the limit for training follows the
+    /// most of these.
+    pub fn bytes_in_use(&self) -> u64 {
+        self.lock().in_use
     }
 
     /// Bytes currently held for reuse.
@@ -610,6 +911,7 @@ impl BufferPool {
                 .lists
                 .trim_matching(0, self.tracker.completed_serial(), None)
                 .0;
+            st.training = None;
             st.prior_cycle_count = st
                 .cycle
                 .checked_sub(1)
@@ -659,13 +961,18 @@ impl BufferPool {
 
     fn needs_prior_trim(st: &PoolState) -> bool {
         !st.explicit_cap
+            && st.training.is_none()
             && st.cycle > 0
             && st.prior_cycle_count > 0
             && st.lists.pooled_bytes > st.max_pooled_bytes
     }
 
     /// A free buffer for `size` bytes with its creation rank: an idle one of
-    /// [`size_class`], else the smallest idle one in its reuse window, else a new one.
+    /// [`size_class`], else the smallest idle one of up to twice that, else a
+    /// new one. In training a short micro-batch also takes larger ones (see
+    /// [the type](Self#training)). Give the buffer back with
+    /// [`return_buffer_with_rank`](Self::return_buffer_with_rank): one that is
+    /// only dropped counts as in use for good, also in the limit for training.
     pub fn get_with_rank(&self, device: &Device, size: u64) -> (Arc<Buffer>, u64) {
         let (exact, class) = (wgpu_buffer_size(size), size_class(size));
         let max_buf = *self
@@ -673,12 +980,28 @@ impl BufferPool {
             .get_or_init(|| device.limits().max_buffer_size);
         let created = if class <= max_buf { class } else { exact };
         let take_idle = |st: &mut PoolState| {
-            let (taken, e) = st
+            let of_the_longest = |bytes| {
+                let training = st.training.as_ref();
+                training.map_or(bytes, |t| t.as_in_the_longest(bytes))
+            };
+            // Twice the size at the limit, because not every buffer grows with
+            // the padded length: most follow the real tokens, whose share
+            // differs between micro-batches.
+            let largest = if st.own_sizes > 0 {
+                class
+            } else if st.above_training_limit(created) > 0 {
+                of_the_longest(class.saturating_mul(2))
+            } else {
+                of_the_longest(max_reuse_size(class))
+            };
+            let found = st
                 .lists
                 .take_entry(class)
                 .map(|e| (class, e))
                 .or_else(|| st.lists.take_entry(exact).map(|e| (exact, e)))
-                .or_else(|| st.lists.take_entry_up_to(class, max_reuse_size(class)))?;
+                .or_else(|| st.lists.take_entry_up_to(class, largest));
+            let (taken, e) = found?;
+            st.hand_out(taken, asked_bytes(exact, taken));
             if e.last_cycle < st.cycle {
                 st.prior_cycle_count = st.prior_cycle_count.saturating_sub(1);
             }
@@ -712,6 +1035,9 @@ impl BufferPool {
             }
         };
         self.drop_and_poll(device, evicted);
+        let above = self.lock().above_training_limit(created);
+        let gone = self.take_idle(above);
+        self.let_go_when_finished(device, gone);
         self.created.fetch_add(1, Relaxed);
         let started = self
             .time_creates
@@ -719,7 +1045,7 @@ impl BufferPool {
             .then(std::time::Instant::now);
         let raw =
             self.create_with_oom_retry(device, created, || self.create_buffer_raw(device, created));
-        let buffer = Arc::new(raw);
+        let (raw_size, buffer) = (raw.size(), Arc::new(raw));
         if let Some(started) = started {
             let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.create_nanos.fetch_add(nanos, Relaxed);
@@ -728,6 +1054,7 @@ impl BufferPool {
             let mut st = self.lock();
             let r = st.next_rank;
             st.next_rank = r.wrapping_add(1);
+            st.hand_out(raw_size, asked_bytes(exact, raw_size));
             r
         };
         self.tracker.pool_created(buffer.size());
@@ -763,19 +1090,20 @@ impl BufferPool {
         self.bound.lock().unwrap().get(buffer).copied()
     }
 
-    /// Forgets the tensor size of `buffer`, which is no longer in use.
+    /// Forgets the tensor size of `buffer`, which is no longer in use, and
+    /// returns it when the buffer was larger.
     #[expect(
         clippy::unwrap_used,
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
-    fn forget_bound(&self, buffer: &Buffer) {
+    fn forget_bound(&self, buffer: &Buffer) -> Option<u64> {
         if self.bound_count.load(Relaxed) == 0 {
-            return;
+            return None;
         }
         let mut bound = self.bound.lock().unwrap();
-        if bound.remove(buffer).is_some() {
-            self.bound_count.fetch_sub(1, Relaxed);
-        }
+        let size = bound.remove(buffer)?;
+        self.bound_count.fetch_sub(1, Relaxed);
+        Some(size)
     }
 
     /// Returns `buffer` (of `size` bytes, its own size) to the pool together
@@ -785,8 +1113,10 @@ impl BufferPool {
         reason = "lock poisoning means another thread panicked while holding the lock"
     )]
     pub fn return_buffer_with_rank(&self, size: u64, rank: u64, buffer: Arc<Buffer>) {
-        self.forget_bound(&buffer);
+        let exact = self.forget_bound(&buffer).unwrap_or(size);
         let mut state = self.buffers.lock().unwrap();
+        state.held_by_tensors = state.held_by_tensors.saturating_sub(size);
+        state.in_use = state.in_use.saturating_sub(asked_bytes(exact, size));
         if !state.overflow && state.lists.pooled_bytes + size > state.max_pooled_bytes {
             // Dropping the last reference releases the GPU memory once the
             // work using it has finished and the device is polled.
@@ -810,7 +1140,13 @@ impl BufferPool {
         let dropped = {
             let mut st = self.lock();
             let force_cap = matches!(mode, TrimMode::ToCap);
+            if force_cap {
+                st.training = None;
+            }
+            // In training a cycle is one micro-batch, begun by the trainer.
+            let training = st.training.is_some();
             let advance = match mode {
+                _ if training => false,
                 TrimMode::Cycle | TrimMode::Wait => true,
                 TrimMode::ToCap => false,
                 TrimMode::Submit => {
@@ -828,7 +1164,9 @@ impl BufferPool {
                 st.prior_cycle_count = st.lists.count(None);
             }
             let max = st.max_pooled_bytes;
-            let dropped = if force_cap || st.explicit_cap || shape_changed {
+            let dropped = if training {
+                Vec::new()
+            } else if force_cap || st.explicit_cap || shape_changed {
                 st.lists.trim_matching(max, completed, None).0
             } else if let Some(stale) = st.cycle.checked_sub(2) {
                 st.lists.trim_matching(max, completed, Some(stale)).0
@@ -855,6 +1193,44 @@ impl BufferPool {
     pub fn clear(&self) {
         let mut state = self.buffers.lock().unwrap();
         self.release_all(&mut state);
+    }
+}
+
+/// A trainer's handle on a [`BufferPool`], from [`BufferPool::training`].
+///
+/// The limit for training lasts from the first micro-batch until the handle
+/// that began it is dropped. The pool then goes back to its cap: idle buffers
+/// beyond it go at once, those that the GPU still uses at one of the next
+/// requests.
+#[derive(Debug)]
+pub struct PoolTraining {
+    pool: Arc<BufferPool>,
+    id: u64,
+}
+
+impl PoolTraining {
+    /// Tells the pool that the forward pass of a micro-batch of `tokens`
+    /// tokens begins (sequences times their padded length). It does nothing on
+    /// a pool with an explicit cap ([`BufferPool::set_max_pooled_bytes`]).
+    pub fn begin_micro_batch(&self, device: &Device, tokens: u64) {
+        self.pool.begin_micro_batch(device, self.id, tokens);
+    }
+}
+
+impl Drop for PoolTraining {
+    fn drop(&mut self) {
+        self.pool.end_training(self.id);
+    }
+}
+
+/// See [`BufferPool::own_sizes`].
+#[derive(Debug)]
+pub struct OwnSizes<'a>(&'a BufferPool);
+
+impl Drop for OwnSizes<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        st.own_sizes = st.own_sizes.saturating_sub(1);
     }
 }
 
@@ -932,6 +1308,28 @@ mod tests {
         assert_eq!(still_prior, 0);
         assert_eq!(l.pooled_bytes, 1024);
         assert_eq!(l.take(1024), Some((1, "cycle1_active")));
+    }
+
+    #[test]
+    fn buffers_unused_longest_go_first_then_finished_then_large_ones() {
+        let mut l = FreeLists::default();
+        l.put(300, 5, 2, 0, "last cycle");
+        l.put(100, 1, 1, 1, "small");
+        l.put(200, 1, 1, 2, "large");
+        l.put(400, 4, 1, 3, "in flight");
+        l.put(100, 1, 1, 4, "small too");
+        l.put(500, 6, 0, 5, "not submitted");
+        let mut take = |bytes| -> Vec<&str> {
+            let gone = l.take_unused_longest(bytes, 3, 6);
+            gone.into_iter().map(|(_, _, name)| name).collect()
+        };
+        assert_eq!(take(0), Vec::<&str>::new());
+        assert_eq!(take(150), ["large"]);
+        assert_eq!(take(200).len(), 2, "both small ones");
+        assert_eq!(take(1), ["in flight"]);
+        assert_eq!(take(1000), ["last cycle"]);
+        assert_eq!(l.take(500), Some((5, "not submitted")));
+        assert_eq!((l.pooled_bytes, l.free.len()), (0, 0));
     }
 
     #[test]
@@ -1176,6 +1574,25 @@ mod tests {
             }
         }
         panic!("the device refused too little: arrived {arrived}, reported {reported}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_creation_that_runs_out_of_memory_ends_the_limit_for_training() {
+        let ctx = pollster::block_on(crate::WgpuContext::new());
+        let training = ctx.pool.training();
+        training.begin_micro_batch(&ctx.device, 8);
+        let idle = crate::UnifiedTensor::empty(&ctx, &[8 << 20]);
+        crate::ComputeEngine::new(&ctx).gradient_scale(&ctx, &idle, 1.0);
+        drop(idle);
+        ctx.flush();
+        assert!(ctx.pool.lock().training.is_some());
+        // 32 MiB lie idle, so another 48 MiB pass the limit until they go.
+        ctx.pool.oom_limit.store(64 << 20, Relaxed);
+        let made = crate::UnifiedTensor::empty(&ctx, &[12 << 20]);
+        assert_eq!(made.buffer().size(), 48 << 20);
+        assert!(ctx.pool.lock().training.is_none());
+        assert_eq!(ctx.pool.pooled_bytes(), 0);
     }
 
     #[test]

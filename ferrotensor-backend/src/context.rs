@@ -636,13 +636,6 @@ impl WgpuContext {
         pins.map(|pins| pins.bytes()).unwrap_or_default()
     }
 
-    /// Creates a buffer on `device`, reclaiming completed idle pool buffers
-    /// and retrying once on out-of-memory.
-    pub(crate) fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
-        self.pool
-            .create_with_oom_retry(&self.device, desc.size, || self.device.create_buffer(desc))
-    }
-
     /// A storage buffer with `contents` and zeros up to a whole word.
     #[expect(
         clippy::expect_used,

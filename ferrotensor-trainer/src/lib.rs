@@ -17,6 +17,7 @@
 //! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_backend::pool::PoolTraining;
 use ferrotensor_backend::{
     with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
@@ -175,6 +176,8 @@ pub struct Trainer {
     /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
     /// follows the accumulation window.
     fused_optim: Option<bool>,
+    /// Dropped last, when the tensors of the other fields are back.
+    pool_training: PoolTraining,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -286,6 +289,7 @@ impl Trainer {
         engine: Arc<ComputeEngine>,
     ) -> Self {
         Self {
+            pool_training: ctx.pool.training(),
             model,
             optimizer,
             ctx,
@@ -523,6 +527,8 @@ impl Trainer {
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
 
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, padded_len as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &mask, 1);
         let out = {
@@ -1004,6 +1010,7 @@ impl Trainer {
         {
             let ctx = Arc::clone(&self.ctx);
             let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            let _own_sizes = ctx.pool.own_sizes();
             if fused {
                 // The step releases them; these clones would keep them alive.
                 drop(grads);
@@ -1118,6 +1125,8 @@ impl Trainer {
             masks.resize(masks.len() + padded_len - len, 0);
         }
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, (chunk.len() * padded_len) as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());
         let out = {

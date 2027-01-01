@@ -959,7 +959,8 @@ them and their cached bind groups. On a new-cycle miss, when buffers go
 untouched for a full cycle, or on an explicit synchronize, completed buffers
 are trimmed down to the base cap (128 MiB by default). Results are the same
 either way. Set `FERROTENSOR_POOL_OVERFLOW=0` to drop buffers beyond the cap
-as they are freed instead, e.g. to compare the two with `--memory-report`.
+as they are freed instead, e.g. to compare the two with `--memory-report`; a
+short micro-batch then finds no buffers of a long one to run in.
 
 With `--memory-report`, every point where the report samples (after the
 model load, before the first step and after each reported step) waits for

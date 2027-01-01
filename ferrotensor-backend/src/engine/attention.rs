@@ -2,7 +2,7 @@
 
 use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
-use super::{grid, groups64, uniform, Arg, ComputeEngine, Params, Scratch};
+use super::{grid, groups64, uniform, Arg, ComputeEngine, Params};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
 
@@ -919,20 +919,15 @@ impl ComputeEngine {
         );
         let mask_buf = mask.map_or_else(|| self.stub_read(ctx), UnifiedTensor::buffer);
         // Per (batch, head, query) row: [Delta, LSE].
-        let scratch;
+        let stats_tensor;
         let stats: &dyn Arg = match saved {
             Some(s) => s.buffer(),
             None => {
-                let buffer = ctx.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Flash Bwd Stats"),
-                    size: (dims.batch * dims.heads * dims.seq_q).max(1) as u64 * 8,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-                // Dropped at the end of this function, before the dispatches run.
-                ctx.memory().count_dispatch_buffer(buffer.size());
-                scratch = Scratch(buffer);
-                &scratch
+                stats_tensor = UnifiedTensor::empty(
+                    ctx,
+                    &[(dims.batch * dims.heads * dims.seq_q).max(1) as usize, 2],
+                );
+                stats_tensor.buffer()
             }
         };
         let (b, h) = (dims.batch, dims.heads);
@@ -996,24 +991,17 @@ impl ComputeEngine {
             dkdv((grad_k.buffer(), grad_v.buffer()));
             return;
         }
-        // Per-query-head partials, [batch, seq_k, num_heads, head_dim], made for
-        // this call like the stats scratch above.
-        let partial_size = (b * dims.seq_k * h * dims.head_dim).max(1) as u64 * 4;
-        let partial = |label: &'static str| {
-            let buffer = ctx.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: partial_size,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            ctx.memory().count_dispatch_buffer(buffer.size());
-            Scratch(buffer)
-        };
-        let (dk_part, dv_part) = (
-            partial("Flash Bwd dK Partial"),
-            partial("Flash Bwd dV Partial"),
-        );
-        dkdv((&dk_part, &dv_part));
+        // Per-query-head partials, [batch, seq_k, num_heads, head_dim], from
+        // the pool because every layer of every micro-batch needs them.
+        let partial_shape = [
+            b as usize,
+            dims.seq_k as usize,
+            h as usize,
+            dims.head_dim as usize,
+        ];
+        let dk_part = UnifiedTensor::empty(ctx, &partial_shape);
+        let dv_part = UnifiedTensor::empty(ctx, &partial_shape);
+        dkdv((dk_part.buffer(), dv_part.buffer()));
         let elements = b * dims.seq_k * dims.kv_heads * dims.head_dim;
         self.run(
             ctx,
@@ -1022,8 +1010,8 @@ impl ComputeEngine {
                 (6, grad_k.buffer()),
                 (7, grad_v.buffer()),
                 (8, &params),
-                (11, &dk_part),
-                (12, &dv_part),
+                (11, dk_part.buffer()),
+                (12, dv_part.buffer()),
             ],
             grid(elements.div_ceil(256)),
         );
