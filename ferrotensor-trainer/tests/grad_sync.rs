@@ -1,4 +1,4 @@
-//! Averaging gradients between two ranks in threads through a shared folder:
+//! Averaging gradients between two ranks in processes through a shared folder:
 //! a skipped window does not reuse its folder, a second run makes a new run
 //! folder, and ranks with different loss scales return a clear error.
 //!
@@ -15,7 +15,9 @@ mod common;
 use common::*;
 use ferrotensor_trainer::distributed::FileGradSyncConfig;
 use ferrotensor_trainer::GradScaler;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_WAIT: Duration = Duration::from_secs(20);
@@ -24,20 +26,28 @@ const FIRST_RUN_WINDOWS: usize = 4;
 const RESUME_STEPS: usize = 4;
 const OVERFLOW_SCALE: f32 = 1.2e19;
 const SCALE: f32 = 65536.0;
+const RANK_DIR_ENV: &str = "FERROTENSOR_GRAD_SYNC_RANK_DIR";
+const RANK_OPTS_ENV: &str = "FERROTENSOR_GRAD_SYNC_RANK_OPTS";
+const RANK_START_ENV: &str = "FERROTENSOR_GRAD_SYNC_RANK_START";
 
-#[derive(Debug)]
+static NEXT_START: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Serialize, Deserialize)]
 struct WindowStats {
     optimizer_step: bool,
+    // Only a skipped window has an infinite norm; no test reads it.
+    // serde_json writes infinity as null, which reads back as None.
     grad_norm: Option<f32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RunResult {
     steps: Vec<WindowStats>,
     optimizer_steps: usize,
     weights: Vec<Vec<f32>>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct RunOptions {
     sync: Option<PathBuf>,
     rank: usize,
@@ -64,7 +74,7 @@ impl RunOptions {
     }
 }
 
-fn run_rank(dir: &Path, opts: RunOptions) -> Result<RunResult, String> {
+fn rank_here(dir: &Path, opts: RunOptions) -> Result<RunResult, String> {
     if !opts.delay.is_zero() {
         std::thread::sleep(opts.delay);
     }
@@ -104,6 +114,67 @@ fn run_rank(dir: &Path, opts: RunOptions) -> Result<RunResult, String> {
         optimizer_steps: trainer.optimizer_steps(),
         weights,
     })
+}
+
+fn result_path(dir: &Path, start: usize, rank: usize) -> PathBuf {
+    dir.join(format!("rank-result-{start}-{rank}.json"))
+}
+
+fn run_rank(dir: &Path, opts: RunOptions) -> Result<RunResult, String> {
+    let start = NEXT_START.fetch_add(1, Ordering::Relaxed);
+    let rank = opts.rank;
+    let opts = serde_json::to_string(&opts).expect("rank opts");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--ignored",
+            "--exact",
+            "rank_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RANK_DIR_ENV, dir)
+        .env(RANK_OPTS_ENV, opts)
+        .env(RANK_START_ENV, start.to_string())
+        .output()
+        .expect("spawn rank process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        panic!(
+            "rank process failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+    let path = result_path(dir, start, rank);
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "rank process wrote no result at {}: {error}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            path.display()
+        )
+    });
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("rank result at {} is invalid: {error}", path.display()))
+}
+
+#[test]
+#[ignore = "a rank of the other tests"]
+fn rank_process() {
+    let Some(dir) = std::env::var_os(RANK_DIR_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let opts: RunOptions = serde_json::from_str(
+        &std::env::var(RANK_OPTS_ENV).expect("rank opts environment variable"),
+    )
+    .expect("rank opts");
+    let start = std::env::var(RANK_START_ENV)
+        .expect("rank start environment variable")
+        .parse::<usize>()
+        .expect("rank start");
+    let rank = opts.rank;
+    let outcome = rank_here(&dir, opts);
+    let bytes = serde_json::to_vec(&outcome).expect("rank result");
+    std::fs::write(result_path(&dir, start, rank), bytes).expect("write rank result");
 }
 
 fn run_pair(dir: &Path, make: impl Fn(usize) -> RunOptions) -> Vec<RunResult> {
