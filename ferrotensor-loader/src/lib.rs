@@ -582,13 +582,6 @@ fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, Lo
         Some("gpt2") if config.intermediate_size == 0 => {
             config.intermediate_size = config.hidden_size.saturating_mul(4);
         }
-        // `transformers` takes `block_ff_dim` over `intermediate_size`, and the
-        // first LFM2 models have only the former.
-        Some("lfm2") => {
-            if let Some(width) = config.block_ff_dim {
-                config.intermediate_size = width;
-            }
-        }
         Some("gpt_neo") => {
             if config.intermediate_size == 0 {
                 config.intermediate_size = config.hidden_size.saturating_mul(4);
@@ -2468,8 +2461,8 @@ mod tests {
         }
     }
 
-    /// The lines of published files that give a setting twice, or under a name
-    /// of its own, and what `transformers` 5.27.1 reads from them.
+    /// The lines of published files that give a setting twice, and what
+    /// `transformers` 5.27.1 reads from them.
     #[test]
     fn a_setting_with_two_names_is_read_as_transformers_reads_it() {
         let read = |json: &str| {
@@ -2496,14 +2489,6 @@ mod tests {
         );
         assert_eq!(cfg.hidden_act.as_deref(), Some("gelu_new"));
         assert_eq!(cfg.intermediate_size, 4 * 32);
-        // LiquidAI/LFM2-1.2B, then the same file with the width of its MLP twice
-        let lfm2 = r#"{"block_auto_adjust_ff_dim": true, "block_dim": 2048, "block_ff_dim": 12288,
-                "hidden_size": 2048, "model_type": "lfm2", "norm_eps": 1e-05,
-                "num_attention_heads": 32, "num_heads": 32, "num_hidden_layers": 16,
-                "num_key_value_heads": 8, "rope_theta": 1000000.0, "vocab_size": 65536}"#;
-        assert_eq!(read(lfm2).intermediate_size, 12288);
-        let twice = lfm2.replacen('{', r#"{"intermediate_size": 6656, "#, 1);
-        assert_eq!(read(&twice).intermediate_size, 12288);
     }
 
     #[test]
