@@ -454,17 +454,16 @@ mod tests {
     /// 8-bit projections give the logits of the same values decoded on the
     /// host; the sidecar alone moves the logits of the checkpoint far less
     /// than 4 bits do; and a pack with its sidecar is closer to the
-    /// checkpoint than the pack. Needs a GPU: runs only with
-    /// `FERROTENSOR_RUN_GPU_TESTS=1`.
+    /// checkpoint than the pack. Without the fixture the test is skipped, or
+    /// fails when `FERROTENSOR_REQUIRE_FIXTURES=1`.
     #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_FIXTURE"]
     fn a_sidecar_brings_the_tiny_model_closer_to_the_checkpoint() {
-        if std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() != Ok("1") {
-            eprintln!("skipping the GPU sidecar test; set FERROTENSOR_RUN_GPU_TESTS=1");
-            return;
-        }
         let Some(fixture) = std::env::var_os("FERROTENSOR_QWEN4_TINY_FIXTURE").map(PathBuf::from)
         else {
-            eprintln!("FERROTENSOR_QWEN4_TINY_FIXTURE is not set; skipping");
+            let required = std::env::var("FERROTENSOR_REQUIRE_FIXTURES").is_ok_and(|v| v == "1");
+            assert!(!required, "FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_FIXTURE is not set");
             return;
         };
         let dir = temp_dir("q8_sidecar_tiny");

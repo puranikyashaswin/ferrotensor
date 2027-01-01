@@ -257,7 +257,7 @@ jobs:
       - name: Qwen4 generate
         run: cargo test --release -p ferrotensor-cli --test qwen4_generate -- --ignored --test-threads=1
       - name: Qwen4 pack and sidecar
-        run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --test-threads=1
+        run: cargo test --release -p ferrotensor-trainer --lib gguf::qwen4 -- --include-ignored --test-threads=1
 
   gpu-qwen4-fast:
     name: Qwen4 fast mode tests (software Vulkan)
