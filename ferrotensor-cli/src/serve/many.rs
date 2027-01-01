@@ -1017,6 +1017,7 @@ impl<'a> Floor<'a> {
                     "the paged KV cache cannot admit this conversation right now; try again".into()
                 }
                 Err(Refused::Failed { err, pages_lost }) => {
+                    self.base.ctx.pool.clear();
                     if !device_alive(&self.base.ctx) {
                         return Err(err.into());
                     }
@@ -1973,11 +1974,10 @@ mod tests {
         floor.admit(&mut waiting, &mut running).unwrap();
         for step in 0.. {
             if failing == Some(step) {
-                let refused = ctx.catch_faults(|| {
-                    let [from, to] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
-                    engine.copy_tensor_slice(ctx, &from, 0, &to, 0, 4);
-                });
-                assert!(refused.is_err() && floor.step(&mut running).is_err());
+                let errors = ctx.watch_errors();
+                let [from, to] = [too_large, 1].map(|n| UnifiedTensor::empty(ctx, &[n]));
+                engine.copy_tensor_slice(ctx, &from, 0, &to, 0, 4);
+                assert!(floor.step(&mut running).is_err() && errors.finish().is_err());
                 ctx.pool.clear();
             }
             let tokens = floor.step(&mut running).unwrap();

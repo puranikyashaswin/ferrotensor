@@ -192,7 +192,7 @@ pub struct WgpuContext {
     pub queue: Arc<Queue>,
     /// Pool that [`UnifiedTensor::empty`](crate::UnifiedTensor::empty) draws from.
     pub pool: Arc<BufferPool>,
-    pending: Mutex<Pending>,
+    pending: Arc<Mutex<Pending>>,
     lost: Arc<LostWork>,
     /// Staging buffers for [`upload_staged`](Self::upload_staged).
     pub(crate) staging: Mutex<crate::staging::Staging>,
@@ -268,6 +268,7 @@ pub struct ErrorWatch {
     /// What [`LostWork`] counted when the watch began or was last read.
     seen: (u64, u64),
     outermost: bool,
+    pending: Arc<Mutex<Pending>>,
 }
 
 thread_local! {
@@ -380,10 +381,15 @@ impl ErrorWatch {
         if caught.as_ref().is_err_and(|fault| fault.memory_refused) {
             self.lost.refusals.fetch_add(1, Ordering::Relaxed);
         }
-        caught.and(lost).map_err(|fault| GpuFault {
+        let found = caught.and(lost).map_err(|fault| GpuFault {
             memory_refused: fault.memory_refused || now.1 != before.1,
             ..fault
-        })
+        });
+        if self.outermost && found.is_err() {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.discard();
+        }
+        found
     }
 }
 
@@ -412,6 +418,21 @@ struct Pending {
     sealed: Vec<wgpu::CommandBuffer>,
     /// The memory that the host still fills and the held work reads.
     filling: Vec<Lent>,
+}
+
+impl Pending {
+    /// Throws away what a failed step recorded and did not submit, so that it does not run with
+    /// the next one. Held work stays: whoever holds it decides about it.
+    fn discard(&mut self) {
+        if !self.held {
+            self.encoder = None;
+            self.dispatches.clear();
+            self.ops = 0;
+            self.times = PendingTimes::default();
+            self.ahead = None;
+            self.sealed.clear();
+        }
+    }
 }
 
 /// Keeps the work recorded since [`WgpuContext::hold`] from the GPU until it is
@@ -740,7 +761,7 @@ impl WgpuContext {
             device: Arc::new(device),
             queue,
             pool,
-            pending: Mutex::new(Pending::default()),
+            pending: Arc::default(),
             lost: Arc::default(),
             staged: AtomicU64::new(0),
             counters,
@@ -1571,6 +1592,12 @@ impl WgpuContext {
         Ok(value)
     }
 
+    /// Whether GPU work was lost since this thread's outermost [`ErrorWatch`] began or was last
+    /// read. What is read back then says nothing, and nothing more of the step is run.
+    pub fn lost_work(&self) -> bool {
+        self.lost.spoils_what_follows()
+    }
+
     /// Runs `make` and says whether its result may be kept for later steps. Under an
     /// [`ErrorWatch`] the work is submitted here, and the answer is no when any of it was lost;
     /// the watches of the caller hear of that.
@@ -1582,7 +1609,7 @@ impl WgpuContext {
         let made = make();
         self.flush();
         let sent = errors.finish().map_err(|fault| self.lost.note(fault));
-        (made, sent.is_ok() && !self.lost.spoils_what_follows())
+        (made, sent.is_ok() && !self.lost_work())
     }
 
     /// Collects the errors of the GPU work this thread records from now on, for
@@ -1593,13 +1620,19 @@ impl WgpuContext {
         if outermost {
             OUTERMOST.set((self.lost.id(), seen.0));
         }
-        ErrorWatch {
+        let watch = ErrorWatch {
             device: Arc::clone(&self.device),
             scopes: Some(open_error_scopes(&self.device)),
             lost: Arc::clone(&self.lost),
             seen,
             outermost,
+            pending: Arc::clone(&self.pending),
+        };
+        if outermost {
+            // What was recorded before must not be thrown away with what fails from here on.
+            self.flush();
         }
+        watch
     }
 
     /// Where this context writes kernel timestamps; `None` when it was
@@ -1791,7 +1824,10 @@ mod tests {
         ctx.flush();
         write();
         assert!(!ctx.for_keeps(|| ()).1, "nothing made now may be kept");
-        assert!(errors.read().is_err());
+        // Recorded and not submitted: it does not run with the next step either.
+        write();
+        assert!(ctx.lost_work() && errors.read().is_err() && !ctx.lost_work());
+        ctx.flush();
         assert_eq!(read(&kept), Some(vec![1.0]));
         // The next step runs again.
         write();

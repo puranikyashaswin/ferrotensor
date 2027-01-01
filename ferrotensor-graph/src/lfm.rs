@@ -1672,7 +1672,11 @@ impl Lfm2Model {
         let mut cached = self.embed_host.borrow_mut();
         if cached.is_none() {
             let (table, arrived) = ctx.for_keeps(|| self.read_table(ctx));
-            let table = table.expect("GPU device lost during readback");
+            let table = match table {
+                // The pass is lost already, and its words are never used.
+                Err(_) if ctx.lost_work() => Vec::new(),
+                table => table.expect("GPU device lost during readback"),
+            };
             if !arrived {
                 return Tensor::embedding(&self.embed_tokens, &table, rows);
             }
