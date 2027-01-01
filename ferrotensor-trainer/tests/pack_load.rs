@@ -4,8 +4,8 @@
 //! as it is, so its buffer must equal the one the directory path builds by
 //! rounding and transposing the f32 weight.
 //!
-//! Needs a GPU: runs only with `FERROTENSOR_RUN_GPU_TESTS=1` (use
-//! `--test-threads=1`; creating several wgpu devices at once can fail).
+//! Needs a GPU: run with `-- --ignored --test-threads=1` (creating several
+//! wgpu devices at once can fail).
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -18,14 +18,6 @@ use ferrotensor_loader::pack::PackFile;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
 use ferrotensor_trainer::gguf::pack;
 use std::collections::HashMap;
-
-fn enabled() -> bool {
-    let on = std::env::var("FERROTENSOR_RUN_GPU_TESTS").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipping the pack load test; set FERROTENSOR_RUN_GPU_TESTS=1 to enable");
-    }
-    on
-}
 
 /// The tiny model of `write_tiny_llama` with what `pack` needs besides: a
 /// byte-level BPE tokenizer of one token per id, and a context length.
@@ -109,20 +101,16 @@ fn write_packable_qwen3(dir: &std::path::Path) {
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn a_pack_builds_the_same_weight_buffers_and_logits_as_its_directory() {
-    if !enabled() {
-        return;
-    }
     let dir = TempDir::new("pack-load-parity");
     write_packable(dir.path());
     assert_pack_matches_directory(dir.path(), 9);
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
-    if !enabled() {
-        return;
-    }
     let dir = TempDir::new("pack-load-qwen3");
     write_packable_qwen3(dir.path());
     // The 9 tensors of a Llama layer and its two head norms.
