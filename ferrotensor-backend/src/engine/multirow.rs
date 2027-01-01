@@ -3,7 +3,7 @@
 //! rows (see matvec_multirow.wgsl and matvec_multirow_q8.wgsl). It is the wide decode matvec
 //! ([`decode_matvec_wide`](super::decode_matvec_wide)) with `MR`
 //! accumulators of 8 columns per thread, for the prompts and chat turns of
-//! fewer rows than the small-M kernel takes.
+//! few rows and the steps of several conversations at once.
 
 use super::decode_matvec::{self, ROW_F16, ROW_F32};
 use super::decode_matvec_wide::{wide_tile, Tile, THREADS, TILE_COLS};
@@ -21,21 +21,18 @@ pub(super) const MAX_ROWS: u32 = 16;
 /// thread and 128 slots, the wide kernel's.
 const WORKGROUP_BYTES: u32 = 4 * (THREADS * 8 + THREADS);
 
-/// Environment variable that turns the multi-row kernels on for `Auto`
-/// (`on`) or leaves them off (`off`, the default). A benchmarking switch.
+/// Environment variable that turns the multi-row kernels on (`on`) or off (`off`) for
+/// `Auto`; unset, they run where timed ([`MultirowMode::Timed`]). A benchmarking switch.
 pub(super) const MULTIROW_ENV: &str = "FERROTENSOR_MULTIROW";
-
-/// Whether `Auto` takes the multi-row kernels when the variable is unset.
-// Off until a GPU run times them: an unmeasured kernel is not the automatic
-// choice (the split decode matvec was automatic before it was timed, and was
-// slower). `FERROTENSOR_MULTIROW=on` sends 2 to 15 rows to them, where the
-// thin kernel (f16 and f32) and the 64x64 tile kernel (8-bit) run today.
-const AUTO_MULTIROW: bool = false;
 
 /// Whether `Auto` runs the multi-row kernels, fixed when the engine is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MultirowMode {
-    /// The previous kernels run every product of 2 to 15 rows.
+    /// Without the variable: f16 weights on a card that
+    /// [fills few-row grids](crate::DeviceProfile::fills_few_row_grids).
+    // H100 NVL, 31 December 2026: Qwen3-8B, 6 rows, 10.3 ms of products a step, not 25.5.
+    Timed,
+    /// The other kernels run every product of 2 to 16 rows.
     Off,
     /// The multi-row kernels run the products [`routes`] and
     /// [`routes_q8`] take.
@@ -43,12 +40,16 @@ pub(super) enum MultirowMode {
 }
 
 impl MultirowMode {
-    /// The mode without the variable.
-    fn default_mode() -> Self {
-        if AUTO_MULTIROW {
-            Self::On
-        } else {
-            Self::Off
+    /// The tile `Auto` runs an `m x k x n` product against a `dtype` weight
+    /// with, or `None` when another kernel runs it; `fill` as for [`wide_tile`].
+    // Unasked, products under 1,016 columns keep their kernels, as one row does: on
+    // the H100 NVL 16 rows of 576 x 576 took 16 us on this kernel and 9 on theirs.
+    fn tile(self, fill: bool, dtype: DType, dims: (u32, u32, u32)) -> Option<Tile> {
+        match self {
+            _ if !routes(dtype, dims) => None,
+            Self::Timed if fill && dtype == DType::FP16 => wide_tile(dtype, dims.2, fill),
+            Self::On => auto_tile(dtype, dims.2, fill),
+            Self::Timed | Self::Off => None,
         }
     }
 
@@ -56,7 +57,7 @@ impl MultirowMode {
     /// message for a value that is neither `on` nor `off`.
     fn parse(value: Option<&str>) -> Result<Self, String> {
         match value.map(str::trim) {
-            None => Ok(Self::default_mode()),
+            None => Ok(Self::Timed),
             Some("on") => Ok(Self::On),
             Some("off") => Ok(Self::Off),
             Some(other) => Err(format!(
@@ -71,51 +72,48 @@ impl MultirowMode {
         let value = std::env::var(MULTIROW_ENV).ok();
         Self::parse(value.as_deref()).unwrap_or_else(|message| {
             log::warn!("{message}; the default applies");
-            Self::default_mode()
+            Self::Timed
         })
     }
 }
 
 /// The compile-time row bound of the kernel that runs `m` rows, 2 to
 /// [`MAX_ROWS`].
-// A bound is 2, 4, 8, 12 or 16, so a session that sees every length of a
-// short prompt compiles 5 variants of a tile and not 15. A row past `m`
+// A bound is 2, 8 or 16, so a session that sees every length of a
+// short prompt compiles 3 variants of a tile and not 15. A row past `m`
 // loads zeros and is not stored.
 pub(super) fn bucket(m: u32) -> u32 {
     match m {
         0..=2 => 2,
-        3..=4 => 4,
-        5..=8 => 8,
-        9..=12 => 12,
+        3..=8 => 8,
         _ => MAX_ROWS,
     }
 }
 
 /// Whether the router sends `out[M, N] = a[M, K] @ b[K, N]` with a `dtype`
 /// weight to the multi-row kernel.
-// The rows are those below the small-M floor, 2 to 15. The decode matvec's
+// The rows are all the kernel takes, 2 to 16. The decode matvec's
 // shape rules apply (f32 or f16, N a multiple of 8, N and K at least its
 // floor, so LoRA products of a small rank keep the thin kernel), and K is a
 // multiple of 4 because x is read as vec4.
 pub(super) fn routes(dtype: DType, (m, k, n): (u32, u32, u32)) -> bool {
-    (2..SMALL_M_MIN_ROWS).contains(&m)
-        && decode_matvec::routes(dtype, (k, n))
-        && k.is_multiple_of(4)
+    (2..=MAX_ROWS).contains(&m) && decode_matvec::routes(dtype, (k, n)) && k.is_multiple_of(4)
 }
 
 /// The tile `Auto` gives a product with `n` columns and a `dtype` weight, or
-/// `None` for a weight this kernel does not read.
+/// `None` for a weight this kernel does not read; `fill` as for [`wide_tile`].
+// The tile of one row: on the wide kernel a row then has the same bits alone and among others.
 // The wide heuristic's tile where it has one. A narrower product takes the
 // 16-column tile, the one with the most workgroups; the single-pass decode
 // kernel does the same for one row. Rows per step are the wide kernel's:
 // 8 of f16 and 4 of f32, 128 bytes in flight per thread either way.
-pub(super) fn auto_tile(dtype: DType, n: u32) -> Option<Tile> {
+pub(super) fn auto_tile(dtype: DType, n: u32, fill: bool) -> Option<Tile> {
     let rows = match dtype {
         DType::FP16 => 8,
         DType::FP32 => 4,
         DType::Q4 | DType::Q8 => return None,
     };
-    wide_tile(dtype, n).or(Some(Tile { cols: 16, rows }))
+    wide_tile(dtype, n, fill).or(Some(Tile { cols: 16, rows }))
 }
 
 /// Whether the shader can be built for `tile`: a wide tile of 4 or 8 rows per
@@ -358,7 +356,7 @@ impl ComputeEngine {
                 "matvec_multirow"
             },
             layout: "a@b",
-            size_class: "m<16",
+            size_class: "m<=16",
         };
         let params = uniform(
             ctx,
@@ -379,10 +377,10 @@ impl ComputeEngine {
         true
     }
 
-    /// Records a product of 2 to 15 rows with the multi-row kernel when the
-    /// engine's [`MultirowMode`] is `On` and [`routes`] takes the shape, and
+    /// Records a product of 2 to 16 rows with the multi-row kernel when the
+    /// engine's [`MultirowMode`] has a [tile](MultirowMode::tile) for it, and
     /// returns whether it did; `false` records nothing and the caller runs
-    /// the previous kernels.
+    /// the other kernels.
     pub(super) fn matvec_multirow_routed(
         &self,
         ctx: &WgpuContext,
@@ -390,16 +388,10 @@ impl ComputeEngine {
         tensors: [&UnifiedTensor; 3],
         ep: Epilogue,
     ) -> bool {
-        if self.multirow_mode != MultirowMode::On
-            || !self.multirow_fits()
-            || !routes(tensors[1].dtype, dims)
-        {
-            return false;
-        }
-        let Some(tile) = auto_tile(tensors[1].dtype, dims.2) else {
-            return false;
-        };
-        self.matvec_multirow(ctx, dims, tensors, tile, ep)
+        self.multirow_mode
+            .tile(self.fill_grids, tensors[1].dtype, dims)
+            .filter(|_| self.multirow_fits())
+            .is_some_and(|tile| self.matvec_multirow(ctx, dims, tensors, tile, ep))
     }
 
     /// The tile a forced multi-row product of an f32 or f16 `b` runs, or why
@@ -425,7 +417,7 @@ impl ComputeEngine {
                 "matmul_with_path: the multi-row matvec reads an f32 or f16 b with a multiple of 8 columns and a K that is a multiple of 4, got {dtype:?} with {n} columns and K {k}"
             ));
         }
-        let Some(auto) = auto_tile(dtype, n) else {
+        let Some(auto) = auto_tile(dtype, n, self.fill_grids) else {
             return Err("matmul_with_path: the multi-row matvec reads an f32 or f16 b".into());
         };
         let tile = Tile {
@@ -598,7 +590,7 @@ impl ComputeEngine {
         let label = KernelLabel {
             entry: "matvec_multirow_q8",
             layout: "a@b",
-            size_class: "m<16",
+            size_class: "m<=16",
         };
         let params = uniform(
             ctx,
@@ -669,15 +661,16 @@ impl ComputeEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
+#[allow(clippy::panic, clippy::expect_used)]
 mod tests {
     use super::{
         auto_tile, bucket, decls, q8_block, q8_decls, q8_reduce, q8_source, q8_workgroup_bytes,
         reduce, routes, routes_q8, source, step, tail, tile_is_valid, MultirowMode, MAX_ROWS,
         MULTIROW_ENV,
     };
-    use crate::engine::decode_matvec_wide::{Tile, TILE_COLS};
-    use crate::DType;
+    use crate::engine::coop::selfcheck;
+    use crate::engine::decode_matvec_wide::{wide_tile, DecodeMode, Tile, TILE_COLS};
+    use crate::{ComputeEngine, DType, UnifiedTensor, WgpuContext};
 
     const MARKERS: [&str; 12] = [
         "%W_VEC4%", "%ROW%", "%DECLS%", "%STEP%", "%TAIL%", "%REDUCE%", "%COLS%", "%LANES%",
@@ -685,7 +678,7 @@ mod tests {
     ];
 
     /// The row bounds the kernel is built for.
-    const BOUNDS: [u32; 5] = [2, 4, 8, 12, MAX_ROWS];
+    const BOUNDS: [u32; 3] = [2, 8, MAX_ROWS];
 
     fn validator(extra: naga::valid::Capabilities) -> naga::valid::Validator {
         naga::valid::Validator::new(
@@ -851,21 +844,15 @@ mod tests {
             let mr = bucket(m);
             assert!(BOUNDS.contains(&mr), "m {m}: bound {mr}");
             assert!(mr >= m, "m {m}: bound {mr}");
-            // No more than 3 rows of padding.
-            assert!(mr - m <= 3, "m {m}: bound {mr}");
         }
-        assert_eq!(bucket(2), 2);
-        assert_eq!(bucket(7), 8);
-        assert_eq!(bucket(8), 8);
-        assert_eq!(bucket(15), MAX_ROWS);
-        assert_eq!(bucket(MAX_ROWS), MAX_ROWS);
+        assert_eq!([2, 3, 8, 9, 16].map(bucket), [2, 8, 8, 16, 16]);
     }
 
     #[test]
-    fn the_router_takes_two_to_fifteen_rows_of_wide_shapes() {
+    fn the_router_takes_two_to_sixteen_rows_of_wide_shapes() {
         let half = |m, k, n| routes(DType::FP16, (m, k, n));
         // The Llama-3.2-1B and SmolLM2 projections at the lengths of a short prompt.
-        for m in [2, 7, 8, 15] {
+        for m in [2, 7, 8, 16] {
             for (k, n) in [
                 (2048, 2048),
                 (2048, 512),
@@ -881,10 +868,10 @@ mod tests {
                 assert!(routes(DType::FP32, (m, k, n)), "f32 m {m} k {k} n {n}");
             }
         }
-        // One row has the decode matvecs, 16 and more the small-M kernel.
+        // One row has the decode matvecs, 17 and more the other kernels.
         assert!(!half(1, 2048, 2048));
         assert!(!half(0, 2048, 2048));
-        assert!(!half(16, 2048, 2048));
+        assert!(!half(17, 2048, 2048));
         assert!(!half(64, 2048, 2048));
         // A column count that is not a multiple of 8, a K that is not a multiple of 4.
         assert!(!half(8, 2048, 2049));
@@ -899,6 +886,7 @@ mod tests {
 
     #[test]
     fn auto_tiles_follow_the_wide_heuristic_and_fall_back_to_16_columns() {
+        let auto_tile = |dtype, n| auto_tile(dtype, n, false);
         assert_eq!(
             auto_tile(DType::FP16, 2048),
             Some(Tile { cols: 32, rows: 8 })
@@ -942,9 +930,7 @@ mod tests {
 
     #[test]
     fn the_variable_value_picks_the_mode() {
-        // Without the variable the kernels are off until a GPU run times them.
-        assert_eq!(MultirowMode::parse(None), Ok(MultirowMode::Off));
-        assert_eq!(MultirowMode::default_mode(), MultirowMode::Off);
+        assert_eq!(MultirowMode::parse(None), Ok(MultirowMode::Timed));
         assert_eq!(MultirowMode::parse(Some("off")), Ok(MultirowMode::Off));
         assert_eq!(MultirowMode::parse(Some(" off\n")), Ok(MultirowMode::Off));
         assert_eq!(MultirowMode::parse(Some("on")), Ok(MultirowMode::On));
@@ -954,6 +940,67 @@ mod tests {
             };
             assert!(message.contains(MULTIROW_ENV), "{bad:?}: {message}");
             assert!(message.contains("`on` nor `off`"), "{bad:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_timed_card_takes_2_to_16_rows_of_f16_and_no_other_card_does() {
+        let auto = |fill, dtype, dims| MultirowMode::Timed.tile(fill, dtype, dims);
+        assert_eq!(auto(true, DType::FP16, (12, 576, 1008)), None, "too narrow");
+        for (n, cols) in [(1016, 16), (4096, 16), (24_576, 64), (151_936, 64)] {
+            let neither = [1, 17].map(|m| auto(true, DType::FP16, (m, 4096, n)));
+            assert_eq!(neither, [None; 2]);
+            for (m, k) in [(2, 2048), (3, 4096), (15, 8192), (16, 12_288)] {
+                let got = auto(true, DType::FP16, (m, k, n));
+                assert_eq!(got, Some(Tile { cols, rows: 8 }), "{m} x {k} x {n}");
+                assert_eq!(got, wide_tile(DType::FP16, n, true), "as one row");
+                assert_eq!(auto(false, DType::FP16, (m, k, n)), None, "another card");
+                let others = [DType::FP32, DType::Q4, DType::Q8];
+                assert_eq!(others.map(|d| auto(true, d, (m, k, n))), [None; 3]);
+                let with = |mode: MultirowMode| mode.tile(false, DType::FP32, (m, k, n));
+                assert!(with(MultirowMode::Off).is_none() && with(MultirowMode::On).is_some());
+            }
+        }
+    }
+
+    /// On an engine told that it runs on such a card; the error of f16 input would fail.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn few_rows_are_exact_and_a_row_has_the_same_bits_alone_and_among_others() {
+        let ctx = pollster::block_on(WgpuContext::new());
+        let mut engine = ComputeEngine::new(&ctx);
+        (engine.multirow_mode, engine.fill_grids) = (MultirowMode::Timed, true);
+        // One row on the wide kernel with the same tile, on Metal too.
+        (engine.decode_mode_f16, engine.decode_metal) = (DecodeMode::Wide, false);
+        let k = 1284; // Whole steps of 512, 256 and 128 rows of w, and a rest.
+        for (n, cols, rows) in [(1024, 16, 16), (8192, 32, 3), (16_384, 64, 3)] {
+            let w = UnifiedTensor::from_f32_as_f16(&ctx, &selfcheck::values(k * n, 1), &[k, n]);
+            let halves = pollster::block_on(w.to_vec_widened(&ctx)).expect("weights");
+            let x = selfcheck::values(rows * k, 2);
+            let term = |i: usize, r: usize| x[i / n * k + r] as f64 * halves[r * n + i % n] as f64;
+            let sum = |i: usize| (0..k).map(|r| term(i, r)).sum::<f64>() as f32;
+            let exact: Vec<f32> = (0..rows * n).map(sum).collect();
+            let run = |from: usize, to: usize| {
+                let a = UnifiedTensor::new(&ctx, &x[from * k..to * k], &[to - from, k]);
+                let out = UnifiedTensor::zeros(&ctx, &[to - from, n]);
+                engine.matmul(&ctx, &a, &w, &out);
+                let got = pollster::block_on(out.to_vec(&ctx)).expect("product");
+                let (off, _) = selfcheck::compare(&got, &exact[from * n..to * n]);
+                assert!(off < 2e-5, "rows {from} to {to}: off by {off}");
+                got
+            };
+            let kernels = || engine.multirow.kernels.lock().expect("no panic before");
+            let tile = Tile { cols, rows: 8 };
+            let alone: Vec<f32> = (0..rows).flat_map(|i| run(i, i + 1)).collect();
+            for m in 2..=rows {
+                assert_eq!(run(0, m), alone[..m * n], "{m} rows, {cols} columns");
+                let ran = kernels().contains_key(&(tile, true, bucket(m as u32)));
+                assert!(ran, "{m} rows, {cols} columns: another kernel");
+            }
+            // A refused shader; without the cooperative matrices the next one keeps x in f32 too.
+            engine.disable_coop();
+            kernels().insert((tile, true, 8), None);
+            run(0, 3);
         }
     }
 

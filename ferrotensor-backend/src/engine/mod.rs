@@ -388,7 +388,7 @@ impl ComputeEngine {
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
-                decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
+                decode_mode decode_mode_f16 decode_metal fill_grids multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
                 q4_lanes q8 fused_decode paged top_logits delta_rows moe_picks qwen4_attn qwen4_idx
                 moe moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
@@ -732,7 +732,9 @@ pub struct ComputeEngine {
     decode_mode_f16: decode_matvec_wide::DecodeMode,
     /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
     decode_metal: bool,
-    /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
+    /// [`DeviceProfile::fills_few_row_grids`](crate::DeviceProfile::fills_few_row_grids).
+    fill_grids: bool,
+    /// The multi-row matvec kernels for 2 to 16 rows, compiled the first time
     /// a variant runs; `None` inside is a variant this device refused.
     multirow: multirow::MultiRow,
     /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
@@ -982,6 +984,7 @@ impl ComputeEngine {
                 calibration.as_ref(),
             ),
             decode_metal: profile.is_metal(),
+            fill_grids: profile.fills_few_row_grids(),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),

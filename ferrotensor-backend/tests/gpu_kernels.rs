@@ -1344,8 +1344,12 @@ fn small_m_matmul_matches_f64_at_smollm2_shapes() {
                     // With the cooperative-matrix kernel routed, the router
                     // sends f16 weights with `COOP_MIN_ROWS` or more rows there,
                     // and that kernel reads `a` as f16, so its reference rounds
-                    // `a` too.
+                    // `a` too. The multi-row kernel, first from 1,016 columns on, does not.
                     let want_coop = (*dtype == "f16"
+                        && (transposed_b
+                            || m > 16
+                            || n < 1016
+                            || !g.ctx.profile().fills_few_row_grids())
                         && m >= COOP_MIN_ROWS as usize
                         && g.engine.coop_matmul_active())
                     .then(|| f64_matmul(&f16_round(&a), b_ref, (m, k, n), transposed_b));
@@ -6948,12 +6952,11 @@ fn q8_matmul_refuses_what_it_cannot_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Multi-row matvec: 2 to 15 rows against an f32, f16 or 8-bit weight
+// Multi-row matvec: 2 to 16 rows against an f32, f16 or 8-bit weight
 // ---------------------------------------------------------------------------
 
 /// Row counts of the products: two rows, an odd count inside a bucket, the
-/// bucket bounds below the floor, and 16, which the small-M kernel takes
-/// and `Auto` does not send to the multi-row kernel.
+/// bucket bounds below the floor, and 16, which the small-M kernel takes too.
 const MULTIROW_ROWS: &[usize] = &[2, 7, 8, 15, 16];
 
 /// One shape under test: (name, K, N, row counts, too large for the f32 and
