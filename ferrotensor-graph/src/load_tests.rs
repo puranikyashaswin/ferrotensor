@@ -1763,6 +1763,328 @@ fn head_counts_that_do_not_fit_the_weights_are_refused() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn starcoder2_checkpoint_loads_biases_window_and_refuses_bad_bias_sets() {
+    let gpu = gpu();
+    let starcoder2_tensors = |linear_biases: &[&str], head: bool| {
+        let mut t = vec![
+            (
+                "model.embed_tokens.weight".to_string(),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 1),
+            ),
+            (
+                "model.layers.0.input_layernorm.weight".to_string(),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                "model.layers.0.input_layernorm.bias".to_string(),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight".to_string(),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.bias".to_string(),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+            (
+                "model.norm.weight".to_string(),
+                vec![HIDDEN],
+                vec![1.0; HIDDEN],
+            ),
+            (
+                "model.norm.bias".to_string(),
+                vec![HIDDEN],
+                vec![0.0; HIDDEN],
+            ),
+        ];
+        for (idx, (name, shape)) in [
+            ("self_attn.q_proj", [HIDDEN, HIDDEN]),
+            ("self_attn.k_proj", [HIDDEN, HIDDEN]),
+            ("self_attn.v_proj", [HIDDEN, HIDDEN]),
+            ("self_attn.o_proj", [HIDDEN, HIDDEN]),
+            ("mlp.c_fc", [FFN, HIDDEN]),
+            ("mlp.c_proj", [HIDDEN, FFN]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seed = 10 + idx as u64;
+            t.push((
+                format!("model.layers.0.{name}.weight"),
+                shape.to_vec(),
+                det_f32(shape[0] * shape[1], seed),
+            ));
+            if linear_biases.contains(&name) {
+                t.push((
+                    format!("model.layers.0.{name}.bias"),
+                    vec![shape[0]],
+                    det_f32(shape[0], seed + 20),
+                ));
+            }
+        }
+        if head {
+            t.push((
+                "lm_head.weight".to_string(),
+                vec![VOCAB, HIDDEN],
+                det_f32(VOCAB * HIDDEN, 50),
+            ));
+        }
+        t
+    };
+    let write = |dir: &Path, cfg: &serde_json::Value, biases: &[&str], head: bool| {
+        std::fs::write(dir.join("config.json"), cfg.to_string()).expect("config");
+        let tensors = starcoder2_tensors(biases, head);
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(dir, &borrowed);
+    };
+    let all_biases = [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.c_fc",
+        "mlp.c_proj",
+    ];
+    let expected_qkv_decode = usize::from(gpu.engine.fused_decode_ready(&gpu.ctx));
+
+    // Biased StarCoder2 with a sliding window shorter than the sequence.
+    let biased_dir = TempDir::new("starcoder2-biased");
+    let biased_cfg = serde_json::json!({
+        "model_type": "starcoder2",
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": HEADS,
+        "num_hidden_layers": 1,
+        "max_position_embeddings": 32,
+        "vocab_size": VOCAB,
+        "hidden_act": "gelu_pytorch_tanh",
+        "norm_epsilon": 1e-5,
+        "rope_theta": 100000.0,
+        "sliding_window": 4,
+        "use_bias": true,
+        "norm_type": "layer_norm",
+        "mlp_type": "default",
+        "tie_word_embeddings": true
+    });
+    write(&biased_dir.0, &biased_cfg, &all_biases, false);
+    let cfg = ModelLoader::load_config(biased_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&biased_dir.0).expect("weights");
+    let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build biased starcoder2");
+    assert_eq!(
+        model.architecture(),
+        crate::family::Architecture::Starcoder2
+    );
+    assert!(model.embed_positions.is_none());
+    assert!(model.lm_head.bias.is_none());
+    assert!(model.norm_f.bias.is_some());
+    assert!(model.layers[0].operator_norm.bias.is_some());
+    assert!(model.layers[0].ffn_norm.bias.is_some());
+    assert!(model.layers[0].mlp.gate_proj.is_none());
+    assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluTanh);
+    assert!(model.layers[0].mlp.up_proj.bias.is_some());
+    assert!(model.layers[0].mlp.down_proj.bias.is_some());
+    {
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.window, Some(4));
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_some());
+        }
+    }
+    assert_eq!(
+        model
+            .enable_fused_projections_with(
+                &gpu.engine,
+                crate::FusedMode::Force,
+                crate::FuseChoice::ON,
+                0
+            )
+            .expect("fused proj"),
+        (0, 0)
+    );
+    let ids = [1u32, 2, 3, 4, 5, 6];
+    let full = model.forward(&gpu.engine, &ids, 0, None, None);
+    let full_vals = pollster::block_on(full.data.to_vec(&gpu.ctx)).expect("readback full");
+    assert!(full_vals.iter().all(|v| v.is_finite()));
+    assert_eq!(
+        model
+            .enable_fused_decode(&gpu.engine)
+            .expect("fused decode"),
+        (expected_qkv_decode, 0)
+    );
+    let decoded = ferrotensor_autograd::no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("kv cache");
+        let prefill = model.forward(&gpu.engine, &ids[..3], 0, Some(&mut cache), None);
+        let mut out = pollster::block_on(prefill.data.to_vec(&gpu.ctx)).expect("readback prefill");
+        for pos in 3..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            out.extend(pollster::block_on(step.data.to_vec(&gpu.ctx)).expect("readback step"));
+        }
+        out
+    });
+    for (i, (&got, &want)) in decoded.iter().zip(&full_vals).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "starcoder2 kv[{i}]: {got} vs {want}"
+        );
+    }
+
+    let cfg = ModelLoader::load_config(biased_dir.0.join("config.json")).expect("cfg");
+    let lora_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .with_lora(crate::model_builder::LoRaConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "c_fc", "c_proj"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+        .build()
+        .expect("build starcoder2 with lora");
+    let lora_names = lora_model.named_lora_params();
+    assert_eq!(lora_names.len(), 12);
+    assert!(lora_names.contains_key("model.layers.0.self_attn.o_proj.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.c_fc.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.c_proj.lora_B.weight"));
+
+    // Unbiased StarCoder2: fused QKV training projection turns on in f16.
+    let nobias_dir = TempDir::new("starcoder2-nobias");
+    let mut nobias_cfg = biased_cfg.clone();
+    nobias_cfg["use_bias"] = serde_json::json!(false);
+    nobias_cfg["sliding_window"] = serde_json::Value::Null;
+    write(&nobias_dir.0, &nobias_cfg, &[], false);
+    let cfg = ModelLoader::load_config(nobias_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&nobias_dir.0).expect("weights");
+    let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg.clone())
+        .with_f16_weights(true)
+        .build()
+        .expect("build unbiased starcoder2");
+    {
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.window, None);
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_none());
+        }
+    }
+    assert!(model.layers[0].mlp.up_proj.bias.is_none());
+    assert!(model.layers[0].mlp.down_proj.bias.is_none());
+    assert_eq!(
+        model
+            .enable_fused_projections_with(
+                &gpu.engine,
+                crate::FusedMode::Force,
+                crate::FuseChoice::ON,
+                0
+            )
+            .expect("fused proj"),
+        (1, 0)
+    );
+    let mut decode_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build unbiased starcoder2 for decode");
+    assert_eq!(
+        decode_model
+            .enable_fused_decode(&gpu.engine)
+            .expect("fused decode"),
+        (expected_qkv_decode, 0)
+    );
+    let out = decode_model.forward(&gpu.engine, &[1, 2, 3], 0, None, None);
+    let vals = pollster::block_on(out.data.to_vec(&gpu.ctx)).expect("readback");
+    assert!(vals.iter().all(|v| v.is_finite()));
+
+    // Omitted keys use transformers 5.27.1 defaults.
+    let minimal_dir = TempDir::new("starcoder2-defaults");
+    let minimal_cfg = serde_json::json!({
+        "model_type": "starcoder2",
+        "vocab_size": VOCAB,
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_hidden_layers": 1,
+        "num_attention_heads": HEADS
+    });
+    write(&minimal_dir.0, &minimal_cfg, &all_biases, false);
+    let cfg = ModelLoader::load_config(minimal_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&minimal_dir.0).expect("weights");
+    let default_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build minimal starcoder2");
+    assert_eq!(
+        default_model.layers[0].mlp.act,
+        crate::family::Act::GeluTanh
+    );
+    let Lfm2LayerOp::Attention(attn) = &default_model.layers[0].op else {
+        panic!("expected attention");
+    };
+    assert_eq!(attn.num_kv_heads, 2);
+    assert_eq!(attn.window, None);
+    assert!(attn.q_proj.bias.is_some());
+
+    // Refusals: missing bias, unexpected bias and missing untied head.
+    let missing_bias_dir = TempDir::new("starcoder2-missing-bias");
+    write(&missing_bias_dir.0, &biased_cfg, &all_biases[..5], false);
+    let cfg = ModelLoader::load_config(missing_bias_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&missing_bias_dir.0).expect("weights");
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .err()
+        .expect("missing bias must be refused")
+        .to_string();
+    assert!(err.contains("model.layers.0.mlp.c_proj.bias"), "{err}");
+
+    let extra_bias_dir = TempDir::new("starcoder2-extra-bias");
+    write(&extra_bias_dir.0, &nobias_cfg, &["self_attn.q_proj"], false);
+    let cfg = ModelLoader::load_config(extra_bias_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&extra_bias_dir.0).expect("weights");
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .err()
+        .expect("unexpected bias must be refused")
+        .to_string();
+    assert!(
+        err.contains("model.layers.0.self_attn.q_proj.bias") && err.contains("use_bias"),
+        "{err}"
+    );
+
+    let untied_dir = TempDir::new("starcoder2-no-head");
+    let mut untied_cfg = biased_cfg;
+    untied_cfg["tie_word_embeddings"] = serde_json::json!(false);
+    write(&untied_dir.0, &untied_cfg, &all_biases, false);
+    let cfg = ModelLoader::load_config(untied_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&untied_dir.0).expect("weights");
+    let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .err()
+        .expect("missing untied head must be refused")
+        .to_string();
+    assert!(
+        err.contains("lm_head.weight") && err.contains("tie_word_embeddings"),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn alibi_table_for_longer_sequence_grows_and_is_shared() {
     let gpu = gpu();
     for heads in [4usize, 6] {

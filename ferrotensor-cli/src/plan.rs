@@ -1117,13 +1117,18 @@ pub(crate) fn load_validated_checkpoint(
         .map_err(|e| crate::unmet(format!("{}: {e}", source.config_label().display())))?;
     if matches!(
         family.architecture,
-        Architecture::Bloom | Architecture::GptNeo | Architecture::GptNeoX | Architecture::Opt
+        Architecture::Bloom
+            | Architecture::GptNeo
+            | Architecture::GptNeoX
+            | Architecture::Opt
+            | Architecture::Starcoder2
     ) {
         let name = match family.architecture {
             Architecture::Bloom => "bloom",
             Architecture::GptNeo => "gpt_neo",
             Architecture::GptNeoX => "gpt_neox",
-            _ => "opt",
+            Architecture::Opt => "opt",
+            _ => "starcoder2",
         };
         return Err(crate::unmet(format!(
             "{}: plan and finetune do not support {name} models yet (their plain two-matrix MLP is not modeled); use train with --batch-size, --grad-accum and --seq-len",
@@ -2810,6 +2815,45 @@ mod tests {
             .expect("bloom must be refused");
         assert!(err.is::<crate::Unmet>(), "{err}");
         assert!(err.to_string().contains("bloom"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starcoder2_checkpoint_is_refused_by_plan() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor-plan-refuse-starcoder2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "starcoder2",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "hidden_act": "gelu_pytorch_tanh",
+                "norm_epsilon": 1e-5,
+                "rope_theta": 100000.0,
+                "sliding_window": 4,
+                "use_bias": true,
+                "tie_word_embeddings": true,
+                "norm_type": "layer_norm",
+                "mlp_type": "default",
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .expect("write config");
+        let err = load_validated_checkpoint(&dir)
+            .err()
+            .expect("starcoder2 must be refused");
+        assert!(err.is::<crate::Unmet>(), "{err}");
+        assert!(err.to_string().contains("starcoder2"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
