@@ -8,7 +8,7 @@
 //! cargo test -p ferrotensor-trainer --test grad_sync -- --ignored --test-threads=1
 //! ```
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::panic)]
 
 mod common;
 
