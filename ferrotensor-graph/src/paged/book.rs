@@ -314,6 +314,13 @@ pub enum Refused {
     Later,
     /// It needs more pages than the cache has, by pool.
     TooLong(Vec<usize>),
+    /// A GPU allocation or page copy failed while preparing the sequence.
+    Failed {
+        /// The underlying GPU error message.
+        err: String,
+        /// `true` when existing GPU page buffers were modified and dropped.
+        pages_lost: bool,
+    },
 }
 
 /// The pages of a cache.
@@ -966,6 +973,17 @@ impl PageBook {
     /// Drops every kept state.
     pub fn forget(&mut self) {
         while self.drop_one() {}
+    }
+
+    /// Drops all kept states and empties every pool when no sequence is running.
+    pub(super) fn clear_unused(&mut self) -> bool {
+        self.reclaim_dropped();
+        if self.pools.iter().any(|p| p.reserved > 0) {
+            return false;
+        }
+        self.kept.clear();
+        self.pools.iter_mut().for_each(|p| *p = Pool::default());
+        true
     }
 }
 

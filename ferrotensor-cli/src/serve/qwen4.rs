@@ -189,6 +189,9 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
             "--max-context is not supported for qwen4_moe models; use --context",
         ));
     }
+    if args.cache_gb.is_some() {
+        return Err(unmet("--cache-gb is not supported for qwen4_moe models"));
+    }
     Ok(())
 }
 
@@ -242,7 +245,9 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let addr = listener.local_addr()?;
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults)?;
+    let (shared, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
+    let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
+    eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
     let mut backend = Backend {
         ctx,

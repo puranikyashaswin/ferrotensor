@@ -92,6 +92,17 @@ impl DecodeSlot {
         self.group.borrow().clone()
     }
 
+    /// Bytes that [`restored`](Self::restored) will allocate on its first call,
+    /// or `None` when no fused decode group is active or copies already exist.
+    pub(crate) fn pending_restore_bytes(&self) -> Option<u64> {
+        if self.restored.borrow().is_some() {
+            return None;
+        }
+        let g = self.get()?;
+        let bpe = g.weight.data.dtype.size_bytes() as u64;
+        Some(g.weight.data.shape.iter().product::<usize>() as u64 * bpe)
+    }
+
     fn set(&self, group: Rc<DecodeGroup>) {
         *self.group.borrow_mut() = Some(group);
         *self.restored.borrow_mut() = None;

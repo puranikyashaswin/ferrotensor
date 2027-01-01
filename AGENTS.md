@@ -99,8 +99,13 @@ stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
 and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 0` picks a free one), prints `listening on http://ADDR` to stderr when the model
 is loaded, and warns on stderr when `--host` is not a loopback address, because
-the server has no authentication. Requests run one at a time, the KV cache is
-kept across them, and errors are `{"error": {"message", "type"}}` objects with
+the server has no authentication. Attention-only models batch concurrent
+requests over the paged KV cache (reusing shared prefixes and earlier turns,
+sized from free GPU memory or `--cache-gb`, with up to 256 waiting and 512 open
+connections, and a single-conversation fast path when alone); models that cannot
+run paged (such as conv-block or `qwen4_moe`) fall back to one request at a time
+(up to 16 waiting, 64 open connections) and print one line at startup saying so.
+Errors are `{"error": {"message", "type"}}` objects with
 the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
 and a chunked request body 411; every connection closes after one answer. A
 request is refused with 403 when its `Host` header does not name the server
