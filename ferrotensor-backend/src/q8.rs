@@ -133,6 +133,36 @@ pub fn packed_words(k: usize, n: usize) -> usize {
         .max(4)
 }
 
+/// The words of the outputs `order` of a `[k, n]` weight, whose codes and scales are bit for
+/// bit those that `words` has for them.
+///
+/// # Errors
+/// When `words` has another length than [`packed_words`].
+///
+/// # Panics
+/// For an output that is not there.
+pub fn pick_outputs(
+    words: &[u32],
+    (k, n): (usize, usize),
+    order: &[usize],
+) -> Result<Vec<u32>, Q8Error> {
+    let (got, want) = (words.len(), packed_words(k, n));
+    if got != want {
+        return Err(Q8Error::WrongWords { got, want });
+    }
+    let (codes, scales) = words.split_at(code_words(k, n));
+    let (each, blocks) = (padded_k(k) / 4, padded_k(k) / BLOCK);
+    let output = |&i: &usize| codes[i * each..(i + 1) * each].iter().copied();
+    let mut out: Vec<u32> = order.iter().flat_map(output).collect();
+    out.resize(packed_words(k, order.len()), 0);
+    let places = order.iter().flat_map(|i| i * blocks..(i + 1) * blocks);
+    for (to, from) in places.enumerate() {
+        let scale = scales[from / 2] >> (16 * (from % 2)) & 0xffff;
+        out[order.len() * each + to / 2] |= scale << (16 * (to % 2));
+    }
+    Ok(out)
+}
+
 /// Bound on `|v - dequantize(quantize(v))|` for any element of a block whose
 /// largest magnitude is `amax` (see the [module docs](self)).
 pub fn max_round_trip_error(amax: f32) -> f32 {
@@ -897,5 +927,25 @@ mod tests {
         let want = quantize(&transpose(&data, 3, 40), 40, 3).unwrap_err();
         assert_eq!(quantize_rows(&data, 3, 40).unwrap_err(), want);
         assert!(matches!(want, Q8Error::OutOfF16Range { block: 5, .. }));
+    }
+
+    #[test]
+    fn picked_outputs_are_those_of_the_whole_weight() {
+        for k in [64usize, 96, 40] {
+            let n = 5;
+            let data: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * (1 + i % n) as f32)
+                .collect();
+            let order = [4, 0, 0, 3, 1];
+            let words = quantize(&data, k, n).unwrap();
+            let got = pick_outputs(&words, (k, n), &order).unwrap();
+            let (all, got) = (dequantize(&words, k, n), dequantize(&got, k, order.len()));
+            for (at, &from) in order.iter().enumerate() {
+                for row in 0..k {
+                    let want = all[row * n + from];
+                    assert_eq!(got[row * order.len() + at].to_bits(), want.to_bits());
+                }
+            }
+        }
     }
 }

@@ -240,7 +240,6 @@ impl Sequence {
 
     /// The places of its state as a whole, for a model that has one: that of the state, and
     /// that for what a step makes of it.
-    #[cfg(test)]
     pub(super) fn states(&self) -> Option<[u32; 2]> {
         self.states
     }

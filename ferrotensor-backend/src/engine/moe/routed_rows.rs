@@ -207,6 +207,9 @@ impl ComputeEngine {
     ) -> Result<(), String> {
         picks.check(slots)?;
         max_rows_per_chunk(ctx, picks.each(), slots.hidden, slots.inter)?;
+        // The kernels without cooperative matrices take the most workgroups for a width.
+        let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension;
+        expert_rows_groups(slots, 1, false, max_wg)?;
         self.moe_rows_kernels(ctx)?;
         self.pick_kernels(ctx).map(|_| ())
     }

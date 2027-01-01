@@ -134,6 +134,7 @@ impl Conversations {
         let step = Step {
             cache: &self.cache,
             groups: &self.rows(&parts, true, |group| groups.contains(&group))?,
+            states: None,
             positions: &positions,
         };
         no_grad(|| drafter.draft_step(engine, &last, step))

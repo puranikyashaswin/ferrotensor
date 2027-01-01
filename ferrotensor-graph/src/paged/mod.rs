@@ -8,6 +8,10 @@
 //! sequences, and [`keep`](Conversations::keep) leaves the state of a
 //! sequence for the prompts to come. It works for every model that is a
 //! [`PagedModel`].
+//!
+//! A layer whose output depends on one state of the whole sequence, which every token
+//! changes, has such a state for each sequence beside the pages ([`StateShape`]). The
+//! tokens of a step over such layers have to be taken all or not at all.
 
 mod book;
 mod draft;
@@ -20,10 +24,16 @@ use layout::Layout;
 
 use crate::KVCacheLayer;
 use ferrotensor_autograd::{no_grad, Tensor};
-use ferrotensor_backend::{ComputeEngine, DType, PagedRows, UnifiedTensor, WgpuContext, PAGE};
+use ferrotensor_backend::{
+    ComputeEngine, DType, PagedRows, StateRows, StateSpan, UnifiedTensor, WgpuContext, PAGE,
+};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
+
+/// The states of whole sequences that a conversation keeps beside its running one, when
+/// the memory is divided: those at the ends of its last prompts and of its last reply.
+const USUAL_STATES: usize = 3;
 
 /// What the attention of a layer needs from its cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +54,6 @@ pub struct LayerShape {
     /// Optional auxiliary `f32` values stored per 128-token page alongside K and V;
     /// `0` when unused.
     pub page_aux_f32: usize,
-    /// Number of tokens represented by one auxiliary group inside a page;
-    /// `0` when `page_aux_f32 == 0`.
-    pub aux_group_tokens: usize,
 }
 
 impl LayerShape {
@@ -66,6 +73,13 @@ impl LayerShape {
     }
 }
 
+/// What a layer keeps of a sequence as a whole: two tensors that every token changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateShape {
+    /// The f32 values of each.
+    pub values: [usize; 2],
+}
+
 /// A model that can run rows of many sequences in one step.
 pub trait PagedModel {
     /// The device the model's layers and logits run on.
@@ -76,6 +90,12 @@ pub trait PagedModel {
     /// # Errors
     /// A sentence about what the model has that such a step does not support.
     fn layer_shapes(&self) -> Result<Vec<LayerShape>, String>;
+
+    /// The layers that keep a state of a sequence as a whole, in order. They are none of
+    /// those of [`layer_shapes`](Self::layer_shapes), and both are counted from 0.
+    fn state_shapes(&self) -> Vec<StateShape> {
+        Vec::new()
+    }
 
     /// The logits of the rows `outputs` of a step whose tokens are `ids`
     /// (`[outputs.len(), vocab]` or `[1, outputs.len(), vocab]`; ignored when
@@ -132,6 +152,8 @@ pub struct Step<'a> {
     cache: &'a PagedCache,
     /// The rows as the layers of each group see them, for the groups that run.
     groups: &'a [Option<PagedRows>],
+    /// Which rows belong to which state, for a model whose layers keep one.
+    states: Option<&'a StateRows>,
     /// The position of every row in its sequence.
     pub positions: &'a [u32],
 }
@@ -147,7 +169,28 @@ pub struct LayerStep<'a> {
     pub aux: Option<&'a UnifiedTensor>,
 }
 
+/// The rows of a step for a layer that keeps a state of every sequence as a whole.
+#[derive(Clone, Copy)]
+pub struct StateStep<'a> {
+    /// Which rows belong to which sequence, and the places of their states.
+    pub rows: &'a StateRows,
+    /// The two tensors of the layer, each with the values of every place.
+    pub state: &'a [UnifiedTensor; 2],
+}
+
 impl<'a> Step<'a> {
+    /// What layer `layer` of those that keep a state sees of the step.
+    ///
+    /// # Errors
+    /// When the step is a pass of a draft head, which has no states.
+    pub fn state(&self, layer: usize) -> Result<StateStep<'a>, String> {
+        let state = self.cache.states.tensors.get(layer);
+        let (Some(rows), Some(state)) = (self.states, state) else {
+            return Err(format!("the step has no states for layer {layer}"));
+        };
+        Ok(StateStep { rows, state })
+    }
+
     /// What layer `layer` sees of the step, or `None` when the layer's group has zero
     /// rows in this step.
     #[must_use]
@@ -172,7 +215,75 @@ impl<'a> Step<'a> {
     }
 }
 
-/// The keys and values of every layer of a model, in pages.
+/// The states of whole sequences, for the layers that keep them.
+struct States {
+    shapes: Vec<StateShape>,
+    /// The two tensors of each layer, `[places, values]`.
+    tensors: Vec<[UnifiedTensor; 2]>,
+    places: usize,
+}
+
+impl States {
+    /// Bytes of a place, in all layers.
+    fn place_bytes(&self) -> u64 {
+        let values = self.shapes.iter().flat_map(|shape| shape.values);
+        4 * values.sum::<usize>() as u64
+    }
+
+    /// The most places that one binding of `limit` bytes holds of a layer's tensor.
+    fn most(&self, limit: u64) -> usize {
+        let values = self.shapes.iter().flat_map(|shape| shape.values);
+        let largest = 4 * values.max().unwrap_or(1).max(1) as u64;
+        usize::try_from(limit / largest).unwrap_or(usize::MAX)
+    }
+
+    /// Makes `places` places where that is more than there are, with what those hold. An
+    /// error leaves the states in use, with some layers grown.
+    fn grow(
+        &mut self,
+        ctx: &Arc<WgpuContext>,
+        engine: &ComputeEngine,
+        places: usize,
+    ) -> Result<(), String> {
+        if places <= self.places {
+            return Ok(());
+        }
+        for (layer, shape) in self.shapes.iter().enumerate() {
+            let old = self.tensors.get(layer);
+            if old.is_some_and(|[one, _]| one.shape[0] >= places) {
+                continue;
+            }
+            let make = |n| UnifiedTensor::empty_unpooled(ctx, &[places, n], DType::FP32);
+            let new = ctx.catch_errors(|| shape.values.map(make))?;
+            for (old, new) in old.into_iter().flatten().zip(&new) {
+                engine.copy_tensor(ctx, old, new, 0);
+            }
+            ctx.try_synchronize().map_err(|e| e.to_string())?;
+            match self.tensors.get_mut(layer) {
+                Some(old) => *old = new,
+                None => self.tensors.push(new),
+            }
+        }
+        self.places = places;
+        Ok(())
+    }
+
+    fn copy(&self, ctx: &WgpuContext, engine: &ComputeEngine, copy: StateCopy) {
+        for (tensors, shape) in self.tensors.iter().zip(&self.shapes) {
+            for (tensor, values) in tensors.iter().zip(shape.values) {
+                let bytes = 4 * values;
+                // A buffer cannot be copied into itself.
+                let state = UnifiedTensor::empty(ctx, &[values]);
+                let (from, to) = (copy.from as usize * bytes, copy.to as usize * bytes);
+                engine.copy_tensor_slice(ctx, tensor, from, &state, 0, bytes);
+                engine.copy_tensor_slice(ctx, &state, 0, tensor, to, bytes);
+            }
+        }
+    }
+}
+
+/// The keys and values of every layer of a model, in pages, and the states of the layers
+/// that keep one.
 struct PagedCache {
     ctx: Arc<WgpuContext>,
     dtype: DType,
@@ -181,13 +292,19 @@ struct PagedCache {
     pools: Vec<Vec<KVCacheLayer>>,
     /// Optional auxiliary per-page `f32` tensor for each pool, by column.
     aux_pools: Vec<Vec<Option<UnifiedTensor>>>,
+    states: States,
     #[cfg(test)]
     fail_copy: AtomicBool,
 }
 
 impl PagedCache {
-    /// A cache without pages for layers of `shapes` on `ctx`.
-    fn new(ctx: Arc<WgpuContext>, shapes: &[LayerShape], dtype: DType) -> Self {
+    /// A cache without pages for layers of `shapes` and layers that keep `states`, on `ctx`.
+    fn new(
+        ctx: Arc<WgpuContext>,
+        shapes: &[LayerShape],
+        states: Vec<StateShape>,
+        dtype: DType,
+    ) -> Self {
         let layout = Layout::new(shapes);
         Self {
             ctx,
@@ -197,14 +314,26 @@ impl PagedCache {
             #[cfg(test)]
             fail_copy: AtomicBool::new(false),
             layout,
+            states: States {
+                shapes: states,
+                tensors: Vec::new(),
+                places: 0,
+            },
         }
+    }
+
+    /// Whether the model has layers that keep a state: then the numbers for each pool have
+    /// one more at their end, for the places of the states.
+    fn has_states(&self) -> bool {
+        !self.states.shapes.is_empty()
     }
 
     /// Bytes of a page of each pool, in all its columns.
     fn page_bytes(&self) -> Vec<u64> {
         let of =
             |(shape, columns): &(LayerShape, usize)| shape.page_bytes(self.dtype) * *columns as u64;
-        self.layout.pools.iter().map(of).collect()
+        let states = self.has_states().then(|| self.states.place_bytes());
+        self.layout.pools.iter().map(of).chain(states).collect()
     }
 
     /// The most pages of each pool that one binding of the keys or values of a layer holds.
@@ -218,7 +347,8 @@ impl PagedCache {
             let page = kv_one.max(shape.aux_page_bytes()).max(1);
             usize::try_from(most / page).unwrap_or(usize::MAX)
         };
-        self.layout.pools.iter().map(of).collect()
+        let states = self.has_states().then(|| self.states.most(most));
+        self.layout.pools.iter().map(of).chain(states).collect()
     }
 
     /// Gives every pool `pages` pages where that is more than it has. A refused allocation
@@ -247,6 +377,10 @@ impl PagedCache {
         pages: &[usize],
     ) -> Result<(), (String, bool)> {
         let ctx = &self.ctx;
+        if let Some(&places) = pages.last().filter(|_| self.has_states()) {
+            let grown = self.states.grow(ctx, engine, places);
+            grown.map_err(|err| (err, false))?;
+        }
         for (((pool, aux_pool), (shape, columns)), &pages) in self
             .pools
             .iter_mut()
@@ -469,7 +603,8 @@ impl Conversations {
         if let Some(max_pos) = model.max_positions() {
             limits.context = limits.context.min(max_pos);
         }
-        let mut cache = PagedCache::new(model.device().clone(), &shapes, limits.dtype);
+        let states = model.state_shapes();
+        let mut cache = PagedCache::new(model.device().clone(), &shapes, states, limits.dtype);
         let resolved = resolve_paged_cache_dtype(
             limits.dtype,
             || {
@@ -499,9 +634,19 @@ impl Conversations {
             }
         }
         let (bytes, most) = (cache.page_bytes(), cache.most_pages());
-        let none = vec![0; bytes.len()];
-        let book = PageBook::new(&cache.layout.groups, &none, limits.chunk);
-        let divided = Layout::divide(&limits, (&bytes, &most), &none, false, |context| {
+        let mut kept = vec![0; bytes.len()];
+        let mut book = PageBook::new(&cache.layout.groups, &kept, limits.chunk);
+        let has_states = cache.has_states();
+        if let Some(states) = kept.last_mut().filter(|_| has_states) {
+            if let Some(max_states) = limits.max_states.filter(|&n| n < 2) {
+                return Err(format!(
+                    "max_states is {max_states}, and a running sequence of this model takes 2"
+                ));
+            }
+            *states = USUAL_STATES;
+            book = book.with_states();
+        }
+        let divided = Layout::divide(&limits, (&bytes, &most), &kept, has_states, |context| {
             book.need(context)
         });
         let Some((caps, context)) = divided else {
@@ -573,6 +718,8 @@ impl Conversations {
         }
         self.cache.pools.iter_mut().for_each(Vec::clear);
         self.cache.aux_pools.iter_mut().for_each(Vec::clear);
+        self.cache.states.tensors.clear();
+        self.cache.states.places = 0;
         self.cache.ctx.synchronize();
         true
     }
@@ -621,14 +768,52 @@ impl Conversations {
         let run_copy = !begin.copies.is_empty() || self.cache.fail_copy.load(Relaxed);
         #[cfg(not(test))]
         let run_copy = !begin.copies.is_empty();
-        if run_copy {
+        if run_copy || begin.state.is_some() {
             let ctx = &self.cache.ctx;
-            if let Err(err) = ctx.catch_errors(|| self.cache.copy(engine, &begin.copies)) {
+            let copy = || {
+                self.cache.copy(engine, &begin.copies);
+                self.copy_state(engine, begin.state);
+            };
+            if let Err(err) = ctx.catch_errors(copy) {
                 self.book.finish(begin.sequence);
                 return Err(self.fail_begin("paged cache page copy", err, false));
             }
         }
         Ok(begin)
+    }
+
+    fn copy_state(&self, engine: &ComputeEngine, copy: Option<StateCopy>) {
+        if let Some(copy) = copy {
+            self.cache.states.copy(&self.cache.ctx, engine, copy);
+        }
+    }
+
+    /// Which rows of a step belong to which state, for a model whose layers keep one;
+    /// `None` also for a step without rows.
+    fn state_rows(&self, parts: &[(&Sequence, usize)]) -> Result<Option<StateRows>, String> {
+        if !self.cache.has_states() || parts.iter().all(|(_, rows)| *rows == 0) {
+            return Ok(None);
+        }
+        let span = |&(sequence, rows): &(&Sequence, usize)| {
+            if !sequence.in_step() {
+                return Err(
+                    "the state of a sequence is behind its tokens: a step of this model cannot be taken in part"
+                        .to_string(),
+                );
+            }
+            let [from, to] = sequence
+                .states()
+                .ok_or_else(|| "a sequence was not begun in this cache".to_string())?;
+            let before = |n: usize| sequence.len().checked_sub(n).map(|at| sequence.ids()[at]);
+            Ok(StateSpan {
+                rows,
+                from: (!sequence.is_empty()).then_some(from),
+                to,
+                prev_tokens: [before(2), before(1)],
+            })
+        };
+        let spans = parts.iter().map(span).collect::<Result<Vec<_>, _>>()?;
+        StateRows::new(&self.cache.ctx, &spans).map(Some)
     }
 
     /// Builds [`PagedRows`] per layer group matching `runs`, using `make_spans` to collect
@@ -760,8 +945,11 @@ impl Conversations {
         }
         let rows: Vec<(&Sequence, usize)> =
             parts.iter().map(|p| (&*p.sequence, p.ids.len())).collect();
-        let groups = match self.rows(&rows, false, |_| true) {
-            Ok(groups) => groups,
+        let prepared = self
+            .rows(&rows, false, |_| true)
+            .and_then(|groups| Ok((groups, self.state_rows(&rows)?)));
+        let (groups, states) = match prepared {
+            Ok(prepared) => prepared,
             Err(err) => {
                 for part in parts.iter_mut() {
                     self.book.discard_uncommitted(part.sequence);
@@ -791,6 +979,7 @@ impl Conversations {
         let step = Step {
             cache: &self.cache,
             groups: &groups,
+            states: states.as_ref(),
             positions: &positions,
         };
         // Scope cooperative f16 overflow detection to this step via a GPU-side counter
@@ -854,14 +1043,36 @@ impl Conversations {
         Ok(())
     }
 
-    /// Keeps the pages of `sequence` for the next turn of its conversation.
-    pub fn keep(&mut self, sequence: &Sequence) {
-        let _ = self.book.keep(sequence);
+    /// Makes places for the state of a whole sequence that is to be kept, up to the part of
+    /// the memory that they may take. Without a free one an older state goes for it.
+    fn place_for_state(&mut self, engine: &ComputeEngine) {
+        let mut pages = self.book.pages();
+        let held = self.book.held().last().copied();
+        let last = pages.last_mut().zip(held.zip(self.caps.last().copied()));
+        if let Some((has, (held, cap))) = last.filter(|_| self.cache.has_states()) {
+            if held >= *has && *has < cap {
+                *has = (2 * *has).clamp(1, cap);
+                match self.cache.states.grow(&self.cache.ctx, engine, *has) {
+                    Ok(()) => self.book.grow(&pages),
+                    Err(err) => drop(self.fail_begin("growth of the kept states", err, false)),
+                }
+            }
+        }
     }
 
-    /// Keeps the pages of `sequence` as a shared prefix for other conversations.
-    pub fn keep_branch(&mut self, sequence: &Sequence) {
-        self.book.keep_branch(sequence);
+    /// Keeps the pages and the state of `sequence` for the next turn of its conversation.
+    pub fn keep(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
+        self.place_for_state(engine);
+        let copy = self.book.keep(sequence);
+        self.copy_state(engine, copy);
+    }
+
+    /// Keeps the pages and the state of `sequence` for other conversations with the same
+    /// start, at the place that [`Begin::branch`] names.
+    pub fn keep_branch(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
+        self.place_for_state(engine);
+        let copy = self.book.keep_branch(sequence);
+        self.copy_state(engine, copy);
     }
 
     /// Ends `sequence`.
@@ -875,7 +1086,7 @@ impl Conversations {
 mod tests {
     use super::{
         check_row_binding, resolve_paged_cache_dtype, CacheLimits, Conversations, LayerShape,
-        PagedModel, Part, Refused, Step, Wanted,
+        PagedCache, PagedModel, Part, Refused, Sequence, StateShape, Step, Wanted,
     };
     use ferrotensor_autograd::Tensor;
     use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext, PAGE};
@@ -1033,7 +1244,6 @@ mod tests {
                 device: 0,
                 draft: false,
                 page_aux_f32: 0,
-                aux_group_tokens: 0,
             }])
         }
 
@@ -1198,6 +1408,102 @@ mod tests {
         big_cache.finish(big_seq);
     }
 
+    /// Keeps a state and notes what each step says of the tokens before its rows.
+    struct HashingModel {
+        ctx: Arc<WgpuContext>,
+        seen: std::sync::Mutex<Vec<[Option<u32>; 2]>>,
+    }
+
+    impl PagedModel for HashingModel {
+        fn device(&self) -> &Arc<WgpuContext> {
+            &self.ctx
+        }
+
+        fn layer_shapes(&self) -> Result<Vec<LayerShape>, String> {
+            Ok(vec![LayerShape {
+                heads: 1,
+                kv_heads: 1,
+                head_dim: 8,
+                window: None,
+                device: 0,
+                draft: false,
+                page_aux_f32: 0,
+            }])
+        }
+
+        fn state_shapes(&self) -> Vec<StateShape> {
+            vec![StateShape { values: [4, 4] }]
+        }
+
+        fn forward_step(
+            &self,
+            _: &ComputeEngine,
+            ids: &[u32],
+            step: Step<'_>,
+            _: &[u32],
+        ) -> Result<Tensor, String> {
+            let spans = step.state(0)?.rows.spans();
+            let mut seen = self.seen.lock().unwrap();
+            seen.extend(spans.iter().map(|span| span.prev_tokens));
+            let out = UnifiedTensor::zeros(&self.ctx, &[ids.len(), 1]);
+            Ok(Tensor::frozen(self.ctx.clone(), out))
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_step_names_the_two_tokens_before_the_rows_of_each_sequence() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let model = HashingModel {
+            ctx,
+            seen: std::sync::Mutex::default(),
+        };
+        let limits = CacheLimits {
+            bytes: 1 << 20,
+            context: 64,
+            chunk: 64,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let mut cache = Conversations::new(&model, &engine, limits).unwrap();
+        let prompts = [[1, 2, 3, 4, 5], [11, 12, 13, 14, 15]];
+        let [mut a, mut b] = prompts.map(|p| cache.begin(&engine, &p, 8).unwrap().sequence);
+        let step = |cache: &mut Conversations, parts: &mut [(&mut Sequence, &[u32])]| {
+            let mut run: Vec<Part<'_>> = parts
+                .iter_mut()
+                .map(|(sequence, ids)| Part {
+                    sequence,
+                    ids,
+                    logits: Wanted::Last,
+                })
+                .collect();
+            cache.run(&model, &engine, &mut run).unwrap();
+            for (sequence, ids) in parts {
+                cache.advance(sequence, ids).unwrap();
+            }
+            std::mem::take(&mut *model.seen.lock().unwrap())
+        };
+        // Before the first token, after one, and after more, in either order.
+        assert_eq!(
+            step(&mut cache, &mut [(&mut a, &[1]), (&mut b, &[11, 12, 13])]),
+            [[None; 2]; 2]
+        );
+        assert_eq!(
+            step(&mut cache, &mut [(&mut b, &[14]), (&mut a, &[2, 3])]),
+            [[Some(12), Some(13)], [None, Some(1)]]
+        );
+        // The next turn of a kept sequence goes on after the tokens that it has.
+        cache.keep(&engine, &a);
+        cache.finish(a);
+        let mut a = cache.begin(&engine, &prompts[0], 8).unwrap().sequence;
+        assert_eq!(a.len(), 3);
+        assert_eq!(
+            step(&mut cache, &mut [(&mut a, &[4, 5]), (&mut b, &[15])]),
+            [[2, 3], [13, 14]].map(|two| two.map(Some))
+        );
+    }
+
     /// A model, a cache for four pages, and how many pages no buffer of the device holds.
     fn small_cache() -> (SingleLayerPagedModel, ComputeEngine, Conversations, usize) {
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
@@ -1266,6 +1572,27 @@ mod tests {
         }
         let want = model.cpu_reference(&[1, 2, 3], &[0, 1, 2], &[2]);
         assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 2e-5));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_refused_growth_of_the_states_leaves_those_in_use() {
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let engine = ComputeEngine::new(&ctx);
+        let shapes = vec![StateShape { values: [4, 2] }; 2];
+        let mut cache = PagedCache::new(Arc::clone(&ctx), &[], shapes, DType::FP32);
+        let over = (ctx.device.limits().max_buffer_size / 16 + 1) as usize;
+        for places in [0, 2, 3] {
+            if places > 0 {
+                cache.grow(&engine, &[places]).expect("a few places");
+            }
+            let refused = cache.grow(&engine, &[over]);
+            assert!(matches!(refused, Err(Refused::Failed { pages_lost, .. }) if !pages_lost));
+            let tensors = cache.states.tensors.iter().flatten();
+            let rows: Vec<usize> = tensors.map(|t| t.shape[0]).collect();
+            let layers = if places == 0 { 0 } else { 4 };
+            assert_eq!((cache.states.places, rows), (places, vec![places; layers]));
+        }
     }
 
     #[test]

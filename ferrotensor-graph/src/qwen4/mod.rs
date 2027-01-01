@@ -12,6 +12,7 @@ mod expert_policy;
 mod hyper;
 mod model;
 mod ngram;
+mod paged;
 mod read_ahead;
 mod required;
 mod source;
@@ -30,6 +31,7 @@ pub use ngram::{
     ByteSlice, NgramConfig, NgramHasher, NgramPle, NgramPleWeights, NgramRows, ShardedBf16Rows,
     VecRows,
 };
+pub use paged::{Qwen4PagedModel, Qwen4PagedOptions};
 pub use required::{required_tensors, TensorSpec};
 pub use source::{DirSource, PackSource, Qwen4Source, RawExperts, SidecarSource, SourceRows};
 pub use trace::{

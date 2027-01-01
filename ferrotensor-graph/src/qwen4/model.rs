@@ -128,7 +128,7 @@ impl Default for Qwen4Options {
 
 /// What loading one expert read from the source.
 #[derive(Clone, Copy, Debug, Default)]
-struct ReadCost {
+pub(super) struct ReadCost {
     /// Bytes of expert data the source gave.
     bytes: u64,
     /// Time inside the source's read (with the host decode, for a source
@@ -138,7 +138,7 @@ struct ReadCost {
 
 /// Writes expert `expert` of layer `layer` into `slot`: the entry of the pack
 /// as it is for q4 slots, else the values decoded on the host as f16.
-fn load_expert(
+pub(super) fn load_expert(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     slots: &ExpertSlots,
@@ -544,6 +544,18 @@ struct IndexLayer {
     selected: UnifiedTensor,
 }
 
+/// The sizes of the indexer of every full-attention layer.
+pub(super) fn index_shape(config: &Qwen4Config) -> Qwen4IndexShape {
+    let ix = config.indexer;
+    Qwen4IndexShape {
+        heads: ix.heads,
+        head_dim: ix.head_dim,
+        rot_dim: config.rot_dim,
+        group: ix.group,
+        budget_groups: ix.budget / ix.group,
+    }
+}
+
 impl IndexLayer {
     /// Loads the indexer under the prefix `p` and its state for `positions`
     /// tokens.
@@ -569,13 +581,7 @@ impl IndexLayer {
             super::expect_len(n, &w, ix.head_dim)?;
             Ok(UnifiedTensor::new(ctx, &w, &[ix.head_dim]))
         };
-        let shape = Qwen4IndexShape {
-            heads: ix.heads,
-            head_dim: ix.head_dim,
-            rot_dim: config.rot_dim,
-            group: ix.group,
-            budget_groups: ix.budget / ix.group,
-        };
+        let shape = index_shape(config);
         let groups = positions.div_ceil(ix.group);
         Ok(Self {
             proj,
@@ -624,6 +630,7 @@ impl IndexLayer {
                     q: &self.q,
                     krows: &self.krows,
                     keys: &self.keys,
+                    pages: None,
                     scores: &self.scores,
                     selected: &self.selected,
                     pos,
@@ -822,7 +829,7 @@ fn attention_block_noting(
 
 /// One hyper-connection of the tensors under `name`; `inject` is whether it
 /// has the combine weight (all but the final mixers).
-fn load_hc(
+pub(super) fn load_hc(
     ctx: &WgpuContext,
     source: &dyn Qwen4Source,
     config: &Qwen4Config,
@@ -1195,7 +1202,7 @@ impl Qwen4Model {
     /// The shared expert of layer prefix `p` in one slot: the 4-bit matrices of
     /// the pack as they are when it has them (a quarter of the f16 bytes),
     /// else the values decoded as f16.
-    fn build_shared(
+    pub(super) fn build_shared(
         ctx: &WgpuContext,
         config: &Qwen4Config,
         source: &dyn Qwen4Source,

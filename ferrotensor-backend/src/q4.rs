@@ -291,6 +291,38 @@ pub fn packed_words(k: usize, n: usize, group: Q4Group) -> usize {
     (nib_words(k, n, group) + groups(k, n, group)).max(1)
 }
 
+/// The words of the outputs `order` of a `[k, n]` weight, bit for bit those that `words`
+/// has for them.
+///
+/// # Errors
+/// When `words` has another length than [`packed_words`], and when an output does not have
+/// groups of its own because `k` is not a multiple of the group.
+///
+/// # Panics
+/// For an output that is not there.
+pub fn pick_outputs(
+    words: &[u32],
+    (k, n): (usize, usize),
+    group: Q4Group,
+    order: &[usize],
+) -> Result<Vec<u32>, Q4Error> {
+    let (got, want) = (words.len(), packed_words(k, n, group));
+    if got != want {
+        return Err(Q4Error::WrongWords { got, want });
+    }
+    if !k.is_multiple_of(group.0) {
+        return Err(Q4Error::UnsupportedGroup { size: group.0 });
+    }
+    let (codes, scales) = words.split_at(nib_words(k, n, group));
+    let of = |part: &[u32], each: usize| -> Vec<u32> {
+        let output = |&i: &usize| part[i * each..(i + 1) * each].iter().copied();
+        order.iter().flat_map(output).collect()
+    };
+    let mut out = of(codes, k / 8);
+    out.extend(of(scales, k / group.0));
+    Ok(out)
+}
+
 /// Bound on `|v - dequantize(quantize(v))|` for any element of a group whose
 /// real values span `mn ..= mx` (see the [module docs](self)).
 pub fn max_round_trip_error(mn: f32, mx: f32) -> f32 {
@@ -1321,5 +1353,29 @@ mod tests {
             pack_fractional(&[], &[], &[], huge, huge, group),
             Err(Q4Error::WrongPacked { .. })
         ));
+    }
+
+    #[test]
+    fn picked_outputs_are_those_of_the_whole_weight() {
+        for (k, group) in [(64usize, 64usize), (96, 32), (80, 16)] {
+            let n = 5;
+            let data: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * (1 + i % n) as f32)
+                .collect();
+            let order = [4, 0, 0, 3, 1];
+            let group = Q4Group::new(group).unwrap();
+            let words = quantize(&data, k, n, group).unwrap();
+            let got = pick_outputs(&words, (k, n), group, &order).unwrap();
+            let (all, got) = (
+                dequantize(&words, k, n, group),
+                dequantize(&got, k, order.len(), group),
+            );
+            for (at, &from) in order.iter().enumerate() {
+                for row in 0..k {
+                    let want = all[row * n + from];
+                    assert_eq!(got[row * order.len() + at].to_bits(), want.to_bits());
+                }
+            }
+        }
     }
 }

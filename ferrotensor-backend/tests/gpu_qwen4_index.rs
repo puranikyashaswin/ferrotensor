@@ -14,7 +14,7 @@ mod gpu_lock;
 
 use ferrotensor_backend::{
     qwen4_index_rope, qwen4_rope_table, ComputeEngine, Qwen4AttnArgs, Qwen4AttnShape,
-    Qwen4IndexArgs, Qwen4IndexShape, UnifiedTensor, WgpuContext,
+    Qwen4IndexArgs, Qwen4IndexShape, Qwen4PageTable, UnifiedTensor, WgpuContext,
 };
 use gpu_lock::GpuLock;
 use std::sync::OnceLock;
@@ -83,28 +83,41 @@ impl Indexer {
     /// Runs the token at `pos` with the projection output `qk` and the rope
     /// rows `rope` (`[2, rot_dim]`); returns the count the call reports.
     fn step(&self, g: &Gpu, qk: &[f32], rope: &[f32], pos: usize, eps: f32) -> Option<usize> {
+        self.step_in(g, (&self.keys, None), qk, rope, pos, eps)
+            .unwrap()
+    }
+
+    /// [`step`](Self::step) with the keys of the complete groups in `keys`.
+    fn step_in(
+        &self,
+        g: &Gpu,
+        (keys, pages): (&UnifiedTensor, Option<&Qwen4PageTable>),
+        qk: &[f32],
+        rope: &[f32],
+        pos: usize,
+        eps: f32,
+    ) -> Result<Option<usize>, String> {
         let ctx = &g.ctx;
         let qk = UnifiedTensor::new(ctx, qk, &[qk.len()]);
         let rope = UnifiedTensor::new(ctx, rope, &[2, self.shape.rot_dim]);
-        g.engine
-            .qwen4_index(
-                ctx,
-                self.shape,
-                &Qwen4IndexArgs {
-                    qk: &qk,
-                    q_norm: &self.q_norm,
-                    k_norm: &self.k_norm,
-                    rope: &rope,
-                    q: &self.q,
-                    krows: &self.krows,
-                    keys: &self.keys,
-                    scores: &self.scores,
-                    selected: &self.selected,
-                    pos,
-                    eps,
-                },
-            )
-            .unwrap()
+        g.engine.qwen4_index(
+            ctx,
+            self.shape,
+            &Qwen4IndexArgs {
+                qk: &qk,
+                q_norm: &self.q_norm,
+                k_norm: &self.k_norm,
+                rope: &rope,
+                q: &self.q,
+                krows: &self.krows,
+                keys,
+                pages,
+                scores: &self.scores,
+                selected: &self.selected,
+                pos,
+                eps,
+            },
+        )
     }
 
     fn read(&self, g: &Gpu, t: &UnifiedTensor) -> Vec<f32> {
@@ -430,6 +443,46 @@ fn the_selection_matches_the_f64_rule_on_a_small_shape() {
     );
 }
 
+/// A group with a value that is no number is kept before all others, in the loop that
+/// scores up to 32 heads and in the one for more.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_key_that_is_no_number_is_kept() {
+    let (_lock, g) = gpu();
+    for heads in [3, 40] {
+        let shape = Qwen4IndexShape {
+            heads,
+            head_dim: 4,
+            rot_dim: 2,
+            group: 2,
+            budget_groups: 2,
+        };
+        let mut rng = Rng(5);
+        let ix = Indexer::new(g, shape, 12, &[0.0; 4], &[0.0; 4]);
+        let mut choices = 0;
+        for pos in 0..12 {
+            // The queries like the first two groups best.
+            let mut tokens = vec![1.0; (heads + 1) * 4];
+            if pos >= 4 {
+                tokens[heads * 4..].copy_from_slice(&rng.vec(4, 0.5));
+            }
+            if pos == 7 {
+                tokens[heads * 4 + 1] = f32::NAN;
+            }
+            let count = ix.step(g, &tokens, &IDENTITY_ROPE, pos, 0.0);
+            if let Some(count) = count.filter(|_| pos >= 7) {
+                let kept = ix.kept(g, count);
+                assert_eq!(kept[..4], [0, 1, 6, 7], "{heads} heads, token {pos}");
+                choices += 1;
+            }
+        }
+        assert_eq!(
+            choices, 5,
+            "{heads} heads: one choice for each token from 7 on"
+        );
+    }
+}
+
 /// The attention over a list of keys.
 const ATTN: Qwen4AttnShape = Qwen4AttnShape {
     heads: 2,
@@ -648,4 +701,86 @@ fn a_list_the_attention_cannot_use_is_refused() {
         .qwen4_attention_selected(ctx, ATTN, &args, &short, 2)
         .unwrap_err();
     assert!(error.contains("at least 2 positions"), "{error}");
+}
+
+/// Three sequences whose groups lie in pages of one tensor, in no order and with turns taken
+/// token by token, keep the positions that each keeps alone.
+#[test]
+#[ignore = "needs a GPU"]
+fn sequences_in_shared_pages_keep_what_each_keeps_alone() {
+    use ferrotensor_backend::PAGE;
+    let (_lock, g) = gpu();
+    let shape = Qwen4IndexShape {
+        heads: 4,
+        head_dim: 128,
+        rot_dim: 64,
+        group: 4,
+        budget_groups: 32,
+    };
+    let page_groups = PAGE / shape.group;
+    let mut rng = Rng(123);
+    let q_w = rng.vec(shape.head_dim, 0.5);
+    let k_w = rng.vec(shape.head_dim, 0.5);
+    let keys = UnifiedTensor::zeros(&g.ctx, &[7, page_groups, shape.head_dim]);
+    let lens = [2 * PAGE + 45, PAGE + 9, 2 * PAGE - 1];
+    let pages: [&[u32]; 3] = [&[3, 0, 6], &[5, 1], &[4, 2]];
+    let tables = pages.map(|p| Qwen4PageTable::new(&g.ctx, p).unwrap());
+    let alone = lens.map(|n| Indexer::new(g, shape, n, &q_w, &k_w));
+    let paged = lens.map(|n| Indexer::new(g, shape, n, &q_w, &k_w));
+    let mut selected = 0;
+    for pos in 0..lens[0] {
+        for s in (0..3).filter(|&s| pos < lens[s]) {
+            let qk = rng.vec((shape.heads + 1) * shape.head_dim, 2.0);
+            let rope = qwen4_index_rope(1.0e7, shape.rot_dim, pos, shape.group);
+            let want = alone[s].step(g, &qk, &rope, pos, 1e-6);
+            let got = paged[s]
+                .step_in(g, (&keys, Some(&tables[s])), &qk, &rope, pos, 1e-6)
+                .unwrap();
+            assert_eq!(got, want, "sequence {s}, token {pos}");
+            if let Some(count) = want {
+                selected += 1;
+                let (got, want) = (paged[s].kept(g, count), alone[s].kept(g, count));
+                assert_eq!(got, want, "sequence {s}, token {pos}");
+            }
+        }
+    }
+    assert!(selected > 200, "only {selected} tokens chose their keys");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_page_table_that_does_not_fit_the_keys_is_refused() {
+    use ferrotensor_backend::PAGE;
+    let (_lock, g) = gpu();
+    let shape = Qwen4IndexShape {
+        heads: 1,
+        head_dim: 4,
+        rot_dim: 2,
+        group: 4,
+        budget_groups: 1,
+    };
+    let refusal = |group: usize, pages: &[u32], pos: usize| {
+        let shape = Qwen4IndexShape { group, ..shape };
+        let ix = Indexer::new(g, shape, 2 * PAGE, &[0.0; 4], &[0.0; 4]);
+        let keys = UnifiedTensor::zeros(&g.ctx, &[3, PAGE / group, 4]);
+        let table = Qwen4PageTable::new(&g.ctx, pages).unwrap();
+        ix.step_in(
+            g,
+            (&keys, Some(&table)),
+            &[1.0; 8],
+            &IDENTITY_ROPE,
+            pos,
+            1e-6,
+        )
+        .err()
+    };
+    assert_eq!(refusal(4, &[2, 0], PAGE), None);
+    let says = |error: Option<String>, what: &str| {
+        let error = error.unwrap();
+        assert!(error.contains(what), "{error}");
+    };
+    says(refusal(4, &[2, 3], PAGE), "page 3 lies outside");
+    says(refusal(4, &[2], PAGE), "starts group");
+    says(refusal(3, &[2, 0], PAGE), "whole groups of 3");
+    assert!(Qwen4PageTable::new(&g.ctx, &[]).is_err());
 }

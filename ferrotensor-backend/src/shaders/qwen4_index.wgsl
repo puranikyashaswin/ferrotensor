@@ -23,7 +23,8 @@
 //                      workgroup: score of group g = sum over heads of
 //                      relu(q_h . key_g) / sqrt(head_dim); the take-th largest
 //                      score by a binary search on its bits (scores are not
-//                      negative, so the bits of an f32 order like the values);
+//                      negative, so the bits of an f32 order like the values,
+//                      and one that is no number stands above them all);
 //                      ties go to the lower group; the picked groups are
 //                      written as token positions in ascending order, then
 //                      the tokens of the open group.
@@ -36,6 +37,7 @@
 
 const QI_THREADS: u32 = 128u;
 const QI_SEL_THREADS: u32 = 256u;
+const QI_NAN_BITS: u32 = 0x7fc00000u;
 
 struct QiParams {
     // Indexer query heads and values per head (head_dim a multiple of 4,
@@ -60,7 +62,8 @@ struct QiParams {
     eps: f32,
     // 1 / sqrt(head_dim)
     scale: f32,
-    _pad0: u32,
+    // Groups per page of the key cache, 0 when it holds one sequence in order.
+    page_groups: u32,
     _pad1: u32,
     _pad2: u32,
     _pad3: u32,
@@ -83,9 +86,18 @@ struct QiParams {
 // The keys of the complete groups, [groups, head_dim].
 @group(0) @binding(7) var<storage, read_write> qi_kc: array<vec4<f32>>;
 // The score of every group of the query.
-@group(0) @binding(8) var<storage, read_write> qi_scores: array<f32>;
+@group(0) @binding(8) var<storage, read_write> qi_scores: array<u32>;
 // The positions the query keeps.
 @group(0) @binding(9) var<storage, read_write> qi_sel: array<u32>;
+// The page of the key cache for each page of the sequence.
+@group(0) @binding(10) var<storage, read> qi_pages: array<u32>;
+
+// The row of the key cache that holds group `g` of the sequence.
+fn qi_key_row(g: u32) -> u32 {
+    let per_page = qi_params.page_groups;
+    if (per_page == 0u) { return g; }
+    return qi_pages[g / per_page] * per_page + g % per_page;
+}
 
 var<workgroup> qi_row: array<f32, 256>;
 var<workgroup> qi_wrow: array<f32, 256>;
@@ -222,6 +234,18 @@ fn qi_scan(lid: u32, v: u32) -> vec2<u32> {
     return vec2<u32>(inclusive - v, total);
 }
 
+fn qi_is_nan(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// The bits of a score, in the order of the scores. A key that is no number is
+// taken, so that it is seen in what the attention gives.
+fn qi_score_bits(total: f32, spoiled: bool) -> u32 {
+    let s = total * qi_params.scale;
+    // A negative zero would come before all others.
+    return select(select(0u, bitcast<u32>(s), s > 0.0), QI_NAN_BITS, spoiled);
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
     let p = qi_params;
@@ -237,37 +261,39 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
 
     if (p.heads <= 32u) {
         for (var g = lo; g < hi; g++) {
+            let row = qi_key_row(g) * d4;
             var dots: array<f32, 32>;
             for (var h = 0u; h < p.heads; h++) {
                 dots[h] = 0.0;
             }
             for (var c = 0u; c < d4; c++) {
-                let kc = qi_kc[g * d4 + c];
+                let kc = qi_kc[row + c];
                 for (var h = 0u; h < p.heads; h++) {
                     dots[h] += dot(qi_qs[h * d4 + c], kc);
                 }
             }
             var total = 0.0;
+            var spoiled = false;
             for (var h = 0u; h < p.heads; h++) {
                 total += max(dots[h], 0.0);
+                spoiled = spoiled || qi_is_nan(dots[h]);
             }
-            let s = total * p.scale;
-            // A NaN or a negative zero would break the order of the bits.
-            qi_scores[g] = select(0.0, s, s > 0.0);
+            qi_scores[g] = qi_score_bits(total, spoiled);
         }
     } else {
         for (var g = lo; g < hi; g++) {
+            let row = qi_key_row(g) * d4;
             var total = 0.0;
+            var spoiled = false;
             for (var h = 0u; h < p.heads; h++) {
                 var dots = 0.0;
                 for (var c = 0u; c < d4; c++) {
-                    dots += dot(qi_qs[h * d4 + c], qi_kc[g * d4 + c]);
+                    dots += dot(qi_qs[h * d4 + c], qi_kc[row + c]);
                 }
                 total += max(dots, 0.0);
+                spoiled = spoiled || qi_is_nan(dots);
             }
-            let s = total * p.scale;
-            // A NaN or a negative zero would break the order of the bits.
-            qi_scores[g] = select(0.0, s, s > 0.0);
+            qi_scores[g] = qi_score_bits(total, spoiled);
         }
     }
 
@@ -277,7 +303,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
         let trial = cand | (1u << u32(bit));
         var n = 0u;
         for (var g = lo; g < hi; g++) {
-            if (bitcast<u32>(qi_scores[g]) >= trial) { n++; }
+            if (qi_scores[g] >= trial) { n++; }
         }
         if (qi_sum(lid, n) >= p.take) { cand = trial; }
     }
@@ -285,7 +311,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
     var n_gt = 0u;
     var n_eq = 0u;
     for (var g = lo; g < hi; g++) {
-        let b = bitcast<u32>(qi_scores[g]);
+        let b = qi_scores[g];
         if (b > cand) { n_gt++; } else if (b == cand) { n_eq++; }
     }
     // Fewer than `take` scores lie above the threshold; the ties fill the rest.
@@ -296,7 +322,7 @@ fn qwen4_index_select(@builtin(local_invocation_index) lid: u32) {
     var rank = qi_scan(lid, n_gt + eq_take).x;
     var seen = 0u;
     for (var g = lo; g < hi; g++) {
-        let b = bitcast<u32>(qi_scores[g]);
+        let b = qi_scores[g];
         var pick = b > cand;
         if (b == cand && seen < eq_take) {
             pick = true;
