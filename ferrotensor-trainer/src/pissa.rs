@@ -411,16 +411,25 @@ pub fn seed_for(module: &str) -> u64 {
 /// Refuses a model whose layout PiSSA does not handle.
 ///
 /// # Errors
-/// When `config` is not a supported family, is GPT-2 (it stores a projection
-/// as `[in, out]` and splits `c_attn` into three modules), is GPT-Neo
-/// (checkpoint names `transformer.h.N.attn.attention.*` differ from internal
+/// When `config` is not a supported family, is BLOOM (fused
+/// `query_key_value` and `transformer.h.N.self_attention.*` differ from
+/// internal names), is GPT-2 (it stores a projection as `[in, out]` and splits
+/// `c_attn` into three modules), is GPT-Neo (checkpoint names
+/// `transformer.h.N.attn.attention.*` differ from internal
 /// `model.layers.N.self_attn.*`), is GPT-NeoX (fused `query_key_value` and
-/// `gpt_neox.layers.N.attention.*` differ from internal names), or is OPT
+/// `gpt_neox.layers.N.attention.*` differ from internal names), is OPT
 /// (checkpoint names `model.decoder.layers.N.*` differ from internal
-/// `model.layers.N.*`).
+/// `model.layers.N.*`), or is StarCoder2 (plain two-matrix MLP `mlp.c_fc`,
+/// `mlp.c_proj` and optional biases).
 pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     let spec = family_spec(config).map_err(|e| e.to_string())?;
     match spec.architecture {
+        Architecture::Bloom => Err(
+            "--lora-init pissa does not support BLOOM checkpoints: their fused \
+             query_key_value weight and tensor names (transformer.h.N.self_attention.*) differ \
+             from the model's internal names (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
         Architecture::Gpt2 => Err(
             "--lora-init pissa does not support GPT-2 checkpoints: they store a projection as \
              [in, out] and one c_attn for q, k and v"
@@ -441,6 +450,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
         Architecture::Opt => Err(
             "--lora-init pissa does not support OPT checkpoints: their tensor names \
              (model.decoder.layers.N.*) differ from the model's internal names (model.layers.N.*)"
+                .to_string(),
+        ),
+        Architecture::Starcoder2 => Err(
+            "--lora-init pissa does not support StarCoder2 checkpoints (starcoder2): \
+             their plain two-matrix MLP (mlp.c_fc, mlp.c_proj) and optional biases are not \
+             supported"
                 .to_string(),
         ),
         Architecture::Llama | Architecture::Lfm2 => Ok(()),
@@ -1337,6 +1352,41 @@ mod tests {
         .expect("gpt_neox config");
         let e = check_family(&gpt_neox).expect_err("gpt_neox");
         assert!(e.contains("GPT-NeoX"), "{e}");
+        let bloom = config(serde_json::json!({
+            "architectures": ["BloomForCausalLM"],
+            "apply_residual_connection_post_layernorm": false,
+            "layer_norm_epsilon": 1e-05,
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_inner": null,
+            "n_layer": 2,
+            "tie_word_embeddings": true,
+            "vocab_size": 96
+        }));
+        let e = check_family(&bloom).expect_err("bloom");
+        assert!(e.contains("BLOOM"), "{e}");
+        let starcoder2 = config(serde_json::json!({
+            "architectures": ["Starcoder2ForCausalLM"],
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "max_position_embeddings": 64,
+            "mlp_type": "default",
+            "model_type": "starcoder2",
+            "norm_epsilon": 1e-5,
+            "norm_type": "layer_norm",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "rope_theta": 100000.0,
+            "sliding_window": 4,
+            "tie_word_embeddings": true,
+            "use_bias": true,
+            "vocab_size": 64
+        }));
+        let e = check_family(&starcoder2).expect_err("starcoder2");
+        assert!(e.contains("StarCoder2") && e.contains("starcoder2"), "{e}");
     }
 
     #[test]

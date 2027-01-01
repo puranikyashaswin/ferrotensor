@@ -650,6 +650,15 @@ pub fn merge_adapter(
     }
     validate_config_model_type(&config, &config_path)?;
     match config.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("bloom") => {
+            return Err(format!(
+                "{}: merge does not support BLOOM checkpoints: their tensor names \
+                 (transformer.h.N.self_attention.query_key_value.*) differ from the model's \
+                 internal names (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
         Some("gpt_neo") => {
             return Err(format!(
                 "{}: merge does not support GPT-Neo checkpoints: their tensor names \
@@ -673,6 +682,15 @@ pub fn merge_adapter(
                 "{}: merge does not support OPT checkpoints: their tensor names \
                  (model.decoder.layers.N.*) differ from the model's internal names \
                  (model.layers.N.*)",
+                config_path.display()
+            )
+            .into());
+        }
+        Some("starcoder2") => {
+            return Err(format!(
+                "{}: merge does not support StarCoder2 checkpoints (starcoder2): \
+                 their plain two-matrix MLP (mlp.c_fc, mlp.c_proj) and optional biases are not \
+                 supported",
                 config_path.display()
             )
             .into());
@@ -1187,6 +1205,84 @@ mod tests {
             err.contains("gpt_neox.layers.N.attention.query_key_value.*"),
             "{err}"
         );
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_bloom_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_bloom_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "bloom",
+                "n_embed": 16,
+                "n_head": 4,
+                "n_layer": 2,
+                "vocab_size": 32
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("BLOOM"), "{err}");
+        assert!(
+            err.contains("transformer.h.N.self_attention.query_key_value.*"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_starcoder2_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_starcoder2_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "starcoder2",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "hidden_act": "gelu_pytorch_tanh",
+                "norm_epsilon": 1e-5,
+                "rope_theta": 100000.0,
+                "sliding_window": 4,
+                "use_bias": true,
+                "tie_word_embeddings": true,
+                "norm_type": "layer_norm",
+                "mlp_type": "default",
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("StarCoder2"), "{err}");
+        assert!(err.contains("starcoder2"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

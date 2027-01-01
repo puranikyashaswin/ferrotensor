@@ -119,9 +119,9 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   fetch command, `hf download org/name` (`huggingface-cli download org/name`
   on older installs). `finetune` is the one command that runs it for you
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
-- A `config.json` whose `model_type` is not in the supported list (`gpt2`,
-  `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`, `phi3`,
-  `qwen2`, `qwen3`, `smollm3`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+- A `config.json` whose `model_type` is not in the supported list (`bloom`,
+  `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
+  `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
@@ -463,6 +463,20 @@ ignored.
   `--head-memory-mib`. `--lora` scores with an adapter.
 - Each choice is one forward pass; choices are not batched.
 
+`scripts/choices.py` makes the requests of MMLU, HellaSwag and ARC (tasks
+`mmlu`, `hellaswag`, `arc_easy` and `arc_challenge` of the harness, no
+examples) from their data files and counts the right picks: `acc` takes the
+likeliest answer, `acc_norm` the likeliest per character. The harness reports
+only `acc` for MMLU. Parquet files need `pyarrow`:
+
+```bash
+python scripts/choices.py items --task arc_easy --data test.parquet --out items.jsonl
+ferrotensor eval --model DIR --task choices --data items.jsonl --json > answers.jsonl
+python scripts/choices.py score --items items.jsonl --answers answers.jsonl
+```
+
+`--limit` takes the first questions only, for MMLU the first of each subject.
+
 ## Written answers: `eval --task generate`
 
 Writes a greedy answer to each prompt by the rules of lm-evaluation-harness
@@ -493,9 +507,8 @@ and is not trimmed.
 - These exit with 2 and name the line, before anything is written: a bad line,
   an id used twice, a prompt with no tokens, and a `max_new_tokens` that is 0 or
   leaves no room for the prompt.
-- The end tokens are those of `config.json` and the tokenizer.
-  `generation_config.json` is not read, so a model that names others only there
-  can write on where transformers stops.
+- The end tokens are those of `config.json`, `generation_config.json` and the
+  tokenizer.
 - A stop text of a special token and other text together never matches.
 - Prompts run one after another; they are not batched.
 
@@ -552,7 +565,7 @@ and says on stderr which of the six stages begins:
 - `--no-merge` stops after training. A pack file, `--train-modules` other than
   `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
   before, and one line says why no merged model is written.
-- A GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
+- A BLOOM model, a GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
   their MLP. `train` takes them.
 - A run that is stopped and continued with `--resume` ends with the same
   adapter, merged model and card as one that never stopped.
@@ -913,7 +926,7 @@ sequences) and at the highest point seen so far in the run. The rows:
 | other | Buffers created outside these phases (e.g. gradient-norm partial sums) |
 | pool slack (larger buffers) | Bytes a pooled buffer has beyond what its tensor asked for: the rounding up to a size class, or an idle buffer of a larger class (up to four times) that served the request. The rows above count what the tensors asked for |
 | total (live tensors) | The sum of the rows above, which is the bytes of the live buffers |
-| pool idle (cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Once the GPU has finished with them the pool keeps at most the cap shown; while it still runs the work recorded before they were freed, the pool keeps them above the cap so later ops can reuse them (see below) |
+| pool idle (base cap 128 MiB) | Freed buffers the pool keeps for reuse; still allocated on the GPU. Active-cycle working-set buffers stay pooled across consecutive readback cycles when shapes match; stale buffers untouched for a full cycle, completed earlier-cycle buffers on a new-cycle miss, and buffers at an explicit synchronize or caller-set cap are trimmed down to the base cap shown (see below) |
 | total held (live + pool idle) | The highest live plus pool-idle bytes of the phase, and of the run so far |
 | freed, awaiting GPU | Buffers Ferrotensor has dropped but wgpu may not have destroyed yet (see below); the highest of the phase and of the run |
 | total incl. awaiting GPU | The highest live plus pool-idle plus awaiting-GPU bytes of the phase and of the run: the closest figure to what the GPU holds |
@@ -937,13 +950,16 @@ were dropped has finished; the report counts them as awaiting GPU until
 that is known (at a later submission, or at the latest the next wait for
 the GPU).
 
-Pool overflow: dropping a buffer frees nothing until the GPU has finished
-the work recorded before the drop, so freed tensor buffers beyond the
-pool's cap are kept for reuse until then, and only then dropped (and
-destroyed at once). A later op that needs a buffer of the same size takes
-one of them instead of allocating a new one. Results are the same either
-way. Set `FERROTENSOR_POOL_OVERFLOW=0` to drop buffers beyond the cap as
-they are freed instead, e.g. to compare the two with `--memory-report`.
+Pool overflow and cycle retention: dropping a buffer frees nothing until the
+GPU has finished the work recorded before the drop, so freed tensor buffers
+beyond the base cap stay reusable while the GPU runs, and active-cycle
+working-set buffers stay pooled for the next cycle so steady-state steps reuse
+them and their cached bind groups. On a new-cycle miss, when buffers go
+untouched for a full cycle, or on an explicit synchronize, completed buffers
+are trimmed down to the base cap (128 MiB by default). Results are the same
+either way. Set `FERROTENSOR_POOL_OVERFLOW=0` to drop buffers beyond the cap
+as they are freed instead, e.g. to compare the two with `--memory-report`; a
+short micro-batch then finds no buffers of a long one to run in.
 
 With `--memory-report`, every point where the report samples (after the
 model load, before the first step and after each reported step) waits for

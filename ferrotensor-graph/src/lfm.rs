@@ -516,21 +516,26 @@ fn mlp_prefix(prefix: &str, mlp: &str) -> String {
 pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
     match arch {
         Architecture::Gpt2 => ["q_proj", "k_proj", "v_proj", "c_proj"],
-        Architecture::GptNeoX => ["q_proj", "k_proj", "v_proj", "dense"],
+        Architecture::Bloom | Architecture::GptNeoX => ["q_proj", "k_proj", "v_proj", "dense"],
         Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
-        Architecture::Llama | Architecture::Lfm2 => ["q_proj", "k_proj", "v_proj", "o_proj"],
+        Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
+            ["q_proj", "k_proj", "v_proj", "o_proj"]
+        }
     }
 }
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for GPT-2, GPT-Neo, GPT-NeoX and OPT, whose gate
-/// name is empty and unused.
+/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX, OPT and
+/// StarCoder2, whose gate name is empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
-        Architecture::Gpt2 | Architecture::GptNeo | Architecture::GptNeoX | Architecture::Opt => {
-            arch.names().mlp_proj
-        }
+        Architecture::Bloom
+        | Architecture::Gpt2
+        | Architecture::GptNeo
+        | Architecture::GptNeoX
+        | Architecture::Opt
+        | Architecture::Starcoder2 => arch.names().mlp_proj,
         Architecture::Llama | Architecture::Lfm2 => ["gate_proj", "up_proj", "down_proj"],
     }
 }
@@ -2009,6 +2014,9 @@ impl PagedModel for Lfm2Model {
                     Lfm2LayerOp::Attention(attn) if attn.rotary_dim != attn.head_dim => {
                         Err(refused("RoPE on a part of each head (rotary_pct)"))
                     }
+                    Lfm2LayerOp::Attention(attn) if attn.alibi.is_some() => {
+                        Err(refused("ALiBi position biases"))
+                    }
                     Lfm2LayerOp::Attention(attn) => Ok(attn.shape()),
                     Lfm2LayerOp::Conv(_) => {
                         Err("the model has convolution blocks, which keep no cache".to_string())
@@ -2229,5 +2237,46 @@ mod tests {
             mlp_names(Architecture::GptNeoX),
             ["", "dense_h_to_4h", "dense_4h_to_h"]
         );
+    }
+
+    #[test]
+    fn bloom_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::BLOOM_NAMES;
+        assert_eq!(
+            block_names(Architecture::Bloom),
+            [
+                BLOOM_NAMES.operator_norm,
+                BLOOM_NAMES.ffn_norm,
+                BLOOM_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::Bloom),
+            ["q_proj", "k_proj", "v_proj", "dense"]
+        );
+        assert_eq!(
+            mlp_names(Architecture::Bloom),
+            ["", "dense_h_to_4h", "dense_4h_to_h"]
+        );
+    }
+
+    #[test]
+    fn starcoder2_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::STARCODER2_NAMES;
+        assert_eq!(
+            block_names(Architecture::Starcoder2),
+            [
+                STARCODER2_NAMES.operator_norm,
+                STARCODER2_NAMES.ffn_norm,
+                STARCODER2_NAMES.mlp
+            ]
+        );
+        assert_eq!(
+            attn_names(Architecture::Starcoder2),
+            ["q_proj", "k_proj", "v_proj", "o_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::Starcoder2), ["", "c_fc", "c_proj"]);
     }
 }

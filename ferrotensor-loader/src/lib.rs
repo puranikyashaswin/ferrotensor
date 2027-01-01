@@ -289,9 +289,50 @@ pub struct Lfm2Config {
     /// Filled by [`ModelLoader::config_from_bytes`] for `gpt_neox` only.
     #[serde(skip)]
     pub attention_bias: Option<bool>,
+    /// BLOOM: whether to add the residual connection after LayerNorm (default
+    /// `false`; `true` is refused). Filled by
+    /// [`ModelLoader::config_from_bytes`] for `bloom` only.
+    #[serde(skip)]
+    pub apply_residual_connection_post_layernorm: Option<bool>,
+    /// StarCoder2: whether attention and MLP linear layers carry a bias
+    /// (default `true`). Filled by [`ModelLoader::config_from_bytes`] for
+    /// `starcoder2` only so other families ignore the key.
+    #[serde(skip)]
+    pub use_bias: Option<bool>,
+    /// StarCoder2: optional `norm_type` field found in released checkpoints
+    /// (`"layer_norm"`). Filled by [`ModelLoader::config_from_bytes`] for
+    /// `starcoder2` only.
+    #[serde(skip)]
+    pub norm_type: Option<String>,
+    /// StarCoder2: optional `mlp_type` field found in released checkpoints
+    /// (`"default"`). Filled by [`ModelLoader::config_from_bytes`] for
+    /// `starcoder2` only.
+    #[serde(skip)]
+    pub mlp_type: Option<String>,
 }
 
 impl Lfm2Config {
+    /// Adds the end tokens that the text of a `generation_config.json` names
+    /// and that [`eos_token_ids`](Self::eos_token_ids) does not hold yet.
+    ///
+    /// # Errors
+    ///
+    /// If the text is not JSON or its `eos_token_id` is no id or list of ids.
+    pub fn add_end_tokens(&mut self, generation_config: &[u8]) -> Result<(), serde_json::Error> {
+        #[derive(Deserialize)]
+        struct EndTokens {
+            #[serde(default, deserialize_with = "one_or_more_ids")]
+            eos_token_id: Vec<u32>,
+        }
+        let more: EndTokens = serde_json::from_slice(generation_config)?;
+        for id in more.eos_token_id {
+            if !self.eos_token_ids.contains(&id) {
+                self.eos_token_ids.push(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Short description of a pre-quantized checkpoint's quantization settings
     /// from `quantization` or `quantization_config`, or `None` for an
     /// unquantized checkpoint.
@@ -586,6 +627,14 @@ fn finish_config(path: &Path, mut config: LlamaConfig) -> Result<LlamaConfig, Lo
                 config.max_position_embeddings = Some(2048);
             }
         }
+        Some("bloom") => {
+            if config.intermediate_size == 0 {
+                config.intermediate_size = config.hidden_size.saturating_mul(4);
+            }
+            if config.tie_word_embeddings.is_none() {
+                config.tie_word_embeddings = Some(true);
+            }
+        }
         _ => {}
     }
     validate_config(path, &config)?;
@@ -663,6 +712,21 @@ fn parse_opt_bool(
                 format!("invalid {key}: {value} (expected a boolean)"),
             )
         }),
+    }
+}
+
+fn parse_opt_string(
+    origin: &Path,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, LoaderError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(value) => Err(json_error(
+            origin,
+            format!("invalid {key}: {value} (expected a string)"),
+        )),
     }
 }
 
@@ -755,6 +819,94 @@ fn parse_gpt_neox_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, Loa
     Ok(config)
 }
 
+/// Reads BLOOM-specific keys (`n_embed`,
+/// `apply_residual_connection_post_layernorm`) and fills the `transformers`
+/// 5.27.1 `vocab_size` default without affecting other model families.
+fn parse_bloom_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    rename_alias(origin, obj, "n_embed", "hidden_size")?;
+    if obj.get("vocab_size").is_none_or(serde_json::Value::is_null) {
+        obj.insert("vocab_size".to_string(), serde_json::json!(250_880));
+    }
+    if obj.get("n_inner").and_then(serde_json::Value::as_u64) == Some(0) {
+        return Err(json_error(
+            origin,
+            "invalid n_inner: 0 (BLOOM always uses 4 * hidden_size)",
+        ));
+    }
+    let apply_residual_connection_post_layernorm =
+        parse_opt_bool(origin, obj, "apply_residual_connection_post_layernorm")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    config.apply_residual_connection_post_layernorm = apply_residual_connection_post_layernorm;
+    Ok(config)
+}
+
+/// Reads StarCoder2-specific keys (`norm_epsilon`, `use_bias`, `norm_type`,
+/// `mlp_type`), clears an omitted `sliding_window`, and fills the
+/// `transformers` 5.27.1 defaults without affecting other model families.
+fn parse_starcoder2_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    if let Some(eps_val) = obj.remove("norm_epsilon").filter(|v| !v.is_null()) {
+        if eps_val.as_f64().is_none() {
+            return Err(json_error(
+                origin,
+                format!("invalid norm_epsilon: {eps_val} (expected a number)"),
+            ));
+        }
+        let mut has_canonical = false;
+        for other in ["norm_eps", "rms_norm_eps", "layer_norm_epsilon"] {
+            if let Some(other_val) = obj.get(other) {
+                if !json_values_equal(other_val, &eps_val) {
+                    return Err(json_error(
+                        origin,
+                        format!("norm_epsilon ({eps_val}) conflicts with {other} ({other_val})"),
+                    ));
+                }
+                has_canonical = true;
+            }
+        }
+        if !has_canonical {
+            obj.insert("norm_eps".to_string(), eps_val);
+        }
+    }
+    for (key, default) in [
+        ("vocab_size", 49_152),
+        ("hidden_size", 3_072),
+        ("intermediate_size", 12_288),
+        ("num_hidden_layers", 30),
+        ("num_attention_heads", 24),
+        ("num_key_value_heads", 2),
+        ("max_position_embeddings", 4_096),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    let has_sliding_window = obj.contains_key("sliding_window");
+    let use_bias = parse_opt_bool(origin, obj, "use_bias")?;
+    let norm_type = parse_opt_string(origin, obj, "norm_type")?;
+    let mlp_type = parse_opt_string(origin, obj, "mlp_type")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if !has_sliding_window {
+        config.sliding_window = None;
+    }
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(true);
+    }
+    config.use_bias = use_bias;
+    config.norm_type = norm_type;
+    config.mlp_type = mlp_type;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -786,12 +938,20 @@ impl ModelLoader {
     /// inconsistent; the message names `origin`.
     pub fn config_from_bytes(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
         match model_type_of_bytes(bytes).as_deref() {
+            Some("bloom") => {
+                let config = parse_bloom_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
             Some("gpt_neo") => {
                 let config = parse_gpt_neo_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             Some("gpt_neox") => {
                 let config = parse_gpt_neox_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("starcoder2") => {
+                let config = parse_starcoder2_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             _ => {}
@@ -1646,6 +1806,44 @@ mod tests {
     }
 
     #[test]
+    fn the_end_tokens_of_a_generation_config_are_added_once() {
+        let config = |ids: &str| {
+            let text = format!(
+                r#"{{"model_type": "llama", "hidden_size": 8, "intermediate_size": 16,
+                "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32, "eos_token_id": {ids}}}"#
+            );
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap()
+        };
+        // The two files of Llama-3.2-1B-Instruct, with ids that fit.
+        for (own, more, want) in [
+            (
+                "9",
+                r#"{"eos_token_id": [1, 8, 9], "top_p": 0.9}"#,
+                vec![9, 1, 8],
+            ),
+            ("null", r#"{"eos_token_id": 7}"#, vec![7]),
+            ("9", r#"{"eos_token_id": null}"#, vec![9]),
+            ("9", "{}", vec![9]),
+        ] {
+            let mut config = config(own);
+            config.add_end_tokens(more.as_bytes()).unwrap();
+            assert_eq!(config.eos_token_ids, want, "{own} and {more}");
+        }
+        for broken in [
+            "",
+            r#"{"eos_token_id": "</s>"}"#,
+            r#"{"eos_token_id": [-1]}"#,
+        ] {
+            let mut config = config("9");
+            assert!(
+                config.add_end_tokens(broken.as_bytes()).is_err(),
+                "{broken}"
+            );
+            assert_eq!(config.eos_token_ids, [9], "{broken}");
+        }
+    }
+
+    #[test]
     fn granite_multipliers_deserialize_and_default_to_none() {
         let base = r#""model_type": "granite", "hidden_size": 8, "intermediate_size": 16,
             "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32"#;
@@ -2061,5 +2259,258 @@ mod tests {
         assert_eq!(cfg.rotary_emb_base, None);
         assert_eq!(cfg.use_parallel_residual, None);
         assert_eq!(cfg.attention_bias, None);
+    }
+
+    #[test]
+    fn bloom_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.hidden_size, 64);
+        assert_eq!(cfg.intermediate_size, 256);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.vocab_size, 250_880);
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
+        assert_eq!(cfg.attention_dropout, None);
+        assert_eq!(cfg.max_position_embeddings, None);
+
+        let full = r#"{
+            "model_type": "bloom",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 100,
+            "layer_norm_epsilon": 1e-6,
+            "tie_word_embeddings": false,
+            "apply_residual_connection_post_layernorm": false,
+            "attention_dropout": 0.1,
+            "hidden_dropout": 0.2,
+            "seq_length": 2048,
+            "n_inner": null
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.hidden_size, 32);
+        assert_eq!(cfg.intermediate_size, 128);
+        assert_eq!(cfg.vocab_size, 100);
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, Some(false));
+        assert_eq!(cfg.attention_dropout, Some(0.1));
+        assert_eq!(cfg.max_position_embeddings, None);
+    }
+
+    #[test]
+    fn bloom_config_refuses_conflicts_and_bad_types() {
+        let conflict = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "hidden_size": 32,
+            "n_head": 4,
+            "n_layer": 2
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n_embed") && err.contains("hidden_size"),
+            "{err}"
+        );
+
+        let zero_inner = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2,
+            "n_inner": 0
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), zero_inner.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("n_inner"), "{err}");
+
+        let bad_post_ln = r#"{
+            "model_type": "bloom",
+            "n_embed": 64,
+            "n_head": 4,
+            "n_layer": 2,
+            "apply_residual_connection_post_layernorm": "true"
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), bad_post_ln.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("apply_residual_connection_post_layernorm"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn other_families_ignore_bloom_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "apply_residual_connection_post_layernorm": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.apply_residual_connection_post_layernorm, None);
+    }
+
+    #[test]
+    fn starcoder2_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "starcoder2"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 49_152);
+        assert_eq!(cfg.hidden_size, 3_072);
+        assert_eq!(cfg.intermediate_size, 12_288);
+        assert_eq!(cfg.num_hidden_layers, 30);
+        assert_eq!(cfg.num_attention_heads, 24);
+        assert_eq!(cfg.num_key_value_heads, Some(2));
+        assert_eq!(cfg.max_position_embeddings, Some(4_096));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.sliding_window, None);
+        assert_eq!(cfg.tie_word_embeddings, Some(true));
+        assert_eq!(cfg.hidden_act, None);
+        assert_eq!(cfg.use_bias, None);
+        assert_eq!(cfg.norm_type, None);
+        assert_eq!(cfg.mlp_type, None);
+
+        let full = r#"{
+            "model_type": "starcoder2",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 64,
+            "hidden_act": "gelu",
+            "norm_epsilon": 1e-6,
+            "rope_theta": 100000.0,
+            "sliding_window": 4,
+            "use_bias": false,
+            "tie_word_embeddings": false,
+            "norm_type": "layer_norm",
+            "mlp_type": "default"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 64);
+        assert_eq!(cfg.hidden_size, 32);
+        assert_eq!(cfg.intermediate_size, 64);
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_key_value_heads, Some(2));
+        assert_eq!(cfg.max_position_embeddings, Some(64));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu"));
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.rope_theta, Some(100_000.0));
+        assert_eq!(cfg.sliding_window, Some(4));
+        assert_eq!(cfg.use_bias, Some(false));
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+        assert_eq!(cfg.norm_type.as_deref(), Some("layer_norm"));
+        assert_eq!(cfg.mlp_type.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn starcoder2_config_refuses_conflicts_and_bad_types() {
+        let conflict_eps = r#"{
+            "model_type": "starcoder2",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "norm_epsilon": 1e-5,
+            "rms_norm_eps": 1e-6
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict_eps.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("norm_epsilon") && err.contains("rms_norm_eps"),
+            "{err}"
+        );
+
+        let equal_eps = r#"{
+            "model_type": "starcoder2",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "norm_epsilon": 1e-5,
+            "norm_eps": 0.00001
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), equal_eps.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-5);
+
+        let zero_inter = r#"{
+            "model_type": "starcoder2",
+            "intermediate_size": 0
+        }"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), zero_inter.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("intermediate_size"), "{err}");
+
+        for (field, value) in [
+            ("norm_epsilon", "\"1e-5\""),
+            ("use_bias", "1"),
+            ("norm_type", "123"),
+            ("mlp_type", "true"),
+        ] {
+            let text = format!(
+                r#"{{
+                    "model_type": "starcoder2",
+                    "{field}": {value}
+                }}"#
+            );
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn other_families_ignore_starcoder2_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "norm_epsilon": "ignored",
+            "use_bias": "ignored",
+            "norm_type": 123,
+            "mlp_type": 456
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.norm_eps, 1e-6);
+        assert_eq!(cfg.sliding_window, Some(4096));
+        assert_eq!(cfg.use_bias, None);
+        assert_eq!(cfg.norm_type, None);
+        assert_eq!(cfg.mlp_type, None);
     }
 }

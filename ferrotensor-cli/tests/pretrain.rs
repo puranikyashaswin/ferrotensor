@@ -11,7 +11,7 @@ use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
 use ferrotensor_loader::{ModelLoader, WeightsContext};
-use ferrotensor_trainer::{Dataset, GradScaler, TextDataset, Trainer};
+use ferrotensor_trainer::{Dataset, TextDataset, Trainer};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1719,9 +1719,6 @@ fn assert_muon_steps_match_the_host(run_name: &str, tied: bool, settings: HostSe
     let mut trainer = Trainer::new(reference, Box::new(optimizer), ctx.clone(), engine.clone())
         .with_clip_grad_norm(1.0)
         .with_lr_scheduler(Box::new(schedule));
-    if engine.coop_matmul_active() {
-        trainer = trainer.with_grad_scaler(GradScaler::new());
-    }
     for _ in 0..3 {
         trainer
             .train_step(&inputs, &targets, &params)
