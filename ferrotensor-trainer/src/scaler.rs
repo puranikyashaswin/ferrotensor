@@ -53,7 +53,7 @@ pub struct GradScaler {
 }
 
 /// Serialized [`GradScaler`] state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GradScalerCheckpoint {
     /// Current loss scale.
     pub scale: f32,

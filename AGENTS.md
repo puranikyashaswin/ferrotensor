@@ -539,8 +539,9 @@ accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
 attention of head size 64 with at least 32 query rows runs on them too; LoRA's
 thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
-vendor 0x10de) and off on every other adapter: Metal, DX12, software
-rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
+vendor 0x10de) and, with 8x8x8 matrices, on an Apple GPU on Metal. They are off
+on every other adapter: DX12, software rasterisers and other vendors keep the
+f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
 feature; `FERROTENSOR_EXPERIMENTAL=1` turns the kernels on for any adapter
 that offers those matrices, with no self-check; any other value of the variable
