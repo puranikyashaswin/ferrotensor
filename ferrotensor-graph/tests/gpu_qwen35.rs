@@ -18,7 +18,7 @@ mod support;
 
 use common::Gpu;
 use ferrotensor_backend::q4::Q4Group;
-use ferrotensor_backend::{q8, DType, PAGE};
+use ferrotensor_backend::{q8, DType, UnifiedTensor, PAGE};
 use ferrotensor_graph::model_builder::{BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection};
 use ferrotensor_graph::paged::{CacheLimits, Conversations, PagedModel, Part, Sequence, Wanted};
 use ferrotensor_graph::qwen35::{FeedForward, Mixer, Qwen35Model};
@@ -439,6 +439,46 @@ fn a_step_over_states_runs_again_but_is_not_taken_in_part() {
     let refused = run(&mut sequence, &ids[8..10], &mut cache);
     let err = refused.expect_err("the state has gone through 10 tokens");
     assert!(err.contains("cannot be taken in part"), "{err}");
+}
+
+/// A later prompt would go on from a state that is not there.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+fn a_state_whose_copy_was_lost_is_not_kept() {
+    let Some(dir) = dense() else {
+        return;
+    };
+    let gpu = common::gpu();
+    let (want, model) = (expected(&dir), load(&gpu, &dir, DType::FP32));
+    let mut cache = cache(&gpu, &model, DType::FP32);
+    let ids = &want.ids[0];
+    for lost in [true, false] {
+        let begun = cache.begin(&gpu.engine, ids, TOKENS).unwrap();
+        let mut sequence = begun.sequence;
+        assert!(sequence.is_empty());
+        let mut parts = [Part {
+            sequence: &mut sequence,
+            ids: &ids[..10],
+            logits: Wanted::Last,
+        }];
+        cache.run(&model, &gpu.engine, &mut parts).unwrap();
+        cache.advance(&mut sequence, &ids[..10]).unwrap();
+        gpu.ctx.flush();
+        let errors = gpu.ctx.watch_errors();
+        if lost {
+            // wgpu drops the copy with what waits in front of it.
+            let too_large = gpu.ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+            let refused = UnifiedTensor::empty_unpooled(&gpu.ctx, &[too_large], DType::FP32);
+            let out = UnifiedTensor::empty(&gpu.ctx, &[1]);
+            gpu.ctx
+                .copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 4);
+        }
+        cache.keep(&gpu.engine, &sequence);
+        assert_eq!(errors.finish().is_err(), lost);
+        cache.finish(sequence);
+    }
+    let next = cache.begin(&gpu.engine, ids, TOKENS).unwrap().sequence;
+    assert_eq!(next.len(), 10);
 }
 
 #[test]

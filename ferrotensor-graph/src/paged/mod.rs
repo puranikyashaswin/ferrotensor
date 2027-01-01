@@ -824,6 +824,24 @@ impl Conversations {
         Ok(begin)
     }
 
+    /// Makes the copy of a state that the book keeps for a later prompt, and has the book
+    /// forget it when the copy did not arrive: that prompt would go on from rubbish.
+    fn keep_state(&mut self, engine: &ComputeEngine, copy: Option<StateCopy>) {
+        let Some(to) = copy.map(|copy| copy.to) else {
+            return;
+        };
+        let ctx = Arc::clone(&self.cache.ctx);
+        let copied = ctx.catch_errors(|| {
+            self.copy_state(engine, copy);
+            ctx.flush();
+        });
+        if let Err(err) = copied {
+            log::warn!("the state of a prompt is not kept: {err}");
+            self.book.forget_state(to);
+            ctx.pool.clear();
+        }
+    }
+
     fn copy_state(&self, engine: &ComputeEngine, copy: Option<StateCopy>) {
         if let Some(copy) = copy {
             self.cache.states.copy(&self.cache.ctx, engine, copy);
@@ -1107,7 +1125,7 @@ impl Conversations {
     pub fn keep(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
         self.place_for_state(engine);
         let copy = self.book.keep(sequence);
-        self.copy_state(engine, copy);
+        self.keep_state(engine, copy);
     }
 
     /// Keeps the pages and the state of `sequence` for other conversations with the same
@@ -1115,7 +1133,7 @@ impl Conversations {
     pub fn keep_branch(&mut self, engine: &ComputeEngine, sequence: &Sequence) {
         self.place_for_state(engine);
         let copy = self.book.keep_branch(sequence);
-        self.copy_state(engine, copy);
+        self.keep_state(engine, copy);
     }
 
     /// Ends `sequence`.
