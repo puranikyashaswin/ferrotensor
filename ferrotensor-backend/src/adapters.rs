@@ -637,6 +637,13 @@ pub fn coop_default(ctx: &WgpuContext) -> CoopDefault {
     }
 }
 
+/// Whether products of few rows run with many workgroups on `ctx`'s device, as the first start
+/// timed it; `None` when no answer is kept.
+#[must_use]
+pub fn needs_many_workgroups(ctx: &WgpuContext) -> Option<bool> {
+    crate::engine::kept_many_groups(ctx)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

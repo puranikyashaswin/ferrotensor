@@ -131,6 +131,8 @@ struct TensorData {
     buffer: Arc<Buffer>,
     size_in_bytes: u64,
     pool: Option<Arc<BufferPool>>,
+    /// Creation rank of `buffer` in `pool` (0 for unpooled tensors).
+    pool_rank: u64,
     /// Counted in the context's memory tracker; `None` only while dropping.
     memory: Option<Allocation>,
     /// Evicts the buffer when the tensor owns it and drops it.
@@ -148,7 +150,18 @@ impl TensorData {
         context: &WgpuContext,
         buffer: Arc<Buffer>,
         size_in_bytes: u64,
+        shape: &[usize],
+        dtype: DType,
+    ) -> Self {
+        Self::new_with_rank(context, buffer, size_in_bytes, None, 0, shape, dtype)
+    }
+
+    fn new_with_rank(
+        context: &WgpuContext,
+        buffer: Arc<Buffer>,
+        size_in_bytes: u64,
         pool: Option<Arc<BufferPool>>,
+        pool_rank: u64,
         shape: &[usize],
         dtype: DType,
     ) -> Self {
@@ -175,6 +188,7 @@ impl TensorData {
             buffer,
             size_in_bytes,
             pool,
+            pool_rank,
             memory: Some(memory),
             bind_groups: Arc::clone(context.pool.bind_groups()),
             pins: context.pool.pins().get().cloned(),
@@ -190,7 +204,11 @@ impl Drop for TensorData {
         // (or, past its cap, as awaiting GPU).
         drop(self.memory.take());
         match &self.pool {
-            Some(pool) => pool.return_buffer(self.buffer.size(), self.buffer.clone()),
+            Some(pool) => pool.return_buffer_with_rank(
+                self.buffer.size(),
+                self.pool_rank,
+                self.buffer.clone(),
+            ),
             None => {
                 self.bind_groups.evict(&self.buffer);
                 if let Some(pins) = &self.pins {
@@ -251,7 +269,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 DType::FP32,
             )),
@@ -273,13 +290,14 @@ impl UnifiedTensor {
             "empty_with_dtype: Q4 and Q8 tensors are built with from_f32_as_q4 and from_f32_as_q8"
         );
         let size_in_bytes = (shape.iter().product::<usize>() * dtype.size_bytes()) as u64;
-        let buffer = context.pool.get(&context.device, size_in_bytes);
+        let (buffer, pool_rank) = context.pool.get_with_rank(&context.device, size_in_bytes);
         Self {
-            data: Arc::new(TensorData::new(
+            data: Arc::new(TensorData::new_with_rank(
                 context,
                 buffer,
                 size_in_bytes,
                 Some(context.pool.clone()),
+                pool_rank,
                 shape,
                 dtype,
             )),
@@ -304,7 +322,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 dtype,
             )),
@@ -328,7 +345,7 @@ impl UnifiedTensor {
             return Self::empty_unpooled(context, shape, dtype);
         };
         let buffer = Arc::new(buffer);
-        let mut data = TensorData::new(context, buffer, size_in_bytes, None, shape, dtype);
+        let mut data = TensorData::new(context, buffer, size_in_bytes, shape, dtype);
         data.host = Some(host);
         Self {
             data: Arc::new(data),
@@ -407,7 +424,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes,
-                None,
                 shape,
                 dtype,
             )),
@@ -1165,7 +1181,6 @@ impl UnifiedTensor {
                 context,
                 Arc::new(buffer),
                 size_in_bytes as u64,
-                None,
                 shape,
                 dtype,
             )),
@@ -1465,8 +1480,10 @@ impl PendingReadback {
         let start = Instant::now();
         // Not `poll_until`: work recorded after the copy may still be
         // running, and `poll_until` would mark it finished for the memory
-        // tracker and let the pool free buffers it still reads.
+        // tracker and let the pool free buffers it still reads. Advancing the
+        // pool cycle only trims buffers whose own submission already completed.
         context.poll_until_done(|| self.state.load(Ordering::Acquire) != 0)?;
+        context.release_idle_buffers_after_cycle();
         if self.state.load(Ordering::Acquire) == MAP_FAILED {
             return Err(ReadbackError::Map(wgpu::BufferAsyncError));
         }

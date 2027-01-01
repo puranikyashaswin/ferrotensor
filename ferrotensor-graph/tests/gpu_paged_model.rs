@@ -1546,6 +1546,74 @@ impl PagedModel for CountingModel<'_> {
     }
 }
 
+/// A query outside of f16 in a long part of a prompt: a card that attends such parts on
+/// cooperative matrices repeats the step without them, and the next word is the right one.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_query_outside_of_f16_still_gives_the_right_word() {
+    const DIM: usize = 64;
+    let mut weights = common::tiny_llama_weights();
+    for l in 0..LAYERS {
+        let sizes = [
+            ("q", HEADS * DIM, HIDDEN),
+            ("k", KV_HEADS * DIM, HIDDEN),
+            ("v", KV_HEADS * DIM, HIDDEN),
+            ("o", HIDDEN, HEADS * DIM),
+        ];
+        for (i, (name, rows, columns)) in sizes.into_iter().enumerate() {
+            let values = pseudo_random(rows * columns, (60 + 4 * l + i) as u64, 0.2);
+            let name = format!("model.layers.{l}.self_attn.{name}_proj.weight");
+            weights.insert(name, (vec![rows, columns], values));
+        }
+    }
+    // Only token 1 has a first channel, and the first query of layer 0 is large by it.
+    let embedding = &mut weights.get_mut("model.embed_tokens.weight").unwrap().1;
+    for (token, row) in embedding.chunks_mut(HIDDEN).enumerate() {
+        row[0] = f32::from(u8::from(token == 1));
+    }
+    let q = weights.get_mut("model.layers.0.self_attn.q_proj.weight");
+    q.unwrap().1[0] = 60_000.0;
+    let dir = common::TempDir::new("paged_query_overflow");
+    common::write_tiny_llama(dir.path(), &weights);
+    let config = dir.path().join("config.json");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["head_dim"] = DIM.into();
+    std::fs::write(&config, json.to_string()).unwrap();
+
+    let gpu = common::gpu();
+    let model = common::build_model(&gpu, dir.path(), None, true);
+    let limits = CacheLimits {
+        bytes: 16 << 20,
+        context: PAGE,
+        chunk: PAGE,
+        dtype: DType::FP16,
+        max_states: None,
+    };
+    let mut cache = Conversations::new(&model, &gpu.engine, limits).unwrap();
+    let mut prompt: Vec<u32> = ids(40, 53, VOCAB - 2).iter().map(|t| t + 2).collect();
+    prompt[7] = 1;
+    let mut sequence = cache.begin(&gpu.engine, &prompt, 8).unwrap().sequence;
+    let attends =
+        gpu.engine.flash_coop_active() && gpu.ctx.profile().attends_long_spans_on_matrices();
+    let mut part = [Part {
+        sequence: &mut sequence,
+        ids: &prompt,
+        logits: Wanted::Last,
+    }];
+    let got = cache.run(&model, &gpu.engine, &mut part).unwrap().unwrap();
+    let overflows = pollster::block_on(gpu.engine.coop_f16_overflows(&gpu.ctx)).unwrap();
+    if attends {
+        assert!(overflows > 0 && !gpu.engine.flash_coop_active());
+    }
+    gpu.engine.disable_coop();
+    let want = model.forward_last_row(&gpu.engine, &prompt, 0, None);
+    let (got, want) = (read(&gpu, &got), read(&gpu, &want));
+    assert_eq!(best(&got), best(&want));
+    assert!(rel_err(&got, &want) < 5e-3, "{}", rel_err(&got, &want));
+    cache.finish(sequence);
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn external_engine_coop_overflow_does_not_taint_next_paged_step() {

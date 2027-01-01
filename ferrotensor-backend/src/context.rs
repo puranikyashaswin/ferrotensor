@@ -7,7 +7,7 @@ use crate::kernel_timing::{
 };
 use crate::metal::{HostMemory, Pins};
 use crate::pin::{pin_from_env_value, PinHold, PinOptions, PinnedBytes, PIN_ENV};
-use crate::pool::BufferPool;
+use crate::pool::{BufferPool, TrimMode};
 use crate::profile::{GpuCounterSnapshot, GpuCounters};
 use crate::shader_checks::ShaderChecks;
 use crate::slot_memory::Lent;
@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wgpu::util::DeviceExt;
 use wgpu::{
     Adapter, BindGroup, BufferUsages, CommandEncoder, ComputePipeline, Device, Instance, Queue,
 };
@@ -63,7 +62,7 @@ pub const GPU_TIMEOUT_ENV: &str = "FERROTENSOR_GPU_TIMEOUT_SECS";
 
 /// The wait limit [`GPU_TIMEOUT_ENV`] asks for, from its `value`; `None` is
 /// no limit.
-fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
+pub(crate) fn gpu_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
     let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Some(DEFAULT_GPU_TIMEOUT);
     };
@@ -109,7 +108,7 @@ pub fn record_gpu_stall() {
 /// # Errors
 /// What `poll` returns, or [`ReadbackError::Stalled`] on expiry or after an
 /// earlier expiry.
-fn wait_until(
+pub(crate) fn wait_until(
     timeout: Option<Duration>,
     stalled: &AtomicBool,
     mut poll: impl FnMut() -> Result<(), ReadbackError>,
@@ -171,9 +170,10 @@ pub const UPLOAD_RELEASE_BYTES: u64 = 256 << 20;
 /// [`synchronize`](Self::synchronize) to wait for the GPU.
 ///
 /// After each submission, and whenever it waits for the GPU, the context
-/// drops pooled buffers above the pool's cap that the GPU has finished with
-/// and polls the device without blocking, so wgpu destroys them at once (see
-/// [`BufferPool`] on overflow).
+/// trims completed idle buffers outside the pool's active-cycle working set
+/// (or above an explicit cap / on [`synchronize`](Self::synchronize)) and polls
+/// the device without blocking so wgpu destroys them at once (see
+/// [`BufferPool`] on working-set retention and overflow).
 ///
 /// Uploads (creating a tensor from host data, or writing one) go through a
 /// host-side staging buffer that wgpu frees only after a later submission
@@ -197,11 +197,11 @@ pub struct WgpuContext {
     pub(crate) staging: Mutex<crate::staging::Staging>,
     /// Bytes uploaded since staging buffers were last released.
     staged: AtomicU64,
-    pub(crate) counters: GpuCounters,
+    pub(crate) counters: Arc<GpuCounters>,
     /// Whether kernel parameters go through immediates.
     immediates: bool,
     /// Immutable hardware capabilities and routing policy of this adapter.
-    profile: DeviceProfile,
+    pub(crate) profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].
@@ -214,11 +214,13 @@ pub struct WgpuContext {
     /// Longest wait for the GPU, from [`GPU_TIMEOUT_ENV`]; `None` is no limit.
     gpu_timeout: Option<Duration>,
     /// Set when a wait on this context ran past `gpu_timeout`; see [`wait_until`].
-    gpu_stalled: AtomicBool,
+    gpu_stalled: Arc<AtomicBool>,
     /// The spin on a second device that keeps the GPU's clock up between
     /// submissions, from [`CLOCK_HOLD_ENV`] or
     /// [`hold_gpu_clock`](Self::hold_gpu_clock).
     clock_hold: OnceLock<ClockHold>,
+    /// The first and the largest block that wgpu's allocator was told to make.
+    pub(crate) block_sizes: std::ops::Range<u64>,
 }
 
 /// Recorded work not yet submitted: the encoder, and the dispatches not yet
@@ -505,6 +507,7 @@ impl WgpuContext {
         let required_features = timing_mode
             .map_or(wgpu::Features::empty(), KernelTimingMode::features)
             | crate::adapters::optional_features(&adapter);
+        let block_sizes = crate::allocator_view::block_sizes_from_env();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Ferrotensor Device"),
@@ -514,7 +517,9 @@ impl WgpuContext {
                 // bindings), which are too small for model weights.
                 required_limits: adapter.limits(),
                 experimental_features: crate::adapters::experimental_features(required_features),
-                memory_hints: crate::allocator_view::memory_hint_from_env(),
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: block_sizes.clone(),
+                },
                 ..Default::default()
             })
             .await
@@ -522,13 +527,25 @@ impl WgpuContext {
                 adapter: adapter.get_info().name,
                 source,
             })?;
-        let pool = Arc::new(BufferPool::new(TENSOR_USAGE));
+        let counters = Arc::new(GpuCounters::default());
+        let env = |name: &str| std::env::var(name).ok();
+        let gpu_timeout = gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref());
+        let (gpu_stalled, queue) = (Arc::new(AtomicBool::new(false)), Arc::new(queue));
+        let pool = Arc::new(BufferPool::new_with_context(
+            TENSOR_USAGE,
+            Arc::clone(&counters),
+            Some(device.limits().max_buffer_size),
+            (
+                gpu_timeout,
+                Arc::clone(&gpu_stalled),
+                Some(Arc::clone(&queue)),
+            ),
+        ));
         pool.set_overflow(crate::pool::pool_overflow_from_env_value(
             std::env::var(crate::pool::POOL_OVERFLOW_ENV)
                 .ok()
                 .as_deref(),
         ));
-        let env = |name: &str| std::env::var(name).ok();
         let max_pending_ops =
             limit_from_env_value(env(PENDING_OPS_ENV).as_deref(), MAX_PENDING_OPS);
         let max_pass_dispatches =
@@ -548,21 +565,22 @@ impl WgpuContext {
             instance,
             adapter,
             device: Arc::new(device),
-            queue: Arc::new(queue),
+            queue,
             pool,
             pending: Mutex::new(Pending::default()),
             staged: AtomicU64::new(0),
-            counters: GpuCounters::default(),
+            counters,
             timer,
             max_pending_ops,
             max_pass_dispatches,
             shader_checks: ShaderChecks::from_env(),
-            gpu_timeout: gpu_timeout_from_env_value(env(GPU_TIMEOUT_ENV).as_deref()),
-            gpu_stalled: AtomicBool::new(false),
+            gpu_timeout,
+            gpu_stalled,
             staging: Mutex::default(),
             immediates,
             profile,
             clock_hold,
+            block_sizes,
         };
         if pin_from_env_value(env(PIN_ENV).as_deref()) == Some(true) {
             context.pin_buffers(PinOptions::default());
@@ -625,17 +643,38 @@ impl WgpuContext {
     }
 
     /// A storage buffer with `contents` and zeros up to a whole word.
+    #[expect(
+        clippy::expect_used,
+        reason = "a buffer made with mapped_at_creation is mapped"
+    )]
     pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
+        let size = match contents.len() {
+            0 => 0,
+            bytes => crate::memory::wgpu_buffer_size(bytes as u64),
+        };
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.filled(label, contents, TENSOR_USAGE))
-            .unwrap_or_else(|| {
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(label),
-                        contents,
-                        usage: TENSOR_USAGE,
-                    })
-            })
+        let desc = wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: size > 0,
+        };
+        let mut pinned = false;
+        let buffer = self.pool.create_with_oom_retry(&self.device, size, || {
+            let filled = pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE));
+            pinned = filled.is_some();
+            filled.unwrap_or_else(|| self.device.create_buffer(&desc))
+        });
+        // Only now, since a buffer that the GPU refused has no memory to map.
+        if desc.mapped_at_creation && !pinned {
+            buffer
+                .get_mapped_range_mut(..)
+                .expect("the buffer is mapped at its creation")
+                .slice(..contents.len())
+                .copy_from_slice(contents);
+            buffer.unmap();
+        }
+        buffer
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
@@ -657,15 +696,16 @@ impl WgpuContext {
     pub(crate) fn zeroed_buffer(&self, label: &str, bytes: u64) -> wgpu::Buffer {
         let size = crate::memory::wgpu_buffer_size(bytes);
         let pins = self.pool.pins().get();
-        pins.and_then(|pins| pins.zeroed(label, size, TENSOR_USAGE))
-            .unwrap_or_else(|| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: TENSOR_USAGE,
-                    mapped_at_creation: false,
-                })
-            })
+        let desc = wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: false,
+        };
+        self.pool.create_with_oom_retry(&self.device, size, || {
+            pins.and_then(|p| p.zeroed(label, size, TENSOR_USAGE))
+                .unwrap_or_else(|| self.device.create_buffer(&desc))
+        })
     }
 
     /// Hardware capability and dispatch-policy profile of the active GPU.
@@ -929,6 +969,10 @@ impl WgpuContext {
     /// [`ReadbackError::Stalled`] when the GPU has not finished within the
     /// wait limit, [`ReadbackError::Poll`] when wgpu fails to poll the device.
     pub fn try_synchronize(&self) -> Result<(), ReadbackError> {
+        self.try_synchronize_inner(Some(TrimMode::ToCap))
+    }
+
+    fn try_synchronize_inner(&self, trim: Option<TrimMode>) -> Result<(), ReadbackError> {
         self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
         self.staged.store(0, Ordering::Relaxed);
         self.flush();
@@ -938,15 +982,15 @@ impl WgpuContext {
         let flag = done.clone();
         self.queue
             .on_submitted_work_done(move || flag.store(true, Ordering::Release));
-        self.poll_until(|| done.load(Ordering::Acquire))
+        self.poll_until_inner(|| done.load(Ordering::Acquire), trim)
     }
 
     /// Records that `bytes` were uploaded through a staging buffer (by
     /// `create_buffer_init` or `queue.write_buffer`). Once
-    /// [`UPLOAD_RELEASE_BYTES`] have accumulated it
-    /// [`synchronize`](Self::synchronize)s, so host memory held by staging
-    /// stays bounded. [`UnifiedTensor`](crate::UnifiedTensor) calls this for
-    /// its uploads; call it after uploading through `queue` yourself.
+    /// [`UPLOAD_RELEASE_BYTES`] have accumulated it submits and waits so host
+    /// memory held by staging stays bounded without moving the pool cycle.
+    /// [`UnifiedTensor`](crate::UnifiedTensor) calls this for its uploads;
+    /// call it after uploading through `queue` yourself.
     pub fn note_upload(&self, bytes: u64) {
         self.counters
             .upload_bytes
@@ -956,7 +1000,9 @@ impl WgpuContext {
             self.counters
                 .forced_synchronizes
                 .fetch_add(1, Ordering::Relaxed);
-            self.synchronize();
+            if let Err(e) = self.try_synchronize_inner(None) {
+                log::error!("GPU synchronize failed during upload release: {e}");
+            }
         }
     }
 
@@ -982,11 +1028,21 @@ impl WgpuContext {
     /// As [`poll_until_done`](Self::poll_until_done). On error the work is
     /// not treated as finished.
     pub(crate) fn poll_until(&self, done: impl Fn() -> bool) -> Result<(), ReadbackError> {
+        self.poll_until_inner(done, Some(TrimMode::Cycle))
+    }
+
+    fn poll_until_inner(
+        &self,
+        done: impl Fn() -> bool,
+        trim: Option<TrimMode>,
+    ) -> Result<(), ReadbackError> {
         self.poll_until_done(done)?;
         // Callers wait for the last submitted work, so that poll let wgpu
         // destroy every buffer dropped before it.
         self.memory().gpu_reclaimed();
-        self.release_idle_buffers();
+        if let Some(mode) = trim {
+            self.poll_if_dropped(self.pool.trim(mode));
+        }
         if let Some(timer) = &self.timer {
             timer.collect();
         }
@@ -1037,13 +1093,14 @@ impl WgpuContext {
     /// submission, to pass to [`wait_for_submission`](Self::wait_for_submission).
     pub fn submission_mark(&self) -> u64 {
         self.flush();
+        self.pool.reset_cycle_created();
         self.memory().recording_serial().saturating_sub(1)
     }
 
     /// Submits the recorded work, then polls until submission `mark` (from
-    /// [`submission_mark`](Self::submission_mark)) has finished on the GPU
-    /// and drops the pool's idle buffers above its cap that only that work
-    /// used.
+    /// [`submission_mark`](Self::submission_mark)) has finished on the GPU,
+    /// advancing the pool cycle and trimming completed idle buffers that are
+    /// stale or above the pool cap after a shape change.
     ///
     /// Work submitted after `mark` keeps running. A trainer that never reads
     /// the GPU inside a window calls this once per micro-batch so the host
@@ -1070,7 +1127,7 @@ impl WgpuContext {
         self.flush();
         let memory = self.memory();
         self.poll_until_done(|| memory.completed_serial() >= mark)?;
-        self.release_idle_buffers();
+        self.poll_if_dropped(self.pool.trim(TrimMode::Wait));
         Ok(())
     }
 
@@ -1111,19 +1168,20 @@ impl WgpuContext {
             let tracker = memory.clone();
             self.queue
                 .on_submitted_work_done(move || tracker.gpu_completed(serial));
-            self.release_idle_buffers();
+            self.poll_if_dropped(self.pool.trim(TrimMode::Submit));
         }
     }
 
-    /// Drops pooled buffers above the cap that the GPU has finished with and,
-    /// if any, polls once without blocking so wgpu destroys them now rather
-    /// than at the next submission.
-    fn release_idle_buffers(&self) {
-        if self.pool.trim() > 0 {
+    fn poll_if_dropped(&self, dropped: usize) {
+        if dropped > 0 {
             if let Err(e) = self.poll() {
                 log::warn!("non-blocking device poll failed: {e}");
             }
         }
+    }
+
+    pub(crate) fn release_idle_buffers_after_cycle(&self) {
+        self.poll_if_dropped(self.pool.trim(TrimMode::Cycle));
     }
 
     /// Polls the device without blocking. Each poll runs wgpu's device

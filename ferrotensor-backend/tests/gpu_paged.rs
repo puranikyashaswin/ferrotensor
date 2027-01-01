@@ -214,8 +214,10 @@ fn mixed() -> (Vec<Sequence>, usize) {
         sequence(128, 1, &[3, 1]),
         sequence(0, 40, &[12]),
         sequence(383, 1, &[4, 8, 10]),
+        // Its rows see whole tiles of 64 keys.
+        sequence(300, 70, &[15, 6, 16]),
     ];
-    (sequences, 15)
+    (sequences, 17)
 }
 
 #[test]
@@ -224,6 +226,8 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
     let (_lock, g) = gpu();
     let (sequences, pages) = mixed();
     let rows: usize = sequences.iter().map(|s| s.rows).sum();
+    let coop_was_on = g.engine.flash_coop_active();
+    let has_coop = coop_was_on && g.ctx.profile().attends_long_spans_on_matrices();
     // Query heads, KV heads and head sizes of Muse Glimmer 1.5 with fewer KV heads,
     // Llama 3 and SmolLM2, and one of a small test model.
     for (shape, window, slots, most) in [
@@ -237,7 +241,13 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
         ((4, 4, 8), 0, 10_000, None),
         ((6, 2, 20), 5, 16, None),
     ] {
-        for f16 in [false, true] {
+        // Long spans once on the kernel of a page and a row, then on cooperative matrices, on a
+        // card that has them.
+        for (f16, coop) in [(false, false), (true, false), (true, true)] {
+            if coop && !has_coop {
+                continue;
+            }
+            g.engine.set_flash_coop(coop);
             let (heads, kv_heads, dim) = shape;
             let c = cache(&g.ctx, pages, shape, f16);
             let q_host = values(rows * heads * dim, 3);
@@ -252,9 +262,12 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
             )
             .unwrap();
             assert_eq!(table.len(), rows);
+            let before = g.engine.coop_dispatches();
             g.engine
                 .paged_attention_in_parts(&g.ctx, &table, &q, (&c.k, &c.v, kv_heads), &out, most)
                 .unwrap();
+            let long = coop && matches!(dim, 64 | 128) && most.is_none();
+            assert_eq!(g.engine.coop_dispatches() - before, 2 * u64::from(long));
             let got = read(&g.ctx, &out);
             let mut worst = 0f64;
             let mut row = 0;
@@ -267,21 +280,22 @@ fn attention_over_pages_matches_f64_for_rows_of_many_sequences() {
                         let err = max_abs_diff_f64(slice, &want);
                         assert!(
                             err.is_finite(),
-                            "{shape:?}, window {window}, f16 {f16}: non-finite output"
+                            "{shape:?}, window {window}, f16 {f16}, coop {coop}: non-finite output"
                         );
                         worst = worst.max(err);
                     }
                     row += 1;
                 }
             }
-            eprintln!("{shape:?}, window {window}, f16 {f16}: within {worst:.2e}");
+            eprintln!("{shape:?}, window {window}, f16 {f16}, coop {coop}: within {worst:.2e}");
             let limit = if f16 { 1e-5 } else { 1e-6 };
             assert!(
                 worst.is_finite() && worst < limit,
-                "{shape:?}, window {window}, f16 {f16}: {worst}"
+                "{shape:?}, window {window}, f16 {f16}, coop {coop}: {worst}"
             );
         }
     }
+    g.engine.set_flash_coop(coop_was_on);
 }
 
 #[test]

@@ -132,9 +132,8 @@ pub enum MatmulPath {
     /// f16 weight with a multiple of 8 columns and a K that is a multiple of
     /// 4, or against an 8-bit weight (K a multiple of 4): the weight is read
     /// once and every row of `a` is accumulated against it. `Auto` takes it
-    /// for 2 to 15 rows only when `FERROTENSOR_MULTIROW=on` was set at engine
-    /// creation (it is off by default), see [`ComputeEngine::matmul`]; [`Previous`](Self::Previous)
-    /// is the kernel it replaces.
+    /// for f16 weights on a card that needs many workgroups to be busy, and
+    /// elsewhere when `FERROTENSOR_MULTIROW=on` was set at engine creation.
     MultiRow {
         /// Output columns of a workgroup for an f32 or f16 weight: 16, 32 or
         /// 64, or `None` for the router's choice. `None` for an 8-bit
@@ -603,6 +602,7 @@ impl ComputeEngine {
 
     /// Runs `out[M, N] = alpha * op(a) @ op(b) + beta * out` with the kernel
     /// that suits the shape and `b`'s storage, trying in order: the
+    /// multi-row matvec for 2 to 16 rows (see `multirow::MultirowMode`), the
     /// cooperative-matrix kernel for f16 weights when it is turned on, the
     /// skinny kernel for f32 products with at most 64 columns, the decode
     /// `[N, K]` decode matvec for one row against a transposed f32 or f16
@@ -614,9 +614,7 @@ impl ComputeEngine {
     /// `FERROTENSOR_DECODE_MATVEC=single` was set at engine creation; see
     /// [`decode_matvec::auto_split`]), the lane kernel for 2 to 4 rows against
     /// a 4-bit weight inside a [`q4_lane_rows`](Self::q4_lane_rows) on an Apple
-    /// GPU (see q4_lanes.rs), the multi-row matvec for 2 to 15 rows
-    /// against such a weight when `FERROTENSOR_MULTIROW` is `on` (off by
-    /// default; see `multirow::routes`), the small-M kernel when
+    /// GPU (see q4_lanes.rs), the small-M kernel when
     /// [`small_m::routes`] takes the shape, a tile fits the device and the
     /// device does not skip that kernel (Metal), else
     /// [`matmul_previous`](Self::matmul_previous). Returns the small-M tile
@@ -634,6 +632,11 @@ impl ComputeEngine {
             Layout::TransposedB => Some(true),
             Layout::TransposedA => None,
         };
+        if matches!(layout, Layout::Plain)
+            && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
+        {
+            return None;
+        }
         // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
         // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
         // Q4 products, such as chunked prefill (see `q4_rows_routes`).
@@ -703,11 +706,6 @@ impl ComputeEngine {
             && self.q4_rows_routes(ctx, b, (m, k))
         {
             self.matvec_q4_rows(ctx, (m, k, n), [a, b, out]);
-            return None;
-        }
-        if matches!(layout, Layout::Plain)
-            && self.matvec_multirow_routed(ctx, (m, k, n), [a, b, out], ep)
-        {
             return None;
         }
         if let Some((transposed_b, tile)) = self.small_m_route(layout, b.dtype, (m, k, n)) {

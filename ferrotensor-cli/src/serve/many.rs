@@ -28,9 +28,18 @@ use std::time::{Duration, Instant};
 pub(super) const MANY_QUEUE_DEPTH: usize = 256;
 pub(super) const MANY_MAX_CONNECTIONS: usize = 512;
 const PROMPT_CHUNK: usize = 1024;
+/// Rows of a step that reads prompts beside replies, theirs included: whole tiles of 64 and 128.
 const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 const MIB: u64 = 1024 * 1024;
+/// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
+/// for the slower words of a reply of 500 tokens from 3,574 missing tokens on with Qwen3-8B on an
+/// L40S, and from about 4,000 where the single cache need not grow for them; from 3,069 on an H100
+/// NVL and, with 4-bit weights, from 3,066 on an A10G. Measured before the pages had attention on
+/// cooperative matrices, which makes them pay earlier.
+const SINGLE_PIECES: usize = 4;
+/// More than a driver was seen to add to the size of a buffer (16 bytes).
+const ADDED_BY_DRIVER: u64 = 64 << 10;
 const BUSY: &str = "the server is busy; try again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +87,23 @@ impl MemPlan {
     }
 }
 
+/// Bytes the allocator takes for a cache of `n` positions, of so many bytes in each layer. As many
+/// whole buffers of a size as fit share a `block`, or the half that memory the host can see gets.
+fn solo_held(layers: &[u64], block: u64, n: usize) -> u64 {
+    let of = |block: u64| {
+        let alike = layers.chunk_by(|a, b| a == b).filter(|_| n > 0);
+        let held = alike.map(|alike| {
+            let (one, buffers) = (alike[0] / 2 * n as u64, 2 * alike.len() as u64);
+            match block / (one + ADDED_BY_DRIVER) {
+                0 => buffers * one.max(block),
+                fit => buffers.div_ceil(fit) * block,
+            }
+        });
+        held.sum::<u64>()
+    };
+    of(block).max(of(block / 2))
+}
+
 /// Splits GPU memory across weights, split copies, KV pages, solo cache, pool, and reserve.
 #[expect(clippy::too_many_arguments, reason = "memory budget inputs")]
 fn plan_memory(
@@ -85,12 +111,14 @@ fn plan_memory(
     weights: u64,
     copies: u64,
     want: Option<u64>,
-    kv_tok: u64,
+    held: &dyn Fn(usize) -> u64,
     ctx: usize,
     shared: bool,
     assumed: bool,
 ) -> MemPlan {
-    let max_solo = (ctx as u64).saturating_mul(kv_tok);
+    let max_solo = held(ctx);
+    let sizes = || (0..ctx).step_by(PAGE).chain([ctx]);
+    let fits = |bytes| sizes().take_while(|&n| held(n) <= bytes).last();
     let rem = free.saturating_sub(weights + copies);
     let reserve = (768 * MIB).min(rem / 4);
     let usable = rem - reserve;
@@ -99,8 +127,8 @@ fn plan_memory(
     let kv = usable - pool;
     let p_cap = want.map_or_else(|| kv - (kv / 3).min(max_solo), |w| w.min(kv));
     let s_cap = (kv - p_cap).min(max_solo);
-    let solo_pos = s_cap.checked_div(kv_tok).unwrap_or(0) as usize;
-    let solo = (solo_pos as u64).saturating_mul(kv_tok);
+    let solo_pos = fits(s_cap).unwrap_or(0);
+    let solo = held(solo_pos);
     let pages = p_cap + u64::from(want.is_none()) * (s_cap - solo);
     MemPlan {
         weights,
@@ -110,7 +138,7 @@ fn plan_memory(
         pool,
         reserve,
         solo_pos,
-        solo_pos_without_pages: (pages + solo).checked_div(kv_tok).unwrap_or(0) as usize,
+        solo_pos_without_pages: fits(pages + solo).unwrap_or(0),
     }
 }
 
@@ -138,8 +166,11 @@ fn open_cache(
     let (sh, f16) = (model.layer_shapes()?, kv_dt == KvCacheDtype::F16);
     let (eng, g) = (&base.engine, &base.ctx);
     let ok = |s: &LayerShape| eng.kv_cache_f16_ready(g, (s.heads, s.kv_heads, s.head_dim));
-    let (copies, kv_tok) = (model.paged_split_copy_bytes(), solo_tok(&sh, f16, ok));
-    let plan = plan_memory(free, weights, copies, want, kv_tok, ctx, shared, assumed);
+    let mut layers: Vec<u64> = sh.chunks(1).map(|s| solo_tok(s, f16, ok)).collect();
+    layers.sort_unstable();
+    let (copies, block) = (model.paged_split_copy_bytes(), g.largest_block());
+    let held = |n| solo_held(&layers, block, n);
+    let plan = plan_memory(free, weights, copies, want, &held, ctx, shared, assumed);
     let (mr, mo) = step_row_limits(model, &sh, g);
     let lim = CacheLimits {
         bytes: plan.pages,
@@ -473,6 +504,8 @@ struct TestCounters {
     solo_cached_tokens: AtomicUsize,
     prefix_reused: AtomicUsize,
     handoffs: AtomicUsize,
+    /// As on a card whose cooperative attention lacks the model's heads.
+    slow: AtomicBool,
 }
 
 struct Running {
@@ -583,8 +616,9 @@ impl<'a> Floor<'a> {
             let idle = self.last_multi.is_none_or(|t| t.elapsed().as_secs() >= 1);
             let has_solo = self.solo.cache.is_some() || self.solo.planned_positions > 0;
             let front_solo = waiting.front().is_some_and(|a| a.solo_only);
-            let solo_turn =
-                running.is_empty() && ((waiting.len() == 1 && idle && has_solo) || front_solo);
+            let alone = running.is_empty() && waiting.len() == 1 && idle && has_solo;
+            let solo_turn = (running.is_empty() && front_solo)
+                || (alone && waiting.front().is_some_and(|a| self.runs_on_single(&a.ids)));
             if let Some(asked) = solo_turn.then(|| waiting.pop_front()).flatten() {
                 if let Some(handoff) = self.run_solo(asked, asks, &mut waiting)? {
                     waiting.push_front(handoff);
@@ -608,6 +642,20 @@ impl<'a> Floor<'a> {
                 Err(e) => self.give_up(&mut waiting, &mut running, &e)?,
             }
         }
+    }
+
+    /// Whether the prompt of a client that is alone runs on the single cache. Where attention runs
+    /// on 16x16 cooperative matrices, but not for the model's heads, the pages take a long
+    /// prompt in faster. What they would read again of it counts against that.
+    fn runs_on_single(&self, prompt: &[u32]) -> bool {
+        let lacks = |s: &LayerShape| self.base.engine.lacks_coop_attention(s.head_dim);
+        let slow = self.model.layer_shapes().is_ok_and(|s| s.iter().any(lacks));
+        #[cfg(test)]
+        let slow = slow || self.test.as_deref().is_some_and(|c| c.slow.load(Relaxed));
+        let here = prompt.len() - self.solo.cache.as_ref().map_or(0, |c| c.holds(prompt));
+        let pages_lack = prompt.len() - self.cache.book().kept_tokens(prompt);
+        let border = SINGLE_PIECES * self.cache.limits().chunk;
+        !slow || here <= border || 2 * here <= border + pages_lack
     }
 
     fn run_solo(
@@ -1002,7 +1050,8 @@ fn device_alive(ctx: &WgpuContext) -> bool {
 
 fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
     let cap = chunk.min(max_rows.saturating_sub(replies));
-    if replies > 0 { BESIDE_REPLIES } else { cap }.min(cap)
+    let beside = BESIDE_REPLIES - replies.min(BESIDE_REPLIES / 2);
+    if replies > 0 { beside } else { cap }.min(cap)
 }
 
 /// Greedy waterfall prefill sharing in admission order; decoding rows take 1.
@@ -1066,7 +1115,7 @@ mod tests {
             let lim = CacheLimits {
                 bytes,
                 context: 512,
-                chunk: 64,
+                chunk: 32,
                 dtype: DType::FP32,
                 max_states: None,
             };
@@ -1163,9 +1212,56 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_counts_the_blocks_of_a_single_cache() {
+        // Qwen3-8B: 36 layers of 4,096 bytes a position in f16.
+        let held = |n| solo_held(&[4096; 36], 64 * MIB, n);
+        let plan = |want| plan_memory(40 << 30, 0, 0, want, &held, 40_960, false, false);
+        let caches = plan(None).pages + plan(None).solo;
+        let (half, whole) = ((16_256, 2304 * MIB), (32_768, 4608 * MIB));
+        let sizes = [16_384, 16_385, 23_275, 32_768, 32_769];
+        for (n, planned) in sizes.into_iter().zip([half, half, half, whole, whole]) {
+            let p = plan(Some(caches - n * 147_456));
+            assert_eq!((p.solo_pos, p.solo), planned, "{n}");
+            assert!(p.total() <= 40 << 30 && p.solo <= n * 147_456);
+        }
+        // Ten buffers of 10 MiB fill four of the half blocks, of 17 MiB ten.
+        let held_by_ten = |n| solo_held(&[4096; 5], 64 * MIB, n) / MIB;
+        assert_eq!((held_by_ten(5120), held_by_ten(8704)), (128, 320));
+        for ctx in [100, 4000] {
+            let p = plan_memory(40 << 30, 0, 0, None, &held, ctx, false, false);
+            assert_eq!((p.solo_pos, p.solo_pos_without_pages), (ctx, ctx));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_single_cache_takes_no_more_than_its_plan() {
+        let (base, model) = tiny_model("blocks");
+        let tok = solo_tok(&model.layer_shapes().unwrap(), false, |_| false);
+        if base.ctx.allocator_view().is_none() {
+            assert!(!base.ctx.adapter_info().contains("Vulkan"));
+            return eprintln!("skipped: the allocator gives no report here");
+        }
+        let taken = || {
+            base.ctx.synchronize();
+            let view = base.ctx.allocator_view().unwrap();
+            view.reserved_bytes - view.empty_block_bytes
+        };
+        // First while the few weights leave the blocks small, then after they have grown.
+        for fill in [0, 24] {
+            let small = |_| UnifiedTensor::empty_unpooled(&base.ctx, &[3 << 18], DType::FP32);
+            let (_small, before) = ((0..fill).map(small).collect::<Vec<_>>(), taken());
+            let n = (34 * MIB / tok) as usize;
+            let _cache = DecodeCache::new(&base, &model, n, KvCacheDtype::F32).unwrap();
+            assert!(taken() - before <= solo_held(&[tok], base.ctx.largest_block(), n));
+        }
+    }
+
+    #[test]
     fn memory_plan_fits_budget() {
         let (g, m) = (1u64 << 30, MIB);
-        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, 192 << 10, 8192, sh, a);
+        let held = |n| n as u64 * (192 << 10);
+        let pm = |f, w, wt, sh, a| plan_memory(f, w, 576 * m, wt, &held, 8192, sh, a);
         for (f, sh) in [(8 * g, 0), (9830 * m, 1), (5000 * m, 1), (75 * g, 0)] {
             let p = pm(f, 3260 * m, None, sh != 0, false);
             assert!(p.total() <= f && p.pages > 0 && p.pool > 0 && p.reserve > 0);
@@ -1191,7 +1287,8 @@ mod tests {
     #[test]
     fn startup_notes_reflect_budget_source() {
         let g = 1_000_000_000u64;
-        let p = plan_memory(8 * g, 3 * g, 0, Some(g), 192 << 10, 4096, false, false);
+        let held = |n| n as u64 * (192 << 10);
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
         let na = p.notes(Some(8 * g), 1024, 4096, true);
         let np = p.notes(Some(8 * g), 1024, 4096, false);
         assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
@@ -1204,7 +1301,9 @@ mod tests {
     #[test]
     fn waterfall_prefill_shares_budget() {
         assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
-        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), BESIDE_REPLIES);
+        // The rows of a step are 512 with those of the replies.
+        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), 508);
+        assert_eq!(prefill_budget(300, PROMPT_CHUNK, 4096), 256);
         assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
         let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
         assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
@@ -1335,6 +1434,36 @@ mod tests {
         assert!(out.iter().all(|(s, _)| *s == 200) && content(&out[3].1) == want);
         assert!(pref.counters.prefix_reused.load(Relaxed) >= PAGE);
         assert_ne!(content(&exchange(solo.addr, &swapped, 12).1), want);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_client_alone_misses_at_most_four_pieces_in_the_single_cache() {
+        // Four pieces are 128 tokens here. The template takes 50, 33 of them after the message.
+        let ask = |s: &TestServer, n| {
+            s.counters.slow.store(n != 270, Relaxed);
+            let said = content(&exchange(s.addr, &"za".repeat(190)[..n], 12).1);
+            (said, s.counters.paged_bytes.load(Relaxed) > 0)
+        };
+        let start = |tag| start_srv(tag, 4, 16, 512, 60_000, 0);
+        let (turns, near, jump) = (start("turns"), start("near"), start("jump"));
+        // At most four are missing: nothing is there yet, all of it, and three turns on.
+        let alone = [78, 78, 173, 268, 269].map(|n| ask(&turns, n));
+        assert!(alone.iter().all(|(_, on_pages)| !on_pages));
+        // Far into the conversation too: 129 are missing, but the pages would read 286 again.
+        assert!(!ask(&turns, 365).1);
+        // Four and a token of a new prompt are missing: on the pages.
+        assert!(ask(&start("long"), 79).1);
+        // The pages would read 95 kept ones again, so 223 may be missing: four pieces and 95.
+        assert!(!ask(&near, 78).1 && !ask(&near, 268).1 && !ask(&jump, 78).1);
+        // One more: on the pages, with the same words.
+        assert_eq!(ask(&jump, 269), (alone[4].0.clone(), true));
+        assert_ne!(alone[4].0, alone[0].0);
+        // Now the pages hold more of it, but where four pieces are missing it stays there.
+        jump.counters.paged_bytes.store(0, Relaxed);
+        assert!(!ask(&jump, 173).1);
+        // 270 is asked as on any other card, where nothing changes.
+        assert!(!ask(&start("other"), 270).1);
     }
 
     #[test]

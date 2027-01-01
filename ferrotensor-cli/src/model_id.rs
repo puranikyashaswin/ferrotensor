@@ -125,7 +125,8 @@ impl ModelSource {
         Ok(())
     }
 
-    /// The model's config, checked. A pack's config comes from its tail, and
+    /// The model's config, checked, with the end tokens of its
+    /// `generation_config.json`. A pack's config comes from its tail, and
     /// every tensor of the pack has to have the shape it gives.
     ///
     /// # Errors
@@ -133,6 +134,41 @@ impl ModelSource {
     /// Exit code 2: no config, an invalid one, or a pack that disagrees with
     /// it.
     pub fn config(&self) -> Result<Lfm2Config> {
+        let mut config = self.model_config()?;
+        // Many chat models name the token that ends a turn only there. A file
+        // that cannot be read leaves the model as usable as it was without it.
+        let added = match self.generation_config() {
+            Ok(Some(text)) => config.add_end_tokens(&text).map_err(|e| e.to_string()),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = added {
+            eprintln!(
+                "warning: cannot read the end tokens in generation_config.json of {}: {e}",
+                self.path().display()
+            );
+        }
+        Ok(config)
+    }
+
+    /// The bytes of the model's `generation_config.json`, `None` without one.
+    fn generation_config(&self) -> std::result::Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Dir(dir) => {
+                let path = dir.join("generation_config.json");
+                if !path.is_file() {
+                    return Ok(None);
+                }
+                std::fs::read(path).map(Some).map_err(|e| e.to_string())
+            }
+            Self::Pack(pack) => pack
+                .blob("generation_config.json")
+                .map(|bytes| bytes.map(<[u8]>::to_vec))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn model_config(&self) -> Result<Lfm2Config> {
         match self {
             Self::Dir(dir) => {
                 let path = dir.join("config.json");
