@@ -257,7 +257,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain`, `data` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` and `eval --json` with `--task choices` or `--task generate` are the
@@ -523,6 +523,135 @@ ferrotensor eval --model DIR --task generate --data items.jsonl --json > answers
 python scripts/gsm8k.py score --test test.jsonl --answers answers.jsonl
 ```
 
+## Clean and split raw data: `data`
+
+`data` turns raw files into a training file and a held-out file that
+`finetune` and `train` read with no edit (and `train.txt` for `pretrain`), and
+counts every row it reads.
+
+```bash
+ferrotensor data raw1.jsonl raw2.json more/ --out data/ --eval-fraction 0.05 --seed 0
+ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.jsonl
+```
+
+- Input: `.jsonl` (one object a line) and `.json` (one array) with
+  `prompt`/`response`[/`system`], `instruction`[/`input`]/`output` (the
+  prompt is the instruction, then a blank line and the input when there is
+  one; a blank `instruction` is invalid even when `input` is filled),
+  `messages` (one user and one assistant turn, an optional system turn
+  first), or `text`; `.csv` (RFC 4180, UTF-8) whose first line names
+  `prompt`, `response` and an optional `system`, or `instruction`, an
+  optional `input` and `output` (in any order, no other columns; broken
+  quoting, invalid UTF-8, an empty file or another header exits with 2 and
+  names the line); `.txt` with one document a line. A folder stands for
+  every such file in it and its subfolders, in path order; hidden entries,
+  other extensions, blank `.json` files and already-visited symlinked folders
+  are left out and listed in the report as `skipped_files` (no folder is
+  followed twice). `--out` inside an input folder is refused with exit 2. A
+  UTF-8 byte order mark at the start of a file is skipped.
+- Rows with a prompt and a response are written as `train.jsonl` and
+  `eval.jsonl`, `{"prompt", "response"[, "system"]}` a line. Documents are
+  written as `train.txt` and `eval.txt`, each followed by a line feed (a
+  document keeps its own line breaks). One run takes one kind: files that
+  begin with different kinds exit with 2, and a row of the other kind inside
+  a file is invalid (`other_kind`).
+- A row stops at the first step that drops it: invalid, too short or too long
+  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate, a
+  near duplicate. There is no language filter (`dropped_language` is 0).
+- An invalid row is counted, skipped and named, and the run goes on: raw
+  data often holds a few broken lines, and stopping at the first would leave
+  a folder of raw text unusable. When no row survives, exit 2 names the
+  invalid reasons with their counts, the first file and line, and the
+  expected shape. The reasons are `not_utf8`, `not_json`, `not_an_object`,
+  `unknown_shape`, `missing_field`, `not_text` (a field that is not a
+  string), `empty` (a blank prompt, instruction, response or document),
+  `bad_conversation`, `long_conversation` (chats of more than one exchange
+  are left out; `finetune` trains on one exchange), `other_kind`,
+  `broken_text` (`U+FFFD` replacement characters or control characters other
+  than tab, line feed, carriage return and form feed `\x0c`) and
+  `wrong_columns` (a CSV row with fewer or more fields than its header). A
+  blank line is not a row; `blank_lines` counts them.
+- Exact duplicates have the same XXH64 hash of their normalised text, as in
+  DataTrove 0.11.0's exact deduplication with `simplify_text`. Rows of a
+  prompt and a response are compared on the normalised prompt and normalised
+  response with a NUL boundary between them (the system prompt is left out,
+  and moving words across the prompt/response border never collapses two
+  rows) with only whitespace collapsed: case, punctuation, accents and
+  numbers count, as `x < y` and `x > y`, or `TRUE` and `True`, are different
+  answers. Documents are compared as DataTrove compares them, in lower case,
+  with punctuation made spaces, whitespace collapsed and accents removed
+  (`TextNormConfig(norm_numbers=False)`), keeping numbers. The first row of a
+  cluster is kept.
+- Near duplicates are found by MinHash with DataTrove 0.11.0's
+  `MinhashConfig()`: the normalised text is split into words as spaCy's blank
+  English tokenizer splits it (its prefix, suffix, infix, URL and
+  special-case rules, taken from spaCy 3.8.21), five words make a shingle,
+  hashed with XXH64, 112 permutations from numpy's `RandomState(1)` make 14
+  bands of 8, and rows that share a band are joined in DataTrove's order
+  (band by band, by band value, union by size); the first row of the first
+  pair wins a tie and is kept. A text of fewer than five words has no
+  shingle and is never a near duplicate. Plain documents keep exact DataTrove
+  rules. Whenever more than a fifth (`> 20%`) of rows are dropped as near
+  duplicates, stderr prints a warning with the count and one example pair.
+
+  For prompt and response rows, a boundary token separates prompt and
+  response shingles, and 5-word shingles appearing in 8 or more kept rows are
+  ignored so shared instructions, passages and boilerplate replies do not
+  merge unrelated rows. Candidate pairs merge only when their responses and
+  full texts each share a band, at most 1 word in 20 differs across the
+  aligned prompts and responses, and any change of more than 2 words in a
+  prompt or response spans at most a quarter of the differing middle after
+  stripping common prefix and suffix words. On purpose, a row that comes back
+  eight times or more, each time with another small change, cannot be told
+  from different rows behind one instruction and is kept. Two questions about
+  the same text that differ in only one or two words and have the same answer
+  count as near duplicates while fewer than eight rows share the text; the
+  warning shows such a pair.
+- The split is seeded and row-independent: the same input, settings and seed
+  give the same bytes in every file, with any valid `--threads` (default: all
+  available CPUs, refused above the worker limit). For two or more kept rows,
+  each row goes to the held-out file independently when its seeded hash falls
+  below `--eval-fraction`, so the held-out share stays close to
+  `--eval-fraction` and a row keeps its side whenever other rows are added or
+  removed. With a single kept row, `--eval-fraction` below 0.5 writes it to
+  training and 0.5 or above is refused; any run where no row lands on the
+  training side exits with 2 and writes nothing. Kept rows are written in
+  input order.
+- `dropped.jsonl` holds one line per row that was not written: `file`,
+  `line` (or `item` in a `.json` array), `reason` (an invalid reason,
+  `too_short`, `too_long`, `exact_duplicate` or `near_duplicate`), and for a
+  duplicate `duplicate_of`: for an exact duplicate the first row with the
+  same text (which a near duplicate can drop in turn), for a near duplicate
+  the row its cluster keeps, which is written. `report.json` holds the report
+  (`--json` prints it with `seconds` and `threads`). Nothing is written when
+  an output file exists already, and nothing is left behind on an error:
+  files are written under unique per-run temporary names and placed into
+  their final paths only after all four are complete, rolling back any placed
+  file if a later move fails.
+- Limits:
+  - Chats with more than one user/assistant exchange (`messages` longer than
+    one turn pair plus optional system message) are left out as
+    `long_conversation`.
+  - Near-duplicate detection uses spaCy's blank English word splitting, which
+    splits on spaces and punctuation; in scripts without spaces between words
+    such as Chinese, Japanese and Thai, only exact duplicates are found.
+  - There is no language filter (`dropped_language` is always `0`).
+  - A `.json` array is read into memory in full, and pass 1 keeps per-row
+    hashes, band keys and thread chunk buffers in memory (plus signatures for
+    near-duplicate candidates). On a dual-socket AMD EPYC 7513 host with 32
+    threads, single-file runs on 1/4, 1/2 and full English C4 shard-00000
+    (89,079, 178,158 and 356,317 documents, 821,282,490 bytes total) took
+    3.95 s, 7.10 s and 13.34 s with peak process-tree PSS of 333 MiB,
+    388 MiB and 441 MiB. On 32 files of that same 356,317-document shard with
+    32 threads/tasks across three alternating runs, `ferrotensor data` ran in
+    13.92 s, 14.10 s and 14.48 s (median 14.10 s; peak PSS 501, 596 and
+    452 MiB, median 501 MiB) against DataTrove 0.11.0 at 157.93 s, 160.44 s
+    and 156.96 s (median 157.93 s; peak PSS 3,576, 3,624 and 3,642 MiB,
+    median 3,624 MiB): 11.2x faster with 7.2x lower PSS, and zero cluster or
+    kept-row differences across all 353,817 usable documents (2/2 exact and
+    1,190/1,190 near-duplicate clusters, 3,330 near duplicates dropped).
+
+
 ## Fine-tune in one command: `finetune`
 
 ```bash
@@ -563,9 +692,10 @@ and says on stderr which of the six stages begins:
   file, does not train on them, and measures the loss on them before and after.
   Without it (and without `--eval-data`) no rows are held out and every usable
   row (up to `--max-samples`) is trained on.
-- `--no-merge` stops after training. A pack file, `--train-modules` other than
-  `lora`, a GPT-2 model and a Phi-3 model cannot be merged: they train as
-  before, and one line says why no merged model is written.
+- `--no-merge` stops after training. A pack file and `--train-modules` other than
+  `lora` cannot be merged; `finetune` also does not merge a GPT-2 or Phi-3 model
+  (merge its saved adapter afterwards with `ferrotensor merge`). In each case it
+  trains as before, and one line says why no merged model is written.
 - A BLOOM model, a GPT-Neo model, a GPT-NeoX model and an OPT model are refused, because the plan does not model
   their MLP. `train` takes them.
 - A run that is stopped and continued with `--resume` ends with the same
@@ -590,6 +720,10 @@ and says on stderr which of the six stages begins:
   difference in percent.
 - `--memory-mib`, `--vram-mib` and `--force` are its own flags for the plan.
 - `--lite` is refused; it sets memory flags itself.
+- When fine-tuning a base model whose chat stop token was not trained during
+  pretraining, add `lm_head` to `--lora-targets` (on an NVIDIA H100 NVL with
+  base `Qwen2.5-0.5B`, 1 of 10 unseen answers stopped with the default targets
+  and 10 of 10 stopped when `lm_head` was included).
 
 On one A10G (16 November 2026, 30 steps, no memory flags) it chose 8 × 1 for
 SmolLM2-135M and 360M, and 4 × 2 for SmolLM2-1.7B, which peaked at 15,064 MiB;
@@ -1153,17 +1287,22 @@ base's f16. `chat` gave the same three greedy replies from both
 
 ## llama.cpp and Ollama: `export-gguf`
 
-`export-gguf` writes a Llama-style model directory, such as a `merge`
-output, as one GGUF version 3 file:
+`export-gguf` writes a model directory, such as a `merge` output, as one GGUF
+version 3 file. It takes `model_type` `gpt2`, `llama`, `mistral`, `phi3`, `qwen2`
+and `qwen3`:
 
 ```bash
 cargo run -p ferrotensor-cli --release -- export-gguf \
   --model ./data/models/SmolLM2-135M-sft --out ./data/SmolLM2-135M-sft.gguf
 ```
 
-To run the file in Ollama, write a `Modelfile` that holds `FROM ./model.gguf`, then
-`ollama create NAME -f Modelfile` and `ollama run NAME`. Ollama picks the chat
-template from the file (checked with Ollama 0.40.17).
+To run the file in llama.cpp, give it to `llama-server -m FILE.gguf` (it prints
+its listening port, `9931` by default in llama.cpp 1.2.0-dev; pass `--port 8080` to
+pick another) or `llama-cli -m FILE.gguf`. To run it in Ollama, write a `Modelfile`
+that holds `FROM ./model.gguf`, then `ollama create NAME -f Modelfile` and
+`ollama run NAME`. Both take the chat template from the file. A comment in front
+of it keeps Ollama from running a similar template of its own, which for SmolLM2
+has no default system message; the comment prints nothing.
 
 2-D weights are stored in f16 and 1-D tensors and norms in f32, as
 llama.cpp's converter does; `--f32` stores every tensor in f32. The tensor
@@ -1171,8 +1310,9 @@ names, the dimension order, the reordered query and key rows and the
 metadata keys follow llama.cpp's `convert_hf_to_gguf.py`. `--lora` adds an
 adapter while writing, with the same maths as `merge` (the sum is rounded
 once, to the file's type, not first to the base's). The export runs on the host and streams
-one row at a time, like `merge`. `--json` prints
-`{"out_file", "tensors", "merged"}`.
+one row at a time, like `merge` (one whole tensor at a time for `gpt2`, whose
+weights are stored transposed). `--json` prints
+`{"out_file", "tensors", "merged", "context_length"}`.
 
 `--adapter-only` (with `--lora`) writes the adapter alone, as llama.cpp's
 `convert_lora_to_gguf.py` writes one, to apply over the model's own GGUF
@@ -1192,44 +1332,100 @@ of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
 window in `config.json` does not stop it, and it carries no activation, so an
-activation other than SiLU does not either. A PiSSA adapter (trained on
+activation that llama.cpp would not run does not either. An adapter of one
+projection of a fused weight (the query, key, value, gate and up projections of
+`phi3`, and query, key and value of `gpt2`), a PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
 merged. `--json` prints `{"out_file", "tensors", "adapted"}`.
 
-`model_type` `llama`, `qwen2` and `qwen3` are written, each as the llama.cpp
-architecture of that name. A `qwen2` file also holds the query, key and value
-biases (`blk.N.attn_q.bias` and so on). A `qwen3` file also holds the per-head
-query and key norms (`blk.N.attn_q_norm.weight` and
-`blk.N.attn_k_norm.weight`) and no biases. Both keep the query and key rows in
-the Hugging Face order, which is the order llama.cpp rotates for `qwen2`. No
-`qwen3` file of this export has been run in llama.cpp yet: the tests read it
-back with their own parser.
+Each `model_type` is written as the llama.cpp architecture of that name, and
+`mistral` as `llama`, which is what llama.cpp calls it:
 
-The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of
-SmolLM or of Qwen2 (llama.cpp `gpt-2`, `smollm` and `qwen2`), or SentencePiece
-in the form of TinyLlama's `tokenizer.json`: BPE with byte fallback, no
-pre-tokenizer, and a normalizer that puts `▁` in front of the text and turns
-each space into `▁` (llama.cpp `llama`). `tokenizer.json` keeps no
-SentencePiece scores, so the export gives each token minus one more than the
-rank of the first merge that makes it; llama.cpp then merges in the order of
-the merge list, as `tokenizers` does. A Metaspace pre-tokenizer is refused: it
-leaves out the leading `▁` where llama.cpp puts one, before text that starts
-with a space and, with `prepend_scheme` `first`, after a special token. An
-existing `--out`, any other
-`model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `sliding_attention` entry in the `layer_types` of a `qwen3` config, a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
-or `qwen3` model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
-with exit code 2. The file is written to the GGUF v3 specification.
-On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
-`llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
-completion of "The capital of France is" (" Paris.") matched
-`ferrotensor generate`. That compares two tokens of one prompt. `scripts/check_gguf.sh` runs this
-comparison; the numbers are in
-[benchmarks/RESULTS.md](../benchmarks/RESULTS.md#real-hardware-run-16-november-2026).
-For Qwen2.5-0.5B-Instruct the script matched 16 tokens on each of three prompts, with
-llama.cpp at `244640b` (CPU build) and `generate` on an NVIDIA H100 NVL.
+- `llama` and `mistral`: the query and key rows are reordered for llama.cpp's
+  rotary layout. With `rope_type` `llama3` (Llama 3.1 and later) the file gets the
+  tensor `rope_freqs.weight`, the divisor of each rotary frequency.
+- `qwen2`: also the query, key and value biases (`blk.N.attn_q.bias` and so on).
+- `qwen3`: also the per-head query and key norms (`blk.N.attn_q_norm.weight` and
+  `blk.N.attn_k_norm.weight`).
+- `phi3`: the fused projections stay fused (`blk.N.attn_qkv.weight`, and
+  `blk.N.ffn_up.weight` with the gate in its first half).
+- `gpt2`: the fused `c_attn` stays fused, each projection is transposed, and all
+  biases and the learned positions are written.
+
+A model with a sliding attention window (`mistral`, `phi3`, and `qwen2` with
+`use_sliding_window`) gives a file that handles fewer tokens than the model: the
+file ends at the window, for example 2047 tokens where Phi-3-mini-4k handles 4096,
+because llama.cpp and Ollama do not apply the window and would answer differently
+beyond it. Both programs cap the context at the file's length, also when `-c` or
+`num_ctx` asks for more. `llama-server --override-kv` lifts the cap, and beyond the
+window the answers are then not the model's. The command prints both numbers,
+and `--json` has the file's length as `context_length`.
+
+The tokenizer must be byte-level BPE with the pre-tokenizer of GPT-2, of SmolLM,
+of Qwen2 or of Llama 3 (llama.cpp `gpt-2`, `smollm`, `qwen2` and `llama-bpe`), or
+SentencePiece as BPE with byte fallback (llama.cpp `llama`) in one of two forms:
+TinyLlama's, with no pre-tokenizer and a normalizer that puts `▁` in front of the
+text and turns each space into `▁`, or Mistral v0.3's, with a Metaspace
+pre-tokenizer of `prepend_scheme` `first`. `tokenizer.json` keeps no SentencePiece
+scores, so the export gives each token minus one more than the rank of the first
+merge that makes it; llama.cpp then merges in the order of the merge list, as
+`tokenizers` does. Tokens that swallow the space behind them (`rstrip`) must be
+those of Phi-3. llama.cpp knows them by the name of the model alone, so the
+export puts `Phi-3` in front of a name that does not say it.
+
+llama.cpp does not apply the NFC normalizer of the Qwen tokenizers: text with
+decomposed accents (`e` and U+0301 for `é`) gives other tokens there than in
+Ferrotensor.
+
+Refused with exit code 2, with no file left behind: an existing `--out`; any other
+`model_type` (including `bloom`, `gpt_neo`, `gpt_neox`, `granite`, `opt`, `smollm3`, and
+`lfm2`: llama.cpp's `lfm2` needs per-head query and key norms,
+which the LFM2 models that load here do not have); an activation other than the
+one llama.cpp runs (SiLU, and for `gpt2` the tanh form of GELU); `rope_type`
+`llama3` on a model other than `llama` and `mistral`, for which alone llama.cpp
+reads the tensor; a `phi3` model with `partial_rotary_factor` other than `1.0`; a `sliding_attention` entry in the `layer_types` of a `qwen3`
+config; a bias other than those above; a Metaspace pre-tokenizer of another
+`prepend_scheme`, which leaves out a leading `▁` where llama.cpp puts one; a
+`model.ignore_merges` other than llama.cpp's own (true for Llama 3, false for the
+others); an added token with `lstrip` or `single_word`; a quantized base;
+incomplete or shape-mismatched checkpoints; non-finite weights or values
+overflowing f16 (including after adding an adapter); and
+tensors without a llama.cpp name.
+
+`scripts/check_gguf.py` compares a file with Ferrotensor token by token, in
+llama.cpp, in Ollama or in both:
+
+```bash
+scripts/check_gguf.py MODEL_DIR FILE.gguf --llama-server PATH/TO/llama-server --ollama ollama
+```
+
+For each of the 20 prompts of `scripts/gguf_prompts.jsonl` (short and long text,
+code, numbers, eight scripts, emoji, white space, and conversations in the
+model's own chat template) it compares the ids of the prompt and then 64 greedy
+ids. Where an id differs it compares the log-probabilities of both programs: a
+step whose two candidates lie within twice the difference of the programs, itself
+at most 1e-2, is a near tie, which is reported and passes. Everything else is a
+mismatch and exit code 1, and so is a difference above 0.2 where all ids agree. Ferrotensor's ids come from the example `greedy_ids`,
+which decodes as `generate` does and needs a graphics card for a real model;
+`--reference FILE` takes ids that it wrote on another machine.
+
+What it cannot see: a setting that is slightly wrong, moves no greedy id and
+little else. On an AMD EPYC 7513 32-core CPU with llama.cpp 1.2.0-dev (CPU
+build), a SmolLM2-135M file with a norm epsilon of 1e-6 in place of 1e-5
+passes it, with a largest difference of 0.08 (0.03 for the right file).
+
+Nine models across all six exported families were checked with
+`scripts/check_gguf.py` on an AMD EPYC 7513 32-core CPU against CPU builds of
+llama.cpp 1.2.0-dev (`7b923e60`) and Ollama 0.40.26 (all 20
+prompts matched in both programs, except one near tie on SmolLM2, prompt 14,
+token 13): `SmolLM2-135M-Instruct` (`llama`),
+`Llama-3.2-1B-Instruct` (`llama`, llama3 RoPE), `TinyLlama-1.1B-Chat-v1.0`
+(`llama`, SentencePiece), `Qwen2.5-0.5B-Instruct` (`qwen2`), `Qwen3-0.6B`
+(`qwen3`), `Lite-Mistral-150M-v2-Instruct` and `TinyMistral-248M-Chat-v4`
+(`mistral`), `Phi-3-mini-4k-instruct` (`phi3`, context capped to its 2047-token
+sliding window), and `gpt2` (`gpt2`).
 
 ## One file for every runtime: `pack`
 
@@ -1260,10 +1456,14 @@ index points into the GGUF part. A tied head has no tensor of its own; an
 untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
-merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
-`export-gguf` refuses and the other inputs `export-gguf` refuses (such as a
-`hidden_act` other than SiLU) exit with code 2. `--json` prints
-`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
+merged file. When the model has a sliding attention window shorter than
+`max_position_embeddings`, the GGUF part ends at the window (as in
+`export-gguf`), a note on stderr reports both lengths, and Ferrotensor still
+reads the full `config.json` from the tail. A PiSSA adapter, an existing
+`--out`, a `gpt2` or `phi3` model, a
+tokenizer that `export-gguf` refuses and the other inputs `export-gguf` refuses
+(such as a `hidden_act` other than SiLU) exit with code 2. `--json` prints
+`{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes", "context_length"}`.
 
 ### Qwen4 mixture-of-experts models
 
@@ -1933,7 +2133,9 @@ more than 8 query heads per KV head are split into equal parts of at most 8
 query heads), and so does every layer on a device whose adapter lacks the f16
 loads in shaders (wgpu's `SHADER_F16_IN_F32` downlevel flag).
 
-The chat template is picked from the special tokens of the tokenizer:
+When the model ships a Jinja chat template (`chat_template.jinja` or
+`tokenizer_config.json`), `chat` uses it first; otherwise it picks a built-in
+template from the special tokens of the tokenizer:
 
 | Template | Tokens the tokenizer must have | End of a turn |
 |---|---|---|

@@ -485,3 +485,302 @@ fn merged_model_gives_the_logits_of_base_plus_adapter() {
         "the adapter changes the logits by only {effect}"
     );
 }
+
+#[test]
+fn merge_writes_chatml_with_bos_for_bos_postprocessor_and_preserves_all_base_templates() {
+    let base_dir = TempDir::new("merge-chat-tpl-bos-base");
+    write_tiny_llama(base_dir.path());
+    let mut ckpt = adapter(&[(
+        "model.layers.0.self_attn.q_proj".to_string(),
+        HIDDEN,
+        HIDDEN,
+    )]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+
+    // 1. Bare ChatML tokenizer with a BOS post-processor writes `{{ bos_token }}` ChatML + `bos_token`.
+    let mut tok_json = ferrotensor_loader::tokenizer::with_chatml_tokens(
+        ferrotensor_loader::tokenizer::byte_level_tokenizer_json(),
+    )
+    .expect("chatml tok");
+    tok_json["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": 1, "content": "<s>", "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true
+        }));
+    tok_json["post_processor"] = serde_json::json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "pair": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"Sequence": {"id": "B", "type_id": 1}}
+        ],
+        "special_tokens": {
+            "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}
+        }
+    });
+    std::fs::write(base_dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+    let out_bos = TempDir::new("merge-chat-tpl-bos-out");
+    merge_adapter(base_dir.path(), &ckpt, out_bos.path()).expect("merge bos");
+    let merged_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_bos.path().join("tokenizer_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        merged_cfg["chat_template"],
+        ferrotensor_loader::ChatTemplate::ChatMl.jinja_with_bos(true)
+    );
+    assert_eq!(merged_cfg["bos_token"], "<s>");
+    let reloaded = ferrotensor_loader::Tokenizer::from_file(out_bos.path().join("tokenizer.json"))
+        .expect("reload merged tokenizer");
+    let rendered = reloaded
+        .render_released_messages(&[("user", "Hi")])
+        .expect("render")
+        .expect("released");
+    assert!(rendered.starts_with("<s><|im_start|>"));
+    // External reader (no special tokens added) matches training tokens.
+    let trained = ferrotensor_loader::Tokenizer::from_file(base_dir.path().join("tokenizer.json"))
+        .unwrap()
+        .encode_chat(None, "Hi")
+        .unwrap();
+    assert_eq!(reloaded.encode_continuation(&rendered).unwrap(), trained);
+    assert_eq!(reloaded.encode_chat(None, "Hi").unwrap(), trained);
+
+    // 2. List chat_template without `default` entry (e.g. `tool_use` only) is preserved byte-for-byte.
+    let tool_only_cfg = r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools }}"}]}"#;
+    std::fs::write(base_dir.path().join("tokenizer_config.json"), tool_only_cfg).unwrap();
+    let out_nodef = TempDir::new("merge-chat-tpl-nodef-out");
+    merge_adapter(base_dir.path(), &ckpt, out_nodef.path()).expect("merge no-default list");
+    let merged_raw = std::fs::read(out_nodef.path().join("tokenizer_config.json")).unwrap();
+    assert_eq!(
+        merged_raw,
+        tool_only_cfg.as_bytes(),
+        "tool_use-only chat_template list must be preserved byte-for-byte"
+    );
+
+    // 3. Non-UTF-8 chat_template.jinja is preserved byte-for-byte without overwriting tokenizer_config.json.
+    let base_raw_cfg = r#"{"bos_token": "<s>"}"#;
+    std::fs::write(base_dir.path().join("tokenizer_config.json"), base_raw_cfg).unwrap();
+    let non_utf8_bytes: &[u8] = &[0xFF, 0xFE, 0x80, b'x', b'\n'];
+    std::fs::write(base_dir.path().join("chat_template.jinja"), non_utf8_bytes).unwrap();
+    let out_non_utf8 = TempDir::new("merge-chat-tpl-non-utf8-out");
+    merge_adapter(base_dir.path(), &ckpt, out_non_utf8.path()).expect("merge non-utf8 jinja");
+    assert_eq!(
+        std::fs::read(out_non_utf8.path().join("chat_template.jinja")).unwrap(),
+        non_utf8_bytes,
+        "non-UTF-8 chat_template.jinja must be copied byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read(out_non_utf8.path().join("tokenizer_config.json")).unwrap(),
+        base_raw_cfg.as_bytes(),
+        "tokenizer_config.json must stay untouched when chat_template.jinja exists"
+    );
+    std::fs::remove_file(base_dir.path().join("chat_template.jinja")).unwrap();
+
+    // 4. Broken chat_template.json is preserved byte-for-byte without overwriting tokenizer_config.json.
+    let broken_json_bytes = b"{not valid json";
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        broken_json_bytes,
+    )
+    .unwrap();
+    let out_broken = TempDir::new("merge-chat-tpl-broken-json-out");
+    merge_adapter(base_dir.path(), &ckpt, out_broken.path())
+        .expect("merge broken chat_template.json");
+    assert_eq!(
+        std::fs::read(out_broken.path().join("chat_template.json")).unwrap(),
+        broken_json_bytes,
+        "broken chat_template.json must be copied byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read(out_broken.path().join("tokenizer_config.json")).unwrap(),
+        base_raw_cfg.as_bytes(),
+        "tokenizer_config.json must stay untouched when chat_template.json exists"
+    );
+    std::fs::remove_file(base_dir.path().join("chat_template.json")).unwrap();
+
+    // 5. Blank chat_template.jinja counts as no file in merge: writes trained template and drops blank file.
+    std::fs::write(base_dir.path().join("chat_template.jinja"), "   \n").unwrap();
+    let out_blank = TempDir::new("merge-chat-tpl-blank-jinja-out");
+    merge_adapter(base_dir.path(), &ckpt, out_blank.path()).expect("merge blank jinja");
+    assert!(!out_blank.path().join("chat_template.jinja").exists());
+    let blank_cfg =
+        std::fs::read_to_string(out_blank.path().join("tokenizer_config.json")).unwrap();
+    assert!(blank_cfg.contains("<|im_start|>"), "{blank_cfg}");
+    std::fs::remove_file(base_dir.path().join("chat_template.jinja")).unwrap();
+}
+
+#[test]
+fn c1_b1_chat_template_json_preserved_across_export_pack_and_merge() {
+    let base_dir = TempDir::new("c1-b1-chat-template-json");
+    write_tiny_llama(base_dir.path());
+    let mut cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(base_dir.path().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    cfg["max_position_embeddings"] = serde_json::json!(128);
+    std::fs::write(base_dir.path().join("config.json"), cfg.to_string()).unwrap();
+    let bl = serde_json::json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
+    });
+    let mut vocab = serde_json::Map::new();
+    for id in 0..(VOCAB - 2) {
+        vocab.insert(format!("t{id}"), serde_json::json!(id));
+    }
+    vocab.insert("<|im_start|>".to_string(), serde_json::json!(VOCAB - 2));
+    vocab.insert("<|im_end|>".to_string(), serde_json::json!(VOCAB - 1));
+    let tok_json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "normalizer": null,
+        "pre_tokenizer": bl, "post_processor": bl, "decoder": bl,
+        "added_tokens": [
+            {"id": VOCAB - 2, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": VOCAB - 1, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
+    });
+    std::fs::write(base_dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+    std::fs::write(
+        base_dir.path().join("tokenizer_config.json"),
+        r#"{"eos_token": "<|im_end|>"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        r#"{"chat_template": "ONLY_JSON_TEMPLATE:{{ messages[0]['content'] }}"}"#,
+    )
+    .unwrap();
+
+    // Loader ignores chat_template.json and trains with built-in ChatML.
+    let loader_tok =
+        ferrotensor_loader::Tokenizer::from_file(base_dir.path().join("tokenizer.json")).unwrap();
+    assert!(!loader_tok.has_released_chat_template());
+
+    // 1. Without a trained template, export-gguf preserves chat_template.json as develop did.
+    let out_base = base_dir.path().join("base.gguf");
+    let base_report = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "c1-base",
+        None,
+        &out_base,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(
+        base_report.has_chat_template,
+        "export-gguf must preserve chat_template.json when no trained template is recorded"
+    );
+    let base_text = String::from_utf8_lossy(&std::fs::read(&out_base).unwrap()).into_owned();
+    assert!(
+        base_text.contains("ONLY_JSON_TEMPLATE"),
+        "base GGUF must carry chat_template.json text"
+    );
+
+    // 2. pack preserves chat_template.json in its GGUF header as develop did.
+    let out_pack = base_dir.path().join("base.ft.gguf");
+    ferrotensor_trainer::gguf::pack(base_dir.path(), "c1-pack", None, &out_pack).unwrap();
+    let pack_text = String::from_utf8_lossy(&std::fs::read(&out_pack).unwrap()).into_owned();
+    assert!(
+        pack_text.contains("ONLY_JSON_TEMPLATE"),
+        "pack GGUF header must carry chat_template.json text"
+    );
+
+    // 3. merge followed by export-gguf keeps the template instead of writing a template-less GGUF.
+    let mut ckpt = adapter(&[(
+        "model.layers.0.self_attn.q_proj".to_string(),
+        HIDDEN,
+        HIDDEN,
+    )]);
+    ckpt.metadata.as_mut().unwrap().chat_template = Some("chatml".to_string());
+    let merged_dir = TempDir::new("c1-b1-merged");
+    merge_adapter(base_dir.path(), &ckpt, merged_dir.path()).unwrap();
+    let out_merged_gguf = base_dir.path().join("merged.gguf");
+    let merged_report = ferrotensor_trainer::gguf::export_gguf(
+        merged_dir.path(),
+        "c1-merged",
+        None,
+        &out_merged_gguf,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(
+        merged_report.has_chat_template,
+        "merge followed by export-gguf must keep a chat template"
+    );
+    let merged_text =
+        String::from_utf8_lossy(&std::fs::read(&out_merged_gguf).unwrap()).into_owned();
+    assert!(
+        merged_text.contains("ONLY_JSON_TEMPLATE"),
+        "merge + export-gguf must carry preserved chat_template.json text"
+    );
+
+    // 4. export-gguf --lora with a ChatML-trained adapter exports the trained ChatML template.
+    let out_lora = base_dir.path().join("lora.gguf");
+    let lora_report = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "c1-lora",
+        Some(&ckpt),
+        &out_lora,
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .unwrap();
+    assert!(lora_report.has_chat_template);
+    let lora_text = String::from_utf8_lossy(&std::fs::read(&out_lora).unwrap()).into_owned();
+    assert!(
+        !lora_text.contains("ONLY_JSON_TEMPLATE"),
+        "GGUF with trained adapter must write the trained template instead of unused chat_template.json"
+    );
+    assert!(
+        lora_text.contains("<|im_start|>assistant"),
+        "GGUF with trained ChatML adapter must export the trained ChatML template"
+    );
+
+    for (tag, body, want) in [
+        (
+            "bare-list",
+            r#"[{"name":"other","template":"OTHER"},{"name":"default","template":"BARE_LIST_DEFAULT"}]"#,
+            "BARE_LIST_DEFAULT",
+        ),
+        ("obj-default", r#"{"default":"OBJ_DEFAULT"}"#, "OBJ_DEFAULT"),
+        (
+            "nested-default",
+            r#"{"chat_template":{"default":"NESTED_DEFAULT"}}"#,
+            "NESTED_DEFAULT",
+        ),
+    ] {
+        std::fs::write(base_dir.path().join("chat_template.json"), body).unwrap();
+        let out_f = base_dir.path().join(format!("{tag}.gguf"));
+        let rep = ferrotensor_trainer::gguf::export_gguf(
+            base_dir.path(),
+            tag,
+            None,
+            &out_f,
+            ferrotensor_trainer::gguf::GgufPrecision::F16,
+        )
+        .unwrap();
+        assert!(
+            rep.has_chat_template
+                && String::from_utf8_lossy(&std::fs::read(&out_f).unwrap()).contains(want),
+            "{tag}"
+        );
+    }
+    std::fs::write(
+        base_dir.path().join("chat_template.json"),
+        "{not valid json",
+    )
+    .unwrap();
+    let err = ferrotensor_trainer::gguf::export_gguf(
+        base_dir.path(),
+        "broken-json",
+        None,
+        &base_dir.path().join("broken.gguf"),
+        ferrotensor_trainer::gguf::GgufPrecision::F16,
+    )
+    .expect_err("broken chat_template.json must pass parse error on");
+    assert!(err.to_string().contains("chat_template.json"), "{err}");
+}

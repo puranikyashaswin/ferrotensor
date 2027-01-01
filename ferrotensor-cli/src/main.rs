@@ -24,6 +24,7 @@ mod chat_tui;
 mod checkpointing;
 mod classify;
 mod csv_rows;
+mod dataprep;
 mod disk_room;
 mod dpo;
 mod eval_generate;
@@ -82,7 +83,7 @@ use ferrotensor_trainer::pissa;
 use ferrotensor_trainer::snapshot::{read_state, CheckpointTarget};
 use ferrotensor_trainer::{
     default_head_memory_limit, supervised_head_loss, DataLoader, Dataset, FileGradSyncConfig,
-    GradScaler, PreferencePair, SftRow, TextDataset, Trainer, SFT_ROW_SHAPE,
+    GradScaler, PreferencePair, TemplatePolicy, TextDataset, Trainer,
 };
 use model_id::{open_model, resolve_model};
 use speculate::{decode_speculative, Drafter, NgramDrafter, Plan, SpeculateArgs};
@@ -322,7 +323,7 @@ enum Command {
     ExportAdapter(ExportAdapterArgs),
     /// Write a model directory with a LoRA adapter folded into the weights.
     Merge(merge::MergeArgs),
-    /// Write a Llama-style model as one GGUF file for llama.cpp and Ollama.
+    /// Write a model as one GGUF file for llama.cpp and Ollama.
     ExportGguf(export_gguf::ExportGgufArgs),
     /// Write a Llama-style model as one FerroPack file: a GGUF file for
     /// llama.cpp and Ollama with a Ferrotensor tail after its data. A Qwen4
@@ -334,6 +335,9 @@ enum Command {
     /// Train a small byte-level Llama-style model from random weights on a
     /// text file, into a model directory that generate loads.
     Pretrain(Box<pretrain::PretrainArgs>),
+    /// Turn raw text files into a clean training file and a held-out file: invalid rows, rows
+    /// outside a length range, exact and near duplicates are dropped, and every row is counted.
+    Data(dataprep::PrepareArgs),
     /// Print how to run the kernel benchmarks.
     #[command(long_flag = "benchmark")]
     Benchmark,
@@ -657,7 +661,11 @@ struct TrainArgs {
     /// with --rslora).
     #[arg(long, default_value_t = 16.0)]
     lora_alpha: f32,
-    /// Comma-separated projections that get LoRA adapters.
+    /// Comma-separated projections that get LoRA adapters. On a base model
+    /// whose chat stop token was not trained during pretraining, include
+    /// `lm_head` (on an NVIDIA H100 NVL with base `Qwen2.5-0.5B`, answers
+    /// stopped on 1 of 10 unseen prompts with the default targets and 10 of 10
+    /// when `lm_head` was added).
     #[arg(
         long,
         value_delimiter = ',',
@@ -1101,6 +1109,7 @@ fn main() {
         Command::Pack(args) => args.json,
         Command::Q4Report(args) => args.json,
         Command::Pretrain(args) => args.json,
+        Command::Data(args) => args.json,
         _ => false,
     };
     // `chat --json` writes one object per line, so its error is one line too.
@@ -1189,6 +1198,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Pack(args) => pack::run(args, json)?,
         Command::Q4Report(args) => q4_report::run(args, json)?,
         Command::Pretrain(args) => pollster::block_on(pretrain::run(*args))?,
+        Command::Data(args) => dataprep::run(args)?,
         Command::Monitor => ferrotensor_monitor::run().map_err(|e| format!("monitor: {e}"))?,
         Command::Benchmark => {
             println!(
@@ -1261,7 +1271,7 @@ pub(crate) async fn load_base(args: &ModelArgs, timing: KernelTiming) -> Result<
 /// [`load_base`]; with `quiet` it prints nothing to stderr, for a load while a
 /// full-screen chat owns the terminal.
 async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> Result<Loaded> {
-    let base = load_base_opts(args, timing, quiet, !quiet).await?;
+    let (base, _) = load_base_opts(args, timing, quiet, !quiet, None).await?;
     // wgpu panics at the first token otherwise.
     let limits = base.ctx.device.limits();
     finetune::check_frozen_binding(args, &base.config, limits.max_storage_buffer_binding_size)?;
@@ -1271,17 +1281,21 @@ async fn load_base_with(args: &ModelArgs, timing: KernelTiming, quiet: bool) -> 
 /// [`load_base`] for a classifier, which never multiplies by `lm_head` and so
 /// runs where that weight is too large to bind.
 pub(crate) async fn load_classifier_base(args: &ModelArgs) -> Result<Loaded> {
-    load_base_opts(args, KernelTiming::Off, false, true).await
+    load_base_opts(args, KernelTiming::Off, false, true, None)
+        .await
+        .map(|(base, _)| base)
 }
 
 /// [`load_base_with`], with separate control over the omitted-`model_type`
-/// stderr note so `finetune` does not emit it twice when calling `train`.
+/// stderr note so `finetune` does not emit it twice when calling `train`, and
+/// optional early `--sample-prompt` validation before GPU setup or training.
 async fn load_base_opts(
     args: &ModelArgs,
     timing: KernelTiming,
     quiet: bool,
     note_model_type: bool,
-) -> Result<Loaded> {
+    sample_prompt: Option<&str>,
+) -> Result<(Loaded, Option<Prompt>)> {
     let source = open_model(&args.model)?;
     let is_pack = matches!(source, model_id::ModelSource::Pack(_));
     let config = source.config()?;
@@ -1290,6 +1304,9 @@ async fn load_base_opts(
         .map_err(|e| unmet(format!("{}: {e}", source.config_label().display())))?;
     note_assumed_model_type(&family, quiet || !note_model_type);
     let tokenizer = source.tokenizer()?;
+    let built_sample = sample_prompt
+        .map(|p| build_sample_prompt(&tokenizer, &config, p))
+        .transpose()?;
     // The adapter in the tail of a pack, read before the pack moves into the
     // weights.
     let packed_adapter = match &source {
@@ -1338,20 +1355,23 @@ async fn load_base_opts(
             "weights: 8-bit (groups of 32) for every linear weight, lm_head included; embedding table f16"
         );
     }
-    Ok(Loaded {
-        ctx,
-        engine,
-        tokenizer,
-        config,
-        family,
-        weights: std::cell::Cell::new(Some(weights)),
-        packed_adapter,
-        is_pack,
-        f16_weights: !args.f32_weights,
-        q4,
-        q8: args.q8_weights,
-        head_memory: None,
-    })
+    Ok((
+        Loaded {
+            ctx,
+            engine,
+            tokenizer,
+            config,
+            family,
+            weights: std::cell::Cell::new(Some(weights)),
+            packed_adapter,
+            is_pack,
+            f16_weights: !args.f32_weights,
+            q4,
+            q8: args.q8_weights,
+            head_memory: None,
+        },
+        built_sample,
+    ))
 }
 
 /// What a run of `base` stored at 8 bits in `model`, for its records.
@@ -1831,6 +1851,7 @@ fn export_adapter(args: ExportAdapterArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Data
 
+#[cfg(test)]
 pub(crate) fn load_dataset(
     args: &DataArgs,
     tokenizer: &Tokenizer,
@@ -1846,21 +1867,29 @@ fn load_dataset_with_family(
     config: &Lfm2Config,
     family: &FamilySpec,
 ) -> Result<TextDataset> {
-    let path = &args.data;
-    if !path.is_file() {
+    let (ds, _, _, warning) =
+        load_run_datasets(args, None, tokenizer, config, family, TemplatePolicy::Auto)?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    Ok(ds)
+}
+
+fn validate_data_args(args: &DataArgs, config: &Lfm2Config, family: &FamilySpec) -> Result<String> {
+    if !args.data.is_file() {
         return Err(unmet(format!(
             "dataset file {} does not exist",
-            path.display()
+            args.data.display()
         )));
     }
     if args.seq_len < 2 {
         return Err(unmet("--seq-len must be at least 2"));
     }
-    // A checkpoint with learned positions (GPT-2) cannot run past its table.
     family
         .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
-    let ext = path
+    let ext = args
+        .data
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
@@ -1870,39 +1899,69 @@ fn load_dataset_with_family(
             "--loss-mask goes with --task pretrain and a packed .bin --data",
         ));
     }
-    let chat = !args.no_chat_template;
-    let seq = args.seq_len;
+    Ok(ext)
+}
+
+type LoadedSftRows = (Vec<(usize, ferrotensor_trainer::SftRow)>, String, usize);
+type SftRunDatasets = (TextDataset, Option<TextDataset>, bool, Option<String>);
+
+fn read_sft_rows(
+    args: &DataArgs,
+    config: &Lfm2Config,
+    family: &FamilySpec,
+) -> Result<LoadedSftRows> {
+    let ext = validate_data_args(args, config, family)?;
+    let path = &args.data;
+    let (mut rows, kind) = match ext.as_str() {
+        "txt" | "bin" => return Err(unmet("SFT expects .jsonl, .json or .csv with prompt and response; use --task pretrain for .txt/.bin")),
+        "csv" => (csv_rows::read(path)?, "line"),
+        ext_s => TextDataset::read_sft_file(path, ext_s == "json").map_err(|e| {
+            let msg = format!("{}: {e}", path.display());
+            if e.kind() == std::io::ErrorKind::InvalidData { unmet(msg) } else { msg.into() }
+        })?,
+    };
+    let truncated = args.max_samples.map_or(0, |n| {
+        let rem = rows.len().saturating_sub(n);
+        rows.truncate(n);
+        rem
+    });
+    Ok((rows, format!("{}: {kind}", path.display()), truncated))
+}
+
+fn check_nonempty_sft(ds: TextDataset, args: &DataArgs) -> Result<TextDataset> {
+    if !ds.is_empty() {
+        return Ok(ds);
+    }
+    let why = if ds.dropped_empty() > 0 && ds.dropped_long() == 0 {
+        "every row was empty, or only one token".to_string()
+    } else {
+        format!(
+            "empty, or every prompt is longer than --seq-len {}",
+            args.seq_len
+        )
+    };
+    Err(unmet(format!(
+        "{} produced no usable examples ({why})",
+        args.data.display()
+    )))
+}
+
+fn load_pretrain_dataset(
+    args: &DataArgs,
+    tokenizer: &Tokenizer,
+    config: &Lfm2Config,
+    family: &FamilySpec,
+) -> Result<TextDataset> {
+    let ext = validate_data_args(args, config, family)?;
+    let (path, seq) = (&args.data, args.seq_len);
     let ds = match (args.task, ext.as_str()) {
-        (Task::Sft, "json") => load_json_sft(path, tokenizer, chat, seq)?,
-        (Task::Sft, "csv") => csv_rows::load(path, tokenizer, chat, seq)?,
-        (Task::Sft, "txt" | "bin") => {
-            return Err(unmet(
-                "SFT expects .jsonl, .json or .csv with prompt and response; use --task pretrain for .txt/.bin",
-            ))
-        }
-        (Task::Sft, _) => {
-            TextDataset::from_jsonl_sft(path, tokenizer, chat, seq).map_err(|e| {
-                let message = format!("{}: {e}", path.display());
-                // The reader marks a line that does not parse as InvalidData;
-                // the caller fixes that file, so it is not a runtime failure.
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    unmet(message)
-                } else {
-                    message.into()
-                }
-            })?
-        }
         (Task::Dpo, _) => {
             return Err(unmet(
                 "--task dpo reads preference pairs, not text examples",
             ))
         }
-        (Task::Choices, _) => {
-            return Err(unmet(CHOICES_IS_EVAL_ONLY))
-        }
-        (Task::Generate, _) => {
-            return Err(unmet(GENERATE_IS_EVAL_ONLY))
-        }
+        (Task::Choices, _) => return Err(unmet(CHOICES_IS_EVAL_ONLY)),
+        (Task::Generate, _) => return Err(unmet(GENERATE_IS_EVAL_ONLY)),
         (Task::Pretrain, "bin") => match &args.loss_mask {
             Some(mask_path) => {
                 let tokens = TextDataset::read_token_bin(path)?;
@@ -1939,23 +1998,13 @@ fn load_dataset_with_family(
                 .collect::<std::result::Result<_, _>>()?;
             TextDataset::pack_sequences(seqs, seq)
         }
+        (Task::Sft, _) => unreachable!(),
     };
     let ds = match args.max_samples {
         Some(n) => ds.truncated(n),
         None => ds,
     };
-    if ds.is_empty() {
-        let why = if ds.dropped_empty() > 0 && ds.dropped_long() == 0 {
-            "every row was empty, or only one token".to_string()
-        } else {
-            format!("empty, or every prompt is longer than --seq-len {seq}")
-        };
-        return Err(unmet(format!(
-            "{} produced no usable examples ({why})",
-            path.display()
-        )));
-    }
-    Ok(ds)
+    check_nonempty_sft(ds, args)
 }
 
 /// Why `train` and `finetune` refuse `--task choices`.
@@ -1964,30 +2013,95 @@ const CHOICES_IS_EVAL_ONLY: &str = "--task choices scores answers and is for eva
 /// Why `train` and `finetune` refuse `--task generate`.
 const GENERATE_IS_EVAL_ONLY: &str = "--task generate writes answers and is for eval only";
 
-fn load_json_sft(
-    path: &Path,
+fn load_run_datasets(
+    train_args: &DataArgs,
+    eval_args: Option<&DataArgs>,
     tokenizer: &Tokenizer,
-    chat: bool,
-    seq: usize,
-) -> Result<TextDataset> {
-    let content = fs::read_to_string(path)?;
-    let rows: Vec<SftRow> = serde_json::from_str(&content).map_err(|e| {
-        unmet(format!(
-            "{}: expected a JSON array of {SFT_ROW_SHAPE} objects: {e}",
-            path.display()
-        ))
-    })?;
-    let numbered: Vec<(usize, SftRow)> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, row)| (i + 1, row))
-        .collect();
-    TextDataset::from_sft_rows(numbered, tokenizer, chat, seq)
-        .map_err(|e| format!("{}: {e}", path.display()).into())
+    config: &Lfm2Config,
+    family: &FamilySpec,
+    policy: TemplatePolicy,
+) -> Result<SftRunDatasets> {
+    if train_args.task != Task::Sft {
+        let train_ds = load_pretrain_dataset(train_args, tokenizer, config, family)?;
+        let eval_ds = eval_args
+            .map(|ea| load_pretrain_dataset(ea, tokenizer, config, family))
+            .transpose()?;
+        return Ok((train_ds, eval_ds, false, None));
+    }
+    let (train_rows, train_lbl, train_trunc) = read_sft_rows(train_args, config, family)?;
+    let eval_loaded = eval_args
+        .map(|ea| Ok::<_, Box<dyn std::error::Error>>((read_sft_rows(ea, config, family)?, ea)))
+        .transpose()?;
+    let mut sets: Vec<(&str, &[(usize, ferrotensor_trainer::SftRow)])> =
+        vec![(&train_lbl, &train_rows)];
+    if let Some(((ref er, ref el, _), _)) = eval_loaded {
+        sets.push((el, er));
+    }
+    let (mut built, shipped, warn) = TextDataset::from_sft_slices(
+        &sets,
+        tokenizer,
+        !train_args.no_chat_template,
+        policy,
+        train_args.seq_len,
+    )
+    .map_err(unmet)?;
+    let train_ds =
+        check_nonempty_sft(built.remove(0).with_truncated_rows(train_trunc), train_args)?;
+    let eval_ds = eval_loaded
+        .map(|((_, _, et), ea)| check_nonempty_sft(built.remove(0).with_truncated_rows(et), ea))
+        .transpose()?;
+    Ok((train_ds, eval_ds, shipped, warn))
 }
 
-// ---------------------------------------------------------------------------
-// eval
+fn resume_template_policy(
+    task: Task,
+    no_chat: bool,
+    resume: Option<&LoraCheckpoint>,
+) -> TemplatePolicy {
+    if task == Task::Pretrain || no_chat {
+        return TemplatePolicy::ForceLegacy;
+    }
+    match resume
+        .and_then(|f| f.metadata.as_ref())
+        .and_then(|m| m.chat_template.as_deref())
+    {
+        None if resume.is_none() => TemplatePolicy::Auto,
+        Some("model") => TemplatePolicy::RequireShipped,
+        _ => TemplatePolicy::ForceLegacy,
+    }
+}
+
+fn training_chat_template_metadata(
+    task: Task,
+    no_chat_template: bool,
+    tokenizer: &Tokenizer,
+    used_shipped_template: bool,
+) -> String {
+    if task != Task::Pretrain && !no_chat_template {
+        if used_shipped_template {
+            "model".to_string()
+        } else {
+            tokenizer.chat_template_or_chatml().slug().to_string()
+        }
+    } else {
+        "none".to_string()
+    }
+}
+
+fn build_sample_prompt(tokenizer: &Tokenizer, config: &Lfm2Config, prompt: &str) -> Result<Prompt> {
+    if tokenizer.has_released_chat_template() {
+        let ids = tokenizer
+            .encode_chat(None, prompt)
+            .map_err(|e| unmet(format!("--sample-prompt: {e}")))?;
+        Ok(Prompt::for_model_chat(tokenizer, config, ids))
+    } else {
+        let template = tokenizer.chat_template_or_chatml();
+        let ids = tokenizer
+            .encode_conversation_with(template, None, &[prompt])
+            .map_err(|e| unmet(format!("--sample-prompt: {e}")))?;
+        Ok(Prompt::for_template(tokenizer, config, template, ids))
+    }
+}
 
 /// Token-weighted mean loss over (at most `limit`) examples of `ds`.
 async fn evaluate(
@@ -3431,115 +3545,17 @@ async fn train_with_options(
         (None, None)
     };
 
-    let mut base = load_base_opts(
+    let (mut base, sample_prompt) = load_base_opts(
         &args.model,
         profile_report::kernel_timing(args.profile),
         false,
         note_model_type,
+        args.sample_prompt.as_deref(),
     )
     .await?;
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
     let limits = base.ctx.device.limits();
     finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
-    let (mut dataset, dropped_long, dropped_empty, pairs, eval_ds, eval_pairs) = if dpo_task {
-        let pairs = match &dpo_records {
-            Some(records) => dpo::build_pairs(
-                records,
-                &args.data,
-                &base.tokenizer,
-                &base.config,
-                &base.family,
-            )?,
-            None => Vec::new(),
-        };
-        let eval_pairs = match &dpo_eval_records {
-            Some(records) => {
-                let mut eval_args = args.data.clone();
-                if let Some(path) = &args.eval_data {
-                    eval_args.data = path.clone();
-                }
-                eval_args.max_samples = Some(args.eval_samples);
-                Some(dpo::build_pairs(
-                    records,
-                    &eval_args,
-                    &base.tokenizer,
-                    &base.config,
-                    &base.family,
-                )?)
-            }
-            None => None,
-        };
-        (TextDataset::new(), 0, 0, pairs, None, eval_pairs)
-    } else {
-        let dataset =
-            load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
-        let dropped_long = dataset.dropped_long();
-        let dropped_empty = dataset.dropped_empty();
-        if dropped_long > 0 {
-            let noun = if dropped_long == 1 { "row" } else { "rows" };
-            eprintln!(
-                "note:   skipped {dropped_long} {noun} from {} whose prompt did not fit --seq-len {}",
-                args.data.data.display(),
-                args.data.seq_len
-            );
-        }
-        if dropped_empty > 0 {
-            let noun = if dropped_empty == 1 { "row" } else { "rows" };
-            eprintln!(
-                "note:   skipped {dropped_empty} {noun} from {} (empty, or only one token)",
-                args.data.data.display()
-            );
-        }
-        let eval_ds = match &args.eval_data {
-            Some(path) => {
-                let mut eval_args = args.data.clone();
-                eval_args.data = path.clone();
-                eval_args.max_samples = Some(args.eval_samples);
-                let ds = load_dataset_with_family(
-                    &eval_args,
-                    &base.tokenizer,
-                    &base.config,
-                    &base.family,
-                )?;
-                let eval_dropped = ds.dropped_long();
-                if eval_dropped > 0 {
-                    let noun = if eval_dropped == 1 { "row" } else { "rows" };
-                    eprintln!(
-                        "note:   skipped {eval_dropped} {noun} from {} whose prompt did not fit --seq-len {}",
-                        path.display(),
-                        eval_args.seq_len
-                    );
-                }
-                let eval_empty = ds.dropped_empty();
-                if eval_empty > 0 {
-                    let noun = if eval_empty == 1 { "row" } else { "rows" };
-                    eprintln!(
-                        "note:   skipped {eval_empty} {noun} from {} (empty, or only one token)",
-                        path.display()
-                    );
-                }
-                Some(ds)
-            }
-            None => None,
-        };
-        let (dataset, eval_ds) = match args.hold_out {
-            Some(rows) => {
-                let (rest, held_out) = hold_out::split(&dataset, rows)?;
-                (rest, Some(held_out))
-            }
-            None => (dataset, eval_ds),
-        };
-        (
-            dataset,
-            dropped_long,
-            dropped_empty,
-            Vec::new(),
-            eval_ds,
-            None,
-        )
-    };
-    // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
-    let examples = if dpo_task { pairs.len() } else { dataset.len() };
 
     let lora_on = args.train_modules.eq_ignore_ascii_case("lora");
     let adapter_path = args.save_lora.clone().unwrap_or_else(|| {
@@ -3551,8 +3567,8 @@ async fn train_with_options(
     });
     let last_path = keep_best::last_path_for(&adapter_path);
     let pissa_on = args.lora_init == lora_variants::LoraInit::Pissa;
-    // The file to resume is read now: a PiSSA adapter says which residual
-    // base weights it was trained on, and the model must be built on them.
+    // The file to resume is read before encoding data so a resumed run keeps
+    // its adapter's template form (and PiSSA knows its residual base weights).
     if let Some(asked) = args.resume.clone() {
         let asks_adapter = same_checkpoint_path(&asked, &adapter_path);
         let asks_last = args.keep_best && same_checkpoint_path(&asked, &last_path);
@@ -3604,6 +3620,107 @@ async fn train_with_options(
             return Err(unmet(format!("{}: {why}", path.display())));
         }
     }
+    let template_policy = resume_template_policy(
+        args.data.task,
+        args.data.no_chat_template,
+        resume_file.as_ref(),
+    );
+    let eval_args = args.eval_data.as_ref().map(|path| {
+        let mut ea = args.data.clone();
+        ea.data = path.clone();
+        ea.max_samples = Some(args.eval_samples);
+        ea
+    });
+    let (
+        mut dataset,
+        dropped_long,
+        dropped_empty,
+        pairs,
+        eval_ds,
+        eval_pairs,
+        used_shipped_template,
+    ) = if dpo_task {
+        let (pairs, eval_pairs, used_shipped) = match &dpo_records {
+            Some(records) => {
+                let eval_pair = dpo_eval_records.as_deref().zip(eval_args.as_ref());
+                let (p, ep, s, w) = dpo::build_pairs(
+                    (records, &args.data),
+                    eval_pair,
+                    &base.tokenizer,
+                    &base.config,
+                    &base.family,
+                    template_policy,
+                )?;
+                if let Some(w) = w {
+                    eprintln!("{w}");
+                }
+                (p, ep, s)
+            }
+            None => (Vec::new(), None, false),
+        };
+        (
+            TextDataset::new(),
+            0,
+            0,
+            pairs,
+            None,
+            eval_pairs,
+            used_shipped,
+        )
+    } else {
+        let (dataset, eval_ds, used_shipped, warn) = load_run_datasets(
+            &args.data,
+            eval_args.as_ref(),
+            &base.tokenizer,
+            &base.config,
+            &base.family,
+            template_policy,
+        )?;
+        if let Some(w) = warn {
+            eprintln!("{w}");
+        }
+        let note_skips = |ds: &TextDataset, da: &DataArgs| {
+            let (dl, de) = (ds.dropped_long(), ds.dropped_empty());
+            if dl > 0 {
+                let noun = if dl == 1 { "row" } else { "rows" };
+                eprintln!(
+                    "note:   skipped {dl} {noun} from {} whose prompt did not fit --seq-len {}",
+                    da.data.display(),
+                    da.seq_len
+                );
+            }
+            if de > 0 {
+                let noun = if de == 1 { "row" } else { "rows" };
+                eprintln!(
+                    "note:   skipped {de} {noun} from {} (empty, or only one token)",
+                    da.data.display()
+                );
+            }
+        };
+        let (dropped_long, dropped_empty) = (dataset.dropped_long(), dataset.dropped_empty());
+        note_skips(&dataset, &args.data);
+        if let (Some(ds), Some(ea)) = (&eval_ds, &eval_args) {
+            note_skips(ds, ea);
+        }
+        let (dataset, eval_ds) = match args.hold_out {
+            Some(rows) => {
+                let (rest, held_out) = hold_out::split(&dataset, rows)?;
+                (rest, Some(held_out))
+            }
+            None => (dataset, eval_ds),
+        };
+        (
+            dataset,
+            dropped_long,
+            dropped_empty,
+            Vec::new(),
+            eval_ds,
+            None,
+            used_shipped,
+        )
+    };
+    // Sequences (SFT) or preference pairs (DPO) of one pass over the data.
+    let examples = if dpo_task { pairs.len() } else { dataset.len() };
     let adapter_text = adapter_path.to_string_lossy();
     let ends_with_dot_dir =
         adapter_text == "." || adapter_text.ends_with("/.") || adapter_text.ends_with("\\.");
@@ -3648,11 +3765,12 @@ async fn train_with_options(
     fs::create_dir_all(&args.out)
         .map_err(|e| unmet(format!("cannot create {}: {e}", args.out.display())))?;
     let residual_path = pissa_on.then(|| lora_variants::residual_path_for(&adapter_path));
-    let trained_chat_template = if args.data.task != Task::Pretrain && !args.data.no_chat_template {
-        Some(base.tokenizer.chat_template_or_chatml().slug().to_string())
-    } else {
-        Some("none".to_string())
-    };
+    let trained_chat_template = Some(training_chat_template_metadata(
+        args.data.task,
+        args.data.no_chat_template,
+        &base.tokenizer,
+        used_shipped_template,
+    ));
     let meta = LoraMetadata {
         rank: args.lora_rank,
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
@@ -4569,12 +4687,7 @@ async fn train_with_options(
         }
     }
 
-    if let Some(prompt) = &args.sample_prompt {
-        let template = base.tokenizer.chat_template_or_chatml();
-        let ids = base
-            .tokenizer
-            .encode_conversation_with(template, None, &[prompt])?;
-        let mut sample_prompt = Prompt::for_template(&base.tokenizer, &base.config, template, ids);
+    if let (Some(prompt), Some(mut sample_prompt)) = (&args.sample_prompt, sample_prompt) {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         sample_prompt.cancel = Some(Arc::clone(&cancel));
         let mut sampler = Sampler::new(0.0, 0, 1.0, None);
@@ -4609,7 +4722,7 @@ async fn train_with_options(
         }
         stream_text("\n", args.json)?;
     }
-    let chat = base.tokenizer.chat_template().is_some();
+    let chat = base.tokenizer.has_any_chat_template();
     let hint_model = model_id::hint_model(&args.model.model);
     let next = if is_root && lora_on && !args.json {
         next_hints(hint_model, &adapter_path, &args.out, base.is_pack, chat)
@@ -5989,6 +6102,169 @@ mod tests {
             message.contains("bad.json: expected a JSON array of"),
             "{message}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unfitting_template_row_falls_back_whole_run_with_warning_in_jsonl_json_and_dpo() {
+        let (dir, _, config) = dataset_fixture("fallback-row");
+        let tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let cfg_json = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "add_bos_token": false,
+            "chat_template": "{% for m in messages %}{% if 'FORBIDDEN' in m['content'] %}{{ raise_exception('forbidden content') }}{% endif %}<|{{ m['role'] }}|>{{ m['content'] }}</s>{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}"
+        });
+        let tokenizer = Tokenizer::from_json_text(
+            Path::new("tokenizer.json"),
+            &tok_json.to_string(),
+            Some(&cfg_json.to_string()),
+        )
+        .unwrap();
+        let family = family_spec(&config).unwrap();
+
+        let load = |a: &DataArgs, ea: Option<&DataArgs>, pol: TemplatePolicy| {
+            load_run_datasets(a, ea, &tokenizer, &config, &family, pol)
+        };
+
+        // Response refused by the template falls back the whole run to develop's encoding with one warning.
+        let jsonl = dir.join("sft.jsonl");
+        fs::write(
+            &jsonl,
+            "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"ok\",\"response\":\"FORBIDDEN\"}\n",
+        )
+        .unwrap();
+        let (ds_jsonl, _, shipped_jsonl, warn_jsonl) =
+            load(&sft_args(jsonl), None, TemplatePolicy::Auto).unwrap();
+        assert_eq!(ds_jsonl.len(), 2);
+        assert!(!shipped_jsonl);
+        let w = warn_jsonl.expect("warning for jsonl");
+        assert!(
+            w.contains("1 of 2") && w.contains("line 2:") && w.contains("forbidden content"),
+            "{w}"
+        );
+
+        let json = dir.join("sft.json");
+        fs::write(
+            &json,
+            "[{\"prompt\":\"ok\",\"response\":\"yes\"},{\"prompt\":\"ok\",\"response\":\"FORBIDDEN\"}]",
+        )
+        .unwrap();
+        let (ds_json, _, shipped_json, warn_json) =
+            load(&sft_args(json), None, TemplatePolicy::Auto).unwrap();
+        assert_eq!(ds_json.len(), 2);
+        assert!(!shipped_json);
+        let w = warn_json.expect("warning for json");
+        assert!(
+            w.contains("1 of 2") && w.contains("row 2:") && w.contains("forbidden content"),
+            "{w}"
+        );
+
+        let dpo_path = dir.join("prefs.jsonl");
+        fs::write(
+            &dpo_path,
+            "{\"prompt\":\"ok\",\"chosen\":\"a\",\"rejected\":\"b\"}\n{\"prompt\":\"ok\",\"chosen\":\"FORBIDDEN\",\"rejected\":\"b\"}\n",
+        )
+        .unwrap();
+        let mut dpo_args = sft_args(dpo_path);
+        dpo_args.task = Task::Dpo;
+        let records = dpo::read_records(&dpo_args).unwrap();
+        let (pairs, _, shipped_dpo, warn_dpo) = dpo::build_pairs(
+            (&records, &dpo_args),
+            None,
+            &tokenizer,
+            &config,
+            &family,
+            TemplatePolicy::Auto,
+        )
+        .unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(!shipped_dpo);
+        let w = warn_dpo.expect("warning for dpo");
+        assert!(
+            w.contains("1 of 2") && w.contains("record 2:") && w.contains("forbidden content"),
+            "{w}"
+        );
+
+        // Prompt refused by template exits with code 2 naming file and line (JSONL and CSV).
+        for (name, body, want) in [
+            (
+                "bad_prompt.jsonl",
+                "{\"prompt\":\"ok\",\"response\":\"yes\"}\n{\"prompt\":\"FORBIDDEN\",\"response\":\"no\"}\n",
+                "bad_prompt.jsonl: line 2:",
+            ),
+            (
+                "bad_prompt.csv",
+                "prompt,response\nok,yes\nFORBIDDEN,no\n",
+                "bad_prompt.csv: line 3:",
+            ),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            let err = load_dataset(&sft_args(p), &tokenizer, &config).err().unwrap();
+            assert_eq!(Exit::for_error(err.as_ref()), Exit::Unmet, "{err}");
+            assert!(
+                err.to_string().contains(want) && err.to_string().contains("forbidden content"),
+                "{err}"
+            );
+        }
+
+        // Row behind --max-samples stays model format; eval-only unfitting row flips both (SFT & DPO).
+        let mut sliced = sft_args(dir.join("sft.jsonl"));
+        sliced.max_samples = Some(1);
+        let (ds_s, _, sh_s, w_s) = load(&sliced, None, TemplatePolicy::Auto).unwrap();
+        assert!(ds_s.len() == 1 && sh_s && w_s.is_none());
+
+        let clean_sft = dir.join("clean.jsonl");
+        fs::write(&clean_sft, "{\"prompt\":\"ok\",\"response\":\"yes\"}\n").unwrap();
+        let (_, ev_ds, sh_j, w_j) = load(
+            &sft_args(clean_sft.clone()),
+            Some(&sft_args(dir.join("sft.jsonl"))),
+            TemplatePolicy::Auto,
+        )
+        .unwrap();
+        assert!(!sh_j && ev_ds.unwrap().len() == 2 && w_j.unwrap().contains("1 of 3 rows"));
+
+        let clean_dpo = vec![ferrotensor_trainer::PreferenceRecord {
+            prompt: "ok".into(),
+            chosen: "a".into(),
+            rejected: "b".into(),
+            system: None,
+        }];
+        let (dp, dep, sh_dj, w_dj) = dpo::build_pairs(
+            (&clean_dpo, &dpo_args),
+            Some((&records, &dpo_args)),
+            &tokenizer,
+            &config,
+            &family,
+            TemplatePolicy::Auto,
+        )
+        .unwrap();
+        assert!(
+            !sh_dj && dp.len() == 1 && dep.unwrap().len() == 2 && w_dj.unwrap().contains("1 of 3")
+        );
+
+        // Resumed run keeps adapter form: legacy stays legacy; model adapter exits 2 on unfitting row.
+        let ckpt = |tpl: &str| LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: Some(LoraMetadata {
+                chat_template: Some(tpl.into()),
+                ..lora_meta()
+            }),
+        };
+        let lpol = resume_template_policy(Task::Sft, false, Some(&ckpt("chatml")));
+        let (_, _, sh_rl, w_rl) = load(&sft_args(clean_sft), None, lpol).unwrap();
+        assert!(lpol == TemplatePolicy::ForceLegacy && !sh_rl && w_rl.is_none());
+        let mpol = resume_template_policy(Task::Sft, false, Some(&ckpt("model")));
+        let req_err = load(&sft_args(dir.join("sft.jsonl")), None, mpol)
+            .err()
+            .unwrap();
+        assert!(
+            mpol == TemplatePolicy::RequireShipped
+                && Exit::for_error(req_err.as_ref()) == Exit::Unmet
+                && req_err.to_string().contains("line 2:")
+        );
+
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7971,5 +8247,73 @@ mod tests {
         };
         untracked.apply_lite();
         assert_eq!((untracked.lora_rank, untracked.lora_alpha), (4, 32.0));
+    }
+
+    #[test]
+    fn train_records_model_slug_and_sample_prompt_uses_released_template() {
+        let mut tok_json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+        let vocab = tok_json["model"]["vocab"].as_object_mut().unwrap();
+        let mut added = Vec::new();
+        for (id, tok) in [
+            (259_u64, "<|user|>"),
+            (260, "<|assistant|>"),
+            (261, "<|end|>"),
+            (262, "<|endoftext|>"),
+        ] {
+            vocab.insert(tok.to_string(), id.into());
+            added.push(serde_json::json!({
+                "id": id, "content": tok, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        tok_json["added_tokens"] = serde_json::Value::Array(added);
+        let cfg = serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "<|endoftext|>",
+            "add_bos_token": false,
+            "chat_template": "{% for m in messages %}{% if m['role'] == 'user' %}<|user|>\n{{ m['content'] }}<|end|>\n{% else %}<|assistant|>\n{{ m['content'] }}<|end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
+        });
+        let tok = Tokenizer::from_json_text(
+            Path::new("phi.json"),
+            &tok_json.to_string(),
+            Some(&cfg.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            training_chat_template_metadata(Task::Sft, false, &tok, true),
+            "model"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Sft, false, &tok, false),
+            "chatml"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Dpo, false, &tok, true),
+            "model"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Sft, true, &tok, true),
+            "none"
+        );
+        assert_eq!(
+            training_chat_template_metadata(Task::Pretrain, false, &tok, false),
+            "none"
+        );
+
+        let model_cfg: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 263,
+        }))
+        .unwrap();
+        let prompt = build_sample_prompt(&tok, &model_cfg, "hello").unwrap();
+        assert_eq!(prompt.ids, tok.encode_chat(None, "hello").unwrap());
+        assert!(
+            prompt.stop.contains(&261),
+            "released template stop token <|end|> (261) must stop --sample-prompt"
+        );
     }
 }

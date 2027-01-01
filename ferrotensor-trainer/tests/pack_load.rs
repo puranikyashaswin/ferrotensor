@@ -34,7 +34,7 @@ fn write_packable(dir: &std::path::Path) {
         .collect();
     let tokenizer = serde_json::json!({
         "added_tokens": [],
-        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
         "model": { "type": "BPE", "vocab": vocab, "merges": [] }
     });
     std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).expect("write tokenizer");
@@ -115,6 +115,23 @@ fn a_qwen3_pack_builds_the_head_norms_of_its_directory() {
     write_packable_qwen3(dir.path());
     // The 9 tensors of a Llama layer and its two head norms.
     assert_pack_matches_directory(dir.path(), 11);
+}
+
+/// The GGUF part ends at the window, which only llama.cpp needs: Ferrotensor
+/// reads the window and the positions from `config.json` in the tail.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_mistral_pack_keeps_the_sliding_window_of_its_directory() {
+    let dir = TempDir::new("pack-load-mistral");
+    write_packable(dir.path());
+    let path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("parse config");
+    config["model_type"] = "mistral".into();
+    // Below the 9 tokens of the comparison, so it hides some.
+    config["sliding_window"] = 4.into();
+    std::fs::write(&path, config.to_string()).expect("write config");
+    assert_pack_matches_directory(dir.path(), 9);
 }
 
 /// Packs the model in `dir`, which has `per_layer` tensors in each layer, and

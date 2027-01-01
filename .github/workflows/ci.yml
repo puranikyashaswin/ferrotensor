@@ -75,6 +75,9 @@ jobs:
           python3 -I scripts/test_gsm8k.py
           python3 -I scripts/test_choices.py
           python3 -I benchmarks/workloads/test_workloads.py
+      - name: GGUF check script unit tests
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B -m unittest scripts/test_check_gguf.py
 
   gpu-vulkan:
     name: GPU tests (software Vulkan)
@@ -127,6 +130,12 @@ jobs:
           cargo run --release -p ferrotensor-trainer --example lora_finetune_tiny
           cargo run --release -p ferrotensor-trainer --example resume_training
           cargo run --release -p ferrotensor-trainer --example generate_with_kv_cache
+          printf '{"raw":"hello"}\n' > "$RUNNER_TEMP/greedy-prompts.jsonl"
+          cargo run --release -p ferrotensor-trainer --example greedy_ids -- \
+            ferrotensor-trainer/tests/fixtures/gguf/smollm \
+            "$RUNNER_TEMP/greedy-prompts.jsonl" \
+            "$RUNNER_TEMP/greedy-out.jsonl" 4
+          test -s "$RUNNER_TEMP/greedy-out.jsonl"
       # PyTorch and transformers (CPU wheels) for the checks against them. The
       # family fixtures are generated here rather than committed: a tiny random
       # checkpoint per family in scripts/gen_family_fixtures.py, with its logits

@@ -78,6 +78,14 @@ pub fn run(args: PackArgs, json: bool) -> Result<()> {
             unmet(e.to_string())
         }
     })?;
+    let positions = config.max_position_embeddings.unwrap_or(0);
+    if report.context_length < positions {
+        eprintln!(
+            "note: the GGUF part of {} handles {length} tokens where the model handles {positions}: the model has a sliding attention window of {length} tokens, which llama.cpp and Ollama do not apply (Ferrotensor still reads the full config.json from the tail)",
+            args.out.display(),
+            length = report.context_length
+        );
+    }
     if json {
         print_json(&serde_json::json!({
             "out_file": args.out,
@@ -85,6 +93,7 @@ pub fn run(args: PackArgs, json: bool) -> Result<()> {
             "tail_tensors": report.tail_tensors,
             "tail_bytes": report.tail_bytes,
             "file_bytes": report.file_bytes,
+            "context_length": report.context_length,
         }))
     } else {
         println!(

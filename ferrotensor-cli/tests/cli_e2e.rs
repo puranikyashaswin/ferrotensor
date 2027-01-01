@@ -1731,7 +1731,7 @@ fn pack_writes_a_file_with_a_ferropack_tail_and_reports_its_sizes() {
         .collect();
     let tokenizer = serde_json::json!({
         "added_tokens": [],
-        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
+        "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
         "model": { "type": "BPE", "vocab": vocab, "merges": [] }
     });
     std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string())
@@ -4052,6 +4052,303 @@ fn keep_best_and_patience_flag_errors_exit_with_2() {
     );
 }
 
+/// A window below the model's positions shortens the file and is told; one at
+/// or above them, or none, does neither.
+#[test]
+fn export_gguf_says_that_a_sliding_window_shortens_the_file() {
+    let model = packable_model("export-window");
+    let path = model.path().join("config.json");
+    let mut config = read_json(&path);
+    config["model_type"] = "mistral".into();
+    let positions = config["max_position_embeddings"]
+        .as_u64()
+        .expect("positions");
+    for (window, handled) in [
+        (serde_json::json!(positions - 1), positions - 1),
+        (serde_json::json!(positions), positions),
+        (serde_json::Value::Null, positions),
+    ] {
+        config["sliding_window"] = window;
+        std::fs::write(&path, config.to_string()).expect("write config");
+        let out = model
+            .path()
+            .join(format!("window-{}.gguf", config["sliding_window"]));
+        let args = [
+            "export-gguf",
+            "--model",
+            s(model.path()),
+            "--out",
+            s(&out),
+            "--json",
+        ];
+        let run = ferrotensor(&args);
+        assert_success(&run);
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("JSON");
+        assert_eq!(report["context_length"], handled);
+        let note = format!("handles {handled} tokens where the model handles {positions}");
+        let stderr = text(&run.stderr);
+        assert_eq!(
+            stderr.contains(&note),
+            handled < positions,
+            "stderr: {stderr}"
+        );
+    }
+}
+
+/// Every kind that loads here and that llama.cpp cannot run is refused by name.
+#[test]
+fn export_gguf_refuses_lfm2_by_name_with_2() {
+    let model = packable_model("export-lfm2");
+    let path = model.path().join("config.json");
+    let mut config = read_json(&path);
+    config["model_type"] = "lfm2".into();
+    std::fs::write(&path, config.to_string()).expect("write config");
+    let out = model.path().join("lfm2.gguf");
+    let run = ferrotensor(&["export-gguf", "--model", s(model.path()), "--out", s(&out)]);
+    assert_eq!(run.status.code(), Some(2), "stderr: {}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert!(
+        stderr.contains("has model_type lfm2: llama.cpp's lfm2 norms each query and key head"),
+        "stderr: {stderr}"
+    );
+    assert!(!out.exists());
+}
+
+/// A window below the model's positions shortens the GGUF part of a pack and is
+/// reported on stderr and in `--json`; one at or above them, or none, does neither.
+#[test]
+fn pack_says_that_a_sliding_window_shortens_the_gguf_part() {
+    let model = packable_model("pack-window");
+    let path = model.path().join("config.json");
+    let mut config = read_json(&path);
+    config["model_type"] = "mistral".into();
+    let positions = config["max_position_embeddings"]
+        .as_u64()
+        .expect("positions");
+    for (window, handled) in [
+        (serde_json::json!(positions - 1), positions - 1),
+        (serde_json::json!(positions), positions),
+        (serde_json::Value::Null, positions),
+    ] {
+        config["sliding_window"] = window;
+        std::fs::write(&path, config.to_string()).expect("write config");
+        let out = model
+            .path()
+            .join(format!("window-{}.ft.gguf", config["sliding_window"]));
+        let args = [
+            "pack",
+            "--model",
+            s(model.path()),
+            "--out",
+            s(&out),
+            "--json",
+        ];
+        let run = ferrotensor(&args);
+        assert_success(&run);
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("JSON");
+        assert_eq!(report["context_length"], handled);
+        let note = format!("handles {handled} tokens where the model handles {positions}");
+        let stderr = text(&run.stderr);
+        assert_eq!(
+            stderr.contains(&note),
+            handled < positions,
+            "stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn pack_refuses_gpt2_and_phi3_by_name_with_2() {
+    let fixture_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("ferrotensor-trainer/tests/fixtures/gguf");
+    for kind in ["gpt2", "phi3"] {
+        let dir = common::TempDir::new(&format!("pack-refuse-{kind}"));
+        let out = dir.path().join(format!("{kind}.ft.gguf"));
+        let model = fixture_root.join(kind);
+        let run = ferrotensor(&["pack", "--model", s(&model), "--out", s(&out)]);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "{kind} stderr: {}",
+            text(&run.stderr)
+        );
+        let stderr = text(&run.stderr);
+        assert!(
+            stderr.contains(&format!("has model_type {kind}")),
+            "{kind} stderr: {stderr}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+/// Concrete wrong-adapter regression: a Llama-3.2-3B adapter (kv_out=1024,
+/// in_dim=3072) applied to a Phi-3-mini-4k base config (hidden=3072,
+/// 32 Q/KV heads -> qkv_proj [9216, 3072]) must exit with code 2 in both
+/// `merge` and `export-gguf --lora`, never silently land K into V rows.
+#[test]
+fn merge_and_export_refuse_llama3_3b_adapter_on_phi3_mini_4k_with_2() {
+    use std::io::Write as _;
+
+    let tmp = common::TempDir::new("llama3-on-phi3-refuse");
+    let model = tmp.path().join("phi3");
+    std::fs::create_dir_all(&model).expect("mkdir");
+    let config = serde_json::json!({
+        "model_type": "phi3",
+        "hidden_size": 3072,
+        "intermediate_size": 8192,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 32,
+        "vocab_size": 32064,
+        "max_position_embeddings": 4096,
+        "hidden_act": "silu"
+    });
+    std::fs::write(model.join("config.json"), config.to_string()).expect("config");
+
+    // Minimal valid byte-level BPE tokenizer so export would succeed if the
+    // fused-projection adapter guard were removed.
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": true
+        },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "vocab": {"a": 0},
+            "merges": []
+        }
+    });
+    std::fs::write(model.join("tokenizer.json"), tokenizer.to_string()).expect("tokenizer");
+
+    // Complete sparse Phi-3-mini-4k checkpoint (embeddings, final norm, and
+    // all layer-0 weights) so neither merge nor export-gguf can fail for a
+    // missing tensor instead of the adapter mismatch.
+    let specs: &[(&str, &[usize])] = &[
+        ("model.embed_tokens.weight", &[32064, 3072]),
+        ("model.norm.weight", &[3072]),
+        ("model.layers.0.input_layernorm.weight", &[3072]),
+        ("model.layers.0.self_attn.qkv_proj.weight", &[9216, 3072]),
+        ("model.layers.0.self_attn.o_proj.weight", &[3072, 3072]),
+        ("model.layers.0.post_attention_layernorm.weight", &[3072]),
+        ("model.layers.0.mlp.gate_up_proj.weight", &[16384, 3072]),
+        ("model.layers.0.mlp.down_proj.weight", &[3072, 8192]),
+    ];
+    let mut header_map = serde_json::Map::new();
+    header_map.insert(
+        "__metadata__".to_string(),
+        serde_json::json!({"format": "pt"}),
+    );
+    let mut offset = 0u64;
+    for &(name, shape) in specs {
+        let bytes = shape.iter().product::<usize>() as u64 * 2;
+        header_map.insert(
+            name.to_string(),
+            serde_json::json!({
+                "dtype": "F16",
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes]
+            }),
+        );
+        offset += bytes;
+    }
+    let mut header = serde_json::to_vec(&serde_json::Value::Object(header_map)).expect("header");
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut f = std::fs::File::create(model.join("model.safetensors")).expect("create weights");
+    f.write_all(&(header.len() as u64).to_le_bytes())
+        .expect("len");
+    f.write_all(&header).expect("hdr");
+    f.set_len(8 + header.len() as u64 + offset)
+        .expect("sparse len");
+    drop(f);
+
+    let a_bytes = vec![0u8; 3072 * 2 * 4];
+    let b_bytes = vec![0u8; 2 * 1024 * 4];
+    let views = std::collections::HashMap::from([
+        (
+            "model.layers.0.self_attn.k_proj.lora_A.weight".to_string(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![3072, 2], &a_bytes)
+                .expect("lora_A"),
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.lora_B.weight".to_string(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 1024], &b_bytes)
+                .expect("lora_B"),
+        ),
+    ]);
+    let metadata = std::collections::HashMap::from([
+        ("format".to_string(), "ferrotensor-lora".to_string()),
+        ("rank".to_string(), "2".to_string()),
+        ("alpha".to_string(), "4".to_string()),
+        ("target_modules".to_string(), "k_proj".to_string()),
+    ]);
+    let adapter = tmp.path().join("llama3_3b_k.safetensors");
+    safetensors::tensor::serialize_to_file(views, &Some(metadata), &adapter).expect("adapter");
+
+    let assert_refusal = |cmd: &str, stderr: &str| {
+        for needle in [
+            "model.layers.0.self_attn.k_proj.lora_A.weight",
+            "[1024, 3072]",
+            "model.layers.0.self_attn.qkv_proj.weight",
+            "does not match",
+            "config.json",
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{cmd} stderr missing {needle:?}: {stderr}"
+            );
+        }
+    };
+
+    let merged_out = tmp.path().join("merged");
+    let run_merge = ferrotensor(&[
+        "merge",
+        "--model",
+        s(&model),
+        "--lora",
+        s(&adapter),
+        "--out",
+        s(&merged_out),
+    ]);
+    let merge_stderr = text(&run_merge.stderr);
+    assert_eq!(
+        run_merge.status.code(),
+        Some(2),
+        "merge stderr: {merge_stderr}"
+    );
+    assert_refusal("merge", &merge_stderr);
+    assert!(!merged_out.exists());
+
+    let gguf_out = tmp.path().join("phi3.gguf");
+    let run_export = ferrotensor(&[
+        "export-gguf",
+        "--model",
+        s(&model),
+        "--lora",
+        s(&adapter),
+        "--out",
+        s(&gguf_out),
+    ]);
+    let export_stderr = text(&run_export.stderr);
+    assert_eq!(
+        run_export.status.code(),
+        Some(2),
+        "export-gguf stderr: {export_stderr}"
+    );
+    assert_refusal("export-gguf", &export_stderr);
+    assert!(!gguf_out.exists());
+}
+
 #[test]
 fn export_gguf_warns_when_base_has_no_chat_template() {
     let model = packable_model("export-no-template");
@@ -5260,4 +5557,86 @@ fn train_with_save_lora_creates_missing_parent_directory() {
         !out4.path().join("should_not_exist").exists(),
         "failing --out must not leave --save-lora parent directory behind"
     );
+}
+
+#[test]
+fn train_sample_prompt_refused_by_template_fails_before_training() {
+    let model = model_dir("b6-sample-prompt-refused");
+    std::fs::write(
+        model.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "chat_template": "{% if messages|length < 2 %}{{ raise_exception('need system and user') }}{% endif %}{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"
+        })
+        .to_string(),
+    )
+    .expect("write tokenizer_config.json");
+    let out = common::TempDir::new("b6-sample-prompt-out");
+    let data = out.path().join("train.jsonl");
+    std::fs::write(
+        &data,
+        "{\"system\":\"sys\",\"prompt\":\"w4\",\"response\":\"w5\"}\n",
+    )
+    .expect("write sft jsonl");
+
+    let run = ferrotensor(&[
+        "train",
+        "--model",
+        s(model.path()),
+        "--data",
+        s(&data),
+        "--seq-len",
+        "16",
+        "--out",
+        s(out.path()),
+        "--max-steps",
+        "1",
+        "--sample-prompt",
+        "w4",
+        "--json",
+    ]);
+    let stdout = text(&run.stdout);
+    let stderr = text(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "refused --sample-prompt must exit with code 2 before training\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("error json on stdout");
+    let error = json["error"].as_str().expect("error string");
+    assert!(
+        error.contains("--sample-prompt") && error.contains("need system and user"),
+        "error must name --sample-prompt and template refusal: {error}"
+    );
+    assert!(
+        !out.path().join("lora_adapters.safetensors").exists(),
+        "must fail before training or saving an adapter"
+    );
+    assert!(
+        !out.path().join("metrics.jsonl").exists(),
+        "must fail before creating metrics.jsonl"
+    );
+}
+
+#[test]
+fn b4_lora_targets_help_mentions_lm_head_and_base_model_stop_counts() {
+    for sub in ["train", "finetune"] {
+        let run = ferrotensor(&[sub, "--help"]);
+        assert_success(&run);
+        let help = text(&run.stdout);
+        let section = help
+            .split("--lora-targets")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{sub} --help missing --lora-targets:\n{help}"));
+        let next_flag = section.find("\n      --").unwrap_or(section.len());
+        let flag_help = &section[..next_flag];
+        assert!(
+            flag_help.contains("lm_head")
+                && flag_help.contains("NVIDIA H100 NVL")
+                && flag_help.contains("1 of 10")
+                && flag_help.contains("10 of 10"),
+            "{sub} --lora-targets help must state lm_head, NVIDIA H100 NVL, and both 1 of 10 and 10 of 10 counts:\n{flag_help}"
+        );
+    }
 }

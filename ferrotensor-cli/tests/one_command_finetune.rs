@@ -2352,7 +2352,7 @@ fn every_supported_family_trains_merges_and_reloads() {
         let old_merged = hub.path(&out_name).join("merged");
         if !merges {
             // Earlier merged directory must survive when the family announces
-            // upfront that its adapter cannot be merged.
+            // upfront that finetune does not merge its adapter.
             std::fs::create_dir_all(&old_merged).expect("create old merged");
             std::fs::write(
                 old_merged.join("README.md"),
@@ -2451,9 +2451,9 @@ fn every_supported_family_trains_merges_and_reloads() {
             if let Some((json, stderr)) = &finetuned {
                 assert_eq!(json["merged"], Value::Null, "{family}: {json}");
                 assert!(
-                    json["not_merged"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("cannot be merged")),
+                    json["not_merged"].as_str().is_some_and(
+                        |s| s.contains("does not merge") && s.contains("ferrotensor merge")
+                    ),
                     "{family}: {json}"
                 );
                 assert!(

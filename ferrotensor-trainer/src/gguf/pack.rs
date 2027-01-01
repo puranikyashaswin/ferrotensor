@@ -12,11 +12,14 @@
 //! returns its index.
 
 use super::{
-    gguf_header, prepare_export, write_tensor, write_zeros, GgufPrecision, GgufTensor, MetaValue,
-    PreparedExport, Result,
+    gguf_header, prepare_export, write_tensor, write_zeros, Arch, GgufPrecision, GgufTensor,
+    MetaValue, PreparedExport, Result,
 };
 use crate::checkpoint::LoraCheckpoint;
-use crate::merge::{adapters_by_target, check_output_parent, write_through_temp_file};
+use crate::merge::{
+    adapters_by_target, check_float_values, check_output_parent, write_through_temp_file_checked,
+    WriteError,
+};
 pub use ferrotensor_loader::pack::{
     read_pack_index, IndexEntry, PackError, PackIndex, PACK_ALIGNMENT,
 };
@@ -41,6 +44,11 @@ pub struct PackReport {
     pub tail_bytes: u64,
     /// Bytes of the whole file.
     pub file_bytes: u64,
+    /// The context length written to the GGUF part. It is below the model's
+    /// `max_position_embeddings` when the model has a sliding attention window,
+    /// which llama.cpp and Ollama do not apply; Ferrotensor still reads the
+    /// full `config.json` from the tail.
+    pub context_length: usize,
 }
 
 /// Where the bytes of a tail item come from.
@@ -177,35 +185,40 @@ fn write_own(tensor: &GgufTensor<'_>, bytes: &[u8], out: &mut impl Write) -> std
     Ok(())
 }
 
-/// Fails when an f16 write of `tensor` would turn a finite value into
-/// infinity, which a bf16 or f32 checkpoint can hold above 65504.
+/// Fails when an f16 write of a non-f16 `tensor` would turn a finite value
+/// above 65504 into infinity or encounters a non-finite value. Stored f16
+/// tensors cannot overflow f16 and are checked for non-finite values while
+/// being written so they are not read twice.
 fn check_f16_range(
     weights: &ferrotensor_loader::WeightsContext,
     tensor: &GgufTensor<'_>,
 ) -> Result<()> {
-    if tensor.target != super::Float::F16 || tensor.stored == super::Float::F16 {
+    if tensor.values.is_some()
+        || tensor.target != super::Float::F16
+        || tensor.stored == super::Float::F16
+    {
         return Ok(());
     }
-    let mut overflow = None;
+    let mut bad: Option<String> = None;
     weights.read_bytes(&tensor.source, |bytes, _| {
         let mut values = vec![0.0f32; bytes.len() / tensor.stored.width()];
         tensor.stored.decode(bytes, &mut values);
-        overflow = values
-            .iter()
-            .find(|&&v| v.is_finite() && v.abs() >= 65504.0 && !half::f16::from_f32(v).is_finite())
-            .copied();
+        if let Err(WriteError::Data(msg)) = check_float_values(
+            &tensor.source,
+            &values,
+            tensor.target,
+            "pack stores f16 weights",
+        ) {
+            bad = Some(msg);
+        }
     })?;
-    match overflow {
-        Some(value) => Err(format!(
-            "{} has the value {value}, which is above the f16 range; pack stores f16 weights",
-            tensor.source
-        )
-        .into()),
+    match bad {
+        Some(msg) => Err(msg.into()),
         None => Ok(()),
     }
 }
 
-/// Write the Llama, Qwen2 or Qwen3 model in `model_dir` to the new FerroPack file
+/// Write the Llama, Mistral, Qwen2 or Qwen3 model in `model_dir` to the new FerroPack file
 /// `out`, named `name`: the GGUF part [`export_gguf`](super::export_gguf)
 /// writes, 16 KiB aligned, then the tail. With `adapter`, its tensors go in
 /// the tail unmerged, so llama.cpp runs the base model.
@@ -215,8 +228,9 @@ fn check_f16_range(
 /// Fails, before writing, for every input [`export_gguf`](super::export_gguf) refuses, when
 /// `out` exists, when the adapter is a PiSSA adapter, holds base weights or
 /// does not match the base, and when a bf16 or f32 weight holds a value above
-/// the f16 range. I/O errors while writing are returned as they occur, as
-/// `std::io::Error`.
+/// the f16 range. Non-finite values in stored f16 or f32-targeted weights are
+/// found while writing, and the unfinished temporary file is removed. I/O
+/// errors while writing are returned as they occur, as `std::io::Error`.
 pub fn pack(
     model_dir: &Path,
     name: &str,
@@ -228,10 +242,23 @@ pub fn pack(
     }
     check_output_parent(out)?;
     let PreparedExport {
+        arch,
         weights,
         tensors,
         mut metadata,
+        context_length,
+        fused,
     } = prepare_export(model_dir, name, None, GgufPrecision::F16, PACK_ALIGNMENT)?;
+    // The reader checks a pack against the tensor names of a Llama-style model.
+    if matches!(arch, Arch::Gpt2 | Arch::Phi3) {
+        return Err(format!(
+            "{} has model_type {}; pack writes llama, mistral, qwen2 and qwen3 models only (and \
+             qwen4_moe); export-gguf writes this one",
+            model_dir.join("config.json").display(),
+            arch.name()
+        )
+        .into());
+    }
     if let Some(adapter) = adapter {
         if adapter
             .metadata
@@ -247,7 +274,7 @@ pub fn pack(
         }
         // The same checks as a merge: LoRA metadata, no trained base weights,
         // every target present with the shape the adapter expects.
-        adapters_by_target(adapter, &weights)?;
+        adapters_by_target(adapter, &weights, Ok(&fused))?;
     }
     for tensor in &tensors {
         check_f16_range(&weights, tensor)?;
@@ -270,7 +297,10 @@ pub fn pack(
     let mut gguf_entries = Vec::with_capacity(tensors.len());
     let mut data_len = 0u64;
     for tensor in &tensors {
-        gguf_entries.push(gguf_entry(tensor, data_offset + data_len));
+        // The reader takes what is not in the checkpoint from config.json.
+        if tensor.values.is_none() {
+            gguf_entries.push(gguf_entry(tensor, data_offset + data_len));
+        }
         data_len += tensor.byte_len().next_multiple_of(PACK_ALIGNMENT) as u64;
     }
     // Each tensor is padded to the alignment, so the data region ends on a
@@ -394,21 +424,15 @@ pub fn pack(
     tail_header.extend(data_len.to_le_bytes());
     tail_header.resize(TAIL_HEADER_LEN, 0);
 
-    write_through_temp_file(out, |file| {
+    write_through_temp_file_checked(out, |file| {
         file.write_all(&header)?;
         for tensor in &tensors {
-            let mut written = Ok(());
-            weights
-                .read_bytes(&tensor.source, |bytes, _| {
-                    written = write_tensor(tensor, bytes, &mut *file, PACK_ALIGNMENT);
-                })
-                .map_err(std::io::Error::other)?;
-            written?;
+            write_tensor(&weights, tensor, file, PACK_ALIGNMENT)?;
         }
         if file.stream_position()? != tail_offset {
-            return Err(std::io::Error::other(
+            return Err(WriteError::Io(std::io::Error::other(
                 "internal error: the data region does not end where the tail starts",
-            ));
+            )));
         }
         file.write_all(&tail_header)?;
         file.write_all(&index)?;
@@ -422,7 +446,7 @@ pub fn pack(
                         .read_bytes(&tensor.source, |bytes, _| {
                             written = write_own(tensor, bytes, &mut *file);
                         })
-                        .map_err(std::io::Error::other)?;
+                        .map_err(|e| WriteError::Io(std::io::Error::other(e)))?;
                     written?;
                 }
                 TailSource::Lora(values) => {
@@ -441,6 +465,7 @@ pub fn pack(
         tail_tensors,
         tail_bytes: tail_size,
         file_bytes: file_end,
+        context_length,
     })
 }
 
@@ -453,7 +478,9 @@ pub fn pack(
 )]
 mod tests {
     use super::*;
-    use crate::gguf::tests::{parse, rank2_adapter, tiny_values, write_tiny_model, Parsed};
+    use crate::gguf::tests::{
+        parse, rank2_adapter, tiny_values, write_tiny_llama3, write_tiny_model, Parsed,
+    };
     use crate::gguf::{export_gguf, GgufPrecision};
     use crate::merge::temp_files_of;
     use std::collections::HashMap;
@@ -949,6 +976,74 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn pack_skips_precheck_for_stored_f16_and_refuses_non_finite_while_writing() {
+        let dir = write_tiny_model("pack_f16_non_finite");
+        let tensors = source(&dir);
+        let write_f16 = |up_bits: Option<u16>| {
+            let owned: Vec<_> = tensors
+                .iter()
+                .map(|(n, (s, vals))| {
+                    let f16 = s.len() == 2;
+                    let mut bytes = encoded(vals.iter().copied(), f16);
+                    if let (Some(bits), true) = (up_bits, n == "model.layers.0.mlp.up_proj.weight")
+                    {
+                        bytes[..2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                    let dt = if f16 {
+                        safetensors::Dtype::F16
+                    } else {
+                        safetensors::Dtype::F32
+                    };
+                    (n.clone(), dt, s.clone(), bytes)
+                })
+                .collect();
+            let views = owned.iter().map(|(n, dt, s, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, s.clone(), d).unwrap(),
+                )
+            });
+            std::fs::write(
+                dir.join("model.safetensors"),
+                safetensors::tensor::serialize(views, &None).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Pre-write check_f16_range skips stored f16 without reading it; pack
+        // still refuses non-finite stored f16 while writing and deletes temp files.
+        write_f16(Some(0x7e00));
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir).unwrap();
+        let up = GgufTensor {
+            name: "blk.0.ffn_up.weight".into(),
+            source: "model.layers.0.mlp.up_proj.weight".into(),
+            shape: vec![4, 8],
+            values: None,
+            stored: crate::merge::Float::F16,
+            target: crate::merge::Float::F16,
+            rope_heads: None,
+            transposed: false,
+            low_ranks: Vec::new(),
+        };
+        check_f16_range(&weights, &up).unwrap();
+        assert!(weights.tensors_read().is_empty());
+
+        let out = dir.join("tiny.ft.gguf");
+        let err = pack(&dir, "tiny", None, &out).unwrap_err().to_string();
+        assert!(
+            err.contains("model.layers.0.mlp.up_proj.weight") && err.contains("non-finite"),
+            "{err}"
+        );
+        assert!(!out.exists() && temp_files_of(&out).is_empty());
+
+        write_f16(None);
+        pack(&dir, "tiny", None, &out).unwrap();
+        assert!(out.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     // ---- Loading (S2): the reader side, against the source tensors. ----
 
     use ferrotensor_loader::pack::PackFile;
@@ -1189,6 +1284,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// llama.cpp reads the rotary factors from the GGUF part; Ferrotensor
+    /// computes them from `config.json`, so the index leaves them out.
+    #[test]
+    fn a_llama_3_pack_has_the_rope_factors_in_its_gguf_part_only() {
+        let dir = write_tiny_llama3("pack_llama3", true);
+        let file = dir.join("tiny.ft.gguf");
+        let report = pack(&dir, "tiny", None, &file).unwrap();
+        assert_eq!(report.gguf_tensors, 13);
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(parse(&bytes).tensors[0].0, "rope_freqs.weight");
+        let index = read_pack_index(&bytes).unwrap();
+        let base = index.entries.iter().filter(|e| e.store == "gguf");
+        assert_eq!(base.count(), 12);
+        let opened = PackFile::open(&file).unwrap();
+        let config = opened.blob("config.json").unwrap().unwrap();
+        let config = ModelLoader::config_from_bytes(&file, config).unwrap();
+        opened.check_config(&config).unwrap();
+        assert!(ferrotensor_graph::rope::rope_scaling(&config)
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn write_own_handles_non_tile_aligned_shapes() {
         let (n, k) = (35usize, 37usize);
@@ -1200,10 +1318,12 @@ mod tests {
             name: "blk.0.attn_q.weight".into(),
             source: "model.layers.0.self_attn.q_proj.weight".into(),
             shape: vec![n, k],
+            values: None,
             stored: crate::merge::Float::F32,
             target: crate::merge::Float::F16,
             rope_heads: None,
-            low_rank: None,
+            transposed: false,
+            low_ranks: Vec::new(),
         };
         let mut got = Vec::new();
         write_own(&tensor, &raw, &mut got).unwrap();
@@ -1233,6 +1353,125 @@ mod tests {
             msg.contains(&out.display().to_string()),
             "error must name output path: {msg}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_reports_shortened_context_length_for_sliding_window_mistral() {
+        let dir = write_tiny_model("pack-mistral-window");
+        let cfg_path = dir.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        config["model_type"] = "mistral".into();
+        config["max_position_embeddings"] = 64.into();
+        config["sliding_window"] = 16.into();
+        std::fs::write(&cfg_path, config.to_string()).unwrap();
+
+        let out = dir.join("mistral.ft.gguf");
+        let report = pack(&dir, "mistral", None, &out).unwrap();
+        assert_eq!(report.context_length, 16);
+        let parsed = parse(&std::fs::read(&out).unwrap());
+        assert!(parsed
+            .metadata
+            .contains(&("llama.context_length".to_string(), MetaValue::U32(16))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pack_preserves_bos_for_chatml_model_with_own_template_and_postprocessor() {
+        let dir = write_tiny_model("pack-chatml-bos");
+        // Model with `<|im_start|>` (id 4), `<|im_end|>` (id 5), `<s>` (id 6),
+        // post-processor prepending `<s>` (id 6), its own ChatML template, and
+        // neither `bos_token` nor `add_bos_token` in configs.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}
+                ],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [6], "tokens": ["<s>"]}
+                }
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "added_tokens": [
+                {"id": 4, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 6, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": {
+                    "a": 0, "b": 1, "c": 2, "d": 3,
+                    "<|im_start|>": 4, "<|im_end|>": 5, "<s>": 6, "e": 7
+                },
+                "merges": []
+            }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+        let tok_cfg = serde_json::json!({
+            "eos_token": "<|im_end|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
+        });
+        std::fs::write(dir.join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
+
+        let out = dir.join("chatml.ft.gguf");
+        pack(&dir, "chatml", None, &out).unwrap();
+        let parsed = parse(&std::fs::read(&out).unwrap());
+        assert!(parsed
+            .metadata
+            .contains(&("tokenizer.ggml.add_bos_token".into(), MetaValue::Bool(true))));
+        assert!(parsed
+            .metadata
+            .contains(&("tokenizer.ggml.bos_token_id".into(), MetaValue::U32(6))));
+
+        let dir_tok = ferrotensor_loader::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let pf = PackFile::open(&out).unwrap();
+        let tok_bytes = pf.blob("tokenizer.json").unwrap().unwrap();
+        let cfg_bytes = pf.blob("tokenizer_config.json").unwrap().unwrap();
+        let model_cfg_bytes = pf.blob("config.json").unwrap().unwrap();
+        let pack_tok = ferrotensor_loader::Tokenizer::from_json_text_with_config_and_templates(
+            &out,
+            std::str::from_utf8(tok_bytes).unwrap(),
+            Some(std::str::from_utf8(cfg_bytes).unwrap()),
+            Some(std::str::from_utf8(model_cfg_bytes).unwrap()),
+            None,
+            pf.chat_template(),
+            pf.add_bos_token(),
+        )
+        .unwrap();
+        let dir_ids = dir_tok.encode_conversation(None, &["a"]).unwrap();
+        let pack_ids = pack_tok.encode_conversation(None, &["a"]).unwrap();
+        assert_eq!(dir_ids.first(), Some(&6), "dir ids: {dir_ids:?}");
+        assert_eq!(pack_ids, dir_ids, "pack lost BOS vs dir");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

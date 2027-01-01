@@ -190,6 +190,9 @@ pub struct Lfm2Config {
     /// RoPE type and base (`transformers` 5 layout).
     #[serde(default)]
     pub rope_parameters: Option<RopeConfig>,
+    /// Share of each attention head rotated by RoPE (`1.0` for full rotation).
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
     /// Attention window of sliding-window layers, in tokens. Mistral applies
     /// it to every layer; Qwen2 only with `use_sliding_window`. A config
     /// without the key has 4096, the default of `MistralConfig` and
@@ -352,6 +355,29 @@ impl Lfm2Config {
             (None, Some(bits)) => format!("{bits}-bit"),
             (None, None) => "quantization_config".to_string(),
         })
+    }
+
+    /// Returns the unsupported `partial_rotary_factor` value when this config
+    /// is `model_type: "phi3"` and sets `partial_rotary_factor` (top-level,
+    /// under `rope_parameters`, or under `rope_scaling`) to anything other
+    /// than `1.0`.
+    #[must_use]
+    pub fn unsupported_phi3_partial_rotary_factor(&self) -> Option<f64> {
+        if self.model_type.as_deref() != Some("phi3") {
+            return None;
+        }
+        [
+            self.partial_rotary_factor,
+            self.rope_parameters
+                .as_ref()
+                .and_then(|r| r.partial_rotary_factor),
+            self.rope_scaling
+                .as_ref()
+                .and_then(|r| r.partial_rotary_factor),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&factor| factor != 1.0)
     }
 }
 
@@ -564,6 +590,15 @@ fn validate_config(path: &Path, c: &Lfm2Config) -> Result<(), LoaderError> {
             MAX_HIDDEN_SIZE,
         )?;
         check_range(path, "quantization.bits", q.bits, 1, 32)?;
+    }
+    if let Some(factor) = c.unsupported_phi3_partial_rotary_factor() {
+        return Err(json_error(
+            path,
+            format!(
+                "partial_rotary_factor {factor} is not supported for model_type \"phi3\"; \
+                 only 1.0 is supported"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1782,6 +1817,35 @@ mod tests {
         let cfg =
             ModelLoader::config_from_bytes(Path::new("config.json"), plain.as_bytes()).unwrap();
         assert_eq!(cfg.pre_quantized_description(), None);
+    }
+
+    #[test]
+    fn refuses_phi3_partial_rotary_factor_other_than_one() {
+        let base = r#""model_type": "phi3", "hidden_size": 8, "intermediate_size": 16,
+            "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 32"#;
+        for bad in [
+            r#""partial_rotary_factor": 0.5"#,
+            r#""rope_parameters": {"partial_rotary_factor": 0.25}"#,
+            r#""rope_scaling": {"partial_rotary_factor": 0.75}"#,
+        ] {
+            let text = format!("{{{base}, {bad}}}");
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("partial_rotary_factor") && err.contains("phi3"),
+                "{bad}: {err}"
+            );
+        }
+        for ok in [
+            "",
+            r#", "partial_rotary_factor": 1.0"#,
+            r#", "partial_rotary_factor": null"#,
+            r#", "rope_parameters": {"partial_rotary_factor": 1.0}"#,
+        ] {
+            let text = format!("{{{base}{ok}}}");
+            ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes()).unwrap();
+        }
     }
 
     #[test]

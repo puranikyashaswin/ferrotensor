@@ -8,7 +8,8 @@ use crate::{
 use ferrotensor_graph::family::FamilySpec;
 use ferrotensor_loader::{Lfm2Config, Tokenizer};
 use ferrotensor_trainer::data::{
-    build_preference_pairs, read_preference_records, shuffled_indices, PreferenceRecord,
+    build_preference_pairs_sets, read_preference_records, shuffled_indices, PreferenceRecord,
+    TemplatePolicy,
 };
 use ferrotensor_trainer::default_head_memory_limit;
 use ferrotensor_trainer::dpo::{eval_dpo_within, MAX_PAIRS_PER_PASS};
@@ -157,32 +158,57 @@ pub fn read_records(args: &DataArgs) -> Result<Vec<PreferenceRecord>> {
     Ok(records)
 }
 
-/// Tokenizes `records` into pairs, each side cut to `--seq-len` tokens.
+pub type PreferencePairRun = (
+    Vec<PreferencePair>,
+    Option<Vec<PreferencePair>>,
+    bool,
+    Option<String>,
+);
+
+/// Tokenizes train (and optional eval) preference `records` with one shared run-wide
+/// chat template decision, returning `(train_pairs, eval_pairs, used_shipped, warning)`.
 ///
 /// # Errors
-///
-/// When `--seq-len` is past the model's positions, a text does not encode,
-/// or every pair loses its whole response to the cut.
+/// When `--seq-len` is past the model's positions, a record fails, or either set keeps no pairs.
 pub fn build_pairs(
-    records: &[PreferenceRecord],
-    args: &DataArgs,
+    train: (&[PreferenceRecord], &DataArgs),
+    eval: Option<(&[PreferenceRecord], &DataArgs)>,
     tokenizer: &Tokenizer,
     config: &Lfm2Config,
     family: &FamilySpec,
-) -> Result<Vec<PreferencePair>> {
+    policy: TemplatePolicy,
+) -> Result<PreferencePairRun> {
+    let (records, args) = train;
     family
         .check_positions(config, args.seq_len, "--seq-len")
         .map_err(|e| unmet(e.to_string()))?;
-    let pairs = build_preference_pairs(records, tokenizer, !args.no_chat_template, args.seq_len)
-        .map_err(|e| unmet(format!("{}: {e}", args.data.display())))?;
-    if pairs.is_empty() {
-        return Err(unmet(format!(
-            "{} produced no usable pairs (every response is cut off by --seq-len {})",
-            args.data.display(),
-            args.seq_len
-        )));
+    let train_lbl = format!("{}: record", args.data.display());
+    let eval_lbl = eval.map(|(_, ea)| format!("{}: record", ea.data.display()));
+    let mut sets: Vec<(&str, &[PreferenceRecord])> = vec![(&train_lbl, records)];
+    if let (Some((er, _)), Some(el)) = (eval, eval_lbl.as_deref()) {
+        sets.push((el, er));
     }
-    Ok(pairs)
+    let (mut built, shipped, warning) = build_preference_pairs_sets(
+        &sets,
+        tokenizer,
+        !args.no_chat_template,
+        policy,
+        args.seq_len,
+    )
+    .map_err(unmet)?;
+    let check = |pairs: Vec<PreferencePair>, a: &DataArgs| -> Result<Vec<PreferencePair>> {
+        if pairs.is_empty() {
+            return Err(unmet(format!(
+                "{} produced no usable pairs (every response is cut off by --seq-len {})",
+                a.data.display(),
+                a.seq_len
+            )));
+        }
+        Ok(pairs)
+    };
+    let pairs = check(built.remove(0), args)?;
+    let eval_pairs = eval.map(|(_, ea)| check(built.remove(0), ea)).transpose()?;
+    Ok((pairs, eval_pairs, shipped, warning))
 }
 
 /// The pairs of one epoch in shuffled order, `batch_size` at a time.
@@ -239,13 +265,17 @@ pub fn eval_means(
 /// When the pairs or the adapter do not load, or a readback fails.
 pub fn eval(args: &EvalArgs, base: &Loaded, records: &[PreferenceRecord]) -> Result<()> {
     let beta = args.data.dpo_beta;
-    let pairs = build_pairs(
-        records,
-        &args.data,
+    let (pairs, _, _, warning) = build_pairs(
+        (records, &args.data),
+        None,
         &base.tokenizer,
         &base.config,
         &base.family,
+        TemplatePolicy::Auto,
     )?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
     let meta = args.lora.as_deref().map(adapter_metadata).transpose()?;
     let model = build_model(base, meta.as_ref(), false)?;
     if let Some(path) = &args.lora {

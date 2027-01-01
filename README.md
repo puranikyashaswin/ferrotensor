@@ -84,9 +84,14 @@ is in the [CLI README](ferrotensor-cli/README.md).
 | 3 | `ferrotensor finetune --model ORG/NAME --data rows.csv --out outputs/run` | Downloads the model if the cache does not have it, runs LoRA fine-tuning with the settings `plan` chose, and writes the adapter, the merged model in `outputs/run/merged` and its model card |
 | 4 | `ferrotensor chat --model DIR --lora outputs/run/lora_adapters.safetensors` | Talks to the result, one message per line (ChatML, Llama 3 and Mistral v0.3 models) |
 | 5 | `ferrotensor merge --model DIR --lora outputs/run/lora_adapters.safetensors --out outputs/merged` | For an adapter that `finetune` did not merge itself (`train`, `--no-merge`): folds the adapter into the base weights and writes a standalone model directory; `export-adapter` writes a PEFT adapter for PyTorch instead |
-| 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes the model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. Written to the GGUF v3 specification; llama.cpp loaded the SmolLM2-1.7B file on one A10G run and matched Ferrotensor's greedy completion of one prompt, two tokens ([results](benchmarks/RESULTS.md#real-hardware-run-16-november-2026)) |
+| 6 | `ferrotensor export-gguf --model outputs/merged --out model.gguf` | Writes a GPT-2, Llama, Mistral, Phi-3, Qwen2 or Qwen3 model as one GGUF v3 file (f16, or `--f32`) for llama.cpp and Ollama; `--lora` adds an adapter while writing. On an AMD EPYC 7513 32-core CPU (CPU builds of llama.cpp 1.2.0-dev and Ollama 0.40.26), the files of nine models, from GPT-2 to Phi-3-mini, gave Ferrotensor's token ids: 64 greedy ids on each of 20 prompts, except one near tie on SmolLM2 (prompt 14, token 13) ([what is compared, and what is refused](ferrotensor-cli/README.md#llamacpp-and-ollama-export-gguf)) |
 | 7 | `ferrotensor pretrain --data corpus.txt --out outputs/tiny` | Trains a small model from random weights with a byte-level tokenizer, or with `--tokenizer bpe` a BPE one learned from the corpus, for learning and experiments; `generate --raw` loads the result |
 | 8 | `ferrotensor serve --model DIR --lora outputs/run/lora_adapters.safetensors` | Serves the model over the OpenAI chat completions API on `127.0.0.1:8080` (`--host` and `--port` change it), so an editor, an agent or `curl` can use it; the server has no authentication ([details](ferrotensor-cli/README.md#serve-a-model-over-http-serve)) |
+
+Before step 3, `ferrotensor data raw.jsonl --out data/` turns raw files into
+`data/train.jsonl` and `data/eval.jsonl`: invalid rows, exact and near
+duplicates out, a seeded split, and a report of every row
+([details](ferrotensor-cli/README.md#clean-and-split-raw-data-data)).
 
 To run the exported file in Ollama, write a `Modelfile` with the one line
 `FROM ./model.gguf`, then:
@@ -96,8 +101,9 @@ ollama create NAME -f Modelfile
 ollama run NAME
 ```
 
-Ollama picks the chat template from the file (it logged `using autodetected
-template chatml` with Ollama 0.40.17).
+Ollama takes the chat template from the file. To run the file in llama.cpp:
+`llama-server -m model.gguf` (listening on port `9931` by default in llama.cpp
+1.2.0-dev; pass `--port` to pick another).
 
 `eval`, `generate` and `train` (every setting chosen by hand) are in the same
 CLI. For scripts and coding agents, `--json` and shared exit codes are listed
@@ -425,6 +431,10 @@ and a chat template for SFT) and can run short pretraining on `.txt` or packed
 `.bin` token files:
 
 ```bash
+# raw rows (prompt/response, instruction/input/output, messages or text) to a
+# training file and a held-out file, with invalid rows and duplicates left out
+cargo run -p ferrotensor-cli --release -- data ./raw/rows.json --out ./data
+
 ferrotensor finetune --model HuggingFaceTB/SmolLM2-135M-Instruct \
   --data rows.csv --hold-out 200 --out outputs/run
 
@@ -457,10 +467,11 @@ Only `finetune` downloads. The other commands take a model directory, or an id
 that is in the cache already (`HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME` or
 `~/.cache/huggingface/hub`, as `hf` uses).
 
-`chat` needs a tokenizer with a chat template it knows: ChatML (SmolLM2 has it),
-Llama 3, Mistral v0.3, or `<|user|>` and `<|assistant|>` markers that are tokens
-(in the published TinyLlama tokenizer they are not); `generate --raw` works with
-any model.
+`chat` uses the model's shipped Jinja chat template (`chat_template.jinja` or
+`tokenizer_config.json`) when present, and otherwise needs a built-in template
+it knows: ChatML (SmolLM2 has it), Llama 3, Mistral v0.3, or `<|user|>` and
+`<|assistant|>` markers that are tokens (in the published TinyLlama tokenizer
+they are not); `generate --raw` works with any model.
 
 `finetune` picks the batch size, sequence length, gradient accumulation and
 block checkpointing that fit this machine's GPU memory, and prints that plan

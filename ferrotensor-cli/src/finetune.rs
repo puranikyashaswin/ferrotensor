@@ -163,7 +163,14 @@ struct DataSummary {
 /// When the checkpoint has no readable tokenizer or the dataset does not load.
 fn measure_lengths(data: &DataArgs, ckpt: &plan::ValidatedCheckpoint) -> Result<DataSummary> {
     let tokenizer = ckpt.source.tokenizer()?;
-    let dataset = crate::load_dataset_with_family(data, &tokenizer, &ckpt.config, &ckpt.family)?;
+    let (dataset, _, _, _) = crate::load_run_datasets(
+        data,
+        None,
+        &tokenizer,
+        &ckpt.config,
+        &ckpt.family,
+        ferrotensor_trainer::TemplatePolicy::Auto,
+    )?;
     Ok(DataSummary {
         lengths: LengthProfile::new(dataset.input_lengths()),
         dropped_long: dataset.dropped_long(),
@@ -214,9 +221,15 @@ fn why_not_merged(
             args.train_modules
         ))
     } else if model.config.model_type.as_deref() == Some("gpt2") {
-        Some("an adapter of a GPT-2 model cannot be merged".to_string())
+        Some(
+            "finetune does not merge a GPT-2 adapter; run `ferrotensor merge` afterwards"
+                .to_string(),
+        )
     } else if model.config.model_type.as_deref() == Some("phi3") {
-        Some("an adapter of a Phi-3 model cannot be merged".to_string())
+        Some(
+            "finetune does not merge a Phi-3 adapter; run `ferrotensor merge` afterwards"
+                .to_string(),
+        )
     } else if args.rank != 0 {
         Some(format!("rank {} saves nothing; rank 0 merges", args.rank))
     } else {

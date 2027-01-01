@@ -8,28 +8,12 @@
 //! wrong would be trained on in silence.
 
 use crate::{unmet, Result};
-use ferrotensor_loader::Tokenizer;
-use ferrotensor_trainer::{SftRow, TextDataset};
+use ferrotensor_trainer::SftRow;
 use std::path::Path;
 
 /// What the first line may name, for messages.
 const COLUMNS: &str = "`prompt`, `response` and an optional `system`, or `instruction`, an \
                        optional `input` and `output`";
-
-/// The examples of the CSV file at `path`, encoded as those of a JSONL file.
-///
-/// # Errors
-///
-/// As [`read`], and when the tokenizer fails on a row.
-pub(crate) fn load(
-    path: &Path,
-    tokenizer: &Tokenizer,
-    chat: bool,
-    seq_len: usize,
-) -> Result<TextDataset> {
-    TextDataset::from_sft_rows(read(path)?, tokenizer, chat, seq_len)
-        .map_err(|e| format!("{}: {e}", path.display()).into())
-}
 
 /// The rows of the CSV file at `path`, each with the line it starts on.
 ///

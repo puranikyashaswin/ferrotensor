@@ -35,8 +35,8 @@ usage: scripts/verify_clean_env.sh [options]
   --keep             keep the temporary folder
   --help             this text
 
-LLAMA_SIMPLE names llama.cpp's llama-simple for the GGUF check (default: the one
-on PATH). The check also needs jq. Without them it is counted as skipped.
+LLAMA_SERVER names llama.cpp's llama-server for the GGUF check (default: the one
+on PATH). The check also needs python3. Without them it is counted as skipped.
 EOF
 }
 
@@ -379,13 +379,13 @@ step_export_gguf() {
 
 step_check_gguf() {
     local llama
-    llama=${LLAMA_SIMPLE:-$(command -v llama-simple || true)}
+    llama=${LLAMA_SERVER:-$(command -v llama-server || true)}
     if [ -z "$llama" ]; then
         skip "no llama.cpp"
-    elif ! command -v jq >/dev/null 2>&1; then
-        skip "no jq"
+    elif ! command -v python3 >/dev/null 2>&1; then
+        skip "no python3"
     else
-        FERROTENSOR=$bin bash "$src/scripts/check_gguf.sh" "$llama" "$merged" "$gguf"
+        python3 "$src/scripts/check_gguf.py" "$merged" "$gguf" --llama-server "$llama"
     fi
 }
 
