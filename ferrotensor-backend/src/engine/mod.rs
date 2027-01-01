@@ -55,7 +55,9 @@ mod training;
 
 pub use adamw_fused::with_fused_adamw;
 pub use attention::{AttentionOptions, RopeFreqs, RopeTableError};
-pub(crate) use coop::{autotune_cache, autotune_requested, coop_check_failed, selfcheck};
+pub(crate) use coop::{
+    autotune_cache, autotune_requested, coop_check_failed, kept_many_groups, selfcheck,
+};
 pub use coop::{
     AutotuneReport, CoopConfig, CoopOverflowScope, CoopTile, AUTOTUNE_ENV,
     MIN_ROWS as COOP_MIN_ROWS,
@@ -392,7 +394,7 @@ impl ComputeEngine {
             other:
                 module small_m small_m_max_bytes small_m_max_threads split_target
                 transposed_a_skips_thin small_m_skips decode_matvec q4_fast decode_wide
-                decode_mode decode_mode_f16 decode_metal multirow multirow_mode decode_nk
+                decode_mode decode_mode_f16 decode_metal many_groups multirow multirow_mode decode_nk
                 decode_split kv_half embedding_half linear_attn qwen4_step
                 q4_lanes q8 fused_decode muse_layer paged top_logits draft_conv delta_rows moe_picks qwen4_attn qwen4_idx
                 moe moe_late moe_route coop skinny fused_ref lora_group sram_loop immediates
@@ -736,7 +738,9 @@ pub struct ComputeEngine {
     decode_mode_f16: decode_matvec_wide::DecodeMode,
     /// Whether the wide decode matvec takes the Metal tile ([`decode_matvec_wide::metal_tile`]).
     decode_metal: bool,
-    /// The multi-row matvec kernels for 2 to 15 rows, compiled the first time
+    /// See [`needs_many_groups`](Self::needs_many_groups); set before the first product.
+    many_groups: std::sync::atomic::AtomicBool,
+    /// The multi-row matvec kernels for 2 to 16 rows, compiled the first time
     /// a variant runs; `None` inside is a variant this device refused.
     multirow: multirow::MultiRow,
     /// Whether `Auto` runs them, read once from `FERROTENSOR_MULTIROW` when
@@ -991,6 +995,7 @@ impl ComputeEngine {
                 calibration.as_ref(),
             ),
             decode_metal: profile.is_metal(),
+            many_groups: std::sync::atomic::AtomicBool::new(false),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),

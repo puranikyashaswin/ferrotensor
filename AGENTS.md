@@ -94,9 +94,11 @@ replies faster and less exactly, and `docs/qwen4.md` has the measured difference
 
 `serve` loads one model with such a chat template once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
-`max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
+`tools`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `stream`; a
 stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
-and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
+and `GET /health`. `tools` work for a model whose own chat template has a form for
+them that the server can read; `tool_choice` is `auto` or `none`, and everything else
+about tools gets a 400 with the reason. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 0` picks a free one), prints `listening on http://ADDR` to stderr when the model
 is loaded, and warns on stderr when `--host` is not a loopback address, because
 the server has no authentication. Attention-only models batch concurrent
@@ -555,10 +557,16 @@ whatever the policy. Training, `classify-train` too, scales its loss when the ke
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
 overflow); `train` reports it as `loss_scaler`.
 
+Attention over the pages of the cache that `serve` keeps for many clients runs on
+these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
+an f16 cache, with its queries and softmax weights as the sum of two f16 values,
+where the GPU has 45,056 bytes of workgroup memory.
+
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
 splits K, and (when cooperative flash attention is on) the attention forward
-pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+pass and the attention over pages, on tiny shapes. A driver that refuses only
+the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset,
@@ -568,7 +576,16 @@ run unless a library caller opts in via `enable_inference_coop_quant`, in which
 case they run lazily on first quantized cooperative dispatch. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
-on that driver skip them without a recheck. `ferrotensor info --json` reports
+on that driver skip them without a recheck.
+The first run on a discrete NVIDIA card also asks, with these kernels off too,
+whether products of few rows need 256 workgroups to keep its memory busy: it
+times one row with 64 and with 256 of them and keeps the answer in
+`coop-check.txt`. That takes 0.6 s on an H100 NVL and 0.7 s on an A10G. When
+another program makes the times scatter, nothing is kept and the next run asks
+again. The answer stands before the first product and does not change while a
+process runs; delete the file to have it asked again. `info --json` shows it as
+`needs_many_workgroups`, null when none is kept.
+`ferrotensor info --json` reports
 `coop_default` (`on`, `off`, `forced`, or `refused by self-check`), and
 `info --check` runs the checks for kernels that are switched on (omitting
 flash attention when `FERROTENSOR_FLASH_COOP=0` switches it off, and still
@@ -623,11 +640,15 @@ the group once.
 `FERROTENSOR_DECODE_MATVEC` (`wide` or `single`, read once when the engine is
 built, default `wide`) picks the kernel that runs one token of `generate` or
 `chat` against an f32 or f16 weight: `wide` takes a wide-tile kernel for
-products with at least 64 workgroups of 32 or 64 columns, and `single` runs
+products with at least 64 workgroups of 32 or 64 columns (f16 weights on a card
+that needs many: at least 256 of them, else 64 of 16 columns), and `single` runs
 the earlier kernels. On one NVIDIA A10G (30 November 2026) `wide` decoded
 faster for every model and prompt measured
 ([A10G run](benchmarks/RESULTS.md)). Any other value keeps the default with a
 warning.
+`FERROTENSOR_MULTIROW` (`on` or `off`) picks the kernel that reads a weight once for
+2 to 16 rows; unset, a card that needs many workgroups, such as an H100 NVL, takes
+it for f16 weights of 1,016 columns or more.
 
 ## Working on the code
 

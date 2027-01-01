@@ -84,7 +84,7 @@ pub struct MemoryReport {
     pub peak_total_bytes: u64,
     /// The same, over all phases so far.
     pub overall_peak_total_bytes: u64,
-    /// Most bytes the buffer pool keeps for reuse.
+    /// Base cap on freed buffers the pool keeps across synchronisations, shape changes, or untouched cycles.
     pub pool_cap_bytes: u64,
 }
 
@@ -344,7 +344,7 @@ impl MemoryReport {
         );
         row("total (live tensors)", p.live_bytes, o.live_bytes, None);
         row(
-            &format!("pool idle (cap {:.0} MiB)", mib(self.pool_cap_bytes)),
+            &format!("pool idle (base cap {:.0} MiB)", mib(self.pool_cap_bytes)),
             p.pool_idle_bytes,
             o.pool_idle_bytes,
             None,

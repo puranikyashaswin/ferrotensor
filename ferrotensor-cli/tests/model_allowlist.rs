@@ -10,8 +10,20 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const SUPPORTED: &[&str] = &[
-    "bloom", "gpt2", "gpt_neo", "gpt_neox", "granite", "lfm2", "llama", "mistral", "opt", "phi3",
-    "qwen2", "qwen3", "smollm3",
+    "bloom",
+    "gpt2",
+    "gpt_neo",
+    "gpt_neox",
+    "granite",
+    "lfm2",
+    "llama",
+    "mistral",
+    "opt",
+    "phi3",
+    "qwen2",
+    "qwen3",
+    "smollm3",
+    "starcoder2",
 ];
 
 fn ferrotensor(args: &[&str]) -> Output {
@@ -596,13 +608,60 @@ fn omitted_model_type_emits_single_note_across_commands() {
     let lfm2_stderr = text(&lfm2_out.stderr);
     assert_eq!(
         lfm2_out.status.code(),
-        Some(0),
-        "plan failed for omitted lfm2\nstdout: {}\nstderr: {lfm2_stderr}",
+        Some(2),
+        "plan must refuse omitted lfm2 with conv layers\nstdout: {}\nstderr: {lfm2_stderr}",
         text(&lfm2_out.stdout)
     );
     assert_eq!(
         assumed_note_count(&lfm2_stderr, "lfm2"),
         1,
         "lfm2 stderr: {lfm2_stderr:?}"
+    );
+    assert!(
+        lfm2_stderr.contains("conv layers"),
+        "lfm2 stderr: {lfm2_stderr:?}"
+    );
+}
+
+#[test]
+fn plan_refuses_lfm2_with_conv_layers() {
+    let mut attention_json = tiny_config(Some("lfm2"));
+    attention_json["layer_types"] = serde_json::json!(["full_attention", "full_attention"]);
+    let attention_dir = config_only_dir("lfm2-attention", &attention_json);
+    let attention_out = ferrotensor(&[
+        "plan",
+        "--model",
+        path_str(attention_dir.path()),
+        "--memory-mib",
+        "8192",
+    ]);
+    let attention_stderr = text(&attention_out.stderr);
+    assert_eq!(
+        attention_out.status.code(),
+        Some(0),
+        "plan failed for lfm2 attention\nstdout: {}\nstderr: {attention_stderr}",
+        text(&attention_out.stdout)
+    );
+
+    let mut conv_json = tiny_config(Some("lfm2"));
+    conv_json["layer_types"] = serde_json::json!(["conv", "full_attention"]);
+    let conv_dir = config_only_dir("lfm2-conv", &conv_json);
+    let conv_out = ferrotensor(&[
+        "plan",
+        "--model",
+        path_str(conv_dir.path()),
+        "--memory-mib",
+        "8192",
+    ]);
+    let conv_stdout = text(&conv_out.stdout);
+    let conv_stderr = text(&conv_out.stderr);
+    assert_eq!(
+        conv_out.status.code(),
+        Some(2),
+        "plan should refuse lfm2 conv\nstdout: {conv_stdout}\nstderr: {conv_stderr}"
+    );
+    assert!(
+        !conv_stdout.contains("parameters"),
+        "lfm2 conv stdout: {conv_stdout:?}"
     );
 }

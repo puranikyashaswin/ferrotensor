@@ -5,6 +5,8 @@
 
 mod common;
 
+use common::{http, http_post, json_body, stream_events, Server};
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -858,6 +860,40 @@ fn greedy_tokens_do_not_depend_on_where_generation_stops() {
             "{json}"
         );
     }
+}
+
+/// A reply ends at a token that only `generation_config.json` names, for a
+/// model directory and for its pack, and a broken file is a warning.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_reply_ends_at_the_end_tokens_of_the_generation_config() {
+    let model = packable_model("generation-config");
+    let reply = |model: &Path, prompt: &str| {
+        let json = greedy_generate(model, prompt, "8", &["--raw", "--f32-kv-cache"]);
+        json["text"].as_str().expect("text").to_owned()
+    };
+    // A model of random weights often writes one letter only. One letter is one
+    // token.
+    let prompts = ["xyz", "abc", "Q7", "hello", "M", "k9k", "Zoo", "tuv"];
+    let (prompt, free, last) = prompts
+        .into_iter()
+        .find_map(|prompt| {
+            let free = reply(model.path(), prompt);
+            let last = free.chars().find(|c| !free.starts_with(*c))?;
+            Some((prompt, free, last))
+        })
+        .expect("a reply of two letters");
+    let tokenizer = read_json(&model.path().join("tokenizer.json"));
+    let end = &tokenizer["model"]["vocab"][last.to_string()];
+    assert!(end.is_u64(), "{free:?}");
+    let before = &free[..free.find(last).expect("a place")];
+    let file = model.path().join("generation_config.json");
+    std::fs::write(&file, format!(r#"{{"eos_token_id": [{end}]}}"#)).expect("write");
+    assert_eq!(reply(model.path(), prompt), before);
+    assert_eq!(reply(&pack_of(&model).0, prompt), before);
+
+    std::fs::write(&file, "{").expect("write");
+    assert_eq!(reply(model.path(), prompt), free);
 }
 
 /// The default cache decodes the same way twice, and `--f32-kv-cache` keeps
@@ -2305,121 +2341,11 @@ fn chat_refuses_a_tokenizer_without_chatml_tokens() {
 // ---------------------------------------------------------------------------
 // serve
 
-/// A running `ferrotensor serve` on a free port, killed when dropped.
-struct Server {
-    child: std::process::Child,
-    /// Where to connect: the loopback address and the port it listens on.
-    addr: String,
-    /// What the server printed to stderr before it listened.
-    log: String,
-}
-
-impl Server {
-    /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
-    /// cache, as the `chat` runs it is compared with.
-    fn start(model: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
-            .args(["serve", "--model", s(model), "--port", "0"])
-            .args([
-                "--temperature",
-                "0",
-                "--f32-kv-cache",
-                "--max-new-tokens",
-                "4",
-            ])
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run the ferrotensor binary");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let (sender, receiver) = std::sync::mpsc::channel::<Result<(String, String), String>>();
-        std::thread::spawn(move || {
-            use std::io::BufRead as _;
-            let mut log = String::new();
-            let mut sent = false;
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if !sent {
-                    if let Some(addr) = line.strip_prefix("listening on http://") {
-                        sent = true;
-                        if sender.send(Ok((addr.to_owned(), log.clone()))).is_err() {
-                            return;
-                        }
-                    }
-                    log.push_str(&line);
-                    log.push('\n');
-                }
-                // After it listens, the lines are read and dropped so that a
-                // full pipe never blocks the server.
-            }
-            if !sent && sender.send(Err(log)).is_err() {
-                // Nobody waits any more: the test ended first.
-                eprintln!("the server log has no reader");
-            }
-        });
-        let listening = receiver
-            .recv_timeout(std::time::Duration::from_secs(300))
-            .expect("the server printed neither `listening` nor ended");
-        let (addr, log) = listening.unwrap_or_else(|log| panic!("the server ended: {log}"));
-        let port = addr.rsplit(':').next().expect("a port").to_owned();
-        Self {
-            child,
-            addr: format!("127.0.0.1:{port}"),
-            log,
-        }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Err(e) = self.child.kill() {
-            eprintln!("cannot stop the server: {e}");
-        }
-        if let Err(e) = self.child.wait() {
-            eprintln!("cannot wait for the server: {e}");
-        }
-    }
-}
-
-/// Sends one HTTP request and reads the reply to the end of the connection;
-/// returns the status code and the body.
-fn http(addr: &str, request: &str) -> (u16, String) {
-    use std::io::Read as _;
-    let mut stream = std::net::TcpStream::connect(addr).expect("connect to the server");
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
-        .expect("set a read timeout");
-    stream
-        .write_all(request.as_bytes())
-        .expect("send the request");
-    let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).expect("read the reply");
-    let reply = String::from_utf8(bytes).expect("a UTF-8 reply");
-    let (head, body) = reply.split_once("\r\n\r\n").expect("a response head");
-    let status = head
-        .split(' ')
-        .nth(1)
-        .expect("a status")
-        .parse()
-        .expect("a status number");
-    (status, body.to_owned())
-}
-
 fn http_get(addr: &str, path: &str) -> (u16, String) {
     http(
         addr,
         &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
     )
-}
-
-fn http_post(addr: &str, path: &str, body: &str) -> (u16, String) {
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    http(addr, &request)
 }
 
 /// A chat completions body for `messages` (role and text pairs).
@@ -2433,20 +2359,6 @@ fn chat_body(messages: &[(&str, &str)], extra: serde_json::Value) -> String {
         body[key] = value.clone();
     }
     body.to_string()
-}
-
-fn json_body(body: &str) -> serde_json::Value {
-    serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
-}
-
-/// The events of a stream: the JSON of each `data:` line, without the final
-/// `[DONE]`, which must be the last line.
-fn stream_events(body: &str) -> Vec<serde_json::Value> {
-    assert!(body.ends_with("data: [DONE]\n\n"), "no [DONE]: {body}");
-    body.split("\n\n")
-        .filter(|event| !event.is_empty() && *event != "data: [DONE]")
-        .map(|event| json_body(event.strip_prefix("data: ").expect("a data line")))
-        .collect()
 }
 
 /// The text of a stream and the finish reason of its last choice chunk.

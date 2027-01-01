@@ -271,6 +271,12 @@ impl FlashCoop {
         }
     }
 
+    /// Whether the kernels run on 16x16 matrices, but not for heads of `head_dim` values.
+    fn lacks_heads_of(&self, head_dim: usize) -> bool {
+        let on = self.enabled.load(Relaxed) && !self.all_wrong_in_calibration();
+        on && self.frag == Frag::Sixteen && head_dim != HEAD_DIM as usize
+    }
+
     /// Whether every cooperative flash row size on this fragment was found wrong.
     fn all_wrong_in_calibration(&self) -> bool {
         let frag_side = if self.frag == Frag::Eight { 8 } else { 16 };
@@ -568,6 +574,13 @@ impl ComputeEngine {
             })
     }
 
+    /// Whether attention runs on 16x16 cooperative matrices here, but not for heads of `head_dim`
+    /// values. No on an Apple GPU, whose matrices are 8x8: nobody has timed the pages there.
+    pub fn lacks_coop_attention(&self, head_dim: usize) -> bool {
+        let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
+        flash.is_some_and(|flash| flash.lacks_heads_of(head_dim))
+    }
+
     /// Whether a call of this shape runs on the cooperative kernels.
     pub(super) fn flash_coop_routes(
         &self,
@@ -725,7 +738,8 @@ impl ComputeEngine {
 #[allow(clippy::panic, clippy::needless_range_loop)]
 mod tests {
     use super::{
-        enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, source8, Shape,
+        enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, source8,
+        FlashCoop, Frag, Shape,
     };
 
     fn capabilities() -> naga::valid::Capabilities {
@@ -742,6 +756,16 @@ mod tests {
             seq_k: seq,
             head_dim: 64,
         }
+    }
+
+    #[test]
+    fn the_kernels_take_heads_of_64_values_only() {
+        let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
+        assert!(flash.lacks_heads_of(128) && !flash.lacks_heads_of(64));
+        let off = FlashCoop::new_with_env(Some("0"), None, Frag::Sixteen, None);
+        assert!(!off.lacks_heads_of(128));
+        let apple = FlashCoop::new_with_env(None, None, Frag::Eight, None);
+        assert!(apple.configured_enabled && !apple.lacks_heads_of(128));
     }
 
     #[test]

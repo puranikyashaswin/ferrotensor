@@ -17,11 +17,13 @@
 //! trains and continues it exactly.
 
 use ferrotensor_autograd::{AutogradNode, FlatGrads, LRScheduler, Optimizer, Tensor};
+use ferrotensor_backend::pool::PoolTraining;
 use ferrotensor_backend::{
     with_fused_adamw, ComputeEngine, DType, MemoryCategory, UnifiedTensor, WgpuContext,
     MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
 };
 use ferrotensor_graph::lfm::Lfm2Model;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use head_loss::{check_row_split, head_bytes_bound, no_head_input, run_chunked_head};
@@ -114,6 +116,11 @@ pub struct Trainer {
     pub scaler: Option<GradScaler>,
     /// Multi-process gradient averaging through a shared directory.
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
+    /// Windows averaged across processes; names each window's directory.
+    distributed_sync_count: usize,
+    /// Folder joined inside `distributed_grad_sync.sync_dir` for one run,
+    /// with the `sync_dir` it belongs to.
+    distributed_run_dir: Option<(PathBuf, PathBuf)>,
     /// Learning-rate schedule, advanced once per optimizer step (before it
     /// is read, so step `k` uses the schedule's rate at `k`).
     pub lr_scheduler: Option<Box<dyn LRScheduler>>,
@@ -175,6 +182,8 @@ pub struct Trainer {
     /// The choice of [`with_fused_optim`](Self::with_fused_optim); `None`
     /// follows the accumulation window.
     fused_optim: Option<bool>,
+    /// Dropped last, when the tensors of the other fields are back.
+    pool_training: PoolTraining,
 }
 
 /// A sequence's [`StepStats`], with its loss still on the GPU until `rows`
@@ -286,6 +295,7 @@ impl Trainer {
         engine: Arc<ComputeEngine>,
     ) -> Self {
         Self {
+            pool_training: ctx.pool.training(),
             model,
             optimizer,
             ctx,
@@ -295,6 +305,8 @@ impl Trainer {
             grad_accum_steps: 1,
             step_in_accum: 0,
             distributed_grad_sync: None,
+            distributed_sync_count: 0,
+            distributed_run_dir: None,
             lr_scheduler: None,
             length_bucket: 0,
             head_on_supervised_rows: true,
@@ -523,6 +535,8 @@ impl Trainer {
         targets.resize(padded_len, pad);
         mask.resize(padded_len, 0);
 
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, padded_len as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &mask, 1);
         let out = {
@@ -734,7 +748,7 @@ impl Trainer {
             drop(out);
             let _tag = self.ctx.memory().scope(MemoryCategory::BackwardScratch);
             backward_pass(&loss, &self.model.params(), &self.engine)?;
-            if self.defer_loss_readback {
+            if self.defer_loss_readback && self.step_in_accum + sequences < self.grad_accum_steps {
                 self.backward_mark = Some(self.ctx.submission_mark());
             }
             memory::tag_gradients(train_params);
@@ -790,6 +804,7 @@ impl Trainer {
         }
         let mut read = pollster::block_on(UnifiedTensor::read_many(&self.ctx, &buffers))
             .expect("GPU device lost during readback");
+        self.backward_mark = None;
         // The partial sums came last.
         let norm = partials
             .and_then(|_| read.pop())
@@ -896,7 +911,7 @@ impl Trainer {
     /// that is set, and dispatches the partial sums of their norm. `None` when
     /// no parameter has a gradient.
     fn dispatch_grad_norm(
-        &self,
+        &mut self,
         train_params: &[Tensor],
     ) -> Result<Option<PendingStep>, TrainError> {
         let mut grads: Vec<UnifiedTensor> = train_params
@@ -907,13 +922,26 @@ impl Trainer {
             return Ok(None);
         }
 
-        if let Some(cfg) = self.distributed_grad_sync.as_ref() {
+        if let Some(cfg) = self.distributed_grad_sync.clone() {
             if cfg.world_size > 1 {
-                crate::distributed::average_grads_file_sync(
-                    &mut grads,
-                    &self.ctx,
-                    cfg,
-                    self.optimizer_step_count,
+                let joined = match self.distributed_run_dir.as_ref() {
+                    Some((sync_dir, run_dir)) if *sync_dir == cfg.sync_dir => run_dir.clone(),
+                    _ => {
+                        let run_dir = crate::distributed::join_run_dir(&cfg).map_err(|e| {
+                            TrainError(format!("distributed grad sync failed: {e}"))
+                        })?;
+                        self.distributed_run_dir = Some((cfg.sync_dir.clone(), run_dir.clone()));
+                        self.distributed_sync_count = 0;
+                        run_dir
+                    }
+                };
+                let window = self.distributed_sync_count;
+                let loss_scale = self.scaler.as_ref().map_or(1.0, GradScaler::scale_factor);
+                self.distributed_sync_count += 1;
+                let mut run_cfg = cfg.clone();
+                run_cfg.sync_dir = joined;
+                crate::distributed::average_grads_file_sync_scaled(
+                    &mut grads, &self.ctx, &run_cfg, window, loss_scale,
                 )
                 .map_err(|e| TrainError(format!("distributed grad sync failed: {e}")))?;
             }
@@ -1003,6 +1031,7 @@ impl Trainer {
         {
             let ctx = Arc::clone(&self.ctx);
             let _tag = ctx.memory().scope(MemoryCategory::OptimizerState);
+            let _own_sizes = ctx.pool.own_sizes();
             if fused {
                 // The step releases them; these clones would keep them alive.
                 drop(grads);
@@ -1117,6 +1146,8 @@ impl Trainer {
             masks.resize(masks.len() + padded_len - len, 0);
         }
         let rows: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        self.pool_training
+            .begin_micro_batch(&self.ctx.device, (chunk.len() * padded_len) as u64);
         let dropout_seed = Some(self.attention_dropout_seed());
         let head = self.supervised_head_rows(&targets, &masks, chunk.len());
         let out = {
