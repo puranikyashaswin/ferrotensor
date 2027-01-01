@@ -4,9 +4,8 @@
 //! as it is, so its buffer must equal the one the directory path builds by
 //! rounding and transposing the f32 weight.
 //!
-//! Needs a GPU: tests are marked `#[ignore]` and run with
-//! `-- --ignored --test-threads=1` (creating several wgpu devices at once can
-//! fail).
+//! Needs a GPU: run with `-- --ignored --test-threads=1` (creating several
+//! wgpu devices at once can fail).
 
 #![allow(clippy::expect_used, clippy::panic)]
 

@@ -125,6 +125,22 @@ fn layer_index(name: &str) -> Option<usize> {
     parts.next()?.parse().ok()
 }
 
+/// One more than the highest block index in `names` (`layers.N` or the
+/// GPT-2 style `h.N`), 0 when no name has one.
+fn stored_layers<'n>(names: impl Iterator<Item = &'n str>) -> usize {
+    names
+        .filter_map(|name| {
+            let parts: Vec<&str> = name.split('.').collect();
+            parts
+                .windows(2)
+                .find(|pair| matches!(pair[0], "layers" | "h"))
+                .and_then(|pair| pair[1].parse::<usize>().ok())
+        })
+        .map(|index: usize| index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Which frozen linear weights [`Lfm2ModelBuilder::with_q4_selection`]
 /// stores at 4 bits, and how many weights share a scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1545,6 +1561,19 @@ impl<'a> Lfm2ModelBuilder<'a> {
         Ok(self.maybe_add_lora(Linear::new(self.wrap(weight)), "lm_head", 0))
     }
 
+    /// Fails unless `tensor` has one row per token of `vocab_size`. A larger
+    /// vocab_size panicked in the forward, and a smaller one gave wrong text
+    /// with exit code 0, since token ids and logits past it were cut.
+    fn check_vocab_rows(&self, tensor: &str, rows: usize) -> Result<()> {
+        let vocab = self.config.vocab_size;
+        if rows != vocab {
+            return Err(BuildError::Other(format!(
+                "{tensor} has {rows} rows, one per token, but config.json gives vocab_size {vocab}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the complete model, or explain which weight or setting is
     /// missing or unsupported.
     pub fn build(self) -> Result<Lfm2Model> {
@@ -1591,6 +1620,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
             Architecture::Llama | Architecture::Lfm2 => "model.embed_tokens".to_string(),
         };
         let (embed_tokens, embed_table) = self.load_embeddings(&embed_name)?;
+        self.check_vocab_rows(
+            &format!("{embed_name}.weight"),
+            embed_tokens.data.shape.first().copied().unwrap_or(0),
+        )?;
+        let in_file = stored_layers(self.weights.tensor_names());
+        if in_file > n_layers {
+            log::warn!(
+                "the weights hold {in_file} layers, but config.json gives num_hidden_layers {n_layers}: layers {n_layers} to {} are not used",
+                in_file - 1
+            );
+        }
         let embedding_norm = if arch == Architecture::Bloom {
             Some(self.build_layer_norm(&format!("{ckpt_prefix}word_embeddings_layernorm"))?)
         } else {
@@ -1675,6 +1715,7 @@ impl<'a> Lfm2ModelBuilder<'a> {
         } else {
             self.build_tied_head(&embed_tokens, embed_table.as_ref(), &embed_name)?
         };
+        self.check_vocab_rows("the output head (lm_head)", lm_head.out_features())?;
 
         let mut model = Lfm2Model::new(embed_tokens, embedding_norm, layers, norm_f, lm_head)
             .with_architecture(arch)
@@ -1830,7 +1871,7 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 mod tests {
     use super::{
         lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
-        Q4Group, Q4Selection,
+        stored_layers, Q4Group, Q4Selection,
     };
 
     #[test]
@@ -1988,6 +2029,24 @@ mod tests {
         assert_eq!(qb, vec![100.0, 101.0, 106.0, 107.0]);
         assert_eq!(kb, vec![102.0, 103.0, 108.0, 109.0]);
         assert_eq!(vb, vec![104.0, 105.0, 110.0, 111.0]);
+    }
+
+    #[test]
+    fn stored_layers_counts_blocks_of_every_naming() {
+        let llama = [
+            "model.embed_tokens.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.29.self_attn.q_proj.weight",
+            "model.norm.weight",
+        ];
+        assert_eq!(stored_layers(llama.into_iter()), 30);
+        let gpt2 = ["wte.weight", "h.0.attn.c_attn.weight", "h.11.mlp.c_fc.bias"];
+        assert_eq!(stored_layers(gpt2.into_iter()), 12);
+        let opt = ["model.decoder.layers.3.fc1.weight"];
+        assert_eq!(stored_layers(opt.into_iter()), 4);
+        assert_eq!(stored_layers(["lm_head.weight"].into_iter()), 0);
+        let huge = format!("model.layers.{}.x", usize::MAX);
+        assert_eq!(stored_layers([huge.as_str()].into_iter()), usize::MAX);
     }
 
     #[test]
