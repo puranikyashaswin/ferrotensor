@@ -694,7 +694,7 @@ pub(super) fn plan_timed(
         17..=32 if many_groups && n >= 1016 && n != 16_384 => {
             (CoopTile::T32X256_W32X64_K32_PF1, target)
         }
-        // The last tile may be up to a fifth empty.
+        // Of all rows that are computed, whole tiles of 128, at most a fifth may be empty.
         257.. if many_groups && k.min(n) >= 1016 && 4 * m.next_multiple_of(128) <= 5 * m => {
             (CoopTile::T128X256_W64X64_K32_PF1, target * 3 / 5)
         }

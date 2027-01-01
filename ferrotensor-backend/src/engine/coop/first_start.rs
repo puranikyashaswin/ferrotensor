@@ -350,7 +350,10 @@ mod tests {
                 let got = pollster::block_on(out.to_vec(&ctx)).expect("product");
                 (compare(&got, &of_rounded).0, compare(&got, &exact).0)
             });
+            // The tile that ran 309 rows before is off by 0.000072 on software Vulkan.
+            let bound = if m == 309 { 2e-4 } else { 2e-5 };
             assert!(new.0 < 2e-5, "{m} rows: off by {}", new.0);
+            assert!(before.0 < bound, "{m} rows before: off by {}", before.0);
             assert!(new.1 <= before.1 + 2e-5, "{m} rows: {new:?}, {before:?}");
         }
     }
