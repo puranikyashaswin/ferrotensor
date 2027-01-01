@@ -120,8 +120,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   on older installs). `finetune` is the one command that runs it for you
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`bloom`,
-  `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
-  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  `falcon`, `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
+  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `stablelm`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).

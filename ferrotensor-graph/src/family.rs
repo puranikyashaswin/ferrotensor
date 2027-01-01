@@ -30,6 +30,7 @@ use ferrotensor_loader::Lfm2Config;
 /// Qwen4 checkpoints (`qwen4_moe`) load through their own config reader.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "bloom",
+    "falcon",
     "gpt2",
     "gpt_neo",
     "gpt_neox",
@@ -43,6 +44,7 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "qwen2",
     "qwen3",
     "smollm3",
+    "stablelm",
     "starcoder2",
 ];
 
@@ -64,11 +66,20 @@ pub const GPT_NEOX_DEFAULT_ROTARY_PCT: f64 = 0.25;
 /// Default `rotary_emb_base` / `rope_theta` of `GPTNeoXConfig` in `transformers` 5.27.1.
 pub const GPT_NEOX_DEFAULT_ROPE_THETA: f64 = 10_000.0;
 
+/// Default `rope_theta` of `FalconConfig` in `transformers` 5.27.1.
+pub const FALCON_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
 /// Default `partial_rotary_factor` of `PhiConfig` in `transformers` 5.27.1.
 pub const PHI_DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.5;
 
 /// Default `rope_theta` of `PhiConfig` in `transformers` 5.27.1.
 pub const PHI_DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// Default `partial_rotary_factor` of `StableLmConfig` in `transformers` 5.27.1.
+pub const STABLELM_DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.25;
+
+/// Default `rope_theta` of `StableLmConfig` in `transformers` 5.27.1.
+pub const STABLELM_DEFAULT_ROPE_THETA: f64 = 10_000.0;
 
 /// Default `window_size` of `GPTNeoConfig` in `transformers` 5.27.1.
 const GPT_NEO_DEFAULT_WINDOW_SIZE: usize = 256;
@@ -105,6 +116,12 @@ pub enum Architecture {
     /// `query_key_value`, `self_attention.dense`, and a plain two-matrix MLP
     /// (`dense_h_to_4h`, `dense_4h_to_h`) of width `4 * hidden_size`.
     Bloom,
+    /// Falcon (7b form) naming: single shared LayerNorm with a bias, full
+    /// RoPE, parallel attention and MLP residuals, contiguous MQA
+    /// `self_attention.query_key_value`, `self_attention.dense`, a plain
+    /// two-matrix MLP (`mlp.{dense_h_to_4h,dense_4h_to_h}`), no linear biases,
+    /// and tied `lm_head` by default.
+    Falcon,
     /// GPT-2 naming: LayerNorm with a bias, learned position embeddings, no
     /// RoPE, biases on every projection and a plain two-matrix MLP. The
     /// checkpoint stores q, k and v as one `c_attn` tensor; the model
@@ -129,6 +146,12 @@ pub enum Architecture {
     /// `self_attn.dense`, a plain two-matrix MLP (`mlp.{fc1,fc2}`), and
     /// untied `lm_head` with a bias.
     Phi,
+    /// StableLM naming: LayerNorm with a bias, GQA, partial RoPE, optional
+    /// QKV biases (`use_qkv_bias`), optional parallel attention and MLP
+    /// residuals with a single shared `input_layernorm`
+    /// (`use_parallel_residual`), SwiGLU MLP (`mlp.{gate,up,down}_proj`), and
+    /// untied `lm_head` by default.
+    StableLm,
     /// StarCoder2 naming: LayerNorm with a bias, GQA, full RoPE, optional
     /// sliding window on every layer, separate `self_attn.{q,k,v,o}_proj`, and
     /// a plain two-matrix MLP (`mlp.{c_fc,c_proj}`).
@@ -143,11 +166,13 @@ impl Architecture {
             Self::Llama => &LLAMA_NAMES,
             Self::Lfm2 => &LFM2_NAMES,
             Self::Bloom => &BLOOM_NAMES,
+            Self::Falcon => &FALCON_NAMES,
             Self::Gpt2 => &GPT2_NAMES,
             Self::GptNeo => &GPT_NEO_NAMES,
             Self::GptNeoX => &GPT_NEOX_NAMES,
             Self::Opt => &OPT_NAMES,
             Self::Phi => &PHI_NAMES,
+            Self::StableLm => &STABLELM_NAMES,
             Self::Starcoder2 => &STARCODER2_NAMES,
         }
     }
@@ -287,6 +312,28 @@ pub(crate) const BLOOM_NAMES: Names = Names {
     final_norms: &["ln_f"],
 };
 
+/// Falcon (7b form) names, relative to the optional `transformer.` prefix.
+/// The checkpoint's `query_key_value` is contiguous MQA and split into
+/// `q_proj`, `k_proj` and `v_proj` at load time (`lfm::attn_names`). The empty
+/// `ffn_norm` means the shared `input_layernorm` feeds both branches, and the
+/// empty gate name says the MLP has no gate.
+pub(crate) const FALCON_NAMES: Names = Names {
+    layers: "h",
+    operator_norm: "input_layernorm",
+    ffn_norm: "",
+    attn: "self_attention",
+    attn_proj: [
+        "query_key_value",
+        "query_key_value",
+        "query_key_value",
+        "dense",
+    ],
+    head_norms: ["q_norm", "k_norm"],
+    mlp: "mlp",
+    mlp_proj: ["", "dense_h_to_4h", "dense_4h_to_h"],
+    final_norms: &["ln_f"],
+};
+
 /// GPT-2 names, as the checkpoint has them relative to the optional
 /// `transformer.` prefix, and as the model names its own blocks and MLPs
 /// (`ln_1`, `ln_2`, `mlp.c_fc`, `mlp.c_proj`). The checkpoint's `c_attn` holds q, k and
@@ -371,6 +418,21 @@ pub(crate) const PHI_NAMES: Names = Names {
     final_norms: &["model.final_layernorm"],
 };
 
+/// StableLM names, matching the checkpoint layout directly. When
+/// `use_parallel_residual` is true the checkpoint omits
+/// `post_attention_layernorm` and shares `input_layernorm`.
+pub(crate) const STABLELM_NAMES: Names = Names {
+    layers: "model.layers",
+    operator_norm: "input_layernorm",
+    ffn_norm: "post_attention_layernorm",
+    attn: "self_attn",
+    attn_proj: ["q_proj", "k_proj", "v_proj", "o_proj"],
+    head_norms: ["q_layernorm", "k_layernorm"],
+    mlp: "mlp",
+    mlp_proj: ["gate_proj", "up_proj", "down_proj"],
+    final_norms: &["model.norm"],
+};
+
 /// StarCoder2 names, matching the checkpoint layout directly. The empty gate
 /// name says the MLP has no gate.
 pub(crate) const STARCODER2_NAMES: Names = Names {
@@ -445,10 +507,12 @@ impl FamilySpec {
         match self.architecture {
             Architecture::Llama
             | Architecture::Bloom
+            | Architecture::Falcon
             | Architecture::Gpt2
             | Architecture::GptNeoX
             | Architecture::Opt
             | Architecture::Phi
+            | Architecture::StableLm
             | Architecture::Starcoder2 => {
                 match layer_type.filter(|t| *t != "full_attention") {
                     None => Ok(LayerKind::Attention),
@@ -500,11 +564,14 @@ impl FamilySpec {
     }
 
     /// Leading dimensions of each head rotated by RoPE
-    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX and Phi,
-    /// `head_dim` otherwise).
+    /// (`int(head_dim * partial_rotary_factor)` for GPT-NeoX, Phi and
+    /// StableLM, `head_dim` otherwise).
     #[must_use]
     pub fn rotary_dim(&self, head_dim: usize) -> usize {
-        if matches!(self.architecture, Architecture::GptNeoX | Architecture::Phi) {
+        if matches!(
+            self.architecture,
+            Architecture::GptNeoX | Architecture::Phi | Architecture::StableLm
+        ) {
             (head_dim as f64 * self.partial_rotary_factor) as usize
         } else {
             head_dim
@@ -774,24 +841,30 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
 
     let bloom = model_type == Some("bloom");
+    let falcon = model_type == Some("falcon");
     let gpt2 = model_type == Some("gpt2");
     let gpt_neo = model_type == Some("gpt_neo");
     let gpt_neox = model_type == Some("gpt_neox");
     let opt = model_type == Some("opt");
     let phi = model_type == Some("phi");
+    let stablelm = model_type == Some("stablelm");
     let starcoder2 = model_type == Some("starcoder2");
     let lfm2 = !bloom
+        && !falcon
         && !gpt2
         && !gpt_neo
         && !gpt_neox
         && !opt
         && !phi
+        && !stablelm
         && !starcoder2
         && (model_type.is_some_and(|t| t.eq_ignore_ascii_case("lfm2"))
             || config.layer_types.iter().any(|t| t == "conv")
             || (model_type.is_none() && !config.layer_types.is_empty()));
     let (architecture, names) = if bloom {
         (Architecture::Bloom, BLOOM_NAMES)
+    } else if falcon {
+        (Architecture::Falcon, FALCON_NAMES)
     } else if gpt2 {
         (Architecture::Gpt2, GPT2_NAMES)
     } else if gpt_neo {
@@ -802,6 +875,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         (Architecture::Opt, OPT_NAMES)
     } else if phi {
         (Architecture::Phi, PHI_NAMES)
+    } else if stablelm {
+        (Architecture::StableLm, STABLELM_NAMES)
     } else if starcoder2 {
         (Architecture::Starcoder2, STARCODER2_NAMES)
     } else if lfm2 {
@@ -813,6 +888,8 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     let act = if bloom {
         // BLOOM has no activation key and always uses tanh GELU (bloom_gelu_forward).
         Act::GeluTanh
+    } else if falcon {
+        parse_act(config.hidden_act.as_deref(), Act::GeluErf, "activation")?
     } else if gpt2 || gpt_neo {
         parse_act(
             config.hidden_act.as_deref(),
@@ -835,6 +912,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     if bloom {
         refuse_bloom_options(config)?;
     }
+    if falcon {
+        refuse_falcon_options(config)?;
+    }
     if gpt2 {
         refuse_gpt2_attention_options(config)?;
     }
@@ -843,6 +923,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
     }
     if phi {
         refuse_phi_options(config)?;
+    }
+    if stablelm {
+        refuse_stablelm_options(config)?;
     }
     if starcoder2 {
         refuse_starcoder2_options(config)?;
@@ -896,6 +979,29 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             )));
         }
         (theta, factor)
+    } else if falcon {
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .unwrap_or(FALCON_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        (theta, 1.0)
     } else if phi {
         let rope_obj = config
             .rope_scaling
@@ -934,6 +1040,50 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             )));
         }
         (theta, factor)
+    } else if stablelm {
+        let rope_obj = config
+            .rope_scaling
+            .as_ref()
+            .or(config.rope_parameters.as_ref());
+        let theta = rope_obj
+            .and_then(|r| r.rope_theta)
+            .or(config.rope_theta)
+            .unwrap_or(STABLELM_DEFAULT_ROPE_THETA);
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(BuildError::Other(format!(
+                "rope_theta must be a positive finite number, got {theta}"
+            )));
+        }
+        let factor = config
+            .partial_rotary_factor
+            .or_else(|| rope_obj.and_then(|r| r.partial_rotary_factor))
+            .unwrap_or(STABLELM_DEFAULT_PARTIAL_ROTARY_FACTOR);
+        if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+            return Err(BuildError::Other(format!(
+                "partial_rotary_factor must be in (0.0, 1.0], got {factor}"
+            )));
+        }
+        let head_dim = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+            )));
+        }
+        if config.num_attention_heads.saturating_mul(head_dim) != config.hidden_size {
+            return Err(BuildError::Other(format!(
+                "num_attention_heads ({}) * head_dim ({head_dim}) must equal hidden_size ({}) for StableLM",
+                config.num_attention_heads, config.hidden_size
+            )));
+        }
+        let rotary_dim = (head_dim as f64 * factor) as usize;
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(BuildError::Other(format!(
+                "partial_rotary_factor ({factor}) yields rotary_dim {rotary_dim} for head_dim {head_dim}; rotary_dim must be positive and even"
+            )));
+        }
+        (theta, factor)
     } else {
         let theta = config
             .rope_theta
@@ -941,7 +1091,10 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
             .unwrap_or(default_theta);
         (theta, 1.0)
     };
-    let parallel_residual = phi || (gpt_neox && config.use_parallel_residual.unwrap_or(true));
+    let parallel_residual = falcon
+        || phi
+        || (gpt_neox && config.use_parallel_residual.unwrap_or(true))
+        || (stablelm && config.use_parallel_residual.unwrap_or(false));
     let rope_layers = if model_type == Some("smollm3") {
         smollm3_rope_layers(config)?
     } else {
@@ -1006,9 +1159,11 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         Architecture::Gpt2 | Architecture::GptNeo | Architecture::Opt => {
             (NormKind::Layer, Positions::Learned, false)
         }
-        Architecture::GptNeoX | Architecture::Phi | Architecture::Starcoder2 => {
-            (NormKind::Layer, Positions::Rope, false)
-        }
+        Architecture::Falcon
+        | Architecture::GptNeoX
+        | Architecture::Phi
+        | Architecture::Starcoder2 => (NormKind::Layer, Positions::Rope, false),
+        Architecture::StableLm => (NormKind::Layer, Positions::Rope, true),
         Architecture::Llama | Architecture::Lfm2 => (NormKind::Rms, Positions::Rope, true),
     };
 
@@ -1224,6 +1379,72 @@ fn refuse_bloom_options(config: &Lfm2Config) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Refuses the Falcon config options outside the supported 7b form.
+fn refuse_falcon_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.new_decoder_architecture == Some(true) {
+        return Err(BuildError::Other(
+            "new_decoder_architecture true is not supported for falcon: \
+             only the falcon-7b form is supported"
+                .into(),
+        ));
+    }
+    if config.multi_query == Some(false) {
+        return Err(BuildError::Other(
+            "multi_query false is not supported for falcon: \
+             only the multi-query falcon-7b form is supported"
+                .into(),
+        ));
+    }
+    if config.parallel_attn == Some(false) {
+        return Err(BuildError::Other(
+            "parallel_attn false is not supported for falcon: \
+             only the parallel-attention falcon-7b form is supported"
+                .into(),
+        ));
+    }
+    if config.alibi == Some(true) {
+        return Err(BuildError::Other(
+            "alibi true is not supported for falcon: Falcon ALiBi is not computed".into(),
+        ));
+    }
+    if config.bias == Some(true) {
+        return Err(BuildError::Other(
+            "bias true is not supported for falcon: only bias-free falcon-7b checkpoints are supported"
+                .into(),
+        ));
+    }
+    if let Some(n) = config.num_ln_in_parallel_attn.filter(|&n| n != 1) {
+        return Err(BuildError::Other(format!(
+            "num_ln_in_parallel_attn ({n}) is not supported for falcon: \
+             only 1 (or omitted/null) is supported"
+        )));
+    }
+    if config.apply_residual_connection_post_layernorm == Some(true) {
+        return Err(BuildError::Other(
+            "apply_residual_connection_post_layernorm true is not supported for falcon: \
+             post-LN Falcon layers are not computed"
+                .into(),
+        ));
+    }
+    if !config.layer_types.is_empty() {
+        if config.layer_types.len() != config.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "layer_types has {} entries for {} layers",
+                config.layer_types.len(),
+                config.num_hidden_layers
+            )));
+        }
+        for (index, layer_type) in config.layer_types.iter().enumerate() {
+            if layer_type != "full_attention" {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {layer_type:?}; only full attention is supported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses the OPT config options that the forward pass does not compute.
 fn refuse_opt_options(config: &Lfm2Config) -> Result<(), BuildError> {
     if config.do_layer_norm_before == Some(false) {
@@ -1273,6 +1494,34 @@ fn refuse_phi_options(config: &Lfm2Config) -> Result<(), BuildError> {
     if config.tie_word_embeddings == Some(true) {
         return Err(BuildError::Other(
             "tie_word_embeddings true is not supported for phi: lm_head.weight and lm_head.bias must both be present"
+                .into(),
+        ));
+    }
+    if !config.layer_types.is_empty() {
+        if config.layer_types.len() != config.num_hidden_layers {
+            return Err(BuildError::Other(format!(
+                "layer_types has {} entries for {} layers",
+                config.layer_types.len(),
+                config.num_hidden_layers
+            )));
+        }
+        for (index, layer_type) in config.layer_types.iter().enumerate() {
+            if layer_type != "full_attention" {
+                return Err(BuildError::Other(format!(
+                    "layer {index} is {layer_type:?}; only full attention is supported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the StableLM config options that the forward pass does not compute.
+fn refuse_stablelm_options(config: &Lfm2Config) -> Result<(), BuildError> {
+    if config.qk_layernorm == Some(true) {
+        return Err(BuildError::Other(
+            "qk_layernorm true is not supported for stablelm: \
+             per-head bias-free LayerNorm (StableLmLayerNormPerHead) is not computed"
                 .into(),
         ));
     }
@@ -3527,6 +3776,667 @@ mod tests {
             "layer_norm_eps": 1e-6
         }))
         .expect("qwen2 ignores Phi keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert!(!spec.parallel_residual);
+    }
+
+    fn falcon_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["FalconForCausalLM"],
+            "activation": "gelu",
+            "alibi": false,
+            "apply_residual_connection_post_layernorm": false,
+            "attention_dropout": 0.0,
+            "bias": false,
+            "ffn_hidden_size": 128,
+            "hidden_dropout": 0.0,
+            "hidden_size": 32,
+            "layer_norm_epsilon": 1e-5,
+            "max_position_embeddings": 64,
+            "model_type": "falcon",
+            "multi_query": true,
+            "new_decoder_architecture": false,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "parallel_attn": true,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 64
+        })
+    }
+
+    #[test]
+    fn falcon_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(falcon_config());
+        let spec = family_spec(&cfg).expect("falcon spec");
+        assert_eq!(spec.architecture, Architecture::Falcon);
+        assert_eq!(spec.names, FALCON_NAMES);
+        assert_eq!(spec.names.ffn_norm, "");
+        assert_eq!(spec.act, Act::GeluErf);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(!spec.gated_mlp);
+        assert!(spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert_eq!(spec.rotary_dim(8), 8);
+        assert!(spec.has_rope(0));
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        // Omitted optional keys take transformers 5.27.1 defaults.
+        let omitted_cfg = config(serde_json::json!({"model_type": "falcon"}));
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted falcon spec");
+        assert_eq!(omitted_cfg.vocab_size, 65_024);
+        assert_eq!(omitted_cfg.hidden_size, 4_544);
+        assert_eq!(omitted_cfg.intermediate_size, 18_176);
+        assert_eq!(omitted_cfg.num_hidden_layers, 32);
+        assert_eq!(omitted_cfg.num_attention_heads, 71);
+        assert_eq!(omitted_cfg.num_key_value_heads, Some(1));
+        assert_eq!(omitted_cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(true));
+        assert_eq!(omitted_spec.act, Act::GeluErf);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(omitted_spec.parallel_residual);
+        assert_eq!(omitted_spec.partial_rotary_factor, 1.0);
+        assert_eq!(omitted_spec.rotary_dim(64), 64);
+
+        // Explicit num_kv_heads and num_key_value_heads are overridden to 1.
+        let mqa_cfg = config(with(
+            falcon_config(),
+            serde_json::json!({"num_kv_heads": 4, "num_key_value_heads": 4}),
+        ));
+        assert_eq!(mqa_cfg.num_key_value_heads, Some(1));
+        assert!(family_spec(&mqa_cfg).is_ok());
+
+        // rope_parameters overrides top-level rope_theta.
+        let new_rope = spec_of(with(
+            falcon_config(),
+            serde_json::json!({
+                "rope_parameters": {"rope_type": "default", "rope_theta": 50000.0}
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 50_000.0);
+
+        // Explicit non-4x ffn_hidden_size is preserved.
+        let custom_ffn = config(with(
+            falcon_config(),
+            serde_json::json!({"ffn_hidden_size": 48}),
+        ));
+        assert_eq!(custom_ffn.intermediate_size, 48);
+        assert!(family_spec(&custom_ffn).is_ok());
+
+        // num_ln_in_parallel_attn: 1 is accepted.
+        let one_ln = config(with(
+            falcon_config(),
+            serde_json::json!({"num_ln_in_parallel_attn": 1}),
+        ));
+        assert!(family_spec(&one_ln).is_ok());
+    }
+
+    // config.json of huggingface.co/tiiuae at the commits falcon-7b ec89142b67d748a1865ea4451372db8313ada0d8,
+    // falcon-40b 05ab2ee8d6b593bdbab17d728de5c028a7a94d83, falcon-rw-1b e4b9872bb803165eb22f0a867d4e6a64d34fce19
+    // and falcon-rw-7b 7cc3a731c0e3a7d3ece6500f3a018aa9432156ea.
+    #[test]
+    fn falcon_configs_as_published_load_or_are_refused() {
+        let falcon_7b = r#"{
+  "alibi": false,
+  "apply_residual_connection_post_layernorm": false,
+  "architectures": [
+    "FalconForCausalLM"
+  ],
+  "attention_dropout": 0.0,
+  "auto_map": {
+    "AutoConfig": "configuration_falcon.FalconConfig",
+    "AutoModel": "modeling_falcon.FalconModel",
+    "AutoModelForSequenceClassification": "modeling_falcon.FalconForSequenceClassification",
+    "AutoModelForTokenClassification": "modeling_falcon.FalconForTokenClassification",
+    "AutoModelForQuestionAnswering": "modeling_falcon.FalconForQuestionAnswering",
+    "AutoModelForCausalLM": "modeling_falcon.FalconForCausalLM"
+  },
+  "bias": false,
+  "bos_token_id": 11,
+  "eos_token_id": 11,
+  "hidden_dropout": 0.0,
+  "hidden_size": 4544,
+  "initializer_range": 0.02,
+  "layer_norm_epsilon": 1e-05,
+  "model_type": "falcon",
+  "multi_query": true,
+  "new_decoder_architecture": false,
+  "num_attention_heads": 71,
+  "num_hidden_layers": 32,
+  "parallel_attn": true,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.27.4",
+  "use_cache": true,
+  "vocab_size": 65024
+}"#;
+        let falcon_40b = r#"{
+  "alibi": false,
+  "apply_residual_connection_post_layernorm": false,
+  "architectures": [
+    "FalconForCausalLM"
+  ],
+  "attention_dropout": 0.0,
+  "auto_map": {
+    "AutoConfig": "configuration_falcon.FalconConfig",
+    "AutoModel": "modeling_falcon.FalconModel",
+    "AutoModelForSequenceClassification": "modeling_falcon.FalconForSequenceClassification",
+    "AutoModelForTokenClassification": "modeling_falcon.FalconForTokenClassification",
+    "AutoModelForQuestionAnswering": "modeling_falcon.FalconForQuestionAnswering",
+    "AutoModelForCausalLM": "modeling_falcon.FalconForCausalLM"
+  },
+  "bias": false,
+  "bos_token_id": 11,
+  "eos_token_id": 11,
+  "hidden_dropout": 0.0,
+  "hidden_size": 8192,
+  "initializer_range": 0.02,
+  "layer_norm_epsilon": 1e-05,
+  "model_type": "falcon",
+  "new_decoder_architecture": true,
+  "num_attention_heads": 128,
+  "num_hidden_layers": 60,
+  "num_kv_heads": 8,
+  "parallel_attn": true,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.27.4",
+  "use_cache": true,
+  "vocab_size": 65024
+}"#;
+        let falcon_rw_1b = r#"{
+  "alibi": true,
+  "apply_residual_connection_post_layernorm": false,
+  "architectures": [
+    "FalconForCausalLM"
+  ],
+  "attention_dropout": 0.0,
+  "auto_map": {
+    "AutoConfig": "configuration_falcon.FalconConfig",
+    "AutoModel": "modeling_falcon.FalconModel",
+    "AutoModelForSequenceClassification": "modeling_falcon.FalconForSequenceClassification",
+    "AutoModelForTokenClassification": "modeling_falcon.FalconForTokenClassification",
+    "AutoModelForQuestionAnswering": "modeling_falcon.FalconForQuestionAnswering",
+    "AutoModelForCausalLM": "modeling_falcon.FalconForCausalLM"
+  },
+  "bias": true,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "hidden_dropout": 0.0,
+  "hidden_size": 2048,
+  "initializer_range": 0.02,
+  "layer_norm_epsilon": 1e-05,
+  "model_type": "falcon",
+  "multi_query": false,
+  "new_decoder_architecture": false,
+  "num_attention_heads": 32,
+  "num_hidden_layers": 24,
+  "parallel_attn": false,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.27.4",
+  "use_cache": true,
+  "vocab_size": 50304
+}"#;
+        let falcon_rw_7b = r#"{
+  "alibi": true,
+  "apply_residual_connection_post_layernorm": false,
+  "architectures": [
+    "FalconForCausalLM"
+  ],
+  "auto_map": {
+    "AutoConfig": "configuration_falcon.FalconConfig",
+    "AutoModel": "modeling_falcon.FalconModel",
+    "AutoModelForSequenceClassification": "modeling_falcon.FalconForSequenceClassification",
+    "AutoModelForTokenClassification": "modeling_falcon.FalconForTokenClassification",
+    "AutoModelForQuestionAnswering": "modeling_falcon.FalconForQuestionAnswering",
+    "AutoModelForCausalLM": "modeling_falcon.FalconForCausalLM"
+  },
+  "attention_dropout": 0.0,
+  "bias": true,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "hidden_dropout": 0.0,
+  "hidden_size": 4096,
+  "initializer_range": 0.02,
+  "layer_norm_epsilon": 1e-05,
+  "model_type": "falcon",
+  "multi_query": false,
+  "new_decoder_architecture": false,
+  "num_attention_heads": 64,
+  "num_hidden_layers": 36,
+  "parallel_attn": false,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.27.4",
+  "use_cache": true,
+  "vocab_size": 65024
+}"#;
+        let cfg = ferrotensor_loader::ModelLoader::config_from_bytes(
+            std::path::Path::new("config.json"),
+            falcon_7b.as_bytes(),
+        )
+        .expect("falcon-7b");
+        assert_eq!(cfg.hidden_size, 4544, "falcon-7b: hidden_size");
+        assert_eq!(cfg.num_hidden_layers, 32, "falcon-7b: num_hidden_layers");
+        assert_eq!(
+            cfg.num_attention_heads, 71,
+            "falcon-7b: num_attention_heads"
+        );
+        assert_eq!(
+            cfg.intermediate_size,
+            4 * 4544,
+            "falcon-7b: intermediate_size"
+        );
+        assert_eq!(cfg.vocab_size, 65024, "falcon-7b: vocab_size");
+        assert_eq!(cfg.norm_eps, 1e-5, "falcon-7b: norm_eps");
+        let spec = family_spec(&cfg).expect("falcon-7b");
+        assert_eq!(
+            spec.architecture,
+            Architecture::Falcon,
+            "falcon-7b: architecture"
+        );
+        assert_eq!(spec.act, Act::GeluErf, "falcon-7b: act");
+        assert!(spec.parallel_residual, "falcon-7b: parallel_residual");
+
+        let refused = [
+            ("falcon-40b", falcon_40b, "new_decoder_architecture true"),
+            ("falcon-rw-1b", falcon_rw_1b, "multi_query false"),
+            ("falcon-rw-7b", falcon_rw_7b, "multi_query false"),
+        ];
+        for (name, file, option) in refused {
+            let cfg = ferrotensor_loader::ModelLoader::config_from_bytes(
+                std::path::Path::new("config.json"),
+                file.as_bytes(),
+            )
+            .expect(name);
+            let message = family_spec(&cfg).expect_err(name).to_string();
+            assert!(message.contains(option), "{name}: {message}");
+        }
+    }
+
+    #[test]
+    fn falcon_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"new_decoder_architecture": true}),
+                "new_decoder_architecture true is not supported for falcon: only the falcon-7b form is supported",
+            ),
+            (
+                serde_json::json!({"multi_query": false}),
+                "multi_query false is not supported for falcon: only the multi-query falcon-7b form is supported",
+            ),
+            (
+                serde_json::json!({"parallel_attn": false}),
+                "parallel_attn false is not supported for falcon: only the parallel-attention falcon-7b form is supported",
+            ),
+            (
+                serde_json::json!({"alibi": true}),
+                "alibi true is not supported for falcon: Falcon ALiBi is not computed",
+            ),
+            (
+                serde_json::json!({"bias": true}),
+                "bias true is not supported for falcon: only bias-free falcon-7b checkpoints are supported",
+            ),
+            (
+                serde_json::json!({"num_ln_in_parallel_attn": 2}),
+                "num_ln_in_parallel_attn (2) is not supported for falcon: only 1 (or omitted/null) is supported",
+            ),
+            (
+                serde_json::json!({"num_ln_in_parallel_attn": 0}),
+                "num_ln_in_parallel_attn (0) is not supported for falcon: only 1 (or omitted/null) is supported",
+            ),
+            (
+                serde_json::json!({"apply_residual_connection_post_layernorm": true}),
+                "apply_residual_connection_post_layernorm true is not supported for falcon: post-LN Falcon layers are not computed",
+            ),
+            (
+                serde_json::json!({"activation": "quick_gelu"}),
+                "activation \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+            (
+                serde_json::json!({"rope_theta": 0.0}),
+                "rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"rope_theta": -1.0}),
+                "rope_theta must be a positive finite number, got -1",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"falcon\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+                "layer 1 is \"sliding_attention\"; only full attention is supported",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(falcon_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+    }
+
+    #[test]
+    fn falcon_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "multi_query": false,
+            "parallel_attn": false,
+            "new_decoder_architecture": true,
+            "alibi": true,
+            "bias": true,
+            "num_ln_in_parallel_attn": 2,
+            "apply_residual_connection_post_layernorm": true
+        }))
+        .expect("qwen2 ignores Falcon keys");
+        assert_eq!(spec.architecture, Architecture::Llama);
+        assert_eq!(spec.partial_rotary_factor, 1.0);
+        assert!(!spec.parallel_residual);
+    }
+
+    fn stablelm_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["StableLmForCausalLM"],
+            "attention_dropout": 0.0,
+            "bos_token_id": 0,
+            "eos_token_id": 0,
+            "hidden_act": "silu",
+            "hidden_dropout": 0.0,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "layer_norm_eps": 1e-5,
+            "max_position_embeddings": 128,
+            "model_type": "stablelm",
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "partial_rotary_factor": 0.25,
+            "qk_layernorm": false,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "use_parallel_residual": false,
+            "use_qkv_bias": true,
+            "vocab_size": 96
+        })
+    }
+
+    #[test]
+    fn stablelm_spec_reads_keys_defaults_and_rope_precedence() {
+        let cfg = config(stablelm_config());
+        let spec = family_spec(&cfg).expect("stablelm spec");
+        assert_eq!(spec.architecture, Architecture::StableLm);
+        assert_eq!(spec.names, STABLELM_NAMES);
+        assert_eq!(spec.act, Act::Silu);
+        assert_eq!(spec.norm, NormKind::Layer);
+        assert_eq!(spec.positions, Positions::Rope);
+        assert!(spec.gated_mlp);
+        assert!(!spec.parallel_residual);
+        assert_eq!(spec.partial_rotary_factor, 0.25);
+        assert_eq!(spec.rotary_dim(16), 4);
+        assert!(spec.has_rope(0));
+        assert_eq!(spec.rope_theta, 10_000.0);
+        assert!(!spec.has_window());
+        assert_eq!(spec.layer(0), Ok(LayerKind::Attention));
+        assert_eq!(spec.position_limit(&cfg), None);
+        assert_eq!(spec.check_positions(&cfg, 1 << 20, "--seq-len"), Ok(()));
+
+        // Omitted optional keys take transformers 5.27.1 defaults.
+        let omitted_cfg = config(serde_json::json!({"model_type": "stablelm"}));
+        let omitted_spec = family_spec(&omitted_cfg).expect("omitted stablelm spec");
+        assert_eq!(omitted_cfg.vocab_size, 50_304);
+        assert_eq!(omitted_cfg.hidden_size, 2_560);
+        assert_eq!(omitted_cfg.intermediate_size, 6_912);
+        assert_eq!(omitted_cfg.num_hidden_layers, 32);
+        assert_eq!(omitted_cfg.num_attention_heads, 32);
+        assert_eq!(omitted_cfg.num_key_value_heads, Some(32));
+        assert_eq!(omitted_cfg.max_position_embeddings, Some(4_096));
+        assert_eq!(omitted_cfg.norm_eps, 1e-5);
+        assert_eq!(omitted_cfg.tie_word_embeddings, Some(false));
+        assert_eq!(omitted_cfg.use_qkv_bias, None);
+        assert_eq!(omitted_cfg.qk_layernorm, None);
+        assert_eq!(omitted_cfg.use_parallel_residual, None);
+        assert_eq!(omitted_spec.act, Act::Silu);
+        assert_eq!(omitted_spec.partial_rotary_factor, 0.25);
+        assert_eq!(omitted_spec.rotary_dim(80), 20);
+        assert_eq!(omitted_spec.rope_theta, 10_000.0);
+        assert!(!omitted_spec.parallel_residual);
+
+        // use_parallel_residual: true sets parallel_residual on the spec.
+        let parallel = spec_of(with(
+            stablelm_config(),
+            serde_json::json!({"use_parallel_residual": true}),
+        ));
+        assert!(parallel.parallel_residual);
+
+        // rope_parameters supplies partial_rotary_factor when top-level is absent
+        // and overrides top-level rope_theta.
+        let mut from_params = stablelm_config();
+        from_params
+            .as_object_mut()
+            .expect("object")
+            .remove("partial_rotary_factor");
+        let new_rope = spec_of(with(
+            from_params,
+            serde_json::json!({
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 50000.0,
+                    "partial_rotary_factor": 0.5
+                }
+            }),
+        ));
+        assert_eq!(new_rope.rope_theta, 50_000.0);
+        assert_eq!(new_rope.partial_rotary_factor, 0.5);
+        assert_eq!(new_rope.rotary_dim(16), 8);
+    }
+
+    #[test]
+    fn stablelm_sizes_as_published_load_or_are_refused() {
+        // The sizes of the published config files. The two small models have neither
+        // `qk_layernorm` nor `use_parallel_residual`.
+        let cases = [
+            (
+                "stablelm-2-1_6b",
+                serde_json::json!({
+                    "model_type": "stablelm",
+                    "hidden_size": 2048,
+                    "intermediate_size": 5632,
+                    "num_hidden_layers": 24,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "vocab_size": 100352,
+                    "max_position_embeddings": 4096,
+                    "use_qkv_bias": true,
+                }),
+                16,
+            ),
+            (
+                "stablelm-3b-4e1t",
+                serde_json::json!({
+                    "model_type": "stablelm",
+                    "hidden_size": 2560,
+                    "intermediate_size": 6912,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "vocab_size": 50304,
+                    "max_position_embeddings": 4096,
+                    "use_qkv_bias": false,
+                }),
+                20,
+            ),
+        ];
+
+        for (name, settings, rotary_part) in cases {
+            let mut value = stablelm_config();
+            let obj = value.as_object_mut().expect(name);
+            obj.remove("qk_layernorm");
+            obj.remove("use_parallel_residual");
+            obj.extend(settings.as_object().expect(name).clone());
+            let cfg = config(value);
+            let spec = family_spec(&cfg).expect(name);
+            assert_eq!(spec.architecture, Architecture::StableLm, "{name}");
+            assert_eq!(spec.act, Act::Silu, "{name}");
+            assert!(!spec.parallel_residual, "{name}");
+            let head = cfg.hidden_size / cfg.num_attention_heads;
+            assert_eq!(spec.rotary_dim(head), rotary_part, "{name}");
+            assert_eq!(
+                spec.check_positions(&cfg, 4096, "--seq-len"),
+                Ok(()),
+                "{name}"
+            );
+        }
+
+        let mut value = stablelm_config();
+        value.as_object_mut().expect("stablelm-2-12b").extend(
+            serde_json::json!({
+                "model_type": "stablelm",
+                "hidden_size": 5120,
+                "intermediate_size": 13824,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 100352,
+                "max_position_embeddings": 4096,
+                "use_qkv_bias": false,
+                "qk_layernorm": true,
+                "use_parallel_residual": true,
+            })
+            .as_object()
+            .expect("stablelm-2-12b")
+            .clone(),
+        );
+        let cfg = config(value);
+        let message = family_spec(&cfg).expect_err("stablelm-2-12b").to_string();
+        assert!(
+            message.contains("qk_layernorm true"),
+            "stablelm-2-12b: {message}"
+        );
+    }
+
+    #[test]
+    fn stablelm_unsupported_options_are_refused_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"qk_layernorm": true}),
+                "qk_layernorm true is not supported for stablelm: per-head bias-free LayerNorm (StableLmLayerNormPerHead) is not computed",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.0}),
+                "partial_rotary_factor must be in (0.0, 1.0], got 0",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": -0.5}),
+                "partial_rotary_factor must be in (0.0, 1.0], got -0.5",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 1.5}),
+                "partial_rotary_factor must be in (0.0, 1.0], got 1.5",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.01}),
+                "partial_rotary_factor (0.01) yields rotary_dim 0 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"partial_rotary_factor": 0.2}),
+                "partial_rotary_factor (0.2) yields rotary_dim 3 for head_dim 16; rotary_dim must be positive and even",
+            ),
+            (
+                serde_json::json!({"rope_theta": 0.0}),
+                "rope_theta must be a positive finite number, got 0",
+            ),
+            (
+                serde_json::json!({"rope_theta": -1.0}),
+                "rope_theta must be a positive finite number, got -1",
+            ),
+            (
+                serde_json::json!({"head_dim": 15}),
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 130}),
+                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+            ),
+            (
+                serde_json::json!({"head_dim": 8}),
+                "num_attention_heads (4) * head_dim (8) must equal hidden_size (64) for StableLM",
+            ),
+            (
+                serde_json::json!({"use_sliding_window": true}),
+                "use_sliding_window is not supported for model_type \"stablelm\": only mistral, phi3, qwen2 and smollm3 apply a window",
+            ),
+            (
+                serde_json::json!({"hidden_act": "quick_gelu"}),
+                "hidden_act \"quick_gelu\" is not supported: the MLP computes gelu_new, gelu_pytorch_tanh, gelu_fast, gelu, relu or silu",
+            ),
+            (
+                serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}}),
+                "rope_parameters type \"yarn\" is not supported: only \"default\" and \"llama3\" RoPE are",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention"]}),
+                "layer_types has 1 entries for 2 layers",
+            ),
+            (
+                serde_json::json!({"layer_types": ["full_attention", "sliding_attention"]}),
+                "layer 1 is \"sliding_attention\"; only full attention is supported",
+            ),
+        ];
+        for (changes, message) in cases {
+            let result = family_spec(&config(with(stablelm_config(), changes)));
+            assert_eq!(result, Err(BuildError::Other(message.into())), "{message}");
+        }
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut cfg = config(stablelm_config());
+            cfg.rope_theta = Some(bad);
+            assert_eq!(
+                family_spec(&cfg),
+                Err(BuildError::Other(format!(
+                    "rope_theta must be a positive finite number, got {bad}"
+                )))
+            );
+
+            let mut cfg = config(stablelm_config());
+            cfg.partial_rotary_factor = Some(bad);
+            assert_eq!(
+                family_spec(&cfg),
+                Err(BuildError::Other(format!(
+                    "partial_rotary_factor must be in (0.0, 1.0], got {bad}"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn stablelm_options_do_not_reach_other_families() {
+        let spec = refused(serde_json::json!({
+            "use_qkv_bias": true,
+            "qk_layernorm": true,
+            "use_parallel_residual": true,
+            "layer_norm_eps": 1e-6,
+            "partial_rotary_factor": 0.0
+        }))
+        .expect("qwen2 ignores StableLM keys");
         assert_eq!(spec.architecture, Architecture::Llama);
         assert_eq!(spec.partial_rotary_factor, 1.0);
         assert!(!spec.parallel_residual);
