@@ -1891,7 +1891,12 @@ fn starcoder2_checkpoint_loads_biases_window_and_refuses_bad_bias_sets() {
     assert!(model.lm_head.bias.is_none());
     assert!(model.norm_f.bias.is_some());
     assert!(model.layers[0].operator_norm.bias.is_some());
-    assert!(model.layers[0].ffn_norm.bias.is_some());
+    assert!(model.layers[0]
+        .ffn_norm
+        .as_ref()
+        .expect("ffn_norm")
+        .bias
+        .is_some());
     assert!(model.layers[0].mlp.gate_proj.is_none());
     assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluTanh);
     assert!(model.layers[0].mlp.up_proj.bias.is_some());
@@ -2080,6 +2085,349 @@ fn starcoder2_checkpoint_loads_biases_window_and_refuses_bad_bias_sets() {
     assert!(
         err.contains("lm_head.weight") && err.contains("tie_word_embeddings"),
         "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn phi_checkpoint_loads_shared_norm_head_bias_and_refuses_bad_configs() {
+    let gpu = gpu();
+    let hidden = 40usize;
+    let heads = 2usize;
+    let kv_heads = 2usize;
+    let ffn = 64usize;
+    let all_biases = [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.dense",
+        "mlp.fc1",
+        "mlp.fc2",
+    ];
+    let write = |dir: &Path,
+                 cfg: &serde_json::Value,
+                 biases: &[&str],
+                 head_weight: bool,
+                 head_bias: bool,
+                 extra: &[(&str, Vec<usize>, Vec<f32>)]| {
+        std::fs::write(dir.join("config.json"), cfg.to_string()).expect("config");
+        let mut t = vec![
+            (
+                "model.embed_tokens.weight".to_string(),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 1),
+            ),
+            (
+                "model.layers.0.input_layernorm.weight".to_string(),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                "model.layers.0.input_layernorm.bias".to_string(),
+                vec![hidden],
+                det_f32(hidden, 2),
+            ),
+            (
+                "model.final_layernorm.weight".to_string(),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                "model.final_layernorm.bias".to_string(),
+                vec![hidden],
+                det_f32(hidden, 3),
+            ),
+        ];
+        for (idx, (name, shape)) in [
+            ("self_attn.q_proj", [hidden, hidden]),
+            ("self_attn.k_proj", [hidden, hidden]),
+            ("self_attn.v_proj", [hidden, hidden]),
+            ("self_attn.dense", [hidden, hidden]),
+            ("mlp.fc1", [ffn, hidden]),
+            ("mlp.fc2", [hidden, ffn]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seed = 10 + idx as u64;
+            t.push((
+                format!("model.layers.0.{name}.weight"),
+                shape.to_vec(),
+                det_f32(shape[0] * shape[1], seed),
+            ));
+            if biases.contains(&name) {
+                t.push((
+                    format!("model.layers.0.{name}.bias"),
+                    vec![shape[0]],
+                    det_f32(shape[0], seed + 20),
+                ));
+            }
+        }
+        if head_weight {
+            t.push((
+                "lm_head.weight".to_string(),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 50),
+            ));
+        }
+        if head_bias {
+            t.push(("lm_head.bias".to_string(), vec![VOCAB], det_f32(VOCAB, 51)));
+        }
+        for (name, shape, vals) in extra {
+            t.push(((*name).to_string(), shape.clone(), vals.clone()));
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = t
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(dir, &borrowed);
+    };
+
+    let base_cfg = serde_json::json!({
+        "model_type": "phi",
+        "hidden_size": hidden,
+        "intermediate_size": ffn,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "num_hidden_layers": 1,
+        "max_position_embeddings": 32,
+        "vocab_size": VOCAB,
+        "hidden_act": "gelu_new",
+        "layer_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "partial_rotary_factor": 0.4,
+        "qk_layernorm": false,
+        "tie_word_embeddings": false
+    });
+
+    let dir = TempDir::new("phi-valid");
+    write(&dir.0, &base_cfg, &all_biases, true, true, &[]);
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&dir.0).expect("weights");
+    let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build phi");
+    assert_eq!(model.architecture(), crate::family::Architecture::Phi);
+    assert!(model.embed_positions.is_none());
+    assert!(model.lm_head.bias.is_some());
+    assert!(model.norm_f.bias.is_some());
+    assert!(model.layers[0].operator_norm.bias.is_some());
+    assert!(model.layers[0].ffn_norm.is_none());
+    assert!(model.layers[0].parallel_residual);
+    assert!(model.layers[0].mlp.gate_proj.is_none());
+    assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluTanh);
+    assert!(model.layers[0].mlp.up_proj.bias.is_some());
+    assert!(model.layers[0].mlp.down_proj.bias.is_some());
+    {
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.head_dim, 20);
+        assert_eq!(attn.rotary_dim, 8);
+        assert_eq!(attn.window, None);
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_some());
+        }
+    }
+    let named = model.named_params();
+    assert!(named.contains_key("lm_head.bias"));
+    assert!(!named
+        .keys()
+        .any(|k| k.contains("post_attention_layernorm") || k.contains("ffn_norm")));
+    assert_eq!(
+        model
+            .enable_fused_projections_with(
+                &gpu.engine,
+                crate::FusedMode::Force,
+                crate::FuseChoice::ON,
+                0
+            )
+            .expect("fused proj"),
+        (0, 0)
+    );
+    assert_eq!(
+        model
+            .enable_fused_decode(&gpu.engine)
+            .expect("fused decode"),
+        (0, 0)
+    );
+    let ids = [1u32, 2, 3, 4, 5, 6];
+    let full = model.forward(&gpu.engine, &ids, 0, None, None);
+    let full_vals = pollster::block_on(full.data.to_vec(&gpu.ctx)).expect("readback full");
+    assert!(full_vals.iter().all(|v| v.is_finite()));
+    let decoded = ferrotensor_autograd::no_grad(|| {
+        let mut cache = model.new_kv_cache(ids.len()).expect("kv cache");
+        let prefill = model.forward(&gpu.engine, &ids[..3], 0, Some(&mut cache), None);
+        let mut out = pollster::block_on(prefill.data.to_vec(&gpu.ctx)).expect("readback prefill");
+        for pos in 3..ids.len() {
+            let step = model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            out.extend(pollster::block_on(step.data.to_vec(&gpu.ctx)).expect("readback step"));
+        }
+        out
+    });
+    for (i, (&got, &want)) in decoded.iter().zip(&full_vals).enumerate() {
+        assert!((got - want).abs() < 1e-4, "phi kv[{i}]: {got} vs {want}");
+    }
+
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let lora_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .with_lora(crate::model_builder::LoRaConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: ["q_proj", "k_proj", "v_proj", "dense", "fc1", "fc2"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+        .build()
+        .expect("build phi with lora");
+    let lora_names = lora_model.named_lora_params();
+    assert_eq!(lora_names.len(), 12);
+    assert!(lora_names.contains_key("model.layers.0.self_attn.dense.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.fc1.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.fc2.lora_B.weight"));
+
+    // The llama3 table covers the rotated part of each head only. A factor of
+    // 1 leaves every frequency as it is.
+    for (factor, same) in [(1.0, true), (8.0, false)] {
+        let scaled_dir = TempDir::new("phi-llama3");
+        let mut scaled_cfg = base_cfg.clone();
+        scaled_cfg["rope_scaling"] = serde_json::json!({
+            "rope_type": "llama3",
+            "factor": factor,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8
+        });
+        write(&scaled_dir.0, &scaled_cfg, &all_biases, true, true, &[]);
+        let cfg = ModelLoader::load_config(scaled_dir.0.join("config.json")).expect("cfg");
+        let scaled = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+            .build()
+            .expect("build phi with llama3 rope");
+        let out = scaled.forward(&gpu.engine, &ids, 0, None, None);
+        let vals = pollster::block_on(out.data.to_vec(&gpu.ctx)).expect("readback scaled");
+        let moved = vals
+            .iter()
+            .zip(&full_vals)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert_eq!(moved < 1e-4, same, "llama3 factor {factor} moved {moved}");
+    }
+
+    // Omitted keys use transformers 5.27.1 defaults (partial_rotary_factor 0.5).
+    let minimal_dir = TempDir::new("phi-defaults");
+    let minimal_cfg = serde_json::json!({
+        "model_type": "phi",
+        "vocab_size": VOCAB,
+        "hidden_size": hidden,
+        "intermediate_size": ffn,
+        "num_hidden_layers": 1,
+        "num_attention_heads": heads
+    });
+    write(&minimal_dir.0, &minimal_cfg, &all_biases, true, true, &[]);
+    let cfg = ModelLoader::load_config(minimal_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&minimal_dir.0).expect("weights");
+    let default_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build minimal phi");
+    assert_eq!(
+        default_model.layers[0].mlp.act,
+        crate::family::Act::GeluTanh
+    );
+    assert!(default_model.layers[0].ffn_norm.is_none());
+    assert!(default_model.layers[0].parallel_residual);
+    let Lfm2LayerOp::Attention(attn) = &default_model.layers[0].op else {
+        panic!("expected attention");
+    };
+    assert_eq!(attn.num_kv_heads, heads);
+    assert_eq!(attn.rotary_dim, 10);
+
+    // Refusals: qk_layernorm, tie_word_embeddings, missing lm_head weight/bias,
+    // missing projection bias and unexpected q_layernorm tensor.
+    let expect_refused = |tag: &str,
+                          cfg: &serde_json::Value,
+                          biases: &[&str],
+                          head_weight: bool,
+                          head_bias: bool,
+                          extra: &[(&str, Vec<usize>, Vec<f32>)],
+                          needle: &str| {
+        let d = TempDir::new(tag);
+        write(&d.0, cfg, biases, head_weight, head_bias, extra);
+        let loaded = ModelLoader::load_config(d.0.join("config.json")).expect("cfg");
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&d.0).expect("weights");
+        let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, loaded)
+            .build()
+            .err()
+            .unwrap_or_else(|| panic!("{tag} must be refused"))
+            .to_string();
+        assert!(err.contains(needle), "{tag}: {err}");
+    };
+
+    let mut qk_cfg = base_cfg.clone();
+    qk_cfg["qk_layernorm"] = serde_json::json!(true);
+    expect_refused(
+        "phi-qk-norm",
+        &qk_cfg,
+        &all_biases,
+        true,
+        true,
+        &[],
+        "qk_layernorm",
+    );
+
+    let mut tied_cfg = base_cfg.clone();
+    tied_cfg["tie_word_embeddings"] = serde_json::json!(true);
+    expect_refused(
+        "phi-tied",
+        &tied_cfg,
+        &all_biases,
+        false,
+        true,
+        &[],
+        "tie_word_embeddings",
+    );
+
+    expect_refused(
+        "phi-no-head-weight",
+        &base_cfg,
+        &all_biases,
+        false,
+        true,
+        &[],
+        "lm_head.weight",
+    );
+    expect_refused(
+        "phi-no-head-bias",
+        &base_cfg,
+        &all_biases,
+        true,
+        false,
+        &[],
+        "lm_head.bias",
+    );
+    expect_refused(
+        "phi-missing-bias",
+        &base_cfg,
+        &all_biases[..5],
+        true,
+        true,
+        &[],
+        "model.layers.0.mlp.fc2.bias",
+    );
+    expect_refused(
+        "phi-extra-q-norm",
+        &base_cfg,
+        &all_biases,
+        true,
+        true,
+        &[(
+            "model.layers.0.self_attn.q_layernorm.weight",
+            vec![20],
+            vec![1.0; 20],
+        )],
+        "q_layernorm",
     );
 }
 
