@@ -13,7 +13,8 @@
 mod common;
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use common::*;
@@ -23,6 +24,9 @@ use ferrotensor_trainer::{
 };
 
 const WINDOW: usize = 8;
+/// The rank and the rows of a process that [`start_process`] starts.
+const RANK_ENV: &str = "FERROTENSOR_LAST_WINDOW_RANK";
+const RANK_DIR_ENV: &str = "FERROTENSOR_LAST_WINDOW_DIR";
 
 /// Row `i`: 9 to 19 tokens that no other row has.
 fn row(i: usize) -> Vec<u32> {
@@ -164,9 +168,14 @@ fn a_flushed_window_of_pairs_steps_like_a_window_of_its_size() {
     }
 }
 
-/// Process `rank` of two, with `rows` of its own: its weights and the number
-/// of its steps.
-fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, usize) {
+/// The gradient norm of every step.
+fn norms(stats: &[StepStats]) -> Vec<f32> {
+    stats.iter().filter_map(|s| s.grad_norm).collect()
+}
+
+/// Process `rank` of two, with `rows` of its own: its weights and the
+/// gradient norms of its steps.
+fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, Vec<f32>) {
     let gpu = gpu();
     let model = build_model(&gpu, dir);
     let (_, params) = sorted_lora_params(&model);
@@ -176,10 +185,49 @@ fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, usize)
     let mut trainer = trainer(&gpu, model, 1e-2)
         .with_grad_accum_steps(WINDOW)
         .with_file_grad_sync(sync);
-    train(&mut trainer, &params, rows, 4);
-    while !trainer.flush(&params).expect("flush").is_empty() {}
+    let mut stats = train(&mut trainer, &params, rows, 4);
+    loop {
+        let rest = trainer.flush(&params).expect("flush");
+        if rest.is_empty() {
+            break;
+        }
+        stats.extend(rest);
+    }
     let weights = params.iter().flat_map(|p| host(&gpu, p)).collect();
-    (weights, trainer.optimizer_steps())
+    (weights, norms(&stats))
+}
+
+/// What [`run_process`] gives, from a process of its own: software adapters
+/// can crash when two threads of one program train at once.
+fn start_process(dir: &Path, rank: usize, rows: &Range<usize>) -> Child {
+    Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--ignored", "--exact", "rank_process", "--test-threads=1"])
+        .env(RANK_ENV, format!("{rank} {} {}", rows.start, rows.end))
+        .env(RANK_DIR_ENV, dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start a process")
+}
+
+fn result_path(dir: &Path, rank: usize) -> PathBuf {
+    dir.join(format!("result-{rank}.json"))
+}
+
+#[test]
+#[ignore = "one process of the test below"]
+fn rank_process() {
+    let Ok(rank) = std::env::var(RANK_ENV) else {
+        return;
+    };
+    let rank: Vec<usize> = rank
+        .split(' ')
+        .map(|n| n.parse().expect("a number"))
+        .collect();
+    let dir = PathBuf::from(std::env::var_os(RANK_DIR_ENV).expect("the folder"));
+    let result = run_process(&dir, rank[0], rank[1]..rank[2]);
+    let result = serde_json::to_vec(&result).expect("JSON");
+    std::fs::write(result_path(&dir, rank[0]), result).expect("write the result");
 }
 
 /// Two processes take the same steps whatever rows they have, each with the
@@ -199,37 +247,42 @@ fn two_processes_with_uneven_rows_close_their_last_windows_together() {
     for (rows, windows) in cases {
         let dir = TempDir::new("flush-two");
         write_tiny_llama(dir.path());
-        let ranks: Vec<(Vec<f32>, usize)> = std::thread::scope(|s| {
-            let threads: Vec<_> = rows
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(rank, rows)| {
-                    let dir = dir.path();
-                    s.spawn(move || run_process(dir, rank, rows))
-                })
-                .collect();
-            threads
-                .into_iter()
-                .map(|t| t.join().expect("process"))
-                .collect()
+        let processes = [0, 1].map(|rank| start_process(dir.path(), rank, &rows[rank]));
+        let ended = processes.map(|process| process.wait_with_output().expect("wait"));
+        for out in &ended {
+            let text = [&out.stdout[..], &out.stderr[..]].concat();
+            let text = String::from_utf8_lossy(&text);
+            assert!(out.status.success(), "{rows:?}: {text}");
+        }
+        let ranks: [(Vec<f32>, Vec<f32>); 2] = [0, 1].map(|rank| {
+            let result = std::fs::read(result_path(dir.path(), rank)).expect("the result");
+            serde_json::from_slice(&result).expect("JSON")
         });
 
         let gpu = gpu();
         let model = build_model(&gpu, dir.path());
         let (_, params) = sorted_lora_params(&model);
         let mut one = trainer(&gpu, model, 1e-2);
+        let mut stats = Vec::new();
         for window in windows {
             one.grad_accum_steps = window.iter().map(ExactSizeIterator::len).sum();
             for part in window {
-                train(&mut one, &params, part.clone(), 4);
+                stats.extend(train(&mut one, &params, part.clone(), 4));
             }
         }
         assert_eq!(one.optimizer_steps(), windows.len());
         let want: Vec<f32> = params.iter().flat_map(|p| host(&gpu, p)).collect();
-        for (rank, (weights, steps)) in ranks.iter().enumerate() {
+        let want_norms = norms(&stats);
+        for (rank, (weights, norms)) in ranks.iter().enumerate() {
             let label = format!("{rows:?}, process {rank}");
-            assert_eq!(*steps, windows.len(), "{label}");
+            assert_eq!(norms.len(), windows.len(), "{label}");
+            // AdamW hardly feels the scale of the gradient in one step.
+            for (got, want) in norms.iter().zip(&want_norms) {
+                assert!(
+                    (got - want).abs() <= 1e-5 * want,
+                    "{label}: {got} vs {want}"
+                );
+            }
             assert_close(weights, &want, &label);
         }
     }

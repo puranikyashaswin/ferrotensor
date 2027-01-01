@@ -8,12 +8,13 @@
 //! cargo test -p ferrotensor-cli --test last_window -- --ignored --test-threads=1
 //! ```
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use common::{write_tiny_llama, write_tiny_llama_with_norm, write_tiny_tokenizer, TempDir};
 use ferrotensor_loader::Tokenizer;
@@ -111,6 +112,8 @@ fn summary(out: &Output) -> (Value, String) {
 }
 
 fn assert_b_moved(adapter: &[(String, Vec<f32>)]) {
+    let all_finite = |(_, values): &(String, Vec<f32>)| values.iter().all(|v| v.is_finite());
+    assert!(adapter.iter().all(all_finite), "a weight is not finite");
     // `B` starts at zero.
     let moved = |(name, values): &(String, Vec<f32>)| {
         name.contains("lora_B") && values.iter().any(|&v| v != 0.0)
@@ -236,6 +239,13 @@ fn state(fixture: &Fixture, out: &str) -> [u64; 3] {
     let state = std::fs::read_to_string(path).expect("the state");
     let state: Value = serde_json::from_str(&state).expect("JSON");
     ["step", "total_steps", "epoch"].map(|key| state[key].as_u64().expect("a number"))
+}
+
+/// The steps after which the held-out loss was measured.
+fn evaluated(fixture: &Fixture, out: &str) -> Vec<u64> {
+    let log = fixture.log(out);
+    let lines = log.iter().filter(|line| line.get("eval_loss").is_some());
+    lines.filter_map(|line| line["step"].as_u64()).collect()
 }
 
 /// The learning rate of each logged step.
@@ -381,6 +391,20 @@ fn a_run_without_a_step_is_an_error_and_saves_nothing() {
         ("train", &["--batch-size", "1", "--grad-accum", "1"][..]),
         // Writes an adapter and its base weights before the first step.
         ("train", &["--batch-size", "8", "--lora-init", "pissa"][..]),
+        // Skips enough steps in a row to be stopped while it trains.
+        (
+            "train",
+            &[
+                "--batch-size",
+                "1",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "40",
+                "--lora-init",
+                "pissa",
+            ][..],
+        ),
     ] {
         let out = fixture.command(command, &data, command, extra).output();
         let out = out.expect("run");
@@ -397,23 +421,73 @@ fn a_run_without_a_step_is_an_error_and_saves_nothing() {
             .collect();
         assert!(saved.is_empty(), "{saved:?}: {text}");
     }
+
+    // What an earlier run saved in the same folder stays as it was.
+    std::fs::create_dir(fixture.path("used")).expect("a folder");
+    let earlier = fixture.path("used").join(ADAPTER);
+    std::fs::write(&earlier, "of an earlier run").expect("write");
+    let mut run = fixture.command("train", &data, "used", &["--batch-size", "8"]);
+    let out = run.output().expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let kept = std::fs::read(&earlier).expect("the earlier adapter");
+    assert_eq!(kept, b"of an earlier run");
 }
 
 /// A text of two tokens is one row with one input token, which training
-/// leaves out.
+/// leaves out. With `--max-steps` the data would go round for ever.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_run_with_no_row_to_train_on_is_an_error() {
     let fixture = Fixture::new("short-row");
     let data = fixture.path("short.txt");
     std::fs::write(&data, "w5 w6\n").expect("write the text");
-    let extra = ["--task", "pretrain", "--batch-size", "8"];
+    for steps in [&["--epochs", "2"], &["--max-steps", "2"]] {
+        let extra = [&["--task", "pretrain", "--batch-size", "8"], &steps[..]].concat();
+        let mut run = fixture.command("train", &data, "out", &extra);
+        let mut run = run.spawn().expect("start");
+        let started = Instant::now();
+        while run.try_wait().expect("wait").is_none() {
+            if started.elapsed() > Duration::from_secs(60) {
+                run.kill().expect("kill");
+                run.wait().expect("wait");
+                panic!("{steps:?}: still running after a minute");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = run.wait_with_output().expect("output");
+        let text = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{text}");
+        assert!(text.contains("no row of three tokens"), "{text}");
+        assert!(text.contains("nothing was trained"), "{text}");
+        assert!(!fixture.path("out").join(ADAPTER).exists(), "{text}");
+    }
+}
+
+/// 9 rows in 3 epochs take 4 steps. The fourth is the last, so its loss on the
+/// held-out rows is measured once.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_last_step_is_evaluated_once() {
+    let fixture = Fixture::new("last-eval");
+    let data = fixture.rows(9);
+    let held_out = fixture.rows(2);
+    let held_out = held_out.to_str().expect("utf-8");
+    let extra = [
+        "--batch-size",
+        "8",
+        "--grad-accum",
+        "1",
+        "--epochs",
+        "3",
+        "--eval-data",
+        held_out,
+        "--eval-every",
+        "2",
+    ];
     let out = fixture.command("train", &data, "out", &extra).output();
-    let out = out.expect("run");
-    let text = text(&out);
-    assert_eq!(out.status.code(), Some(2), "{text}");
-    assert!(text.contains("no row of three tokens"), "{text}");
-    assert!(!fixture.path("out").join(ADAPTER).exists(), "{text}");
+    let (json, text) = summary(&out.expect("run"));
+    assert_eq!(json["steps"], 4, "{json}");
+    assert_eq!(evaluated(&fixture, "out"), [0, 2, 4], "{text}");
 }
 
 /// 5 rows are 3 and 2 for two processes: 9 and 6 sequences in 3 epochs, which
@@ -423,9 +497,11 @@ fn a_run_with_no_row_to_train_on_is_an_error() {
 #[ignore = "needs a GPU"]
 fn two_processes_follow_one_schedule() {
     let fixture = Fixture::new("one-schedule");
-    let data = fixture.rows(5);
+    let (data, held_out) = (fixture.rows(5), fixture.rows(2));
+    let held_out = held_out.to_str().expect("utf-8");
     let ranks = ["0", "1"].map(|rank| {
         let plan = ["--batch-size", "2", "--grad-accum", "2", "--epochs", "3"];
+        let plan = [&plan[..], &["--eval-data", held_out, "--eval-every", "1"]].concat();
         let of_rank = ["--log-every", "1", "--world-size", "2", "--rank", rank];
         let extra = [&plan[..], &of_rank].concat();
         let run = fixture.command("train", &data, "out", &extra).spawn();
@@ -448,6 +524,7 @@ fn two_processes_follow_one_schedule() {
     assert_eq!(printed[0][..2], printed[1]);
     assert_eq!(printed[0][2].1, "1.00e-3");
     assert_eq!(state(&fixture, "out"), [3, 3, 3]);
+    assert_eq!(evaluated(&fixture, "out"), [0, 1, 2, 3]);
 
     // Two processes with batches of 4 have the rates of one with batches of 8.
     let data = fixture.rows(32);
@@ -503,6 +580,13 @@ fn two_processes_take_the_same_last_step() {
             let out = format!("one-{rows}");
             let one = fixture.command("train", &data, &out, &plan).output();
             summary(&one.expect("run"));
+            let norm = |out: &str| fixture.log(out)[0]["grad_norm"].as_f64().expect("a norm");
+            let (got, want) = (norm(&sync), norm(&out));
+            // AdamW hardly feels the scale of the gradient in one step.
+            assert!(
+                (got - want).abs() <= 1e-5 * want,
+                "{rows} rows: norm {got} vs {want}"
+            );
             let (got, want) = (fixture.adapter(&sync), fixture.adapter(&out));
             assert_b_moved(&got);
             for ((name, got), (_, want)) in got.iter().zip(&want) {

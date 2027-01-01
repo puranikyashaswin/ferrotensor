@@ -4286,6 +4286,20 @@ async fn train_with_options(
     let whole_epochs = args.max_steps.is_none();
     let batches_per_epoch = if dpo_task { pairs.len() } else { dataset.len() };
     let batches_per_epoch = batches_per_epoch.div_ceil(args.batch_size);
+    // The message of a run that trained nothing. What PiSSA wrote before the
+    // first step goes, so that no untrained adapter is left.
+    let untrained = |why: &str| {
+        if let Some(path) = &fresh_residual {
+            remove_residual(path);
+            remove_residual(&adapter_path);
+        }
+        format!("{why} (nothing was trained and no adapter is saved)")
+    };
+    let no_row = || {
+        let data = args.data.data.display();
+        let why = format!("no optimizer step was taken: {data} has no row of three tokens or more");
+        unmet(untrained(&why))
+    };
 
     #[cfg(test)]
     let mut trained = 0;
@@ -4300,7 +4314,10 @@ async fn train_with_options(
         let last_epoch = whole_epochs && epoch + 1 >= args.epochs.max(1);
         loader.set_epoch(epoch as u64);
         loader.reset();
-        let mut any = false;
+        // What moves when a sequence is trained on.
+        let progress = |t: &Trainer| (t.stall_guard.windows(), t.step_in_accum);
+        let at_start = progress(&trainer);
+        let mut skipping = false;
         let micro_batches: Box<dyn Iterator<Item = dpo::Micro> + '_> = if dpo_task {
             Box::new(
                 dpo::epoch_batches(&pairs, args.batch_size, args.seed, epoch as u64)
@@ -4317,36 +4334,51 @@ async fn train_with_options(
                 dpo::Micro::Rest => 0,
             };
             if size > 0 {
-                any = true;
                 cursor = Some((epoch, index + 1));
                 if epoch == first_epoch && index < taken {
+                    skipping = true;
                     continue;
                 }
                 if micro_seen < skip_micro {
                     micro_seen += size;
+                    skipping = true;
                     continue;
                 }
                 micro_seen += size;
             }
-            let stats = match micro {
-                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params)?,
+            let trained_on = match micro {
+                dpo::Micro::Text(batch) => trainer.train_batch(&batch, &train_params),
                 dpo::Micro::Pairs(chunk) => {
-                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params)?;
-                    for s in &stats {
-                        dpo_window.push(*s);
-                    }
-                    stats.iter().map(dpo::step_stats).collect()
+                    let stats = trainer.train_dpo(&chunk, dpo_beta, &train_params);
+                    stats.map(|stats| {
+                        stats.iter().for_each(|s| dpo_window.push(*s));
+                        stats.iter().map(dpo::step_stats).collect()
+                    })
                 }
-                dpo::Micro::Rest => {
-                    let stats = trainer.flush(&train_params)?;
-                    if stats.is_empty() {
-                        break;
-                    }
-                    stats
-                }
+                dpo::Micro::Rest => trainer.flush(&train_params),
             };
+            let stats = match trained_on {
+                Ok(stats) => stats,
+                Err(e) if step == 0 => return Err(untrained(&e.to_string()).into()),
+                Err(e) => return Err(e.into()),
+            };
+            if size == 0 && stats.is_empty() {
+                break;
+            }
             let data_ended =
                 last_epoch && index + 1 >= batches_per_epoch && trainer.step_in_accum == 0;
+            // A run of whole epochs ends with its data: its plan can have more
+            // steps. Another process can have sequences left when this one has
+            // none, so there the plan tells the last step, and the run goes on
+            // until `flush` finds no more.
+            let by_data = whole_epochs && !distributed;
+            let is_last = |step: usize| {
+                if by_data {
+                    data_ended
+                } else {
+                    step >= total_steps
+                }
+            };
             // What this micro-batch made due; it is saved from one copy of
             // the state once its last sequence is counted.
             let mut best_save = None;
@@ -4368,6 +4400,7 @@ async fn train_with_options(
                 }
                 step += 1;
                 stepped = true;
+                let last_step = is_last(step);
                 if let Some(p) = profile.as_mut() {
                     p.after_step();
                 }
@@ -4378,8 +4411,7 @@ async fn train_with_options(
                     // A last window with fewer sequences is a whole step.
                     win_seq = win_seq.next_multiple_of(micro_per_step);
                 }
-                let log_due =
-                    step.is_multiple_of(args.log_every.max(1)) || step == total_steps || data_ended;
+                let log_due = step.is_multiple_of(args.log_every.max(1)) || last_step || data_ended;
                 // A process can take a step with the sequences of others alone.
                 if log_due && win_tok > 0 {
                     let dpo_means = dpo_window.take();
@@ -4418,10 +4450,7 @@ async fn train_with_options(
                 }
                 let mut eval_now = None;
                 if let Some(ds) = &eval_ds {
-                    if args.eval_every > 0
-                        && step.is_multiple_of(args.eval_every)
-                        && step < total_steps
-                    {
+                    if args.eval_every > 0 && step.is_multiple_of(args.eval_every) && !last_step {
                         let (loss, _) =
                             evaluate(&base, &trainer.model, ds, args.eval_samples).await?;
                         eprintln!("eval @ {step}: loss {loss:.4} ppl {:.3}", loss.exp());
@@ -4436,10 +4465,7 @@ async fn train_with_options(
                     }
                 }
                 if let Some(held_out) = &eval_pairs {
-                    if args.eval_every > 0
-                        && step.is_multiple_of(args.eval_every)
-                        && step < total_steps
-                    {
+                    if args.eval_every > 0 && step.is_multiple_of(args.eval_every) && !last_step {
                         eval_now = Some(dpo_eval_line(
                             &base,
                             &trainer.model,
@@ -4464,9 +4490,8 @@ async fn train_with_options(
                 }
                 // After the evaluation, so that the state file of this step
                 // carries the record of this step.
-                periodic |= args.save_every > 0
-                    && step.is_multiple_of(args.save_every)
-                    && step < total_steps;
+                periodic |=
+                    args.save_every > 0 && step.is_multiple_of(args.save_every) && !last_step;
                 if let Some(tracker) = keep.as_ref().filter(|t| t.should_stop()) {
                     stopped_early = true;
                     done = true;
@@ -4477,12 +4502,9 @@ async fn train_with_options(
                     );
                 }
             }
-            done |= if whole_epochs {
-                // Other processes can have sequences left when this one has none.
-                data_ended && !distributed && !only_skipped(step, &trainer)
-            } else {
-                step >= total_steps
-            };
+            // Also when the loss scaler skipped the last step.
+            let can_end = by_data || !whole_epochs;
+            done |= can_end && is_last(step) && !only_skipped(step, &trainer);
             #[cfg(test)]
             {
                 trained += 1;
@@ -4542,26 +4564,19 @@ async fn train_with_options(
                 break 'outer;
             }
         }
-        if !any && !whole_epochs {
-            break;
+        // A whole pass over the data without one sequence to train on: the next
+        // ones would be the same, and --max-steps would never be reached.
+        if !whole_epochs && !skipping && progress(&trainer) == at_start {
+            return Err(no_row());
         }
     }
+    if step == 0 && trainer.stall_guard.skipped() == 0 {
+        return Err(no_row());
+    }
     if step == 0 {
-        if let Some(path) = &fresh_residual {
-            remove_residual(path);
-            remove_residual(&adapter_path);
-        }
-        return Err(match trainer.stall_guard.skipped() {
-            0 => unmet(format!(
-                "nothing was trained and nothing is saved: no optimizer step was taken, because \
-                 {} has no row of three tokens or more to train on",
-                args.data.data.display()
-            )),
-            _ => "nothing was trained and nothing is saved: every optimizer step was skipped, \
-                  because its gradients were not finite. Check the data for huge values, and the \
-                  weights of the model."
-                .into(),
-        });
+        let why = "every optimizer step was skipped, because its gradients were not finite. \
+                   Check the data and the weights of the model for huge values.";
+        return Err(untrained(why).into());
     }
 
     let elapsed = run_start.elapsed();
