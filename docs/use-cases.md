@@ -262,14 +262,14 @@ final loss without the optimizer state differs by 0.3602
 The key lines:
 
 ```rust
-// Save: the adapter, plus the optimizer moments and step count.
+// Save: the adapter, plus the optimizer moments, step count and loss scale.
 save_lora_checkpoint(&ctx, &adapter, &named, Some(&meta)).await?;
 let mut state = TrainingState::new(12);
 state.step = trainer.optimizer_steps();
 TrainingCheckpoint {
     training_state: state,
     optimizer_state: trainer.optimizer.save_state(&ctx, &named),
-    grad_scaler_state: None,
+    grad_scaler_state: trainer.scaler.as_ref().map(GradScaler::checkpoint),
     keep_best: None,
 }
 .save(&state_path)?;
@@ -281,7 +281,16 @@ let mut optimizer = AdamW::new(engine.clone(), 5e-3);
 optimizer.load_state(&ctx, &model.named_lora_params(), saved.optimizer_state.as_ref().unwrap());
 let mut trainer = Trainer::new(model, Box::new(optimizer), ctx, engine);
 trainer.set_optimizer_steps(saved.training_state.step);
+if let (Some(scaler), Some(saved)) = (trainer.scaler.as_mut(), &saved.grad_scaler_state) {
+    scaler.load_checkpoint(saved);
+}
 ```
+
+`Trainer::new` sets a `GradScaler` where the cooperative-matrix kernels run
+(NVIDIA GPUs on Vulkan, Apple GPUs on Metal), because they round gradients to
+f16, where small ones vanish. Elsewhere `trainer.scaler` is `None`. Processes
+that average their gradients through files (`distributed_grad_sync`) must all
+run on cards of the same kind, since the scale is taken out after the average.
 
 The resumed run matches the straight run at every step (the program fails if
 any resumed step differs by more than 1e-5, relative). Without the optimizer

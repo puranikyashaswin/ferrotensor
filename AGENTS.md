@@ -99,8 +99,13 @@ stream is server-sent events that end with `data: [DONE]`), `GET /v1/models`
 and `GET /health`. It listens on `--host 127.0.0.1` and `--port 8080` (`--port
 0` picks a free one), prints `listening on http://ADDR` to stderr when the model
 is loaded, and warns on stderr when `--host` is not a loopback address, because
-the server has no authentication. Requests run one at a time, the KV cache is
-kept across them, and errors are `{"error": {"message", "type"}}` objects with
+the server has no authentication. Attention-only models batch concurrent
+requests over the paged KV cache (reusing shared prefixes and earlier turns,
+sized from free GPU memory or `--cache-gb`, with up to 256 waiting and 512 open
+connections, and a single-conversation fast path when alone); models that cannot
+run paged (such as conv-block or `qwen4_moe`) fall back to one request at a time
+(up to 16 waiting, 64 open connections) and print one line at startup saying so.
+Errors are `{"error": {"message", "type"}}` objects with
 the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
 and a chunked request body 411; every connection closes after one answer. A
 request is refused with 403 when its `Host` header does not name the server
@@ -539,15 +544,16 @@ accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
 attention of head size 64 with at least 32 query rows runs on them too; LoRA's
 thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
-vendor 0x10de) and off on every other adapter: Metal, DX12, software
-rasterisers and other vendors keep the f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
+vendor 0x10de) and, with 8x8x8 matrices, on an Apple GPU on Metal. They are off
+on every other adapter: DX12, software rasterisers and other vendors keep the
+f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
 keeps the f32 kernels everywhere and does not ask wgpu for the experimental
 feature; `FERROTENSOR_EXPERIMENTAL=1` turns the kernels on for any adapter
 that offers those matrices, with no self-check; any other value of the variable
 counts as `0`. `FERROTENSOR_FLASH_COOP=0` keeps the f32 attention kernels
-whatever the policy. `train` turns on dynamic loss scaling when the kernels
+whatever the policy. Training, `classify-train` too, scales its loss when the kernels
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
-overflow) and reports it as `loss_scaler`.
+overflow); `train` reports it as `loss_scaler`.
 
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that

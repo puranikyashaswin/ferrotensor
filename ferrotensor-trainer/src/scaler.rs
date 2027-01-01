@@ -1,9 +1,9 @@
 //! Dynamic loss scaling.
 //!
 //! Scales the loss before the backward pass and unscales the gradients before
-//! the optimizer step, adjusting the scale when gradients overflow. The CLI
-//! turns it on when matmuls run on cooperative matrices, which round their
-//! f32 inputs (activations and gradients) to f16.
+//! the optimizer step, adjusting the scale when gradients overflow. The
+//! trainers turn it on where the cooperative-matrix kernels run, which round
+//! their f32 inputs (activations and gradients) to f16.
 
 use ferrotensor_backend::{ComputeEngine, UnifiedTensor, WgpuContext};
 
@@ -53,7 +53,7 @@ pub struct GradScaler {
 }
 
 /// Serialized [`GradScaler`] state.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GradScalerCheckpoint {
     /// Current loss scale.
     pub scale: f32,
@@ -90,6 +90,12 @@ impl GradScaler {
             enabled: true,
             skipped_steps: 0,
         }
+    }
+
+    /// The scaler a trainer starts with: one where the cooperative-matrix
+    /// kernels run, which round gradients to f16, and none elsewhere.
+    pub(crate) fn for_engine(engine: &ComputeEngine) -> Option<Self> {
+        (engine.coop_matmul_active() || engine.flash_coop_active()).then(Self::new)
     }
 
     /// Create a GradScaler with custom parameters.

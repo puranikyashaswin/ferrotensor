@@ -1,11 +1,10 @@
 //! `ferrotensor serve`: a local HTTP server with the OpenAI chat completions
 //! API.
 //!
-//! Connection threads parse requests and put chat requests on a queue. The
-//! main thread owns the model and answers the queue one request at a time,
-//! with the prefix reuse of the `chat` command's KV cache across requests.
-//! `/health` and `/v1/models` are answered by the connection threads, so
-//! they respond while the model generates.
+//! Connection threads parse requests and hand them to the model thread.
+//! Attention-only models batch concurrent conversations over the paged KV cache
+//! (using the single-conversation path when alone); other models answer one at
+//! a time. `/health` and `/v1/models` respond while the model generates.
 
 use crate::http::{self, Deadline, HttpError, Request, LIMITS};
 use crate::qwen4_run;
@@ -28,9 +27,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Chat requests that may wait for the model; one more gets a 503.
+/// Chat requests that may wait in one-at-a-time mode; one more gets a 503.
 const QUEUE_DEPTH: usize = 16;
-/// Connections open at once; one more gets a 503.
+/// Connections open at once in one-at-a-time mode; one more gets a 503.
 const MAX_CONNECTIONS: usize = 64;
 /// How long one read may wait for the client.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +53,7 @@ const MIN_CACHE_POSITIONS: usize = 512;
 /// The most stop strings one request may carry, as in the OpenAI API.
 const MAX_STOPS: usize = 4;
 
+mod many;
 mod qwen4;
 
 /// Options for `ferrotensor serve`.
@@ -83,10 +83,14 @@ pub struct ServeArgs {
     /// The most tokens one reply may have, whatever the request asks for.
     #[arg(long, default_value_t = 2048, value_name = "N")]
     max_tokens_cap: usize,
-    /// Seconds one reply may take to generate; a longer one ends with the
-    /// finish reason `length`.
+    /// Seconds one reply may take to generate after admission (waiting and
+    /// prompt reading are not cut off); a longer reply ends with `length`.
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
+    /// Memory for the paged KV cache, in gigabytes. Chosen from free GPU memory
+    /// when omitted.
+    #[arg(long, value_name = "GB")]
+    cache_gb: Option<f64>,
     #[command(flatten)]
     sampling: SamplingArgs,
     #[command(flatten)]
@@ -192,6 +196,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             return Err(unmet(format!("{name} must be at least 1")));
         }
     }
+    let bad = |g: f64| !(g.is_finite() && g > 0.0 && g < 1e6);
+    if args.cache_gb.is_some_and(bad) {
+        return Err(unmet("--cache-gb must be a finite number above 0"));
+    }
     // Bind first: a port that is taken fails now, not after the model loads.
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .map_err(|e| unmet(format!("cannot listen on {}:{}: {e}", args.host, args.port)))?;
@@ -233,9 +241,16 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     fuse_for_decode(&base, &mut model)?;
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = serve_template;
-    let (shared, jobs, acceptor) =
-        start_listener(listener, model_name(&args.model.model), defaults)?;
+    let (name, template) = (model_name(&args.model.model), chat_template);
     eprintln!("chat template: {template_label}");
+    let fallback = many::try_run(&args, &base, &model, template, &name, defaults, listener)?;
+    let Some((listener, defaults, reason)) = fallback else {
+        return Ok(());
+    };
+    let (shared, Some(jobs), acceptor) = start_listener(listener, name, defaults, None)? else {
+        return Err("one-at-a-time listener missing job queue".into());
+    };
+    eprintln!("serving one request at a time: {reason}");
     eprintln!("listening on http://{addr}");
     let mut engine = Engine {
         base: &base,
@@ -247,8 +262,6 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         context: args.max_context,
         timeout: Duration::from_secs(args.request_timeout),
     };
-    // The queue has a sender here and one in the listener thread, so this
-    // loop runs until the process is stopped.
     while let Ok(job) = jobs.recv() {
         engine.answer(job).await;
     }
@@ -258,19 +271,27 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Starts the thread that accepts connections; the jobs of the chat requests
-/// come out of the returned queue.
+type Listener = (Arc<Shared>, Option<Receiver<Job>>, JoinHandle<()>);
+
+/// Starts the listener thread (`None`: 16 wait / 64 conns; `Some`: `desk` / 512 conns).
 fn start_listener(
     listener: TcpListener,
     name: String,
     defaults: Defaults,
-) -> Result<(Arc<Shared>, Receiver<Job>, JoinHandle<()>)> {
+    desk: Option<many::Desk>,
+) -> Result<Listener> {
     let addr = listener.local_addr()?;
-    let (queue, jobs) = sync_channel(QUEUE_DEPTH);
+    let (sink, jobs) = match desk {
+        Some(desk) => (ChatSink::Many(Arc::new(desk)), None),
+        None => {
+            let (q, j) = sync_channel(QUEUE_DEPTH);
+            (ChatSink::One(q), Some(j))
+        }
+    };
     let shared = Arc::new(Shared {
         name,
         created: unix_now(),
-        queue,
+        sink,
         active: AtomicUsize::new(0),
         guard: Guard::new(addr),
     });
@@ -562,7 +583,7 @@ fn finish_stream(
 // The request body
 
 /// A chat completions request, checked and reduced to what the model needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 struct ChatRequest {
     /// The conversation in the ChatML template, ending with the open
     /// assistant turn.
@@ -1081,11 +1102,16 @@ struct Job {
     stream: TcpStream,
 }
 
+enum ChatSink {
+    One(SyncSender<Job>),
+    Many(Arc<many::Desk>),
+}
+
 /// What the connection threads share.
 struct Shared {
     name: String,
     created: u64,
-    queue: SyncSender<Job>,
+    sink: ChatSink,
     active: AtomicUsize,
     guard: Guard,
 }
@@ -1101,6 +1127,10 @@ impl Drop for Slot {
 
 /// Accepts connections for good, one thread each.
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, defaults: Arc<Defaults>) {
+    let max_connections = match shared.sink {
+        ChatSink::Many(_) => many::MANY_MAX_CONNECTIONS,
+        ChatSink::One(_) => MAX_CONNECTIONS,
+    };
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(stream) => stream,
@@ -1110,7 +1140,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, defaults: Arc<Default
                 continue;
             }
         };
-        let over = shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS;
+        let over = shared.active.fetch_add(1, Ordering::SeqCst) >= max_connections;
         let slot = Slot(Arc::clone(&shared));
         if over {
             reject_busy(stream, "too many open connections; try again");
@@ -1141,11 +1171,25 @@ fn reject_busy(mut stream: TcpStream, message: &str) {
     }
     if let Err(e) = send_api_error(&mut stream, &ApiError::new(503, message)) {
         log::debug!("cannot send the busy reply: {e}");
+        return;
     }
+    let closed = stream.shutdown(Shutdown::Write);
+    let ready = closed.and_then(|()| stream.set_nonblocking(true));
+    if let Err(e) = ready.and_then(|()| drain(&mut stream)) {
+        log::debug!("nothing more to read from a refused client: {e}");
+    }
+}
+
+/// Drops at most `DRAIN_BYTES`: the thread that accepts connections must not wait for more.
+fn drain(stream: &mut impl Read) -> io::Result<u64> {
+    io::copy(&mut stream.take(DRAIN_BYTES as u64), &mut io::sink())
 }
 
 /// Reads one request from `stream` and answers it.
 fn serve_connection(mut stream: TcpStream, shared: &Shared, defaults: &Defaults) -> io::Result<()> {
+    if let Err(e) = stream.set_nodelay(true) {
+        log::debug!("cannot disable Nagle on connection: {e}");
+    }
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let read_half = stream.try_clone()?;
@@ -1238,7 +1282,11 @@ fn chat(
         Ok(request) => request,
         Err(error) => return send_api_error(&mut stream, &error),
     };
-    match shared.queue.try_send(Job { request, stream }) {
+    let queue = match &shared.sink {
+        ChatSink::Many(desk) => return desk.answer(&request, stream),
+        ChatSink::One(queue) => queue,
+    };
+    match queue.try_send(Job { request, stream }) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(mut job)) => send_api_error(
             &mut job.stream,
@@ -1295,34 +1343,51 @@ struct ReplyTransport<'a> {
     filter: StopFilter,
     text: String,
     calls: Vec<ToolCallRecord>,
+    stream_started: bool,
     write_error: Option<io::Error>,
 }
 
 impl<'a> ReplyTransport<'a> {
-    /// Opens the transport, sending the SSE header and initial assistant role
-    /// chunk when `request.stream` is true.
     fn open(
         stream: &'a mut TcpStream,
         request: &'a ChatRequest,
         ids: ReplyIds,
     ) -> io::Result<Self> {
-        if request.stream {
-            http::write_event_stream_head(stream)?;
-            let role = json!({"role": "assistant", "content": ""});
-            write_event(stream, &chunk_json(&ids, &role, None))?;
-        }
-        Ok(Self {
+        let mut t = Self::open_deferred(stream, request, ids);
+        t.ensure_stream_started();
+        t.take_write_error()?;
+        Ok(t)
+    }
+
+    fn open_deferred(stream: &'a mut TcpStream, request: &'a ChatRequest, ids: ReplyIds) -> Self {
+        Self {
             stream,
             request,
             ids,
             filter: StopFilter::new(&request.stop),
             text: String::new(),
             calls: Vec::new(),
+            stream_started: false,
             write_error: None,
-        })
+        }
+    }
+
+    fn ensure_stream_started(&mut self) -> bool {
+        if !self.request.stream || self.stream_started || self.write_error.is_some() {
+            return self.write_error.is_some();
+        }
+        let role = json!({"role": "assistant", "content": ""});
+        let r = http::write_event_stream_head(self.stream)
+            .and_then(|()| write_event(self.stream, &chunk_json(&self.ids, &role, None)));
+        self.stream_started = r.is_ok();
+        self.write_error = r.err();
+        self.write_error.is_some()
     }
 
     fn send_event(&mut self, event: &Value) -> bool {
+        if self.ensure_stream_started() {
+            return true;
+        }
         if self.write_error.is_none() {
             if let Err(e) = write_event(self.stream, event) {
                 self.write_error = Some(e);
@@ -1381,12 +1446,17 @@ impl<'a> ReplyTransport<'a> {
     }
 
     fn client_gone(&self) -> bool {
-        self.write_error.is_some() || (!self.request.stream && client_left(self.stream))
+        self.write_error.is_some()
+            || ((!self.request.stream || !self.stream_started) && client_left(self.stream))
     }
 
-    /// Writes an SSE comment while prefill runs; no-op for buffered replies.
+    fn take_write_error(&mut self) -> io::Result<()> {
+        self.write_error.take().map_or(Ok(()), Err)
+    }
+
+    /// Writes an SSE comment while prefill runs once streaming headers are sent.
     fn keep_alive(&mut self) {
-        if self.request.stream && self.write_error.is_none() {
+        if self.request.stream && self.stream_started && self.write_error.is_none() {
             let sent = self
                 .stream
                 .write_all(b": running the prompt\n\n")
@@ -1397,17 +1467,24 @@ impl<'a> ReplyTransport<'a> {
         }
     }
 
+    /// Delivers `error` as an HTTP error before headers, or as an SSE error event after.
+    fn fail_with(mut self, error: &ApiError) -> io::Result<()> {
+        self.take_write_error()?;
+        if self.request.stream && self.stream_started {
+            write_event(self.stream, &error_json(error))?;
+            return write_done(self.stream);
+        }
+        send_api_error(self.stream, error)
+    }
+
     /// Delivers a generation error on either a streamed or buffered reply.
     fn fail(
-        mut self,
+        self,
         err: &(dyn std::error::Error + 'static),
         client_gone: bool,
         log_stderr: bool,
     ) -> io::Result<()> {
-        if let Some(io_error) = self.write_error.take() {
-            return Err(io_error);
-        }
-        if client_gone {
+        if client_gone && self.write_error.is_none() {
             return Ok(());
         }
         let status = if err.is::<Unmet>() { 400 } else { 500 };
@@ -1415,11 +1492,7 @@ impl<'a> ReplyTransport<'a> {
         if log_stderr {
             eprintln!("request failed: {error:?}");
         }
-        if self.request.stream {
-            write_event(self.stream, &error_json(&error))?;
-            return write_done(self.stream);
-        }
-        send_api_error(self.stream, &error)
+        self.fail_with(&error)
     }
 
     /// Flushes held text and sends the final SSE chunks or JSON completion.
@@ -1440,6 +1513,8 @@ impl<'a> ReplyTransport<'a> {
             "tool_calls"
         };
         if self.request.stream {
+            self.ensure_stream_started();
+            self.take_write_error()?;
             let usage = self
                 .request
                 .include_usage
@@ -1675,7 +1750,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::mpsc::Receiver;
 
-    fn defaults() -> Defaults {
+    pub(super) fn defaults() -> Defaults {
         Defaults {
             max_tokens: 128,
             max_tokens_cap: 2048,
@@ -1705,7 +1780,7 @@ mod tests {
 
     // --- flags -------------------------------------------------------------
 
-    fn serve_args(flags: &[&str]) -> ServeArgs {
+    pub(super) fn serve_args(flags: &[&str]) -> ServeArgs {
         use clap::Parser;
         let args = ["ferrotensor", "serve", "--model", "m"].into_iter();
         let cli = crate::Cli::try_parse_from(args.chain(flags.iter().copied())).expect("parse");
@@ -1780,6 +1855,12 @@ mod tests {
     }
 
     // --- request mapping ---------------------------------------------------
+
+    #[test]
+    fn a_refused_client_that_keeps_sending_is_read_no_further() {
+        let mut endless = io::repeat(b'x').take(1 << 24);
+        assert_eq!(drain(&mut endless).unwrap(), DRAIN_BYTES as u64);
+    }
 
     #[test]
     fn a_plain_request_takes_the_defaults() {
@@ -2520,7 +2601,7 @@ mod tests {
         let shared = Arc::new(Shared {
             name: "tiny".into(),
             created: 5,
-            queue,
+            sink: ChatSink::One(queue),
             active: AtomicUsize::new(0),
             guard: Guard::new(addr),
         });
