@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use ferrotensor_autograd::WarmupCosineScheduler;
+use ferrotensor_autograd::{AdamW, WarmupCosineScheduler};
 use ferrotensor_graph::lfm::Lfm2Model;
 use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, LoRaConfig};
 use ferrotensor_graph::{mean_pool_matrix, ClassifierHead};
@@ -18,7 +18,7 @@ use ferrotensor_trainer::checkpoint::{
 use ferrotensor_trainer::classify::{
     load_classifier_head, plan_epoch, predict_rows, predicted_class, save_classifier_head,
 };
-use ferrotensor_trainer::ClassifierTrainer;
+use ferrotensor_trainer::{ClassifierTrainer, GradScaler, Trainer};
 use std::path::Path;
 
 const CLASSES: usize = 3;
@@ -167,6 +167,82 @@ fn classifier_trainer_learns_separable_labels_with_seven_lora_targets() {
         });
         assert!(moved, "the {target} adapters did not train");
     }
+}
+
+/// A batch of a classifier is a mean over few labels, and with this much accumulation its
+/// gradients are under what f16 holds, which the cooperative-matrix kernels round them to.
+/// The loss scale lifts them over it, and the step is the one without a scale.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_loss_scaler_lifts_small_gradients_over_f16_and_keeps_the_step() {
+    const ACCUM: usize = 200_000;
+    let dir = TempDir::new("classify-scale");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    // The f32 kernels keep what the others would round, so both runs can be compared.
+    gpu.engine.set_coop_routed(false);
+    gpu.engine.set_flash_coop(false);
+    let (rows, labels) = labelled_rows(2);
+    let rows = refs(&rows);
+    let run = |scaler: Option<GradScaler>| {
+        let mut trainer = classifier(&gpu, dir.path(), 1e-2, 1e-2, 3).with_grad_accum(ACCUM);
+        trainer.scaler = scaler;
+        trainer.train_batch(&rows, &labels).expect("train");
+        let gradients: Vec<f32> = [trainer.lora_params(), trainer.head_params()]
+            .concat()
+            .iter()
+            .filter_map(|p| p.grad.borrow().clone())
+            .flat_map(|g| pollster::block_on(g.to_vec(&gpu.ctx)).expect("gradient"))
+            .collect();
+        // What f16 makes of them, against their length.
+        let length = |x: &mut dyn Iterator<Item = f32>| x.map(|x| x * x).sum::<f32>().sqrt();
+        let rounded = |x: f32| half::f16::from_f32(x).to_f32() - x;
+        let lost = length(&mut gradients.iter().map(|&x| 1e4 * rounded(x)))
+            / length(&mut gradients.iter().map(|&x| 1e4 * x));
+        let update = trainer.flush().expect("a pending batch");
+        (lost, update, values(&gpu, trainer.lora_params()), trainer)
+    };
+    let (lost, plain, want, _) = run(None);
+    assert!(lost > 0.01, "the gradients are not small here: {lost}");
+    let (lost, scaled, got, _) = run(Some(GradScaler::new()));
+    assert!(lost < 1e-3, "f16 would lose {lost} of the scaled gradients");
+    assert!(plain.applied && scaled.applied);
+    assert!(
+        relative_diff(plain.grad_norm, scaled.grad_norm) < 1e-4,
+        "{} and {}",
+        plain.grad_norm,
+        scaled.grad_norm
+    );
+    for (a, b) in want.iter().zip(&got) {
+        assert!(max_abs_diff(a, b) < 1e-5, "the scale changed the step");
+    }
+
+    // A scale that overflows drops the step and halves.
+    let (_, update, _, trainer) = run(Some(GradScaler::with_params(1e38, 2.0, 0.5, 2000)));
+    assert!(!update.applied && trainer.optimizer_steps() == 0 && trainer.skipped_steps() == 1);
+    let scale = trainer.scaler.as_ref().expect("a scaler").scale_factor();
+    assert!(scale < 0.6e38, "the scale stays at {scale}");
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn a_trainer_scales_its_loss_exactly_where_the_kernels_round_to_f16() {
+    let dir = TempDir::new("classify-default-scale");
+    write_tiny_llama(dir.path());
+    let gpu = gpu();
+    let has_one = || {
+        let optimizer = Box::new(AdamW::new(gpu.engine.clone(), 1e-3));
+        let model = build(&gpu, dir.path(), None);
+        let plain = Trainer::new(model, optimizer, gpu.ctx.clone(), gpu.engine.clone());
+        let classifier = classifier(&gpu, dir.path(), 1e-3, 1e-3, 0);
+        [plain.scaler.is_some(), classifier.scaler.is_some()]
+    };
+    let rounds = gpu.engine.coop_matmul_active() || gpu.engine.flash_coop_active();
+    assert_eq!(has_one(), [rounds; 2]);
+    gpu.engine.set_coop_routed(false);
+    assert_eq!(has_one(), [gpu.engine.flash_coop_active(); 2]);
+    gpu.engine.disable_coop();
+    assert_eq!(has_one(), [false; 2]);
 }
 
 #[test]

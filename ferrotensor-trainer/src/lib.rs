@@ -108,8 +108,9 @@ pub struct Trainer {
     pub grad_accum_steps: usize,
     /// Micro-batches accumulated so far in the current window.
     pub step_in_accum: usize,
-    /// Optional dynamic loss scaler; the CLI sets one when matmuls run on
-    /// cooperative matrices.
+    /// Dynamic loss scaler. [`new`](Self::new) sets one where the
+    /// cooperative-matrix kernels run: they round gradients to f16, where
+    /// small ones vanish. Until the step the gradients carry the scale.
     pub scaler: Option<GradScaler>,
     /// Multi-process gradient averaging through a shared directory.
     pub distributed_grad_sync: Option<FileGradSyncConfig>,
@@ -276,7 +277,8 @@ pub(crate) fn backward_pass(
 }
 
 impl Trainer {
-    /// A trainer with no clipping, accumulation, scaler or schedule.
+    /// A trainer with no clipping, accumulation or schedule, and a
+    /// [`scaler`](Self::scaler) only where the kernels need one.
     pub fn new(
         model: Lfm2Model,
         optimizer: Box<dyn Optimizer>,
@@ -287,11 +289,11 @@ impl Trainer {
             model,
             optimizer,
             ctx,
+            scaler: GradScaler::for_engine(&engine),
             engine,
             clip_grad_norm: None,
             grad_accum_steps: 1,
             step_in_accum: 0,
-            scaler: None,
             distributed_grad_sync: None,
             lr_scheduler: None,
             length_bucket: 0,
@@ -401,7 +403,7 @@ impl Trainer {
     }
 
     /// Scale the loss before backward and skip steps whose gradients overflow.
-    /// The CLI does not call this.
+    /// Replaces the [`scaler`](Self::scaler) of [`new`](Self::new).
     pub fn with_grad_scaler(mut self, scaler: GradScaler) -> Self {
         self.scaler = Some(scaler);
         self

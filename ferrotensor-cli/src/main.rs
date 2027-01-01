@@ -2520,6 +2520,7 @@ fn new_tokens_within(limit: usize, prompt_len: usize, max_new: usize) -> Option<
 struct DecodeCache {
     kv: KVCache,
     capacity: usize,
+    max_capacity: Option<usize>,
     ids: Vec<u32>,
 }
 
@@ -2533,6 +2534,7 @@ impl DecodeCache {
             .map(|kv| Self {
                 kv,
                 capacity,
+                max_capacity: None,
                 ids: Vec::new(),
             })
     }
@@ -2548,7 +2550,8 @@ impl DecodeCache {
         self.ids.truncate(keep);
         if len > self.capacity {
             let doubled = 2 * self.capacity;
-            let limit = base.config.max_position_embeddings;
+            let max_pos = base.config.max_position_embeddings;
+            let limit = max_pos.into_iter().chain(self.max_capacity).min();
             let capacity = limit.map_or(doubled, |l| doubled.min(l)).max(len);
             let grow = |old: &UnifiedTensor| {
                 // The new tensor keeps the stored type; the copy is of bytes.
@@ -2588,6 +2591,7 @@ impl DecodeCache {
 }
 
 /// Prompt token ids and the token ids that end the reply to them.
+#[derive(Default)]
 struct Prompt {
     ids: Vec<u32>,
     stop: Vec<u32>,
@@ -2717,6 +2721,7 @@ fn earliest_stop_text(text: &str, stops: &[String]) -> Option<usize> {
 }
 
 /// What [`generate_tokens`] did.
+#[derive(Default)]
 struct Decoded {
     new_tokens: usize,
     /// Prompt tokens taken from the cache rather than run.
@@ -2766,9 +2771,31 @@ async fn generate_tokens(
     prompt: &Prompt,
     max_new: usize,
     sampler: &mut Sampler,
+    cache: Option<&mut DecodeCache>,
+    draft_tokens: usize,
+    emit: impl FnMut(&str),
+) -> Result<Decoded> {
+    let d = draft_tokens;
+    let fut = generate_with(
+        base, model, prompt, max_new, sampler, cache, d, None, emit, None,
+    );
+    fut.await
+}
+
+type StepHook<'a> = Option<&'a mut dyn FnMut(Option<u32>) -> bool>;
+
+#[expect(clippy::too_many_arguments, reason = "generation inputs and step hook")]
+async fn generate_with(
+    base: &Loaded,
+    model: &Lfm2Model,
+    prompt: &Prompt,
+    max_new: usize,
+    sampler: &mut Sampler,
     mut cache: Option<&mut DecodeCache>,
     draft_tokens: usize,
+    prefill_chunk: Option<usize>,
     mut emit: impl FnMut(&str),
+    mut on_step: StepHook<'_>,
 ) -> Result<Decoded> {
     if prompt.ids.is_empty() {
         return Err(unmet("the prompt encodes to no tokens"));
@@ -2779,10 +2806,42 @@ async fn generate_tokens(
     let cached_tokens = cache.as_deref_mut().map_or(0, |c| {
         c.reuse(base, &prompt.ids, prompt.ids.len().saturating_add(max_new))
     });
+    let mut f16_overflows = 0u64;
+    if let (Some(chunk), Some(c)) = (prefill_chunk.filter(|&n| n > 0), cache.as_deref_mut()) {
+        while prompt.ids.len().saturating_sub(c.ids.len()) > chunk {
+            let from = c.ids.len();
+            let cb = if coop_may_run(base, chunk) {
+                coop_overflows_before(base).await?
+            } else {
+                None
+            };
+            loop {
+                drop(no_grad(|| {
+                    c.feed(base, model, &prompt.ids[from..from + chunk])
+                }));
+                base.ctx.try_synchronize()?;
+                let Some(g) = coop_overflow_fallback(base, cb).await? else {
+                    break;
+                };
+                f16_overflows += g;
+                c.ids.truncate(from);
+            }
+            if on_step.as_deref_mut().is_some_and(|f| !f(None)) {
+                return Ok(Decoded {
+                    cached_tokens,
+                    prefill: start.elapsed(),
+                    after_prefill: profile_report::GpuMark::now(&base.ctx),
+                    f16_overflows,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let prompt_from = cache.as_deref().map_or(0, |c| c.ids.len());
     // A prompt pass of fewer rows than the coop kernels take runs on the f32
     // kernels, so it needs no overflow check and no counter readbacks.
     let prompt_rows = if cache.is_some() {
-        prompt.ids.len() - cached_tokens
+        prompt.ids.len() - prompt_from
     } else {
         tokens.len()
     };
@@ -2796,13 +2855,12 @@ async fn generate_tokens(
         && cache.is_some()
         && sampler.is_greedy()
         && model.supports_token_buffer(&base.engine);
-    let mut f16_overflows = 0u64;
     // The prompt's pass is the one that can run on the cooperative-matrix
     // kernels (one-token passes are too short for them). When their f16
     // staging overflowed, the pass runs again on the f32 kernels.
     let (mut next, first_picks) = loop {
         let logits = no_grad(|| match cache.as_deref_mut() {
-            Some(c) => c.feed(base, model, &prompt.ids[cached_tokens..]),
+            Some(c) => c.feed(base, model, &prompt.ids[prompt_from..]),
             None => last_row_logits(base, model, &tokens),
         });
         let (next, first_picks) = if ahead {
@@ -2817,7 +2875,7 @@ async fn generate_tokens(
                 f16_overflows += grown;
                 if let Some(c) = cache.as_deref_mut() {
                     // The keys and values of the rerun overwrite the same positions.
-                    c.ids.truncate(cached_tokens);
+                    c.ids.truncate(prompt_from);
                 }
             }
             None => break (next, first_picks),
@@ -2858,8 +2916,9 @@ async fn generate_tokens(
         });
     }
     if let (Some(picks), Some(c)) = (first_picks, cache.as_deref_mut()) {
+        let first = (picks, next);
         let (new_tokens, decode_steps) =
-            decode_ahead(base, model, prompt, max_new, c, (picks, next), &mut emit)?;
+            decode_ahead(base, model, prompt, max_new, c, first, &mut emit, on_step)?;
         return Ok(Decoded {
             new_tokens,
             cached_tokens,
@@ -2880,8 +2939,10 @@ async fn generate_tokens(
         }
         generated.push(next);
         tokens.push(next);
-        let text = base.tokenizer.decode(&generated)?;
-        let halted = chars.step(&text, prompt, &mut emit);
+        let halted = match on_step.as_deref_mut() {
+            Some(f) => !f(Some(next)),
+            None => chars.step(&base.tokenizer.decode(&generated)?, prompt, &mut emit),
+        };
         // Nothing would sample from the logits after the last token, or
         // after a stop string or a cancel: the token is not fed, as at
         // `max_new`.
@@ -2895,7 +2956,9 @@ async fn generate_tokens(
         next = sample_last_row(base, sampler, &logits.data).await?;
         decode_steps += 1;
     }
-    chars.finish(&mut emit);
+    if on_step.is_none() {
+        chars.finish(&mut emit);
+    }
     Ok(Decoded {
         new_tokens: generated.len(),
         cached_tokens,
@@ -2950,6 +3013,7 @@ fn issue_step(
 /// # Errors
 /// When the tokenizer cannot decode the reply, a readback fails, or the pass
 /// cannot gather its embedding.
+#[expect(clippy::too_many_arguments, reason = "greedy decode and step hook")]
 fn decode_ahead(
     base: &Loaded,
     model: &Lfm2Model,
@@ -2958,6 +3022,7 @@ fn decode_ahead(
     cache: &mut DecodeCache,
     first: (UnifiedTensor, u32),
     emit: &mut impl FnMut(&str),
+    mut on_step: StepHook<'_>,
 ) -> Result<(usize, usize)> {
     let (mut token, mut next) = first;
     let held = cache.ids.len();
@@ -2974,8 +3039,10 @@ fn decode_ahead(
             break;
         }
         generated.push(next);
-        let text = base.tokenizer.decode(&generated)?;
-        let halted = chars.step(&text, prompt, emit);
+        let halted = match on_step.as_deref_mut() {
+            Some(f) => !f(Some(next)),
+            None => chars.step(&base.tokenizer.decode(&generated)?, prompt, emit),
+        };
         // Nothing would pick a token after the last one, or after a stop
         // string or a cancel. The loop ends as at `max_new`: the step that
         // fed this token wrote a slot past the cache ids, which the next
@@ -3004,7 +3071,9 @@ fn decode_ahead(
         token = step.picks;
         decode_steps += 1;
     }
-    chars.finish(emit);
+    if on_step.is_none() {
+        chars.finish(emit);
+    }
     // The tokens a step fed: all of them after a stop token, which the loop
     // that reads first feeds before it samples the stop, and all but the last
     // at `max_new`.
@@ -3332,7 +3401,7 @@ pub(crate) fn configure_trainer(
     if let Some(tokens) = args.length_bucket {
         trainer = trainer.with_length_bucket(usize::try_from(tokens).unwrap_or(usize::MAX));
     }
-    if mixed || engine.coop_matmul_active() {
+    if mixed {
         trainer = trainer.with_grad_scaler(GradScaler::new());
     }
     trainer.dropout_seed = args.seed;
@@ -6563,13 +6632,17 @@ mod tests {
 
     /// [`tiny_base`] with the frozen weights stored as f32 or, by default, f16.
     fn tiny_base_with(dir: &Path, f32_weights: bool) -> Loaded {
+        tiny_base_ctx(dir, f32_weights, 64)
+    }
+
+    pub(crate) fn tiny_base_ctx(dir: &Path, f32_weights: bool, context: usize) -> Loaded {
         let size = ferrotensor_trainer::pretrain::LlamaSize {
             layers: 1,
             hidden: 16,
             heads: 2,
             mlp_hidden: 32,
             // Room for the trainer's padding to 32 tokens.
-            context: 64,
+            context,
             vocab: ferrotensor_loader::tokenizer::BYTE_LEVEL_VOCAB_SIZE,
         };
         fs::create_dir_all(dir).unwrap();

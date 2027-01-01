@@ -248,7 +248,7 @@ Usage and API coverage are in
 `ferrotensor-graph` builds a Llama/LFM2-style model from backend kernels (RMSNorm,
 RoPE, flash attention, SwiGLU), with optional LoRA on the projections.
 `ferrotensor-autograd` supplies the gradient tape and `ferrotensor-trainer` the loops
-(SFT with response-only loss, pretraining, an optional loss scaler that the CLI does not use,
+(SFT with response-only loss, pretraining, a loss scaler where the cooperative-matrix kernels run,
 checkpoint save/resume, and for `ferrotensor pretrain` a randomly initialised
 model and the export of trained weights as a Hugging Face checkpoint). Training
 updates LoRA adapters by default; `train --train-modules` trains base weights

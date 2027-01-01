@@ -2,6 +2,7 @@
 //!
 //! Loads and uses the tokenizer.json from the model directory.
 
+use ferrotensor_backend::{TopAsk, TopRow};
 use serde::Deserialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -1952,6 +1953,7 @@ pub struct Sampler {
     /// Keep the smallest set of tokens whose probability reaches `top_p`.
     pub top_p: f32,
     rng: rand::rngs::StdRng,
+    drawn: Option<f32>,
 }
 
 impl Default for Sampler {
@@ -1973,7 +1975,73 @@ impl Sampler {
             top_k,
             top_p,
             rng,
+            drawn: None,
         }
+    }
+
+    fn draw(&mut self) -> f32 {
+        use rand::Rng;
+        self.drawn.take().unwrap_or_else(|| self.rng.gen::<f32>())
+    }
+
+    /// What this sampler needs for [`sample_top`](Self::sample_top).
+    pub fn ask(&self) -> Option<TopAsk> {
+        let values = match (self.is_greedy(), self.top_k) {
+            (true, _) => 1,
+            (false, 0) => 100,
+            (false, k) => k,
+        };
+        (values <= 256).then_some(TopAsk {
+            values,
+            temperature: self.temperature,
+        })
+    }
+
+    /// Samples from the largest logits of a row of `size` values, returning `None`
+    /// when these entries do not decide the draw (caching any RNG draw for fallback).
+    pub fn sample_top(&mut self, row: &TopRow, size: usize) -> Option<u32> {
+        let (e, &(best, max)) = (&row.entries, row.entries.first()?);
+        let all = e.len() >= size;
+        if e.iter().any(|(_, x)| !x.is_finite()) || (!all && self.top_k > e.len()) {
+            return None;
+        }
+        if self.is_greedy() {
+            return Some(best);
+        }
+        let keep = if self.top_k > 0 { self.top_k } else { e.len() };
+        let exp = |&(_, x): &(u32, f32)| ((x - max) / self.temperature).exp();
+        let mut p: Vec<_> = e.iter().take(keep).map(exp).collect();
+        let whole = all || self.top_k > 0;
+        let tot = if whole { p.iter().sum() } else { row.total };
+        if !tot.is_finite() || tot <= 0.0 {
+            return None;
+        }
+        p.iter_mut().for_each(|v| *v /= tot);
+        if self.top_p < 1.0 {
+            let mut sum = 0.0;
+            let cut = p.iter().position(|v| {
+                sum += v;
+                sum >= self.top_p
+            });
+            if let Some(i) = cut {
+                p.truncate(i + 1);
+            } else if !whole {
+                return None;
+            }
+        }
+        let (capped, r) = (whole || self.top_p < 1.0, self.draw());
+        let mut left = r * if capped { p.iter().sum() } else { 1.0 };
+        for (&(id, _), &prob) in e.iter().zip(&p) {
+            if left < prob {
+                return Some(id);
+            }
+            left -= prob;
+        }
+        if capped {
+            return Some(e[p.len() - 1].0);
+        }
+        self.drawn = Some(r);
+        None
     }
 
     /// Whether [`sample`](Self::sample) returns the [`argmax`] of the logits.
@@ -1983,7 +2051,6 @@ impl Sampler {
 
     /// Pick a token id from one row of logits.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        use rand::Rng;
         if logits.is_empty() {
             return 0;
         }
@@ -1991,7 +2058,7 @@ impl Sampler {
         if self.is_greedy() || logits.iter().all(|v| v.is_nan()) {
             return argmax(logits);
         }
-        let u = self.rng.gen::<f32>();
+        let u = self.draw();
         self.token_at(logits, u)
     }
 
@@ -4231,6 +4298,24 @@ mod tests {
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn sample_top_matches_whole_row_sampling() {
+        let l = [-1.0_f32, 2.5, 4.0, 3.2, 0.5, 1.0];
+        let mut o: Vec<_> = (0..6u32).map(|i| (i, l[i as usize])).collect();
+        o.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (t, k, p, n) in [(0.0_f32, 0, 1.0, 1), (0.8, 3, 0.9, 3), (1.0, 0, 1.0, 2)] {
+            let tot = l.iter().map(|&x| ((x - o[0].1) / t.max(1e-6)).exp()).sum();
+            let (entries, total) = (o[..n].to_vec(), tot);
+            let row = TopRow { entries, total };
+            let mut a = Sampler::new(t, k, p, Some(7));
+            let mut b = Sampler::new(t, k, p, Some(7));
+            for _ in 0..8 {
+                let got = a.sample_top(&row, 6).unwrap_or_else(|| a.sample(&l));
+                assert_eq!(got, b.sample(&l));
+            }
+        }
     }
 
     #[test]
