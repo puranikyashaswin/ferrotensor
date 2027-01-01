@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wgpu::util::DeviceExt;
 use wgpu::{
     Adapter, BindGroup, BufferUsages, CommandEncoder, ComputePipeline, Device, Instance, Queue,
 };
@@ -645,18 +644,38 @@ impl WgpuContext {
     }
 
     /// A storage buffer with `contents` and zeros up to a whole word.
+    #[expect(
+        clippy::expect_used,
+        reason = "a buffer made with mapped_at_creation is mapped"
+    )]
     pub(crate) fn filled_buffer(&self, label: &str, contents: &[u8]) -> wgpu::Buffer {
-        let size = crate::memory::wgpu_buffer_size(contents.len() as u64);
-        let pins = self.pool.pins().get();
-        let desc = wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage: TENSOR_USAGE,
+        let size = match contents.len() {
+            0 => 0,
+            bytes => crate::memory::wgpu_buffer_size(bytes as u64),
         };
-        self.pool.create_with_oom_retry(&self.device, size, || {
-            pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE))
-                .unwrap_or_else(|| self.device.create_buffer_init(&desc))
-        })
+        let pins = self.pool.pins().get();
+        let desc = wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: size > 0,
+        };
+        let mut pinned = false;
+        let buffer = self.pool.create_with_oom_retry(&self.device, size, || {
+            let filled = pins.and_then(|p| p.filled(label, contents, TENSOR_USAGE));
+            pinned = filled.is_some();
+            filled.unwrap_or_else(|| self.device.create_buffer(&desc))
+        });
+        // Only now, since a buffer that the GPU refused has no memory to map.
+        if desc.mapped_at_creation && !pinned {
+            buffer
+                .get_mapped_range_mut(..)
+                .expect("the buffer is mapped at its creation")
+                .slice(..contents.len())
+                .copy_from_slice(contents);
+            buffer.unmap();
+        }
+        buffer
     }
 
     /// A storage buffer of zeros that the host can write directly, and its
