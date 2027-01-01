@@ -557,10 +557,16 @@ whatever the policy. Training, `classify-train` too, scales its loss when the ke
 run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
 overflow); `train` reports it as `loss_scaler`.
 
+Attention over the pages of the cache that `serve` keeps for many clients runs on
+these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
+an f16 cache, with its queries and softmax weights as the sum of two f16 values,
+where the GPU has 45,056 bytes of workgroup memory.
+
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
 splits K, and (when cooperative flash attention is on) the attention forward
-pass, on tiny shapes. The verdict is stored in `coop-check.txt` next to the
+pass and the attention over pages, on tiny shapes. A driver that refuses only
+the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset,

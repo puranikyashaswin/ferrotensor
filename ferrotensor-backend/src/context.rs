@@ -201,7 +201,7 @@ pub struct WgpuContext {
     /// Whether kernel parameters go through immediates.
     immediates: bool,
     /// Immutable hardware capabilities and routing policy of this adapter.
-    profile: DeviceProfile,
+    pub(crate) profile: DeviceProfile,
     /// Timestamp queries, with [`KernelTiming::On`] on an adapter that has them.
     timer: Option<KernelTimer>,
     /// Ops recorded before a submit, from [`PENDING_OPS_ENV`].

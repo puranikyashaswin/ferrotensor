@@ -34,7 +34,8 @@ const MIB: u64 = 1024 * 1024;
 /// Pieces of a lone prompt that the single cache takes in itself. Reading faster on the pages pays
 /// for the slower words of a reply of 500 tokens from 3,574 missing tokens on with Qwen3-8B on an
 /// L40S, and from about 4,000 where the single cache need not grow for them; from 3,069 on an H100
-/// NVL and, with 4-bit weights, from 3,066 on an A10G.
+/// NVL and, with 4-bit weights, from 3,066 on an A10G. Measured before the pages had attention on
+/// cooperative matrices, which makes them pay earlier.
 const SINGLE_PIECES: usize = 4;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
