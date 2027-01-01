@@ -2532,9 +2532,10 @@ fn block_linears(model: &mut Lfm2Model) -> Vec<(usize, &'static str, &mut Linear
 }
 
 /// `--q4-weights` stores every matrix of every block at 4 bits in every
-/// family, and `--q4-modules layers.1` those of that block alone, whatever
-/// the checkpoint calls its blocks. The model then computes with the decoded
-/// weights, also where a projection has a bias or is stored as `Conv1D`.
+/// family, `--q4-modules layers.1` those of that block alone, `attn` those
+/// of the attention and `mlp` the others, whatever the checkpoint calls its
+/// blocks and their parts. The model then computes with the decoded weights,
+/// also where a projection has a bias or is stored as `Conv1D`.
 #[test]
 #[ignore = "needs a GPU"]
 fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
@@ -2558,7 +2559,13 @@ fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
                 })
                 .build()
         };
-        for (modules, blocks) in [("layers", 0..common::LAYERS), ("layers.1", 1..2)] {
+        let every = 0..common::LAYERS;
+        for (modules, blocks) in [
+            ("layers", every.clone()),
+            ("layers.1", 1..2),
+            ("attn", every.clone()),
+            ("mlp", every),
+        ] {
             let mut model = match build(modules) {
                 Ok(model) => model,
                 Err(e) => {
@@ -2568,7 +2575,13 @@ fn q4_weights_leave_no_matrix_of_a_block_at_16_bits() {
             };
             for (block, name, linear) in block_linears(&mut model) {
                 let stored = linear.weight.data.dtype;
-                let want = if blocks.contains(&block) {
+                let of_part = match modules {
+                    // The convolutions of LFM2 are neither.
+                    "attn" => !name.starts_with("MLP") && !name.starts_with("conv"),
+                    "mlp" => name.starts_with("MLP"),
+                    _ => true,
+                };
+                let want = if blocks.contains(&block) && of_part {
                     DType::Q4
                 } else {
                     DType::FP16

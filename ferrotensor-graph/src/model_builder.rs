@@ -111,7 +111,7 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
-        "attn" | "attention" => &["self_attn"],
+        "attn" | "attention" => &["self_attn", "self_attention.", ".attention.", ".attn."],
         "mlp" => &[".mlp.", ".feed_forward.", ".fc1.", ".fc2."],
         "head" => &["lm_head"],
         "layers" if layer_index(name).is_some() => return true,
