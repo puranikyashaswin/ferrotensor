@@ -137,6 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `train` and `finetune` create the directory of `--save-lora` and the `--out` directory before training starts, and refuse with exit code 2 a `--save-lora` path that is empty, ends in a path separator or names a directory. Before, a run that saved into a directory that did not exist trained to the end and failed at the final save.
 - `--resume` after a killed run: with a state file, `metrics.jsonl` is rolled back to the step that the run resumes from, so the rows that were logged after the last checkpoint are not kept twice; without a state file only a last line that was cut off is removed. With `--keep-best`, a save of the best adapter that was interrupted is completed before the kept best is read, and a kept best step that is evaluated again with a loss that is not better resets `--patience` without overwriting the adapter.
 - `chat --system` on `qwen4_moe` models writes the system prompt as a turn of its own ahead of the first user turn.
+- `plan` refuses LFM2 models with convolution layers, with exit code 2. Before, it counted those layers as Llama layers and gave LFM2.5-1.2B 1,644M parameters in place of 1,170M.
 
 ## [0.7.6] - 2026-12-26
 

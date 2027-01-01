@@ -782,7 +782,7 @@ passes, which have not reached their peak. The trainer keeps the logits of
 estimate counts one chunk of them at most. The peaks above were measured
 before the bound was lowered from 1 GiB to its present default, so they do not
 check that term. Other GPUs, f32 and 4-bit weights and LFM2 models are not
-calibrated.
+calibrated. `plan` refuses LFM2 models with convolution layers.
 
 ### Planning a pretraining run: `plan --task pretrain`
 
