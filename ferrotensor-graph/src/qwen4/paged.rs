@@ -801,6 +801,14 @@ impl PagedModel for Qwen4PagedModel {
         step: Step<'_>,
         outputs: &[u32],
     ) -> Result<Tensor, String> {
+        // Past them the model may lack the indexer, and would see every key of a long text.
+        let last = step.positions.iter().max().map_or(0, |&p| p as usize);
+        if last >= self.positions {
+            return Err(format!(
+                "a token at position {last}: the model was loaded for {} positions",
+                self.positions
+            ));
+        }
         check_logits_fit(&self.ctx, &self.head, outputs.len())?;
         let x = self.streams(engine, ids, step)?;
         let mut x = Tensor::frozen(self.ctx.clone(), x);

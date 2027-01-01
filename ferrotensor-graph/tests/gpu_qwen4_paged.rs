@@ -472,6 +472,53 @@ fn a_wrapper_that_says_no_more_than_it_must_gives_the_same() {
     assert_near("wrapped", &got, &want.logits[0], F32_BOUND);
 }
 
+/// A model for short texts has no indexer, so it refuses a longer one itself: a wrapper
+/// does not have to say how long a text may become.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_step_past_the_positions_of_a_model_is_refused_by_the_model() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let (gpu, want) = (common::gpu(), expected(&dir));
+    let positions = config(&dir).dense_tokens();
+    let options = Qwen4PagedOptions {
+        f16_weights: false,
+        positions,
+    };
+    let model = Wrapped(load(&gpu, &dir, options).unwrap());
+    let mut cache = cache(&gpu, &model, DType::FP32);
+    let ids = &want.ids[0][..=positions];
+    // Where a text run in `steps` is refused, and why.
+    let mut refusal = |steps: &[usize]| {
+        let mut sequence = cache.begin(&gpu.engine, ids, ids.len()).unwrap().sequence;
+        let mut ids = ids;
+        for &rows in steps {
+            let (now, later) = ids.split_at(rows);
+            let mut parts = [Part {
+                sequence: &mut sequence,
+                ids: now,
+                logits: Wanted::Last,
+            }];
+            if let Err(error) = cache.run(&model, &gpu.engine, &mut parts) {
+                cache.finish(sequence);
+                return Some((positions + 1 - ids.len(), error));
+            }
+            cache.advance(&mut sequence, now).unwrap();
+            ids = later;
+        }
+        cache.finish(sequence);
+        None
+    };
+    assert_eq!(refusal(&[positions]), None);
+    // One token more, after the others and with them.
+    for (steps, place) in [(vec![positions, 1], positions), (vec![positions + 1], 0)] {
+        let (at, error) = refusal(&steps).expect("a token past the last position");
+        assert_eq!(at, place, "{error}");
+        assert!(error.contains("loaded for 67 positions"), "{error}");
+    }
+}
+
 /// Weights in 8 bits need a kernel of their own. Where a device refuses it, so does the
 /// load, before it reads one.
 #[test]
