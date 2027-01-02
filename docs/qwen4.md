@@ -272,8 +272,16 @@ Mac: there the pool gives memory back when other programs need it. `--cache-gb` 
 many clients on such a machine. That was not tried on a Mac yet. A line at the start says
 which way was taken and why.
 
-Both ways run the exact model. Where two tokens are almost equally likely they can pick
-another one, and the replies then differ from there on.
+Both ways run the exact model. But with several clients the same question at temperature 0
+can get another text than alone. In each layer a token takes the 8 experts that the router
+likes best. Where the 8th and the 9th are almost tied, the rounding decides, and it depends
+on how many tokens run in the step. The reply can then go another way. On an H100, eight
+questions were asked one by one and then all at once, with 256 tokens for each reply. The
+three of 30 tokens got the same text, and so did one of the three of 300 tokens. The two
+others and both of 3,168 tokens went another way after 10 to 65 tokens. The long questions
+were pages made of sentences from a novel, and what happens in them. What the other clients
+write has no influence: with other words in their conversations every router value stayed
+the same.
 
 ## Settings for small GPUs
 

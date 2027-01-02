@@ -2100,6 +2100,9 @@ from a pool of experts, and a line on stderr says why. So it does with
 GPU that shares the memory of the machine, where that pool shrinks when memory runs
 short. `--cache-gb GB` asks for many clients there too. It is refused with one of those
 flags, and where the experts do not fit. `--context` is the longest conversation.
+With several clients a Qwen4 model often gives another text at temperature 0 than to a
+client alone: of five questions with 300 or 3,168 tokens four did, of three with 30 tokens
+none ([why](../docs/qwen4.md#many-clients-serve)).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous
