@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 pub(super) const MANY_QUEUE_DEPTH: usize = 256;
 pub(super) const MANY_MAX_CONNECTIONS: usize = 512;
 const PROMPT_CHUNK: usize = 1024;
-/// Rows of a step that reads prompts beside replies, theirs included: whole tiles of 64 and 128.
-const BESIDE_REPLIES: usize = 512;
+/// [`Served::beside_replies`] of most models: whole tiles of 64 and 128.
+pub(super) const BESIDE_REPLIES: usize = 512;
 const MAX_BATCH: usize = 128;
 /// Good steps after a refusal before the server tries for more again; every further refusal
 /// doubles them up to `LONGEST_WAIT`, so that memory another program took is asked for rarely.
@@ -240,6 +240,9 @@ pub(super) struct Served<'a> {
     /// The tokens at the end of a prompt that the next turn does not repeat there. A model whose
     /// state cannot go back keeps one in front of them; 0 for none.
     pub(super) opening: usize,
+    /// Rows of a step that reads prompts beside replies, theirs included. The writers wait for
+    /// the whole step.
+    pub(super) beside_replies: usize,
 }
 
 impl<'a> Served<'a> {
@@ -267,6 +270,7 @@ impl<'a> Served<'a> {
             stop: prompt.stop,
             q4: base.q4.is_some(),
             opening: 0,
+            beside_replies: BESIDE_REPLIES,
         }
     }
 }
@@ -1208,7 +1212,8 @@ impl<'a> Floor<'a> {
     fn share_out(&self, running: &[Running]) -> Vec<usize> {
         let is_rep = |r: &&Running| r.last_token.is_some() && !r.asked.cancel.load(Relaxed);
         let replies = running.iter().filter(is_rep).count();
-        let budget = prefill_budget(replies, self.cache.limits().chunk, self.max_rows);
+        let (chunk, beside) = (self.cache.limits().chunk, self.base.beside_replies);
+        let budget = prefill_budget(replies, chunk, beside, self.max_rows);
         let cap = |r: &Running| {
             if r.asked.cancel.load(Relaxed) {
                 (false, 0)
@@ -1410,9 +1415,9 @@ fn answers(probe: std::result::Result<bool, GpuFault>) -> bool {
     probe.unwrap_or_else(|fault| fault.memory_refused)
 }
 
-fn prefill_budget(replies: usize, chunk: usize, max_rows: usize) -> usize {
+fn prefill_budget(replies: usize, chunk: usize, beside: usize, max_rows: usize) -> usize {
     let cap = chunk.min(max_rows.saturating_sub(replies));
-    let beside = BESIDE_REPLIES - replies.min(BESIDE_REPLIES / 2);
+    let beside = beside - replies.min(beside / 2);
     if replies > 0 { beside } else { cap }.min(cap)
 }
 
@@ -1787,11 +1792,14 @@ mod tests {
 
     #[test]
     fn waterfall_prefill_shares_budget() {
-        assert_eq!(prefill_budget(0, PROMPT_CHUNK, 4096), PROMPT_CHUNK);
+        let budget = |replies, beside, rows| prefill_budget(replies, PROMPT_CHUNK, beside, rows);
+        assert_eq!(budget(0, BESIDE_REPLIES, 4096), PROMPT_CHUNK);
         // The rows of a step are 512 with those of the replies.
-        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 4096), 508);
-        assert_eq!(prefill_budget(300, PROMPT_CHUNK, 4096), 256);
-        assert_eq!(prefill_budget(4, PROMPT_CHUNK, 260), 256);
+        assert_eq!(budget(4, BESIDE_REPLIES, 4096), 508);
+        assert_eq!(budget(300, BESIDE_REPLIES, 4096), 256);
+        assert_eq!(budget(4, BESIDE_REPLIES, 260), 256);
+        // A model whose rows take longer reads fewer of them, and some beside any number of replies.
+        assert_eq!((budget(7, 128, 4096), budget(127, 128, 4096)), (121, 64));
         let caps = [(true, 1), (false, 400), (false, 300), (false, 100)];
         assert_eq!(waterfall_shares(&caps, BESIDE_REPLIES), [1, 400, 112, 0]);
         assert_eq!(waterfall_shares(&caps[1..], PROMPT_CHUNK), [400, 300, 100]);
@@ -2146,6 +2154,7 @@ mod tests {
             stop: Vec::new(),
             q4: false,
             opening: 4,
+            beside_replies: BESIDE_REPLIES,
         };
         let limits = CacheLimits {
             bytes: 16 * MIB,

@@ -114,6 +114,7 @@ impl Loaded {
             } else {
                 opening_tokens(&self.tokenizer)
             },
+            beside_replies: many::BESIDE_REPLIES,
         }
     }
 }
