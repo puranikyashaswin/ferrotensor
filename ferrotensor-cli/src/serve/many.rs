@@ -45,8 +45,8 @@ const SINGLE_PIECES: usize = 4;
 /// The same where that attention takes the model's heads and they have 128 values. A reply of 500
 /// tokens on an H100 NVL, prompt and all: Qwen3 0.6B takes 3.8 s with 15,607 tokens in the single
 /// cache and 3.7 to 4.5 on the pages, and with 21,812 it takes 5.8 to 6.4 and 5.0 to 6.2. SmolLM3
-/// 3B takes 5.4 and 6.1 to 6.5 s with 15,146 tokens, and as long on both with 21,031. Not timed:
-/// Qwen3-8B and longer prompts.
+/// 3B takes 5.4 s (6.5 once) and 6.1 to 6.5 with 15,146 tokens, and 10.3 to 10.7 and 9.6 to 9.9
+/// with 21,031. Not timed: Qwen3-8B and longer prompts.
 const SINGLE_PIECES_HEADS_OF_128: usize = 16;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
