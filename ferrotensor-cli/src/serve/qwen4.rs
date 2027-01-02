@@ -278,9 +278,14 @@ async fn run_on_pages(
         return Ok(Some((listener, defaults, why)));
     }
     eprintln!("device: {}", ctx.adapter_info());
+    eprintln!("loading all experts to serve many clients at once; --expert-slots N serves one request at a time");
     let engine = ComputeEngine::new(&ctx);
     let (vocab, eos) = (config.vocab, config.eos);
-    let load = || Qwen4PagedModel::load(ctx.clone(), &engine, config, source, options);
+    let load = || {
+        #[cfg(test)]
+        super::refuse_when_due(&ctx, &engine);
+        Qwen4PagedModel::load(ctx.clone(), &engine, config, source, options)
+    };
     let model = match ctx.catch_faults(load) {
         Ok(Ok(model)) => model,
         Ok(Err(e)) => return Ok(Some((listener, defaults, e.to_string()))),
@@ -320,7 +325,10 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let (listener, defaults, why) = match single_only(&args) {
-        Some(flag) => (listener, defaults, format!("{flag} is given")),
+        Some(flag) => {
+            let why = format!("{flag} is given; without it many clients are served at once where the GPU has room for all experts");
+            (listener, defaults, why)
+        }
         None => match run_on_pages(&args, &input, &name, defaults, listener).await? {
             Some(refused) => refused,
             None => return Ok(()),
@@ -896,6 +904,36 @@ mod tests {
         assert_eq!((hello(0).0, files()), (good.clone(), 1));
         assert_eq!((hello(2).0 .0, hello(0).0), (500, good));
         std::fs::remove_dir_all(&states).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_refusal_while_all_experts_load_leaves_the_server_of_one_request() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let mut args = super::super::tests::serve_args(&["--expert-slots", "4"]);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        super::super::REFUSE_AT.set(1);
+        let refused = run_on_pages(&args, &input, "tiny", defaults(), listener);
+        let (listener, _, why) = pollster::block_on(refused).unwrap().unwrap();
+        // The refusal came from the loading, and the port is still held for the other server.
+        assert_eq!(super::super::REFUSE_AT.get(), 0);
+        assert!(
+            why.contains("buffer") && listener.local_addr().unwrap() == addr,
+            "{why}"
+        );
+        let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap();
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#;
+        let request = ChatRequest::parse(body, &defaults()).unwrap();
+        let (status, text) = super::super::tests::ask(0, request, |job| {
+            assert_eq!(backend.answer(job), None);
+        });
+        assert!(status == 200 && !text.is_empty(), "{text}");
     }
 
     #[test]

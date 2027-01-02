@@ -232,7 +232,7 @@ fn qwen4_answers_eight_clients_at_once_as_the_reference_does() {
     with_qwen4_tokenizer(&dir, model.path());
     let server = Server::start_with(model.path(), &["--context", "512"]);
     assert!(
-        server.log.contains("cache:") && !server.log.contains("one request at a time"),
+        server.log.contains("cache:") && !server.log.contains("serving one request at a time"),
         "{}",
         server.log
     );

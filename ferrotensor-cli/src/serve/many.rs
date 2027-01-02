@@ -212,9 +212,16 @@ impl Room {
         }
     }
 
-    /// Why weights of so many bytes do not fit with a cache of at least `least` bytes, of which
-    /// `cache_gb` gigabytes are wanted.
+    /// Why a model whose weights take so many bytes does not go to the pages, where it has another
+    /// way and `cache_gb` gigabytes were asked for: they do not fit beside a cache of at least
+    /// `least` bytes, or nobody asked on a machine whose own memory they would take.
     pub(super) fn lacks(&self, weights: u64, least: u64, cache_gb: Option<f64>) -> Option<String> {
+        if self.shared && cache_gb.is_none() {
+            return Some(
+                "this GPU takes its memory from the machine, and a pool of experts gives some back when it runs short; --cache-gb serves many clients at once"
+                    .to_owned(),
+            );
+        }
         let (want, alone) = (cache_gb.map(gigabytes), |_| 0);
         let (shared, assumed) = (self.shared, self.assumed);
         let plan = plan_memory(self.free, weights, 0, want, &alone, 0, shared, assumed);
@@ -1840,14 +1847,14 @@ mod tests {
     /// The weights and the smallest cache of Qwen4-35B-A3B from its pack.
     #[test]
     fn a_model_is_loaded_only_where_a_cache_fits_beside_it() {
-        let lacks = |free: u64, assumed, cache_gb| {
-            let room = Room {
-                free: free * 1_000_000_000,
-                assumed,
-                shared: false,
-            };
-            room.lacks(20_736_299_520, 339_804_160, cache_gb)
+        let room = |free: u64, assumed, shared| Room {
+            free: free * 1_000_000_000,
+            assumed,
+            shared,
         };
+        let (weights, least) = (20_736_299_520, 339_804_160);
+        let lacks =
+            |free, assumed, cache_gb| room(free, assumed, false).lacks(weights, least, cache_gb);
         assert_eq!(lacks(23, false, None), None);
         assert_eq!(lacks(23, false, Some(0.5)), None);
         let small = lacks(23, false, Some(0.3)).unwrap();
@@ -1857,6 +1864,11 @@ mod tests {
         assert!(why.contains("20.7 GB") && why.contains("21.0 GB are free"));
         assert!(!why.contains("--vram-mib"));
         assert!(lacks(8, true, None).unwrap().contains("--vram-mib"));
+        // A GPU that shares the memory of the machine takes it only when it is asked to.
+        let lacks = |free, cache_gb| room(free, false, true).lacks(weights, least, cache_gb);
+        assert!(lacks(64, None).unwrap().contains("--cache-gb"));
+        assert_eq!(lacks(64, Some(4.0)), None);
+        assert!(lacks(16, Some(4.0)).unwrap().contains("16.0 GB are free"));
     }
 
     #[test]
