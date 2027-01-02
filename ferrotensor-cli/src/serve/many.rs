@@ -43,6 +43,9 @@ const MIB: u64 = 1024 * 1024;
 const SINGLE_PIECES: usize = 4;
 /// More than a driver was seen to add to the size of a buffer (16 bytes).
 const ADDED_BY_DRIVER: u64 = 64 << 10;
+/// The fewest new tokens of a prompt that make it worth a step of its own to keep a state in
+/// front of the opening of the reply.
+const WORTH_KEEPING: usize = 2 * PAGE;
 const BUSY: &str = "the server is busy; try again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +195,9 @@ pub(super) struct Served<'a> {
     pub(super) stop: Vec<u32>,
     /// Whether weights are stored in 4 bits already.
     pub(super) q4: bool,
+    /// The tokens at the end of a prompt that the next turn does not repeat there. A model whose
+    /// state cannot go back keeps one in front of them; 0 for none.
+    pub(super) opening: usize,
 }
 
 impl<'a> Served<'a> {
@@ -218,6 +224,7 @@ impl<'a> Served<'a> {
             context: config.max_position_embeddings.unwrap_or(max_context),
             stop: prompt.stop,
             q4: base.q4.is_some(),
+            opening: 0,
         }
     }
 }
@@ -674,6 +681,8 @@ struct Running {
     sequence: Sequence,
     branch: Option<usize>,
     keep_at: Option<usize>,
+    /// Where the opening of the reply begins, for a state that the next turn can go on from.
+    opening_at: Option<usize>,
     last_token: Option<u32>,
     in_step: bool,
 }
@@ -1112,13 +1121,17 @@ impl<'a> Floor<'a> {
                     #[cfg(test)]
                     self.mark(|c| c.prefix_reused.fetch_add(b.sequence.len(), Relaxed));
                     let (tokens, kept) = (asked.ids.len(), b.sequence.len());
-                    log::debug!("a prompt of {tokens} tokens goes on from {kept} in the cache");
                     asked.begin(self.timeout);
+                    let opening = Some(self.base.opening).filter(|&n| n > 0 && asked.emitted == 0);
+                    let opening_at = opening
+                        .and_then(|n| tokens.checked_sub(n))
+                        .filter(|&at| at >= kept + WORTH_KEEPING);
                     running.push(Running {
                         asked,
                         sequence: b.sequence,
                         branch: b.branch,
                         keep_at: None,
+                        opening_at,
                         last_token: None,
                         in_step: false,
                     });
@@ -1183,7 +1196,7 @@ impl<'a> Floor<'a> {
             } else {
                 let at = r.sequence.len();
                 let rem = r.asked.ids.len().saturating_sub(at);
-                let stop = [r.branch, r.keep_at].into_iter().flatten();
+                let stop = [r.branch, r.keep_at, r.opening_at].into_iter().flatten();
                 let stop = stop.filter(|&s| at < s).min();
                 (false, stop.map_or(rem, |s| rem.min(s - at)))
             }
@@ -1318,6 +1331,11 @@ impl<'a> Floor<'a> {
                     *mark = None;
                 }
             }
+            // As a state of this turn, so that it goes when the conversation has gone on.
+            if r.opening_at.is_some_and(|at| r.sequence.len() >= at) {
+                self.cache.keep(self.base.engine, &r.sequence);
+                r.opening_at = None;
+            }
             let mut over = false;
             if let Some(id) = picked {
                 if r.last_token.is_none() {
@@ -1395,6 +1413,8 @@ fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::serve::{tests::defaults, tests::serve_args, MAX_CONNECTIONS, QUEUE_DEPTH};
+    use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+    use ferrotensor_loader::{qwen35_config::load_qwen35_config, WeightsContext};
     use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::SocketAddr;
@@ -2074,6 +2094,92 @@ mod tests {
             // Each token came from a step over the pages.
             assert_eq!(steps.borrow().len(), PAGE + 4);
             assert_eq!(counters.solo_tokens.load(Relaxed), 0);
+        });
+    }
+
+    /// A floor without a single cache for the reduced Qwen3.5 of `scripts/qwen35_reference.py`,
+    /// whose replies open with four tokens that the next turn does not have.
+    fn with_qwen35_floor(test: impl FnOnce(&mut Floor<'_>)) {
+        const NAME: &str = "FERROTENSOR_QWEN35_TINY_FIXTURE";
+        let Some(dirs) = std::env::var_os(NAME) else {
+            assert!(std::env::var_os("FERROTENSOR_REQUIRE_FIXTURES").is_none());
+            return eprintln!("skipped: {NAME} is not set");
+        };
+        let dir = std::env::split_paths(&dirs).next().unwrap();
+        let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&dir).unwrap();
+        let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
+        let (engine, tokenizer) = (Arc::new(ComputeEngine::new(&ctx)), test_tok());
+        let builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config);
+        let model = builder.build_qwen35(&text).unwrap();
+        let served = Served {
+            ctx: &ctx,
+            engine: &engine,
+            tokenizer: &tokenizer,
+            template: None,
+            model: &model,
+            single: None,
+            vocab: 300,
+            context: 1024,
+            stop: Vec::new(),
+            q4: false,
+            opening: 4,
+        };
+        let limits = CacheLimits {
+            bytes: 16 * MIB,
+            context: 1024,
+            chunk: 128,
+            dtype: DType::FP32,
+            max_states: None,
+        };
+        let cache = Conversations::new(&model, &engine, limits).unwrap();
+        let alone = SoloState::new(KvCacheDtype::F32, 0, 0, 0);
+        let minute = Duration::from_secs(60);
+        test(&mut Floor::new(&served, cache, alone, minute, 1024, 8));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+    fn qwen35_goes_on_from_the_state_before_the_opening_of_a_reply() {
+        with_qwen35_floor(|floor| {
+            let counters = Arc::new(TestCounters::default());
+            floor.test = Some(Arc::clone(&counters));
+            let reply = |floor: &mut Floor<'_>, ids: &[u32]| {
+                let ((mut asked, inbox), (queue, asks)) = (ask(0, 4), mpsc::sync_channel(1));
+                asked.ids = ids.to_vec();
+                queue.try_send(asked).ok().unwrap();
+                drop(queue);
+                floor.run(&asks).unwrap();
+                let token = |event| match event {
+                    Event::Token(id) => Some(id),
+                    _ => None,
+                };
+                let reused = counters.prefix_reused.swap(0, Relaxed);
+                (
+                    inbox.try_iter().filter_map(token).collect::<Vec<u32>>(),
+                    reused,
+                )
+            };
+            let text = |from: u32, n: u32| (from..from + n).map(|i| i * 7 % 300);
+            let opening = [5, 6, 7, 8];
+            // Too few new tokens for a step of their own, then enough, twice.
+            let asked: Vec<u32> = text(0, 200).collect();
+            reply(floor, &[&asked[..], &opening].concat());
+            let mut before = asked.len();
+            let mut turns = asked;
+            for (turn, reused) in [(1, 0), (2, 460), (3, 720)] {
+                turns.extend(text(1000 * turn, 260));
+                let (_, got) = reply(floor, &[&turns[..], &opening].concat());
+                assert_eq!(got, reused, "turn {turn}, {before} tokens before it");
+                before = turns.len();
+            }
+            // What goes on from a kept state is what a whole prompt gives.
+            turns.extend(text(5000, 20));
+            let (from_state, reused) = reply(floor, &turns);
+            assert_eq!(reused, before);
+            assert!(floor.cache.release_pages());
+            assert_eq!(reply(floor, &turns), (from_state, 0));
         });
     }
 

@@ -109,8 +109,25 @@ impl Loaded {
             context: self.model.max_positions().unwrap_or(max_context),
             stop: prompt.stop,
             q4: self.q4,
+            opening: if self.model.state_shapes().is_empty() {
+                0
+            } else {
+                opening_tokens(&self.tokenizer)
+            },
         }
     }
+}
+
+/// How many tokens at the end of a prompt the prompt of the next turn does not have there: the
+/// templates of Qwen3.5 open a thought for the reply and leave it out of earlier turns.
+fn opening_tokens(tokenizer: &Tokenizer) -> usize {
+    let turns = [("user", "hi"), ("assistant", "hi"), ("user", "hi")];
+    let prompt = |turns: &[_]| tokenizer.encode_released_messages(turns).ok().flatten();
+    let Some((first, next)) = prompt(&turns[..1]).zip(prompt(&turns)) else {
+        return 0;
+    };
+    let both = first.iter().zip(&next).take_while(|(a, b)| a == b);
+    first.len() - both.count()
 }
 
 /// Runs the server for the model in `dir` until the process ends.
