@@ -58,6 +58,8 @@ struct MemPlan {
     reserve: u64,
     solo_pos: usize,
     solo_pos_without_pages: usize,
+    /// Whether the model has a single cache at all.
+    has_single: bool,
 }
 
 impl MemPlan {
@@ -69,7 +71,7 @@ impl MemPlan {
         let m = |b: u64| b as f64 / MIB as f64;
         let (w, c, p) = (m(self.weights), m(self.copies), m(self.pages));
         let (po, r) = (m(self.pool), m(self.reserve));
-        let solo = if self.has_single() {
+        let solo = if self.has_single {
             format!(" + solo cache {:.0} MiB", m(self.solo))
         } else {
             String::new()
@@ -90,16 +92,11 @@ impl MemPlan {
             ));
         }
         let mut m = format!("cache:  up to {gb:.2} GB, batched conversations up to {pctx} tokens");
-        if pctx < ctx && self.has_single() {
+        if pctx < ctx && self.has_single {
             m += &format!(" (longer prompts up to {ctx} run alone; {flag} makes room for more)");
         }
         out.push(m);
         out
-    }
-
-    /// Whether any conversation at all can run on a single cache.
-    fn has_single(self) -> bool {
-        self.solo_pos_without_pages > 0
     }
 
     /// What makes room for longer conversations when the pages have to hold them. An option that
@@ -167,6 +164,7 @@ fn plan_memory(
         reserve,
         solo_pos,
         solo_pos_without_pages: fits(pages + solo).unwrap_or(0),
+        has_single: ctx > 0,
     }
 }
 
@@ -355,7 +353,7 @@ pub(super) fn run(
     let (tok, to) = (base.tokenizer, Duration::from_secs(args.request_timeout));
     let (depth, vocab) = (MANY_QUEUE_DEPTH, base.vocab);
     let (mut desk, asks) = Desk::new(tok, base.template, limit, vocab, depth, name);
-    desk.more_room = more_room;
+    (desk.model_context, desk.more_room) = (ctx, more_room);
     let mut floor = Floor::new(base, cache, solo, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
@@ -445,7 +443,9 @@ pub(super) struct Desk {
     tokenizer: Arc<Tokenizer>,
     template: Option<ChatTemplate>,
     context: usize,
-    /// What a client whose conversation is too long is told to do about it.
+    /// The longest conversation that the model itself takes; no option helps beyond it.
+    model_context: usize,
+    /// What helps a client whose conversation is too long for `context` alone.
     more_room: Option<&'static str>,
     vocab: usize,
     ids: IdGenerator,
@@ -470,6 +470,7 @@ impl Desk {
             tokenizer: Arc::new(tok.clone()),
             template,
             context,
+            model_context: context,
             more_room: None,
             vocab,
             ids: IdGenerator::new(name.to_owned()),
@@ -483,9 +484,15 @@ impl Desk {
             None => self.tokenizer.encode_released_prompt(&req.prompt),
         }
         .map_err(|e| ApiError::new(500, e))?;
-        let fit = fit_reply(self.context, ids.len(), req.max_tokens);
+        let beyond = ids.len() >= self.model_context;
+        let limit = if beyond {
+            self.model_context
+        } else {
+            self.context
+        };
+        let fit = fit_reply(limit, ids.len(), req.max_tokens);
         let max_new = fit.map_err(|mut too_long| {
-            if let Some(how) = self.more_room {
+            if let Some(how) = self.more_room.filter(|_| !beyond) {
                 too_long.message += &format!("; {how}");
             }
             too_long
@@ -1843,6 +1850,32 @@ mod tests {
         let err = desk.enqueue(&req).expect_err("vocab 400");
         assert!(err.status == 400 && err.message.contains("outside the model vocabulary"));
         assert!(qrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_conversation_that_is_too_long_is_told_what_helps_if_anything_does() {
+        let (mut desk, _asks) = Desk::new(&test_tok(), Some(ChatTemplate::ChatMl), 3, 99, 1, "o");
+        (desk.model_context, desk.more_room) = (5, Some("a larger --cache-gb makes room for more"));
+        let message = |tokens: usize| {
+            let req = ChatRequest {
+                prompt: vec!["hi"; tokens].join(" "),
+                max_tokens: 4,
+                ..Default::default()
+            };
+            let err = desk.enqueue(&req).expect_err("too long");
+            let code = Some("context_length_exceeded");
+            assert_eq!((err.status, err.code), (400, code));
+            err.message
+        };
+        let (pages, model) = (message(4), message(5));
+        assert!(
+            pages.contains("holds 3")
+                && pages.ends_with("; a larger --cache-gb makes room for more")
+        );
+        assert!(
+            model.contains("holds 5") && !model.contains("--"),
+            "{model}"
+        );
     }
 
     #[test]
