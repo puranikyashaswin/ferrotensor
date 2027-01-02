@@ -2094,12 +2094,12 @@ of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
 18,000 tokens then take 7.0 s to the first word in place of 40.7, and each token
 of the reply takes 1.3 ms more.
 
-With `--q4-weights` on a GPU with 16x16 cooperative matrices, the same request
-can get another text on a second run while several clients write, also at
-temperature 0: the rounding of a step depends on how many conversations share
-it, and where two tokens are nearly tied the other one can win.
-`FERROTENSOR_COOP_QUANT=0` keeps the f32 kernels, which are slower with several
-clients.
+While several clients write on a GPU with 16x16 cooperative matrices, the same
+request can get another text on a second run, also at temperature 0 and with
+16-bit weights as with 4-bit ones: the rounding of a step depends on how many
+conversations share it, and where two tokens are nearly tied the other one can
+win. With `--q4-weights` and `FERROTENSOR_COOP_QUANT=0` repeated runs gave the
+same texts, at a fraction of the speed.
 
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.
