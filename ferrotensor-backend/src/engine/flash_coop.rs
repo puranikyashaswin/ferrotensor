@@ -775,7 +775,7 @@ impl ComputeEngine {
 mod tests {
     use super::{
         enabled_by, immediate_source, rope_table, rows_for, rows_from_env, source, source8,
-        FlashCoop, Frag, Shape, KERNELS,
+        FlashCoop, Frag, Shape, KERNELS, NARROW, WIDE,
     };
     use crate::engine::coop::selfcheck::values;
     use crate::engine::flash_coop_gen::workgroup_bytes;
@@ -1087,6 +1087,8 @@ mod tests {
             assert!(bytes <= 49_152, "{bytes} bytes for {rows} x {head_dim}");
             assert_eq!(bytes, workgroup_bytes(Frag::Sixteen, rows, head_dim));
         }
+        let needs = KERNELS.map(|(rows, head)| workgroup_bytes(Frag::Sixteen, rows, head));
+        assert_eq!(needs, [47_104, 33_792, 44_800]);
     }
 
     #[test]
@@ -1567,15 +1569,32 @@ mod tests {
         }
     }
 
-    /// The largest error of each of the five, as a part of its largest value.
+    /// The largest error of each of the five, as a part of its largest value, and no end of an
+    /// error where a value is no number.
     fn errors(got: &[Vec<f32>; 5], want: &[Vec<f64>; 5]) -> [f64; 5] {
         std::array::from_fn(|n| {
             assert_eq!(got[n].len(), want[n].len());
             let most = want[n].iter().fold(0.0, |most: f64, w| most.max(w.abs()));
             let pairs = got[n].iter().zip(&want[n]);
+            if !got[n].iter().all(|g| g.is_finite()) {
+                return f64::INFINITY;
+            }
             let error = pairs.map(|(g, w)| (f64::from(*g) - w).abs());
-            error.fold(0.0, |worst, e| if e <= worst { worst } else { e }) / most
+            error.fold(0.0, f64::max) / most
         })
+    }
+
+    #[test]
+    fn a_value_that_is_no_number_is_an_error_whatever_follows_it() {
+        let want = || vec![1.0, 2.0, 4.0];
+        let got = [vec![1.0, f32::NAN, 4.0], vec![f32::INFINITY, 2.0, 4.0]];
+        let [nan, infinite] = got;
+        let sound = || vec![1.0, 2.0, 3.0];
+        let errors = errors(
+            &[nan, infinite, sound(), sound(), sound()],
+            &[want(), want(), want(), want(), want()],
+        );
+        assert_eq!(errors, [f64::INFINITY, f64::INFINITY, 0.25, 0.25, 0.25]);
     }
 
     /// An engine with these kernels, with loops for the matrices where the device has none.
@@ -1604,7 +1623,11 @@ mod tests {
         engine.set_flash_rows(size.0);
         for call in calls {
             let inputs = call.inputs(size.1 as usize);
+            let (_, narrow) = engine.flash_coop_narrow_runs();
             let coop = call.run((&ctx, &engine), &inputs, true);
+            let ran_narrow = engine.flash_coop_narrow_runs().1 > narrow;
+            let rows = if ran_narrow { NARROW } else { WIDE };
+            assert_eq!(rows, size.0, "rows of a workgroup that ran, {call:?}");
             let want = if call.rows * call.keys > 300_000 {
                 let plain = call.run((&ctx, &engine), &inputs, false);
                 plain.map(|x| x.into_iter().map(f64::from).collect())
