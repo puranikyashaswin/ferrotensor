@@ -6424,8 +6424,9 @@ mod tests {
     fn training_ends_a_reply_as_the_template_of_the_model_does_and_chat_stops_there() {
         let marks = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
         let phi = ["<|user|>", "<|assistant|>", "<|end|>", "<|endoftext|>"];
-        // The templates of OLMo 2 and Phi-3, and that of Qwen without tools.
-        let cases: [(&[&str], &str, &str, &str); 3] = [
+        // The templates of OLMo 2 and Phi-3, that of Qwen without tools, and one whose end no list
+        // of known ends holds.
+        let cases: [(&[&str], &str, &str, &str); 4] = [
             (
                 &marks,
                 "<|endoftext|>",
@@ -6443,6 +6444,12 @@ mod tests {
                 "<|im_end|>",
                 "{% for message in messages %}{{ '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}",
                 "<|im_end|>",
+            ),
+            (
+                &["<|done|>"],
+                "</s>",
+                "{% for message in messages %}{{ message.role + ': ' + message.content + '<|done|>' }}{% endfor %}{% if add_generation_prompt %}{{ 'assistant: ' }}{% endif %}",
+                "<|done|>",
             ),
         ];
         let config: Lfm2Config = serde_json::from_value(serde_json::json!({
