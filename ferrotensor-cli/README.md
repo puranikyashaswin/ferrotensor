@@ -121,7 +121,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`bloom`,
   `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
-  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path
+  and `qwen3_5`, `qwen3_5_moe` and `qwen3_moe` in `serve` only) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
@@ -2079,6 +2080,16 @@ while it waited in the queue is skipped. A client that closes only its sending
 side after the request counts as gone too, so keep the connection open until the
 answer arrives (`curl` does).
 
+Qwen3.5, with and without experts, and Qwen3 with experts run in `serve` from a
+directory with the released weights, with `--q4-weights` or, without experts,
+`--q8-weights` if they are to take less memory. No other command takes them yet.
+They have no contiguous cache, so a client that is alone runs on the pages as well.
+A recurrent layer keeps a state for each conversation, which `--cache-gb` covers
+too: about 53 MB a state for Qwen3.5-9B, two for each running conversation and up
+to three for the next turn, beside 32 KiB a token. A conversation longer than the
+pages gets a 400 that names the option which makes room for more. `--lora` is
+refused.
+
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous
 cache and the model's heads do not have 64 values. What the pages would read again
@@ -2127,13 +2138,13 @@ makes; with `tool_choice` `none` it has no tools, and no call is read.
 |---|---|
 | Qwen2.5 and Qwen2.5-Coder, Qwen3, Granite 4.1, SmolLM3 | JSON between `<tool_call>` and `</tool_call>` |
 | Llama 3.2 | JSON alone, one call in a turn |
-| Qwen4 | `<function=NAME>` between the same tags |
+| Qwen3.5, Qwen4 | `<function=NAME>` between the same tags |
 
 Any other template with one of these forms works the same way. A template
 without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
 400 with the reason.
 
-- JSON without tags is a call for all but Qwen4 when it starts a line or a code
+- JSON without tags is a call for all but Qwen3.5 and Qwen4 when it starts a line or a code
   block, names a tool of the request and has only the keys of a call; a list of
   such objects is as many calls. Qwen2.5-Coder writes its calls that way. So a
   reply that only shows how a call would look is read as a call, and a call in

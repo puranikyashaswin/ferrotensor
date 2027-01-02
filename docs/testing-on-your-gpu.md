@@ -150,6 +150,8 @@ FERROTENSOR_QWEN35_TINY_FIXTURE=/tmp/qwen3_5:/tmp/qwen3_5_moe:/tmp/qwen3_moe \
   cargo test --release -p ferrotensor-graph --test gpu_qwen35 -- --ignored --test-threads=1
 ```
 
+`-p ferrotensor-cli --test serve_qwen35` holds the server to the same references.
+
 Without the variable they skip as those of Muse Glimmer do.
 
 ### The Qwen4 fixture
