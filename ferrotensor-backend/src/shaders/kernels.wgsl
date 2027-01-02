@@ -326,7 +326,7 @@ fn layer_norm(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) 
 @group(0) @binding(2) var<storage, read> lnb_w: array<f32>;
 @group(0) @binding(3) var<storage, read> lnb_stats: array<f32>;
 @group(0) @binding(4) var<storage, read_write> lnb_gx: array<f32>;
-@group(0) @binding(5) var<uniform> lnb_params: vec4<u32>; // size, rows, 0, 0
+@group(0) @binding(5) var<uniform> lnb_params: vec4<u32>; // size, rows, 1 / size bits, 0
 
 @compute @workgroup_size(256)
 fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>,
@@ -344,7 +344,9 @@ fn layer_norm_backward(@builtin(local_invocation_index) lid: u32, @builtin(workg
         s1 += gw;
         s2 += gw * (lnb_x[off + i] - mean) * rstd;
     }
-    let sums = norm_sum2(lid, vec2<f32>(s1, s2)) / f32(size);
+    // A product, not `/ f32(size)`: with the division NVIDIA's driver changed between two results while
+    // the kernel ran (H100 NVL, every width tried that is no power of two), so a run did not repeat.
+    let sums = norm_sum2(lid, vec2<f32>(s1, s2)) * bitcast<f32>(lnb_params.z);
     for (var i = lid; i < size; i += ROW_WG) {
         let gw = lnb_g[off + i] * lnb_w[i];
         let xhat = (lnb_x[off + i] - mean) * rstd;
