@@ -80,8 +80,12 @@ impl Loaded {
             group,
         }) = &q4
         {
-            let (modules, skip, group) = (modules.join(","), skip.join(","), group.size());
-            eprintln!("weights: 4-bit {modules} (skip {skip:?}) in groups of {group}, other linear weights f16, routers and steering projections f32");
+            let skip = match &skip[..] {
+                [] => "none".to_owned(),
+                skip => skip.join(","),
+            };
+            let (modules, group) = (modules.join(","), group.size());
+            eprintln!("weights: 4-bit {modules} (skip {skip}) in groups of {group}, other linear weights f16, routers and steering projections f32");
         }
         if args.q8_weights {
             eprintln!("weights: 8-bit (groups of 32) for the linear weights, lm_head included, but for the steering projections in f32");
