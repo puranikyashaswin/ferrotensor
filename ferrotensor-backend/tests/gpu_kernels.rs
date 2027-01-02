@@ -25,6 +25,7 @@ use gpu_lock::GpuLock;
 use q4::Q4Group;
 use std::io::Write as _;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 struct Gpu {
     ctx: WgpuContext,
@@ -2051,6 +2052,56 @@ fn layer_norm_keeps_precision_with_a_large_mean() {
     let _lock = gpu_lock::lock();
     for &len in &[64, 768, 97] {
         check_layer_norm(3, len, 1e-5, 1.0, &[0.0, 100.0, -60.0], 1e-4);
+    }
+}
+
+/// The same inputs give the same bits for as long as the kernel runs. On an
+/// H100 NVL a kernel that divided by the width changed between two results a
+/// few seconds after the start, at widths that are no power of two, so a card
+/// runs it for twelve seconds; a software adapter shows only that it repeats.
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn layer_norm_backward_gives_the_same_bits_for_as_long_as_it_runs() {
+    const ROWS: usize = 7;
+    const RUNS_A_ROUND: usize = 50;
+    let (_lock, g) = gpu();
+    let software = g.ctx.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let long_enough = Duration::from_secs(if software { 0 } else { 12 });
+    let inputs = [1536, 2560].map(|len| {
+        let random = |rows: usize, seed| upload(&rand_vec(rows * len, seed), &[rows, len]);
+        let (x, w, grad) = (random(ROWS, 1), random(1, 2), random(ROWS, 3));
+        let (w, stats) = (w.reshaped(&[len]), zeros(&[ROWS, 2]));
+        let out = zeros(&[ROWS, len]);
+        g.engine
+            .layer_norm(&g.ctx, &x, &w, &zeros(&[len]), &out, &stats, 1e-5)
+            .unwrap();
+        (len, [x, w, grad, stats])
+    });
+    let mut first: [Option<Vec<f32>>; 2] = [None, None];
+    let (started, mut runs) = (Instant::now(), 0);
+    while runs == 0 || started.elapsed() < long_enough {
+        for ((len, [x, w, grad, stats]), first) in inputs.iter().zip(&mut first) {
+            let outs: Vec<UnifiedTensor> = (0..RUNS_A_ROUND)
+                .map(|_| {
+                    let out = UnifiedTensor::empty(&g.ctx, &[ROWS, *len]);
+                    g.engine
+                        .layer_norm_backward(&g.ctx, x, w, grad, stats, &out, None, None);
+                    out
+                })
+                .collect();
+            let held: Vec<&UnifiedTensor> = outs.iter().collect();
+            for got in pollster::block_on(UnifiedTensor::read_many(&g.ctx, &held)).unwrap() {
+                let first = first.get_or_insert_with(|| got.clone());
+                let other = (0..got.len()).filter(|&i| got[i].to_bits() != first[i].to_bits());
+                assert_eq!(
+                    other.count(),
+                    0,
+                    "values that changed at width {len} after {runs} runs and {:?}",
+                    started.elapsed()
+                );
+            }
+        }
+        runs += RUNS_A_ROUND;
     }
 }
 

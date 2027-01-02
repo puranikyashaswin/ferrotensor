@@ -312,7 +312,11 @@ impl ComputeEngine {
         if rows == 0 || size == 0 {
             return;
         }
-        let params = uniform(ctx, bytemuck::cast_slice(&[size as u32, rows as u32, 0, 0]));
+        let inverse = (1.0 / size as f32).to_bits();
+        let params = uniform(
+            ctx,
+            bytemuck::cast_slice(&[size as u32, rows as u32, inverse, 0]),
+        );
         self.run(
             ctx,
             &self.layer_norm_bw,
