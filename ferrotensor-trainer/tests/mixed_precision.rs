@@ -435,11 +435,11 @@ fn both_precisions_lower_the_loss_and_end_close() {
     );
 }
 
-/// A gradient overflow skips the step, halves the scale and changes no
-/// weight; the next step is the one a fresh run would take.
+/// A gradient overflow at a scale that cannot fall skips the step and changes
+/// no weight; the next step is the one a fresh run would take.
 ///
 /// A scale of 1e30 makes the squared gradient norm overflow f32, which is a
-/// deterministic overflow. Halving 1e30 is exact in f32 (5e29). The step
+/// deterministic overflow. The step
 /// after the skip uses the normal scale, and with unchanged weights and
 /// optimizer state it must equal the first step of a fresh run (1e-6: both
 /// run the same kernels on the same inputs).
@@ -458,7 +458,7 @@ fn an_overflow_skips_the_step_and_leaves_the_weights() {
     let snapshot = |gpu: &Gpu| -> Vec<Vec<f32>> { params.iter().map(|t| host(gpu, t)).collect() };
     let initial = snapshot(&gpu);
     let mut skipping =
-        trainer(&gpu, model, 1e-2).with_grad_scaler(GradScaler::with_params(1e30, 2.0, 0.5, 2000));
+        trainer(&gpu, model, 1e-2).with_grad_scaler(GradScaler::with_params(1e30, 2.0, 1.0, 2000));
     let stats = skipping.train_step(ids, targets, &params).expect("step");
     assert!(
         !stats.optimizer_step,
@@ -466,7 +466,7 @@ fn an_overflow_skips_the_step_and_leaves_the_weights() {
     );
     let scaler = skipping.scaler.as_ref().expect("scaler");
     assert_eq!(scaler.skipped_steps(), 1);
-    assert_eq!(scaler.scale_factor(), 5e29);
+    assert_eq!(scaler.scale_factor(), 1e30);
     assert_eq!(snapshot(&gpu), initial, "a skipped step changed a weight");
     assert_eq!(skipping.optimizer_steps(), 0);
 

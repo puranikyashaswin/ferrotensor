@@ -126,7 +126,7 @@ pub struct TrainerState {
     pub optimizer_steps: usize,
     /// Sequences accumulated into the open window.
     pub step_in_accum: usize,
-    /// Optimizer steps skipped in a row for a non-finite gradient.
+    /// Optimizer steps skipped in a row with a loss that is not finite.
     pub skipped_in_a_row: u32,
     /// The stall guard's counts.
     pub stall: StallCounts,
@@ -371,6 +371,8 @@ impl Trainer {
             *param.grad.borrow_mut() = Some(grad);
         }
         self.step_in_accum = state.step_in_accum;
+        // The rows of the saved window are not in the checkpoint.
+        self.kept.clear();
         self.skipped_in_a_row = state.skipped_in_a_row;
         self.stall_guard.restore(state.stall);
         if state.coop_off {
@@ -386,6 +388,7 @@ impl Trainer {
                 rows: None,
             })
             .collect();
+        self.losses_finite = self.deferred.iter().all(|d| d.stats.loss.is_finite());
         self.set_optimizer_steps(state.optimizer_steps);
         Ok(())
     }

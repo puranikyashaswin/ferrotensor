@@ -234,7 +234,8 @@ fn gpu_budget() -> Budget {
 /// Loads the base model of `args` once more, without its adapter, for `/compare`.
 // It prints nothing: the screen owns the terminal.
 async fn load_plain_lane(args: &ChatArgs) -> Result<Lane> {
-    let base = load_base_with(&args.model, KernelTiming::Off, true).await?;
+    let mut base = load_base_with(&args.model, KernelTiming::Off, true).await?;
+    crate::set_up(&mut base, None, crate::Task::Generate, false);
     let mut model = build_model(&base, None, false)?;
     fuse_for_decode(&base, &mut model)?;
     Ok(Lane::new(base, model, args.sampling.sampler()?))
@@ -632,6 +633,30 @@ mod tests {
         ));
         assert_eq!(base, initial_base);
         assert_eq!(primary, initial_primary);
+    }
+
+    /// The second model of `/compare` has an engine of its own, which needs the switch too.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn the_second_model_of_compare_sends_4_bit_weights_to_the_cooperative_matrices() {
+        use clap::Parser as _;
+        let dir = std::env::temp_dir().join(format!("ferrotensor-lane-{}", std::process::id()));
+        drop(crate::tests::tiny_base_ctx(&dir, false, 64));
+        let model = dir.to_str().expect("utf8");
+        let words = ["ferrotensor", "chat", "--model", model, "--q4-weights"];
+        let cli = crate::Cli::try_parse_from(words.iter().chain(&["--q4-group", "16"]));
+        let crate::Command::Chat(args) = cli.expect("parse chat args").command else {
+            panic!("expected chat command");
+        };
+        let lane = pollster::block_on(load_plain_lane(&args)).expect("load the lane");
+        std::fs::remove_dir_all(&dir).expect("remove the model");
+        let engine = &lane.base.engine;
+        if !engine.coop_weight_gradient_active() {
+            eprintln!("skipping: this device has no 16x16 cooperative matrices, or they are off");
+            return;
+        }
+        let quant = std::env::var("FERROTENSOR_COOP_QUANT").unwrap_or_default();
+        assert_eq!(engine.coop_quant_active(), matches!(quant.trim(), "" | "1"));
     }
 
     #[test]

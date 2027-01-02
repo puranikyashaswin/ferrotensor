@@ -50,6 +50,8 @@ pub struct GradScaler {
     enabled: bool,
     /// Optimizer steps skipped because the gradients overflowed.
     skipped_steps: u64,
+    /// Times that the rows of a step ran again at a lower scale.
+    reruns: u64,
 }
 
 /// Serialized [`GradScaler`] state.
@@ -73,6 +75,10 @@ pub struct GradScalerCheckpoint {
     /// was recorded.
     #[serde(default)]
     pub skipped_steps: u64,
+    /// Times that the rows of a step ran again at a lower scale; 0 in
+    /// checkpoints written before they did.
+    #[serde(default)]
+    pub reruns: u64,
 }
 
 impl GradScaler {
@@ -89,6 +95,7 @@ impl GradScaler {
             found_overflow: false,
             enabled: true,
             skipped_steps: 0,
+            reruns: 0,
         }
     }
 
@@ -114,6 +121,7 @@ impl GradScaler {
             found_overflow: false,
             enabled: true,
             skipped_steps: 0,
+            reruns: 0,
         }
     }
 
@@ -197,6 +205,24 @@ impl GradScaler {
         (!overflowed).then_some(factor)
     }
 
+    /// Lowers the scale as an overflow does, for the same rows to run again, and counts that.
+    /// `false` when it cannot fall further.
+    pub(crate) fn back_off(&mut self) -> bool {
+        let lower = (self.scale * self.backoff_factor).max(1.0);
+        let falls = self.enabled && lower < self.scale;
+        if falls {
+            self.scale = lower;
+            self.consecutive_good_steps = 0;
+            self.reruns += 1;
+        }
+        falls
+    }
+
+    /// Times that the rows of a step ran again at a lower scale.
+    pub fn reruns(&self) -> u64 {
+        self.reruns
+    }
+
     /// Optimizer steps skipped because the gradients overflowed.
     pub fn skipped_steps(&self) -> u64 {
         self.skipped_steps
@@ -274,6 +300,7 @@ impl GradScaler {
             found_overflow: self.found_overflow,
             enabled: self.enabled,
             skipped_steps: self.skipped_steps,
+            reruns: self.reruns,
         }
     }
 
@@ -287,6 +314,7 @@ impl GradScaler {
         self.found_overflow = checkpoint.found_overflow;
         self.enabled = checkpoint.enabled;
         self.skipped_steps = checkpoint.skipped_steps;
+        self.reruns = checkpoint.reruns;
     }
 }
 

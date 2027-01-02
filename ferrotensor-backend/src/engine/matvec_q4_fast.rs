@@ -21,11 +21,14 @@ pub(super) const MAX_ROWS: u32 = 8;
 const ROUTED_ROWS: u32 = 16;
 
 /// The same on an NVIDIA GPU that runs cooperative matrices, which read the
-/// weight once for all rows. On an RTX PRO 4500 Blackwell (22 December 2026) all
-/// products of a large 4-bit transformer pass took 19.9 ms on this kernel at one
-/// row and 53.3 at 4, about 13 ms a row, and 36.4 ms on cooperative matrices at
-/// 16 rows, whose tiles do the same work for fewer; 2 and 3 rows were not timed.
-const ROUTED_ROWS_BESIDE_COOP: u32 = 2;
+/// weight once for all rows. Conversations of Llama 3.2 1B that write at once, one
+/// row each, with groups of 256 on an H100 NVL (2 January 2027), tokens a second
+/// together with this kernel and on cooperative matrices, the middle of five: 556
+/// and 453 at 3 rows, 636 and 577 at 4, 691 and 720 at 5, 754 and 925 at 6. The size
+/// of the weight moves the border little: single products of 4,096 by 12,288 up to
+/// 6,656 by 19,968 took 1.05 to 1.17 times as long on the matrices at 4 rows, and
+/// 0.81 to 0.94 times at 5.
+const ROUTED_ROWS_BESIDE_COOP: u32 = 4;
 
 /// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).
 const LANES: u32 = 32;
@@ -103,6 +106,21 @@ impl Measured {
         };
         dtype == DType::Q4
             && group.is_some_and(|g| sizes.contains(&g) && (k as usize).is_multiple_of(g))
+    }
+
+    /// Whether the router sends a product of `m` rows with such a weight to the
+    /// few-row kernel. `beside_coop`: 4-bit products run on cooperative matrices.
+    fn routes_rows(
+        self,
+        beside_coop: bool,
+        m: u32,
+        (dtype, group, k): (DType, Option<usize>, u32),
+    ) -> bool {
+        let most = match self {
+            Self::Nvidia if beside_coop => ROUTED_ROWS_BESIDE_COOP,
+            _ => ROUTED_ROWS,
+        };
+        (2..=most).contains(&m) && self.routes(dtype, group, k)
     }
 }
 
@@ -623,13 +641,9 @@ impl ComputeEngine {
         b: &UnifiedTensor,
         (m, k): (u32, u32),
     ) -> bool {
-        let nvidia = Measured::of(ctx.profile()) == Some(Measured::Nvidia);
-        let most = if nvidia && self.coop_quant_active() {
-            ROUTED_ROWS_BESIDE_COOP
-        } else {
-            ROUTED_ROWS
-        };
-        (2..=most).contains(&m) && self.q4_fast_routes(ctx, b, k)
+        let weight = (b.dtype, b.q4_group().map(|g| g.size()), k);
+        Measured::of(ctx.profile())
+            .is_some_and(|gpu| gpu.routes_rows(self.coop_quant_active(), m, weight))
     }
 
     fn q4_rows_kernel(&self, ctx: &WgpuContext, c: Q4FastConfig, m: u32) -> Arc<Kernel> {
@@ -734,6 +748,26 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
             .validate(&module)
             .expect("WGSL validate");
+    }
+
+    /// On an NVIDIA GPU the few-row kernel takes groups of 256 only, and beside
+    /// cooperative matrices up to 4 rows; what it leaves goes to those.
+    #[test]
+    fn few_rows_keep_their_kernel_beside_cooperative_matrices() {
+        for (group, beside_coop, takes) in [
+            (256, true, [true, true, false, false]),
+            (256, false, [true; 4]),
+            (64, true, [false; 4]),
+            (64, false, [false; 4]),
+        ] {
+            let weight = (DType::Q4, Some(group), 2048);
+            let routed =
+                [2, 4, 5, 16].map(|m| Measured::Nvidia.routes_rows(beside_coop, m, weight));
+            assert_eq!(routed, takes, "groups of {group}, beside {beside_coop}");
+        }
+        let weight = (DType::Q4, Some(64), 2048);
+        assert!(Measured::Apple.routes_rows(true, 16, weight));
+        assert!(!Measured::Apple.routes_rows(true, 17, weight));
     }
 
     /// The profile of a GPU with subgroups of `subgroup` threads.

@@ -7,7 +7,7 @@ use crate::qwen4_fast::{self, FastReply, FastReport};
 use crate::reply_text::ReplyThread;
 use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::adapters::AdapterReport;
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, CoopOverflowScope, WgpuContext};
 use ferrotensor_graph::qwen4::{
     system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
     Qwen4Options, Qwen4Source, ReadAheadMode, SidecarSource, Trace, TraceConfig, TraceSummary,
@@ -679,7 +679,7 @@ pub(crate) struct Watcher {
 }
 
 impl Watcher {
-    fn new(governor: Option<Governor>, gpu: Option<GpuMemory>, slots: usize) -> Self {
+    pub(crate) fn new(governor: Option<Governor>, gpu: Option<GpuMemory>, slots: usize) -> Self {
         Self {
             governor,
             gpu,
@@ -771,11 +771,50 @@ impl Watcher {
     }
 }
 
-/// Runs the prompt tokens `tokens` in chunks of `chunk` and returns the
-/// logits after the last one. With `draft_head` the head takes in each chunk
-/// too. The watcher looks at the machine between chunks, when no expert is
-/// being read or used.
-fn chunked_prompt(
+/// Whether the passes since `scope` began have to run again, because a value went past the f16
+/// range in the cooperative-matrix kernels, which are off from then on.
+pub(crate) fn overflowed(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    scope: CoopOverflowScope,
+) -> Result<bool> {
+    #[cfg(test)]
+    if crate::overflow_is_due() {
+        return Ok(true);
+    }
+    let grown = pollster::block_on(engine.finish_coop_overflow_scope(ctx, scope))?;
+    Ok(crate::coop_off_after(engine, grown))
+}
+
+/// Runs the tokens of the conversation `said` after the `held` ones that the
+/// model has run, in chunks of `chunk`, and returns the logits after the last
+/// one. With `draft_head` the head takes in each chunk too. The watcher looks
+/// at the machine between chunks, when no expert is being read or used.
+pub(crate) fn chunked_prompt(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    watcher: &mut Watcher,
+    (said, held): (&[u32], usize),
+    how: (usize, bool),
+) -> Result<Vec<f32>> {
+    let scope = engine.begin_coop_overflow_scope(ctx);
+    let ran = prompt_chunks(ctx, engine, model, watcher, &said[held..], how);
+    // A value that became NaN can end the chunks with an error of the router, so the counter is
+    // read after an error too.
+    match (overflowed(ctx, engine, scope), ran) {
+        (Ok(true), _) => {
+            // The recurrent states keep what the chunks wrote, so the whole text runs again.
+            model.reset(ctx);
+            prompt_chunks(ctx, engine, model, watcher, said, how)
+        }
+        (Err(unread), Ok(_)) => Err(unread),
+        (_, ran) => ran,
+    }
+}
+
+/// The chunks of [`chunked_prompt`].
+fn prompt_chunks(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
     model: &mut Qwen4Model,
@@ -1268,6 +1307,8 @@ pub(crate) async fn build_run(
     // While the model loads, so that the first weights are not compressed
     // while the last ones are read.
     let _loading = ctx.hold_pins();
+    // Products with 4-bit weights stay off the cooperative matrices here, unlike in `set_up`: on
+    // them fewer tokens of the released model are those of the reference.
     let engine = ComputeEngine::new(&ctx);
     eprintln!("device: {}", ctx.adapter_info());
     let kv = kv_cost(config, positions);
@@ -1504,7 +1545,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             &engine,
             &mut model,
             &mut watcher,
-            &prompt,
+            (&prompt, 0),
             (prefill_chunk, fast),
         )?;
     } else {
@@ -1763,7 +1804,9 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
-    // Every token of the conversation, for the guesses copied from it.
+    let in_chunks = fast || args.qwen4.prefill_chunk() > 1;
+    // With prompts in chunks: every token of the conversation, for the guesses copied from it and
+    // for a prompt that runs again. It holds as many as the model has run.
     let mut said: Vec<u32> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
@@ -1817,15 +1860,15 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
                 // The draft head waits for the token after the last reply.
                 model.mtp_next(&ctx, &engine, first, false)?;
             }
-            said.extend(&turn);
         }
-        if fast || args.qwen4.prefill_chunk() > 1 {
+        if in_chunks {
+            said.extend(&turn);
             logits = chunked_prompt(
                 &ctx,
                 &engine,
                 &mut model,
                 &mut watcher,
-                &turn,
+                (&said, cached),
                 (args.qwen4.prefill_chunk(), fast),
             )?;
         } else {
@@ -1899,6 +1942,8 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         model.advance(&ctx, &engine, ids.im_end)?;
         if fast {
             model.mtp_next(&ctx, &engine, ids.newline, false)?;
+        }
+        if in_chunks {
             said.extend(&reply_ids);
             said.extend([ids.im_end, ids.newline]);
         }
