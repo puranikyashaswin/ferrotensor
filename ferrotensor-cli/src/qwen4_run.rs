@@ -791,7 +791,7 @@ pub(crate) fn overflowed(
     scope: CoopOverflowScope,
 ) -> Result<bool> {
     #[cfg(test)]
-    if crate::OVERFLOW_AT.replace(crate::OVERFLOW_AT.get().saturating_sub(1)) == 1 {
+    if crate::overflow_is_due() {
         return Ok(true);
     }
     let grown = pollster::block_on(engine.finish_coop_overflow_scope(ctx, scope))?;
@@ -1823,8 +1823,9 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
-    // Every token of the conversation, for the guesses copied from it and for a prompt that runs
-    // again. It holds as many as the model has run.
+    let in_chunks = fast || args.qwen4.prefill_chunk() > 1;
+    // With prompts in chunks: every token of the conversation, for the guesses copied from it and
+    // for a prompt that runs again. It holds as many as the model has run.
     let mut said: Vec<u32> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
@@ -1879,8 +1880,8 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
                 model.mtp_next(&ctx, &engine, first, false)?;
             }
         }
-        said.extend(&turn);
-        if fast || args.qwen4.prefill_chunk() > 1 {
+        if in_chunks {
+            said.extend(&turn);
             logits = chunked_prompt(
                 &ctx,
                 &engine,
@@ -1961,8 +1962,10 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         if fast {
             model.mtp_next(&ctx, &engine, ids.newline, false)?;
         }
-        said.extend(&reply_ids);
-        said.extend([ids.im_end, ids.newline]);
+        if in_chunks {
+            said.extend(&reply_ids);
+            said.extend([ids.im_end, ids.newline]);
+        }
         model.advance(&ctx, &engine, ids.newline)?;
         if reply_ids.len() == limit && limit < max_new {
             eprintln!("the reply was cut at the {positions} tokens a qwen4_moe sequence may hold");
