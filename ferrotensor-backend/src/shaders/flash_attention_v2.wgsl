@@ -7,7 +7,8 @@
 // a KV cache). Key j is visible when j < seq_k, j <= i + causal_offset if
 // causal, and |i + causal_offset - j| < window if window > 0. An additive mask
 // with broadcast strides and attention dropout are also supported.
-// head_dim <= 128.
+// head_dim <= 128. engine/attention_256.rs rewrites the sizes in this file and in
+// the backward file for head_dim up to 256: a new size needs an entry there.
 //
 // A workgroup covers FA_TILE_Q queries of one (batch, head) and streams K/V
 // through workgroup memory FA_TILE_K keys at a time as vec4s, keeping a

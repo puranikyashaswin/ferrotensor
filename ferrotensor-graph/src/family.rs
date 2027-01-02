@@ -884,9 +884,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         let head_dim = config
             .head_dim
             .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
             )));
         }
         let rotary_dim = (head_dim as f64 * factor) as usize;
@@ -922,9 +922,9 @@ pub fn family_spec(config: &Lfm2Config) -> Result<FamilySpec, BuildError> {
         let head_dim = config
             .head_dim
             .unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
-        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || head_dim > 256 || !head_dim.is_multiple_of(2) {
             return Err(BuildError::Other(format!(
-                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 128)"
+                "head_dim {head_dim} is not supported (RoPE needs an even size, and the attention kernel handles at most 256)"
             )));
         }
         let rotary_dim = (head_dim as f64 * factor) as usize;
@@ -2941,6 +2941,14 @@ mod tests {
             serde_json::json!({"use_parallel_residual": false}),
         ));
         assert!(!seq.parallel_residual);
+
+        for head_dim in [132, 192, 256] {
+            let wide = spec_of(with(
+                gpt_neox_config(),
+                serde_json::json!({"head_dim": head_dim}),
+            ));
+            assert_eq!(wide.architecture, Architecture::GptNeoX);
+        }
     }
 
     #[test]
@@ -2972,11 +2980,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"head_dim": 15}),
-                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
-                serde_json::json!({"head_dim": 130}),
-                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                serde_json::json!({"head_dim": 258}),
+                "head_dim 258 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
                 serde_json::json!({"use_sliding_window": true}),
@@ -3310,6 +3318,14 @@ mod tests {
         assert_eq!(new_rope.rope_theta, 50_000.0);
         assert_eq!(new_rope.partial_rotary_factor, 0.5);
         assert_eq!(new_rope.rotary_dim(20), 10);
+
+        for head_dim in [132, 192, 256] {
+            let wide = spec_of(with(
+                phi_config(),
+                serde_json::json!({"head_dim": head_dim}),
+            ));
+            assert_eq!(wide.architecture, Architecture::Phi);
+        }
     }
 
     // config.json of huggingface.co/microsoft at the commits phi-1 d4c0adcb065e84e00ca814e35cba3012ea9841ab,
@@ -3486,11 +3502,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"head_dim": 15}),
-                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                "head_dim 15 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
-                serde_json::json!({"head_dim": 130}),
-                "head_dim 130 is not supported (RoPE needs an even size, and the attention kernel handles at most 128)",
+                serde_json::json!({"head_dim": 258}),
+                "head_dim 258 is not supported (RoPE needs an even size, and the attention kernel handles at most 256)",
             ),
             (
                 serde_json::json!({"use_sliding_window": true}),

@@ -1428,7 +1428,7 @@ In order, it
    `max_position_embeddings`): norm scales are ones, every other weight is
    drawn from a normal distribution with standard deviation 0.02 by a
    generator seeded with `--seed`, so a seed always gives the same model.
-   The head size `--hidden / --heads` must be even and at most 128. The
+   The head size `--hidden / --heads` must be even and at most 256. The
    embedding table is also the output head: it is trained as one tensor on
    the sum of both gradients and saved once, and `config.json` says
    `tie_word_embeddings`. `--no-tie-embeddings` gives the head weights of

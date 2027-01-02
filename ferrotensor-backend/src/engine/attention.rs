@@ -1,8 +1,9 @@
 //! Rotary embeddings and fused (flash) attention.
 
+use super::attention_256::uses_wide_pipeline;
 use super::decode_split::{self, DecodeShape};
 use super::flash_coop::{Rope, Shape};
-use super::{grid, groups64, uniform, Arg, ComputeEngine, Params};
+use super::{grid, groups64, uniform, Arg, ComputeEngine, KernelSource, Params};
 use crate::{DType, UnifiedTensor, WgpuContext};
 use std::sync::Arc;
 
@@ -404,7 +405,7 @@ impl ComputeEngine {
     /// * `mask` - additive mask `[batch, heads, seq_q, seq_k]`, where size-1
     ///   dimensions broadcast
     ///
-    /// `head_dim` must be at most 128. See
+    /// `head_dim` must be at most 256. See
     /// [`flash_attention_v2_with`](Self::flash_attention_v2_with) for
     /// KV-cache offsets and sliding windows.
     #[allow(clippy::too_many_arguments)]
@@ -625,14 +626,20 @@ impl ComputeEngine {
         }
         let params = dims.params(ctx, opts, mask, (stats.is_some(), rope.is_some()));
         let mask_buf = mask.map_or_else(|| self.stub_read(ctx), UnifiedTensor::buffer);
+        let wide = uses_wide_pipeline(dims.head_dim);
         // One query (decoding) gets a kernel whose threads split the keys;
         // the other gives each query 8 of its 128 threads and leaves 120 idle.
         // Only the many-query kernel writes stats, so a one-query training
         // call takes it and decoding is unchanged.
         if dims.seq_q == 1 && stats.is_none() {
+            let kernel: &dyn KernelSource = if wide {
+                self.flash_attn_256_kernels(ctx).decode(ctx)
+            } else {
+                &self.flash_attn_decode
+            };
             self.run(
                 ctx,
-                &self.flash_attn_decode,
+                kernel,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -651,9 +658,14 @@ impl ComputeEngine {
             self.flash_coop_forward(ctx, shape, [q, k, v, out], stats_buf, (&params, rope));
             return;
         }
+        let kernel: &dyn KernelSource = if wide {
+            self.flash_attn_256_kernels(ctx).forward(ctx)
+        } else {
+            &self.flash_attn_v2
+        };
         self.run(
             ctx,
-            &self.flash_attn_v2,
+            kernel,
             &[
                 (0, q.buffer()),
                 (1, k.buffer()),
@@ -931,6 +943,7 @@ impl ComputeEngine {
             }
         };
         let (b, h) = (dims.batch, dims.heads);
+        let wide = uses_wide_pipeline(dims.head_dim);
         if coop {
             self.flash_coop_dq(
                 ctx,
@@ -939,9 +952,14 @@ impl ComputeEngine {
                 (stats, &params, rope),
             );
         } else {
+            let kernel: &dyn KernelSource = if wide {
+                self.flash_attn_256_kernels(ctx).bwd_dq(ctx)
+            } else {
+                &self.flash_attn_v2_bw_dq
+            };
             self.run(
                 ctx,
-                &self.flash_attn_v2_bw_dq,
+                kernel,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -970,9 +988,14 @@ impl ComputeEngine {
                 );
                 return;
             }
+            let kernel: &dyn KernelSource = if wide {
+                self.flash_attn_256_kernels(ctx).bwd_dkdv(ctx)
+            } else {
+                &self.flash_attn_v2_bw_dkdv
+            };
             self.run(
                 ctx,
-                &self.flash_attn_v2_bw_dkdv,
+                kernel,
                 &[
                     (0, q.buffer()),
                     (1, k.buffer()),
@@ -1065,8 +1088,8 @@ impl AttentionDims {
             kv_heads: k.shape[2] as u32,
         };
         assert!(
-            dims.head_dim <= 128,
-            "flash attention supports head_dim <= 128, got {}",
+            dims.head_dim > 0 && dims.head_dim <= 256,
+            "flash attention supports head_dim in 1..=256, got {}",
             dims.head_dim
         );
         assert!(
