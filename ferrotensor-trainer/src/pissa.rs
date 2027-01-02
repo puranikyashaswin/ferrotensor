@@ -15,6 +15,7 @@
 use crate::checkpoint::LoraCheckpoint;
 use ferrotensor_backend::par::try_map;
 use ferrotensor_graph::family::{family_spec, Architecture};
+use ferrotensor_graph::lfm::lfm2_name_from_checkpoint;
 use ferrotensor_loader::{Lfm2Config, WeightsContext};
 use std::collections::HashMap;
 use std::io::Write;
@@ -495,7 +496,9 @@ struct Module {
 /// The 2-D `<module>.weight` tensors that `targets` select, sorted by name.
 ///
 /// A target selects a weight the way the model builder does: when it is a
-/// substring of the last part of the module name (`q_proj`, `in_proj`).
+/// substring of the last part of the module name (`q_proj`, `in_proj`), or,
+/// when it has a dot such as `self_attn.out_proj`, when the module name ends
+/// with `.` and the target.
 fn find_modules(
     weights: &WeightsContext,
     targets: &[String],
@@ -518,7 +521,13 @@ fn find_modules(
         .filter_map(|n| n.strip_suffix(".weight"))
         .filter(|&module| {
             let leaf = module.rsplit('.').next().unwrap_or(module);
-            targets.iter().any(|t| leaf.contains(t.as_str()))
+            targets.iter().any(|t| {
+                if t.contains('.') {
+                    module.ends_with(&format!(".{t}"))
+                } else {
+                    leaf.contains(t.as_str())
+                }
+            })
         })
         .collect();
     names.sort_unstable();
@@ -700,12 +709,14 @@ fn write_residual(
         })?;
         for (module, factored) in batch.iter().zip(done) {
             out.write_all(&factored.residual).map_err(io)?;
+            let model_name =
+                lfm2_name_from_checkpoint(&module.name).unwrap_or_else(|| module.name.clone());
             tensors.insert(
-                format!("{}.lora_A.weight", module.name),
+                format!("{model_name}.lora_A.weight"),
                 (vec![module.cols, rank], factored.a),
             );
             tensors.insert(
-                format!("{}.lora_B.weight", module.name),
+                format!("{model_name}.lora_B.weight"),
                 (vec![rank, module.rows], factored.b),
             );
         }
@@ -1206,6 +1217,74 @@ mod tests {
             assert!(!refused.exists(), "{message}: a file was left behind");
             assert!(!scratch.0.join("refused.safetensors.tmp").exists());
         }
+    }
+
+    #[test]
+    fn a_dotted_target_selects_the_matching_suffix_only() {
+        let scratch = Scratch::new("dotted");
+        let values = f32s(&with_spectrum(4, 5, &Q_SPECTRUM, 3));
+        let weights = checkpoint(
+            &scratch.0,
+            &[
+                (
+                    "model.layers.0.self_attn.out_proj.weight",
+                    vec![4, 5],
+                    values.clone(),
+                ),
+                ("model.layers.0.conv.out_proj.weight", vec![4, 5], values),
+            ],
+        );
+        let one = prepare(
+            &weights,
+            &targets(&["self_attn.out_proj"]),
+            1,
+            2.0,
+            &scratch.0.join("one.safetensors"),
+        )
+        .expect("attention output");
+        assert_eq!(one.modules, 1);
+        let mut one_names: Vec<&str> = one.tensors.keys().map(String::as_str).collect();
+        one_names.sort_unstable();
+        assert_eq!(
+            one_names,
+            [
+                "model.layers.0.self_attn.o_proj.lora_A.weight",
+                "model.layers.0.self_attn.o_proj.lora_B.weight",
+            ]
+        );
+        let both = prepare(
+            &weights,
+            &targets(&["out_proj"]),
+            1,
+            2.0,
+            &scratch.0.join("both.safetensors"),
+        )
+        .expect("all outputs");
+        assert_eq!(both.modules, 2);
+        let mut both_names: Vec<&str> = both.tensors.keys().map(String::as_str).collect();
+        both_names.sort_unstable();
+        assert_eq!(
+            both_names,
+            [
+                "model.layers.0.conv.out_proj.lora_A.weight",
+                "model.layers.0.conv.out_proj.lora_B.weight",
+                "model.layers.0.self_attn.o_proj.lora_A.weight",
+                "model.layers.0.self_attn.o_proj.lora_B.weight",
+            ]
+        );
+        let mut residual = WeightsContext::new();
+        residual
+            .load_file(scratch.0.join("both.safetensors"))
+            .expect("map the residual");
+        let mut residual_names: Vec<&str> = residual.tensor_names().collect();
+        residual_names.sort_unstable();
+        assert_eq!(
+            residual_names,
+            [
+                "model.layers.0.conv.out_proj.weight",
+                "model.layers.0.self_attn.out_proj.weight",
+            ]
+        );
     }
 
     #[test]

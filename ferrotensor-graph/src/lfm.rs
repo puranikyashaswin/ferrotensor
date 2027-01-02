@@ -604,6 +604,52 @@ pub fn llama_name_from_legacy(name: &str) -> Option<String> {
         .map(|(new, old)| name.replacen(old, new, 1))
 }
 
+/// Pairs of (model parameter or module name, LFM2 checkpoint name) for the
+/// block modules that the model and an LFM2 checkpoint name differently.
+const LFM2_RENAMES: [(&str, &str); 4] = [
+    ("self_attn.o_proj", "self_attn.out_proj"),
+    ("feed_forward.gate_proj", "feed_forward.w1"),
+    ("feed_forward.up_proj", "feed_forward.w3"),
+    ("feed_forward.down_proj", "feed_forward.w2"),
+];
+
+/// Renames whole dot-separated parts of `name` from the `from` side of
+/// `LFM2_RENAMES` to the other side, keeping any suffix such as `.weight`.
+fn lfm2_rename(name: &str, checkpoint: bool) -> Option<String> {
+    let parts: Vec<&str> = name.split('.').collect();
+    for &(model, ckpt) in LFM2_RENAMES.iter() {
+        let (from, to) = if checkpoint {
+            (model, ckpt)
+        } else {
+            (ckpt, model)
+        };
+        let want: Vec<&str> = from.split('.').collect();
+        let Some(pos) = parts.windows(want.len()).position(|w| w == want) else {
+            continue;
+        };
+        let mut out = parts.clone();
+        out.splice(pos..pos + want.len(), to.split('.'));
+        return Some(out.join("."));
+    }
+    None
+}
+
+/// The LFM2 checkpoint name of a model parameter or module name, or `None`
+/// when the name does not change.
+///
+/// `model.layers.1.self_attn.o_proj.weight` is stored in an LFM2 checkpoint
+/// as `model.layers.1.self_attn.out_proj.weight`.
+pub fn lfm2_checkpoint_name(name: &str) -> Option<String> {
+    lfm2_rename(name, true)
+}
+
+/// The inverse of [`lfm2_checkpoint_name`]: the model's name of an LFM2
+/// checkpoint parameter or module name, or `None` when the name does not
+/// change.
+pub fn lfm2_name_from_checkpoint(name: &str) -> Option<String> {
+    lfm2_rename(name, false)
+}
+
 impl Lfm2Block {
     /// The block's projections: the operator's, then the MLP's.
     fn linears(&self) -> Vec<&Linear> {
@@ -2133,7 +2179,8 @@ impl PagedModel for Lfm2Model {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{
-        block_names, legacy_llama_name, llama_name_from_legacy, PackedRows, LLAMA_RENAMES,
+        block_names, legacy_llama_name, lfm2_checkpoint_name, lfm2_name_from_checkpoint,
+        llama_name_from_legacy, PackedRows, LLAMA_RENAMES,
     };
     use crate::model_builder::Architecture;
 
@@ -2206,6 +2253,51 @@ mod tests {
         ] {
             assert_eq!(legacy_llama_name(name), None, "{name}");
             assert_eq!(llama_name_from_legacy(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn lfm2_names_map_to_and_from_the_checkpoint_names() {
+        let pairs = [
+            (
+                "model.layers.1.self_attn.o_proj",
+                "model.layers.1.self_attn.out_proj",
+            ),
+            (
+                "model.layers.1.self_attn.o_proj.weight",
+                "model.layers.1.self_attn.out_proj.weight",
+            ),
+            (
+                "model.layers.1.feed_forward.gate_proj.lora_A.weight",
+                "model.layers.1.feed_forward.w1.lora_A.weight",
+            ),
+            (
+                "model.layers.1.feed_forward.up_proj",
+                "model.layers.1.feed_forward.w3",
+            ),
+            (
+                "model.layers.2.feed_forward.down_proj.lora_B.weight",
+                "model.layers.2.feed_forward.w2.lora_B.weight",
+            ),
+        ];
+        for (model, checkpoint) in pairs {
+            assert_eq!(lfm2_checkpoint_name(model).as_deref(), Some(checkpoint));
+            assert_eq!(
+                lfm2_name_from_checkpoint(checkpoint).as_deref(),
+                Some(model)
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_lfm2_names_have_no_checkpoint_form() {
+        for name in [
+            "model.layers.0.conv.out_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+        ] {
+            assert_eq!(lfm2_checkpoint_name(name), None, "{name}");
+            assert_eq!(lfm2_name_from_checkpoint(name), None, "{name}");
         }
     }
 

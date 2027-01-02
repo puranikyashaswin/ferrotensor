@@ -825,6 +825,17 @@ fn run_candidate_trial(
     budget_mib: u64,
 ) -> Result<TrialRunOutcome> {
     let lora_on = train_args.train_modules.eq_ignore_ascii_case("lora");
+    let targets = if lora_on {
+        crate::lora_targets(
+            base,
+            weights,
+            train_args.lora_targets.as_deref(),
+            None,
+            &crate::TRAIN_LORA_TARGETS,
+        )?
+    } else {
+        Vec::new()
+    };
     let meta = lora_on.then(|| ferrotensor_trainer::checkpoint::LoraMetadata {
         rank: train_args.lora_rank,
         alpha: crate::lora_variants::stored_alpha(
@@ -832,7 +843,7 @@ fn run_candidate_trial(
             train_args.lora_rank,
             train_args.rslora,
         ),
-        target_modules: train_args.lora_targets.clone(),
+        target_modules: targets,
         trained_modules: None,
         pissa_base: None,
         chat_template: None,

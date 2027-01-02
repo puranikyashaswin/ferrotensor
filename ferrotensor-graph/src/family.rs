@@ -433,6 +433,26 @@ pub struct FamilySpec {
 }
 
 impl FamilySpec {
+    /// The LoRA target that selects the attention output projection.
+    #[must_use]
+    pub fn attention_output_target(&self) -> String {
+        let attn = self.names.attn;
+        let output = self.names.attn_proj[3];
+        match self.architecture {
+            Architecture::Gpt2
+            | Architecture::Bloom
+            | Architecture::GptNeoX
+            | Architecture::Lfm2 => {
+                format!("{attn}.{output}")
+            }
+            Architecture::Llama
+            | Architecture::GptNeo
+            | Architecture::Opt
+            | Architecture::Phi
+            | Architecture::Starcoder2 => output.to_string(),
+        }
+    }
+
     /// What layer `index` computes.
     ///
     /// # Errors
@@ -2504,6 +2524,40 @@ mod tests {
             serde_json::json!({"model_type": "LFM2"}),
         )));
         assert_eq!(upper_lfm2.expect("LFM2").architecture, Architecture::Lfm2);
+    }
+
+    #[test]
+    fn attention_output_target_names_the_output_projection() {
+        for &kind in SUPPORTED_MODEL_TYPES {
+            let json = match kind {
+                "bloom" => bloom_config(),
+                "gpt2" => gpt2_config(),
+                "gpt_neo" => gpt_neo_config(),
+                "gpt_neox" => gpt_neox_config(),
+                "granite" => granite_config(),
+                "lfm2" => lfm2_config(),
+                "mistral" => mistral_config(),
+                "opt" => opt_config(),
+                "phi" => phi_config(),
+                "qwen2" => qwen2_5_config(),
+                "qwen3" => qwen3_config(),
+                "smollm3" => smollm3_config(),
+                "starcoder2" => starcoder2_config(),
+                _ => with(llama_config(), serde_json::json!({"model_type": kind})),
+            };
+            let spec = spec_of(json);
+            let expected = match kind {
+                "bloom" => "self_attention.dense",
+                "gpt2" => "attn.c_proj",
+                "gpt_neox" => "attention.dense",
+                "lfm2" => "self_attn.out_proj",
+                "gpt_neo" => "out_proj",
+                "opt" => "out_proj",
+                "phi" => "dense",
+                _ => "o_proj",
+            };
+            assert_eq!(spec.attention_output_target(), expected, "{kind}");
+        }
     }
 
     #[test]

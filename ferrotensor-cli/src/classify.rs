@@ -6,7 +6,8 @@
 //! `max_len` tokens. The model is built only up to the deepest tapped block.
 
 use super::{
-    adapter_metadata, build_model, load_classifier_base, restore_adapter, Loaded, ModelArgs, Result,
+    adapter_metadata, build_model, load_classifier_base, restore_adapter, with_weights, Loaded,
+    ModelArgs, Result,
 };
 use clap::Args;
 use ferrotensor_autograd::WarmupCosineScheduler;
@@ -27,7 +28,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Default LoRA targets: every attention and MLP projection.
-const ALL_PROJECTIONS: &str = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj";
+pub(crate) const ALL_PROJECTIONS: [&str; 7] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+];
 
 #[derive(Args, Debug)]
 pub(crate) struct ClassifyTrainArgs {
@@ -53,9 +62,11 @@ pub(crate) struct ClassifyTrainArgs {
     /// LoRA alpha (updates are scaled by alpha / rank).
     #[arg(long, default_value_t = 32.0)]
     pub(crate) alpha: f32,
-    /// Comma-separated projections that get LoRA adapters.
-    #[arg(long, value_delimiter = ',', default_value = ALL_PROJECTIONS)]
-    pub(crate) lora_targets: Vec<String>,
+    /// Comma-separated projections that get LoRA adapters. Default: q_proj,
+    /// k_proj, v_proj, the output projection of attention under the name that
+    /// the model family gives it, gate_proj, up_proj and down_proj.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) lora_targets: Option<Vec<String>>,
     /// Peak learning rate of the LoRA adapters.
     #[arg(long, default_value_t = 1e-4)]
     pub(crate) lr: f32,
@@ -366,10 +377,19 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         .taps
         .clone()
         .unwrap_or_else(|| vec![base.config.num_hidden_layers]);
+    let lora_targets = with_weights(&base, |weights| {
+        super::lora_targets(
+            &base,
+            weights,
+            args.lora_targets.as_deref(),
+            None,
+            &ALL_PROJECTIONS,
+        )
+    })??;
     let lora = LoraMetadata {
         rank: args.rank,
         alpha: args.alpha,
-        target_modules: args.lora_targets.clone(),
+        target_modules: lora_targets.clone(),
         trained_modules: None,
         pissa_base: None,
         chat_template: None,
@@ -435,7 +455,7 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
         skip_first_token: args.skip_first(),
         rank: args.rank,
         alpha: args.alpha,
-        lora_targets: args.lora_targets.clone(),
+        lora_targets: lora_targets.clone(),
         base_model: model_name(&args.model.model),
         seed: args.seed,
         ferrotensor_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -468,7 +488,7 @@ pub(crate) async fn classify_train(args: ClassifyTrainArgs) -> Result<()> {
          first token {}",
         lora_params,
         args.rank,
-        args.lora_targets.join(","),
+        lora_targets.join(","),
         if args.skip_first() {
             "skipped"
         } else {

@@ -2560,6 +2560,173 @@ fn every_supported_family_trains_merges_and_reloads() {
     }
 }
 
+/// The JSON header of the safetensors file at `path`.
+fn adapter_header(path: &Path) -> Value {
+    let bytes = std::fs::read(path).expect("read adapter");
+    let len = bytes[..8].try_into().expect("8 bytes");
+    let len = u64::from_le_bytes(len) as usize;
+    serde_json::from_slice(&bytes[8..8 + len]).expect("header JSON")
+}
+
+/// The modules with an adapter in `header`, sorted, each checked to have A and B.
+fn adapted_modules(header: &Value) -> Vec<String> {
+    let header = header.as_object().expect("header object");
+    let mut modules = Vec::new();
+    for key in header.keys().filter(|key| *key != "__metadata__") {
+        let Some(name) = key.strip_suffix(".lora_A.weight") else {
+            continue;
+        };
+        assert!(
+            header.contains_key(&format!("{name}.lora_B.weight")),
+            "{key} has no lora_B"
+        );
+        modules.push(name.to_string());
+    }
+    modules.sort();
+    modules
+}
+
+/// Rewrites only `target_modules` in the header of the adapter at `path`.
+fn set_targets(path: &Path, targets: &str) {
+    let bytes = std::fs::read(path).expect("read adapter");
+    let len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + len]).expect("header JSON");
+    header["__metadata__"]["target_modules"] = json!(targets);
+    let header = serde_json::to_vec(&header).expect("header JSON");
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&bytes[8 + len..]);
+    std::fs::write(path, out).expect("write adapter");
+}
+
+/// Without `--lora-targets`, `train` adapts q, k, v and the attention output
+/// projection of every attention layer in every family, and no other module.
+/// A resume takes the targets of its file, and an unknown target is refused
+/// with the names that fit.
+#[test]
+#[ignore = "needs a GPU"]
+fn default_lora_targets_reach_the_attention_output_in_every_family() {
+    let hub = Hub::new("default-targets");
+    for &family in ferrotensor_graph::family::SUPPORTED_MODEL_TYPES {
+        let model_dir = hub.path(&format!("model-{family}"));
+        std::fs::create_dir_all(&model_dir).expect("create model dir");
+        write_tiny_family(&model_dir, family);
+        let data = hub.text("rows.jsonl");
+        let model = format!("model-{family}");
+        let train = |out: &str, steps: &str, extra: &[&str]| -> Command {
+            let mut args = vec![
+                "train",
+                "--model",
+                &model,
+                "--data",
+                &data,
+                "--out",
+                out,
+                "--seq-len",
+                "32",
+                "--lora-rank",
+                "4",
+                "--max-steps",
+                steps,
+                "--lr",
+                "1e-2",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            hub.command(&args)
+        };
+        let (target, module) = match family {
+            "bloom" => ("self_attention.dense", "dense"),
+            "gpt2" => ("attn.c_proj", "c_proj"),
+            "gpt_neox" => ("attention.dense", "dense"),
+            "lfm2" => ("self_attn.out_proj", "o_proj"),
+            "gpt_neo" | "opt" => ("out_proj", "out_proj"),
+            "phi" => ("dense", "dense"),
+            _ => ("o_proj", "o_proj"),
+        };
+        let layers: Vec<usize> = if family == "lfm2" {
+            vec![1]
+        } else {
+            (0..common::LAYERS).collect()
+        };
+
+        let out = format!("out-{family}");
+        let _ = json_of(&mut train(&out, "2", &[]));
+        let adapter = format!("{out}/lora_adapters.safetensors");
+        let header = adapter_header(&hub.path(&adapter));
+        assert_eq!(
+            header["__metadata__"]["target_modules"].as_str(),
+            Some(format!("q_proj,k_proj,v_proj,{target}").as_str()),
+            "{family}"
+        );
+        let mut expected = Vec::new();
+        for layer in &layers {
+            for proj in ["q_proj", "k_proj", "v_proj", module] {
+                expected.push(format!("model.layers.{layer}.self_attn.{proj}"));
+            }
+        }
+        expected.sort();
+        let default_modules = adapted_modules(&header);
+        assert_eq!(default_modules, expected, "{family}");
+
+        if target != "o_proj" {
+            let old_out = format!("old-{family}");
+            let old_adapter = format!("{old_out}/lora_adapters.safetensors");
+            let old_path = hub.path(&old_adapter);
+            let _ = json_of(&mut train(
+                &old_out,
+                "2",
+                &[
+                    "--lora-targets",
+                    "q_proj,k_proj,v_proj",
+                    "--save-every",
+                    "1",
+                ],
+            ));
+            let before = adapted_modules(&adapter_header(&old_path));
+            set_targets(&old_path, "q_proj,k_proj,v_proj,o_proj");
+            let _ = json_of(&mut train(&old_out, "3", &["--resume", &old_adapter]));
+            let header = adapter_header(&old_path);
+            assert_eq!(adapted_modules(&header), before, "{family}: resume");
+            assert_eq!(
+                header["__metadata__"]["target_modules"].as_str(),
+                Some("q_proj,k_proj,v_proj,o_proj"),
+                "{family}: resume metadata"
+            );
+        }
+
+        let wrong_out = format!("wrong-{family}");
+        let error = refused(
+            &hub,
+            &mut train(&wrong_out, "1", &["--lora-targets", "q_proj,nothing_proj"]),
+        );
+        let names = error
+            .split_once("names that fit: ")
+            .unwrap_or_else(|| panic!("{family}: {error}"))
+            .1;
+        assert!(
+            error.starts_with(
+                "--lora-targets nothing_proj matches no layer of this model; names that fit: "
+            ),
+            "{family}: {error}"
+        );
+        assert!(
+            !hub.path(&format!("{wrong_out}/lora_adapters.safetensors"))
+                .is_file(),
+            "{family}: adapter written for a refused target"
+        );
+        let all: Vec<&str> = names.split(", ").filter(|n| *n != "lm_head").collect();
+        let all = all.join(",");
+        let all_out = format!("all-{family}");
+        let _ = json_of(&mut train(&all_out, "1", &["--lora-targets", &all]));
+        let all_header = adapter_header(&hub.path(&format!("{all_out}/lora_adapters.safetensors")));
+        assert!(
+            adapted_modules(&all_header).len() > default_modules.len(),
+            "{family}: {all}"
+        );
+    }
+}
+
 /// Ends the server when a test is done with it or fails.
 struct Serving(std::process::Child);
 
