@@ -1738,26 +1738,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_of_no_size_is_refused() {
-        let refused = pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"])));
-        assert!(refused.unwrap_err().to_string().contains("--cache-gb"));
-    }
-
-    #[test]
-    fn startup_notes_reflect_budget_source() {
-        let g = 1_000_000_000u64;
-        let held = |n| n as u64 * (192 << 10);
-        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
-        let na = p.notes(Some(8 * g), 1024, 4096, true);
-        let np = p.notes(Some(8 * g), 1024, 4096, false);
-        assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
-        assert!(!na[1].contains("--cache-gb") && np.len() == 2 && !np[0].contains("--vram-mib"));
-        assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
-        assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
-        assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
-    }
-
-    #[test]
     fn a_model_without_a_single_cache_gives_all_the_room_to_the_pages() {
         let g = 1_000_000_000u64;
         let held = |n| n as u64 * (192 << 10);
@@ -1775,6 +1755,26 @@ mod tests {
         assert!(more(Some(9 * g), true, false).contains("--vram-mib"));
         assert!(more(None, false, false).contains("--q4-weights"));
         assert!(!more(None, false, true).contains("--"));
+    }
+
+    #[test]
+    fn a_cache_of_no_size_is_refused() {
+        let refused = pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"])));
+        assert!(refused.unwrap_err().to_string().contains("--cache-gb"));
+    }
+
+    #[test]
+    fn startup_notes_reflect_budget_source() {
+        let g = 1_000_000_000u64;
+        let held = |n| n as u64 * (192 << 10);
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
+        let na = p.notes(Some(8 * g), 1024, 4096, true);
+        let np = p.notes(Some(8 * g), 1024, 4096, false);
+        assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
+        assert!(!na[1].contains("--cache-gb") && np.len() == 2 && !np[0].contains("--vram-mib"));
+        assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
+        assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
+        assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
     }
 
     #[test]
