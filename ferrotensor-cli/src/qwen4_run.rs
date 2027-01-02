@@ -796,11 +796,34 @@ pub(crate) fn chunked_prompt(
     model: &mut Qwen4Model,
     watcher: &mut Watcher,
     (said, held): (&[u32], usize),
-    (chunk, draft_head): (usize, bool),
+    how: (usize, bool),
 ) -> Result<Vec<f32>> {
     let scope = engine.begin_coop_overflow_scope(ctx);
+    let ran = prompt_chunks(ctx, engine, model, watcher, &said[held..], how);
+    // A value that became NaN can end the chunks with an error of the router, so the counter is
+    // read after an error too.
+    match (overflowed(ctx, engine, scope), ran) {
+        (Ok(true), _) => {
+            // The recurrent states keep what the chunks wrote, so the whole text runs again.
+            model.reset(ctx);
+            prompt_chunks(ctx, engine, model, watcher, said, how)
+        }
+        (Err(unread), Ok(_)) => Err(unread),
+        (_, ran) => ran,
+    }
+}
+
+/// The chunks of [`chunked_prompt`].
+fn prompt_chunks(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    watcher: &mut Watcher,
+    tokens: &[u32],
+    (chunk, draft_head): (usize, bool),
+) -> Result<Vec<f32>> {
     let mut logits = Vec::new();
-    let mut rest = &said[held..];
+    let mut rest = tokens;
     while !rest.is_empty() {
         let (part, after) = rest.split_at(chunk.min(rest.len()));
         if after.is_empty() {
@@ -816,11 +839,6 @@ pub(crate) fn chunked_prompt(
         }
         watcher.after_tokens(ctx, model, part.len(), false)?;
         rest = after;
-    }
-    if overflowed(ctx, engine, scope)? {
-        // The recurrent states keep what the chunks wrote, so the whole text runs again.
-        model.reset(ctx);
-        return chunked_prompt(ctx, engine, model, watcher, (said, 0), (chunk, draft_head));
     }
     Ok(logits)
 }
