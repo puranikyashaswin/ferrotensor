@@ -1138,7 +1138,7 @@ pub(crate) struct Qwen4RunArgs {
     /// rises or the pressure is critical. A machine that cannot hold the
     /// smallest pool, or whose memory the program cannot read (Windows),
     /// refuses the run (exit code 2). A number keeps that many slots from
-    /// start to end.
+    /// start to end, and `serve` then answers one request at a time.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
     pub(crate) expert_slots: SlotsArg,
     /// Qwen4 mixture-of-experts models only: the memory of the GPU in MiB,

@@ -105,11 +105,15 @@ the server has no authentication. Attention-only models batch concurrent
 requests over the paged KV cache (reusing shared prefixes and earlier turns,
 sized from free GPU memory or `--cache-gb`, with up to 256 waiting and 512 open
 connections, and a single-conversation fast path when alone); models that cannot
-run paged (such as conv-block or `qwen4_moe`) fall back to one request at a time
+run paged (such as conv-block) fall back to one request at a time
 (up to 16 waiting, 64 open connections) and print one line at startup saying so.
 Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) and Qwen3 with experts (`qwen3_moe`) run in
 `serve` only and on the pages only (`serve/qwen35.rs`): a client that is alone has
-no fast path, and a conversation longer than the pages gets a 400.
+no fast path, and a conversation longer than the pages gets a 400. `qwen4_moe`
+(`serve/qwen4.rs`) runs on the pages too where the GPU holds all experts, else one
+request at a time from a pool of experts: with a flag that only the pool has
+(`--expert-slots N`, `--prompt-cache` and others), without the memory, and on a GPU that
+shares the memory of the machine unless `--cache-gb` is given. A line on stderr says why.
 Errors are `{"error": {"message", "type"}}` objects with
 the status 400, 403, 404, 405, 413, 415, 500 or 503. A body over 1 MiB gets 413
 and a chunked request body 411; every connection closes after one answer. A
@@ -700,7 +704,8 @@ it for f16 weights of 1,016 columns or more.
   `FERROTENSOR_QWEN35_TINY_FIXTURE`, the reduced checkpoints that
   `scripts/qwen35_reference.py` makes with transformers, in the same way; CI sets
   it in `gpu-qwen35`. The tests of Qwen4 over a cache in pages
-  (`ferrotensor-graph/tests/gpu_qwen4_paged.rs`) read
+  (`ferrotensor-graph/tests/gpu_qwen4_paged.rs`, and those named `qwen4` in
+  `ferrotensor-cli/tests/serve_qwen35.rs`) read
   `FERROTENSOR_QWEN4_PAGED_FIXTURE`, the reduced checkpoint of
   `scripts/qwen4_reference.py`, in the same way; CI sets it in `gpu-qwen4`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.

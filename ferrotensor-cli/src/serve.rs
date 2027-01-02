@@ -98,7 +98,8 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
     /// Memory for the paged KV cache, in gigabytes. Chosen from free GPU memory
-    /// when omitted.
+    /// when omitted. On a GPU that shares the memory of the machine a Qwen4
+    /// model serves many clients at once only with this flag.
     #[arg(long, value_name = "GB")]
     cache_gb: Option<f64>,
     #[command(flatten)]

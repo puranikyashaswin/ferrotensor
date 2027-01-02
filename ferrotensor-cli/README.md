@@ -2066,11 +2066,11 @@ multi-client batch, a lone client on the single-conversation cache re-reads its
 prompt on its first solo turn). Attention-only models serve multiple requests
 concurrently over a paged KV cache (up to 256 queued, 512 open connections;
 single active requests use the contiguous fast path; `--cache-gb GB` sets the
-paged budget and is rejected on `qwen4_moe`); other models fall back to one
+paged budget); other models fall back to one
 request at a time (16 queued, 64 open connections) and log why at startup. When
 the GPU refuses memory, fewer conversations run at once, and the server tries
 for more again after some time. A server that runs one request at a time answers
-that request with a 500 and goes on. With `qwen4_moe` it then loads the model
+that request with a 500 and goes on. A `qwen4_moe` model that runs so is then loaded
 again, and requests get a 503 while there is no memory for that. A stop string
 ends the decoding as soon as it appears, and the text before it is the reply. A
 client that goes away ends the decoding: a streamed reply notices it at the next
@@ -2089,6 +2089,17 @@ too: about 53 MB a state for Qwen3.5-9B, two for each running conversation and u
 to three for the next turn, beside 32 KiB a token. A conversation longer than the
 pages gets a 400 that names the option which makes room for more. `--lora` is
 refused.
+
+A Qwen4 model is served to many clients in the same way where the GPU holds all its
+experts: about 20.7 GB for the 4-bit pack of Qwen4-35B-A3B, and at least 0.34 GB for
+the cache (66 MB a state, 21 KiB a token). The server works that out before it loads,
+from the memory that is free or `--vram-mib`. Else it answers one request at a time
+from a pool of experts, and a line on stderr says why. So it does with
+`--expert-slots N`, `--prompt-cache`, `--skip-experts`, `--experts-per-token`,
+`--hyper-q4`, `--read-ahead` or `--prefill-chunk`, which the pages do not have, and on a
+GPU that shares the memory of the machine, where that pool shrinks when memory runs
+short. `--cache-gb GB` asks for many clients there too. It is refused with one of those
+flags, and where the experts do not fit. `--context` is the longest conversation.
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous
