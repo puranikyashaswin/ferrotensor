@@ -1784,7 +1784,8 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
-    // Every token of the conversation, for the guesses copied from it.
+    // Every token of the conversation, for the guesses copied from it and for a prompt that runs
+    // again. It holds as many as the model has run.
     let mut said: Vec<u32> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
