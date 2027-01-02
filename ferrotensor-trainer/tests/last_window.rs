@@ -173,9 +173,10 @@ fn norms(stats: &[StepStats]) -> Vec<f32> {
     stats.iter().filter_map(|s| s.grad_norm).collect()
 }
 
-/// Process `rank` of two, with `rows` of its own: its weights and the
-/// gradient norms of its steps.
-fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, Vec<f32>) {
+/// Process `rank` of two, with `rows` of its own, and a loss scale of 1e30
+/// that overflows if `overflow`: its weights, the gradient norms of its steps,
+/// and how often its scaler skipped a step and ran one again.
+fn run_process(dir: &Path, rank: usize, rows: Range<usize>, overflow: bool) -> ProcessResult {
     let gpu = gpu();
     let model = build_model(&gpu, dir);
     let (_, params) = sorted_lora_params(&model);
@@ -185,6 +186,9 @@ fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, Vec<f3
     let mut trainer = trainer(&gpu, model, 1e-2)
         .with_grad_accum_steps(WINDOW)
         .with_file_grad_sync(sync);
+    if overflow {
+        trainer.scaler = Some(GradScaler::with_params(1e30, 2.0, 0.5, 2000));
+    }
     let mut stats = train(&mut trainer, &params, rows, 4);
     loop {
         let rest = trainer.flush(&params).expect("flush");
@@ -194,15 +198,40 @@ fn run_process(dir: &Path, rank: usize, rows: Range<usize>) -> (Vec<f32>, Vec<f3
         stats.extend(rest);
     }
     let weights = params.iter().flat_map(|p| host(&gpu, p)).collect();
-    (weights, norms(&stats))
+    let mut norms = norms(&stats);
+    // JSON has no infinity.
+    norms.retain(|norm| norm.is_finite());
+    let scaler = trainer.scaler.as_ref();
+    let counts = scaler.map_or((0, 0), |s| (s.skipped_steps(), s.reruns()));
+    (weights, norms, counts)
+}
+
+type ProcessResult = (Vec<f32>, Vec<f32>, (u64, u64));
+
+/// What both of two processes give, each with its `rows`.
+fn run_processes(dir: &Path, rows: &[Range<usize>; 2], overflow: bool) -> [ProcessResult; 2] {
+    let processes = [0, 1].map(|rank| start_process(dir, rank, &rows[rank], overflow));
+    let ended = processes.map(|process| process.wait_with_output().expect("wait"));
+    for out in &ended {
+        let text = [&out.stdout[..], &out.stderr[..]].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(out.status.success(), "{rows:?}: {text}");
+    }
+    [0, 1].map(|rank| {
+        let result = std::fs::read(result_path(dir, rank)).expect("the result");
+        serde_json::from_slice(&result).expect("JSON")
+    })
 }
 
 /// What [`run_process`] gives, from a process of its own: software adapters
 /// can crash when two threads of one program train at once.
-fn start_process(dir: &Path, rank: usize, rows: &Range<usize>) -> Child {
+fn start_process(dir: &Path, rank: usize, rows: &Range<usize>, overflow: bool) -> Child {
     Command::new(std::env::current_exe().expect("the test program"))
         .args(["--ignored", "--exact", "rank_process", "--test-threads=1"])
-        .env(RANK_ENV, format!("{rank} {} {}", rows.start, rows.end))
+        .env(
+            RANK_ENV,
+            format!("{rank} {} {} {}", rows.start, rows.end, u8::from(overflow)),
+        )
         .env(RANK_DIR_ENV, dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -225,7 +254,7 @@ fn rank_process() {
         .map(|n| n.parse().expect("a number"))
         .collect();
     let dir = PathBuf::from(std::env::var_os(RANK_DIR_ENV).expect("the folder"));
-    let result = run_process(&dir, rank[0], rank[1]..rank[2]);
+    let result = run_process(&dir, rank[0], rank[1]..rank[2], rank[3] == 1);
     let result = serde_json::to_vec(&result).expect("JSON");
     std::fs::write(result_path(&dir, rank[0]), result).expect("write the result");
 }
@@ -247,17 +276,7 @@ fn two_processes_with_uneven_rows_close_their_last_windows_together() {
     for (rows, windows) in cases {
         let dir = TempDir::new("flush-two");
         write_tiny_llama(dir.path());
-        let processes = [0, 1].map(|rank| start_process(dir.path(), rank, &rows[rank]));
-        let ended = processes.map(|process| process.wait_with_output().expect("wait"));
-        for out in &ended {
-            let text = [&out.stdout[..], &out.stderr[..]].concat();
-            let text = String::from_utf8_lossy(&text);
-            assert!(out.status.success(), "{rows:?}: {text}");
-        }
-        let ranks: [(Vec<f32>, Vec<f32>); 2] = [0, 1].map(|rank| {
-            let result = std::fs::read(result_path(dir.path(), rank)).expect("the result");
-            serde_json::from_slice(&result).expect("JSON")
-        });
+        let ranks = run_processes(dir.path(), &rows, false);
 
         let gpu = gpu();
         let model = build_model(&gpu, dir.path());
@@ -273,7 +292,7 @@ fn two_processes_with_uneven_rows_close_their_last_windows_together() {
         assert_eq!(one.optimizer_steps(), windows.len());
         let want: Vec<f32> = params.iter().flat_map(|p| host(&gpu, p)).collect();
         let want_norms = norms(&stats);
-        for (rank, (weights, norms)) in ranks.iter().enumerate() {
+        for (rank, (weights, norms, _)) in ranks.iter().enumerate() {
             let label = format!("{rows:?}, process {rank}");
             assert_eq!(norms.len(), windows.len(), "{label}");
             // AdamW hardly feels the scale of the gradient in one step.
@@ -285,5 +304,18 @@ fn two_processes_with_uneven_rows_close_their_last_windows_together() {
             }
             assert_close(weights, &want, &label);
         }
+    }
+}
+
+/// Processes skip a step that overflows together, also one without a row.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_process_without_rows_skips_an_overflow_with_the_others() {
+    let dir = TempDir::new("flush-overflow");
+    write_tiny_llama(dir.path());
+    let ranks = run_processes(dir.path(), &[0..0, 0..3], true);
+    for (_, norms, counts) in &ranks {
+        assert!(norms.is_empty(), "{norms:?}");
+        assert_eq!(*counts, (1, 0));
     }
 }

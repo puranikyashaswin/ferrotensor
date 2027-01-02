@@ -3160,6 +3160,8 @@ struct LossScalerRecord {
     scale: f32,
     /// Optimizer steps skipped because a gradient overflowed.
     skipped_steps: u64,
+    /// Times that the rows of a step ran again at a lower scale.
+    reruns: u64,
     /// Staging threads (per workgroup) that met an input past the f16 range.
     f16_overflows: u64,
 }
@@ -4777,6 +4779,7 @@ async fn train_with_options(
         loss_scaler = Some(LossScalerRecord {
             scale: scaler.scale_factor(),
             skipped_steps: scaler.skipped_steps(),
+            reruns: scaler.reruns(),
             f16_overflows: base.engine.coop_f16_overflows(&base.ctx).await?,
         });
     }
@@ -6283,13 +6286,14 @@ mod tests {
             loss_scaler: Some(LossScalerRecord {
                 scale: 32768.0,
                 skipped_steps: 1,
+                reruns: 2,
                 f16_overflows: 4,
             }),
             ..summary
         };
         assert_eq!(
             serde_json::to_value(&scaled).unwrap()["loss_scaler"],
-            serde_json::json!({ "scale": 32768.0, "skipped_steps": 1, "f16_overflows": 4 })
+            serde_json::json!({ "scale": 32768.0, "skipped_steps": 1, "reruns": 2, "f16_overflows": 4 })
         );
         let tuned = TrainSummary {
             autotune: Some(AutotuneRecord {

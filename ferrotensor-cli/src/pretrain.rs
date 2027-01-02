@@ -438,8 +438,8 @@ pub struct PretrainArgs {
     /// optimizer state and gradients, runs the forward and backward matmuls
     /// on an f16 copy of each projection weight (the copy is refreshed after
     /// every optimizer step), accumulates in f32 everywhere and scales the
-    /// loss dynamically: a step with a non-finite gradient is skipped and the
-    /// scale halves. --resume needs the precision of the first run.
+    /// loss dynamically: a step with a non-finite gradient runs again at half
+    /// the scale. --resume needs the precision of the first run.
     #[arg(long, value_enum, default_value_t = Precision::F32)]
     precision: Precision,
     /// Log every N optimizer steps.
