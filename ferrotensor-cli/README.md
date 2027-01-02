@@ -257,7 +257,7 @@ lora`; `pretrain` has no such flag.
 ## Scripting: `--json` and exit codes
 
 `plan`, `finetune`, `train`, `eval`, `generate`, `chat`, `merge`,
-`export-gguf`, `pack`, `pretrain` and `info` take `--json`: stdout then carries one JSON object when the
+`export-gguf`, `pack`, `pretrain`, `data` and `info` take `--json`: stdout then carries one JSON object when the
 command ends, and progress and other text go to stderr (`generate` and `chat`
 stream their text there too). On an error stdout carries
 `{"error": "<message>"}`. `chat --json` and `eval --json` with `--task choices` or `--task generate` are the
@@ -521,6 +521,134 @@ python scripts/gsm8k.py prompts --train train.jsonl --test test.jsonl --out item
 ferrotensor eval --model DIR --task generate --data items.jsonl --json > answers.jsonl
 python scripts/gsm8k.py score --test test.jsonl --answers answers.jsonl
 ```
+
+## Clean and split raw data: `data`
+
+`data` turns raw files into a training file and a held-out file that
+`finetune` and `train` read with no edit (and `train.txt` for `pretrain`), and
+counts every row it reads.
+
+```bash
+ferrotensor data raw1.jsonl raw2.json more/ --out data/ --eval-fraction 0.05 --seed 0
+ferrotensor finetune --model DIR --data data/train.jsonl --eval-data data/eval.jsonl
+```
+
+- Input: `.jsonl` (one object a line) and `.json` (one array) with
+  `prompt`/`response`[/`system`], `instruction`[/`input`]/`output` (the
+  prompt is the instruction, then a blank line and the input when there is
+  one; a blank `instruction` is invalid even when `input` is filled),
+  `messages` (one user and one assistant turn, an optional system turn
+  first), or `text`; `.csv` (RFC 4180, UTF-8) whose first line names
+  `prompt`, `response` and an optional `system`, or `instruction`, an
+  optional `input` and `output` (in any order, no other columns; broken
+  quoting, invalid UTF-8, an empty file or another header exits with 2 and
+  names the line); `.txt` with one document a line. A folder stands for
+  every such file in it and its subfolders, in path order; hidden entries,
+  other extensions, blank `.json` files and already-visited symlinked folders
+  are left out and listed in the report as `skipped_files` (no folder is
+  followed twice). `--out` inside an input folder is refused with exit 2. A
+  UTF-8 byte order mark at the start of a file is skipped.
+- Rows with a prompt and a response are written as `train.jsonl` and
+  `eval.jsonl`, `{"prompt", "response"[, "system"]}` a line. Documents are
+  written as `train.txt` and `eval.txt`, each followed by a line feed (a
+  document keeps its own line breaks). One run takes one kind: files that
+  begin with different kinds exit with 2, and a row of the other kind inside
+  a file is invalid (`other_kind`).
+- A row stops at the first step that drops it: invalid, too short or too long
+  (`--min-chars`, `--max-chars`, both off by default), an exact duplicate, a
+  near duplicate. There is no language filter (`dropped_language` is 0).
+- An invalid row is counted, skipped and named, and the run goes on: raw
+  data often holds a few broken lines, and stopping at the first would leave
+  a folder of raw text unusable. When no row survives, exit 2 names the
+  invalid reasons with their counts, the first file and line, and the
+  expected shape. The reasons are `not_utf8`, `not_json`, `not_an_object`,
+  `unknown_shape`, `missing_field`, `not_text` (a field that is not a
+  string), `empty` (a blank prompt, instruction, response or document),
+  `bad_conversation`, `long_conversation` (chats of more than one exchange
+  are left out; `finetune` trains on one exchange), `other_kind`,
+  `broken_text` (`U+FFFD` replacement characters or control characters other
+  than tab, line feed, carriage return and form feed `\x0c`) and
+  `wrong_columns` (a CSV row with fewer or more fields than its header). A
+  blank line is not a row; `blank_lines` counts them.
+- Exact duplicates have the same XXH64 hash of their normalised text, as in
+  DataTrove 0.11.0's exact deduplication with `simplify_text`. Rows of a
+  prompt and a response are compared on the normalised prompt and normalised
+  response with a NUL boundary between them (the system prompt is left out,
+  and moving words across the prompt/response border never collapses two
+  rows) with only whitespace collapsed: case, punctuation, accents and
+  numbers count, as `x < y` and `x > y`, or `TRUE` and `True`, are different
+  answers. Documents are compared as DataTrove compares them, in lower case,
+  with punctuation made spaces, whitespace collapsed and accents removed
+  (`TextNormConfig(norm_numbers=False)`), keeping numbers. The first row of a
+  cluster is kept.
+- Near duplicates are found by MinHash with DataTrove 0.11.0's
+  `MinhashConfig()`: the normalised text is split into words as spaCy's blank
+  English tokenizer splits it (its prefix, suffix, infix, URL and
+  special-case rules, taken from spaCy 3.8.21), five words make a shingle,
+  hashed with XXH64, 112 permutations from numpy's `RandomState(1)` make 14
+  bands of 8, and rows that share a band are joined in DataTrove's order
+  (band by band, by band value, union by size); the first row of the first
+  pair wins a tie and is kept. A text of fewer than five words has no
+  shingle and is never a near duplicate. Plain documents keep exact DataTrove
+  rules. Whenever more than a fifth (`> 20%`) of rows are dropped as near
+  duplicates, stderr prints a warning with the count and one example pair.
+
+  For prompt and response rows, a boundary token separates prompt and
+  response shingles, and 5-word shingles appearing in 8 or more kept rows are
+  ignored so shared instructions, passages and boilerplate replies do not
+  merge unrelated rows. Candidate pairs merge only when their responses and
+  full texts each share a band, at most 1 word in 20 differs across the
+  aligned prompts and responses, and any change of more than 2 words in a
+  prompt or response spans at most a quarter of the differing middle after
+  stripping common prefix and suffix words. On purpose, a row that comes back
+  eight times or more, each time with another small change, cannot be told
+  from different rows behind one instruction and is kept. Two questions about
+  the same text that differ in only one or two words and have the same answer
+  count as near duplicates while fewer than eight rows share the text; the
+  warning shows such a pair.
+- The split is seeded and row-independent: the same input, settings and seed
+  give the same bytes in every file, with any valid `--threads` (default: all
+  available CPUs, refused above the worker limit). For two or more kept rows,
+  each row goes to the held-out file independently when its seeded hash falls
+  below `--eval-fraction`, so the held-out share stays close to
+  `--eval-fraction` and a row keeps its side whenever other rows are added or
+  removed. With a single kept row, `--eval-fraction` below 0.5 writes it to
+  training and 0.5 or above is refused; any run where no row lands on the
+  training side exits with 2 and writes nothing. Kept rows are written in
+  input order.
+- `dropped.jsonl` holds one line per row that was not written: `file`,
+  `line` (or `item` in a `.json` array), `reason` (an invalid reason,
+  `too_short`, `too_long`, `exact_duplicate` or `near_duplicate`), and for a
+  duplicate `duplicate_of`: for an exact duplicate the first row with the
+  same text (which a near duplicate can drop in turn), for a near duplicate
+  the row its cluster keeps, which is written. `report.json` holds the report
+  (`--json` prints it with `seconds` and `threads`). Nothing is written when
+  an output file exists already, and nothing is left behind on an error:
+  files are written under unique per-run temporary names and placed into
+  their final paths only after all four are complete, rolling back any placed
+  file if a later move fails.
+- Limits:
+  - Chats with more than one user/assistant exchange (`messages` longer than
+    one turn pair plus optional system message) are left out as
+    `long_conversation`.
+  - Near-duplicate detection uses spaCy's blank English word splitting, which
+    splits on spaces and punctuation; in scripts without spaces between words
+    such as Chinese, Japanese and Thai, only exact duplicates are found.
+  - There is no language filter (`dropped_language` is always `0`).
+  - A `.json` array is read into memory in full, and pass 1 keeps per-row
+    hashes, band keys and thread chunk buffers in memory (plus signatures for
+    near-duplicate candidates). On a dual-socket AMD EPYC 7513 host with 32
+    threads, single-file runs on 1/4, 1/2 and full English C4 shard-00000
+    (89,079, 178,158 and 356,317 documents, 821,282,490 bytes total) took
+    3.95 s, 7.10 s and 13.34 s with peak process-tree PSS of 333 MiB,
+    388 MiB and 441 MiB. On 32 files of that same 356,317-document shard with
+    32 threads/tasks across three alternating runs, `ferrotensor data` ran in
+    13.92 s, 14.10 s and 14.48 s (median 14.10 s; peak PSS 501, 596 and
+    452 MiB, median 501 MiB) against DataTrove 0.11.0 at 157.93 s, 160.44 s
+    and 156.96 s (median 157.93 s; peak PSS 3,576, 3,624 and 3,642 MiB,
+    median 3,624 MiB): 11.2x faster with 7.2x lower PSS, and zero cluster or
+    kept-row differences across all 353,817 usable documents (2/2 exact and
+    1,190/1,190 near-duplicate clusters, 3,330 near duplicates dropped).
 
 ## Fine-tune in one command: `finetune`
 

@@ -24,6 +24,7 @@ mod chat_tui;
 mod checkpointing;
 mod classify;
 mod csv_rows;
+mod dataprep;
 mod disk_room;
 mod dpo;
 mod eval_generate;
@@ -334,6 +335,9 @@ enum Command {
     /// Train a small byte-level Llama-style model from random weights on a
     /// text file, into a model directory that generate loads.
     Pretrain(Box<pretrain::PretrainArgs>),
+    /// Turn raw text files into a clean training file and a held-out file: invalid rows, rows
+    /// outside a length range, exact and near duplicates are dropped, and every row is counted.
+    Data(dataprep::PrepareArgs),
     /// Print how to run the kernel benchmarks.
     #[command(long_flag = "benchmark")]
     Benchmark,
@@ -1103,6 +1107,7 @@ fn main() {
         Command::Pack(args) => args.json,
         Command::Q4Report(args) => args.json,
         Command::Pretrain(args) => args.json,
+        Command::Data(args) => args.json,
         _ => false,
     };
     // `chat --json` writes one object per line, so its error is one line too.
@@ -1191,6 +1196,7 @@ fn run(command: Command, matches: &clap::ArgMatches, json: bool) -> Result<Exit>
         Command::Pack(args) => pack::run(args, json)?,
         Command::Q4Report(args) => q4_report::run(args, json)?,
         Command::Pretrain(args) => pollster::block_on(pretrain::run(*args))?,
+        Command::Data(args) => dataprep::run(args)?,
         Command::Monitor => ferrotensor_monitor::run().map_err(|e| format!("monitor: {e}"))?,
         Command::Benchmark => {
             println!(
