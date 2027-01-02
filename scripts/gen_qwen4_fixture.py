@@ -83,9 +83,13 @@ for run in range(2):
     for layer, array in rows.items():
         np.save(os.path.join(out, "ngram_rows_%d_layer%d.npy" % (run, layer)), array[0])
 
-# Byte-level tokenizer: the 256 byte symbols and no merges.
-vocab = {symbol: i for i, symbol in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+# Byte-level tokenizer: the byte symbols and no merges. The tags of the chat template, which the
+# server needs, stand in place of the last six symbols, since the vocabulary has 256 entries.
+tags = ["</think>", "<think>", "</tool_call>", "<tool_call>", "<|im_start|>", "<|im_end|>"]
+symbols = sorted(pre_tokenizers.ByteLevel.alphabet())[: -len(tags)]
+vocab = {symbol: i for i, symbol in enumerate(symbols + tags)}
 tokenizer = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+tokenizer.add_special_tokens(tags)
 tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
 tokenizer.decoder = decoders.ByteLevel()
 tokenizer.save(os.path.join(out, "tokenizer.json"))

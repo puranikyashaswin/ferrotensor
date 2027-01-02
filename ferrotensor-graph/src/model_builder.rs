@@ -99,9 +99,10 @@ pub use crate::family::Architecture;
 /// embedding, `full` every weight, `embed` (or `embedding`) the token
 /// embedding and the learned position embedding of GPT-2, `attn` (or `attention`) the attention or LFM2 attention
 /// blocks, `mlp` the MLPs (`mlp` in Llama blocks, `feed_forward` in LFM2),
-/// `head` the `lm_head`, `layers.N` the blocks of layer `N` and
-/// `layers.A-B` those of layers `A` to `B` inclusive. Any other key matches
-/// the names that contain it, such as `q_proj` or `norm`.
+/// `head` the `lm_head`, `layers` every block, `layers.N` the blocks of layer
+/// `N` and `layers.A-B` those of layers `A` to `B` inclusive, also where a
+/// checkpoint calls block `N` `h.N`. Any other key matches the names that
+/// contain it, such as `q_proj` or `norm`.
 pub fn module_matches(key: &str, name: &str) -> bool {
     let key = key.to_ascii_lowercase();
     if let Some(layers) = layer_range(&key) {
@@ -111,9 +112,10 @@ pub fn module_matches(key: &str, name: &str) -> bool {
         "all" => return !name.contains("embed_tokens"),
         "full" => return true,
         "embed" | "embedding" => &["embed_tokens", "embed_positions"],
-        "attn" | "attention" => &["self_attn"],
+        "attn" | "attention" => &["self_attn", "self_attention.", ".attention.", ".attn."],
         "mlp" => &[".mlp.", ".feed_forward.", ".fc1.", ".fc2."],
         "head" => &["lm_head"],
+        "layers" if layer_index(name).is_some() => return true,
         other => return name.contains(other),
     };
     parts.iter().any(|p| name.contains(p))
@@ -126,25 +128,19 @@ fn layer_range(key: &str) -> Option<RangeInclusive<usize>> {
     Some(first.parse().ok()?..=last.parse().ok()?)
 }
 
-/// The block index in a `...layers.N....` parameter name.
+/// The block index in a `...layers.N....` parameter name, or in the
+/// `...h.N....` of BLOOM, GPT-2 and GPT-Neo checkpoints.
 fn layer_index(name: &str) -> Option<usize> {
     let mut parts = name.split('.');
-    parts.find(|p| *p == "layers")?;
+    parts.find(|p| matches!(*p, "layers" | "h"))?;
     parts.next()?.parse().ok()
 }
 
-/// One more than the highest block index in `names` (`layers.N` or the
-/// GPT-2 style `h.N`), 0 when no name has one.
+/// One more than the highest block index in `names`, 0 when no name has one.
 fn stored_layers<'n>(names: impl Iterator<Item = &'n str>) -> usize {
     names
-        .filter_map(|name| {
-            let parts: Vec<&str> = name.split('.').collect();
-            parts
-                .windows(2)
-                .find(|pair| matches!(pair[0], "layers" | "h"))
-                .and_then(|pair| pair[1].parse::<usize>().ok())
-        })
-        .map(|index: usize| index.saturating_add(1))
+        .filter_map(layer_index)
+        .map(|index| index.saturating_add(1))
         .max()
         .unwrap_or(0)
 }
@@ -2607,6 +2603,41 @@ mod tests {
         );
         assert!(selected(&["v_proj"], &[]).is_empty());
         assert!(selected(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn layer_keys_know_blocks_that_a_checkpoint_calls_h() {
+        let names = |module: &str| -> Vec<String> {
+            let prefixes = ["transformer.h", "h"].into_iter();
+            prefixes
+                .flat_map(|h| (0..12).map(move |n| format!("{h}.{n}.{module}.weight")))
+                .collect()
+        };
+        for module in [
+            "self_attention.dense",
+            "mlp.dense_h_to_4h",
+            "attn.attention.q_proj",
+        ] {
+            let names = names(module);
+            let blocks = |key: &str| -> Vec<usize> {
+                let matching = (0..names.len()).filter(|&i| module_matches(key, &names[i]));
+                matching.map(|i| i % 12).collect()
+            };
+            assert_eq!(blocks("layers").len(), 24, "{module}");
+            assert_eq!(blocks("layers.3"), [3, 3], "{module}");
+            assert_eq!(blocks("layers.1"), [1, 1], "not 10 and 11: {module}");
+            assert_eq!(blocks("layers.1-2"), [1, 2, 1, 2], "{module}");
+        }
+        // Outside the blocks, and an `h` that no index follows.
+        for name in [
+            "transformer.word_embeddings_layernorm.weight",
+            "transformer.ln_f.weight",
+            "lm_head.weight",
+            "model.h.weight",
+        ] {
+            assert!(!module_matches("layers", name), "{name}");
+            assert!(!module_matches("layers.0-99", name), "{name}");
+        }
     }
 
     #[test]

@@ -642,11 +642,7 @@ pub fn search_finetune_plan(
         .checked_mul(train_args.grad_accum)
         .filter(|&n| n > 0)
         .ok_or_else(|| unmet("batch_size * grad_accum must be positive and fit in usize"))?;
-    let steps_per_epoch = dataset.len().div_ceil(effective_seqs).max(1);
-    let total_steps = train_args
-        .max_steps
-        .unwrap_or(steps_per_epoch * train_args.epochs.max(1))
-        .max(1);
+    let total_steps = crate::planned_steps(train_args, dataset.len(), effective_seqs, 0);
 
     let candidates = build_plan_candidates_for_engine(
         shape,
@@ -884,11 +880,7 @@ fn run_candidate_trial(
     }
 
     let micro_per_step = candidate.batch_size * candidate.grad_accum;
-    let steps_per_epoch = dataset.len().div_ceil(micro_per_step).max(1);
-    let total_steps = train_args
-        .max_steps
-        .unwrap_or(steps_per_epoch * train_args.epochs.max(1))
-        .max(1);
+    let total_steps = crate::planned_steps(train_args, dataset.len(), micro_per_step, 0);
     let optimizer =
         crate::build_training_optimizer(train_args, base.engine.clone(), &named_params, true)?;
     let mut trainer = crate::configure_trainer(

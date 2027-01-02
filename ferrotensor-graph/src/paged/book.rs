@@ -686,9 +686,20 @@ impl PageBook {
         let Some(worst) = worst else {
             return false;
         };
-        let kept = self.kept.swap_remove(worst);
-        self.release(&kept.places, kept.state.as_slice());
+        self.drop_kept(worst);
         true
+    }
+
+    fn drop_kept(&mut self, at: usize) {
+        let kept = self.kept.swap_remove(at);
+        self.release(&kept.places, kept.state.as_slice());
+    }
+
+    /// Drops what is kept with its state in `place`, which did not get there.
+    pub(super) fn forget_state(&mut self, place: u32) {
+        if let Some(at) = self.kept.iter().position(|kept| kept.state == Some(place)) {
+            self.drop_kept(at);
+        }
     }
 
     fn release(&mut self, places: &[Places], states: &[u32]) {

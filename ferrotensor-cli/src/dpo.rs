@@ -16,12 +16,15 @@ use ferrotensor_trainer::{Batch, DpoMeans, DpoStats, PreferencePair, StepStats};
 use std::time::Instant;
 
 /// One micro-batch of a training epoch: text examples for SFT and
-/// pretraining, preference pairs for DPO.
+/// pretraining, preference pairs for DPO. After the last of a run comes what
+/// is left of a window.
 pub enum Micro {
     /// A batch of padded text examples.
     Text(Box<Batch>),
     /// Preference pairs, as many as `--batch-size`.
     Pairs(Vec<PreferencePair>),
+    /// No more data: a window that it did not fill takes its step.
+    Rest,
 }
 
 /// The DPO keys of a JSON summary: the means over the last logged window

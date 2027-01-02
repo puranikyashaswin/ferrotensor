@@ -71,8 +71,9 @@ pub use calibrate::{
     CALIBRATION_SCHEMA_VERSION, INTERLEAVED_ROUNDS,
 };
 pub use context::{
-    gpu_stalled, record_gpu_stall, ContextError, HeldWork, WgpuContext, GPU_TIMEOUT_ENV,
-    PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV, UPLOAD_RELEASE_BYTES,
+    gpu_stalled, record_gpu_stall, ContextError, ErrorWatch, GpuFault, HeldWork, WgpuContext,
+    GPU_TIMEOUT_ENV, PASS_DISPATCHES_ENV, PENDING_OPS_ENV, UNIFORM_PARAMS_ENV,
+    UPLOAD_RELEASE_BYTES,
 };
 pub use device_profile::{CoopGeometry, DeviceProfile};
 pub use engine::with_fused_adamw;

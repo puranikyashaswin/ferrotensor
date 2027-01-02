@@ -1372,7 +1372,8 @@ pub(crate) async fn build_run(
     if flags.prefill_chunk() == 0 {
         return Err(unmet("--prefill-chunk must be at least 1"));
     }
-    let mut model = Qwen4Model::build(&ctx, config.clone(), source, options)?;
+    let built = ctx.catch_faults(|| Qwen4Model::build(&ctx, config.clone(), source, options));
+    let mut model = built??;
     qwen4_fast::report_pins(&ctx);
     // The records of a trace are steps of one token.
     model.set_trace((!flags.fast).then(|| trace.clone()));

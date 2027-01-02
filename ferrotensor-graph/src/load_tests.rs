@@ -18,6 +18,7 @@
 
 use crate::lfm::{Lfm2LayerOp, Lfm2Model};
 use crate::model_builder::Lfm2ModelBuilder;
+use crate::paged::{CacheLimits, Conversations, Part, Wanted};
 use ferrotensor_autograd::{AdamW, Tensor};
 use ferrotensor_backend::{ComputeEngine, DType, UnifiedTensor, WgpuContext};
 use ferrotensor_loader::{ModelLoader, WeightsContext};
@@ -914,6 +915,98 @@ fn fused_qkv_and_gate_up_checkpoint_matches_split_logits_bit_for_bit() {
         .lora
         .is_some());
     assert!(lora_model.layers[0].mlp.up_proj.lora.is_some());
+}
+
+/// The next tokens of two conversations that run side by side, and how many steps failed; a
+/// step that fails runs again.
+fn two_replies(gpu: &Gpu, model: &Lfm2Model) -> (Vec<Vec<u32>>, usize) {
+    let limits = CacheLimits {
+        bytes: 1 << 20,
+        context: 64,
+        chunk: 64,
+        dtype: DType::FP32,
+        max_states: None,
+    };
+    let mut cache = Conversations::new(model, &gpu.engine, limits).expect("cache");
+    let mut next = [vec![1, 2, 3], vec![4, 5, 6]];
+    let mut sequences = next
+        .each_ref()
+        .map(|prompt| cache.begin(&gpu.engine, prompt, 32).expect("room").sequence);
+    let (mut replies, mut failed) = (vec![Vec::new(); 2], 0);
+    while replies[0].len() < 16 && failed < 4 {
+        let ids = next.iter().zip(&mut sequences);
+        let mut parts: Vec<Part<'_>> = ids
+            .map(|(ids, sequence)| Part {
+                sequence,
+                ids,
+                logits: Wanted::Last,
+            })
+            .collect();
+        let ran = gpu.ctx.catch_faults(|| {
+            let logits = cache.run(model, &gpu.engine, &mut parts)?.ok_or("logits")?;
+            pollster::block_on(logits.data.to_vec(&gpu.ctx)).map_err(|e| e.to_string())
+        });
+        let Ok(Ok(logits)) = ran else {
+            gpu.ctx.pool.clear();
+            failed += 1;
+            continue;
+        };
+        for (i, row) in logits.chunks(VOCAB).enumerate() {
+            cache.advance(&mut sequences[i], &next[i]).expect("ran");
+            let best = (0..VOCAB).max_by(|&a, &b| row[a].total_cmp(&row[b]));
+            next[i] = vec![best.expect("a token") as u32];
+            replies[i].push(next[i][0]);
+        }
+    }
+    (replies, failed)
+}
+
+/// The copies are kept, so they must not go to the GPU with a step that it may drop.
+#[test]
+#[ignore = "needs a GPU"]
+fn copies_of_joined_weights_outlive_the_step_that_made_them() {
+    let (gpu, dir) = (gpu(), TempDir::new("lost_copies"));
+    write_checkpoint_with(&dir.0, Dtype::F32, true, finite_f32_bytes);
+    let model = || {
+        let (mut model, _weights) = build(&gpu, &dir.0, true);
+        assert_eq!(model.enable_fused_decode(&gpu.engine), Ok((1, 1)));
+        model
+    };
+    let (replies, _) = two_replies(&gpu, &model());
+    let (ctx, model) = (&gpu.ctx, model());
+    let step = ctx.catch_faults(|| {
+        let Lfm2LayerOp::Attention(attention) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        let copies = attention.fused.decode.try_restored(ctx);
+        assert!(copies.expect("copies").is_some());
+        let too_large = ctx.device.limits().max_buffer_size as usize / 4 + 1024;
+        let refused = UnifiedTensor::empty_unpooled(ctx, &[too_large], DType::FP32);
+        let out = UnifiedTensor::empty(ctx, &[1]);
+        ctx.copy_buffer_range(refused.buffer(), 0, out.buffer(), 0, 4);
+        ctx.flush();
+    });
+    assert!(step.is_err());
+    assert_eq!(two_replies(&gpu, &model), (replies, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn copies_of_joined_weights_that_are_refused_are_made_again() {
+    let (gpu, dir) = (gpu(), TempDir::new("refused_copies"));
+    write_checkpoint_with(&dir.0, Dtype::F32, true, finite_f32_bytes);
+    let model = || {
+        let (mut model, _weights) = build(&gpu, &dir.0, true);
+        assert_eq!(model.enable_fused_decode(&gpu.engine), Ok((1, 1)));
+        model
+    };
+    let (replies, _) = two_replies(&gpu, &model());
+    let refused = model();
+    let Lfm2LayerOp::Attention(attention) = &refused.layers[0].op else {
+        panic!("a layer without attention");
+    };
+    attention.fused.decode.refuse_copy.set(true);
+    assert_eq!(two_replies(&gpu, &refused), (replies, 1));
 }
 
 #[test]

@@ -19,7 +19,7 @@ use super::{
 use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
 use crate::reply_text::stable_tail;
 use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, ErrorWatch, GpuFault, WgpuContext};
 use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
 use ferrotensor_loader::chat_template::{CallSyntax, ToolForm, CALL_CLOSE, CALL_OPEN};
 use ferrotensor_loader::{Sampler, Tokenizer};
@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io;
 use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -188,79 +189,73 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
 /// otherwise.
 pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListener) -> Result<()> {
     validate_args(&args)?;
-    let config = qwen4_run::load_config(&input)?;
-    let tokenizer = qwen4_run::load_tokenizer(&input)?;
-    let chat = qwen4_run::chat_ids(&tokenizer)?;
-    let tags = CallTags {
-        open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
-        close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
-    };
-    // The whole conversation shares one sequence of at most `--context`
-    // tokens.
-    let positions = args.qwen4.context;
-    let Run {
-        ctx,
-        engine,
-        model,
-        watcher,
-        trace,
-        ..
-    } = build_run(
-        &input,
-        &config,
-        positions,
-        &args.qwen4,
-        !args.model.f32_weights,
-        None,
-        false,
-    )
-    .await?;
-    let cache = match &args.prompt_cache {
-        Some(dir) => Some(PromptCache::new(
-            dir.clone(),
-            cache_tag(&input, &args, &config)?,
-            args.prompt_cache_files,
-            args.prompt_cache_gb,
-        )),
-        None => None,
-    };
     let name = match &input {
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
+    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
     let addr = listener.local_addr()?;
-    let (shared, jobs, acceptor) = start_listener(listener, name, defaults, None)?;
+    let (_, jobs, acceptor) = start_listener(listener, name.clone(), defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
     eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
-    let mut backend = Backend {
-        ctx,
-        engine,
-        model,
-        watcher,
-        _trace: trace,
-        tokenizer,
-        chat,
-        tags,
-        eos: config.eos,
-        positions,
-        prefill_chunk: args.qwen4.prefill_chunk(),
-        history: Vec::new(),
-        owes_closing: false,
-        cache,
-        cache_min: args.prompt_cache_min_tokens,
-        ids: IdGenerator::new(shared.name.clone()),
-        timeout: Duration::from_secs(args.request_timeout),
-    };
     while let Ok(job) = jobs.recv() {
-        backend.answer(job);
+        if backend.is_none() {
+            backend = load_again(&args, &input, &name)?;
+        }
+        backend = match backend {
+            Some(loaded) => loaded.serve_one(&args, &input, job).await?,
+            None => {
+                refuse(job);
+                None
+            }
+        };
     }
     acceptor
         .join()
         .map_err(|_| "the listener thread panicked")?;
     Ok(())
+}
+
+/// Loads the model after the GPU refused work for it; `None` when it refuses memory again.
+///
+/// # Errors
+/// The loading errors that have another reason.
+fn load_again(args: &ServeArgs, input: &Qwen4Input, name: &str) -> Result<Option<Backend>> {
+    let no_memory = |why: &str| {
+        let refused = why.contains("Not enough memory") || why.contains("Out of Memory");
+        if refused {
+            log::error!("cannot load the model again yet: {why}");
+        }
+        refused
+    };
+    let load = || pollster::block_on(Backend::load(args, input, name));
+    // wgpu panics on a refusal that nothing watches, and the device to watch is made in there.
+    match catch_unwind(AssertUnwindSafe(load)) {
+        Ok(Ok(backend)) => Ok(Some(backend)),
+        Ok(Err(e)) if no_memory(&e.to_string()) => Ok(None),
+        Ok(Err(e)) => Err(e),
+        Err(panic)
+            if panic
+                .downcast_ref::<String>()
+                .is_some_and(|why| no_memory(why)) =>
+        {
+            Ok(None)
+        }
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// Answers a request that came while there is no memory for the model.
+fn refuse(job: Job) {
+    let error = ApiError::new(503, "the GPU has no memory for the model now; try again");
+    if let Some(mut socket) = JobSocket::accept(job.stream) {
+        if let Err(e) = send_api_error(socket.stream_mut(), &error) {
+            log::debug!("the client did not take the reply: {e}");
+        }
+    }
 }
 
 /// The loaded model and the tokens it has run.
@@ -289,6 +284,10 @@ struct Backend {
     cache_min: usize,
     ids: IdGenerator,
     timeout: Duration,
+    /// The errors of the GPU since the last look.
+    errors: ErrorWatch,
+    /// Why the GPU refused work of the last reply, or that it is lost.
+    refused: Option<String>,
 }
 
 /// What a reply did, for the log line and the usage numbers.
@@ -303,15 +302,98 @@ struct Generated {
 }
 
 impl Backend {
+    async fn load(args: &ServeArgs, input: &Qwen4Input, name: &str) -> Result<Self> {
+        let config = qwen4_run::load_config(input)?;
+        let tokenizer = qwen4_run::load_tokenizer(input)?;
+        let chat = qwen4_run::chat_ids(&tokenizer)?;
+        let tags = CallTags {
+            open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
+            close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
+        };
+        // The whole conversation shares one sequence of at most `--context`
+        // tokens.
+        let positions = args.qwen4.context;
+        let Run {
+            ctx,
+            engine,
+            model,
+            watcher,
+            trace,
+            ..
+        } = build_run(
+            input,
+            &config,
+            positions,
+            &args.qwen4,
+            !args.model.f32_weights,
+            None,
+            false,
+        )
+        .await?;
+        let cache = match &args.prompt_cache {
+            Some(dir) => Some(PromptCache::new(
+                dir.clone(),
+                cache_tag(input, args, &config)?,
+                args.prompt_cache_files,
+                args.prompt_cache_gb,
+            )),
+            None => None,
+        };
+        Ok(Self {
+            errors: ctx.watch_errors(),
+            ctx,
+            engine,
+            model,
+            watcher,
+            _trace: trace,
+            tokenizer,
+            chat,
+            tags,
+            eos: config.eos,
+            positions,
+            prefill_chunk: args.qwen4.prefill_chunk(),
+            history: Vec::new(),
+            owes_closing: false,
+            cache,
+            cache_min: args.prompt_cache_min_tokens,
+            ids: IdGenerator::new(name.to_owned()),
+            timeout: Duration::from_secs(args.request_timeout),
+            refused: None,
+        })
+    }
+
+    /// Answers one request. When the GPU refused work for it the model is loaded anew, because its
+    /// states, expert slots and buffers may hold part of a step; `None` when there is no memory
+    /// for that either. A lost device is an error.
+    async fn serve_one(
+        mut self,
+        args: &ServeArgs,
+        input: &Qwen4Input,
+        job: Job,
+    ) -> Result<Option<Self>> {
+        let Some(why) = self.answer(job) else {
+            return Ok(Some(self));
+        };
+        if !super::many::device_alive(&self.ctx) {
+            return Err(why.into());
+        }
+        let name = self.ids.model.clone();
+        drop(self);
+        load_again(args, input, &name)
+    }
+
     /// Answers one request on its connection, closes the connection, then
-    /// runs the closing tokens of the reply into the model state.
-    fn answer(&mut self, job: Job) {
+    /// runs the closing tokens of the reply into the model state. Returns why the GPU
+    /// refused work for it.
+    fn answer(&mut self, job: Job) -> Option<String> {
         if let Some(mut socket) = JobSocket::accept(job.stream) {
             if let Err(e) = self.reply(&job.request, socket.stream_mut()) {
                 log::debug!("the client did not take the reply: {e}");
             }
         }
         self.close_turn();
+        let fault = self.errors.read().err();
+        self.refused.take().or(fault.map(|fault| fault.message))
     }
 
     /// The model state after an error: empty.
@@ -495,6 +577,8 @@ impl Backend {
                 PREFILL_SLICE
             };
             let chunk = &ids[at..(at + width).min(stop)];
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx, &self.engine);
             // Only the end of the prompt needs logits; the chunks before it
             // run for their state.
             if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
@@ -512,6 +596,8 @@ impl Backend {
             at += chunk.len();
             self.watcher
                 .after_tokens(&self.ctx, &mut self.model, chunk.len(), false)?;
+            // Before the state goes into a file and a token of it to the client.
+            self.errors.read()?;
             if Some(at) == save_at {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);
@@ -563,11 +649,14 @@ impl Backend {
             if cancelled || run.timed_out || run.client_gone {
                 break;
             }
+            #[cfg(test)]
+            super::refuse_when_due(&self.ctx, &self.engine);
             // Every token is stepped, the last one too, so that the state
             // holds the whole reply when the turn ends.
             logits = self.model.step(&self.ctx, &self.engine, next)?;
             self.history.push(next);
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
+            self.errors.read()?;
         }
         let text = self.decode_reply(&reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
@@ -593,6 +682,10 @@ impl Backend {
         let run = match self.generate(&ids, max_new, deadline, &mut out) {
             Ok(run) => run,
             Err(e) => {
+                let refused = e.is::<GpuFault>() || self.errors.read().is_err();
+                if refused || !super::many::device_alive(&self.ctx) {
+                    self.refused = Some(e.to_string());
+                }
                 self.reset_state();
                 return out.fail(e.as_ref(), false, true);
             }
@@ -633,6 +726,64 @@ mod tests {
             seed: None,
             template: Template::Qwen4,
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_refused_allocation_answers_one_request_with_500_and_leaves_nothing() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let states = std::env::temp_dir().join(format!("ft-states-{}", std::process::id()));
+        let files = || std::fs::read_dir(&states).map_or(0, Iterator::count);
+        let flags = [
+            "--prompt-cache-min-tokens",
+            "1",
+            "--expert-slots",
+            "4",
+            "--prefill-chunk",
+            "64",
+        ];
+        let mut args = super::super::tests::serve_args(&flags);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        args.prompt_cache = Some(states.clone());
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        let mut backend = Some(pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap());
+        // The answer, and how many experts the first layer then holds.
+        let mut hello = |step| {
+            let body = br#"{"messages":[{"role":"system","content":"Be short."},{"role":"user","content":"hi"}],"max_tokens":9,"temperature":0}"#;
+            let request = ChatRequest::parse(body, &defaults()).unwrap();
+            let answer = super::super::tests::ask(step, request, |job| {
+                let served = backend.take().unwrap().serve_one(&args, &input, job);
+                backend = pollster::block_on(served).unwrap();
+            });
+            (
+                answer,
+                backend.as_ref().unwrap().model.resident_experts(0).len(),
+            )
+        };
+        let (good, experts) = hello(0);
+        assert!(good.0 == 200 && !good.1.is_empty() && experts > 0);
+        std::fs::remove_dir_all(&states).unwrap();
+        // In the piece of the prompt whose state is saved, then in the step after the first word,
+        // which has one piece of the prompt in front of it.
+        let (refused, experts) = hello(1);
+        assert_eq!((refused.0, experts, files()), (500, 0, 0));
+        assert_eq!((hello(0).0, files()), (good.clone(), 1));
+        assert_eq!((hello(2).0 .0, hello(0).0), (500, good));
+        std::fs::remove_dir_all(&states).unwrap();
+    }
+
+    #[test]
+    fn a_request_without_a_model_gets_a_503_and_a_missing_file_ends_the_server() {
+        let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let request = ChatRequest::parse(body, &defaults()).unwrap();
+        let (status, said) = super::super::tests::ask(0, request, refuse);
+        assert!(status == 503 && said.contains("no memory"), "{said}");
+        let args = super::super::tests::serve_args(&[]);
+        let input = Qwen4Input::Dir("no/such/model".into());
+        assert!(load_again(&args, &input, "tiny").is_err());
     }
 
     #[test]

@@ -253,7 +253,7 @@ impl UnifiedTensor {
         // A queue write runs before commands not yet submitted, so submit
         // them first: ops recorded earlier must see the old contents.
         context.flush();
-        context.queue.write_buffer(self.buffer(), 0, data);
+        context.write_buffer(self.buffer(), 0, data);
         context.note_upload(data.len() as u64);
     }
 }
