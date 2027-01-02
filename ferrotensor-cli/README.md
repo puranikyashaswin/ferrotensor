@@ -295,12 +295,15 @@ norms and the LoRA adapters stay f32.
 `train` and `finetune`, but for `--task dpo`, send the matmuls against 4-bit
 and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
 matrices, on a device that runs the cooperative-matrix kernels (below) with
-16x16 matrices. `eval` does so with 4-bit weights, for the loss of text and for
-choices. The decoded weight and the input are then rounded to f16 and the sums
-are f32, so the outputs differ from the kernels above by that rounding.
-`FERROTENSOR_COOP_QUANT=1` does the same in every command, and
-`FERROTENSOR_COOP_QUANT=0` in none. The first use on a machine checks these
-kernels against the f32 ones, once, which takes some seconds.
+16x16 matrices. `eval`, `generate`, `chat` and `serve` do so with 4-bit weights,
+but for `eval --task dpo`. The decoded weight and the input are then rounded to
+f16 and the sums are f32, so the outputs differ from the kernels above by that
+rounding, and a greedy reply can take another word once in a while. A pass with
+a value that f16 cannot hold runs again on the kernels above, which then stay in
+use. `FERROTENSOR_COOP_QUANT=1` sends both kinds of weights there in every
+command, and `FERROTENSOR_COOP_QUANT=0` in none. The first use on a machine
+checks these kernels against the f32 ones, once, which takes some seconds;
+`serve` does it before it listens.
 
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from

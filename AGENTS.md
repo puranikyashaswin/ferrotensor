@@ -573,8 +573,9 @@ autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset they
 run lazily on the first quantized cooperative dispatch, after a command
-(`train`, `finetune`, `eval`) or a library caller has opted in via
-`ComputeEngine::enable_inference_coop_quant`. A failure there
+(`set_up` in `ferrotensor-cli/src/main.rs` says which) or a library caller has
+opted in via `ComputeEngine::enable_inference_coop_quant`; `serve` runs them
+before it listens (`ComputeEngine::check_coop_quant`). A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
 on that driver skip them without a recheck.
@@ -594,9 +595,9 @@ running quantized/MoE checks if the first-use check refused them) and reports
 each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
-too. On a card with 16x16 matrices `train` and `finetune` send them there, but
-for `--task dpo`, and with 4-bit weights `eval` too, for the loss of text and
-for choices. Elsewhere they are off by default: `FERROTENSOR_COOP_QUANT=1`,
+too. On a card with 16x16 matrices `train` and `finetune` send them there, and
+with 4-bit weights `eval`, `generate`, `chat` and `serve` too, all but for
+`--task dpo`. Elsewhere, and for `qwen4_moe` models, they are off by default: `FERROTENSOR_COOP_QUANT=1`,
 read once when the engine is built, turns them on in every command, and any
 other value but an empty one keeps them off in every command. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
