@@ -945,6 +945,19 @@ mod tests {
         pollster::block_on(run)
     }
 
+    /// A run loses no step to its loss scale. But no scale helps the activations of a last norm of
+    /// 1e15 where a product of them runs on cooperative matrices, in f16: such a run leaves those
+    /// after that many steps.
+    fn assert_lost_steps(scaler: &crate::LossScalerRecord) {
+        let left = u64::from(ferrotensor_trainer::COOP_FALLBACK_SKIPS);
+        let lost = scaler.skipped_steps;
+        assert!(
+            lost == 0 || lost == left && scaler.f16_overflows > 0,
+            "{lost} steps lost, {} overflows",
+            scaler.f16_overflows
+        );
+    }
+
     /// Three sequences in one window of 8.
     const ONE_WINDOW: [&str; 6] = [
         "--max-samples",
@@ -955,18 +968,17 @@ mod tests {
         "1",
     ];
 
-    /// Gradients past the range of f32 at the first loss scales: a run whose
-    /// only window was skipped for them goes over its rows again at the lower
-    /// scale, until it has taken its step.
+    /// Gradients past the range of f32 at the first loss scales: a run of one
+    /// window takes its step at a lower scale.
     #[test]
     #[ignore = "needs a GPU"]
-    fn a_run_whose_only_step_was_skipped_by_the_loss_scaler_takes_it_again() {
+    fn a_run_whose_only_step_overflows_takes_it_at_a_lower_loss_scale() {
         let fixture = Fixture::new("scaled");
         let summary = train_scaled(&fixture, 1e15, &ONE_WINDOW, &Preemption::default());
         let summary = summary.unwrap();
         assert_eq!(summary.steps, 1);
         let scaler = summary.loss_scaler.expect("a loss scaler");
-        assert!(scaler.skipped_steps > 0, "no step was skipped");
+        assert_lost_steps(&scaler);
         assert!(scaler.scale < 65536.0);
     }
 
@@ -989,13 +1001,12 @@ mod tests {
         assert_eq!(left.count(), 0);
     }
 
-    /// A skipped step is not made up for in a run of whole epochs, so its last
-    /// step comes before the planned one. It is still the last: the held-out
-    /// loss after it is measured once, and a signal that comes with it finds a
-    /// finished run.
+    /// A run of whole epochs whose first step overflows takes the planned
+    /// steps: the held-out loss after the last one is measured once, and a
+    /// signal that comes with it finds a finished run.
     #[test]
     #[ignore = "needs a GPU"]
-    fn the_last_step_after_a_skipped_one_ends_the_run() {
+    fn the_last_step_after_an_overflow_ends_the_run() {
         let fixture = Fixture::new("last-after-skip");
         let held_out = fixture.path("rising.bin");
         let extra = [
@@ -1015,8 +1026,9 @@ mod tests {
             ..Preemption::default()
         };
         let summary = train_scaled(&fixture, 1e15, &extra, &with_last).unwrap();
-        let skipped = summary.loss_scaler.expect("a loss scaler").skipped_steps as usize;
-        assert!(skipped > 0 && summary.steps + skipped == 16, "{skipped}");
+        let scaler = summary.loss_scaler.expect("a loss scaler");
+        assert_lost_steps(&scaler);
+        assert_eq!(summary.steps + scaler.skipped_steps as usize, 16);
         let log = std::fs::read_to_string(Path::new(&fixture.path("out")).join("metrics.jsonl"));
         let last = format!("\"step\":{}}}", summary.steps);
         let log = log.unwrap();

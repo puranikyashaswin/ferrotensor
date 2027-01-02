@@ -1415,6 +1415,7 @@ mod tests {
                 found_overflow: false,
                 enabled: true,
                 skipped_steps: 2,
+                reruns: 1,
             }),
             keep_best: Some(KeepBestState {
                 best_step: Some(20),
