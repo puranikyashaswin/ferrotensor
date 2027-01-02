@@ -251,6 +251,38 @@ fn an_f16_overflow_in_the_prompt_reruns_it_on_the_f32_kernels() {
     assert!(!text(&calm.stderr).contains("f16 range"));
 }
 
+/// Without a cache every token of a reply takes a pass over the whole text. The prompt is one
+/// token, whose pass is too short for the kernels, so the first that can overflow writes a token.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_f16_overflow_in_a_token_pass_without_a_cache_reruns_it_on_the_f32_kernels() {
+    let cache = common::TempDir::new("coop-overflow-no-cache");
+    if !runs_by_default(
+        "an_f16_overflow_in_a_token_pass_without_a_cache_reruns_it_on_the_f32_kernels",
+        cache.path(),
+    ) {
+        return;
+    }
+    let model = model_dir("coop-no-cache-model", 1.0e5);
+    let run = |policy| {
+        let mut args = vec!["generate", "--model", s(model.path()), "--raw"];
+        args.extend(["--prompt", "w4", "--max-new-tokens", "6"]);
+        args.extend(["--temperature", "0", "--no-kv-cache", "--json"]);
+        json(&ferrotensor(&args, policy, cache.path()))
+    };
+    let (guarded, scalar) = (run(None), run(Some("0")));
+    assert_eq!(guarded["prompt_tokens"], 1, "{guarded}");
+    assert!(
+        guarded["f16_overflows"].as_u64() > Some(0),
+        "a pass of two rows should overflow f16: {guarded}"
+    );
+    assert_eq!(scalar["f16_overflows"], 0, "{scalar}");
+    assert_eq!(
+        guarded["text"], scalar["text"],
+        "the rerun gives the f32 result"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn eval_reports_f16_overflows_and_matches_the_f32_run() {
