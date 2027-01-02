@@ -7,6 +7,7 @@
 //! in it. The sampler thus sees the logits of the loop of single steps in the
 //! same order, one draw for each token, also with a temperature.
 
+use crate::qwen4_run::overflowed;
 use crate::Result;
 use ferrotensor_backend::{ComputeEngine, WgpuContext};
 use ferrotensor_graph::qwen4::Qwen4Model;
@@ -303,7 +304,14 @@ impl RowLoop<'_> {
             let mut pass = vec![ids[ids.len() - 1]];
             pass.extend(&guesses);
             let (start, wait) = (Instant::now(), self.ctx.gpu_wait_time());
-            let logits = model.wide_step(self.ctx, self.engine, &pass)?;
+            let logits = loop {
+                let scope = self.engine.begin_coop_overflow_scope(self.ctx);
+                let logits = model.wide_step(self.ctx, self.engine, &pass)?;
+                if !overflowed(self.ctx, self.engine, scope)? {
+                    break logits;
+                }
+                model.keep_rows(self.ctx, self.engine, 0)?;
+            };
             pass_time += start.elapsed();
             pass_gpu_wait += self.ctx.gpu_wait_time().saturating_sub(wait);
             let mut kept = 0;
