@@ -1181,6 +1181,7 @@ mod tests {
         engine.set_flash_coop(false);
         assert!(!engine.flash_coop_active());
         assert!(engine.should_check_flash_coop());
+        assert_eq!(engine.flash_heads_to_check(), [64, 128]);
     }
 
     /// One wrong factor in the gradients of one head size: the check finds it although a file of
