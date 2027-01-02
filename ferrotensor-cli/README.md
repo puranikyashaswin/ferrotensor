@@ -2087,6 +2087,13 @@ while it waited in the queue is skipped. A client that closes only its sending
 side after the request counts as gone too, so keep the connection open until the
 answer arrives (`curl` does).
 
+With `--q4-weights` on a GPU with 16x16 cooperative matrices, the same request
+can get another text on a second run while several clients write, also at
+temperature 0: the rounding of a step depends on how many conversations share
+it, and where two tokens are nearly tied the other one can win.
+`FERROTENSOR_COOP_QUANT=0` keeps the f32 kernels, which are slower with several
+clients.
+
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous
 cache and the model's heads do not have 64 values. What the pages would read again

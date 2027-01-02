@@ -722,13 +722,7 @@ fn ask(
     set: &[(&str, &str)],
     checks: bool,
 ) -> (String, String) {
-    let environment = |command: &mut Command| {
-        command
-            .env("FERROTENSOR_AUTOTUNE_CACHE", cache.join("autotune.txt"))
-            .env_remove(EXPERIMENTAL)
-            .env_remove("FERROTENSOR_COOP_QUANT")
-            .envs(set.iter().copied());
-    };
+    let environment = |command: &mut Command| choose(command, cache, set);
     let prompt = long_prompt();
     let run = |args: &[&str], key: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ferrotensor"));
@@ -753,14 +747,28 @@ fn ask(
             let server = common::Server::start_with(model, &[flags, bits].concat(), environment);
             let checked = cache.join("coop-quant-check.txt").exists();
             assert_eq!(checked, checks, "{ask:?}: {}", server.log);
-            let body = serde_json::json!({ "messages": [{ "role": "user", "content": prompt }] });
-            let path = "/v1/chat/completions";
-            let (status, body) = common::http_post(&server.addr, path, &body.to_string());
-            assert_eq!(status, 200, "{ask:?}: {body}");
-            let reply = &common::json_body(&body)["choices"][0]["message"]["content"];
-            (reply.as_str().expect("a reply").to_owned(), server.stop())
+            (served_reply(&server.addr, &prompt, 4), server.stop())
         }
     }
+}
+
+/// Gives `command` the environment `set`, and the kernels their verdicts in `cache`.
+fn choose(command: &mut Command, cache: &Path, set: &[(&str, &str)]) {
+    command
+        .env("FERROTENSOR_AUTOTUNE_CACHE", cache.join("autotune.txt"))
+        .env_remove(EXPERIMENTAL)
+        .env_remove("FERROTENSOR_COOP_QUANT")
+        .envs(set.iter().copied());
+}
+
+/// The greedy reply of the server at `addr` to one message.
+fn served_reply(addr: &str, message: &str, tokens: usize) -> String {
+    let messages = [serde_json::json!({ "role": "user", "content": message })];
+    let body = serde_json::json!({ "messages": messages, "max_tokens": tokens });
+    let (status, body) = common::http_post(addr, "/v1/chat/completions", &body.to_string());
+    assert_eq!(status, 200, "{body}");
+    let reply = &common::json_body(&body)["choices"][0]["message"]["content"];
+    reply.as_str().expect("a reply").to_owned()
 }
 
 /// A model of [`model_dir`] with a chat template.
@@ -824,6 +832,63 @@ fn an_f16_overflow_on_4_bit_weights_gives_the_reply_of_the_f32_kernels() {
         let (want, log) = ask(asked, scalar.path(), &set("0"), false);
         assert!(!overflowed(&log), "{way:?} on the f32 kernels: {log}");
         assert_eq!(reply, want, "{way:?}");
+    }
+}
+
+/// Three clients that ask at the same moment get the replies that each gets alone on the f32
+/// kernels, also where values leave f16. That their steps are shared is what
+/// `clients_in_one_step_on_4_bit_weights_get_their_own_replies` counts.
+#[test]
+#[ignore = "needs a GPU"]
+fn clients_at_once_on_4_bit_weights_get_their_own_replies() {
+    let name = "clients_at_once_on_4_bit_weights_get_their_own_replies";
+    let cache = common::TempDir::new("coop-clients");
+    if !runs_16x16_by_default(name, cache.path()) {
+        return;
+    }
+    let flags = ["--vram-mib", "4096", "--cache-gb", "100"];
+    // With norm weights of 1 this model says the same to everybody.
+    for (norm, overflows) in [(30.0, false), (1.0e5, true)] {
+        let model = chat_model_dir("coop-clients-model", norm);
+        let serve = |quant| {
+            let set = [
+                ("FERROTENSOR_FLASH_COOP", "0"),
+                ("FERROTENSOR_COOP_QUANT", quant),
+            ];
+            let environment = |command: &mut Command| choose(command, cache.path(), &set);
+            common::Server::start_with(
+                model.path(),
+                &[&flags[..], &FOUR_BITS].concat(),
+                environment,
+            )
+        };
+        let messages = [5, 17, 29].map(|first| {
+            let words: Vec<String> = (first..first + 24).map(|i| format!("w{i}")).collect();
+            words.join(" ")
+        });
+        let scalar = serve("0");
+        let alone = messages
+            .each_ref()
+            .map(|message| served_reply(&scalar.addr, message, 32));
+        scalar.stop();
+        let different = alone[0] != alone[1] && alone[1] != alone[2] && alone[0] != alone[2];
+        assert!(different, "{alone:?}");
+        let server = serve("");
+        let start = std::sync::Barrier::new(messages.len());
+        let together = std::thread::scope(|scope| {
+            let clients = messages.each_ref().map(|message| {
+                let (start, addr) = (&start, &server.addr);
+                scope.spawn(move || {
+                    start.wait();
+                    served_reply(addr, message, 32)
+                })
+            });
+            clients.map(|client| client.join().expect("a client"))
+        });
+        let log = server.stop();
+        assert_eq!(together, alone, "norm {norm}");
+        let warned = log.contains("f16 overflow in cooperative");
+        assert_eq!(warned, overflows, "norm {norm}: {log}");
     }
 }
 

@@ -1308,8 +1308,7 @@ pub(crate) async fn build_run(
     // while the last ones are read.
     let _loading = ctx.hold_pins();
     // Products with 4-bit weights stay off the cooperative matrices here, unlike in `set_up`: on
-    // them fewer tokens of the released model are those of the reference, 4,222 of 4,600 and not
-    // 4,468.
+    // them fewer tokens of the released model are those of the reference.
     let engine = ComputeEngine::new(&ctx);
     eprintln!("device: {}", ctx.adapter_info());
     let kv = kv_cost(config, positions);

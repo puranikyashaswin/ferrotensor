@@ -649,13 +649,14 @@ mod tests {
             panic!("expected chat command");
         };
         let lane = pollster::block_on(load_plain_lane(&args)).expect("load the lane");
-        let engine = &lane.base.engine;
-        let takes = match std::env::var("FERROTENSOR_COOP_QUANT").as_deref() {
-            Err(_) | Ok("") => engine.coop_weight_gradient_active(),
-            Ok(forced) => engine.coop_matmul_active() && forced == "1",
-        };
-        assert_eq!(engine.coop_quant_active(), takes);
         std::fs::remove_dir_all(&dir).expect("remove the model");
+        let engine = &lane.base.engine;
+        if !engine.coop_weight_gradient_active() {
+            eprintln!("skipping: this device has no 16x16 cooperative matrices, or they are off");
+            return;
+        }
+        let quant = std::env::var("FERROTENSOR_COOP_QUANT").unwrap_or_default();
+        assert_eq!(engine.coop_quant_active(), matches!(quant.trim(), "" | "1"));
     }
 
     #[test]
