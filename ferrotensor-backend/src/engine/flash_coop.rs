@@ -285,12 +285,14 @@ impl FlashCoop {
         written && flash_coop_gen::workgroup_bytes(self.frag, rows, head_dim) <= self.room
     }
 
-    /// Whether the kernels for `size` may run: they are there, and neither the first-use check
-    /// nor a calibration speaks against them.
-    fn usable(&self, (rows, head_dim): (u32, u32)) -> bool {
-        self.has_kernels((rows, head_dim))
-            && !self.refused(head_dim).load(Relaxed)
-            && !(head_dim == 64 && self.calibration_forbids(rows))
+    /// Whether the kernels for `size` are there and no calibration speaks against them.
+    fn to_check(&self, (rows, head_dim): (u32, u32)) -> bool {
+        self.has_kernels((rows, head_dim)) && !(head_dim == 64 && self.calibration_forbids(rows))
+    }
+
+    /// Whether the kernels for `size` may run: the first-use check did not find them wrong either.
+    fn usable(&self, size: (u32, u32)) -> bool {
+        self.to_check(size) && !self.refused(size.1).load(Relaxed)
     }
 
     /// Whether the first-use check found the kernels for heads of `head_dim` values wrong.
@@ -298,10 +300,11 @@ impl FlashCoop {
         &self.refused[usize::from(head_dim > 64)]
     }
 
-    /// The head sizes that calls of this device can have on these kernels, if their check passes.
+    /// The head sizes that calls of this device can have on these kernels, if their check passes:
+    /// those of which one number of rows at least can run.
     pub(super) fn head_sizes(&self) -> Vec<u32> {
         let mut sizes = vec![64, 128];
-        sizes.retain(|&d| self.has_kernels((NARROW, d)) && self.allows_heads_of(d));
+        sizes.retain(|&d| self.to_check((NARROW, d)) || self.to_check((WIDE, d)));
         sizes
     }
 
@@ -1162,6 +1165,18 @@ mod tests {
         assert_eq!(flash.rows(shape(1, 32, 512)), 32);
         flash.rows.store(64, super::Relaxed);
         assert_eq!(flash.rows(shape(1, 32, 512)), 64);
+    }
+
+    /// 64 rows do not fit here and 32 were found wrong, so no call of heads of 64 takes the
+    /// kernels. A check of them would find that they did not run and keep that as a failure.
+    #[test]
+    fn heads_that_no_kernel_takes_are_not_checked() {
+        let mut cal = crate::calibrate::HardwareCalibration::test_stub();
+        cal.attention_fusion.flash_coop_wrong_rows = vec![32];
+        let mut flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, Some(&cal));
+        assert_eq!(flash.head_sizes(), [64, 128]);
+        flash.room = 40 * 1024;
+        assert!(flash.head_sizes().is_empty());
     }
 
     /// Whether heads of 64 run on the kernels with these values of [`super::FLASH_COOP_ENV`] and
