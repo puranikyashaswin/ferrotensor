@@ -24,7 +24,9 @@ const ROUTED_ROWS: u32 = 16;
 /// weight once for all rows. On an RTX PRO 4500 Blackwell (22 December 2026) all
 /// products of a large 4-bit transformer pass took 19.9 ms on this kernel at one
 /// row and 53.3 at 4, about 13 ms a row, and 36.4 ms on cooperative matrices at
-/// 16 rows, whose tiles do the same work for fewer; 2 and 3 rows were not timed.
+/// 16 rows, whose tiles do the same work for fewer. On an H100 NVL (2 January 2027)
+/// 6 conversations of Llama 3.2 1B with groups of 256 wrote 944 tokens a second
+/// together with this limit, and 784 with [`ROUTED_ROWS`].
 const ROUTED_ROWS_BESIDE_COOP: u32 = 2;
 
 /// Threads of a simdgroup, fixed by the shader (Apple and NVIDIA GPUs).

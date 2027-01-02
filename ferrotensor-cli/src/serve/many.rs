@@ -1394,10 +1394,13 @@ mod tests {
         steps
     }
 
+    /// The number of a request and its reply.
+    type Reply = (usize, [u32; 12]);
+
     /// Requests of [`ask`] and the replies of transformers 5.26.0 to them on the tiny model with
     /// these norm weights, its 4-bit weights decoded. The best two tokens are always more than
     /// 0.06 standard deviations of the logits apart, so the rounding to f16 changes none.
-    const REPLIES: [(f32, [(usize, [u32; 12]); 3]); 2] = [
+    const REPLIES: [(f32, [Reply; 3]); 2] = [
         (
             30.0,
             [
