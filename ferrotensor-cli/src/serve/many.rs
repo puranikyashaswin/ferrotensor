@@ -219,6 +219,9 @@ impl Room {
         let (shared, assumed) = (self.shared, self.assumed);
         let plan = plan_memory(self.free, weights, 0, want, &alone, 0, shared, assumed);
         let gb = |bytes: u64| bytes as f64 / 1e9;
+        if want.is_some_and(|want| want < least) {
+            return Some(format!("the smallest cache takes {:.2} GB", gb(least)));
+        }
         let free = if assumed {
             "GB are assumed to be there; pass --vram-mib"
         } else {
@@ -1847,7 +1850,8 @@ mod tests {
         };
         assert_eq!(lacks(23, false, None), None);
         assert_eq!(lacks(23, false, Some(0.5)), None);
-        assert!(lacks(23, false, Some(0.3)).unwrap().contains("0.34 GB"));
+        let small = lacks(23, false, Some(0.3)).unwrap();
+        assert!(small.contains("0.34 GB") && !small.contains("free"));
         // More than the weights and the cache, but the steps take memory too.
         let why = lacks(21, false, None).unwrap();
         assert!(why.contains("20.7 GB") && why.contains("21.0 GB are free"));
@@ -2384,6 +2388,27 @@ mod tests {
             let steps = steps.borrow();
             assert_eq!(steps[after_the_try(&steps, 2)], (2, 2));
         });
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn prompts_beside_replies_get_the_rows_that_the_model_allows() {
+        let (base, model) = tiny_model("beside");
+        let served = Served {
+            beside_replies: 16,
+            ..served(&base, &model, true)
+        };
+        let alone = SoloState::new(KvCacheDtype::F32, 0, 0, 512);
+        let (cache, minute) = (cache_of(&base, &model, 64), Duration::from_secs(60));
+        let mut floor = Floor::new(&served, cache, alone, minute, 1024, 8);
+        let ((short, _first), (mut long, _second)) = (ask(0, 4), ask(1, 4));
+        long.ids = (0..40).collect();
+        let (mut waiting, mut running) = (VecDeque::from([short, long]), Vec::new());
+        floor.admit(&mut waiting, &mut running).unwrap();
+        // The cache takes 32 rows of prompts in a step.
+        assert_eq!(floor.share_out(&running), [3, 29]);
+        running[0].last_token = Some(1);
+        assert_eq!(floor.share_out(&running), [1, 15]);
     }
 
     #[test]
