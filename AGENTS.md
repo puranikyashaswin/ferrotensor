@@ -545,8 +545,8 @@ short prompt is 2.790 to 3.382 times that of f16, and of a 1,557-token prompt
 On a GPU whose adapter offers 16x16x16 f16 cooperative matrices with f32
 accumulation and 32-thread subgroups, matmuls against f16 base weights (at
 least 32 rows) round their f32 input to f16 and run on those matrices, and
-attention of head size 64 with at least 32 query rows runs on them too; LoRA's
-thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
+attention with heads of 64 or 128 values and at least 32 query rows runs on them
+too (heads of 64 only on an Apple GPU); LoRA's thin matmuls stay in f32. They are on by default on a Vulkan NVIDIA GPU (PCI
 vendor 0x10de) and, with 8x8x8 matrices, on an Apple GPU on Metal. They are off
 on every other adapter: DX12, software rasterisers and other vendors keep the
 f32 kernels. `FERROTENSOR_EXPERIMENTAL=0`
@@ -563,12 +563,21 @@ these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
 an f16 cache, with its queries and softmax weights as the sum of two f16 values,
 where the GPU has 45,056 bytes of workgroup memory.
 
+wgpu does not hold a kernel against the GPU's workgroup memory, so the router does:
+heads of 64 take 47,104 bytes, or 33,792 with 32 rows a workgroup, and heads of 128
+take 44,800, always with 32 rows. Without the room attention keeps the f32 kernel.
+Calibration (`ferrotensor tune`, probe 4) times heads of 64 only, and its result
+does not bind other heads.
+
 By default, the first run on an adapter, driver and Ferrotensor version checks
 the kernels against the f32 ones: a matmul that runs in one pass, a matmul that
-splits K, and (when cooperative flash attention is on) the attention forward
-pass and the attention over pages, on tiny shapes. A driver that refuses only
+splits K, and (when cooperative flash attention is on) the attention over pages
+and attention with its gradients for heads of 64 and of 128, on tiny shapes. A driver that refuses only
 the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
-autotune cache file. Optional quantized and MoE cooperative checks store their
+autotune cache file. Attention has a verdict for each head size, in
+`coop-attention-64-check.txt` and `coop-attention-128-check.txt`: a failure turns
+off the attention kernels of that size and nothing else. Without `coop-check.txt`
+everything is checked again. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
 they run at startup during the first-use check; with the variable unset,
 quantized/MoE cooperative routing stays off in all CLI commands (no command

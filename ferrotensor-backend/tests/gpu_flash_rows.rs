@@ -119,8 +119,8 @@ fn assert_near(name: &str, got: &[f32], want: &[f32], (atol, rtol): (f32, f32)) 
     }
 }
 
-/// An attention call: batch, query and key lengths, heads, KV heads and
-/// causal masking. The head size is 64.
+/// An attention call: batch, query and key lengths, heads, KV heads,
+/// causal masking and the head size.
 #[derive(Clone, Copy)]
 struct Case {
     b: usize,
@@ -129,11 +129,12 @@ struct Case {
     h: usize,
     hkv: usize,
     causal: bool,
+    d: usize,
 }
 
 impl Case {
     fn dims(&self) -> (usize, usize, usize, usize, usize, usize) {
-        (self.b, self.sq, self.sk, self.h, self.hkv, HEAD)
+        (self.b, self.sq, self.sk, self.h, self.hkv, self.d)
     }
 
     fn visible(&self) -> impl Fn(usize, usize) -> bool {
@@ -150,15 +151,15 @@ impl Case {
 
     fn name(&self) -> String {
         format!(
-            "b{} q{} k{} h{}/{} causal={}",
-            self.b, self.sq, self.sk, self.h, self.hkv, self.causal
+            "b{} q{} k{} h{}/{}x{} causal={}",
+            self.b, self.sq, self.sk, self.h, self.hkv, self.d, self.causal
         )
     }
 
     /// f16-representable q, k, v and dO.
     fn inputs(&self, seed: u64) -> [Vec<f32>; 4] {
-        let q = self.b * self.sq * self.h * HEAD;
-        let kv = self.b * self.sk * self.hkv * HEAD;
+        let q = self.b * self.sq * self.h * self.d;
+        let kv = self.b * self.sk * self.hkv * self.d;
         [
             f16_round(&rand_vec(q, seed)),
             f16_round(&rand_vec(kv, seed + 1)),
@@ -168,6 +169,7 @@ impl Case {
     }
 }
 
+/// A call with heads of 64.
 const fn case(b: usize, (sq, sk): (usize, usize), (h, hkv): (usize, usize), causal: bool) -> Case {
     Case {
         b,
@@ -176,6 +178,7 @@ const fn case(b: usize, (sq, sk): (usize, usize), (h, hkv): (usize, usize), caus
         h,
         hkv,
         causal,
+        d: HEAD,
     }
 }
 
@@ -204,23 +207,23 @@ struct Outputs {
 
 /// Runs forward and backward on the engine as it is set up.
 fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
-    let (b, sq, sk, h, hkv) = (c.b, c.sq, c.sk, c.h, c.hkv);
+    let (b, sq, sk, h, hkv, d) = c.dims();
     let (tq, tk, tv, tdo) = (
-        upload(g, q, &[b, sq, h, HEAD]),
-        upload(g, k, &[b, sk, hkv, HEAD]),
-        upload(g, v, &[b, sk, hkv, HEAD]),
-        upload(g, dout, &[b, sq, h, HEAD]),
+        upload(g, q, &[b, sq, h, d]),
+        upload(g, k, &[b, sk, hkv, d]),
+        upload(g, v, &[b, sk, hkv, d]),
+        upload(g, dout, &[b, sq, h, d]),
     );
     let opts = c.options();
-    let out = zeros(g, &[b, sq, h, HEAD]);
+    let out = zeros(g, &[b, sq, h, d]);
     let stats = zeros(g, &[b, h, sq, 2]);
     g.engine
         .flash_attention_v2_with_stats(&g.ctx, &tq, &tk, &tv, &out, &stats, &opts, None);
     let lse = read(g, &stats).iter().skip(1).step_by(2).copied().collect();
     let (gq, gk, gv) = (
-        zeros(g, &[b, sq, h, HEAD]),
-        zeros(g, &[b, sk, hkv, HEAD]),
-        zeros(g, &[b, sk, hkv, HEAD]),
+        zeros(g, &[b, sq, h, d]),
+        zeros(g, &[b, sk, hkv, d]),
+        zeros(g, &[b, sk, hkv, d]),
     );
     g.engine.flash_attention_v2_backward_with_stats(
         &g.ctx, &tq, &tk, &tv, &out, &tdo, &gq, &gk, &gv, &stats, &opts, None,
@@ -230,6 +233,65 @@ fn run(g: &Gpu, c: &Case, [q, k, v, dout]: &[Vec<f32>; 4]) -> Outputs {
         lse,
         grads: [read(g, &gq), read(g, &gk), read(g, &gv)],
     }
+}
+
+/// Runs a call with each of `sizes` rows per workgroup and compares the outputs, the
+/// log-sum-exp and the gradients with the CPU reference.
+fn against_cpu(g: &Gpu, c: &Case, sizes: &[u32], inputs: &[Vec<f32>; 4]) -> Vec<Outputs> {
+    let name = c.name();
+    let [q, k, v, dout] = inputs;
+    let (want, probs) = cpu_attention(q, k, v, None, c.dims(), c.visible());
+    let (want_dq, want_dk, want_dv) = cpu_attention_backward(q, k, v, dout, &probs, c.dims());
+    let want_lse = cpu_attention_lse(q, k, None, c.dims(), c.visible());
+
+    let mut by_rows = Vec::new();
+    for &rows in sizes {
+        g.engine.set_flash_rows(rows);
+        let runs = g.engine.flash_coop_runs();
+        let narrow = g.engine.flash_coop_narrow_runs();
+        let got = run(g, c, inputs);
+        assert_eq!(
+            g.engine.flash_coop_runs(),
+            (runs.0 + 1, runs.1 + 1),
+            "{name}: routed"
+        );
+        let narrow_now = g.engine.flash_coop_narrow_runs();
+        let step = u64::from(rows == 32);
+        assert_eq!(
+            narrow_now,
+            (narrow.0 + step, narrow.1 + step),
+            "{name}: {rows} rows"
+        );
+
+        assert_near(
+            &format!("fwd {name} rows {rows}"),
+            &got.out,
+            &want,
+            (2e-3, 1e-2),
+        );
+        assert_near(
+            &format!("lse {name} rows {rows}"),
+            &got.lse,
+            &want_lse,
+            (5e-4, 1e-4),
+        );
+        for (label, got, want) in [
+            ("dq", &got.grads[0], &want_dq),
+            ("dk", &got.grads[1], &want_dk),
+            ("dv", &got.grads[2], &want_dv),
+        ] {
+            let atol = 0.01 * max_abs(want);
+            assert_near(
+                &format!("{label} {name} rows {rows}"),
+                got,
+                want,
+                (atol, 2e-2),
+            );
+        }
+        by_rows.push(got);
+    }
+    g.engine.set_flash_rows(0);
+    by_rows
 }
 
 #[test]
@@ -244,57 +306,7 @@ fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
     for (n, c) in CASES.iter().enumerate() {
         let name = c.name();
         let inputs = c.inputs(500 + 4 * n as u64);
-        let [q, k, v, dout] = &inputs;
-        let (want, probs) = cpu_attention(q, k, v, None, c.dims(), c.visible());
-        let (want_dq, want_dk, want_dv) = cpu_attention_backward(q, k, v, dout, &probs, c.dims());
-        let want_lse = cpu_attention_lse(q, k, None, c.dims(), c.visible());
-
-        let mut by_rows = Vec::new();
-        for rows in [32u32, 64] {
-            g.engine.set_flash_rows(rows);
-            let runs = g.engine.flash_coop_runs();
-            let narrow = g.engine.flash_coop_narrow_runs();
-            let got = run(g, c, &inputs);
-            assert_eq!(
-                g.engine.flash_coop_runs(),
-                (runs.0 + 1, runs.1 + 1),
-                "{name}: routed"
-            );
-            let narrow_now = g.engine.flash_coop_narrow_runs();
-            let step = u64::from(rows == 32);
-            assert_eq!(
-                narrow_now,
-                (narrow.0 + step, narrow.1 + step),
-                "{name}: {rows} rows"
-            );
-
-            assert_near(
-                &format!("fwd {name} rows {rows}"),
-                &got.out,
-                &want,
-                (2e-3, 1e-2),
-            );
-            assert_near(
-                &format!("lse {name} rows {rows}"),
-                &got.lse,
-                &want_lse,
-                (5e-4, 1e-4),
-            );
-            for (label, got, want) in [
-                ("dq", &got.grads[0], &want_dq),
-                ("dk", &got.grads[1], &want_dk),
-                ("dv", &got.grads[2], &want_dv),
-            ] {
-                let atol = 0.01 * max_abs(want);
-                assert_near(
-                    &format!("{label} {name} rows {rows}"),
-                    got,
-                    want,
-                    (atol, 2e-2),
-                );
-            }
-            by_rows.push(got);
-        }
+        let by_rows = against_cpu(g, c, &[32, 64], &inputs);
         // The same f16 products in the same order: the layouts agree closely.
         let (narrow, wide) = (&by_rows[0], &by_rows[1]);
         assert_near(
@@ -318,8 +330,19 @@ fn flash_rows_32_and_64_agree_with_each_other_and_with_cpu() {
             assert_near(&format!("{label} 32 vs 64 {name}"), a, b, (atol, 1e-3));
         }
     }
-    g.engine.set_flash_rows(0);
     assert_eq!(overflows(), before, "finite inputs count no f16 overflow");
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn heads_of_128_agree_with_cpu() {
+    let Some((_lock, g)) = wide_gpu("heads_of_128_agree_with_cpu") else {
+        return;
+    };
+    for (n, c) in CASES.iter().enumerate() {
+        let c = Case { d: 128, ..*c };
+        against_cpu(g, &c, &[32], &c.inputs(700 + 4 * n as u64));
+    }
 }
 
 #[test]
@@ -409,13 +432,13 @@ fn short_prompts_stay_scalar() {
 
 /// The inverse frequencies of `rope_type: "llama3"` (factor 32, low and high
 /// frequency factors 1 and 4, 8,192 original positions: the Llama-3.2-1B
-/// config) for 64 dimensions, in f64 from the formula of transformers'
+/// config) for `head` dimensions, in f64 from the formula of transformers'
 /// `_compute_llama3_parameters`.
-fn llama3_freqs(theta: f64) -> Vec<f32> {
+fn llama3_freqs(theta: f64, head: usize) -> Vec<f32> {
     let (factor, low, high, original) = (32.0_f64, 1.0_f64, 4.0_f64, 8192.0_f64);
-    (0..HEAD / 2)
+    (0..head / 2)
         .map(|d| {
-            let inv = 1.0 / theta.powf(2.0 * d as f64 / HEAD as f64);
+            let inv = 1.0 / theta.powf(2.0 * d as f64 / head as f64);
             let wavelen = 2.0 * std::f64::consts::PI / inv;
             let scaled = if wavelen > original / low {
                 inv / factor
@@ -430,25 +453,25 @@ fn llama3_freqs(theta: f64) -> Vec<f32> {
         .collect()
 }
 
-/// Rotate-half RoPE of a `[batch, seq, heads, 64]` tensor in f64: row `t` is
+/// Rotate-half RoPE of a `[batch, seq, heads, head]` tensor in f64: row `t` is
 /// position `pos + t`, and `inverse` is the transposed rotation. `freqs`, when
 /// given, are the inverse frequencies in place of those of `theta`.
 fn rope_host(
     x: &[f32],
-    (b, s, h): (usize, usize, usize),
+    (b, s, h, head): (usize, usize, usize, usize),
     (theta, pos, freqs): (f32, u32, Option<&[f32]>),
     inverse: bool,
 ) -> Vec<f32> {
-    let half = HEAD / 2;
+    let half = head / 2;
     let mut out = x.to_vec();
     for bi in 0..b {
         for t in 0..s {
             for hi in 0..h {
-                let at = ((bi * s + t) * h + hi) * HEAD;
+                let at = ((bi * s + t) * h + hi) * head;
                 for d in 0..half {
                     let inv = match freqs {
                         Some(table) => f64::from(table[d]),
-                        None => f64::from(theta).powf(-2.0 * d as f64 / HEAD as f64),
+                        None => f64::from(theta).powf(-2.0 * d as f64 / head as f64),
                     };
                     let angle = f64::from(pos + t as u32) * inv;
                     let (sin, cos) = angle.sin_cos();
@@ -474,46 +497,47 @@ const ROPE_CASES: &[(Case, f32, u32)] = &[
     (case(1, (192, 192), (3, 3), false), 10_000.0, 3),
 ];
 
-/// Runs every RoPE case through the RoPE entry points and compares with a CPU
+/// Runs every RoPE case with heads of `d` values through the RoPE entry points and compares with a CPU
 /// reference that rotates first. `coop` says the calls run on the
 /// cooperative kernels, which stage the rotated values as f16.
-fn check_rope(g: &Gpu, rows: u32, coop: bool) {
+fn check_rope(g: &Gpu, rows: u32, d: usize, coop: bool) {
     g.engine.set_flash_rows(rows);
     for (n, (c, theta, pos), scaled) in ROPE_CASES
         .iter()
         .enumerate()
         .flat_map(|(n, case)| [false, true].map(|scaled| (n, case, scaled)))
     {
+        let c = Case { d, ..*c };
         let name = format!(
             "{} theta={theta} pos={pos} rows={rows} scaled={scaled}",
             c.name()
         );
         // The scaled calls give the kernels a table that no theta reproduces.
-        let table = scaled.then(|| llama3_freqs(f64::from(*theta)));
+        let table = scaled.then(|| llama3_freqs(f64::from(*theta), d));
         let device_table = table
             .as_deref()
-            .map(|t| RopeFreqs::new(&g.ctx, t, HEAD).unwrap());
+            .map(|t| RopeFreqs::new(&g.ctx, t, d).unwrap());
         let [q, k, v, dout] = c.inputs(900 + 4 * n as u64);
         let (b, sq, sk, h, hkv) = (c.b, c.sq, c.sk, c.h, c.hkv);
         let rope = (*theta, *pos, table.as_deref());
         let round = |x: Vec<f32>| if coop { f16_round(&x) } else { x };
-        let q_rot = round(rope_host(&q, (b, sq, h), rope, false));
-        let k_rot = round(rope_host(&k, (b, sk, hkv), rope, false));
+        let q_rot = round(rope_host(&q, (b, sq, h, d), rope, false));
+        let k_rot = round(rope_host(&k, (b, sk, hkv, d), rope, false));
         let (want, probs) = cpu_attention(&q_rot, &k_rot, &v, None, c.dims(), c.visible());
         let (dq_rot, dk_rot, want_dv) =
             cpu_attention_backward(&q_rot, &k_rot, &v, &dout, &probs, c.dims());
-        let want_dq = rope_host(&dq_rot, (b, sq, h), rope, true);
-        let want_dk = rope_host(&dk_rot, (b, sk, hkv), rope, true);
+        let want_dq = rope_host(&dq_rot, (b, sq, h, d), rope, true);
+        let want_dk = rope_host(&dk_rot, (b, sk, hkv, d), rope, true);
         let want_lse = cpu_attention_lse(&q_rot, &k_rot, None, c.dims(), c.visible());
 
         let (tq, tk, tv, tdo) = (
-            upload(g, &q, &[b, sq, h, HEAD]),
-            upload(g, &k, &[b, sk, hkv, HEAD]),
-            upload(g, &v, &[b, sk, hkv, HEAD]),
-            upload(g, &dout, &[b, sq, h, HEAD]),
+            upload(g, &q, &[b, sq, h, d]),
+            upload(g, &k, &[b, sk, hkv, d]),
+            upload(g, &v, &[b, sk, hkv, d]),
+            upload(g, &dout, &[b, sq, h, d]),
         );
         let opts = c.options();
-        let out = zeros(g, &[b, sq, h, HEAD]);
+        let out = zeros(g, &[b, sq, h, d]);
         let stats = zeros(g, &[b, h, sq, 2]);
         let runs = g.engine.flash_coop_runs();
         g.engine.flash_attention_v2_rope_with_stats(
@@ -532,9 +556,9 @@ fn check_rope(g: &Gpu, rows: u32, coop: bool) {
         assert_near(&format!("lse {name}"), &lse, &want_lse, (1e-3, 1e-3));
 
         let (gq, gk, gv) = (
-            zeros(g, &[b, sq, h, HEAD]),
-            zeros(g, &[b, sk, hkv, HEAD]),
-            zeros(g, &[b, sk, hkv, HEAD]),
+            zeros(g, &[b, sq, h, d]),
+            zeros(g, &[b, sk, hkv, d]),
+            zeros(g, &[b, sk, hkv, d]),
         );
         g.engine.flash_attention_v2_rope_backward_with_stats(
             &g.ctx,
@@ -578,7 +602,15 @@ fn coop_flash_rope_matches_cpu_at_both_row_sizes() {
         &[32, 64]
     };
     for &rows in sizes {
-        check_rope(g, rows, true);
+        check_rope(g, rows, HEAD, true);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU; run with --ignored --test-threads=1"]
+fn heads_of_128_rotate_in_the_kernel() {
+    if let Some((_lock, g)) = wide_gpu("heads_of_128_rotate_in_the_kernel") {
+        check_rope(g, 0, 128, true);
     }
 }
 
@@ -587,7 +619,9 @@ fn coop_flash_rope_matches_cpu_at_both_row_sizes() {
 fn flash_rope_on_the_scalar_kernels_rotates_copies() {
     let (_lock, g) = gpu();
     g.engine.set_flash_coop(false);
-    check_rope(g, 0, false);
+    for d in [HEAD, 128] {
+        check_rope(g, 0, d, false);
+    }
     if g.engine.flash_coop_available() {
         g.engine.set_flash_coop(true);
     }
@@ -639,8 +673,8 @@ fn metal_flash_forward_matches_cpu_and_the_scalar_statistics() {
         let name = c.name();
         let [q, k, v, _] = c.inputs(1_300 + 4 * n as u64);
         let rope = (100_000.0_f32, 0u32, None);
-        let q_rot = f16_round(&rope_host(&q, (b, t, h), rope, false));
-        let k_rot = f16_round(&rope_host(&k, (b, t, hkv), rope, false));
+        let q_rot = f16_round(&rope_host(&q, (b, t, h, HEAD), rope, false));
+        let k_rot = f16_round(&rope_host(&k, (b, t, hkv, HEAD), rope, false));
         let (want, _) = cpu_attention(&q_rot, &k_rot, &v, None, c.dims(), c.visible());
         let want_lse = cpu_attention_lse(&q_rot, &k_rot, None, c.dims(), c.visible());
 
@@ -705,13 +739,13 @@ fn metal_flash_backward_matches_cpu() {
         let name = c.name();
         let [q, k, v, dout] = c.inputs(1_500 + 4 * n as u64);
         let rope = (100_000.0_f32, 0u32, None);
-        let q_rot = f16_round(&rope_host(&q, (b, t, h), rope, false));
-        let k_rot = f16_round(&rope_host(&k, (b, t, hkv), rope, false));
+        let q_rot = f16_round(&rope_host(&q, (b, t, h, HEAD), rope, false));
+        let k_rot = f16_round(&rope_host(&k, (b, t, hkv, HEAD), rope, false));
         let (_, probs) = cpu_attention(&q_rot, &k_rot, &v, None, c.dims(), c.visible());
         let (dq_rot, dk_rot, want_dv) =
             cpu_attention_backward(&q_rot, &k_rot, &v, &dout, &probs, c.dims());
-        let want_dq = rope_host(&dq_rot, (b, t, h), rope, true);
-        let want_dk = rope_host(&dk_rot, (b, t, hkv), rope, true);
+        let want_dq = rope_host(&dq_rot, (b, t, h, HEAD), rope, true);
+        let want_dk = rope_host(&dk_rot, (b, t, hkv, HEAD), rope, true);
 
         let (tq, tk, tv, tdo) = (
             upload(g, &q, &[b, t, h, HEAD]),

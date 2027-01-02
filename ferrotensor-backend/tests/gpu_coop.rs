@@ -1235,7 +1235,7 @@ fn flash_attention_keeps_the_scalar_kernels_for_what_the_coop_kernels_do_not_cov
     };
     // (name, query length, head size, mask, window, dropout, switch on)
     let calls = [
-        ("head size 128", 32, 128, false, 0, 0.0, true),
+        ("head size 96", 32, 96, false, 0, 0.0, true),
         ("mask", 32, 64, true, 0, 0.0, true),
         ("dropout", 32, 64, false, 0, 0.1, true),
         ("window", 32, 64, false, 8, 0.0, true),

@@ -3833,7 +3833,9 @@ async fn train_with_options(
     if let Some(flash) = args.flash_override.as_ref() {
         tune::apply_flash_choice(&base.engine, flash);
     } else {
-        tune::apply_calibrated_flash(&base.engine, cached_cal.as_ref());
+        let heads = plan::ModelShape::from_config(String::new(), &base.config).head_dim;
+        let flash_cal = tune::flash_calibration(cached_cal.as_ref(), heads);
+        tune::apply_calibrated_flash(&base.engine, flash_cal);
     }
     if lora_on {
         // The switches are read here, once, for the whole run, honoring explicit
