@@ -25,6 +25,7 @@ use ferrotensor_graph::qwen4::{
 use ferrotensor_loader::q4pack::Q4Rows;
 use ferrotensor_loader::q8side::Q8Rows;
 use ferrotensor_loader::qwen4_config::{Qwen4Config, Qwen4LayerKind};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use texts::{
@@ -738,4 +739,45 @@ fn what_a_step_does_not_do_is_refused_before_a_weight_is_read() {
     );
     // A model for short texts needs no indexer.
     says(refusal(|_| (), 67, index, 0), "was read");
+}
+
+/// A step writes its states beside those that it reads, so until it is taken in it can run
+/// again: after a refusal of memory, and after an overflow of f16.
+#[test]
+#[ignore = "needs a GPU and FERROTENSOR_QWEN4_PAGED_FIXTURE"]
+fn a_step_that_runs_again_gives_the_same_bits() {
+    let Some(dir) = fixture() else {
+        return;
+    };
+    let gpu = common::gpu();
+    gpu.engine.set_coop_routed(false);
+    let (want, model) = (expected(&dir), load(&gpu, &dir, whole(false)).unwrap());
+    let ids = &want.ids[0];
+    // Within a page, over the end of one, and with the indexer from token 67 on.
+    for (from, to) in [(10, 20), (60, 75), (120, 140), (201, 202)] {
+        let mut cache = cache(&gpu, &model, DType::FP32);
+        let mut sequence = cache.begin(&gpu.engine, ids, TOKENS).unwrap().sequence;
+        let mut run = |range: Range<usize>, times: usize| {
+            let logits: Vec<Vec<f32>> = (0..times)
+                .map(|_| {
+                    let mut parts = [Part {
+                        sequence: &mut sequence,
+                        ids: &ids[range.clone()],
+                        logits: Wanted::All,
+                    }];
+                    let out = cache.run(&model, &gpu.engine, &mut parts).unwrap().unwrap();
+                    pollster::block_on(out.data.to_vec(&gpu.ctx)).unwrap()
+                })
+                .collect();
+            cache.advance(&mut sequence, &ids[range.clone()]).unwrap();
+            let want = &want.logits[0][range.start * VOCAB..range.end * VOCAB];
+            for (time, logits) in logits.iter().enumerate() {
+                assert_near(&format!("{range:?}, time {time}"), logits, want, F32_BOUND);
+            }
+            assert!(logits.windows(2).all(|two| two[0] == two[1]), "{range:?}");
+        };
+        run(0..from, 1);
+        run(from..to, 3);
+        run(to..to + 20, 1);
+    }
 }

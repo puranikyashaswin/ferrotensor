@@ -302,6 +302,9 @@ struct PagedCache {
     fail_copy: AtomicBool,
     #[cfg(test)]
     fail_growth: AtomicBool,
+    /// Makes the next step one with a value past the f16 range.
+    #[cfg(test)]
+    overflow: AtomicBool,
 }
 
 impl PagedCache {
@@ -322,6 +325,8 @@ impl PagedCache {
             fail_copy: AtomicBool::new(false),
             #[cfg(test)]
             fail_growth: AtomicBool::new(false),
+            #[cfg(test)]
+            overflow: AtomicBool::new(false),
             layout,
             states: States {
                 shapes: states,
@@ -1049,23 +1054,26 @@ impl Conversations {
         // one does). On an overflow in this step, permanently disable cooperative
         // kernels with a warning and rerun forward_step once over the same uncommitted
         // KV slots on f32.
-        let run_result: Result<Tensor, String> = (|| {
-            let scope = engine.begin_coop_overflow_scope(&self.cache.ctx);
-            let mut logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
-            let delta =
-                pollster::block_on(engine.finish_coop_overflow_scope(&self.cache.ctx, scope))
-                    .map_err(|e| format!("reading cooperative overflow counter: {e}"))?;
+        let forward = || no_grad(|| model.forward_step(engine, &ids, step, &outputs));
+        let scope = engine.begin_coop_overflow_scope(&self.cache.ctx);
+        let ran = forward();
+        let grown = pollster::block_on(engine.finish_coop_overflow_scope(&self.cache.ctx, scope));
+        #[cfg(test)]
+        let grown = grown.map(|n| n + u64::from(self.cache.overflow.swap(false, Relaxed)));
+        // A value that became NaN can end the step with an error, which hides no overflow.
+        let run_result = match (grown, ran) {
             // After lost work the counter says nothing, and the step fails anyway.
-            if delta > 0 && !self.cache.ctx.lost_work() {
+            (Ok(delta), _) if delta > 0 && !self.cache.ctx.lost_work() => {
                 log::warn!(
                     "f16 overflow in cooperative-matrix kernel during paged step ({delta} event(s)); \
                      disabling cooperative-matrix kernels and repeating the step on the f32 kernels"
                 );
                 engine.disable_coop();
-                logits = no_grad(|| model.forward_step(engine, &ids, step, &outputs))?;
+                forward()
             }
-            Ok(logits)
-        })();
+            (Err(e), Ok(_)) => Err(format!("reading cooperative overflow counter: {e}")),
+            (_, ran) => ran,
+        };
         let logits = match run_result {
             Ok(logits) => logits,
             Err(err) => {
@@ -1196,6 +1204,8 @@ mod tests {
         head_dim: usize,
         vocab: usize,
         head_proj: Vec<f32>,
+        /// Ends the next step with an error.
+        fails: super::AtomicBool,
     }
 
     impl SingleLayerPagedModel {
@@ -1217,6 +1227,7 @@ mod tests {
                 head_dim,
                 vocab,
                 head_proj,
+                fails: super::AtomicBool::new(false),
             }
         }
 
@@ -1321,6 +1332,9 @@ mod tests {
             step: Step<'_>,
             outputs: &[u32],
         ) -> Result<Tensor, String> {
+            if self.fails.swap(false, super::Relaxed) {
+                return Err("a router logit is NaN".to_owned());
+            }
             let layer = step.layer(0)?;
             let rows = ids.len();
             let width = self.heads * self.head_dim;
@@ -1435,6 +1449,7 @@ mod tests {
             head_dim: 16,
             vocab: huge_vocab,
             head_proj: Vec::new(),
+            fails: super::AtomicBool::new(false),
         };
         let mut big_cache = Conversations::new(
             &big_model,
@@ -1582,6 +1597,28 @@ mod tests {
         let cache = Conversations::new(&model, &engine, limits).expect("cache");
         let over = model.ctx.device.limits().max_buffer_size / cache.cache.page_bytes()[0] * 2 + 2;
         (model, engine, cache, over as usize)
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_overflow_is_seen_in_a_step_that_ends_with_an_error() {
+        let (model, engine, mut cache, _) = small_cache();
+        let ids = [1, 2, 3];
+        let mut sequence = cache.begin(&engine, &ids, PAGE).expect("begin").sequence;
+        let mut step = |fails, overflow| {
+            model.fails.store(fails, super::Relaxed);
+            cache.cache.overflow.store(overflow, super::Relaxed);
+            let mut parts = [Part {
+                sequence: &mut sequence,
+                ids: &ids,
+                logits: Wanted::All,
+            }];
+            let logits = cache.run(&model, &engine, &mut parts)?.expect("logits");
+            Ok::<_, String>(pollster::block_on(logits.data.to_vec(&model.ctx)).expect("read"))
+        };
+        let calm = step(false, false);
+        assert!(calm.is_ok() && step(true, true) == calm);
+        assert_eq!(step(true, false).unwrap_err(), "a router logit is NaN");
     }
 
     #[test]
