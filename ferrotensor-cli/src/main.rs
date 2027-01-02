@@ -6425,6 +6425,76 @@ mod tests {
     }
 
     #[test]
+    fn training_ends_a_reply_as_the_template_of_the_model_does_and_chat_stops_there() {
+        let marks = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+        let phi = ["<|user|>", "<|assistant|>", "<|end|>", "<|endoftext|>"];
+        // The templates of OLMo 2 and Phi-3, that of Qwen without tools, and one whose end no list
+        // of known ends holds.
+        let cases: [(&[&str], &str, &str, &str); 4] = [
+            (
+                &marks,
+                "<|endoftext|>",
+                "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|system|>\n' + message['content'] + '\n' }}{% elif message['role'] == 'user' %}{{ '<|user|>\n' + message['content'] + '\n' }}{% elif message['role'] == 'assistant' %}{% if not loop.last %}{{ '<|assistant|>\n'  + message['content'] + eos_token + '\n' }}{% else %}{{ '<|assistant|>\n'  + message['content'] + eos_token }}{% endif %}{% endif %}{% if loop.last and add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}{% endfor %}",
+                "<|endoftext|>",
+            ),
+            (
+                &phi,
+                "<|endoftext|>",
+                "{% for message in messages %}{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'assistant' %}{{'<|assistant|>\n' + message['content'] + '<|end|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}",
+                "<|end|>",
+            ),
+            (
+                &marks,
+                "<|im_end|>",
+                "{% for message in messages %}{{ '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}",
+                "<|im_end|>",
+            ),
+            (
+                &["<|done|>"],
+                "</s>",
+                "{% for message in messages %}{{ message.role + ': ' + message.content + '<|done|>' }}{% endfor %}{% if add_generation_prompt %}{{ 'assistant: ' }}{% endif %}",
+                "<|done|>",
+            ),
+        ];
+        let config: Lfm2Config = serde_json::from_value(serde_json::json!({
+            "hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2,
+            "num_hidden_layers": 1, "vocab_size": 263, "eos_token_id": 0,
+        }))
+        .unwrap();
+        for (marks, eos, template, end) in cases {
+            let mut json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json();
+            for (id, mark) in (259u32..).zip(marks) {
+                json["model"]["vocab"][*mark] = id.into();
+                json["added_tokens"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "id": id, "content": mark, "single_word": false, "lstrip": false,
+                        "rstrip": false, "normalized": false, "special": true,
+                    }));
+            }
+            let own = serde_json::json!({
+                "bos_token": "<s>", "eos_token": eos, "add_bos_token": false,
+                "chat_template": template,
+            });
+            let path = Path::new("tokenizer.json");
+            let tokenizer =
+                Tokenizer::from_json_text(path, &json.to_string(), Some(&own.to_string())).unwrap();
+            let end = tokenizer.vocab[end];
+            // `train` and `finetune` make a row with this.
+            let row =
+                ferrotensor_trainer::build_sft_example(&tokenizer, "hi", "yo", None, true, 512)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(row.target_ids.last(), Some(&end), "{template}");
+            // `generate` stops at these; `chat` and `serve` take them from the same place.
+            let (prompt, _) =
+                build_generate_prompt(&tokenizer, &config, false, None, "hi").unwrap();
+            assert!(prompt.stop.contains(&end), "{template}");
+        }
+    }
+
+    #[test]
     fn prompt_raw_for_gpt2_style_tokenizer_does_not_stop_at_token_2() {
         let vocab = serde_json::json!({"!": 0, "\"": 1, "#": 2, "Notes:": 3, "<|endoftext|>": 4});
         let tokenizer_json = serde_json::json!({
