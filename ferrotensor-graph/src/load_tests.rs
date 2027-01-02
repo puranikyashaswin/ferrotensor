@@ -2526,6 +2526,355 @@ fn phi_checkpoint_loads_shared_norm_head_bias_and_refuses_bad_configs() {
 
 #[test]
 #[ignore = "needs a GPU"]
+fn falcon_checkpoint_loads_prime_heads_mqa_and_refuses_bad_configs() {
+    let gpu = gpu();
+    let heads = 5usize;
+    let head_dim = 8usize;
+    let hidden = heads * head_dim;
+    let kv_heads = 1usize;
+    let kv_out = kv_heads * head_dim;
+    let ffn = 64usize;
+    let write = |dir: &Path,
+                 prefix: &str,
+                 cfg: &serde_json::Value,
+                 mlp_ffn: usize,
+                 head_weight: bool,
+                 extra: &[(&str, Vec<usize>, Vec<f32>)]| {
+        std::fs::write(dir.join("config.json"), cfg.to_string()).expect("config");
+        let mut t = vec![
+            (
+                format!("{prefix}word_embeddings.weight"),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 1),
+            ),
+            (
+                format!("{prefix}h.0.input_layernorm.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                format!("{prefix}h.0.input_layernorm.bias"),
+                vec![hidden],
+                det_f32(hidden, 2),
+            ),
+            (
+                format!("{prefix}h.0.self_attention.query_key_value.weight"),
+                vec![hidden + 2 * kv_out, hidden],
+                det_f32((hidden + 2 * kv_out) * hidden, 3),
+            ),
+            (
+                format!("{prefix}h.0.self_attention.dense.weight"),
+                vec![hidden, hidden],
+                det_f32(hidden * hidden, 4),
+            ),
+            (
+                format!("{prefix}h.0.mlp.dense_h_to_4h.weight"),
+                vec![mlp_ffn, hidden],
+                det_f32(mlp_ffn * hidden, 5),
+            ),
+            (
+                format!("{prefix}h.0.mlp.dense_4h_to_h.weight"),
+                vec![hidden, mlp_ffn],
+                det_f32(hidden * mlp_ffn, 6),
+            ),
+            (
+                format!("{prefix}ln_f.weight"),
+                vec![hidden],
+                vec![1.0; hidden],
+            ),
+            (
+                format!("{prefix}ln_f.bias"),
+                vec![hidden],
+                det_f32(hidden, 7),
+            ),
+        ];
+        if head_weight {
+            t.push((
+                "lm_head.weight".to_string(),
+                vec![VOCAB, hidden],
+                det_f32(VOCAB * hidden, 8),
+            ));
+        }
+        for (name, shape, vals) in extra {
+            t.push(((*name).to_string(), shape.clone(), vals.clone()));
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<f32>)> = t
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        write_safetensors_f32(dir, &borrowed);
+    };
+
+    let base_cfg = serde_json::json!({
+        "model_type": "falcon",
+        "hidden_size": hidden,
+        "ffn_hidden_size": ffn,
+        "num_attention_heads": heads,
+        "num_kv_heads": heads,
+        "num_hidden_layers": 1,
+        "max_position_embeddings": 32,
+        "vocab_size": VOCAB,
+        "layer_norm_epsilon": 1e-5,
+        "activation": "gelu",
+        "rope_theta": 10000.0,
+        "multi_query": true,
+        "parallel_attn": true,
+        "new_decoder_architecture": false,
+        "alibi": false,
+        "bias": false,
+        "tie_word_embeddings": true
+    });
+
+    let dir = TempDir::new("falcon-prime-heads");
+    write(&dir.0, "transformer.", &base_cfg, ffn, false, &[]);
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&dir.0).expect("weights");
+    let mut model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build falcon");
+    assert_eq!(model.architecture(), crate::family::Architecture::Falcon);
+    assert!(model.embed_positions.is_none());
+    assert!(model.embedding_norm.is_none());
+    assert!(model.lm_head.bias.is_none());
+    assert!(model.norm_f.bias.is_some());
+    assert!(model.layers[0].operator_norm.bias.is_some());
+    assert!(model.layers[0].ffn_norm.is_none());
+    assert!(model.layers[0].parallel_residual);
+    assert!(model.layers[0].mlp.gate_proj.is_none());
+    assert_eq!(model.layers[0].mlp.act, crate::family::Act::GeluErf);
+    assert_eq!(model.layers[0].mlp.up_proj.out_features(), ffn);
+    assert!(model.layers[0].mlp.up_proj.bias.is_none());
+    assert!(model.layers[0].mlp.down_proj.bias.is_none());
+    {
+        let Lfm2LayerOp::Attention(attn) = &model.layers[0].op else {
+            panic!("expected attention");
+        };
+        assert_eq!(attn.n_heads, heads);
+        assert_eq!(attn.num_kv_heads, kv_heads);
+        assert_eq!(attn.head_dim, head_dim);
+        assert_eq!(attn.rotary_dim, head_dim);
+        assert_eq!(attn.window, None);
+        assert!(attn.alibi.is_none());
+        for lin in [&attn.q_proj, &attn.k_proj, &attn.v_proj, &attn.o_proj] {
+            assert!(lin.bias.is_none());
+        }
+    }
+    let named = model.named_params();
+    assert!(!named
+        .keys()
+        .any(|k| k.contains("post_attention_layernorm") || k.contains("ffn_norm")));
+
+    let ids = [1u32, 2, 3, 4, 5, 6];
+    let full = model.forward(&gpu.engine, &ids, 0, None, None);
+    let full_vals = pollster::block_on(full.data.to_vec(&gpu.ctx)).expect("readback full");
+    assert!(full_vals.iter().all(|v| v.is_finite()));
+
+    let cached_decode = |m: &Lfm2Model| {
+        ferrotensor_autograd::no_grad(|| {
+            let mut cache = m.new_kv_cache(ids.len()).expect("kv cache");
+            let prefill = m.forward(&gpu.engine, &ids[..3], 0, Some(&mut cache), None);
+            let mut out =
+                pollster::block_on(prefill.data.to_vec(&gpu.ctx)).expect("readback prefill");
+            for pos in 3..ids.len() {
+                let step = m.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+                out.extend(pollster::block_on(step.data.to_vec(&gpu.ctx)).expect("readback step"));
+            }
+            out
+        })
+    };
+
+    let unfused_decoded = cached_decode(&model);
+    for (i, (&got, &want)) in unfused_decoded.iter().zip(&full_vals).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "falcon unfused kv[{i}]: {got} vs {want}"
+        );
+    }
+
+    let expected_qkv_decode = usize::from(gpu.engine.fused_decode_ready(&gpu.ctx));
+    assert_eq!(
+        model
+            .enable_fused_decode(&gpu.engine)
+            .expect("fused decode"),
+        (expected_qkv_decode, 0)
+    );
+    let fused_decoded = cached_decode(&model);
+    for (i, (&got, &want)) in fused_decoded.iter().zip(&full_vals).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "falcon fused kv[{i}]: {got} vs {want}"
+        );
+    }
+
+    let cfg = ModelLoader::load_config(dir.0.join("config.json")).expect("cfg");
+    let lora_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg.clone())
+        .with_lora(crate::model_builder::LoRaConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: [
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "self_attention.dense",
+                "dense_h_to_4h",
+                "dense_4h_to_h",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        })
+        .build()
+        .expect("build falcon with lora");
+    let lora_names = lora_model.named_lora_params();
+    assert_eq!(lora_names.len(), 12);
+    assert!(lora_names.contains_key("model.layers.0.self_attn.dense.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.dense_h_to_4h.lora_A.weight"));
+    assert!(lora_names.contains_key("model.layers.0.mlp.dense_4h_to_h.lora_B.weight"));
+
+    let mut fused_proj_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .with_f16_weights(true)
+        .with_lora(crate::model_builder::LoRaConfig {
+            rank: 2,
+            alpha: 4.0,
+            target_modules: ["q_proj", "k_proj", "v_proj"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+        .build()
+        .expect("build falcon f16");
+    assert_eq!(
+        fused_proj_model
+            .enable_fused_projections_with(
+                &gpu.engine,
+                crate::FusedMode::Force,
+                crate::FuseChoice::ON,
+                0
+            )
+            .expect("fused proj"),
+        (1, 0)
+    );
+
+    // Unprefixed bare FalconModel weights match the prefixed checkpoint.
+    let bare_dir = TempDir::new("falcon-bare");
+    write(&bare_dir.0, "", &base_cfg, ffn, false, &[]);
+    let cfg = ModelLoader::load_config(bare_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&bare_dir.0).expect("weights");
+    let bare_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build bare falcon");
+    let bare_full = bare_model.forward(&gpu.engine, &ids, 0, None, None);
+    let bare_vals = pollster::block_on(bare_full.data.to_vec(&gpu.ctx)).expect("readback bare");
+    assert_values_eq("falcon bare vs prefixed", &bare_vals, &full_vals);
+
+    // Omitted keys use transformers 5.27.1 defaults (ffn_hidden_size = 4 * hidden).
+    let minimal_dir = TempDir::new("falcon-defaults");
+    let minimal_cfg = serde_json::json!({
+        "model_type": "falcon",
+        "vocab_size": VOCAB,
+        "hidden_size": hidden,
+        "num_hidden_layers": 1,
+        "num_attention_heads": heads
+    });
+    write(
+        &minimal_dir.0,
+        "transformer.",
+        &minimal_cfg,
+        4 * hidden,
+        false,
+        &[],
+    );
+    let cfg = ModelLoader::load_config(minimal_dir.0.join("config.json")).expect("cfg");
+    let mut w = WeightsContext::new();
+    w.load_model_dir(&minimal_dir.0).expect("weights");
+    let default_model = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &w, cfg)
+        .build()
+        .expect("build minimal falcon");
+    assert_eq!(default_model.layers[0].mlp.act, crate::family::Act::GeluErf);
+    assert_eq!(
+        default_model.layers[0].mlp.up_proj.out_features(),
+        4 * hidden
+    );
+    assert!(default_model.layers[0].ffn_norm.is_none());
+    assert!(default_model.layers[0].parallel_residual);
+    let Lfm2LayerOp::Attention(attn) = &default_model.layers[0].op else {
+        panic!("expected attention");
+    };
+    assert_eq!(attn.num_kv_heads, 1);
+    assert_eq!(attn.rotary_dim, head_dim);
+
+    // Refusals: non-7b options, missing untied head and unexpected biases.
+    let expect_refused = |tag: &str,
+                          cfg: &serde_json::Value,
+                          head_weight: bool,
+                          extra: &[(&str, Vec<usize>, Vec<f32>)],
+                          needle: &str| {
+        let d = TempDir::new(tag);
+        write(&d.0, "transformer.", cfg, ffn, head_weight, extra);
+        let loaded = ModelLoader::load_config(d.0.join("config.json")).expect("cfg");
+        let mut weights = WeightsContext::new();
+        weights.load_model_dir(&d.0).expect("weights");
+        let err = Lfm2ModelBuilder::new(gpu.ctx.clone(), gpu.engine.clone(), &weights, loaded)
+            .build()
+            .err()
+            .unwrap_or_else(|| panic!("{tag} must be refused"))
+            .to_string();
+        assert!(err.contains(needle), "{tag}: {err}");
+    };
+
+    for (tag, key, value) in [
+        (
+            "falcon-new-arch",
+            "new_decoder_architecture",
+            serde_json::json!(true),
+        ),
+        ("falcon-no-mqa", "multi_query", serde_json::json!(false)),
+        ("falcon-seq-attn", "parallel_attn", serde_json::json!(false)),
+        ("falcon-alibi", "alibi", serde_json::json!(true)),
+        ("falcon-bias", "bias", serde_json::json!(true)),
+        (
+            "falcon-two-ln",
+            "num_ln_in_parallel_attn",
+            serde_json::json!(2),
+        ),
+        (
+            "falcon-post-ln",
+            "apply_residual_connection_post_layernorm",
+            serde_json::json!(true),
+        ),
+    ] {
+        let mut cfg = base_cfg.clone();
+        cfg[key] = value;
+        expect_refused(tag, &cfg, false, &[], key);
+    }
+
+    let mut untied_cfg = base_cfg.clone();
+    untied_cfg["tie_word_embeddings"] = serde_json::json!(false);
+    expect_refused("falcon-no-head", &untied_cfg, false, &[], "lm_head.weight");
+    expect_refused(
+        "falcon-qkv-bias",
+        &base_cfg,
+        false,
+        &[(
+            "transformer.h.0.self_attention.query_key_value.bias",
+            vec![hidden + 2 * kv_out],
+            vec![0.0; hidden + 2 * kv_out],
+        )],
+        "query_key_value.bias",
+    );
+    expect_refused(
+        "falcon-head-bias",
+        &untied_cfg,
+        true,
+        &[("lm_head.bias", vec![VOCAB], vec![0.0; VOCAB])],
+        "lm_head.bias",
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
 fn alibi_table_for_longer_sequence_grows_and_is_shared() {
     let gpu = gpu();
     for heads in [4usize, 6] {

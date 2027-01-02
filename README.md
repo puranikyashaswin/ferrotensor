@@ -543,7 +543,7 @@ has not been benchmarked against them. Kernel-level numbers for Ferrotensor alon
 - The cause of the `Buffer is not mapped` failure in the full DX12 run on WARP
 - Op fusion measured on each of these GPUs as it is now, on by default with a compiled kernel per chain shape (the A10G and T4 figures are from before both)
 - Release benchmarks on four GPU types (A10G, L4, L40S and V520), against PyTorch + PEFT on the NVIDIA GPUs, with a matched memory comparison
-- More model families: Llama, Mistral, Qwen2, Qwen3, Granite, SmolLM3, BLOOM, GPT-2, GPT-Neo, GPT-NeoX, OPT, Phi, StarCoder2 and Qwen4 load today (released LFM2 checkpoints are rejected because per-head q/k layernorm and conv B/C gating are not wired up yet)
+- More model families: Llama, Mistral, Qwen2, Qwen3, Granite, SmolLM3, BLOOM, Falcon (7b form), GPT-2, GPT-Neo, GPT-NeoX, OPT, Phi, StarCoder2 and Qwen4 load today (released LFM2 checkpoints are rejected because per-head q/k layernorm and conv B/C gating are not wired up yet)
 - LoRA measured on models larger than 1.7B on a 48 GB GPU
 - `f16`/`bf16` tensors in the `ferrotensor` API and f16/bf16 training, convolutions, sort/top-k
 - Linux arm64 wheels and CLI, tested on Arm64 with an NVIDIA GPU

@@ -20,7 +20,10 @@
 //! layer, biases on all six block linears, a plain GELU-tanh MLP and a tied
 //! head) and Phi (single shared LayerNorm, parallel residuals, partial RoPE,
 //! `self_attn.dense`, biases on all six block linears and on `lm_head`, a
-//! plain GELU-new MLP and an untied head).
+//! plain GELU-new MLP and an untied head) and Falcon (7b form: single shared
+//! LayerNorm, parallel residuals, full RoPE, contiguous MQA
+//! `self_attention.query_key_value`, `self_attention.dense`, no linear biases,
+//! a plain GELU MLP and a tied head).
 //!
 //! `scripts/gen_family_fixtures.py` builds one tiny random model per family,
 //! saves it, and records its logits and the gradients of a cross-entropy
@@ -154,6 +157,18 @@ const PHI_LINEARS: &[&str] = &[
     "mlp.fc2",
 ];
 
+/// Falcon (7b form) names its attention output projection `dense` and its
+/// plain MLP projections `dense_h_to_4h` and `dense_4h_to_h`; the model keeps
+/// `query_key_value` as three projections.
+const FALCON_LINEARS: &[&str] = &[
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.dense",
+    "mlp.dense_h_to_4h",
+    "mlp.dense_4h_to_h",
+];
+
 /// What differs between the rows of the fixture table.
 struct Family {
     /// The row of `gen_family_fixtures.py` and the fixture subdirectory.
@@ -242,6 +257,10 @@ fn enable_all_rope(model: &mut Lfm2Model) {
 
 fn disable_parallel_residual(model: &mut Lfm2Model) {
     for layer in &mut model.layers {
+        // A sequential block needs a norm of its own before the MLP.
+        if layer.ffn_norm.is_none() {
+            layer.ffn_norm = Some(layer.operator_norm.clone());
+        }
         layer.parallel_residual = false;
     }
 }
@@ -553,6 +572,31 @@ const PHI: Family = Family {
     rope_table: None,
     windows: &[None, None],
     control: drop_lm_head_bias,
+    unread: &[],
+};
+
+/// Falcon (7b form): single shared LayerNorm with bias, parallel residuals,
+/// full RoPE, contiguous MQA (`num_kv_heads = 1`), no linear biases, plain
+/// GELU MLP with explicit non-4x `ffn_hidden_size` and a tied head. The
+/// control switches parallel residuals off.
+const FALCON: Family = Family {
+    name: "falcon",
+    linears: FALCON_LINEARS,
+    // `dense` matches all three dense projections; `self_attention.dense`
+    // selects the output projection only.
+    lora_targets: &[
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "self_attention.dense",
+        "dense_h_to_4h",
+        "dense_4h_to_h",
+    ],
+    vocab: 96,
+    biased: &[],
+    rope_table: None,
+    windows: &[None, None],
+    control: disable_parallel_residual,
     unread: &[],
 };
 
@@ -967,6 +1011,7 @@ family!(gpt_neox, GPT_NEOX);
 family!(gpt_neox_sequential, GPT_NEOX_SEQUENTIAL);
 family!(bloom, BLOOM);
 family!(bloom_six_heads, BLOOM_SIX_HEADS);
+family!(falcon, FALCON);
 family!(opt, OPT);
 family!(phi, PHI);
 family!(starcoder2, STARCODER2);
@@ -1786,4 +1831,75 @@ fn phi_takes_no_fused_projections_or_fused_decode_path() {
         decoded
     });
     assert_close(&decoded, expected, REFERENCE_TOL, "Phi cached decoding");
+}
+
+/// Falcon (7b form) has no linear biases, full RoPE and no per-head norms, so
+/// both fused training projections (in f16 with LoRA on q, k and v) and fused
+/// decode (when the device supports it) fuse QKV on every layer while keeping
+/// the plain GELU MLP unfused. Both match the reference logits.
+#[test]
+#[ignore = "needs a GPU; skipped without FERROTENSOR_FAMILY_FIXTURES"]
+fn falcon_fused_projections_and_fused_decode_match_transformers() {
+    let Some(fixture) = Fixture::load(FALCON.name) else {
+        return;
+    };
+    let gpu = gpu();
+    let lora = LoRaConfig {
+        rank: 4,
+        alpha: 8.0,
+        target_modules: ["q_proj", "k_proj", "v_proj"].map(String::from).to_vec(),
+    };
+    let mut fused_model = fixture.build(&gpu, Some(lora), true);
+    let (qkv, gate_up) = fused_model
+        .enable_fused_projections_with(&gpu.engine, FusedMode::Force, FuseChoice::ON, 0)
+        .expect("enable fused projections");
+    assert_eq!(
+        (qkv, gate_up),
+        (fused_model.layers.len(), 0),
+        "Falcon fuses QKV only and no MLP"
+    );
+    let (_, expected) = fixture.expected("logits");
+    let ids = &fixture.case.ids;
+    let logits = fused_model.forward_with_dropout(&gpu.engine, ids, 0, None, None, None);
+    assert_close(
+        &host(&gpu, &logits),
+        expected,
+        2e-2,
+        "Falcon fused logits vs transformers",
+    );
+
+    let mut decode_model = fixture.build(&gpu, None, false);
+    let expected_qkv_decode = if gpu.engine.fused_decode_ready(&gpu.ctx) {
+        decode_model.layers.len()
+    } else {
+        0
+    };
+    let decode_groups = decode_model
+        .enable_fused_decode(&gpu.engine)
+        .expect("enable fused decode");
+    assert_eq!(
+        decode_groups,
+        (expected_qkv_decode, 0),
+        "Falcon fused decode fuses QKV only and no MLP"
+    );
+    let decoded = no_grad(|| {
+        let mut cache = decode_model
+            .new_kv_cache(ids.len())
+            .expect("all-attention model");
+        let prompt = 5;
+        let prefill = decode_model.forward(&gpu.engine, &ids[..prompt], 0, Some(&mut cache), None);
+        let mut decoded = host(&gpu, &prefill);
+        for pos in prompt..ids.len() {
+            let step =
+                decode_model.forward(&gpu.engine, &ids[pos..=pos], pos, Some(&mut cache), None);
+            decoded.extend(host(&gpu, &step));
+        }
+        decoded
+    });
+    assert_close(
+        &decoded,
+        expected,
+        REFERENCE_TOL,
+        "Falcon fused decode logits vs transformers",
+    );
 }

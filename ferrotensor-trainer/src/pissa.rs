@@ -411,7 +411,7 @@ pub fn seed_for(module: &str) -> u64 {
 /// Refuses a model whose layout PiSSA does not handle.
 ///
 /// # Errors
-/// When `config` is not a supported family, is BLOOM (fused
+/// When `config` is not a supported family, is BLOOM or Falcon (fused
 /// `query_key_value` and `transformer.h.N.self_attention.*` differ from
 /// internal names), is GPT-2 (it stores a projection as `[in, out]` and splits
 /// `c_attn` into three modules), is GPT-Neo (checkpoint names
@@ -426,6 +426,12 @@ pub fn check_family(config: &Lfm2Config) -> Result<(), String> {
     match spec.architecture {
         Architecture::Bloom => Err(
             "--lora-init pissa does not support BLOOM checkpoints: their fused \
+             query_key_value weight and tensor names (transformer.h.N.self_attention.*) differ \
+             from the model's internal names (model.layers.N.self_attn.*)"
+                .to_string(),
+        ),
+        Architecture::Falcon => Err(
+            "--lora-init pissa does not support Falcon checkpoints (falcon): their fused \
              query_key_value weight and tensor names (transformer.h.N.self_attention.*) differ \
              from the model's internal names (model.layers.N.self_attn.*)"
                 .to_string(),
@@ -1410,6 +1416,29 @@ mod tests {
         }));
         let e = check_family(&phi).expect_err("phi");
         assert!(e.contains("Phi") && e.contains("phi"), "{e}");
+        let falcon = config(serde_json::json!({
+            "architectures": ["FalconForCausalLM"],
+            "activation": "gelu",
+            "alibi": false,
+            "apply_residual_connection_post_layernorm": false,
+            "attention_dropout": 0.0,
+            "bias": false,
+            "ffn_hidden_size": 128,
+            "hidden_size": 32,
+            "layer_norm_epsilon": 1e-5,
+            "max_position_embeddings": 64,
+            "model_type": "falcon",
+            "multi_query": true,
+            "new_decoder_architecture": false,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "parallel_attn": true,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 64
+        }));
+        let e = check_family(&falcon).expect_err("falcon");
+        assert!(e.contains("Falcon") && e.contains("falcon"), "{e}");
     }
 
     #[test]

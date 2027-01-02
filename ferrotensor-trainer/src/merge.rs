@@ -659,6 +659,16 @@ pub fn merge_adapter(
             )
             .into());
         }
+        Some("falcon") => {
+            return Err(format!(
+                "{}: merge does not support Falcon checkpoints (falcon): \
+                 their fused query_key_value weight and tensor names \
+                 (transformer.h.N.self_attention.*) differ from the model's internal names \
+                 (model.layers.N.self_attn.*)",
+                config_path.display()
+            )
+            .into());
+        }
         Some("gpt_neo") => {
             return Err(format!(
                 "{}: merge does not support GPT-Neo checkpoints: their tensor names \
@@ -1333,6 +1343,49 @@ mod tests {
         let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
         assert!(err.contains("Phi"), "{err}");
         assert!(err.contains("phi"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_refuses_falcon_by_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrotensor_merge_refuse_falcon_{}",
+            std::process::id()
+        ));
+        let out = dir.join("merged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "falcon",
+                "hidden_size": 32,
+                "ffn_hidden_size": 128,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "activation": "gelu",
+                "layer_norm_epsilon": 1e-5,
+                "rope_theta": 10000.0,
+                "multi_query": true,
+                "parallel_attn": true,
+                "new_decoder_architecture": false,
+                "alibi": false,
+                "bias": false,
+                "tie_word_embeddings": true,
+                "vocab_size": 64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = LoraCheckpoint {
+            tensors: HashMap::new(),
+            metadata: None,
+        };
+        let err = merge_adapter(&dir, &adapter, &out).unwrap_err().to_string();
+        assert!(err.contains("Falcon"), "{err}");
+        assert!(err.contains("falcon"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
