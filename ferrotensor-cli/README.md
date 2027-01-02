@@ -2080,11 +2080,13 @@ side after the request counts as gone too, so keep the connection open until the
 answer arrives (`curl` does).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
-on the pages when more than 4,096 of its tokens are missing in the contiguous
-cache and the model's heads do not have 64 values. What the pages would read again
-of a kept conversation counts against that. With Qwen3-8B on an H100 NVL,
-18,000 tokens then take 7.0 s to the first word in place of 40.7, and each token
-of the reply takes 1.3 ms more.
+on the pages when more than 16,384 of its tokens are missing in the contiguous
+cache and the model's heads have 128 values. The border is 4,096 tokens where
+attention does not run on those matrices for the model's heads (any size but 64 and
+128); with heads of 64 the prompt stays on the contiguous cache. What the pages would
+read again of a kept conversation counts against that. On an H100 NVL, a reply of 500
+tokens to 21,812 with Qwen3 0.6B takes 5.0 s on the pages and 5.8 on the contiguous
+cache, 2.3 and 3.8 s of them to the first word.
 
 `--max-tokens-cap N` (default 2048) cuts `max_tokens` and
 `max_completion_tokens` to at most `N`, whatever the request asks for.

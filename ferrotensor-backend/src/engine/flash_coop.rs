@@ -269,10 +269,11 @@ impl FlashCoop {
         self.enabled.load(Relaxed) && !(forbidden(NARROW) && forbidden(WIDE))
     }
 
-    /// Whether the kernels run on 16x16 matrices, but not for heads of `head_dim` values.
-    fn lacks_heads_of(&self, head_dim: u32) -> bool {
-        let usable = [NARROW, WIDE].map(|rows| self.usable((rows, head_dim)));
-        self.frag == Frag::Sixteen && self.allows_heads_of(head_dim) && usable == [false; 2]
+    /// Whether the kernels take heads of `head_dim` values; `None` where they are switched off or
+    /// run on 8x8 matrices.
+    fn takes_heads_of(&self, head_dim: u32) -> Option<bool> {
+        let on = self.frag == Frag::Sixteen && self.allows_heads_of(head_dim);
+        on.then(|| self.usable((NARROW, head_dim)) || self.usable((WIDE, head_dim)))
     }
 
     /// Whether there are kernels for `size`, the rows per workgroup and the values of a head,
@@ -612,12 +613,13 @@ impl ComputeEngine {
             })
     }
 
-    /// Whether attention runs on 16x16 cooperative matrices here, but not for heads of `head_dim`
-    /// values. No on an Apple GPU, whose matrices are 8x8: nobody has timed the pages there.
-    pub fn lacks_coop_attention(&self, head_dim: usize) -> bool {
-        let flash = self.coop.as_ref().and_then(|c| c.flash.as_ref());
-        let head_dim = u32::try_from(head_dim).unwrap_or(u32::MAX);
-        flash.is_some_and(|flash| flash.lacks_heads_of(head_dim))
+    /// Whether attention over a cache in one piece runs on 16x16 cooperative matrices for heads of
+    /// `head_dim` values. `None` where no attention runs on such matrices: they are missing or
+    /// switched off, or the matrices are the 8x8 ones of an Apple GPU.
+    #[must_use]
+    pub fn coop_attention_takes(&self, head_dim: usize) -> Option<bool> {
+        let flash = self.coop.as_ref()?.flash.as_ref()?;
+        flash.takes_heads_of(u32::try_from(head_dim).unwrap_or(u32::MAX))
     }
 
     /// Whether a call of this shape runs on the cooperative kernels.
@@ -805,20 +807,20 @@ mod tests {
             flash
         };
         let flash = on(None, Frag::Sixteen, 48);
-        assert!(!flash.lacks_heads_of(64) && !flash.lacks_heads_of(128));
-        assert!(flash.lacks_heads_of(96) && flash.lacks_heads_of(256));
+        let takes = |flash: &FlashCoop| [64, 96, 128, 256].map(|d| flash.takes_heads_of(d));
+        assert_eq!(takes(&flash), [true, false, true, false].map(Some));
         assert!(!flash.usable((64, 128)));
         assert_eq!(flash.head_sizes(), [64, 128]);
         // 32 rows of heads of 64 fit where 64 rows do not.
         let small = on(None, Frag::Sixteen, 40);
-        assert!(small.lacks_heads_of(128) && !small.lacks_heads_of(64));
+        assert_eq!(takes(&small), [true, false, false, false].map(Some));
         assert_eq!(small.rows(shape(8, 32, 1024)), 32);
         small.rows.store(64, super::Relaxed);
         assert_eq!(small.rows(shape(8, 32, 1024)), 32);
         assert!(on(None, Frag::Sixteen, 32).head_sizes().is_empty());
-        assert!(!on(Some("0"), Frag::Sixteen, 48).lacks_heads_of(96));
+        assert_eq!(takes(&on(Some("0"), Frag::Sixteen, 48)), [None; 4]);
         let apple = on(None, Frag::Eight, 32);
-        assert!(apple.configured_enabled && !apple.lacks_heads_of(128));
+        assert!(apple.configured_enabled && takes(&apple) == [None; 4]);
         assert_eq!(apple.head_sizes(), [64]);
     }
 
@@ -827,8 +829,8 @@ mod tests {
         for (refused, other) in [(64, 128), (128, 64)] {
             let flash = FlashCoop::new_with_env(None, None, Frag::Sixteen, None);
             flash.refused(refused).store(true, super::Relaxed);
-            assert!(!flash.usable((32, refused)) && flash.lacks_heads_of(refused));
-            assert!(flash.usable((32, other)) && !flash.lacks_heads_of(other));
+            assert!(!flash.usable((32, refused)) && flash.takes_heads_of(refused) == Some(false));
+            assert!(flash.usable((32, other)) && flash.takes_heads_of(other) == Some(true));
         }
     }
 
@@ -1349,7 +1351,7 @@ mod tests {
         let f_both = super::FlashCoop::new(super::Frag::Sixteen, Some(&cal_both));
         assert!(!f_both.usable((32, 64)) && !f_both.usable((64, 64)));
         // Nobody ran heads of 128 there.
-        assert!(f_both.usable((32, 128)) && !f_both.lacks_heads_of(64));
+        assert!(f_both.usable((32, 128)) && f_both.takes_heads_of(64).is_none());
     }
 
     /// An attention call for heads of any size.
