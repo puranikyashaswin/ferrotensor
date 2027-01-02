@@ -1356,6 +1356,15 @@ async fn load_base_opts(
     })
 }
 
+/// Sends the products with 4-bit and 8-bit weights of a command that trains or scores to the
+/// cooperative matrices too, where the card has them. Both have an answer to a value that f16
+/// cannot hold: a trainer lowers its loss scale, and a score is taken again on the f32 kernels.
+pub(crate) fn use_coop_for_quantized(base: &Loaded) {
+    if base.q4.is_some() || base.q8 {
+        base.engine.enable_inference_coop_quant();
+    }
+}
+
 /// What a run of `base` stored at 8 bits in `model`, for its records.
 fn q8_record(base: &Loaded, model: &Lfm2Model) -> Option<Q8Record> {
     base.q8.then(|| Q8Record {
@@ -2004,7 +2013,7 @@ async fn evaluate(
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
 /// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
-/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
+/// 8-bit ones after [`use_coop_for_quantized`] or with `FERROTENSOR_COOP_QUANT=1`.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -2172,6 +2181,7 @@ async fn eval(args: EvalArgs) -> Result<()> {
     if let Some(records) = &preferences {
         return dpo::eval(&args, &base, records);
     }
+    use_coop_for_quantized(&base);
     let ds = load_dataset_with_family(&args.data, &base.tokenizer, &base.config, &base.family)?;
     let model = build_with_adapter(&base, args.lora.as_deref())?;
     let t = Instant::now();
@@ -3482,6 +3492,7 @@ async fn train_with_options(
         note_model_type,
     )
     .await?;
+    use_coop_for_quantized(&base);
     base.head_memory = args.head_memory_mib.map(head_memory_bytes);
     let limits = base.ctx.device.limits();
     finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
@@ -6587,6 +6598,29 @@ mod tests {
             .unwrap()
             .tensor
             .backward(&base.engine);
+    }
+
+    /// On a card with 16x16 matrices 4-bit and 8-bit weights take them as f16 ones do; any other
+    /// card and a model without such weights stay as they are.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn quantized_weights_take_the_cooperative_matrices_that_f16_ones_take() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-quant-{}", std::process::id()));
+        for (q4, q8) in [(false, false), (true, false), (false, true)] {
+            let mut base = tiny_base(&dir);
+            base.q4 = q4.then(Q4Selection::default);
+            base.q8 = q8;
+            let forced = base.engine.coop_quant_active();
+            use_coop_for_quantized(&base);
+            let kept_off = std::env::var("FERROTENSOR_COOP_QUANT").is_ok_and(|v| v != "1");
+            let takes = (q4 || q8) && base.engine.coop_weight_gradient_active() && !kept_off;
+            assert_eq!(
+                base.engine.coop_quant_active(),
+                takes || forced,
+                "{q4} {q8}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

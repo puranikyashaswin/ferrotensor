@@ -82,12 +82,13 @@ pub const MIN_ROWS: u32 = 2;
 /// Environment variable that controls cooperative-matrix routing for 4-bit and
 /// 8-bit weights:
 ///
-/// - Unset or empty: off on a bare engine (training, eval, tests). Callers that
-///   pair execution with an `f32` overflow-retry guard may opt in on measured
+/// - Unset or empty: off on a bare engine. Callers that answer an overflow,
+///   with an `f32` retry or a loss scale that falls, may opt in on measured
 ///   `16x16` adapters (`Frag::Sixteen`) via
-///   [`ComputeEngine::enable_inference_coop_quant`]. Stays off on `8x8`
-///   adapters (Apple Metal) when unset.
-/// - `1`: forced on everywhere (training included).
+///   [`ComputeEngine::enable_inference_coop_quant`], as the commands `train`,
+///   `finetune` and `eval` do. Stays off on `8x8` adapters (Apple Metal) when
+///   unset.
+/// - `1`: forced on everywhere.
 /// - Any other non-empty value (such as `0`): forced off everywhere, even if
 ///   [`ComputeEngine::enable_inference_coop_quant`] is called.
 ///
@@ -112,8 +113,8 @@ pub const MIN_ROWS: u32 = 2;
 ///   NaN, and is counted in [`ComputeEngine::coop_f16_overflows`].
 const COOP_QUANT_ENV: &str = "FERROTENSOR_COOP_QUANT";
 
-/// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (caller chooses: off
-/// for training, on when inference calls [`ComputeEngine::enable_inference_coop_quant`]),
+/// Parses [`COOP_QUANT_ENV`]: `None` when unset or empty (the caller chooses with
+/// [`ComputeEngine::enable_inference_coop_quant`]),
 /// `Some(true)` for `"1"`, and `Some(false)` for any other non-empty value.
 fn coop_quant_policy_from_env(value: Option<&str>) -> Option<bool> {
     match value.map(str::trim) {
@@ -782,8 +783,9 @@ impl ComputeEngine {
     /// Enables cooperative-matrix routing for 4-bit and 8-bit weights when
     /// `FERROTENSOR_COOP_QUANT` is unset and the device uses measured `16x16`
     /// fragments (`Frag::Sixteen`). Callers must pair this with an `f32`
-    /// overflow-retry guard; an explicit `FERROTENSOR_COOP_QUANT=0` keeps them
-    /// off, `8x8` Metal adapters stay off when unset, and training never calls it.
+    /// overflow-retry guard, or in training with a loss scale that falls; an
+    /// explicit `FERROTENSOR_COOP_QUANT=0` keeps them off, and `8x8` Metal
+    /// adapters stay off when unset.
     pub fn enable_inference_coop_quant(&self) {
         if let Some(coop) = self.coop.as_ref() {
             if !coop.quant_refused.load(Relaxed)

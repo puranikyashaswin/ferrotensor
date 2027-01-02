@@ -289,15 +289,16 @@ the frozen weights of every decoder-block projection (`q/k/v/o_proj`,
 input dimension, one f16 scale and one f16 minimum per group, about 4.5
 bits per weight. They are quantised on the host while the model loads,
 from the f16/f32/bf16 safetensors, and the matmul decodes them and
-computes in f32. `lm_head` stays f16 and the frozen embedding table is f16; the
+computes in f32, or on cooperative matrices as said below. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
 
-`FERROTENSOR_COOP_QUANT=1` (off by default) sends the matmuls against 4-bit
-and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
-matrices, on a device that runs the cooperative-matrix kernels (below). The
-decoded weight and the input are then rounded to f16 and the sums are f32, so
-the outputs differ from the kernels above by that rounding. Unset, or with any
-other value, nothing changes.
+`train` and `finetune`, and `eval` for the loss of text and for choices, send
+the matmuls against 4-bit and 8-bit base weights (`--q4-weights`,
+`--q8-weights`) to cooperative matrices, on a device that runs the
+cooperative-matrix kernels (below) with 16x16 matrices. The decoded weight and
+the input are then rounded to f16 and the sums are f32, so the outputs differ
+from the kernels above by that rounding. `FERROTENSOR_COOP_QUANT=1` does the
+same in every command, and `FERROTENSOR_COOP_QUANT=0` in none.
 
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from

@@ -577,6 +577,7 @@ pub fn search_finetune_plan(
 ) -> Result<(PlanSearchReport, Option<HardwareCalibration>)> {
     let clamped_budget = budget_secs.clamp(1.0, MAX_PLAN_SEARCH_BUDGET_SECS);
     let mut base = pollster::block_on(crate::load_base(&train_args.model, KernelTiming::Off))?;
+    crate::use_coop_for_quantized(&base);
     base.head_memory = train_args.head_memory_mib.map(crate::head_memory_bytes);
     let dataset = crate::load_dataset(&train_args.data, &base.tokenizer, &base.config)?;
     let weights = base

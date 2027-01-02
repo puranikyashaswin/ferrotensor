@@ -570,11 +570,10 @@ pass and the attention over pages, on tiny shapes. A driver that refuses only
 the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
-they run at startup during the first-use check; with the variable unset,
-quantized/MoE cooperative routing stays off in all CLI commands (no command
-calls `ComputeEngine::enable_inference_coop_quant` yet) so those checks do not
-run unless a library caller opts in via `enable_inference_coop_quant`, in which
-case they run lazily on first quantized cooperative dispatch. A failure there
+they run at startup during the first-use check; with the variable unset they
+run lazily on the first quantized cooperative dispatch, after a command
+(`train`, `finetune`, `eval`) or a library caller has opted in via
+`ComputeEngine::enable_inference_coop_quant`. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
 on that driver skip them without a recheck.
@@ -594,9 +593,11 @@ running quantized/MoE checks if the first-use check refused them) and reports
 each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
-too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
-built, sends them there where those kernels run; any other value counts as
-off. Off, they run on the kernels that decode the weight in f32. On, the
+too. `train` and `finetune`, and `eval` for the loss of text and for choices,
+send them there on a card with 16x16 matrices. Elsewhere they are off by
+default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is built, turns
+them on in every command, and any other value keeps them off in every command.
+Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
 the sums are f32; a value past the f16 range is clamped, counted as above, and
 marks its overflowing output row with a NaN (or every row of its output tile

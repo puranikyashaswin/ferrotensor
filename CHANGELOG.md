@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrotensor-hub`: `FerrotensorHub::find_snapshot` finds the cached snapshot of a branch, a tag or a commit.
 
 ### Changed
+- `train` and `finetune`, and `eval` for the loss of text and for choices, run the products with 4-bit and 8-bit weights (`--q4-weights`, `--q8-weights`) on cooperative matrices, where a card has 16x16 ones and runs those with f16 weights there. Before, this took `FERROTENSOR_COOP_QUANT=1`. The weights and inputs of these products are rounded to f16, so losses differ slightly from before; `FERROTENSOR_COOP_QUANT=0` keeps the f32 kernels. `generate`, `chat` and `serve` are unchanged.
 - Public types and functions that changed for code that uses the crates. A struct built field by field, or an enum matched variant by variant, needs an update:
   - `ferrotensor-backend`: `ComputeEngine::q4_fast_config` takes the group size as a third argument, and `Q4FastConfig` has the new field `group`. `AttentionOptions` has the new field `scale`, and `Q4Error` the variant `WrongPacked`.
   - `ferrotensor-autograd`: new fields `AttentionGeometry::scale`, `FlashAttentionNode::scale`, `RoPENode::rotary_dim` and `MuonCheckpoint::base_lr`.
