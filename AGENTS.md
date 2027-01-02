@@ -275,7 +275,7 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 `factor`, `low_freq_factor` or `high_freq_factor`, or with no context length
 (`original_max_position_embeddings` in the object or the config, else
 `max_position_embeddings`), `use_sliding_window: true` for a `model_type` other than
-`mistral`, `phi3` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
+`mistral`, `phi3` and `qwen2`, a `sliding_attention` layer without a window, a head size above 256); a model
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
 `hf download <id>`); in `finetune`, a model that has to be downloaded and `hf` not
 found, a gated model this machine has no access to, a model, `--revision` or token

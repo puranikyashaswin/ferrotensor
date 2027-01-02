@@ -321,6 +321,16 @@ pub struct Lfm2Config {
     /// [`ModelLoader::config_from_bytes`] for `phi` only.
     #[serde(skip)]
     pub qk_layernorm: Option<bool>,
+    /// GPT-J: how many leading values of each head RoPE turns (`rotary_dim`,
+    /// default `64`). Filled by [`ModelLoader::config_from_bytes`] for `gptj`
+    /// only so other families ignore the key.
+    #[serde(skip)]
+    pub rotary_dim: Option<usize>,
+    /// GPT-J: old key (`rotary`, `false` is refused when the model is built).
+    /// Filled by [`ModelLoader::config_from_bytes`] for `gptj` only so other
+    /// families ignore the key.
+    #[serde(skip)]
+    pub rotary: Option<bool>,
 }
 
 impl Lfm2Config {
@@ -703,6 +713,7 @@ fn drop_ignored_names(obj: &mut serde_json::Map<String, serde_json::Value>) -> b
     let model_type = obj.get("model_type").and_then(serde_json::Value::as_str);
     let (activation, width) = match model_type {
         Some("gpt2") => ("activation_function", "n_inner"),
+        Some("gptj") => ("activation_function", "intermediate_size"),
         Some("opt") => ("activation_function", "ffn_dim"),
         Some("gpt_neo") => ("activation_function", "intermediate_size"),
         _ => ("hidden_act", "intermediate_size"),
@@ -1019,6 +1030,80 @@ fn parse_phi_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderEr
     Ok(config)
 }
 
+/// Reads GPT-J-specific keys (`rotary`, `rotary_dim`) and fills the
+/// `transformers` 5.27.1 defaults without affecting other model families,
+/// refusing conflicting spellings by name.
+fn parse_gptj_config(origin: &Path, bytes: &[u8]) -> Result<LlamaConfig, LoaderError> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| json_error(origin, e))?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err(json_error(origin, "expected a JSON object"));
+    };
+    drop_ignored_names(obj);
+    for (alias, canonical) in [
+        ("n_positions", "max_position_embeddings"),
+        ("n_embd", "hidden_size"),
+        ("n_layer", "num_hidden_layers"),
+        ("n_head", "num_attention_heads"),
+        ("n_inner", "intermediate_size"),
+    ] {
+        if obj.get(alias).is_some_and(serde_json::Value::is_null) {
+            obj.remove(alias);
+        }
+        if obj.get(canonical).is_some_and(serde_json::Value::is_null) {
+            obj.remove(canonical);
+        }
+        rename_alias(origin, obj, alias, canonical)?;
+    }
+    for (key, default) in [
+        ("vocab_size", 50_400),
+        ("hidden_size", 4_096),
+        ("num_hidden_layers", 28),
+        ("num_attention_heads", 16),
+        ("max_position_embeddings", 2_048),
+    ] {
+        if obj.get(key).is_none_or(serde_json::Value::is_null) {
+            obj.insert(key.to_string(), serde_json::json!(default));
+        }
+    }
+    if obj
+        .get("intermediate_size")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        let hidden_size = obj
+            .get("hidden_size")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(4_096);
+        obj.insert(
+            "intermediate_size".to_string(),
+            serde_json::json!(hidden_size.saturating_mul(4)),
+        );
+    }
+    let rotary_dim = match obj.get("rotary_dim") {
+        None => Some(64),
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    json_error(
+                        origin,
+                        format!("invalid rotary_dim: {value} (expected a positive integer)"),
+                    )
+                })?,
+        ),
+    };
+    let rotary = parse_opt_bool(origin, obj, "rotary")?;
+    let mut config: LlamaConfig = serde_json::from_value(raw).map_err(|e| json_error(origin, e))?;
+    if config.tie_word_embeddings.is_none() {
+        config.tie_word_embeddings = Some(false);
+    }
+    config.rotary_dim = rotary_dim;
+    config.rotary = rotary;
+    Ok(config)
+}
+
 /// Reads model config files and raw safetensors files.
 pub struct ModelLoader {
     // Map weight name -> (mmap_index, tensor_view) logic
@@ -1060,6 +1145,10 @@ impl ModelLoader {
             }
             Some("gpt_neox") => {
                 let config = parse_gpt_neox_config(origin, bytes)?;
+                return finish_config(origin, config);
+            }
+            Some("gptj") => {
+                let config = parse_gptj_config(origin, bytes)?;
                 return finish_config(origin, config);
             }
             Some("phi") => {
@@ -2645,6 +2734,7 @@ mod tests {
         let widths = ["intermediate_size", "n_inner", "ffn_dim"];
         for (family, act, width) in [
             ("gpt2", "activation_function", "n_inner"),
+            ("gptj", "activation_function", "intermediate_size"),
             ("opt", "activation_function", "ffn_dim"),
             ("gpt_neo", "activation_function", "intermediate_size"),
             ("gpt_neox", "hidden_act", "intermediate_size"),
@@ -2679,7 +2769,7 @@ mod tests {
             }
             for width in widths
                 .into_iter()
-                .filter(|_| !matches!(family, "starcoder2" | "phi"))
+                .filter(|_| !matches!(family, "gptj" | "starcoder2" | "phi"))
             {
                 assert_eq!(
                     config(&[(width, 37.into())]).intermediate_size,
@@ -2874,5 +2964,101 @@ mod tests {
         assert_eq!(cfg.norm_eps, 1e-6);
         assert_eq!(cfg.partial_rotary_factor, None);
         assert_eq!(cfg.qk_layernorm, None);
+    }
+
+    #[test]
+    fn gptj_config_reads_keys_and_fills_defaults() {
+        let minimal = r#"{"model_type": "gptj"}"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), minimal.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 50_400);
+        assert_eq!(cfg.hidden_size, 4_096);
+        assert_eq!(cfg.intermediate_size, 4 * 4_096);
+        assert_eq!(cfg.num_hidden_layers, 28);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.rotary_dim, Some(64));
+        assert_eq!(cfg.rotary, None);
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+
+        let full = r#"{
+            "model_type": "gptj",
+            "n_embd": 4096,
+            "n_head": 16,
+            "n_inner": null,
+            "n_layer": 28,
+            "n_positions": 2048,
+            "rotary": true,
+            "rotary_dim": 64,
+            "scale_attn_weights": true,
+            "activation_function": "gelu_new",
+            "layer_norm_epsilon": 1e-5,
+            "vocab_size": 50400,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), full.as_bytes()).unwrap();
+        assert_eq!(cfg.vocab_size, 50_400);
+        assert_eq!(cfg.hidden_size, 4_096);
+        assert_eq!(cfg.intermediate_size, 4 * 4_096);
+        assert_eq!(cfg.num_hidden_layers, 28);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.max_position_embeddings, Some(2_048));
+        assert_eq!(cfg.hidden_act.as_deref(), Some("gelu_new"));
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.rotary_dim, Some(64));
+        assert_eq!(cfg.rotary, Some(true));
+        assert_eq!(cfg.scale_attn_weights, Some(true));
+        assert_eq!(cfg.tie_word_embeddings, Some(false));
+    }
+
+    #[test]
+    fn gptj_config_refuses_conflicts_and_bad_types() {
+        for (field, value) in [
+            ("rotary_dim", "null"),
+            ("rotary_dim", "-1"),
+            ("rotary_dim", "\"64\""),
+        ] {
+            let text = format!(r#"{{"model_type": "gptj", "{field}": {value}}}"#);
+            let err = ModelLoader::config_from_bytes(Path::new("config.json"), text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+            assert!(err.contains("expected a positive integer"), "{err}");
+        }
+        let bad_rotary = r#"{"model_type": "gptj", "rotary": "yes"}"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), bad_rotary.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rotary"), "{err}");
+
+        let conflict = r#"{"model_type": "gptj", "n_embd": 64, "hidden_size": 32}"#;
+        let err = ModelLoader::config_from_bytes(Path::new("config.json"), conflict.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n_embd") && err.contains("hidden_size"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn other_families_ignore_gptj_keys() {
+        let llama = r#"{
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 2,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "rotary_dim": "ignored",
+            "rotary": "ignored"
+        }"#;
+        let cfg =
+            ModelLoader::config_from_bytes(Path::new("config.json"), llama.as_bytes()).unwrap();
+        assert_eq!(cfg.rotary_dim, None);
+        assert_eq!(cfg.rotary, None);
     }
 }

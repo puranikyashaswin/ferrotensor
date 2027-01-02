@@ -93,7 +93,7 @@ pub struct Lfm2Block {
     /// Convolution or attention.
     pub op: Lfm2LayerOp,
     /// Norm before the MLP, or `None` to reuse `operator_norm` when
-    /// `parallel_residual` is `true` (Phi).
+    /// `parallel_residual` is `true` (GPT-J and Phi).
     pub ffn_norm: Option<RMSNorm>,
     /// Feed-forward.
     pub mlp: MLP,
@@ -542,7 +542,7 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
         Architecture::Bloom | Architecture::GptNeoX | Architecture::Phi => {
             ["q_proj", "k_proj", "v_proj", "dense"]
         }
-        Architecture::GptNeo | Architecture::Opt => arch.names().attn_proj,
+        Architecture::GptNeo | Architecture::GptJ | Architecture::Opt => arch.names().attn_proj,
         Architecture::Llama | Architecture::Lfm2 | Architecture::Starcoder2 => {
             ["q_proj", "k_proj", "v_proj", "o_proj"]
         }
@@ -551,14 +551,15 @@ pub(crate) fn attn_names(arch: Architecture) -> [&'static str; 4] {
 
 /// The names the model gives the gate, up and down projections of an MLP of
 /// `arch`: the Llama names for Llama and LFM2 models (as always), and the
-/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX, OPT, Phi and
-/// StarCoder2, whose gate name is empty and unused.
+/// names of the family table for BLOOM, GPT-2, GPT-Neo, GPT-NeoX, GPT-J, OPT,
+/// Phi and StarCoder2, whose gate name is empty and unused.
 pub(crate) fn mlp_names(arch: Architecture) -> [&'static str; 3] {
     match arch {
         Architecture::Bloom
         | Architecture::Gpt2
         | Architecture::GptNeo
         | Architecture::GptNeoX
+        | Architecture::GptJ
         | Architecture::Opt
         | Architecture::Phi
         | Architecture::Starcoder2 => arch.names().mlp_proj,
@@ -2334,5 +2335,25 @@ mod tests {
             ["q_proj", "k_proj", "v_proj", "dense"]
         );
         assert_eq!(mlp_names(Architecture::Phi), ["", "fc1", "fc2"]);
+    }
+
+    #[test]
+    fn gptj_names_match_family_table() {
+        use super::{attn_names, mlp_names};
+        use crate::family::GPTJ_NAMES;
+        assert_eq!(
+            block_names(Architecture::GptJ),
+            [
+                GPTJ_NAMES.operator_norm,
+                GPTJ_NAMES.ffn_norm,
+                GPTJ_NAMES.mlp
+            ]
+        );
+        assert_eq!(GPTJ_NAMES.ffn_norm, "");
+        assert_eq!(
+            attn_names(Architecture::GptJ),
+            ["q_proj", "k_proj", "v_proj", "out_proj"]
+        );
+        assert_eq!(mlp_names(Architecture::GptJ), ["", "fc_in", "fc_out"]);
     }
 }
