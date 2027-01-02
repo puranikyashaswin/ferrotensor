@@ -1191,14 +1191,14 @@ impl<'a> Floor<'a> {
             i += 1;
             for mark in [&mut r.branch, &mut r.keep_at] {
                 if mark.is_some_and(|at| r.sequence.len() >= at) {
-                    self.cache.keep_branch(&r.sequence);
+                    self.cache.keep_branch(&self.base.engine, &r.sequence);
                     *mark = None;
                 }
             }
             let mut over = false;
             if let Some(id) = picked {
                 if r.last_token.is_none() {
-                    self.cache.keep(&r.sequence);
+                    self.cache.keep(&self.base.engine, &r.sequence);
                 }
                 r.last_token = Some(id);
                 if self.stop.contains(&id) {
@@ -1216,7 +1216,7 @@ impl<'a> Floor<'a> {
             if over || timed_out || r.asked.cancel.load(Relaxed) {
                 if over || timed_out {
                     r.asked.send(Event::End { timed_out });
-                    self.cache.keep(&r.sequence);
+                    self.cache.keep(&self.base.engine, &r.sequence);
                 }
                 self.cache.finish(std::mem::take(&mut r.sequence));
                 return false;

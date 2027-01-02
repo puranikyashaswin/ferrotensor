@@ -48,7 +48,7 @@ impl Int4Rows {
     }
 }
 
-fn wrong_shape(name: &str, got: &[usize], want: &[usize]) -> BuildError {
+pub(super) fn wrong_shape(name: &str, got: &[usize], want: &[usize]) -> BuildError {
     BuildError::Other(format!("{name} has shape {got:?}, expected {want:?}"))
 }
 
@@ -80,9 +80,22 @@ impl Lfm2ModelBuilder<'_> {
         check_packing(self.config.quantization_config.as_ref()).map_err(BuildError::Other)
     }
 
+    /// Refuses weights under `prefix` of more or fewer layers than the settings give.
+    pub(super) fn check_stored_layers(&self, prefix: &str) -> Result<()> {
+        let names = self.weights.tensor_names();
+        let stored = stored_layers(names.filter(|name| name.starts_with(prefix)));
+        let layers = self.config.num_hidden_layers;
+        if stored != layers {
+            return Err(BuildError::Other(format!(
+                "the weights hold {stored} layers, but config.json gives num_hidden_layers {layers}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Refuses a checkpoint with weights that begin with one of `prefixes` and that the
     /// model did not read: `what` would compute something else than the checkpoint says.
-    fn check_all_read(&self, what: &str, prefixes: &[&str]) -> Result<()> {
+    pub(super) fn check_all_read(&self, what: &str, prefixes: &[&str]) -> Result<()> {
         let read: HashSet<String> = self.weights.tensors_read().into_iter().collect();
         let mut unread: Vec<&str> = self
             .weights
@@ -129,7 +142,7 @@ impl Lfm2ModelBuilder<'_> {
     }
 
     /// The values of `name`, which must have the shape `want`.
-    fn exact_values(&self, name: &str, want: &[usize]) -> Result<Vec<f32>> {
+    pub(super) fn exact_values(&self, name: &str, want: &[usize]) -> Result<Vec<f32>> {
         let (values, shape) = self.read(name)?;
         if shape != want {
             return Err(wrong_shape(name, &shape, want));
@@ -185,11 +198,11 @@ impl Lfm2ModelBuilder<'_> {
         })
     }
 
-    fn refuse_bias(&self, prefix: &str) -> Result<()> {
+    pub(super) fn refuse_bias(&self, prefix: &str) -> Result<()> {
         let bias = format!("{prefix}.bias");
         if self.has(&bias)? {
             return Err(BuildError::Other(format!(
-                "{bias}: Muse Glimmer's projections have no bias, and this one would be left out"
+                "{bias}: the projections of this model have no bias, and this one would be left out"
             )));
         }
         Ok(())
@@ -282,17 +295,17 @@ impl Lfm2ModelBuilder<'_> {
         Ok(int4)
     }
 
-    /// Muse's output head in parts of whole output rows of at most `max_binding` bytes
-    /// each, one part when it fits.
-    fn muse_head(&self, max_binding: usize) -> Result<Vec<Linear>> {
-        let name = "lm_head.weight";
+    /// The output head with the rows of the table `prefix`, in parts of whole output rows
+    /// of at most `max_binding` bytes each, one part when it fits.
+    pub(super) fn head_in_parts(&self, prefix: &str, max_binding: usize) -> Result<Vec<Linear>> {
+        let (name, stored) = ("lm_head.weight", format!("{prefix}.weight"));
         let (inputs, vocab) = (self.config.hidden_size, self.config.vocab_size);
-        let int4 = self.check_token_table("lm_head")?;
+        let int4 = self.check_token_table(prefix)?;
         self.refuse_bias("lm_head")?;
         let packed = int4
             .then(|| {
                 self.int4_rows(&Projection {
-                    prefix: "lm_head".into(),
+                    prefix: prefix.into(),
                     inputs,
                     outputs: vocab,
                 })
@@ -308,15 +321,15 @@ impl Lfm2ModelBuilder<'_> {
                 }
                 let values = self
                     .weights
-                    .read_f32_range(name, first * inputs, part.len() * inputs)
-                    .map_err(|e| BuildError::Other(format!("{name}: {e}")))?;
+                    .read_f32_range(&stored, first * inputs, part.len() * inputs)
+                    .map_err(|e| BuildError::Other(format!("{stored}: {e}")))?;
                 let weight = self.upload_linear_transposed(name, &values, part.len(), inputs)?;
                 Ok(Linear::new(self.wrap(weight)))
             })
             .collect()
     }
 
-    fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
+    pub(super) fn muse_embedding(&self, prefix: &str) -> Result<MuseEmbedding> {
         let (vocab, hidden) = (self.config.vocab_size, self.config.hidden_size);
         let table = if self.check_token_table(prefix)? {
             // The host decodes the rows, so their scales and zero points are read as f32.
@@ -395,14 +408,7 @@ impl Lfm2ModelBuilder<'_> {
         self.check_muse_settings(&format!("{p}.embed_tokens"))?;
         let c = &self.config;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
-        let names = self.weights.tensor_names();
-        let stored = stored_layers(names.filter(|name| name.starts_with(p)));
-        if stored != c.num_hidden_layers {
-            return Err(BuildError::Other(format!(
-                "the weights hold {stored} layers, but config.json gives num_hidden_layers {}",
-                c.num_hidden_layers
-            )));
-        }
+        self.check_stored_layers(p)?;
         let attention = self.muse_attention()?;
         self.engine
             .muse_layer_ready(&self.ctx, hidden)
@@ -427,7 +433,7 @@ impl Lfm2ModelBuilder<'_> {
         // The tables of tokens first: a vocabulary that does not fit them is refused before
         // the layers are loaded.
         let embed_tokens = self.muse_embedding(&format!("{p}.embed_tokens"))?;
-        let lm_head = self.muse_head(max_binding)?;
+        let lm_head = self.head_in_parts("lm_head", max_binding)?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for (l, (kind, &theta)) in muse
             .layer_types

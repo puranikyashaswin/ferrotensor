@@ -122,7 +122,7 @@ fn side_by_side(
             let chat = &mut chats[i];
             worst = worst.max(rel_err(row, &whole(&chat.ids)));
             if chat.ids.len() == chat.prompt {
-                cache.keep(&chat.sequence);
+                cache.keep(&gpu.engine, &chat.sequence);
             }
             chat.ids.push(best(row));
         }
@@ -130,7 +130,7 @@ fn side_by_side(
     let ids = chats
         .into_iter()
         .map(|chat| {
-            cache.keep(&chat.sequence);
+            cache.keep(&gpu.engine, &chat.sequence);
             cache.finish(chat.sequence);
             chat.ids
         })
@@ -787,7 +787,7 @@ fn conversations_enforces_limits_ownership_growth_full_cache_and_overflow_isolat
         .unwrap()
         .unwrap();
     full_cache.advance(&mut s1, &p100).unwrap();
-    full_cache.keep(&s1);
+    full_cache.keep(&gpu.engine, &s1);
     full_cache.finish(s1);
 
     let b2 = full_cache
@@ -1268,7 +1268,7 @@ fn paged_run_guards_vocab_drop_chunk_precheck_and_wanted_all() {
             )
             .unwrap();
         two_page_cache.advance(&mut s, prompt).unwrap();
-        two_page_cache.keep(&s);
+        two_page_cache.keep(&gpu.engine, &s);
         two_page_cache.finish(s);
     }
     // Both pages are now held by kept1 and kept2; zero pages are free.
