@@ -14,7 +14,7 @@
 
 use crate::checkpoint::LoraCheckpoint;
 use crate::peft::transpose;
-use ferrotensor_graph::lfm::llama_name_from_legacy;
+use ferrotensor_graph::lfm::{lfm2_checkpoint_name, llama_name_from_legacy};
 use ferrotensor_loader::{ChatTemplate, WeightsContext};
 use safetensors::tensor::TensorInfo;
 use safetensors::Dtype;
@@ -399,19 +399,24 @@ pub(crate) fn adapters_by_target<'a>(
         }
 
         // Adapters saved before Llama blocks used Hugging Face names carry
-        // the old names; a tied lm_head reads the embeddings.
-        let target = [Some(module.to_string()), llama_name_from_legacy(module)]
-            .into_iter()
-            .flatten()
-            .map(|m| format!("{m}.weight"))
-            .find_map(|t| {
-                weights
-                    .get_tensor_info(&t)
-                    .map(|m| m.map(|_| t))
-                    .transpose()
-            })
-            .transpose()?
-            .unwrap_or_else(|| format!("{module}.weight"));
+        // the old names, and an LFM2 model names some modules otherwise than
+        // its checkpoint; a tied lm_head reads the embeddings.
+        let target = [
+            Some(module.to_string()),
+            llama_name_from_legacy(module),
+            lfm2_checkpoint_name(module),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|m| format!("{m}.weight"))
+        .find_map(|t| {
+            weights
+                .get_tensor_info(&t)
+                .map(|m| m.map(|_| t))
+                .transpose()
+        })
+        .transpose()?
+        .unwrap_or_else(|| format!("{module}.weight"));
         let source = if target == "lm_head.weight" && weights.get_tensor_info(&target)?.is_none() {
             "model.embed_tokens.weight".to_string()
         } else {
@@ -1334,6 +1339,113 @@ mod tests {
         assert!(err.contains("Phi"), "{err}");
         assert!(err.contains("phi"), "{err}");
         assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A base model directory with one 2 x 1 weight per name and a
+    /// config.json.
+    fn small_merged_base(dir: &Path, names: &[&str]) -> std::path::PathBuf {
+        let base = dir.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        let weight = [1.0f32, 2.0];
+        let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let views: HashMap<_, _> = names
+            .iter()
+            .map(|name| {
+                (
+                    format!("{name}.weight"),
+                    safetensors::tensor::TensorView::new(Dtype::F32, vec![2, 1], &weight_bytes)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let data = safetensors::tensor::serialize(views, &None).unwrap();
+        std::fs::write(base.join("model.safetensors"), data).unwrap();
+        std::fs::write(base.join("config.json"), r#"{"model_type":"lfm2"}"#).unwrap();
+        base
+    }
+
+    fn lfm2_adapter(modules: &[&str]) -> LoraCheckpoint {
+        let mut tensors = HashMap::new();
+        for module in modules {
+            tensors.insert(format!("{module}.lora_A.weight"), (vec![1, 1], vec![1.0]));
+            tensors.insert(
+                format!("{module}.lora_B.weight"),
+                (vec![1, 2], vec![2.0, 3.0]),
+            );
+        }
+        LoraCheckpoint {
+            tensors,
+            metadata: Some(crate::checkpoint::LoraMetadata {
+                rank: 1,
+                alpha: 1.0,
+                target_modules: modules.iter().map(|m| (*m).to_string()).collect(),
+                trained_modules: None,
+                pissa_base: None,
+                chat_template: None,
+            }),
+        }
+    }
+
+    fn merged_weight(path: &Path, tensor: &str) -> Vec<f32> {
+        let mut weights = WeightsContext::new();
+        weights.load_file(path).unwrap();
+        weights.read_f32_tensor(tensor).unwrap().0
+    }
+
+    #[test]
+    fn merge_adds_an_lfm2_adapter_under_the_model_names() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_lfm2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "model.layers.1.self_attn.out_proj",
+            "model.layers.1.feed_forward.w1",
+            "model.layers.1.feed_forward.w3",
+            "model.layers.1.feed_forward.w2",
+            "model.layers.1.self_attn.q_proj",
+        ];
+        let base = small_merged_base(&dir, &names);
+        let adapter = lfm2_adapter(&names[..4]);
+        let out = dir.join("merged");
+        let report = merge_adapter(&base, &adapter, &out).unwrap();
+        assert_eq!(report.merged, 4);
+        assert_eq!(report.copied, 1);
+        let file = out.join(MERGED_WEIGHTS_FILE);
+        for name in &names[..4] {
+            // W + (A B)^T = [1, 2] + [2, 3] = [3, 5]
+            assert_eq!(
+                merged_weight(&file, &format!("{name}.weight")),
+                [3.0, 5.0],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            merged_weight(&file, "model.layers.1.self_attn.q_proj.weight"),
+            [1.0, 2.0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_still_adds_a_legacy_llama_adapter() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrotensor_merge_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = small_merged_base(&dir, &["model.layers.0.mlp.gate_proj"]);
+        let adapter = lfm2_adapter(&["model.layers.0.feed_forward.gate_proj"]);
+        let out = dir.join("merged");
+        let report = merge_adapter(&base, &adapter, &out).unwrap();
+        assert_eq!(report.merged, 1);
+        assert_eq!(
+            merged_weight(
+                &out.join(MERGED_WEIGHTS_FILE),
+                "model.layers.0.mlp.gate_proj.weight"
+            ),
+            [3.0, 5.0]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

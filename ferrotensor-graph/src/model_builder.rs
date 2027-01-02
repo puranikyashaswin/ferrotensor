@@ -277,6 +277,94 @@ impl<'a> Lfm2ModelBuilder<'a> {
         self
     }
 
+    /// The module names a LoRA target can select in this checkpoint, each
+    /// once, in model order, with `lm_head` last. Reads no weight.
+    ///
+    /// # Errors
+    /// When the family or a checkpoint tensor name is not supported.
+    pub fn lora_module_names(&self) -> Result<Vec<String>> {
+        let spec = family_spec(&self.config)?;
+        let arch = spec.architecture;
+        let ckpt_prefix = self.family_prefix(arch)?;
+        let names_spec = &spec.names;
+        let n_layers = self.config.num_hidden_layers;
+        let mut names = Vec::new();
+        let mut push = |name: String| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        for layer_idx in 0..n_layers {
+            let prefix = format!("{ckpt_prefix}{}.{layer_idx}", names_spec.layers);
+            match spec.layer(layer_idx)? {
+                LayerKind::Conv => {
+                    push("in_proj".to_string());
+                    push("out_proj".to_string());
+                }
+                LayerKind::Attention => {
+                    match arch {
+                        Architecture::Gpt2 => {
+                            push("c_attn.q_proj".to_string());
+                            push("c_attn.k_proj".to_string());
+                            push("c_attn.v_proj".to_string());
+                        }
+                        Architecture::Bloom | Architecture::GptNeoX => {
+                            push("query_key_value.q_proj".to_string());
+                            push("query_key_value.k_proj".to_string());
+                            push("query_key_value.v_proj".to_string());
+                        }
+                        _ => {
+                            let [q_name, k_name, v_name, _] = names_spec.attn_proj;
+                            let attn_prefix = format!("{prefix}.{}", names_spec.attn);
+                            if self.has(&format!("{attn_prefix}.{q_name}.weight"))? {
+                                push(q_name.to_string());
+                                push(k_name.to_string());
+                                push(v_name.to_string());
+                            } else if self.has(&format!("{attn_prefix}.qkv_proj.weight"))? {
+                                push(format!("qkv_proj.{q_name}"));
+                                push(format!("qkv_proj.{k_name}"));
+                                push(format!("qkv_proj.{v_name}"));
+                            } else {
+                                return Err(BuildError::Other(format!(
+                                    "missing attention projections: neither {attn_prefix}.{q_name}.weight nor {attn_prefix}.qkv_proj.weight found"
+                                )));
+                            }
+                        }
+                    }
+                    push(spec.attention_output_target());
+                }
+            }
+            let [gate, up, down] = names_spec.mlp_proj;
+            match (arch, spec.gated_mlp) {
+                (Architecture::Gpt2, _) => {
+                    push(format!("mlp.{up}"));
+                    push(format!("mlp.{down}"));
+                }
+                (_, false) => {
+                    push(up.to_string());
+                    push(down.to_string());
+                }
+                (_, true) => {
+                    let mlp_prefix = format!("{prefix}.{}", names_spec.mlp);
+                    if self.has(&format!("{mlp_prefix}.{gate}.weight"))? {
+                        push(gate.to_string());
+                        push(up.to_string());
+                    } else if self.has(&format!("{mlp_prefix}.gate_up_proj.weight"))? {
+                        push(format!("gate_up_proj.{gate}"));
+                        push(format!("gate_up_proj.{up}"));
+                    } else {
+                        return Err(BuildError::Other(format!(
+                            "missing MLP projections: neither {mlp_prefix}.{gate}.weight nor {mlp_prefix}.gate_up_proj.weight found"
+                        )));
+                    }
+                    push(down.to_string());
+                }
+            }
+        }
+        push("lm_head".to_string());
+        Ok(names)
+    }
+
     /// Store frozen linear-layer weights (attention, MLP and `lm_head`) as
     /// f16, half the memory; activations, products and LoRA adapters stay
     /// f32. Ignored when the base weights are trainable. The frozen embedding
@@ -684,13 +772,17 @@ impl<'a> Lfm2ModelBuilder<'a> {
                 .any(|m| lora_target_matches(m, module_name))
             {
                 let shape = &linear.weight.data.shape;
+                // The LFM2 output projection seeds from out_proj, its old name.
+                let seed_name = module_name
+                    .strip_prefix("self_attn.")
+                    .unwrap_or(module_name);
                 let lora = LoRAAdapter::new_seeded(
                     self.ctx.clone(),
                     shape[0],
                     shape[1],
                     lora_cfg.rank,
                     lora_cfg.alpha,
-                    lora_seed(seed, module_name),
+                    lora_seed(seed, seed_name),
                 );
                 return Linear::with_lora(linear.weight, lora);
             }
@@ -1009,7 +1101,11 @@ impl<'a> Lfm2ModelBuilder<'a> {
             )));
         };
 
-        let o_proj = self.build_linear(&format!("{prefix}.{o_name}"), o_name, seed)?;
+        let o_proj = self.build_linear(
+            &format!("{prefix}.{o_name}"),
+            &spec.attention_output_target(),
+            seed,
+        )?;
         let (q_width, kv_width) = (n_heads * head_dim, num_kv_heads * head_dim);
         for (name, found, wanted) in [
             (q_name, q_proj.out_features(), q_width),
@@ -1977,13 +2073,28 @@ pub fn load_lfm2_model(
 /// fused weight (`qkv_proj.k_proj`, `gate_up_proj.up_proj`), which a target
 /// selects only by the whole fused name or as a substring of its own name,
 /// because `v_proj` is inside `qkv_proj` and `up_proj` inside `gate_up_proj`.
+/// LFM2's attention output is `self_attn.out_proj`, which selects it by the
+/// whole name or as a substring of `out_proj`, so `attn` does not.
 fn lora_target_matches(target: &str, module_name: &str) -> bool {
     match module_name.split_once('.') {
         Some((fused @ ("qkv_proj" | "gate_up_proj"), own)) => {
             target == fused || own.contains(target)
         }
+        Some(("self_attn", own)) => target == module_name || own.contains(target),
         _ => module_name.contains(target),
     }
+}
+
+/// The LoRA targets that select none of `names`. An empty target matches
+/// nothing.
+pub fn unmatched_lora_targets(targets: &[String], names: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|target| {
+            target.is_empty() || !names.iter().any(|name| lora_target_matches(target, name))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The generator seed of the adapter on `module_name` in the layer with seed
@@ -2014,7 +2125,7 @@ fn lora_seed(layer_seed: u64, module_name: &str) -> u64 {
 mod tests {
     use super::{
         lora_seed, lora_target_matches, module_matches, split_columns, split_head_interleaved_qkv,
-        stored_layers, Q4Group, Q4Selection,
+        stored_layers, unmatched_lora_targets, Q4Group, Q4Selection,
     };
 
     #[test]
@@ -2072,6 +2183,78 @@ mod tests {
             ["gate_up_proj.up_proj"]
         );
         assert_eq!(lora_selected(&["up_proj"], &split), ["up_proj"]);
+    }
+
+    #[test]
+    fn unmatched_lora_targets_reports_empty_and_absent_targets() {
+        let names = |items: &[&str]| {
+            items
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<String>>()
+        };
+        let lfm2 = names(&[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "self_attn.out_proj",
+            "w1",
+            "w3",
+            "w2",
+            "in_proj",
+            "out_proj",
+            "lm_head",
+        ]);
+        let gpt2 = names(&[
+            "c_attn.q_proj",
+            "c_attn.k_proj",
+            "c_attn.v_proj",
+            "attn.c_proj",
+            "mlp.c_fc",
+            "mlp.c_proj",
+            "lm_head",
+        ]);
+        let phi3 = names(&[
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "o_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+            "down_proj",
+            "lm_head",
+        ]);
+        assert_eq!(
+            unmatched_lora_targets(&names(&["w1", "", "w2", "missing"]), &lfm2),
+            ["", "missing"]
+        );
+        assert_eq!(
+            unmatched_lora_targets(&names(&["mlp.c_proj", "c_attn", "", "w1"]), &gpt2),
+            ["", "w1"]
+        );
+        assert_eq!(
+            unmatched_lora_targets(
+                &names(&["qkv_proj.k_proj", "down_proj", "out_proj", ""]),
+                &phi3
+            ),
+            ["qkv_proj.k_proj", "out_proj", ""]
+        );
+        let selected = |target: &str, names: &[String]| {
+            names
+                .iter()
+                .filter(|name| lora_target_matches(target, name))
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        assert!(selected("attn", &lfm2).is_empty());
+        assert_eq!(
+            selected("self_attn.out_proj", &lfm2),
+            ["self_attn.out_proj"]
+        );
+        assert_eq!(
+            selected("out_proj", &lfm2),
+            ["self_attn.out_proj", "out_proj"]
+        );
     }
 
     #[test]

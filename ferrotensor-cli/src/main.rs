@@ -67,7 +67,7 @@ use ferrotensor_backend::{
 use ferrotensor_graph::family::{family_spec, FamilySpec};
 use ferrotensor_graph::lfm::{legacy_llama_name, Lfm2Model};
 use ferrotensor_graph::model_builder::{
-    module_matches, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
+    module_matches, unmatched_lora_targets, BuildError, Lfm2ModelBuilder, LoRaConfig, Q4Selection,
 };
 use ferrotensor_graph::{FuseChoice, FusedMode, KVCache, KVCacheLayer, KvCacheDtype};
 use ferrotensor_loader::{Lfm2Config, Sampler, Tokenizer, WeightsContext};
@@ -657,13 +657,12 @@ struct TrainArgs {
     /// with --rslora).
     #[arg(long, default_value_t = 16.0)]
     lora_alpha: f32,
-    /// Comma-separated projections that get LoRA adapters.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        default_value = "q_proj,k_proj,v_proj,o_proj"
-    )]
-    lora_targets: Vec<String>,
+    /// Comma-separated projections that get LoRA adapters. Default: q_proj,
+    /// k_proj, v_proj and the output projection of attention under the name
+    /// that the model family gives it; with --resume, the targets of the
+    /// resumed file.
+    #[arg(long, value_delimiter = ',')]
+    lora_targets: Option<Vec<String>>,
     /// rsLoRA: scale the adapter by alpha / sqrt(rank) instead of alpha / rank.
     /// The adapter file stores alpha * sqrt(rank), so merge, export, eval and
     /// generate apply the same scale; a resume must pass the same flag.
@@ -1383,7 +1382,7 @@ fn q4_record(base: &Loaded, model: &Lfm2Model) -> Option<Q4Record> {
 
 /// Runs `f` on the index of the checkpoint without using it up, so the model
 /// can still be built from it afterwards.
-fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Result<R> {
+pub(crate) fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Result<R> {
     let weights = base
         .weights
         .take()
@@ -1391,6 +1390,96 @@ fn with_weights<R>(base: &Loaded, f: impl FnOnce(&WeightsContext) -> R) -> Resul
     let result = f(&weights);
     base.weights.set(Some(weights));
     Ok(result)
+}
+
+/// Default LoRA targets of `train`.
+pub(crate) const TRAIN_LORA_TARGETS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+
+/// Returns the LoRA targets of a run: the asked targets when they all select
+/// a layer of the model, else the targets of the resumed file when it lists
+/// some, else `default` with `o_proj` replaced by `output`. Fails when an
+/// asked target selects no layer.
+pub(crate) fn pick_lora_targets(
+    asked: Option<&[String]>,
+    resumed: Option<&LoraMetadata>,
+    default: &[&str],
+    output: &str,
+    names: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    if let Some(asked) = asked {
+        let unmatched = unmatched_lora_targets(asked, names);
+        if !unmatched.is_empty() {
+            let fit = names
+                .iter()
+                .map(|name| {
+                    name.rsplit('.')
+                        .next()
+                        .filter(|_| {
+                            name.starts_with("qkv_proj.") || name.starts_with("gate_up_proj.")
+                        })
+                        .unwrap_or(name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "--lora-targets {} matches no layer of this model; names that fit: {fit}",
+                unmatched
+                    .iter()
+                    .map(|target| if target.is_empty() {
+                        "\"\""
+                    } else {
+                        target.as_str()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        return Ok(asked.to_vec());
+    }
+    if let Some(targets) = resumed
+        .map(|meta| &meta.target_modules)
+        .filter(|targets| !targets.is_empty())
+    {
+        return Ok(targets.clone());
+    }
+    Ok(default
+        .iter()
+        .map(|target| {
+            if *target == "o_proj" {
+                output.to_string()
+            } else {
+                (*target).to_string()
+            }
+        })
+        .collect())
+}
+
+/// The LoRA targets of a run for `base`: the names the user gave, the targets
+/// of the resumed file, or `default` with `o_proj` replaced by the attention
+/// output of the model family.
+pub(crate) fn lora_targets(
+    base: &Loaded,
+    weights: &WeightsContext,
+    asked: Option<&[String]>,
+    resumed: Option<&LoraMetadata>,
+    default: &[&str],
+) -> Result<Vec<String>> {
+    let builder = Lfm2ModelBuilder::new(
+        base.ctx.clone(),
+        base.engine.clone(),
+        weights,
+        base.config.clone(),
+    );
+    let names = match asked {
+        Some(_) => builder
+            .lora_module_names()
+            .map_err(|e| unmet(e.to_string()))?,
+        None => Vec::new(),
+    };
+    let output = family_spec(&base.config)
+        .map_err(|e| unmet(e.to_string()))?
+        .attention_output_target();
+    pick_lora_targets(asked, resumed, default, &output, &names).map_err(unmet)
 }
 
 /// Refuses `--lora-init pissa` for a model family it does not handle, before
@@ -3641,6 +3730,19 @@ async fn train_with_options(
         .as_ref()
         .and_then(|f| f.metadata.as_ref())
         .and_then(|m| m.pissa_base.clone());
+    let targets = if lora_on {
+        with_weights(&base, |weights| {
+            lora_targets(
+                &base,
+                weights,
+                args.lora_targets.as_deref(),
+                resume_file.as_ref().and_then(|f| f.metadata.as_ref()),
+                &TRAIN_LORA_TARGETS,
+            )
+        })??
+    } else {
+        Vec::new()
+    };
     if let (Some(path), Some(_)) = (&args.resume, &resume_file) {
         if let Some(why) =
             lora_variants::resume_init_error(args.lora_init, resumed_pissa_base.is_some())
@@ -3700,7 +3802,7 @@ async fn train_with_options(
     let meta = LoraMetadata {
         rank: args.lora_rank,
         alpha: lora_variants::stored_alpha(args.lora_alpha, args.lora_rank, args.rslora),
-        target_modules: args.lora_targets.clone(),
+        target_modules: targets.clone(),
         trained_modules: None,
         pissa_base: residual_path.clone(),
         chat_template: trained_chat_template,
@@ -3725,13 +3827,7 @@ async fn train_with_options(
             }
             let started = Instant::now();
             let prepared = with_weights(&base, |weights| {
-                pissa::prepare(
-                    weights,
-                    &args.lora_targets,
-                    args.lora_rank,
-                    meta.alpha,
-                    residual,
-                )
+                pissa::prepare(weights, &targets, args.lora_rank, meta.alpha, residual)
             })?
             .map_err(unmet)?;
             eprintln!(
@@ -5461,10 +5557,148 @@ mod tests {
             panic!("expected train");
         };
         assert_eq!(t.data.task, Task::Pretrain);
-        assert_eq!(t.lora_targets, vec!["q_proj", "v_proj"]);
+        assert_eq!(
+            t.lora_targets,
+            Some(vec!["q_proj".to_string(), "v_proj".to_string()])
+        );
         assert_eq!(t.max_steps, Some(5));
         assert!((t.lr - 1e-3).abs() < 1e-9);
         assert_eq!(t.memory_report, None);
+    }
+
+    #[test]
+    fn train_without_lora_targets_leaves_them_none() {
+        let cli = parse(&["train", "--model", "m", "--data", "d.jsonl"]).expect("parse");
+        let Command::Train(t) = cli.command else {
+            panic!("expected train");
+        };
+        assert_eq!(t.lora_targets, None);
+    }
+
+    #[test]
+    fn pick_lora_targets_uses_asked_resumed_or_family_default() {
+        let strings = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let names = vec![
+            "q_proj".to_string(),
+            "k_proj".to_string(),
+            "v_proj".to_string(),
+            "self_attn.out_proj".to_string(),
+            "in_proj".to_string(),
+            "gate_proj".to_string(),
+        ];
+        let asked = vec!["v_proj".to_string(), "q_proj".to_string()];
+        let default = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj"];
+        assert_eq!(
+            pick_lora_targets(Some(&asked), None, &default, "self_attn.out_proj", &names),
+            Ok(asked)
+        );
+        let wrong = vec!["missing".to_string()];
+        assert_eq!(
+            pick_lora_targets(Some(&wrong), None, &default, "self_attn.out_proj", &names),
+            Err(
+                "--lora-targets missing matches no layer of this model; names that fit: q_proj, k_proj, v_proj, self_attn.out_proj, in_proj, gate_proj".to_string()
+            )
+        );
+        let two = vec!["missing".to_string(), "bad".to_string()];
+        assert_eq!(
+            pick_lora_targets(Some(&two), None, &default, "self_attn.out_proj", &names),
+            Err(
+                "--lora-targets missing, bad matches no layer of this model; names that fit: q_proj, k_proj, v_proj, self_attn.out_proj, in_proj, gate_proj".to_string()
+            )
+        );
+        let empty = vec!["q_proj".to_string(), String::new()];
+        assert_eq!(
+            pick_lora_targets(Some(&empty), None, &default, "self_attn.out_proj", &names),
+            Err(
+                "--lora-targets \"\" matches no layer of this model; names that fit: q_proj, k_proj, v_proj, self_attn.out_proj, in_proj, gate_proj".to_string()
+            )
+        );
+        let meta = |targets: &[&str]| LoraMetadata {
+            target_modules: strings(targets),
+            ..lora_meta()
+        };
+        let old = meta(&["q_proj", "k_proj", "v_proj", "o_proj"]);
+        assert_eq!(
+            pick_lora_targets(None, Some(&old), &default, "self_attn.out_proj", &names),
+            Ok(old.target_modules.clone())
+        );
+        let empty_meta = meta(&[]);
+        assert_eq!(
+            pick_lora_targets(
+                None,
+                Some(&empty_meta),
+                &default,
+                "self_attn.out_proj",
+                &names
+            ),
+            Ok(vec![
+                "q_proj".to_string(),
+                "k_proj".to_string(),
+                "v_proj".to_string(),
+                "self_attn.out_proj".to_string(),
+                "gate_proj".to_string()
+            ])
+        );
+        for (output, want) in [
+            ("o_proj", "o_proj"),
+            ("out_proj", "out_proj"),
+            ("attn.c_proj", "attn.c_proj"),
+            ("self_attn.out_proj", "self_attn.out_proj"),
+        ] {
+            assert_eq!(
+                pick_lora_targets(None, None, &default, output, &names),
+                Ok(vec![
+                    "q_proj".to_string(),
+                    "k_proj".to_string(),
+                    "v_proj".to_string(),
+                    want.to_string(),
+                    "gate_proj".to_string()
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn every_printed_name_is_accepted_as_a_target() {
+        let strings = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let fused = strings(&[
+            "qkv_proj.q_proj",
+            "qkv_proj.k_proj",
+            "qkv_proj.v_proj",
+            "o_proj",
+            "gate_up_proj.gate_proj",
+            "gate_up_proj.up_proj",
+        ]);
+        let error = pick_lora_targets(
+            Some(&strings(&["missing"])),
+            None,
+            &TRAIN_LORA_TARGETS,
+            "o_proj",
+            &fused,
+        )
+        .expect_err("missing is not a layer");
+        let printed = error
+            .split_once("names that fit: ")
+            .expect("names that fit")
+            .1;
+        assert_eq!(
+            printed.split(", ").collect::<Vec<_>>(),
+            [
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj"
+            ]
+        );
+        for name in printed.split(", ") {
+            let target = strings(&[name]);
+            assert_eq!(
+                pick_lora_targets(Some(&target), None, &TRAIN_LORA_TARGETS, "o_proj", &fused),
+                Ok(target)
+            );
+        }
     }
 
     #[test]
@@ -5627,18 +5861,7 @@ mod tests {
         assert_eq!(t.taps, None);
         assert_eq!(t.max_len, 384);
         assert_eq!((t.rank, t.alpha), (16, 32.0));
-        assert_eq!(
-            t.lora_targets,
-            vec![
-                "q_proj",
-                "k_proj",
-                "v_proj",
-                "o_proj",
-                "gate_proj",
-                "up_proj",
-                "down_proj"
-            ]
-        );
+        assert_eq!(t.lora_targets, None);
         assert!((t.lr - 1e-4).abs() < 1e-12 && (t.head_lr - 1e-3).abs() < 1e-12);
         assert_eq!((t.epochs, t.batch_size, t.grad_accum), (2, 8, 2));
         assert_eq!((t.clip_grad_norm, t.warmup_steps, t.seed), (1.0, 0, 0));
@@ -5677,7 +5900,10 @@ mod tests {
             panic!("expected classify-train");
         };
         assert_eq!(t.taps, Some(vec![4, 8]));
-        assert_eq!(t.lora_targets, vec!["q_proj", "v_proj"]);
+        assert_eq!(
+            t.lora_targets,
+            Some(vec!["q_proj".to_string(), "v_proj".to_string()])
+        );
         assert!(t.no_skip_first_token);
         assert_eq!(t.batches, Some(PathBuf::from("plan.jsonl")));
         assert_eq!(t.eval, Some(PathBuf::from("val.jsonl")));

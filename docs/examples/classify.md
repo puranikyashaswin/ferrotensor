@@ -70,7 +70,7 @@ ferrotensor classify-train \
 | `--taps` | the last block | comma-separated block numbers |
 | `--max-len` | 384 | tokens per text |
 | `--rank`, `--alpha` | 16, 32 | LoRA rank and alpha |
-| `--lora-targets` | `q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj` | projections with adapters |
+| `--lora-targets` | `q_proj,k_proj,v_proj`, the attention output projection under the name the family gives it (`o_proj` for Llama-style models), and `gate_proj,up_proj,down_proj` where the family has them | projections with adapters |
 | `--lr`, `--head-lr` | 1e-4, 1e-3 | peak learning rates |
 | `--epochs`, `--batch-size` | 2, 8 | ignored with `--batches` |
 | `--grad-accum` | 2 | batches per optimizer step |

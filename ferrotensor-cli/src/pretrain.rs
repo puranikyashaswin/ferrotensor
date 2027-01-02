@@ -1191,7 +1191,7 @@ fn train_args(args: &PretrainArgs, seq_len: usize, settings: &Settings) -> Train
         flash_override: None,
         lora_rank: 8,
         lora_alpha: 16.0,
-        lora_targets: Vec::new(),
+        lora_targets: None,
         rslora: false,
         lora_plus_ratio: None,
         lora_init: crate::lora_variants::LoraInit::Default,
