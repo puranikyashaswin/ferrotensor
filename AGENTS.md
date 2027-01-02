@@ -209,7 +209,7 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 |---|---|
 | `plan` | `adapter`, `backend`, `device_type`, `budget_mib`, `budget_source`, `model`, `parameters`, `chosen`, `estimated_peak_mib`, `margin`, `fits`, `train_command`, `notes`; without `--model` the per-model keys are in a `models` array; with `--task pretrain` the plan for `pretrain`: `task`, `parameters`, `shape`, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `needed_budget_mib`, `margin`, `fits`, `train_command`, `notes`, and no `model` key |
 | `finetune` | `chosen` (`batch_size`, `seq_len`, `rank`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib`, `fits`, then every `train` key, then `base_model` (hub id, or the name of the directory), `revision` (the commit; null when the model did not come from the hub), `data_sha256`, `merged` (the merged model directory, or null), `model_card` (its `README.md`, or null) and, only when `merged` is null, `not_merged` (why) |
-| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data` or `--hold-out`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses; a `train`, `finetune` or `pretrain` run that SIGTERM or SIGUSR1 stopped after saving has, in place of all of these, only `preempted` (`SIGTERM` or `SIGUSR1`), `step` (optimizer steps done), `saved` (the file it wrote) and `resume` (how to continue) |
+| `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data` or `--hold-out`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `reruns`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped, the times that a step ran again at a lower scale after an overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses; a `train`, `finetune` or `pretrain` run that SIGTERM or SIGUSR1 stopped after saving has, in place of all of these, only `preempted` (`SIGTERM` or `SIGUSR1`), `step` (optimizer steps done), `saved` (the file it wrote) and `resume` (how to continue) |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file; with `--task choices`, instead of one object, one per item and line: `id` (as in the data) and `choices`, per answer `logprob` (the sum over its tokens), `greedy` and `tokens`; with `--task generate`, also one per item and line: `id`, `text`, `prompt_tokens`, `new_tokens` and `stopped` (`text`, `token` or `length`) |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
 | `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses`; with `--fast` also `fast`: `weight_late` and `weight_left_out` (the share of the routing weight whose experts were added a layer late or not at all), `mb_read_per_token` and `passes` (`rows`, `passes`, `tokens`, `tokens_per_pass`, `ms_per_pass`, `ms_gpu_wait_per_pass`, `ms_drafts_per_pass`, and for the guesses of the `head` and those by `copy`: `passes`, `ran`, `judged` and `right` per depth) |
@@ -555,8 +555,9 @@ feature; `FERROTENSOR_EXPERIMENTAL=1` turns the kernels on for any adapter
 that offers those matrices, with no self-check; any other value of the variable
 counts as `0`. `FERROTENSOR_FLASH_COOP=0` keeps the f32 attention kernels
 whatever the policy. Training, `classify-train` too, scales its loss when the kernels
-run (start 65536, x2 after 2,000 good steps, x0.5 and a skipped step on
-overflow); `train` reports it as `loss_scaler`.
+run (start 65536, x2 after 2,000 good steps, x0.5 on overflow, where a step
+runs again on the same rows; `classify-train` and several processes skip it
+instead); `train` reports it as `loss_scaler`.
 
 Attention over the pages of the cache that `serve` keeps for many clients runs on
 these matrices too: 32 rows and more of one conversation, heads of 64 or 128 and
@@ -570,11 +571,10 @@ pass and the attention over pages, on tiny shapes. A driver that refuses only
 the kernel over pages keeps the others. The verdict is stored in `coop-check.txt` next to the
 autotune cache file. Optional quantized and MoE cooperative checks store their
 separate verdict in `coop-quant-check.txt`: with `FERROTENSOR_COOP_QUANT=1`
-they run at startup during the first-use check; with the variable unset,
-quantized/MoE cooperative routing stays off in all CLI commands (no command
-calls `ComputeEngine::enable_inference_coop_quant` yet) so those checks do not
-run unless a library caller opts in via `enable_inference_coop_quant`, in which
-case they run lazily on first quantized cooperative dispatch. A failure there
+they run at startup during the first-use check; with the variable unset they
+run lazily on the first quantized cooperative dispatch, after a command
+(`train`, `finetune`, `eval`) or a library caller has opted in via
+`ComputeEngine::enable_inference_coop_quant`. A failure there
 turns off only quantized/MoE cooperative routing while leaving core f16 kernels
 on. A core failure turns the kernels off with one warning on stderr, and later runs
 on that driver skip them without a recheck.
@@ -594,9 +594,11 @@ running quantized/MoE checks if the first-use check refused them) and reports
 each one.
 
 Matmuls against 4-bit and 8-bit base weights have cooperative-matrix kernels
-too, off by default: `FERROTENSOR_COOP_QUANT=1`, read once when the engine is
-built, sends them there where those kernels run; any other value counts as
-off. Off, they run on the kernels that decode the weight in f32. On, the
+too. On a card with 16x16 matrices `train` and `finetune` send them there, but
+for `--task dpo`, and with 4-bit weights `eval` too, for the loss of text and
+for choices. Elsewhere they are off by default: `FERROTENSOR_COOP_QUANT=1`,
+read once when the engine is built, turns them on in every command, and any
+other value but an empty one keeps them off in every command. Off, they run on the kernels that decode the weight in f32. On, the
 weight is decoded in f32 and rounded to f16, the input is rounded to f16 and
 the sums are f32; a value past the f16 range is clamped, counted as above, and
 marks its overflowing output row with a NaN (or every row of its output tile

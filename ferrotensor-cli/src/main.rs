@@ -1356,6 +1356,21 @@ async fn load_base_opts(
     })
 }
 
+/// Sets `base` up to train on or to score a `task`: the memory of its head, and whether products
+/// with 4-bit and 8-bit weights go to the cooperative matrices too, where the card has them.
+///
+/// That takes an answer to a value that f16 cannot hold. A trainer lowers its loss scale and a
+/// score is taken again on the f32 kernels, but not that of preference pairs, held out in a
+/// training run or not. `eval --task generate` keeps to the replies of `generate`. Scoring on
+/// 8-bit weights stays as it is, for it does not get faster.
+pub(crate) fn set_up(base: &mut Loaded, head_memory_mib: Option<u64>, task: Task, trains: bool) {
+    base.head_memory = head_memory_mib.map(head_memory_bytes);
+    let answers = !matches!(task, Task::Dpo | Task::Generate);
+    if answers && (base.q4.is_some() || base.q8 && trains) {
+        base.engine.enable_inference_coop_quant();
+    }
+}
+
 /// What a run of `base` stored at 8 bits in `model`, for its records.
 fn q8_record(base: &Loaded, model: &Lfm2Model) -> Option<Q8Record> {
     base.q8.then(|| Q8Record {
@@ -2004,7 +2019,7 @@ async fn evaluate(
 
 /// Fewest rows of a pass whose projections can run on the cooperative-matrix
 /// matmul (the backend's minimum). f16 weights take that kernel, and 4-bit and
-/// 8-bit ones with `FERROTENSOR_COOP_QUANT=1`.
+/// 8-bit ones after [`set_up`] or with `FERROTENSOR_COOP_QUANT=1`.
 const COOP_MIN_ROWS: usize = ferrotensor_backend::COOP_MIN_ROWS as usize;
 
 /// Fewest rows of a pass whose attention can run on the cooperative-matrix
@@ -2168,7 +2183,7 @@ async fn eval(args: EvalArgs) -> Result<()> {
         None
     };
     let mut base = load_base(&args.model, KernelTiming::Off).await?;
-    base.head_memory = args.head_memory_mib.map(head_memory_bytes);
+    set_up(&mut base, args.head_memory_mib, args.data.task, false);
     if let Some(records) = &preferences {
         return dpo::eval(&args, &base, records);
     }
@@ -3160,6 +3175,8 @@ struct LossScalerRecord {
     scale: f32,
     /// Optimizer steps skipped because a gradient overflowed.
     skipped_steps: u64,
+    /// Times that the rows of a step ran again at a lower scale.
+    reruns: u64,
     /// Staging threads (per workgroup) that met an input past the f16 range.
     f16_overflows: u64,
 }
@@ -3482,7 +3499,7 @@ async fn train_with_options(
         note_model_type,
     )
     .await?;
-    base.head_memory = args.head_memory_mib.map(head_memory_bytes);
+    set_up(&mut base, args.head_memory_mib, args.data.task, true);
     let limits = base.ctx.device.limits();
     finetune::check_binding(&args, &base.config, limits.max_storage_buffer_binding_size)?;
     let (mut dataset, dropped_long, dropped_empty, pairs, eval_ds, eval_pairs) = if dpo_task {
@@ -4777,6 +4794,7 @@ async fn train_with_options(
         loss_scaler = Some(LossScalerRecord {
             scale: scaler.scale_factor(),
             skipped_steps: scaler.skipped_steps(),
+            reruns: scaler.reruns(),
             f16_overflows: base.engine.coop_f16_overflows(&base.ctx).await?,
         });
     }
@@ -6283,13 +6301,14 @@ mod tests {
             loss_scaler: Some(LossScalerRecord {
                 scale: 32768.0,
                 skipped_steps: 1,
+                reruns: 2,
                 f16_overflows: 4,
             }),
             ..summary
         };
         assert_eq!(
             serde_json::to_value(&scaled).unwrap()["loss_scaler"],
-            serde_json::json!({ "scale": 32768.0, "skipped_steps": 1, "f16_overflows": 4 })
+            serde_json::json!({ "scale": 32768.0, "skipped_steps": 1, "reruns": 2, "f16_overflows": 4 })
         );
         let tuned = TrainSummary {
             autotune: Some(AutotuneRecord {
@@ -6657,6 +6676,41 @@ mod tests {
             .unwrap()
             .tensor
             .backward(&base.engine);
+    }
+
+    /// Who sends products with quantized weights to cooperative matrices, on a card with 16x16
+    /// ones; on any other nobody does.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn training_and_scoring_take_the_cooperative_matrices_for_quantized_weights() {
+        let dir = std::env::temp_dir().join(format!("ferrotensor-quant-{}", std::process::id()));
+        // The backend takes an empty value for none.
+        let policy = std::env::var("FERROTENSOR_COOP_QUANT").unwrap_or_default();
+        for (q4, q8, task, trains, takes) in [
+            (false, false, Task::Sft, true, false),
+            (true, false, Task::Sft, true, true),
+            (false, true, Task::Pretrain, true, true),
+            (true, false, Task::Dpo, true, false),
+            (true, false, Task::Sft, false, true),
+            (true, false, Task::Choices, false, true),
+            (false, true, Task::Choices, false, false),
+            (true, false, Task::Generate, false, false),
+            (true, false, Task::Dpo, false, false),
+        ] {
+            let mut base = tiny_base(&dir);
+            base.q4 = q4.then(Q4Selection::default);
+            base.q8 = q8;
+            set_up(&mut base, Some(1), task, trains);
+            assert_eq!(base.head_memory, Some(head_memory_bytes(1)));
+            let active = base.engine.coop_weight_gradient_active();
+            let takes = match policy.trim() {
+                "" => active && takes,
+                forced => base.engine.coop_matmul_active() && forced == "1",
+            };
+            let label = format!("{q4} {q8} {task:?} {trains}");
+            assert_eq!(base.engine.coop_quant_active(), takes, "{label}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

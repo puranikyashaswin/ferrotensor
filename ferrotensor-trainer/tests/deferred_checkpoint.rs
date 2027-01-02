@@ -233,13 +233,13 @@ fn a_resume_after_a_skipped_step_gives_the_same_next_losses() {
     let dir = TempDir::new("skipped-resume");
     write_tiny_llama(dir.path());
     let gpu = gpu();
-    // A loss scale of 1e30 overflows the gradient norm, and a backoff of 1e-26
-    // brings it to 1e4 in one skip.
+    // A loss scale of 1e30 overflows the gradient norm, and one that cannot fall
+    // skips the step.
     let run = |scale: f32| {
         let model = build_model(&gpu, dir.path());
         let named = model.named_lora_params();
         let (_, params) = sorted_lora_params(&model);
-        let scaler = GradScaler::with_params(scale, 2.0, 1e-26, 2000);
+        let scaler = GradScaler::with_params(scale, 2.0, 0.5, 2000);
         let trainer = trainer(&gpu, model, 5e-3).with_grad_scaler(scaler);
         (trainer, named, params)
     };
@@ -257,10 +257,18 @@ fn a_resume_after_a_skipped_step_gives_the_same_next_losses() {
     let scaler = a.scaler.as_mut().expect("a scaler");
     let overflowing = GradScalerCheckpoint {
         scale: 1e30,
+        backoff_factor: 1.0,
         ..scaler.checkpoint()
     };
     scaler.load_checkpoint(&overflowing);
     assert!(!step(&mut a, &params, 2).optimizer_step, "no skip");
+    let scaler = a.scaler.as_mut().expect("a scaler");
+    let lower = GradScalerCheckpoint {
+        scale: 1e4,
+        backoff_factor: 0.5,
+        ..scaler.checkpoint()
+    };
+    scaler.load_checkpoint(&lower);
     assert_eq!(a.optimizer_steps(), 2);
 
     // The checkpoint right after the skipped step.

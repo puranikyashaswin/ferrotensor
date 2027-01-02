@@ -638,7 +638,7 @@ impl ComputeEngine {
             return None;
         }
         // A 4-bit or 8-bit weight routes here only with FERROTENSOR_COOP_QUANT=1
-        // (`coop_routes`). Then the few-row Q4 matvec still takes small plain
+        // or after `enable_inference_coop_quant` (`coop_routes`). Then the few-row Q4 matvec still takes small plain
         // Q4 products, such as chunked prefill (see `q4_rows_routes`).
         let keep_q4_rows = || {
             b.dtype == DType::Q4

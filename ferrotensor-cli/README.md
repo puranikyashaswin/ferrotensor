@@ -289,15 +289,18 @@ the frozen weights of every decoder-block projection (`q/k/v/o_proj`,
 input dimension, one f16 scale and one f16 minimum per group, about 4.5
 bits per weight. They are quantised on the host while the model loads,
 from the f16/f32/bf16 safetensors, and the matmul decodes them and
-computes in f32. `lm_head` stays f16 and the frozen embedding table is f16; the
+computes in f32, or on cooperative matrices as said below. `lm_head` stays f16 and the frozen embedding table is f16; the
 norms and the LoRA adapters stay f32.
 
-`FERROTENSOR_COOP_QUANT=1` (off by default) sends the matmuls against 4-bit
+`train` and `finetune`, but for `--task dpo`, send the matmuls against 4-bit
 and 8-bit base weights (`--q4-weights`, `--q8-weights`) to cooperative
-matrices, on a device that runs the cooperative-matrix kernels (below). The
-decoded weight and the input are then rounded to f16 and the sums are f32, so
-the outputs differ from the kernels above by that rounding. Unset, or with any
-other value, nothing changes.
+matrices, on a device that runs the cooperative-matrix kernels (below) with
+16x16 matrices. `eval` does so with 4-bit weights, for the loss of text and for
+choices. The decoded weight and the input are then rounded to f16 and the sums
+are f32, so the outputs differ from the kernels above by that rounding.
+`FERROTENSOR_COOP_QUANT=1` does the same in every command, and
+`FERROTENSOR_COOP_QUANT=0` in none. The first use on a machine checks these
+kernels against the f32 ones, once, which takes some seconds.
 
 This is not the same model. It computes with the decoded weights, so its
 logits, loss and gradients differ from the f16 or f32 base, and from
@@ -1725,8 +1728,11 @@ activations stay f32, so the activation memory does not shrink.
 
 The loss scaler (`GradScaler`) runs with the loss scaled by 65536: the loss
 gradient is scaled, the gradients are unscaled in the same read that
-computes the clip, and a step whose gradient norm is not finite is skipped,
-halves the scale and leaves the weights and the optimizer state unchanged.
+computes the clip, and a step whose gradient norm is not finite runs again on
+the same rows at half the scale, until it fits; `loss_scaler.reruns` counts
+that. It is skipped, and leaves the weights and the optimizer state unchanged,
+when its loss is not finite either, when the scale is 1, with `--world-size`
+above 1, and in the window that a resumed run finds half full.
 The scale doubles after 2,000 clean steps, up to 2^24, and does not go below 1.
 The activations and the gradients are stored as f32, but a matmul on the
 cooperative kernel rounds its operands to f16, and dY is one of them in the
@@ -1740,7 +1746,7 @@ gradient the optimizer step uses, an entry is lost when its magnitude is at
 most 2^-25 divided by the scale: 4.5e-13 at 65536 and 1.8e-15 at 2^24. A dY
 above 65504, an infinity or a NaN is not clamped: the f16 copy holds an
 infinity, the weight gradient is not finite, the overflow is counted in
-`loss_scaler.f16_overflows`, and the step is skipped like any other overflow.
+`loss_scaler.f16_overflows`, and the step runs again like any other overflow.
 The cast of dY makes an f16 copy of the size of dY (K by N, 2 bytes an
 entry): 128 MiB (134 MB) for the output head at 8,192 tokens and a vocabulary
 of 8,192, 32 MiB for a 2,048-wide projection. The copy is live only during

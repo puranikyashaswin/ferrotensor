@@ -7,8 +7,9 @@ use crate::TrainError;
 /// non-finite loss, after which training stops.
 ///
 /// A dynamic loss scale starts at 2^16, can grow to 2^24 and is clamped at 1,
-/// so it needs at most 24 halvings to reach 1. A healthy run with a rare
-/// overflow skips one to three steps in a row before the halved scale fits.
+/// so it needs at most 24 halvings to reach 1. A healthy run of several
+/// processes skips a few steps in a row before the halved scale fits; one
+/// process runs such a step again instead.
 /// 32 is above the 24 halvings, so the scale has tried every value before the
 /// stop, and no healthy run reaches it.
 pub const DEFAULT_STALL_LIMIT: u32 = 32;
