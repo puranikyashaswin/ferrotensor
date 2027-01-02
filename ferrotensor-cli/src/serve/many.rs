@@ -59,6 +59,8 @@ struct MemPlan {
     reserve: u64,
     solo_pos: usize,
     solo_pos_without_pages: usize,
+    /// Whether the model has a single cache at all.
+    has_single: bool,
 }
 
 impl MemPlan {
@@ -70,7 +72,7 @@ impl MemPlan {
         let m = |b: u64| b as f64 / MIB as f64;
         let (w, c, p) = (m(self.weights), m(self.copies), m(self.pages));
         let (po, r) = (m(self.pool), m(self.reserve));
-        let solo = if self.has_single() {
+        let solo = if self.has_single {
             format!(" + solo cache {:.0} MiB", m(self.solo))
         } else {
             String::new()
@@ -91,16 +93,11 @@ impl MemPlan {
             ));
         }
         let mut m = format!("cache:  up to {gb:.2} GB, batched conversations up to {pctx} tokens");
-        if pctx < ctx && self.has_single() {
+        if pctx < ctx && self.has_single {
             m += &format!(" (longer prompts up to {ctx} run alone; {flag} makes room for more)");
         }
         out.push(m);
         out
-    }
-
-    /// Whether any conversation at all can run on a single cache.
-    fn has_single(self) -> bool {
-        self.solo_pos_without_pages > 0
     }
 
     /// What makes room for longer conversations when the pages have to hold them. An option that
@@ -168,6 +165,7 @@ fn plan_memory(
         reserve,
         solo_pos,
         solo_pos_without_pages: fits(pages + solo).unwrap_or(0),
+        has_single: ctx > 0,
     }
 }
 
@@ -421,7 +419,8 @@ pub(super) fn run(
     let (tok, to) = (base.tokenizer, Duration::from_secs(args.request_timeout));
     let (depth, vocab) = (MANY_QUEUE_DEPTH, base.vocab);
     let (mut desk, asks) = Desk::new(tok, base.template, limit, vocab, depth, name);
-    (desk.more_room, desk.tags) = (more_room, base.tags);
+    (desk.model_context, desk.more_room) = (ctx, more_room);
+    desk.tags = base.tags;
     let mut floor = Floor::new(base, cache, solo, to, mr, mo);
     let addr = listener.local_addr()?;
     let (_, _, acc) = start_listener(listener, name.to_owned(), defaults, Some(desk))?;
@@ -512,7 +511,9 @@ pub(super) struct Desk {
     template: Option<ChatTemplate>,
     tags: Option<CallTags>,
     context: usize,
-    /// What a client whose conversation is too long is told to do about it.
+    /// The longest conversation that the model itself takes; no option helps beyond it.
+    model_context: usize,
+    /// What helps a client whose conversation is too long for `context` alone.
     more_room: Option<&'static str>,
     vocab: usize,
     ids: IdGenerator,
@@ -538,6 +539,7 @@ impl Desk {
             template,
             tags: None,
             context,
+            model_context: context,
             more_room: None,
             vocab,
             ids: IdGenerator::new(name.to_owned()),
@@ -551,9 +553,15 @@ impl Desk {
             None => self.tokenizer.encode_released_prompt(&req.prompt),
         }
         .map_err(|e| ApiError::new(500, e))?;
-        let fit = fit_reply(self.context, ids.len(), req.max_tokens);
+        let beyond = ids.len() >= self.model_context;
+        let limit = if beyond {
+            self.model_context
+        } else {
+            self.context
+        };
+        let fit = fit_reply(limit, ids.len(), req.max_tokens);
         let max_new = fit.map_err(|mut too_long| {
-            if let Some(how) = self.more_room {
+            if let Some(how) = self.more_room.filter(|_| !beyond) {
                 too_long.message += &format!("; {how}");
             }
             too_long
@@ -1485,8 +1493,14 @@ fn waterfall_shares(caps: &[(bool, usize)], mut left: usize) -> Vec<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+#[path = "../../tests/common/qwen35.rs"]
+mod qwen35_reference;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::qwen35_reference as reference;
     use super::*;
     use crate::serve::{tests::defaults, tests::serve_args, MAX_CONNECTIONS, QUEUE_DEPTH};
     use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
@@ -1805,26 +1819,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_of_no_size_is_refused() {
-        let refused = pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"])));
-        assert!(refused.unwrap_err().to_string().contains("--cache-gb"));
-    }
-
-    #[test]
-    fn startup_notes_reflect_budget_source() {
-        let g = 1_000_000_000u64;
-        let held = |n| n as u64 * (192 << 10);
-        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
-        let na = p.notes(Some(8 * g), 1024, 4096, true);
-        let np = p.notes(Some(8 * g), 1024, 4096, false);
-        assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
-        assert!(!na[1].contains("--cache-gb") && np.len() == 2 && !np[0].contains("--vram-mib"));
-        assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
-        assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
-        assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
-    }
-
-    #[test]
     fn a_model_without_a_single_cache_gives_all_the_room_to_the_pages() {
         let g = 1_000_000_000u64;
         let held = |n| n as u64 * (192 << 10);
@@ -1869,6 +1863,26 @@ mod tests {
         assert!(lacks(64, None).unwrap().contains("--cache-gb"));
         assert_eq!(lacks(64, Some(4.0)), None);
         assert!(lacks(16, Some(4.0)).unwrap().contains("16.0 GB are free"));
+    }
+
+    #[test]
+    fn a_cache_of_no_size_is_refused() {
+        let refused = pollster::block_on(super::super::run(serve_args(&["--cache-gb", "0"])));
+        assert!(refused.unwrap_err().to_string().contains("--cache-gb"));
+    }
+
+    #[test]
+    fn startup_notes_reflect_budget_source() {
+        let g = 1_000_000_000u64;
+        let held = |n| n as u64 * (192 << 10);
+        let p = plan_memory(8 * g, 3 * g, 0, Some(g), &held, 4096, false, false);
+        let na = p.notes(Some(8 * g), 1024, 4096, true);
+        let np = p.notes(Some(8 * g), 1024, 4096, false);
+        assert!(na.len() == 2 && na[0].contains("--vram-mib") && na[1].contains("--vram-mib"));
+        assert!(!na[1].contains("--cache-gb") && np.len() == 2 && !np[0].contains("--vram-mib"));
+        assert!(np[1].contains("--cache-gb") && !np[1].contains("--vram-mib"));
+        assert_eq!(p.notes(Some(g), 1024, 4096, false).len(), 1);
+        assert_eq!(p.notes(None, 4096, 4096, true).len(), 1);
     }
 
     #[test]
@@ -2014,6 +2028,32 @@ mod tests {
         let err = desk.enqueue(&req).expect_err("vocab 400");
         assert!(err.status == 400 && err.message.contains("outside the model vocabulary"));
         assert!(qrx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_conversation_that_is_too_long_is_told_what_helps_if_anything_does() {
+        let (mut desk, _asks) = Desk::new(&test_tok(), Some(ChatTemplate::ChatMl), 3, 99, 1, "o");
+        (desk.model_context, desk.more_room) = (5, Some("a larger --cache-gb makes room for more"));
+        let message = |tokens: usize| {
+            let req = ChatRequest {
+                prompt: vec!["hi"; tokens].join(" "),
+                max_tokens: 4,
+                ..Default::default()
+            };
+            let err = desk.enqueue(&req).expect_err("too long");
+            let code = Some("context_length_exceeded");
+            assert_eq!((err.status, err.code), (400, code));
+            err.message
+        };
+        let (pages, model) = (message(4), message(5));
+        assert!(
+            pages.contains("holds 3")
+                && pages.ends_with("; a larger --cache-gb makes room for more")
+        );
+        assert!(
+            model.contains("holds 5") && !model.contains("--"),
+            "{model}"
+        );
     }
 
     #[test]
@@ -2268,18 +2308,12 @@ mod tests {
         });
     }
 
-    /// A floor without a single cache for the reduced Qwen3.5 of `scripts/qwen35_reference.py`,
-    /// whose replies open with four tokens that the next turn does not have.
-    fn with_qwen35_floor(test: impl FnOnce(&mut Floor<'_>)) {
-        const NAME: &str = "FERROTENSOR_QWEN35_TINY_FIXTURE";
-        let Some(dirs) = std::env::var_os(NAME) else {
-            assert!(std::env::var_os("FERROTENSOR_REQUIRE_FIXTURES").is_none());
-            return eprintln!("skipped: {NAME} is not set");
-        };
-        let dir = std::env::split_paths(&dirs).next().unwrap();
+    /// A floor without a single cache for the reduced model in `dir`, whose replies open with
+    /// four tokens that the next turn does not have.
+    fn with_qwen35_floor(dir: &std::path::Path, test: impl FnOnce(&mut Floor<'_>)) {
         let (config, text) = load_qwen35_config(&dir.join("config.json")).unwrap();
         let mut weights = WeightsContext::new();
-        weights.load_model_dir(&dir).unwrap();
+        weights.load_model_dir(dir).unwrap();
         let ctx = Arc::new(pollster::block_on(WgpuContext::new()));
         let (engine, tokenizer) = (Arc::new(ComputeEngine::new(&ctx)), test_tok());
         let builder = Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config);
@@ -2314,8 +2348,56 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
+    fn qwen35_shares_each_step_between_eight_clients() {
+        for dir in reference::models().unwrap_or_default() {
+            let wanted = reference::replies(&dir, "greedy");
+            with_qwen35_floor(&dir, |floor| {
+                let steps = fail_steps(floor, true, |_, _| false);
+                let (queue, asks) = mpsc::sync_channel(8);
+                let clients = wanted[..8].iter().map(|(prompt, reply)| {
+                    let (mut asked, inbox) = ask(0, reply.len());
+                    asked.ids.clone_from(prompt);
+                    queue.try_send(asked).ok().unwrap();
+                    (inbox, reply)
+                });
+                let clients: Vec<_> = clients.collect();
+                drop(queue);
+                floor.run(&asks).unwrap();
+                for (client, (inbox, reply)) in clients.into_iter().enumerate() {
+                    let (got, ended) = reply_in(&inbox);
+                    assert!(
+                        ended && got == *reply,
+                        "{}, {client}: {got:?}",
+                        dir.display()
+                    );
+                }
+                let most = steps.borrow().iter().map(|&(clients, _)| clients).max();
+                // Clients whose prompts start alike wait for the first to have read that start.
+                assert!(most >= Some(4), "at most {most:?} clients in a step");
+            });
+        }
+    }
+
+    /// The tokens that came to a client, and whether the reply then ended as it should.
+    fn reply_in(inbox: &Receiver<Event>) -> (Vec<u32>, bool) {
+        let (mut tokens, mut ended) = (Vec::new(), false);
+        for event in inbox.try_iter() {
+            match event {
+                Event::Token(id) => tokens.push(id),
+                Event::End { timed_out } => ended = !timed_out,
+                _ => {}
+            }
+        }
+        (tokens, ended)
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN35_TINY_FIXTURE"]
     fn qwen35_goes_on_from_the_state_before_the_opening_of_a_reply() {
-        with_qwen35_floor(|floor| {
+        let Some(dirs) = reference::models() else {
+            return;
+        };
+        with_qwen35_floor(&dirs[0], |floor| {
             let counters = Arc::new(TestCounters::default());
             floor.test = Some(Arc::clone(&counters));
             let reply = |floor: &mut Floor<'_>, ids: &[u32]| {
@@ -2324,15 +2406,9 @@ mod tests {
                 queue.try_send(asked).ok().unwrap();
                 drop(queue);
                 floor.run(&asks).unwrap();
-                let token = |event| match event {
-                    Event::Token(id) => Some(id),
-                    _ => None,
-                };
-                let reused = counters.prefix_reused.swap(0, Relaxed);
-                (
-                    inbox.try_iter().filter_map(token).collect::<Vec<u32>>(),
-                    reused,
-                )
+                let (tokens, ended) = reply_in(&inbox);
+                assert!(ended && tokens.len() == 4, "{tokens:?}, ended {ended}");
+                (tokens, counters.prefix_reused.swap(0, Relaxed))
             };
             let text = |from: u32, n: u32| (from..from + n).map(|i| i * 7 % 300);
             let opening = [5, 6, 7, 8];

@@ -704,8 +704,8 @@ it for f16 weights of 1,016 columns or more.
   `FERROTENSOR_QWEN35_TINY_FIXTURE`, the reduced checkpoints that
   `scripts/qwen35_reference.py` makes with transformers, in the same way; CI sets
   it in `gpu-qwen35`. The tests of Qwen4 over a cache in pages
-  (`ferrotensor-graph/tests/gpu_qwen4_paged.rs`, and those named `qwen4` in
-  `ferrotensor-cli/tests/serve_qwen35.rs`) read
+  (`ferrotensor-graph/tests/gpu_qwen4_paged.rs`,
+  `ferrotensor-cli/tests/serve_qwen4.rs`) read
   `FERROTENSOR_QWEN4_PAGED_FIXTURE`, the reduced checkpoint of
   `scripts/qwen4_reference.py`, in the same way; CI sets it in `gpu-qwen4`.
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.

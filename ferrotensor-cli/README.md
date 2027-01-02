@@ -2087,8 +2087,9 @@ They have no contiguous cache, so a client that is alone runs on the pages as we
 A recurrent layer keeps a state for each conversation, which `--cache-gb` covers
 too: about 53 MB a state for Qwen3.5-9B, two for each running conversation and up
 to three for the next turn, beside 32 KiB a token. A conversation longer than the
-pages gets a 400 that names the option which makes room for more. `--lora` is
-refused.
+pages gets a 400 that says what would make room for it, such as a larger
+`--cache-gb`. One longer than the checkpoint was made for gets a 400 with that
+limit. `--lora` is refused.
 
 A Qwen4 model is served to many clients in the same way where the GPU holds all its
 experts: about 20.7 GB for the 4-bit pack of Qwen4-35B-A3B, and at least 0.34 GB for

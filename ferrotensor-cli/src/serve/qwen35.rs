@@ -7,7 +7,7 @@ use super::{model_name, Defaults, ServeArgs, Template};
 use crate::model_id::{resolve_model, ModelSource};
 use crate::{unmet, Device, KernelTiming, ModelArgs, Prompt, Result};
 use ferrotensor_backend::{wgpu::PowerPreference, ComputeEngine, WgpuContext};
-use ferrotensor_graph::model_builder::Lfm2ModelBuilder;
+use ferrotensor_graph::model_builder::{Lfm2ModelBuilder, Q4Selection};
 use ferrotensor_graph::paged::PagedModel;
 use ferrotensor_graph::qwen35::Qwen35Model;
 use ferrotensor_loader::qwen35_config::{load_qwen35_config, QWEN35_MODEL_TYPES};
@@ -74,6 +74,22 @@ impl Loaded {
             dir.display()
         );
         let q4 = args.q4_selection();
+        if let Some(Q4Selection {
+            modules,
+            skip,
+            group,
+        }) = &q4
+        {
+            let skip = match &skip[..] {
+                [] => "none".to_owned(),
+                skip => skip.join(","),
+            };
+            let (modules, group) = (modules.join(","), group.size());
+            eprintln!("weights: 4-bit {modules} (skip {skip}) in groups of {group}, other linear weights f16, routers and steering projections f32");
+        }
+        if args.q8_weights {
+            eprintln!("weights: 8-bit (groups of 32) for the linear weights, lm_head included, but for the steering projections in f32");
+        }
         let model = ctx.catch_errors(|| {
             let mut builder =
                 Lfm2ModelBuilder::new(ctx.clone(), engine.clone(), &weights, config.clone())
@@ -113,7 +129,10 @@ impl Loaded {
             opening: if self.model.state_shapes().is_empty() {
                 0
             } else {
-                opening_tokens(&self.tokenizer)
+                opening_tokens(&self.tokenizer).unwrap_or_else(|e| {
+                    eprintln!("note:   each turn of a chat reads the one before again: {e}");
+                    0
+                })
             },
             beside_replies: many::BESIDE_REPLIES,
         }
@@ -122,14 +141,18 @@ impl Loaded {
 
 /// How many tokens at the end of a prompt the prompt of the next turn does not have there: the
 /// templates of Qwen3.5 open a thought for the reply and leave it out of earlier turns.
-fn opening_tokens(tokenizer: &Tokenizer) -> usize {
+///
+/// # Errors
+/// When the template does not print such a chat.
+fn opening_tokens(tokenizer: &Tokenizer) -> std::result::Result<usize, String> {
     let turns = [("user", "hi"), ("assistant", "hi"), ("user", "hi")];
-    let prompt = |turns: &[_]| tokenizer.encode_released_messages(turns).ok().flatten();
-    let Some((first, next)) = prompt(&turns[..1]).zip(prompt(&turns)) else {
-        return 0;
+    let prompt = |turns: &[_]| {
+        let ids = tokenizer.encode_released_messages(turns)?;
+        ids.ok_or_else(|| "the model has no chat template".to_owned())
     };
+    let (first, next) = (prompt(&turns[..1])?, prompt(&turns)?);
     let both = first.iter().zip(&next).take_while(|(a, b)| a == b);
-    first.len() - both.count()
+    Ok(first.len() - both.count())
 }
 
 /// Runs the server for the model in `dir` until the process ends.
@@ -156,5 +179,35 @@ pub(super) async fn run(args: ServeArgs, dir: PathBuf, listener: TcpListener) ->
     match many::run(&args, &served, &name, defaults, listener)? {
         Some((_, _, reason)) => Err(unmet(reason)),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A tokenizer with one token for each byte, and a template that writes `earlier` in front of
+    /// each earlier reply and `opening` in front of the next one. The line end of a template's last
+    /// line is not printed, so something stands behind it.
+    fn with_template(earlier: &str, opening: &str) -> Tokenizer {
+        let json = ferrotensor_loader::tokenizer::byte_level_tokenizer_json().to_string();
+        let template = format!(
+            "{{% for m in messages %}}<{{{{ m.role }}}}>{{% if m.role == 'assistant' %}}{earlier}{{% endif %}}{{{{ m.content }}}}{{% endfor %}}<assistant>{opening}{{{{ '' }}}}"
+        );
+        let origin = Path::new("t");
+        Tokenizer::from_json_text_with_templates(origin, &json, None, Some(&template), None, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_opening_of_a_reply_is_what_the_next_turn_leaves_out() {
+        let thought = "<think>\n\n</think>\n\n";
+        let opening = |earlier, opening| opening_tokens(&with_template(earlier, opening));
+        assert_eq!(opening("", thought), Ok(thought.len()));
+        assert_eq!(opening("", "<think>\n"), Ok(8));
+        assert_eq!((opening(thought, thought), opening("", "")), (Ok(0), Ok(0)));
+        let refused = opening("{{ raise_exception('no second turn') }}", thought);
+        assert!(refused.unwrap_err().contains("no second turn"));
     }
 }
