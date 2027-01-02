@@ -44,10 +44,10 @@ pub struct StateSpan {
     pub from: Option<u32>,
     /// The place for its state after them.
     pub to: u32,
-    /// The last two tokens of the sequence before these rows, padded with the model's
-    /// end-of-text token when fewer than two precede them; carried on [`StateRows::spans`]
-    /// for stateful models that hash preceding token history across steps.
-    pub prev_tokens: [u32; 2],
+    /// The last two tokens of the sequence before these rows, `None` where the sequence
+    /// has not that many. The kernels do not read them: a layer that hashes the tokens
+    /// before a step finds them on [`StateRows::spans`].
+    pub prev_tokens: [Option<u32>; 2],
 }
 
 /// The place that no state has, fixed by the shader.

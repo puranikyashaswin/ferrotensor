@@ -62,6 +62,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const MAX_STOPS: usize = 4;
 
 mod many;
+mod qwen35;
 mod qwen4;
 mod tools;
 
@@ -97,7 +98,8 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     request_timeout: u64,
     /// Memory for the paged KV cache, in gigabytes. Chosen from free GPU memory
-    /// when omitted.
+    /// when omitted. On a GPU that shares the memory of the machine a Qwen4
+    /// model serves many clients at once only with this flag.
     #[arg(long, value_name = "GB")]
     cache_gb: Option<f64>,
     #[command(flatten)]
@@ -223,6 +225,10 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     }
     if args.qwen4.read_ahead() != crate::ReadAheadArg::Off {
         return Err(unmet("--read-ahead is for qwen4_moe models only"));
+    }
+    let qwen35 = qwen35::detect(&args.model.model);
+    if let Some(dir) = qwen35.filter(|_| args.prompt_cache.is_none()) {
+        return qwen35::run(args, dir, listener).await;
     }
     if args.prompt_cache.is_some() {
         return Err(unmet("--prompt-cache is for qwen4_moe models only"));

@@ -446,17 +446,68 @@ pub struct NgramPleWeights<'a> {
     pub conv1d: &'a [f32],
 }
 
+/// What decides how much of a looked-up row each residual stream takes: the projections of
+/// the row to a key and a value, and the norms of the key, the query and the gated value.
+pub(super) struct NgramGate {
+    /// `[streams * hidden, embed_dim]`.
+    pub(super) key_proj: Proj,
+    /// `[hidden, embed_dim]`.
+    pub(super) value_proj: Proj,
+    pub(super) norm_key: UnifiedTensor,
+    pub(super) norm_query: UnifiedTensor,
+    pub(super) norm_conv: UnifiedTensor,
+}
+
+impl NgramGate {
+    /// The gated values of `rows` tokens with the looked-up rows `embedding`, and the same
+    /// normed for the convolution.
+    ///
+    /// # Errors
+    /// Returns a [`Qwen4Error`] when a kernel refuses the sizes.
+    pub(super) fn apply(
+        &self,
+        (ctx, engine): (&WgpuContext, &ComputeEngine),
+        config: &NgramConfig,
+        (embedding, hidden_streams): (&UnifiedTensor, &UnifiedTensor),
+        rows: usize,
+    ) -> Result<(UnifiedTensor, UnifiedTensor), Qwen4Error> {
+        let (hidden, streams, eps) = (config.hidden, config.streams, config.eps);
+        let total = hidden * streams;
+        let normed = |x: &UnifiedTensor, weight: &UnifiedTensor| {
+            let out = UnifiedTensor::empty(ctx, &[rows, total]);
+            engine
+                .group_rms_norm(ctx, x, weight, &out, (hidden, streams), eps)
+                .map(|()| out)
+        };
+        let key = self.key_proj.forward_rows(ctx, engine, embedding, rows);
+        let key_normed = normed(&key, &self.norm_key)?;
+        let value = self.value_proj.forward_rows(ctx, engine, embedding, rows);
+        let query_normed = normed(hidden_streams, &self.norm_query)?;
+
+        let gate = UnifiedTensor::empty(ctx, &[rows, streams]);
+        engine.ple_gate(
+            ctx,
+            (&key_normed, &query_normed),
+            &gate,
+            (hidden, streams),
+            (hidden as f32).sqrt(),
+        )?;
+        let gate_sigmoid = UnifiedTensor::empty(ctx, &[rows, streams]);
+        engine.sigmoid(ctx, &gate, &gate_sigmoid);
+        let gated = UnifiedTensor::empty(ctx, &[rows, total]);
+        engine.group_scale(ctx, (&value, &gate_sigmoid), &gated, (hidden, streams), 1.0)?;
+        let gated_normed = normed(&gated, &self.norm_conv)?;
+        Ok((gated, gated_normed))
+    }
+}
+
 /// The n-gram layer of one decoder layer, with its hash history and the
 /// state of its dilated convolution.
 pub struct NgramPle {
     config: NgramConfig,
     hasher: NgramHasher,
     rows: Box<dyn NgramRows + Send>,
-    key_proj: Proj,
-    value_proj: Proj,
-    norm_key: UnifiedTensor,
-    norm_query: UnifiedTensor,
-    norm_conv: UnifiedTensor,
+    gate: NgramGate,
     conv_weight: UnifiedTensor,
     conv_state: UnifiedTensor,
     /// The row ids of a coming token and their rows, from
@@ -494,25 +545,27 @@ impl NgramPle {
         let dilation = config.ngram_size;
         let state_rows = (config.conv_taps - 1) * dilation;
         Ok(Self {
-            key_proj: Proj::new(
-                ctx,
-                "key_proj",
-                weights.key_proj,
-                (total, config.embed_dim),
-                1.0,
-                f16,
-            )?,
-            value_proj: Proj::new(
-                ctx,
-                "value_proj",
-                weights.value_proj,
-                (config.hidden, config.embed_dim),
-                1.0,
-                f16,
-            )?,
-            norm_key: vector(ctx, weights.norm_key),
-            norm_query: vector(ctx, weights.norm_query),
-            norm_conv: vector(ctx, weights.norm_conv),
+            gate: NgramGate {
+                key_proj: Proj::new(
+                    ctx,
+                    "key_proj",
+                    weights.key_proj,
+                    (total, config.embed_dim),
+                    1.0,
+                    f16,
+                )?,
+                value_proj: Proj::new(
+                    ctx,
+                    "value_proj",
+                    weights.value_proj,
+                    (config.hidden, config.embed_dim),
+                    1.0,
+                    f16,
+                )?,
+                norm_key: vector(ctx, weights.norm_key),
+                norm_query: vector(ctx, weights.norm_query),
+                norm_conv: vector(ctx, weights.norm_conv),
+            },
             conv_weight: UnifiedTensor::new(ctx, weights.conv1d, &[total, config.conv_taps]),
             conv_state: UnifiedTensor::zeros(ctx, &[state_rows, total]),
             hasher,
@@ -606,7 +659,6 @@ impl NgramPle {
             hidden,
             streams,
             conv_taps,
-            eps,
             ngram_size,
             ..
         } = self.config;
@@ -625,48 +677,11 @@ impl NgramPle {
         }
         let embedding = vector(ctx, &embedding);
 
-        let key = self.key_proj.forward_rows(ctx, engine, &embedding, rows);
-        let key_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_rms_norm(
-            ctx,
-            &key,
-            &self.norm_key,
-            &key_normed,
-            (hidden, streams),
-            eps,
-        )?;
-        let value = self.value_proj.forward_rows(ctx, engine, &embedding, rows);
-        let query_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_rms_norm(
-            ctx,
-            hidden_streams,
-            &self.norm_query,
-            &query_normed,
-            (hidden, streams),
-            eps,
-        )?;
-
-        let gate = UnifiedTensor::empty(ctx, &[rows, streams]);
-        engine.ple_gate(
-            ctx,
-            (&key_normed, &query_normed),
-            &gate,
-            (hidden, streams),
-            (hidden as f32).sqrt(),
-        )?;
-        let gate_sigmoid = UnifiedTensor::empty(ctx, &[rows, streams]);
-        engine.sigmoid(ctx, &gate, &gate_sigmoid);
-        let gated = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_scale(ctx, (&value, &gate_sigmoid), &gated, (hidden, streams), 1.0)?;
-
-        let gated_normed = UnifiedTensor::empty(ctx, &[rows, total]);
-        engine.group_rms_norm(
-            ctx,
-            &gated,
-            &self.norm_conv,
-            &gated_normed,
-            (hidden, streams),
-            eps,
+        let (gated, gated_normed) = self.gate.apply(
+            (ctx, engine),
+            &self.config,
+            (&embedding, hidden_streams),
+            rows,
         )?;
         let conv = UnifiedTensor::empty(ctx, &[rows, total]);
         engine.conv_step(

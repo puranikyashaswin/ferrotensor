@@ -10,17 +10,22 @@
 mod prompt_cache;
 mod template;
 
+use super::many::{self, Room, Served};
 use super::tools::{self, ReplyTools};
 use super::{
     model_name, send_api_error, start_listener, ApiError, ApiResult, ChatRequest, Defaults,
     IdGenerator, Job, JobSocket, ReplyTransport, ServeArgs, Template, CLIENT_CHECK_TOKENS,
-    KEEP_ALIVE,
+    KEEP_ALIVE, MIN_CACHE_POSITIONS,
 };
-use crate::qwen4_run::{self, build_run, ChatIds, Qwen4Input, Run, Watcher, CLOSING_TOKENS};
+use crate::qwen4_run::{
+    self, build_run, overflowed, ChatIds, Qwen4Input, Run, SlotsArg, Watcher, CLOSING_TOKENS,
+};
 use crate::reply_text::stable_tail;
-use crate::{unmet, Result};
-use ferrotensor_backend::{ComputeEngine, ErrorWatch, GpuFault, WgpuContext};
-use ferrotensor_graph::qwen4::{Qwen4Model, Trace};
+use crate::{unmet, KernelTiming, Result};
+use ferrotensor_backend::{
+    wgpu::PowerPreference, ComputeEngine, ErrorWatch, GpuFault, WgpuContext,
+};
+use ferrotensor_graph::qwen4::{Qwen4Model, Qwen4PagedModel, Qwen4PagedOptions, Trace};
 use ferrotensor_loader::chat_template::{CallSyntax, ToolForm, CALL_CLOSE, CALL_OPEN};
 use ferrotensor_loader::{Sampler, Tokenizer};
 use prompt_cache::{mib, system_block_end, PromptCache};
@@ -45,6 +50,10 @@ const CALL_FORM: ToolForm = ToolForm {
 /// `GOVERN_EVERY`, so that the pool of experts is looked at as often as in
 /// `chat`. Above 1 the slice is one chunk.
 const PREFILL_SLICE: usize = 8;
+
+/// Rows of a step that reads prompts beside replies. Past 2,051 tokens the indexer works row by
+/// row and a row takes some 3.6 ms on an H100, 512 of them 1.8 s in which nobody gets a word.
+const BESIDE_REPLIES: usize = 128;
 
 /// The fields of a request body whose order matters to the template.
 #[derive(Deserialize)]
@@ -80,7 +89,7 @@ fn cache_tag(
     config: &ferrotensor_loader::qwen4_config::Qwen4Config,
 ) -> Result<String> {
     let (Qwen4Input::Pack(path) | Qwen4Input::Dir(path)) = input;
-    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4) {
+    let sidecar = match qwen4_run::sidecar_path(input, &args.qwen4)? {
         Some(file) => file_stamp(&file)?,
         None => "none".to_owned(),
     };
@@ -160,9 +169,45 @@ fn pack_name(pack: &Path) -> String {
 /// The ids of the two tags that open and close a tool call; the tokenizer
 /// drops them when it decodes, and the parser needs them.
 #[derive(Debug, Clone, Copy)]
-struct CallTags {
+pub(super) struct CallTags {
     open: u32,
     close: u32,
+}
+
+impl CallTags {
+    pub(super) fn of(tokenizer: &Tokenizer) -> Result<Self> {
+        Ok(Self {
+            open: qwen4_run::single_token(tokenizer, CALL_OPEN)?,
+            close: qwen4_run::single_token(tokenizer, CALL_CLOSE)?,
+        })
+    }
+
+    /// The text of `reply`, with the tags where their ids stand.
+    ///
+    /// # Errors
+    /// Those of the tokenizer.
+    pub(super) fn decode(
+        self,
+        tokenizer: &Tokenizer,
+        reply: &[u32],
+    ) -> std::result::Result<String, String> {
+        let mut text = String::new();
+        let mut start = 0;
+        for (i, &id) in reply.iter().enumerate() {
+            let tag = if id == self.open {
+                CALL_OPEN
+            } else if id == self.close {
+                CALL_CLOSE
+            } else {
+                continue;
+            };
+            text.push_str(&tokenizer.decode(&reply[start..i])?);
+            text.push_str(tag);
+            start = i + 1;
+        }
+        text.push_str(&tokenizer.decode(&reply[start..])?);
+        Ok(text)
+    }
 }
 
 /// Rejects `serve` flags that `qwen4_moe` models do not support.
@@ -176,10 +221,94 @@ pub(super) fn validate_args(args: &ServeArgs) -> Result<()> {
             "--max-context is not supported for qwen4_moe models; use --context",
         ));
     }
-    if args.cache_gb.is_some() {
-        return Err(unmet("--cache-gb is not supported for qwen4_moe models"));
+    match single_only(args).filter(|_| args.cache_gb.is_some()) {
+        Some(flag) => Err(unmet(format!(
+            "--cache-gb is for many clients at once, and with {flag} a qwen4_moe model serves one request at a time"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The first flag given that only the server of one request at a time has.
+fn single_only(args: &ServeArgs) -> Option<&'static str> {
+    let flags = &args.qwen4;
+    let given = [
+        (
+            "--expert-slots",
+            matches!(flags.expert_slots, SlotsArg::Fixed(_)),
+        ),
+        ("--prompt-cache", args.prompt_cache.is_some()),
+        ("--skip-experts", flags.skip_experts != 0.0),
+        ("--experts-per-token", flags.experts_per_token.is_some()),
+        ("--hyper-q4", flags.hyper_q4),
+        ("--read-ahead", flags.read_ahead.is_some()),
+        ("--prefill-chunk", flags.prefill_chunk.is_some()),
+    ];
+    given.into_iter().find_map(|(flag, is)| is.then_some(flag))
+}
+
+/// Serves many clients at once over the cache in pages, with all experts on the GPU. When this
+/// GPU cannot do that it gives back what it was given and says why.
+///
+/// # Errors
+/// For a file that cannot be read, and when the server ends with an error.
+async fn run_on_pages(
+    args: &ServeArgs,
+    input: &Qwen4Input,
+    name: &str,
+    defaults: Defaults,
+    listener: TcpListener,
+) -> Result<Option<(TcpListener, Defaults, String)>> {
+    let config = qwen4_run::load_config(input)?;
+    let tokenizer = qwen4_run::load_tokenizer(input)?;
+    let (chat, tags) = (qwen4_run::chat_ids(&tokenizer)?, CallTags::of(&tokenizer)?);
+    let sidecar = qwen4_run::sidecar_path(input, &args.qwen4)?;
+    let source = qwen4_run::open_source(input, sidecar.as_deref())?;
+    let options = Qwen4PagedOptions {
+        f16_weights: !args.model.f32_weights,
+        positions: args.qwen4.context,
+    };
+    let power = PowerPreference::HighPerformance;
+    let ctx = WgpuContext::try_new_with_timing(power, false, KernelTiming::Off).await?;
+    let ctx = Arc::new(ctx);
+    let weights = Qwen4PagedModel::weight_bytes(&config, source.as_ref(), options)?;
+    let least = qwen4_run::conversation_bytes(&config, options.positions.min(MIN_CACHE_POSITIONS));
+    let room = Room::of(&ctx, args.qwen4.vram_mib);
+    if let Some(why) = room.lacks(weights, least, args.cache_gb) {
+        return Ok(Some((listener, defaults, why)));
+    }
+    eprintln!("device: {}", ctx.adapter_info());
+    eprintln!("loading all experts to serve many clients at once; --expert-slots N serves one request at a time");
+    let engine = ComputeEngine::new(&ctx);
+    let (vocab, eos) = (config.vocab, config.eos);
+    let load = || {
+        #[cfg(test)]
+        super::refuse_when_due(&ctx, &engine);
+        Qwen4PagedModel::load(ctx.clone(), &engine, config, source, options)
+    };
+    let model = match ctx.catch_faults(load) {
+        Ok(Ok(model)) => model,
+        Ok(Err(e)) => return Ok(Some((listener, defaults, e.to_string()))),
+        Err(fault) => return Ok(Some((listener, defaults, fault.message))),
+    };
+    let served = Served {
+        ctx: &ctx,
+        engine: &engine,
+        tokenizer: &tokenizer,
+        template: None,
+        tags: Some(tags),
+        model: &model,
+        single: None,
+        vocab,
+        context: options.positions,
+        stop: vec![chat.im_end, eos],
+        // No flag makes the weights smaller.
+        q4: true,
+        // The template keeps the thought of every turn, so the next one goes on from its reply.
+        opening: 0,
+        beside_replies: BESIDE_REPLIES,
+    };
+    many::run(args, &served, name, defaults, listener)
 }
 
 /// Runs the server for a Qwen4 model until the process ends.
@@ -193,13 +322,28 @@ pub(super) async fn run(args: ServeArgs, input: Qwen4Input, listener: TcpListene
         Qwen4Input::Pack(path) => pack_name(path),
         Qwen4Input::Dir(_) => model_name(&args.model.model),
     };
-    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let mut defaults = Defaults::from_args(&args.sampling, args.max_tokens_cap);
     defaults.template = Template::Qwen4;
+    let (listener, defaults, why) = match single_only(&args) {
+        Some(flag) => {
+            let why = format!("{flag} is given; without it many clients are served at once where the GPU has room for all experts");
+            (listener, defaults, why)
+        }
+        None => match run_on_pages(&args, &input, &name, defaults, listener).await? {
+            Some(refused) => refused,
+            None => return Ok(()),
+        },
+    };
+    if args.cache_gb.is_some() {
+        return Err(unmet(format!(
+            "--cache-gb is for many clients at once: {why}"
+        )));
+    }
+    eprintln!("serving one request at a time: {why}");
+    let mut backend = Some(Backend::load(&args, &input, &name).await?);
     let addr = listener.local_addr()?;
     let (_, jobs, acceptor) = start_listener(listener, name.clone(), defaults, None)?;
     let jobs = jobs.ok_or("qwen4 listener missing job queue")?;
-    eprintln!("serving one request at a time: qwen4_moe uses the single-conversation cache");
     eprintln!("listening on http://{addr}");
     while let Ok(job) = jobs.recv() {
         if backend.is_none() {
@@ -306,10 +450,7 @@ impl Backend {
         let config = qwen4_run::load_config(input)?;
         let tokenizer = qwen4_run::load_tokenizer(input)?;
         let chat = qwen4_run::chat_ids(&tokenizer)?;
-        let tags = CallTags {
-            open: qwen4_run::single_token(&tokenizer, CALL_OPEN)?,
-            close: qwen4_run::single_token(&tokenizer, CALL_CLOSE)?,
-        };
+        let tags = CallTags::of(&tokenizer)?;
         // The whole conversation shares one sequence of at most `--context`
         // tokens.
         let positions = args.qwen4.context;
@@ -431,27 +572,6 @@ impl Backend {
         Ok(ids)
     }
 
-    /// The text of the reply so far. The tokenizer drops the tool tags when
-    /// it decodes, so they are put back where their ids stand.
-    fn decode_reply(&self, reply: &[u32]) -> Result<String> {
-        let mut text = String::new();
-        let mut start = 0;
-        for (i, &id) in reply.iter().enumerate() {
-            let tag = if id == self.tags.open {
-                CALL_OPEN
-            } else if id == self.tags.close {
-                CALL_CLOSE
-            } else {
-                continue;
-            };
-            text.push_str(&self.tokenizer.decode(&reply[start..i])?);
-            text.push_str(tag);
-            start = i + 1;
-        }
-        text.push_str(&self.tokenizer.decode(&reply[start..])?);
-        Ok(text)
-    }
-
     /// The end of the system message of the request in `ids`, when the cache
     /// is on and the message is long enough to be worth a file.
     fn cache_boundary(&self, request: &ChatRequest, ids: &[u32]) -> Option<usize> {
@@ -555,7 +675,7 @@ impl Backend {
         }
         // Save the state when the prompt passes the end of the system
         // message, unless a file for it is already there.
-        let save_at = boundary
+        let mut save_at = boundary
             .filter(|&end| from < end)
             .filter(|&end| self.cache.as_ref().is_some_and(|c| !c.has(&ids[..end])));
         run.reused = from;
@@ -579,18 +699,28 @@ impl Backend {
             let chunk = &ids[at..(at + width).min(stop)];
             #[cfg(test)]
             super::refuse_when_due(&self.ctx, &self.engine);
+            let scope = self.engine.begin_coop_overflow_scope(&self.ctx);
             // Only the end of the prompt needs logits; the chunks before it
             // run for their state.
-            if at + chunk.len() == ids.len() || self.prefill_chunk <= 1 {
-                logits = self.model.prefill_chunked(
-                    &self.ctx,
-                    &self.engine,
-                    chunk,
-                    self.prefill_chunk,
-                )?;
+            let (ctx, engine, width) = (&self.ctx, &self.engine, self.prefill_chunk);
+            let ran = if at + chunk.len() == ids.len() || width <= 1 {
+                self.model.prefill_chunked(ctx, engine, chunk, width)
             } else {
-                self.model
-                    .advance_chunked(&self.ctx, &self.engine, chunk, self.prefill_chunk)?;
+                let ran = self.model.advance_chunked(ctx, engine, chunk, width);
+                ran.map(|()| Vec::new())
+            };
+            // A value that became NaN can end the chunk with an error of the
+            // router, so the counter is read after an error too.
+            match (overflowed(ctx, engine, scope), ran) {
+                (Ok(true), _) if !ctx.lost_work() => {
+                    // The recurrent states keep what the chunk wrote, so the
+                    // whole text runs again, before any state of it is saved.
+                    self.reset_state();
+                    (at, run.reused) = (0, 0);
+                    continue;
+                }
+                (Err(unread), Ok(_)) => return Err(unread),
+                (_, ran) => logits = ran?,
             }
             self.history.extend_from_slice(chunk);
             at += chunk.len();
@@ -602,6 +732,7 @@ impl Backend {
                 let started = Instant::now();
                 self.save_prefix(&ids[..at]);
                 saving += started.elapsed();
+                save_at = None;
             }
             if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 run.timed_out = true;
@@ -632,7 +763,7 @@ impl Backend {
                 break;
             }
             reply.push(next);
-            let text = self.decode_reply(&reply)?;
+            let text = self.tags.decode(&self.tokenizer, &reply)?;
             if let Some(fresh) = stable_tail(&text, emitted) {
                 out.push_text(fresh);
                 emitted += fresh.len();
@@ -658,7 +789,7 @@ impl Backend {
             self.watcher.after_token(&self.ctx, &mut self.model, true)?;
             self.errors.read()?;
         }
-        let text = self.decode_reply(&reply)?;
+        let text = self.tags.decode(&self.tokenizer, &reply)?;
         if let Some(rest) = text.get(emitted..).filter(|rest| !rest.is_empty()) {
             out.push_text(rest);
         }
@@ -776,6 +907,83 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_refusal_while_all_experts_load_leaves_the_server_of_one_request() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let mut args = super::super::tests::serve_args(&["--expert-slots", "4"]);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        super::super::REFUSE_AT.set(1);
+        let refused = run_on_pages(&args, &input, "tiny", defaults(), listener);
+        let (listener, _, why) = pollster::block_on(refused).unwrap().unwrap();
+        // The refusal came from the loading, and the port is still held for the other server.
+        assert_eq!(super::super::REFUSE_AT.get(), 0);
+        assert!(
+            why.contains("buffer") && listener.local_addr().unwrap() == addr,
+            "{why}"
+        );
+        let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap();
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#;
+        let request = ChatRequest::parse(body, &defaults()).unwrap();
+        let (status, text) = super::super::tests::ask(0, request, |job| {
+            assert_eq!(backend.answer(job), None);
+        });
+        assert!(status == 200 && !text.is_empty(), "{text}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU and FERROTENSOR_QWEN4_TINY_MODEL"]
+    fn a_prompt_with_an_overflow_runs_again_from_its_first_token() {
+        let Some(model) = std::env::var_os("FERROTENSOR_QWEN4_TINY_MODEL") else {
+            eprintln!("skipped: FERROTENSOR_QWEN4_TINY_MODEL names no model");
+            return;
+        };
+        let states = std::env::temp_dir().join(format!("ft-overflow-{}", std::process::id()));
+        let flags = ["--prompt-cache-min-tokens", "1", "--prefill-chunk", "24"];
+        let mut args = super::super::tests::serve_args(&flags);
+        (args.model.model, args.qwen4.context) = (model.into(), 256);
+        (args.qwen4.expert_slots, args.prompt_cache) = (SlotsArg::Fixed(4), Some(states.clone()));
+        let input = qwen4_run::detect(&args.model.model).unwrap().unwrap();
+        // The replies of two turns, the tokens that the model has run after them, and the saved
+        // state. In the turn `at` the chunk `chunk` has a value that f16 cannot hold.
+        let talk = |(at, chunk): (usize, usize)| {
+            let mut backend = pollster::block_on(Backend::load(&args, &input, "tiny")).unwrap();
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": "Be short."}),
+                serde_json::json!({"role": "user", "content": "hi"}),
+            ];
+            let replies = [0, 1].map(|turn| {
+                let body =
+                    serde_json::json!({"messages": messages, "max_tokens": 5, "temperature": 0});
+                let request = ChatRequest::parse(body.to_string().as_bytes(), &defaults()).unwrap();
+                crate::OVERFLOW_AT.set(if turn == at { chunk } else { 0 });
+                let (status, text) = super::super::tests::ask(0, request, |job| {
+                    assert_eq!(backend.answer(job), None);
+                });
+                let left = crate::OVERFLOW_AT.get();
+                assert_eq!((status, left), (200, 0), "turn {at}, chunk {chunk}: {text}");
+                messages.push(serde_json::json!({"role": "assistant", "content": text}));
+                messages.push(serde_json::json!({"role": "user", "content": "more"}));
+                text
+            });
+            let mut files = std::fs::read_dir(&states).unwrap();
+            let state = std::fs::read(files.next().unwrap().unwrap().path()).unwrap();
+            std::fs::remove_dir_all(&states).unwrap();
+            (replies, backend.history, state)
+        };
+        let calm = talk((0, 0));
+        // Before the state of the system message is saved, after it, and in the next turn.
+        for at in [(0, 1), (0, 4), (1, 1)] {
+            assert!(talk(at) == calm, "{at:?}");
+        }
+    }
+
+    #[test]
     fn a_request_without_a_model_gets_a_503_and_a_missing_file_ends_the_server() {
         let body = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
         let request = ChatRequest::parse(body, &defaults()).unwrap();
@@ -784,6 +992,35 @@ mod tests {
         let args = super::super::tests::serve_args(&[]);
         let input = Qwen4Input::Dir("no/such/model".into());
         assert!(load_again(&args, &input, "tiny").is_err());
+    }
+
+    #[test]
+    fn a_flag_of_the_old_server_keeps_it_and_goes_with_no_cache_in_pages() {
+        let of = |flags: &[&str]| super::super::tests::serve_args(flags);
+        for flags in [
+            &["--expert-slots", "32"][..],
+            &["--prompt-cache", "states"],
+            &["--skip-experts", "0.1"],
+            &["--experts-per-token", "4"],
+            &["--hyper-q4"],
+            &["--read-ahead", "layer"],
+            &["--prefill-chunk", "16"],
+        ] {
+            assert_eq!(single_only(&of(flags)), Some(flags[0]));
+            assert!(validate_args(&of(flags)).is_ok());
+            let both = [flags, &["--cache-gb", "4"]].concat();
+            let refused = validate_args(&of(&both)).unwrap_err().to_string();
+            assert!(refused.contains("--cache-gb") && refused.contains(flags[0]));
+        }
+        let many = of(&[
+            "--cache-gb",
+            "4",
+            "--context",
+            "4096",
+            "--vram-mib",
+            "24000",
+        ]);
+        assert!(single_only(&many).is_none() && validate_args(&many).is_ok());
     }
 
     #[test]

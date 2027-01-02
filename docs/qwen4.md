@@ -253,6 +253,36 @@ matters, leave `--fast` out and run the exact model.
 | `--temperature T` | 0 with `--fast`. The numbers on this page are for 0; other values were not measured. |
 | `MallocLargeCache=0` in front of the command (macOS) | Took 0.2 to 0.4 GB less memory in one run: a peak of 4.47 GB against 4.71 and 4.83 GB. The long reply ran at 22.9 tok/s with it, against 24.4 and 23.0 without. |
 
+## Many clients: `serve`
+
+```bash
+./ferrotensor serve --model qwen4/qwen4-35b-a3b-q4.ft.gguf
+```
+
+On a card with its own memory that holds all experts, this answers many clients at once.
+The weights take about 20.7 GB, and the cache at least 0.34 GB: 66 MB for each state of a
+conversation, of which a running one has two and keeps up to three, and 21 KiB a token.
+`--cache-gb` sets the size of the cache, and `--context` (default 8192) the longest
+conversation. Where the program cannot read the memory of the card, `--vram-mib` gives it.
+
+With less memory the server answers one request at a time from a pool of experts, as `chat`
+does. It also does so with a flag of that pool, such as `--expert-slots N` or
+`--prompt-cache DIR`, and on a GPU that shares the memory of the machine, for instance on a
+Mac: there the pool gives memory back when other programs need it. `--cache-gb` asks for
+many clients on such a machine. That was not tried on a Mac yet. A line at the start says
+which way was taken and why.
+
+Both ways run the exact model. But with several clients the same question at temperature 0
+can get another text than alone. In each layer a token takes the 8 experts that the router
+likes best. Where the 8th and the 9th are almost tied, the rounding decides, and it depends
+on how many tokens run in the step. The reply can then go another way. On an H100, eight
+questions were asked one by one and then all at once, with 256 tokens for each reply. The
+three of 30 tokens got the same text, and so did one of the three of 300 tokens. The two
+others and both of 3,168 tokens went another way after 10 to 65 tokens. The long questions
+were pages made of sentences from a novel, and what happens in them. What the other clients
+write has no influence: with other words in their conversations every router value stayed
+the same.
+
 ## Settings for small GPUs
 
 `--expert-slots` sets the size of the pool. Start from this table and change

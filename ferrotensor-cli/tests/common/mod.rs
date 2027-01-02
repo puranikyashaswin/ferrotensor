@@ -222,17 +222,22 @@ impl Server {
     /// Starts `serve` on the tiny model with greedy sampling and an f32 KV
     /// cache, as the `chat` runs it is compared with.
     pub fn start(model: &Path, extra: &[&str]) -> Self {
+        let flags = [
+            "--temperature",
+            "0",
+            "--f32-kv-cache",
+            "--max-new-tokens",
+            "4",
+        ];
+        Self::start_with(model, &[&flags, extra].concat())
+    }
+
+    /// Starts `serve` with these flags alone.
+    pub fn start_with(model: &Path, flags: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferrotensor"))
             .args(["serve", "--port", "0", "--model"])
             .arg(model)
-            .args([
-                "--temperature",
-                "0",
-                "--f32-kv-cache",
-                "--max-new-tokens",
-                "4",
-            ])
-            .args(extra)
+            .args(flags)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

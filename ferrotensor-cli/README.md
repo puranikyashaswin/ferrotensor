@@ -121,7 +121,8 @@ On Ubuntu, get `hf` with `sudo apt-get install -y pipx`, then
   ([below](#fine-tune-in-one-command-finetune)); the others download nothing.
 - A `config.json` whose `model_type` is not in the supported list (`bloom`,
   `gpt2`, `gpt_neo`, `gpt_neox`, `granite`, `lfm2`, `llama`, `mistral`, `opt`,
-  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path) or is not a string exits with 2 before weights
+  `phi`, `phi3`, `qwen2`, `qwen3`, `smollm3`, `starcoder2`, plus `qwen4_moe` on its own path
+  and `qwen3_5`, `qwen3_5_moe` and `qwen3_moe` in `serve` only) or is not a string exits with 2 before weights
   load, naming the rejected value and the supported list. A config that omits
   `model_type` keeps loading (`lfm2` when `layer_types` is non-empty, otherwise
   `llama`) with one stderr note (suppressed in the full-screen `chat` UI).
@@ -2065,11 +2066,11 @@ multi-client batch, a lone client on the single-conversation cache re-reads its
 prompt on its first solo turn). Attention-only models serve multiple requests
 concurrently over a paged KV cache (up to 256 queued, 512 open connections;
 single active requests use the contiguous fast path; `--cache-gb GB` sets the
-paged budget and is rejected on `qwen4_moe`); other models fall back to one
+paged budget); other models fall back to one
 request at a time (16 queued, 64 open connections) and log why at startup. When
 the GPU refuses memory, fewer conversations run at once, and the server tries
 for more again after some time. A server that runs one request at a time answers
-that request with a 500 and goes on. With `qwen4_moe` it then loads the model
+that request with a 500 and goes on. A `qwen4_moe` model that runs so is then loaded
 again, and requests get a 503 while there is no memory for that. A stop string
 ends the decoding as soon as it appears, and the text before it is the reply. A
 client that goes away ends the decoding: a streamed reply notices it at the next
@@ -2078,6 +2079,31 @@ streamed checks the connection every 16 tokens, and a request whose client left
 while it waited in the queue is skipped. A client that closes only its sending
 side after the request counts as gone too, so keep the connection open until the
 answer arrives (`curl` does).
+
+Qwen3.5, with and without experts, and Qwen3 with experts run in `serve` from a
+directory with the released weights, with `--q4-weights` or, without experts,
+`--q8-weights` if they are to take less memory. No other command takes them yet.
+They have no contiguous cache, so a client that is alone runs on the pages as well.
+A recurrent layer keeps a state for each conversation, which `--cache-gb` covers
+too: about 53 MB a state for Qwen3.5-9B, two for each running conversation and up
+to three for the next turn, beside 32 KiB a token. A conversation longer than the
+pages gets a 400 that says what would make room for it, such as a larger
+`--cache-gb`. One longer than the checkpoint was made for gets a 400 with that
+limit. `--lora` is refused.
+
+A Qwen4 model is served to many clients in the same way where the GPU holds all its
+experts: about 20.7 GB for the 4-bit pack of Qwen4-35B-A3B, and at least 0.34 GB for
+the cache (66 MB a state, 21 KiB a token). The server works that out before it loads,
+from the memory that is free or `--vram-mib`. Else it answers one request at a time
+from a pool of experts, and a line on stderr says why. So it does with
+`--expert-slots N`, `--prompt-cache`, `--skip-experts`, `--experts-per-token`,
+`--hyper-q4`, `--read-ahead` or `--prefill-chunk`, which the pages do not have, and on a
+GPU that shares the memory of the machine, where that pool shrinks when memory runs
+short. `--cache-gb GB` asks for many clients there too. It is refused with one of those
+flags, and where the experts do not fit. `--context` is the longest conversation.
+With several clients a Qwen4 model often gives another text at temperature 0 than to a
+client alone: of five questions with 300 or 3,168 tokens four did, of three with 30 tokens
+none ([why](../docs/qwen4.md#many-clients-serve)).
 
 On a GPU with 16x16 cooperative matrices, a prompt of a client that is alone runs
 on the pages when more than 4,096 of its tokens are missing in the contiguous
@@ -2127,13 +2153,13 @@ makes; with `tool_choice` `none` it has no tools, and no call is read.
 |---|---|
 | Qwen2.5 and Qwen2.5-Coder, Qwen3, Granite 4.1, SmolLM3 | JSON between `<tool_call>` and `</tool_call>` |
 | Llama 3.2 | JSON alone, one call in a turn |
-| Qwen4 | `<function=NAME>` between the same tags |
+| Qwen3.5, Qwen4 | `<function=NAME>` between the same tags |
 
 Any other template with one of these forms works the same way. A template
 without a form for tools, or with another one (Mistral's `[TOOL_CALLS]`), gets a
 400 with the reason.
 
-- JSON without tags is a call for all but Qwen4 when it starts a line or a code
+- JSON without tags is a call for all but Qwen3.5 and Qwen4 when it starts a line or a code
   block, names a tool of the request and has only the keys of a call; a list of
   such objects is as many calls. Qwen2.5-Coder writes its calls that way. So a
   reply that only shows how a call would look is read as a call, and a call in

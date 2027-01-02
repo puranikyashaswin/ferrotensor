@@ -7,7 +7,7 @@ use crate::qwen4_fast::{self, FastReply, FastReport};
 use crate::reply_text::ReplyThread;
 use crate::{unmet, GenerateArgs, Result};
 use ferrotensor_backend::adapters::AdapterReport;
-use ferrotensor_backend::{ComputeEngine, WgpuContext};
+use ferrotensor_backend::{ComputeEngine, CoopOverflowScope, WgpuContext};
 use ferrotensor_graph::qwen4::{
     system_sampler, tensor_stats, DirSource, LayerEvent, Layout, PackSource, Qwen4Model,
     Qwen4Options, Qwen4Source, ReadAheadMode, SidecarSource, Trace, TraceConfig, TraceSummary,
@@ -514,6 +514,18 @@ pub(crate) fn kv_cost(config: &Qwen4Config, positions: usize) -> KvCost {
     }
 }
 
+/// The smallest cache in pages for conversations of `positions` tokens: what one of them takes
+/// in the full-attention layers, and five states of the other layers, two for the one that runs
+/// and three that are kept for its next turn.
+pub(crate) fn conversation_bytes(config: &Qwen4Config, positions: usize) -> u64 {
+    let (heads, key_dim) = (config.linear_value_heads, config.linear_key_dim);
+    let channels = 2 * config.linear_key_heads * key_dim + heads * config.linear_value_dim;
+    let state =
+        (config.linear_conv_taps - 1) * channels + heads * key_dim * config.linear_value_dim;
+    let recurrent = config.layers - kv_cost(config, positions).layers;
+    kv_cost(config, positions).total() + (5 * recurrent * state * 4) as u64
+}
+
 /// Expert slots per layer: the number of `--expert-slots`, or for `auto`
 /// what the memory of the machine allows now, from the memory that is free,
 /// inactive, purgeable or speculative, with a governor that grows and
@@ -679,7 +691,7 @@ pub(crate) struct Watcher {
 }
 
 impl Watcher {
-    fn new(governor: Option<Governor>, gpu: Option<GpuMemory>, slots: usize) -> Self {
+    pub(crate) fn new(governor: Option<Governor>, gpu: Option<GpuMemory>, slots: usize) -> Self {
         Self {
             governor,
             gpu,
@@ -771,11 +783,50 @@ impl Watcher {
     }
 }
 
-/// Runs the prompt tokens `tokens` in chunks of `chunk` and returns the
-/// logits after the last one. With `draft_head` the head takes in each chunk
-/// too. The watcher looks at the machine between chunks, when no expert is
-/// being read or used.
-fn chunked_prompt(
+/// Whether the passes since `scope` began have to run again, because a value went past the f16
+/// range in the cooperative-matrix kernels, which are off from then on.
+pub(crate) fn overflowed(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    scope: CoopOverflowScope,
+) -> Result<bool> {
+    #[cfg(test)]
+    if crate::overflow_is_due() {
+        return Ok(true);
+    }
+    let grown = pollster::block_on(engine.finish_coop_overflow_scope(ctx, scope))?;
+    Ok(crate::coop_off_after(engine, grown))
+}
+
+/// Runs the tokens of the conversation `said` after the `held` ones that the
+/// model has run, in chunks of `chunk`, and returns the logits after the last
+/// one. With `draft_head` the head takes in each chunk too. The watcher looks
+/// at the machine between chunks, when no expert is being read or used.
+pub(crate) fn chunked_prompt(
+    ctx: &WgpuContext,
+    engine: &ComputeEngine,
+    model: &mut Qwen4Model,
+    watcher: &mut Watcher,
+    (said, held): (&[u32], usize),
+    how: (usize, bool),
+) -> Result<Vec<f32>> {
+    let scope = engine.begin_coop_overflow_scope(ctx);
+    let ran = prompt_chunks(ctx, engine, model, watcher, &said[held..], how);
+    // A value that became NaN can end the chunks with an error of the router, so the counter is
+    // read after an error too.
+    match (overflowed(ctx, engine, scope), ran) {
+        (Ok(true), _) => {
+            // The recurrent states keep what the chunks wrote, so the whole text runs again.
+            model.reset(ctx);
+            prompt_chunks(ctx, engine, model, watcher, said, how)
+        }
+        (Err(unread), Ok(_)) => Err(unread),
+        (_, ran) => ran,
+    }
+}
+
+/// The chunks of [`chunked_prompt`].
+fn prompt_chunks(
     ctx: &WgpuContext,
     engine: &ComputeEngine,
     model: &mut Qwen4Model,
@@ -1087,7 +1138,7 @@ pub(crate) struct Qwen4RunArgs {
     /// rises or the pressure is critical. A machine that cannot hold the
     /// smallest pool, or whose memory the program cannot read (Windows),
     /// refuses the run (exit code 2). A number keeps that many slots from
-    /// start to end.
+    /// start to end, and `serve` then answers one request at a time.
     #[arg(long, value_name = "auto|N", default_value = "auto")]
     pub(crate) expert_slots: SlotsArg,
     /// Qwen4 mixture-of-experts models only: the memory of the GPU in MiB,
@@ -1179,20 +1230,28 @@ fn parse_share(text: &str) -> std::result::Result<f32, String> {
 
 /// The 8-bit sidecar a run uses: the file of `--q8-sidecar`, or for a pack
 /// the file next to it with the suffix `.q8` when there is one.
-pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Option<PathBuf> {
+///
+/// # Errors
+/// For `--q8-sidecar` with a model that is not a pack.
+pub(crate) fn sidecar_path(input: &Qwen4Input, flags: &Qwen4RunArgs) -> Result<Option<PathBuf>> {
     if flags.no_q8_sidecar {
-        return None;
-    }
-    if let Some(path) = &flags.q8_sidecar {
-        return Some(path.clone());
+        return Ok(None);
     }
     let Qwen4Input::Pack(pack) = input else {
-        return None;
+        return match flags.q8_sidecar {
+            None => Ok(None),
+            Some(_) => Err(unmet(
+                "--q8-sidecar goes with a 4-bit pack; a checkpoint directory has its weights in full",
+            )),
+        };
     };
+    if let Some(path) = &flags.q8_sidecar {
+        return Ok(Some(path.clone()));
+    }
     let mut name = pack.as_os_str().to_owned();
     name.push(ferrotensor_loader::q8side::SUFFIX);
     let path = PathBuf::from(name);
-    path.is_file().then_some(path)
+    Ok(path.is_file().then_some(path))
 }
 
 /// Bytes the dense core grows by with `sidecar`: its matrices at 8.5 bits a
@@ -1212,6 +1271,28 @@ fn sidecar_extra_bytes(sidecar: &Q8Sidecar) -> u64 {
             Some(held.saturating_sub(weights * 9 / 16))
         })
         .sum()
+}
+
+/// Opens the weights of `input`, with those of `sidecar` in place of its own.
+pub(crate) fn open_source(
+    input: &Qwen4Input,
+    sidecar: Option<&Path>,
+) -> Result<Arc<dyn Qwen4Source>> {
+    let source: Arc<dyn Qwen4Source> = match input {
+        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
+        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
+    };
+    let Some(path) = sidecar else {
+        return Ok(source);
+    };
+    let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
+    eprintln!(
+        "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
+        path.display(),
+        with.tensors(),
+        with.bytes() >> 20
+    );
+    Ok(Arc::new(with))
 }
 
 /// What `build_run` hands back: the device, the built model and the pieces
@@ -1243,12 +1324,7 @@ pub(crate) async fn build_run(
     if flags.fast {
         qwen4_fast::check(flags, input, config)?;
     }
-    let sidecar = sidecar_path(input, flags);
-    if sidecar.is_some() && matches!(input, Qwen4Input::Dir(_)) {
-        return Err(unmet(
-            "--q8-sidecar goes with a 4-bit pack; a checkpoint directory has its weights in full",
-        ));
-    }
+    let sidecar = sidecar_path(input, flags)?;
     let Sizing {
         slots: expert_slots,
         governor,
@@ -1285,23 +1361,7 @@ pub(crate) async fn build_run(
             ", dense attention: no indexer".to_string()
         }
     );
-    let source: Arc<dyn Qwen4Source> = match input {
-        Qwen4Input::Dir(dir) => Arc::new(DirSource::open(dir)?),
-        Qwen4Input::Pack(path) => Arc::new(PackSource::open(path)?),
-    };
-    let source: Arc<dyn Qwen4Source> = match &sidecar {
-        Some(path) => {
-            let with = SidecarSource::open(source, path).map_err(|e| unmet(e.to_string()))?;
-            eprintln!(
-                "q8 sidecar: {} ({} matrices at 8 bits, {} MiB)",
-                path.display(),
-                with.tensors(),
-                with.bytes() >> 20
-            );
-            Arc::new(with)
-        }
-        None => source,
-    };
+    let source = open_source(input, sidecar.as_deref())?;
     let options = Qwen4Options {
         f16_weights,
         positions,
@@ -1504,7 +1564,7 @@ pub async fn generate(mut args: GenerateArgs, input: Qwen4Input) -> Result<()> {
             &engine,
             &mut model,
             &mut watcher,
-            &prompt,
+            (&prompt, 0),
             (prefill_chunk, fast),
         )?;
     } else {
@@ -1763,7 +1823,9 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         eprintln!("/reset clears the conversation, /exit ends it");
     }
     let mut fresh = true;
-    // Every token of the conversation, for the guesses copied from it.
+    let in_chunks = fast || args.qwen4.prefill_chunk() > 1;
+    // With prompts in chunks: every token of the conversation, for the guesses copied from it and
+    // for a prompt that runs again. It holds as many as the model has run.
     let mut said: Vec<u32> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
@@ -1817,15 +1879,15 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
                 // The draft head waits for the token after the last reply.
                 model.mtp_next(&ctx, &engine, first, false)?;
             }
-            said.extend(&turn);
         }
-        if fast || args.qwen4.prefill_chunk() > 1 {
+        if in_chunks {
+            said.extend(&turn);
             logits = chunked_prompt(
                 &ctx,
                 &engine,
                 &mut model,
                 &mut watcher,
-                &turn,
+                (&said, cached),
                 (args.qwen4.prefill_chunk(), fast),
             )?;
         } else {
@@ -1899,6 +1961,8 @@ pub async fn chat(mut args: crate::chat::ChatArgs, input: Qwen4Input) -> Result<
         model.advance(&ctx, &engine, ids.im_end)?;
         if fast {
             model.mtp_next(&ctx, &engine, ids.newline, false)?;
+        }
+        if in_chunks {
             said.extend(&reply_ids);
             said.extend([ids.im_end, ids.newline]);
         }
@@ -2048,6 +2112,16 @@ mod tests {
             "../../ferrotensor-loader/tests/data/qwen4_real_config.json"
         ))
         .expect("config")
+    }
+
+    #[test]
+    fn the_smallest_cache_has_five_states_beside_the_keys_and_values() {
+        let config = real_config();
+        let pages = kv_cost(&config, 512).total();
+        // 30 layers with 32 x 128 x 128 values of the recurrence and 3 rows of 8192 of its
+        // convolution, in f32.
+        let state = 30 * (32 * 128 * 128 + 3 * 8192) * 4;
+        assert_eq!(conversation_bytes(&config, 512), pages + 5 * state);
     }
 
     #[test]

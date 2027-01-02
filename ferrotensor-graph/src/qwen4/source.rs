@@ -92,7 +92,8 @@ pub trait Qwen4Source: Send + Sync {
     /// Rows `first..first + count` of the 2-D tensor `name` as 8-bit words,
     /// when the source holds it at 8 bits, so that the GPU can keep it so.
     /// `None` otherwise (the default). A caller asks this before
-    /// [`q4_rows`](Self::q4_rows).
+    /// [`q4_rows`](Self::q4_rows). With a `count` of 0 nothing is read, and
+    /// the answer says whether the source holds the tensor so.
     ///
     /// # Errors
     /// Returns a [`Qwen4Error`] when the tensor has fewer rows.

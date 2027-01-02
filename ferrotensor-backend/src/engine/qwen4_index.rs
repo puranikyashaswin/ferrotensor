@@ -10,6 +10,7 @@
 //! those of the unfinished group, to `selected` for
 //! [`qwen4_attention_selected`](ComputeEngine::qwen4_attention_selected).
 
+use super::paged::PAGE;
 use super::qwen4_attention::qwen4_rope_table;
 use super::{immediate_params, uniform, ComputeEngine, Kernel};
 use crate::{DType, UnifiedTensor, WgpuContext};
@@ -93,6 +94,36 @@ impl Qwen4IndexShape {
     }
 }
 
+/// The pages of one sequence of a paged cache in its order, on the device for the kernels
+/// and on the host for the checks.
+pub struct Qwen4PageTable {
+    host: Vec<u32>,
+    device: UnifiedTensor,
+}
+
+impl Qwen4PageTable {
+    /// Uploads `pages`.
+    ///
+    /// # Errors
+    /// When there is no page.
+    pub fn new(ctx: &WgpuContext, pages: &[u32]) -> Result<Self, String> {
+        if pages.is_empty() {
+            return Err("a sequence without a page has no page table".to_string());
+        }
+        Ok(Self {
+            host: pages.to_vec(),
+            device: UnifiedTensor::from_u32(ctx, pages, &[pages.len()]),
+        })
+    }
+
+    /// The pages as [`paged_attention_selected`](ComputeEngine::paged_attention_selected)
+    /// takes them.
+    #[must_use]
+    pub fn device(&self) -> (&UnifiedTensor, usize) {
+        (&self.device, self.host.len())
+    }
+}
+
 /// The tensors of one [`ComputeEngine::qwen4_index`] call for the token at
 /// position `pos`.
 #[derive(Clone, Copy)]
@@ -116,10 +147,14 @@ pub struct Qwen4IndexArgs<'a> {
     /// writes only its own row, so a token that runs twice changes nothing.
     pub krows: &'a UnifiedTensor,
     /// The keys of the complete groups, f32 `[capacity_groups, head_dim]`: the
-    /// state of the indexer between calls.
+    /// state of the indexer between calls. With `pages` it is
+    /// `[pool_pages, PAGE / group, head_dim]`, shared by many sequences.
     pub keys: &'a UnifiedTensor,
-    /// The score of every group, f32 `[capacity_groups]`; written only when
-    /// the call selects.
+    /// Where `keys` holds the groups of this sequence, or `None` when it holds
+    /// those of one sequence in order.
+    pub pages: Option<&'a Qwen4PageTable>,
+    /// The score of every group, f32 `[capacity_groups]`, with `pages` at least
+    /// one value per complete group; written only when the call selects.
     pub scores: &'a UnifiedTensor,
     /// The kept positions, a 4-byte list of at least
     /// [`Qwen4IndexShape::selected_tokens`] values; written only when the call
@@ -160,6 +195,31 @@ impl ComputeEngine {
             .as_ref()
     }
 
+    /// Whether this device runs [`qwen4_index`](Self::qwen4_index) for an indexer of `shape`.
+    ///
+    /// # Errors
+    /// Why it does not.
+    pub fn qwen4_index_ready(
+        &self,
+        ctx: &WgpuContext,
+        shape: Qwen4IndexShape,
+    ) -> Result<(), String> {
+        check_shape(shape)?;
+        self.qwen4_index_checked(ctx).map(|_| ())
+    }
+
+    fn qwen4_index_checked(&self, ctx: &WgpuContext) -> Result<&Qwen4IndexKernels, String> {
+        if THREADS.max(SELECT_THREADS) > self.small_m_max_threads
+            || SELECT_BYTES > self.small_m_max_bytes
+        {
+            return Err(
+                "this device lacks the workgroup memory of the indexer kernels".to_string(),
+            );
+        }
+        self.qwen4_index_kernels(ctx)
+            .ok_or_else(|| "this device cannot build the Qwen4 indexer kernels".to_string())
+    }
+
     /// Folds the token at `args.pos` into the indexer's key cache and, when
     /// the sequence has more complete groups than the budget keeps, selects
     /// the keys the token attends to.
@@ -184,23 +244,22 @@ impl ComputeEngine {
         shape: Qwen4IndexShape,
         args: &Qwen4IndexArgs<'_>,
     ) -> Result<Option<usize>, String> {
-        check_args(shape, args)?;
-        if THREADS.max(SELECT_THREADS) > self.small_m_max_threads
-            || SELECT_BYTES > self.small_m_max_bytes
-        {
-            return Err(
-                "this device lacks the workgroup memory of the indexer kernels".to_string(),
-            );
-        }
-        let kernels = self
-            .qwen4_index_kernels(ctx)
-            .ok_or_else(|| "this device cannot build the Qwen4 indexer kernels".to_string())?;
+        let page_groups = check_args(shape, args)?;
+        let kernels = self.qwen4_index_checked(ctx)?;
         let to_u32 = |v: usize| u32::try_from(v).map_err(|_| format!("{v} does not fit in a u32"));
         let seen = args.pos + 1;
         let groups = seen / shape.group;
         let tail = seen % shape.group;
         let selects = groups > shape.budget_groups;
         let scale = (shape.head_dim as f32).sqrt().recip();
+        let group = args.pos / shape.group;
+        let (group_at, pages) = match args.pages {
+            Some(table) => (
+                table.host[group / page_groups] as usize * page_groups + group % page_groups,
+                table.device.buffer(),
+            ),
+            None => (group, self.stub_read(ctx)),
+        };
         let params = uniform(
             ctx,
             bytemuck::cast_slice(&[
@@ -209,13 +268,13 @@ impl ComputeEngine {
                 to_u32(shape.rot_dim)?,
                 to_u32(shape.group)?,
                 to_u32(args.pos % shape.group)?,
-                to_u32(args.pos / shape.group)?,
+                to_u32(group_at)?,
                 to_u32(groups)?,
                 to_u32(shape.budget_groups)?,
                 to_u32(tail)?,
                 args.eps.to_bits(),
                 scale.to_bits(),
-                0,
+                to_u32(page_groups)?,
                 0,
                 0,
                 0,
@@ -259,6 +318,7 @@ impl ComputeEngine {
                 (7, args.keys.buffer()),
                 (8, args.scores.buffer()),
                 (9, args.selected.buffer()),
+                (10, pages),
             ],
             (1, 1, 1),
         );
@@ -267,8 +327,8 @@ impl ComputeEngine {
     }
 }
 
-/// Checks the shape and every tensor of a call.
-fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<(), String> {
+/// Checks that the kernels take an indexer of `shape`.
+fn check_shape(shape: Qwen4IndexShape) -> Result<(), String> {
     let Qwen4IndexShape {
         heads,
         head_dim: d,
@@ -296,8 +356,45 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<(), Stri
             "the group size {group} and the budget of {budget_groups} groups must be at least 1"
         ));
     }
+    Ok(())
+}
+
+/// Checks the shape and every tensor of a call, and gives the groups per page (0 for keys
+/// without pages).
+fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<usize, String> {
+    check_shape(shape)?;
+    let Qwen4IndexShape {
+        heads,
+        head_dim: d,
+        rot_dim,
+        group,
+        ..
+    } = shape;
     let len = |t: &UnifiedTensor| t.shape.iter().product::<usize>();
-    let capacity_groups = len(a.keys) / d;
+    let page_groups = match a.pages {
+        Some(_) if !PAGE.is_multiple_of(group) => {
+            return Err(format!(
+                "pages of {PAGE} tokens do not hold whole groups of {group}"
+            ));
+        }
+        Some(_) => PAGE / group,
+        None => 0,
+    };
+    // The groups that the sequence has room for, and those of the whole tensor.
+    let (capacity_groups, key_groups) = match a.pages {
+        Some(table) => {
+            let pool = (len(a.keys) / (page_groups * d)).max(1);
+            if let Some(page) = table.host.iter().find(|&&page| page as usize >= pool) {
+                return Err(format!("page {page} lies outside the {pool} of the keys"));
+            }
+            (table.host.len() * page_groups, pool * page_groups)
+        }
+        None => (len(a.keys) / d, len(a.keys) / d),
+    };
+    let scored = match a.pages {
+        Some(_) => (a.pos + 1) / group,
+        None => capacity_groups,
+    };
     let wants: [(&str, &UnifiedTensor, usize); 9] = [
         ("qk", a.qk, (heads + 1) * d),
         ("q_norm", a.q_norm, d),
@@ -305,12 +402,12 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<(), Stri
         ("rope", a.rope, 2 * rot_dim),
         ("q", a.q, heads * d),
         ("krows", a.krows, group * d),
-        ("keys", a.keys, capacity_groups * d),
-        ("scores", a.scores, capacity_groups),
+        ("keys", a.keys, key_groups * d),
+        ("scores", a.scores, scored),
         ("selected", a.selected, shape.selected_tokens()),
     ];
     for (name, tensor, count) in wants {
-        let ok_size = if name == "selected" {
+        let ok_size = if name == "selected" || (name == "scores" && a.pages.is_some()) {
             len(tensor) >= count
         } else {
             len(tensor) == count
@@ -331,7 +428,7 @@ fn check_args(shape: Qwen4IndexShape, a: &Qwen4IndexArgs<'_>) -> Result<(), Stri
             a.pos / group
         ));
     }
-    Ok(())
+    Ok(page_groups)
 }
 
 /// The engine's cell for the kernels.
